@@ -53,7 +53,7 @@
     },
     "frame_increment_abs_J": 1e-06,
     "frame_increment_rel": 0.0001,
-    "definition": "E = kinetic (consistent or lumped mass of the recipe) + gravity + elastic (FP64 recomputation with the recipe material model and Model tet materials) + tet-shape penalty energy of the P1Q3 samples (no orientation weight) + tet-tet penalty energy (zero when tet contact is off; NOT_AVAILABLE when tet contact is on and the method file does not state the penalty smoothing of the P9e PR3a law) + for E2 the driven plates' kinetic energy and PD spring energy to the recipe target (the target is stationary in the free phase, so the PD acts as a passive spring-damper). Gate: in each listed phase, every frame-to-frame increment E(n) - E(n-1) <= max(frame_increment_abs_J, frame_increment_rel * |E at the phase start|)."
+    "definition": "E = kinetic (consistent or lumped mass of the recipe) + gravity + elastic (FP64 recomputation with the recipe material model and Model tet materials) + tet-shape penalty energy of the P1Q3 samples (no orientation weight) + tet-tet penalty energy (zero when tet contact is off; NOT_AVAILABLE when tet contact is on and the method file does not state tet_contact.normal_smoothing, the penalty smoothing of the P9e PR3a law) + for E2 the driven plates' kinetic energy and the stored energy of their effort-clamped PD springs to the recipe target (Huber: ke e^2/2 below effort/ke, effort (|e| - effort/(2 ke)) above; the target is stationary in the free phase, so the PD acts as a passive spring-damper). Gate: in each listed phase, every frame-to-frame increment E(n) - E(n-1) <= max(frame_increment_abs_J, frame_increment_rel * |E at the phase start|)."
   },
   "dcd": {
     "scenes": [

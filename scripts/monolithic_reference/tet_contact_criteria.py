@@ -30,7 +30,8 @@ the canonical frozen recipe of the scene (content and hash), tet contact enabled
 the canonical frozen method file (content and hash), the method thickness equal to the
 gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
 first missing condition. The verdict is reported with precision, device and graph mode;
-only FP32 CUDA production-graph runs are acceptance runs (PRD section 5).
+only FP32 CUDA production-graph runs are acceptance runs (PRD section 5): every other configuration
+that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 """
 
 import argparse
@@ -48,13 +49,13 @@ from .cloth_contact_run import write_json
 FIXTURES = Path(__file__).with_name("fixtures")
 FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
-CANONICAL_RECIPES = {
-    "E1": "tet_contact_e1_stack_v1.json",
-    "E2": "tet_contact_e2_balls_v1.json",
-    "E3": "tet_contact_e3_bin_v1.json",
-    "single-cube": "tet_contact_single_v1.json",
-    "single-ball": "tet_contact_single_v1.json",
-}
+# Frozen recipes (user approval 2026-11-21) and their pinned sha256: a PASS needs both the pinned bytes on disk
+# and the same content recorded in the run manifest.
+_E1 = ("tet_contact_e1_stack_frozen_v1.json", "a740d889abade1fee7750c3c97f225f4d2e72abce0944406e96c1393973ca292")
+_E2 = ("tet_contact_e2_balls_frozen_v1.json", "b9b2040b7dbe464c8847a396395670a71026aacf66b30824d6910b3c2bba275a")
+_E3 = ("tet_contact_e3_bin_frozen_v1.json", "0bda4d5936c412ecff822df8745edbb9fbbaac4c8a438d5f72ff86a6eb10aa0b")
+_SINGLE = ("tet_contact_single_frozen_v1.json", "bb519f3b21b1ed2cc38995be27593cab94141087849eb4a07aacbe5ab51ba80e")
+CANONICAL_RECIPES = {"E1": _E1, "E2": _E2, "E3": _E3, "single-cube": _SINGLE, "single-ball": _SINGLE}
 GATED_SCENES = ("E1", "E2", "E3")
 # P1Q3 quadrature of a boundary triangle: barycentric (2/3, 1/6, 1/6) and its two rotations.
 P1Q3 = np.array([[2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6], [1 / 6, 1 / 6, 2 / 3]])
@@ -486,28 +487,44 @@ def shape_penalty(samples, weights, frame_body_q, topology, recipe):
     return energy, deepest
 
 
-def plate_energy(recipe, frames, dt):
-    """Kinetic energy [J] and PD spring energy [J] of the E2 plates per frame, from the recipe and body states.
+def pd_potential(error, ke, effort):
+    """Stored energy [J] of a joint PD spring whose force is clamped to +-effort (Huber in ke * error).
 
-    Each plate is a prismatic link driven by implicit PD toward the recipe target; with a stationary
-    target (the free phase) the PD is a passive spring-damper to a fixed anchor, so balls + plates +
-    spring energy cannot increase. The prismatic joint keeps the angular velocity zero, so the kinetic
-    energy is m |body_qd|^2 / 2 over all six components.
+    The solver's joint term (articulation.py ``_joint_variation``) applies clamp(u, -effort, effort) with
+    u = ke e + kd (v - v_target) and the per-step incremental energy u^2 / (2a) below the clamp and
+    effort (|u| - effort / 2) / a above it, a = ke + kd / h. Its passive stored part is the same form with
+    kd = 0: ke e^2 / 2 for ke |e| < effort, else effort (|e| - effort / (2 ke)). With a stationary target the
+    power balance d/dt[phi(e)] - F e' = e' (clamp(ke e) - clamp(ke e + kd e')) <= 0, because clamp is
+    monotone and kd >= 0, so balls + plates + phi cannot gain energy.
+    """
+    e = np.abs(np.asarray(error, dtype=float))
+    return np.where(ke * e < effort, 0.5 * ke * e * e, effort * (e - effort / (2 * ke)))
+
+
+def plate_energy(recipe, frames, dt, plate_bodies):
+    """Kinetic energy [J] and clamped PD spring energy [J] of the E2 plates per frame.
+
+    ``plate_bodies`` are the plates' Model body indices (topology ``plate_bodies``), in the recipe's plate
+    order. The prismatic joint keeps the angular velocity zero, so the kinetic energy is m |body_qd|^2 / 2
+    over all six components. See ``pd_potential`` for the spring term.
     """
     from .tet_contact_scenes import plate_inward  # noqa: PLC0415
 
     spec = recipe["plates"]
     axis = np.asarray(spec["axis"], dtype=float)
     centers = np.asarray(spec["centers_m"], dtype=float)
-    mass, ke = float(spec["mass_kg"]), float(spec["pd"]["ke"])
+    mass, ke, effort = float(spec["mass_kg"]), float(spec["pd"]["ke"]), float(spec["pd"]["effort_limit"])
     signs = np.where(centers @ axis > 0, -1.0, 1.0)
+    plate_bodies = [int(b) for b in plate_bodies]
+    if len(plate_bodies) != len(centers):
+        raise ValueError("Recorded plate bodies do not match the recipe plates")
     kinetic, spring = np.zeros(len(frames["step"])), np.zeros(len(frames["step"]))
     for k, step in enumerate(frames["step"]):
         u, _ = plate_inward(recipe, float(step) * dt)
-        for body, (center, sign) in enumerate(zip(centers, signs, strict=True)):
+        for body, center, sign in zip(plate_bodies, centers, signs, strict=True):
             q = float((frames["body_q"][k][body][:3] - center) @ axis)
             kinetic[k] += 0.5 * mass * float(np.sum(np.asarray(frames["body_qd"][k][body], dtype=float) ** 2))
-            spring[k] += 0.5 * ke * (q - sign * u) ** 2
+            spring[k] += float(pd_potential(q - sign * u, ke, effort))
     return kinetic, spring
 
 
@@ -542,6 +559,11 @@ def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def passing_verdict(arguments):
+    """PASS for the PRD acceptance configuration (FP32 CUDA production graph); PASS_DIAGNOSTIC otherwise."""
+    return "PASS" if acceptance_configuration(arguments) else "PASS_DIAGNOSTIC"
+
+
 def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     """Identity conditions a PASS needs, in P9c ladder order; returns (first failed label or None, details)."""
     frozen_method = FROZEN_METHOD if frozen_method is None else Path(frozen_method)
@@ -549,10 +571,12 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     arguments = manifest["arguments"]
     method_on = arguments.get("tet_contact") == "method"
     recipe = manifest.get("recipe") or {}
-    recipe_file = fixtures / CANONICAL_RECIPES[scene]
+    name, pinned = CANONICAL_RECIPES[scene]
+    recipe_file = fixtures / name
     recipe_canonical = (
         recipe_file.is_file()
-        and manifest.get("recipe_sha256") == _sha256(recipe_file)
+        and _sha256(recipe_file) == pinned
+        and manifest.get("recipe_sha256") == pinned
         and recipe == json.loads(recipe_file.read_text())
     )
     method = manifest.get("method")
@@ -573,6 +597,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "recipe_frozen": recipe.get("status") == "frozen",
         "recipe_canonical": bool(recipe_canonical),
         "recipe_canonical_file": str(recipe_file),
+        "recipe_pinned_sha256": pinned,
         "method_on_or_ungated": method_on or scene not in GATED_SCENES,
         "method_canonical_or_off": bool(method_canonical) or not method_on,
         "method_canonical_file": str(frozen_method),
@@ -650,11 +675,9 @@ def evaluate(run, gates):
     method = manifest.get("method") or {}
     method_config = method.get("tet_contact") or {}
     tet_k = float(method_config.get("normal_stiffness", 0.0)) if method_on else 0.0
-    # The tet-tet penalty law (its smoothing width) is fixed by P9e PR3a; until a method file states it
-    # (tet_contact.normal_smoothing or judge_penalty_law.normal_smoothing), the tet-tet energy is not available.
-    tet_smoothing = method_config.get(
-        "normal_smoothing", (method.get("judge_penalty_law") or {}).get("normal_smoothing")
-    )
+    # The tet-tet penalty law (its smoothing width) is fixed by P9e PR3a, which must define the solver key
+    # tet_contact.normal_smoothing; that key is the single source. Absent, the tet-tet energy is not available.
+    tet_smoothing = method_config.get("normal_smoothing")
     tet_law_bound = not method_on or isinstance(tet_smoothing, (int, float))
     tet_smoothing = float(tet_smoothing) if isinstance(tet_smoothing, (int, float)) else 0.0
     previous_near = {}
@@ -704,7 +727,9 @@ def evaluate(run, gates):
                     approach[k] = max(approach[k], value)
                 previous_near[key] = near_now[key]
     plates = recipe.get("kind") == "plates"
-    plate_kinetic, plate_spring = plate_energy(recipe, frames, dt) if plates else (np.zeros(count), np.zeros(count))
+    plate_kinetic, plate_spring = (
+        plate_energy(recipe, frames, dt, topo["plate_bodies"]) if plates else (np.zeros(count), np.zeros(count))
+    )
     total = kinetic + potential + elastic + shape_energy + tet_energy + plate_kinetic + plate_spring
 
     # ---- gates and gate-shaped results -------------------------------------------------
@@ -852,7 +877,7 @@ def evaluate(run, gates):
     elif missing:
         verdict = "INCOMPLETE_CRITERIA"
     else:
-        verdict = failed_condition or "PASS"
+        verdict = failed_condition or passing_verdict(manifest["arguments"])
     stopped = summary.get("stopped_steps", [])
     rows = [r for r in run.steps if "nonlinear_iterations" in r]
     published_rows = [r for r in rows if r.get("publication_status") != "HARD_FAILURE"]
@@ -961,12 +986,12 @@ def evaluate(run, gates):
 
 
 def bind_verdict(criteria, gates_path):
-    """Record the gates file and demote a PASS judged by non-canonical gates or by a modified judge."""
+    """Record the gates file and demote a PASS (or PASS_DIAGNOSTIC) judged by non-canonical gates or a modified judge."""
     gates_path = Path(gates_path)
     criteria["gates_file"] = str(gates_path)
     criteria["gates_sha256"] = hashlib.sha256(gates_path.read_bytes()).hexdigest()
     criteria["gates_canonical"] = gates_path.resolve() == FROZEN_GATES.resolve()
-    if criteria["verdict"] == "PASS":
+    if criteria["verdict"] in ("PASS", "PASS_DIAGNOSTIC"):
         if not criteria["gates_canonical"]:
             criteria["verdict"] = "NON_CANONICAL_GATES"
         elif criteria["evaluator"].get("file_status") != "":

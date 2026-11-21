@@ -28,7 +28,10 @@ history, to prove that ``compare`` detects a one-bit change in that field.
 A requested configuration whose construction raises is recorded as ERROR; ``compare``
 exits non-zero unless every configuration is IDENTICAL, NOT_APPLICABLE, or NOT_RUN
 because its device was not requested on either side, and at least one is IDENTICAL.
-The report records the solver's actual graph mode and the hashed state array names.
+The trace command exits non-zero when any requested configuration is ERROR, and a
+``--perturb`` that names no traced configuration and step, or is never applied, raises.
+The report records the solver's graph capture/replay totals from its Stats and the
+hashed state array names.
 """
 
 import argparse
@@ -44,6 +47,8 @@ import numpy as np
 import warp as wp
 
 import newton
+
+from .run_tet_contact import _graph_totals
 
 TOOL = Path(__file__).resolve()
 # (device, precision, use_cuda_graph)
@@ -239,7 +244,7 @@ def _single(scene, obj):
             load_recipe,
         )
 
-        recipe = load_recipe(FIXTURES / "tet_contact_single_v1.json")
+        recipe = load_recipe(FIXTURES / "tet_contact_single_frozen_v1.json")
         run = TetContactScene(recipe, scene, device=device, precision=precision, use_cuda_graph=graph, obj=obj)
         return run.solver, run.state, run.step
 
@@ -260,7 +265,7 @@ SCENES = {
 # (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes), wherever that module
 # resolves; "checkout" files are read by modules of the traced checkout.
 INPUTS = (
-    ("scripts/monolithic_reference/fixtures/tet_contact_single_v1.json", "helpers"),
+    ("scripts/monolithic_reference/fixtures/tet_contact_single_frozen_v1.json", "helpers"),
     ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r2.npz", "helpers"),
     ("scripts/monolithic_reference/fixtures/soft_ball/ball_r2.npz", "helpers"),
     ("scripts/monolithic_reference/fixtures/actor_coupling_v1.json", "checkout"),
@@ -307,8 +312,22 @@ def trace(scenes, steps, devices, *, perturb=None):
     """Trace each requested configuration; ``perturb`` is (configuration key, step, field) or None.
 
     A configuration on a requested device whose construction raises is recorded as ERROR, never NOT_RUN;
-    NOT_RUN only marks devices that were not requested.
+    NOT_RUN only marks devices that were not requested. A perturbation must name a configuration that is
+    traced here and a step in 1..steps, and must actually be applied; otherwise this raises ValueError.
     """
+    if perturb is not None:
+        traced = {
+            f"{name}/{device}/{precision}"
+            for name in scenes
+            for device, precision, _ in CONFIGS[SCENES[name][1]]
+            if device in devices
+        }
+        if perturb[0] not in traced or not 1 <= perturb[1] <= steps:
+            raise ValueError(
+                f"--perturb {perturb[0]}:{perturb[1]} names no traced configuration and step "
+                f"(configurations {sorted(traced)}, steps 1..{steps})"
+            )
+    applied = False
     report = {"steps": steps, "scenes": {}}
     for name in scenes:
         factory, kind = SCENES[name]
@@ -338,14 +357,15 @@ def trace(scenes, steps, devices, *, perturb=None):
                     error = f"{type(failure).__name__}: {failure}"
                 if perturb is not None and perturb[:2] == (key, step):
                     perturbed = flip_lowest_bit(state, perturb[2])
+                    applied = True
                 record = step_record(solver, state)
                 record["error"] = error
                 records.append(record)
             entry = {
                 "status": "TRACED",
                 "graph_requested": bool(graph and device.startswith("cuda")),
-                # The solver's own graph mode, not the request.
-                "graph": bool(solver.use_cuda_graph),
+                # Cumulative CUDA graph captures and replays reported by the solver's Stats after the last step.
+                **_graph_totals(solver.last_stats.variational),
                 "state_arrays": state_array_names(state),
                 "records": records,
             }
@@ -357,6 +377,8 @@ def trace(scenes, steps, devices, *, perturb=None):
                     "flat_index": perturbed[1],
                 }
             report["scenes"][key] = entry
+    if perturb is not None and not applied:
+        raise ValueError(f"--perturb {perturb[0]}:{perturb[1]} was never applied (configuration not traced)")
     return report
 
 
@@ -456,7 +478,8 @@ def main(argv=None):
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report) + "\n")
         print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
-        return 0
+        # A requested configuration that could not be traced fails the trace command.
+        return 1 if any(v["status"] == "ERROR" for v in report["scenes"].values()) else 0
     a, b = json.loads(args.a.read_text()), json.loads(args.b.read_text())
     result = {
         "a": {"file": str(args.a), **{k: a["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},

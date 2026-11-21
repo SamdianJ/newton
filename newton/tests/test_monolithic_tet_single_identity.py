@@ -46,8 +46,9 @@ def build_fixture(name, device, precision):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     shape = builder.ShapeConfig(density=0.0, margin=0.0)
     builder.add_shape_plane(width=0.0, length=0.0, cfg=shape)
-    # The tree link and the FREE body each touch the tet's top face (z = 0.01), so a tet-shape pair carries load.
-    # Plain tet-ground contact is not listed in actor_contact_pairs on the trunk (legacy sample path).
+    # The tree link and the FREE body each touch the tet's top face (z = 0.01). On the trunk only the FREE body's
+    # tet-shape pair is listed (and loaded) in actor_contact_pairs; the plain tet-ground contact and the tree link
+    # are not listed there at all (EXPECTED pins this), so for those fixtures no tet pair carries load.
     if name == "tet_tree":
         body = builder.add_link(
             xform=wp.transform(wp.vec3(0.01, 0.005, 0.015), wp.quat_identity()),

@@ -4,7 +4,7 @@
   "status": "frozen",
   "scene": "E1",
   "kind": "stack",
-  "description": "P9e E1 vertical stack (PRD section 5, plan K11): three 40 mm cube_r2 blocks centred on the z axis, 2 mm above the ground (1.8 mm clearance after the 0.2 mm particle radius) with 1 mm (2 eps of the draft method) between blocks; released at t = 0, 1.0 s settle, 1.0 s rest (2000 steps). Symmetric stacking (R6): lateral sliding is a diagnostic. Frozen by user approval 2026-11-21 (P9e K11).",
+  "description": "P9e E1 vertical stack (PRD section 5, plan K11): three 40 mm cube_r2 blocks centred on the z axis, 2 mm above the ground (1.8 mm clearance after the 0.2 mm particle radius) with 1 mm (2 eps at eps = 0.5 mm) between blocks; released at t = 0, 1.0 s settle, 1.0 s rest (2000 steps). Symmetric stacking (R6): lateral sliding is a diagnostic. Frozen by user approval 2026-11-21 (P9e K11).",
   "dt_s": 0.001,
   "gravity_m_s2": [
     0.0,
