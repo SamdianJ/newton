@@ -4,8 +4,9 @@
 """Per-step SHA-256 traces of single-tet scenes, for bitwise comparison of two checkouts (P9e set X2).
 
     python -m scripts.monolithic_reference.tet_bitwise_trace trace --output a.json \\
-        [--scenes ...] [--steps 100] [--devices cpu] [--expect-checkout DIR] [--perturb KEY:STEP]
-    python -m scripts.monolithic_reference.tet_bitwise_trace compare a.json b.json
+        [--scenes ...] [--steps 100] [--devices cpu] [--expect-checkout DIR] \\
+        [--perturb KEY:STEP [--perturb-field velocity|force]]
+    python -m scripts.monolithic_reference.tet_bitwise_trace compare a.json b.json [--output c.json]
 
 Each step hashes every Warp array of the state (including the solver's private
 namespaces), the published contact forces and the Stats counters (status, Newton,
@@ -19,8 +20,15 @@ modules then resolve into that checkout, while this file (absent there) resolves
 the tool's worktree through the namespace package. ``--expect-checkout`` makes the
 trace refuse a ``newton`` import from anywhere else; the report records the import, the
 checkout HEAD and its ``newton/`` status. ``--perturb KEY:STEP`` flips the lowest bit of
-one particle velocity component right after step STEP of the configuration KEY
-(``scene/device/precision``), to prove that ``compare`` detects a one-bit change.
+one array right after step STEP of the configuration KEY (``scene/device/precision``):
+a particle velocity (with its bound history copy; the dynamics then diverge) or, with
+``--perturb-field force``, only the published contact particle force in the solver's
+history, to prove that ``compare`` detects a one-bit change in that field.
+
+A requested configuration whose construction raises is recorded as ERROR; ``compare``
+exits non-zero unless every configuration is IDENTICAL, NOT_APPLICABLE, or NOT_RUN
+because its device was not requested on either side, and at least one is IDENTICAL.
+The report records the solver's actual graph mode and the hashed state array names.
 """
 
 import argparse
@@ -113,18 +121,37 @@ def step_record(solver, state):
     return record
 
 
-def flip_lowest_bit(state):
-    """Flip the lowest bit of the first nonzero particle velocity component, consistently in the state and the
-    solver's bound history copy (the solver rejects a state that differs from its bound history)."""
-    v = state.particle_qd.numpy()
-    flat = v.reshape(-1)
-    index = int(np.flatnonzero(flat != 0)[0]) if np.any(flat != 0) else 0
-    for array in (state.particle_qd, state._monolithic_coupled.bound_v):
+def state_array_names(state):
+    """Names of the arrays a state record hashes (the solver's private namespaces included)."""
+    return [name for name, _ in _arrays(state, "", set())]
+
+
+PERTURB_FIELDS = ("velocity", "force")
+
+
+def flip_lowest_bit(state, field="velocity"):
+    """Flip the lowest bit of the first nonzero component of one array; returns (array names, flat index).
+
+    ``velocity`` flips the particle velocity consistently in the state and the solver's bound history copy
+    (the solver rejects a state that differs from it), so the dynamics diverge from that step on. ``force``
+    flips only the published ``_monolithic_coupled.contact_particle_force``, which the next step overwrites:
+    it tests that the force record and the private history arrays are hashed, independently of dynamics.
+    """
+    history = state._monolithic_coupled
+    if field == "velocity":
+        arrays = {"particle_qd": state.particle_qd, "_monolithic_coupled.bound_v": history.bound_v}
+    elif field == "force":
+        arrays = {"_monolithic_coupled.contact_particle_force": history.contact_particle_force}
+    else:
+        raise ValueError(f"Unknown perturbation field {field!r}; use one of {PERTURB_FIELDS}")
+    first = next(iter(arrays.values())).numpy().reshape(-1)
+    index = int(np.flatnonzero(first != 0)[0]) if np.any(first != 0) else 0
+    for array in arrays.values():
         values = array.numpy()
         bits = values.reshape(-1).view(np.uint32 if values.dtype == np.float32 else np.uint64)
         bits[index] ^= 1
         array.assign(values)
-    return index
+    return sorted(arrays), index
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +304,11 @@ def identity(expect_checkout=None):
 
 
 def trace(scenes, steps, devices, *, perturb=None):
+    """Trace each requested configuration; ``perturb`` is (configuration key, step, field) or None.
+
+    A configuration on a requested device whose construction raises is recorded as ERROR, never NOT_RUN;
+    NOT_RUN only marks devices that were not requested.
+    """
     report = {"steps": steps, "scenes": {}}
     for name in scenes:
         factory, kind = SCENES[name]
@@ -295,7 +327,7 @@ def trace(scenes, steps, devices, *, perturb=None):
             try:
                 solver, state, advance = factory(device, precision, graph and device.startswith("cuda"))
             except Exception as failure:
-                report["scenes"][key] = {"status": "NOT_RUN", "error": f"{type(failure).__name__}: {failure}"}
+                report["scenes"][key] = {"status": "ERROR", "error": f"{type(failure).__name__}: {failure}"}
                 continue
             records, perturbed = [], None
             for step in range(1, steps + 1):
@@ -304,20 +336,34 @@ def trace(scenes, steps, devices, *, perturb=None):
                     error = None
                 except Exception as failure:  # Keep the hash of the failing step too.
                     error = f"{type(failure).__name__}: {failure}"
-                if perturb is not None and perturb == (key, step):
-                    perturbed = flip_lowest_bit(state)
+                if perturb is not None and perturb[:2] == (key, step):
+                    perturbed = flip_lowest_bit(state, perturb[2])
                 record = step_record(solver, state)
                 record["error"] = error
                 records.append(record)
-            entry = {"status": "TRACED", "graph": bool(graph and device.startswith("cuda")), "records": records}
+            entry = {
+                "status": "TRACED",
+                "graph_requested": bool(graph and device.startswith("cuda")),
+                # The solver's own graph mode, not the request.
+                "graph": bool(solver.use_cuda_graph),
+                "state_arrays": state_array_names(state),
+                "records": records,
+            }
             if perturbed is not None:
-                entry["perturbed"] = {"step": perturb[1], "particle_qd_flat_index": perturbed}
+                entry["perturbed"] = {
+                    "step": perturb[1],
+                    "field": perturb[2],
+                    "arrays": perturbed[0],
+                    "flat_index": perturbed[1],
+                }
             report["scenes"][key] = entry
     return report
 
 
 def compare(a, b):
-    """Per configuration: IDENTICAL, DIFFERENT (first step and fields), ERRORS, MISSING or NOT_APPLICABLE."""
+    """Per configuration: IDENTICAL, DIFFERENT (first step and fields), ERRORS, ERROR, MISSING, NOT_RUN or
+    NOT_APPLICABLE. NOT_RUN (device not requested on both sides) and NOT_APPLICABLE are the only non-traced
+    verdicts that ``main`` accepts."""
     result = {}
     for key in sorted(set(a["scenes"]) | set(b["scenes"])):
         x, y = a["scenes"].get(key), b["scenes"].get(key)
@@ -331,6 +377,13 @@ def compare(a, b):
                 "verdict": x["status"],
                 "a": x.get("reason") or x.get("error"),
                 "b": y.get("reason") or y.get("error"),
+            }
+            continue
+        if (x is not None and x["status"] == "ERROR") or (y is not None and y["status"] == "ERROR"):
+            result[key] = {
+                "verdict": "ERROR",
+                "a": x and (x.get("error") or x["status"]),
+                "b": y and (y.get("error") or y["status"]),
             }
             continue
         if x is None or y is None or x["status"] != "TRACED" or y["status"] != "TRACED":
@@ -369,6 +422,7 @@ def inputs_differ(a, b):
 
 
 def _perturbation(text):
+    # The key may contain ':' (cuda:0); the step follows the last ':'.
     key, _, step = text.rpartition(":")
     if not key or not step.isdigit() or int(step) < 1:
         raise argparse.ArgumentTypeError("--perturb takes scene/device/precision:STEP with STEP >= 1")
@@ -385,6 +439,7 @@ def main(argv=None):
     t.add_argument("--devices", nargs="+", default=["cpu", "cuda:0"])
     t.add_argument("--expect-checkout", type=Path)
     t.add_argument("--perturb", type=_perturbation)
+    t.add_argument("--perturb-field", choices=PERTURB_FIELDS, default="velocity")
     c = sub.add_parser("compare")
     c.add_argument("a", type=Path)
     c.add_argument("b", type=Path)
@@ -394,9 +449,10 @@ def main(argv=None):
         if args.steps < 1:
             raise SystemExit("--steps must be positive")
         report = {"identity": identity(args.expect_checkout)}
-        report.update(trace(args.scenes, args.steps, args.devices, perturb=args.perturb))
-        if args.perturb is not None:
-            report["perturb"] = list(args.perturb)
+        perturb = None if args.perturb is None else (*args.perturb, args.perturb_field)
+        report.update(trace(args.scenes, args.steps, args.devices, perturb=perturb))
+        if perturb is not None:
+            report["perturb"] = list(perturb)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report) + "\n")
         print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
@@ -414,6 +470,7 @@ def main(argv=None):
         args.output.write_text(text + "\n")
     print(text)
     verdicts = {v["verdict"] for v in result["scenes"].values()}
+    # Any requested configuration that was not traced on either side (ERROR, MISSING) fails the comparison.
     identical = verdicts <= {"IDENTICAL", "NOT_APPLICABLE", "NOT_RUN"} and "IDENTICAL" in verdicts
     return 0 if identical and result["tool_sha256_equal"] and not result["inputs_differ"] else 1
 

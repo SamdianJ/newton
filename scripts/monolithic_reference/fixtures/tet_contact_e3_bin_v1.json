@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "units": "SI",
-  "status": "draft",
+  "status": "frozen",
   "scene": "E3",
   "kind": "bin",
-  "description": "P9e E3 drop into a bin (PRD section 5, K11): eight 40 mm cube_r1 blocks in a 2 x 2 x 2 arrangement (4 mm apart horizontally, 4 mm from the walls), bottom layer 5 mm above the floor, top layer 5 mm above the bottom layer; static bin = ground plane floor plus four static box walls (body -1, 10 mm thick, 120 mm high, inner 92 mm x 92 mm). 1.5 s fall and settle, 1.0 s rest (2500 steps). Draft DCD limit: relative approach per step <= eps. DRAFT until the user freezes it (K11).",
+  "description": "P9e E3 drop into a bin (PRD section 5, K11): eight 40 mm cube_r1 blocks in a 2 x 2 x 2 arrangement (4 mm apart horizontally, 4 mm from the walls), bottom layer 5 mm above the floor, top layer 5 mm above the bottom layer; static bin = ground plane floor plus four static box walls (body -1, 10 mm thick, 120 mm high, inner 92 mm x 92 mm). 1.5 s fall and settle, 1.0 s rest (2500 steps). Draft DCD limit: relative approach per step <= eps. Frozen by user approval 2026-11-21 (P9e K11).",
   "dt_s": 0.001,
   "gravity_m_s2": [
     0.0,

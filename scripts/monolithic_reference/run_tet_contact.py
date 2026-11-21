@@ -62,7 +62,6 @@ STAT_FIELDS = (
     "min_det_f",
     "max_penetration",
 )
-CURVATURE_FAILURES = ("NON_POSITIVE_CURVATURE", "NEAR_ZERO_CURVATURE")
 
 
 def parse_arguments(argv=None):
@@ -106,7 +105,9 @@ def step_row(stats):
     attempts = v.get("linear_direction_attempts") or []
     statuses = [a.get("status") for a in attempts]
     row["linear_direction_attempts"] = len(attempts)
-    row["non_positive_curvature"] = sum(status in CURVATURE_FAILURES for status in statuses)
+    # Both map to Status.LINEAR_NON_POSITIVE_CURVATURE; they are counted separately (P9c-PCG-01).
+    row["non_positive_curvature"] = statuses.count("NON_POSITIVE_CURVATURE")
+    row["near_zero_curvature"] = statuses.count("NEAR_ZERO_CURVATURE")
     row["linear_failures"] = {
         name: statuses.count(name) for name in sorted({s for s in statuses if s not in (None, "SUCCESS")})
     }
@@ -236,7 +237,13 @@ def execute(args):
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     frames, chunks, stopped, published, attempted = [], [], [], 0, 0
     peaks = dict.fromkeys(
-        ("non_positive_curvature_total", "regularization_retries_total", "linear_iterations_total"), 0
+        (
+            "non_positive_curvature_total",
+            "near_zero_curvature_total",
+            "regularization_retries_total",
+            "linear_iterations_total",
+        ),
+        0,
     )
     peaks.update(contact_keys_max=0, triplet_count_max=0)
     step_seconds = []
@@ -273,7 +280,8 @@ def execute(args):
             dt_s=scene.dt,
             construction_seconds=time.perf_counter() - construction_start,
             device=str(scene.model.device),
-            timing_scope="cold construction and rollout; lazy JIT and graph capture included",
+            timing_scope="cold construction and rollout; lazy JIT and graph capture included; per-step step_seconds "
+            "covers the solver step and device sync only, control_seconds the host control preparation",
         )
         write_json(args.output / "manifest.json", manifest)
         np.savez_compressed(args.output / "topology.npz", **_topology(scene))
@@ -287,10 +295,15 @@ def execute(args):
                 attempted += 1
                 previous = scene.solver.last_stats.step_generation
                 before = scene.steps
-                start = time.perf_counter()
                 step_error = None
+                # Host control work (E2 plate targets) is timed apart from the solver step.
+                start = time.perf_counter()
+                control_seconds = None
                 try:
-                    scene.step()
+                    scene.prepare_step()
+                    control_seconds = time.perf_counter() - start
+                    start = time.perf_counter()
+                    scene.solve_step()
                     wp.synchronize_device(scene.model.device)
                 except Exception as failure:
                     step_error = f"{type(failure).__name__}: {failure}"
@@ -304,10 +317,12 @@ def execute(args):
                     "status": stats.status,
                     "failure_reason": stats.failure_reason,
                     "step_seconds": elapsed,
+                    "control_seconds": control_seconds,
                 }
                 if stats.step_generation > previous:
                     row.update(step_row(stats))
                     peaks["non_positive_curvature_total"] += row["non_positive_curvature"]
+                    peaks["near_zero_curvature_total"] += row["near_zero_curvature"]
                     peaks["regularization_retries_total"] += row["regularization_retries"]
                     peaks["linear_iterations_total"] += row["linear_iterations"]
                     peaks["contact_keys_max"] = max(peaks["contact_keys_max"], row.get("contact_keys") or 0)

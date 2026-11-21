@@ -529,14 +529,22 @@ class TetContactScene:
         self.control.joint_target_qd.assign(qd)
         return u, du
 
-    def step(self):
-        """Prescribe end-of-step targets, solve one step and return the Stats (publication is the caller's)."""
+    def prepare_step(self):
+        """Host work before a step: the phase and, with plates, the end-of-step joint targets."""
         t = (self.steps + 1) * self.dt
         self.phase = phase_at(self.recipe, self.steps + 1)["name"]
         if self.info["plates"] is not None:
             self.assign_plate_targets(t)
+
+    def solve_step(self):
+        """Advance one step with the prepared controls and return the Stats (publication is the caller's)."""
         self.solver.step(self.state, self.state, self.control, dt=self.dt)
         stats = self.solver.last_stats
         if not stats.rolled_back:
             self.steps += 1
         return stats
+
+    def step(self):
+        """Prescribe end-of-step targets, solve one step and return the Stats (publication is the caller's)."""
+        self.prepare_step()
+        return self.solve_step()

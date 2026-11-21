@@ -11,7 +11,7 @@
       "E3"
     ],
     "max": 0,
-    "definition": "Per published frame, FP64: every pair of boundary triangles of different tet bodies whose AABBs overlap is tested exactly; a pair counts when an edge of one triangle has its endpoints strictly on opposite sides of the other triangle's plane and crosses that plane strictly inside the triangle. Touching, shared and coplanar contact are not strict intersections."
+    "definition": "Per published frame, FP64: every pair of boundary triangles of different tet bodies whose AABBs overlap is tested with FP64 signed-volume orientation tests (not exact predicates; configurations within rounding of degenerate may be classified either way); a pair counts when an edge of one triangle has its endpoints strictly on opposite sides of the other triangle's plane and crosses that plane strictly inside the triangle. Touching, shared and coplanar contact are not strict intersections, so exactly aligned overlapping blocks are seen only by the intrusion criterion."
   },
   "envelope_intrusion": {
     "scenes": [
@@ -20,7 +20,7 @@
       "E3"
     ],
     "peak_max_eps_fraction": 0.5,
-    "definition": "Per published frame, FP64: d = signed distance of each P1Q3 sample (barycentric 2/3, 1/6, 1/6 of each boundary triangle) to the closed boundary surface of every other tet body, negative inside by generalized winding number; intrusion = max(0, eps - d). Gate: peak over samples and frames <= peak_max_eps_fraction * eps. p99 over frames of the per-frame peak is a diagnostic."
+    "definition": "Per published frame, FP64: d = signed distance of each P1Q3 sample (barycentric 2/3, 1/6, 1/6 of each boundary triangle) to the closed boundary surface of every other tet body, negative inside by generalized winding number; intrusion = max(0, eps - d). Gate: peak over samples and frames <= peak_max_eps_fraction * eps. p99 over frames of the per-frame peak is a diagnostic. Samples inside another body whose nearest candidate triangle lies beyond eps + padding carry upper-bound depths; the criteria report this as upper_bound."
   },
   "min_det_f": {
     "min": 0.2,
@@ -53,13 +53,13 @@
     },
     "frame_increment_abs_J": 1e-06,
     "frame_increment_rel": 0.0001,
-    "definition": "E = kinetic (consistent or lumped mass of the recipe) + gravity + elastic (FP64 recomputation with the recipe material model and Model tet materials) + tet-shape penalty energy of the P1Q3 samples (no orientation weight) + tet-tet penalty energy (zero when tet contact is off). Gate: in each listed phase, every frame-to-frame increment E(n) - E(n-1) <= max(frame_increment_abs_J, frame_increment_rel * |E at the phase start|)."
+    "definition": "E = kinetic (consistent or lumped mass of the recipe) + gravity + elastic (FP64 recomputation with the recipe material model and Model tet materials) + tet-shape penalty energy of the P1Q3 samples (no orientation weight) + tet-tet penalty energy (zero when tet contact is off; NOT_AVAILABLE when tet contact is on and the method file does not state the penalty smoothing of the P9e PR3a law) + for E2 the driven plates' kinetic energy and PD spring energy to the recipe target (the target is stationary in the free phase, so the PD acts as a passive spring-damper). Gate: in each listed phase, every frame-to-frame increment E(n) - E(n-1) <= max(frame_increment_abs_J, frame_increment_rel * |E at the phase start|)."
   },
   "dcd": {
     "scenes": [
       "E3"
     ],
-    "definition": "Largest relative displacement between consecutive frames of a sample within eps + padding of another body and its closest point on that body (same triangle and barycentric coordinates in the previous frame); limit from the recipe field dcd_max_relative_approach_m."
+    "definition": "Largest decrease of a sample's signed distance to another body between consecutive frames, over samples within eps + padding of that body in either frame (normal relative approach; catches one-step tunnelling); limit from the recipe field dcd_max_relative_approach_m."
   },
   "diagnostics": "STOPPED count and fraction with steps and reasons, intrusion p99, samples inside other tets, PCG iterations, NON_POSITIVE_CURVATURE count, contact keys, triplets, step time, graph captures, lateral slip of E1."
 }

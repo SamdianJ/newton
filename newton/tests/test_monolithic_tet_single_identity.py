@@ -12,6 +12,11 @@ CPU, ``PYTHONPATH`` pointing to that checkout) by importing this file and callin
 ``capture()``. It is a structural identity check, not a parameter regression: recapture
 only when the trunk itself legitimately changes these values, and record why.
 
+Each tet rests on the ground and the tree link and FREE body touch its top face. On the
+trunk, ``actor_contact_pairs`` lists tet-shape pairs only for dynamic rigid targets and
+in material mode; plain tet-ground contact and tree-link targets are not listed (pinned
+as such in ``EXPECTED``). ``tet_pair_loaded`` records that a listed tet pair carries load.
+
 The quick snapshot cases compare the ``history.actor_layout`` and ``history.layout_digest``
 the trunk wrote into the six quick snapshots with the ``ActorTable`` rebuilt from the
 quick scenes' Models. Those Models need CUDA (texture SDF build) and the retained assets;
@@ -41,25 +46,31 @@ def build_fixture(name, device, precision):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     shape = builder.ShapeConfig(density=0.0, margin=0.0)
     builder.add_shape_plane(width=0.0, length=0.0, cfg=shape)
+    # The tree link and the FREE body each touch the tet's top face (z = 0.01), so a tet-shape pair carries load.
+    # Plain tet-ground contact is not listed in actor_contact_pairs on the trunk (legacy sample path).
     if name == "tet_tree":
         body = builder.add_link(
-            xform=wp.transform(wp.vec3(0.2, 0.0, 0.05), wp.quat_identity()), mass=1.0, inertia=wp.diag(wp.vec3(0.01))
+            xform=wp.transform(wp.vec3(0.01, 0.005, 0.015), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.diag(wp.vec3(0.01)),
         )
         joint = builder.add_joint_prismatic(
             -1,
             body,
             axis=newton.Axis.X,
-            parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.05), wp.quat_identity()),
+            parent_xform=wp.transform(wp.vec3(0.01, 0.005, 0.015), wp.quat_identity()),
             limit_ke=0.0,
             limit_kd=0.0,
         )
         builder.add_articulation([joint])
-        builder.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01, cfg=shape)
+        builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=shape)
     if name == "tet_free":
         body = builder.add_body(
-            xform=wp.transform(wp.vec3(-0.2, 0.0, 0.05), wp.quat_identity()), mass=1.0, inertia=wp.diag(wp.vec3(0.01))
+            xform=wp.transform(wp.vec3(0.01, 0.005, 0.015), wp.quat_identity()),
+            mass=1e-3,
+            inertia=wp.diag(wp.vec3(1e-8)),
         )
-        builder.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01, cfg=shape)
+        builder.add_shape_box(body, hx=0.005, hy=0.005, hz=0.005, cfg=shape)
     cloths, cables = [], []
     if name == "tet_cloth":
         first, face = builder.particle_count, builder.tri_count
@@ -92,7 +103,7 @@ def build_fixture(name, device, precision):
             )
         )
     builder.add_soft_grid(
-        pos=wp.vec3(0.0, 0.0, 0.001),
+        pos=wp.vec3(0.0, 0.0, 0.0),  # resting on the ground: tet-shape pairs carry load
         rot=wp.quat_identity(),
         vel=wp.vec3(0.0),
         dim_x=2,
@@ -152,6 +163,8 @@ def structural_identity(solver):
         "tet_sample_count": int(np.count_nonzero(sources == -1)),
         "pair_fields": sorted({key for pair in pairs for key in pair}),
         "pair_keys": sorted([int(p["source"]), int(p["target"]), str(p["kind"])] for p in pairs),
+        # Tet-shape pairs (source -1; kind "R-T" without materials, "tet-shape" with them) carry load.
+        "tet_pair_loaded": any(np.any(np.asarray(p["world_wrench"]) != 0) for p in pairs if p["source"] == -1),
         "publication": solver.last_stats.variational["publication_status"],
     }
 
@@ -165,12 +178,13 @@ def capture(device="cpu"):
     }
 
 
-# Captured on 11fa4b1d (reference checkout dev/monolithic/test/scratch/P9e/ref-11fa4b1d, CPU, 2026-11-21);
+# Captured on 11fa4b1d (reference checkout dev/monolithic/test/scratch/P9e/ref-11fa4b1d, CPU, 2026-11-22; recaptured
+# after the fixtures were put in contact);
 # see the module docstring. Material-mode scenes also carry cloth (-2) or cable sample sources.
 EXPECTED = {
     "tet/fp32": {
         "actor_kinds": ["tet"],
-        "config_digest": "290390faa7efbe773f93f4b7595646f55382028da5f56c8a64d4af598f3db54c",
+        "config_digest": "6a5d16d92881c3928b72061016e3f16b9ba47879a538b8fa0c81e836150d9937",
         "criterion_rows": ["x"],
         "global_triplet_capacity": 16128,
         "internal_triplet_capacity": 172,
@@ -218,11 +232,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": False,
         "tet_sample_count": 60,
     },
     "tet/fp64": {
         "actor_kinds": ["tet"],
-        "config_digest": "debd8cbf770518302d9885b3242ff87d6c067293336942fffbb5d67b5e18e5d6",
+        "config_digest": "37b9cdde7a7e04ef653f77c963387907fa16c91fa4d407195590295cf1e102f1",
         "criterion_rows": ["x"],
         "global_triplet_capacity": 16128,
         "internal_triplet_capacity": 172,
@@ -270,11 +285,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": False,
         "tet_sample_count": 60,
     },
     "tet_cable/fp32": {
         "actor_kinds": ["tet", "cable"],
-        "config_digest": "91c15f18378e5c5aad205cf9f437b3b61efbba8f6f28c8b668eff49cae154c2d",
+        "config_digest": "4ebfe768d6e33493127816e2b73690fe190ac57309a48ca00d61a6653ae93ec3",
         "criterion_rows": ["x", "cable_0_x", "cable_0_theta"],
         "global_triplet_capacity": 85254,
         "internal_triplet_capacity": 172,
@@ -329,11 +345,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 6,
+        "tet_pair_loaded": True,
         "tet_sample_count": 60,
     },
     "tet_cable/fp64": {
         "actor_kinds": ["tet", "cable"],
-        "config_digest": "7a6c43af7a6aeb321a0191e074e6d9d5606c3b261b44d95a6ce4d60069fe4178",
+        "config_digest": "a2437f095cef96208bc9037a3ed09d98c444895874dff7fae3ed7843c3d64e18",
         "criterion_rows": ["x", "cable_0_x", "cable_0_theta"],
         "global_triplet_capacity": 85254,
         "internal_triplet_capacity": 172,
@@ -388,11 +405,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 6,
+        "tet_pair_loaded": True,
         "tet_sample_count": 60,
     },
     "tet_cloth/fp32": {
         "actor_kinds": ["tet", "cloth"],
-        "config_digest": "5a29c7ffd8b7d3cd4842b1e1f0d39e7780475225e47af7b783bdee95a5fb69cf",
+        "config_digest": "4f1374145957f9b3bdc2204174215a714753272a6e3f48fab48b483dfb501a36",
         "criterion_rows": ["x", "cloth_0_x"],
         "global_triplet_capacity": 17142,
         "internal_triplet_capacity": 172,
@@ -447,11 +465,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 6,
+        "tet_pair_loaded": True,
         "tet_sample_count": 60,
     },
     "tet_cloth/fp64": {
         "actor_kinds": ["tet", "cloth"],
-        "config_digest": "3fb3ab0f367d879530b443bc55a45d73e99f6e78e444bcbb0581138bdacee00d",
+        "config_digest": "4a55f641d968cd0d66bbbd01f6306abb466a345664cf11ca0c60509264233a45",
         "criterion_rows": ["x", "cloth_0_x"],
         "global_triplet_capacity": 17142,
         "internal_triplet_capacity": 172,
@@ -506,11 +525,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 6,
+        "tet_pair_loaded": True,
         "tet_sample_count": 60,
     },
     "tet_free/fp32": {
         "actor_kinds": ["rigid", "tet"],
-        "config_digest": "65f5fdc32de24fa2a8086c7599efeaa9794e43a90709da526802b7dd6ae155da",
+        "config_digest": "2d17fb2805761bf1762aec78f6a69f9ccb2c5b5602aa6f96192310dde1f29c00",
         "criterion_rows": ["rigid_0_t", "rigid_0_r", "x"],
         "global_triplet_capacity": 76104,
         "internal_triplet_capacity": 172,
@@ -558,11 +578,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": True,
         "tet_sample_count": 120,
     },
     "tet_free/fp64": {
         "actor_kinds": ["rigid", "tet"],
-        "config_digest": "708c774911776f70c93cac70db1278882310354e192ef74fc2540c6bb2ae5f9d",
+        "config_digest": "a2657203be57c9f1c5e795e4da960a10ad84754300c23b6d8e9471e6695f395c",
         "criterion_rows": ["rigid_0_t", "rigid_0_r", "x"],
         "global_triplet_capacity": 76104,
         "internal_triplet_capacity": 172,
@@ -610,11 +631,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": True,
         "tet_sample_count": 120,
     },
     "tet_tree/fp32": {
         "actor_kinds": ["articulation", "tet"],
-        "config_digest": "7f84b9d099e8f4279907ee98f4da7ee4a16aff1875c4738ff7706f8f3172391d",
+        "config_digest": "f02d567f0c12e1068a215a062168f3d3742264fe4129a72b8ac499a26a8d2fa1",
         "criterion_rows": ["q_force", "x"],
         "global_triplet_capacity": 36829,
         "internal_triplet_capacity": 172,
@@ -662,11 +684,12 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": False,
         "tet_sample_count": 120,
     },
     "tet_tree/fp64": {
         "actor_kinds": ["articulation", "tet"],
-        "config_digest": "7d45ef5bdd2d2168bc43775e986ba1e8d8b9ee4c57add4a6656a0d8804919c8d",
+        "config_digest": "cf56297649b8bd562888db07ef472ae8e554caf3c0b0bc2535801b5fec8a8cd5",
         "criterion_rows": ["q_force", "x"],
         "global_triplet_capacity": 36829,
         "internal_triplet_capacity": 172,
@@ -714,6 +737,7 @@ EXPECTED = {
             "valid",
         ],
         "schema_version": 4,
+        "tet_pair_loaded": False,
         "tet_sample_count": 120,
     },
 }

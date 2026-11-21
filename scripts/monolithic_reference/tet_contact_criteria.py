@@ -9,8 +9,10 @@ Independent of the solver: boundary triangles, samples, distances, signs, energi
 forces are recomputed here from the recorded topology and published frames.
 
 - Strict intersection: every pair of boundary triangles of different tet bodies whose
-  bounding boxes overlap, exact orientation tests (an edge strictly crosses the other
-  triangle's interior). Touching and coplanar contact are not strict intersections.
+  bounding boxes overlap, FP64 signed-volume orientation tests (an edge strictly crosses
+  the other triangle's interior). These are not exact predicates: configurations within
+  rounding of degenerate (touching, coplanar) may be classified either way. Touching and
+  coplanar contact are not strict intersections.
 - Envelope intrusion: signed distance d of each P1Q3 sample to the closed boundary of
   every other body (nearest point on the triangles, sign by generalized winding number);
   intrusion ``max(0, eps - d)``.
@@ -19,11 +21,16 @@ forces are recomputed here from the recorded topology and published frames.
   balance minus the published shape-contact force (valid only while the published
   contact force excludes tet-tet forces, i.e. tet contact off or not yet published).
 - Energy: kinetic + gravity + elastic (recipe material model) + tet-shape penalty +
-  tet-tet penalty, frame-to-frame increments in the gates file's undriven phases.
+  tet-tet penalty (+ driven plates' kinetic and PD spring energy in E2), frame-to-frame
+  increments in the gates file's undriven phases.
 
 A quantity that the record cannot support is reported as NOT_AVAILABLE with its reason;
-nothing is filled in. Gate values come from a gates file; a run judged against a draft
-file is never PASS.
+nothing is filled in. Gate values come from a gates file. PASS also needs frozen gates,
+the canonical frozen recipe of the scene (content and hash), tet contact enabled in E1-E3,
+the canonical frozen method file (content and hash), the method thickness equal to the
+gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
+first missing condition. The verdict is reported with precision, device and graph mode;
+only FP32 CUDA production-graph runs are acceptance runs (PRD section 5).
 """
 
 import argparse
@@ -41,6 +48,14 @@ from .cloth_contact_run import write_json
 FIXTURES = Path(__file__).with_name("fixtures")
 FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
+CANONICAL_RECIPES = {
+    "E1": "tet_contact_e1_stack_v1.json",
+    "E2": "tet_contact_e2_balls_v1.json",
+    "E3": "tet_contact_e3_bin_v1.json",
+    "single-cube": "tet_contact_single_v1.json",
+    "single-ball": "tet_contact_single_v1.json",
+}
+GATED_SCENES = ("E1", "E2", "E3")
 # P1Q3 quadrature of a boundary triangle: barycentric (2/3, 1/6, 1/6) and its two rotations.
 P1Q3 = np.array([[2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6], [1 / 6, 1 / 6, 2 / 3]])
 # Outward faces of a positively oriented tet (a, b, c, d), as in monolithic_soft_ball._validate_volume.
@@ -61,7 +76,7 @@ def orient(a, b, c, d):
 
 
 def _edge_crosses(p, q, a, b, c):
-    """Edge pq strictly crosses the interior of triangle abc (rows)."""
+    """Edge pq strictly crosses the interior of triangle abc (rows), by FP64 signed volumes (not exact predicates)."""
     sp, sq = orient(a, b, c, p), orient(a, b, c, q)
     crossing = sp * sq < 0
     s1, s2, s3 = orient(p, q, a, b), orient(p, q, b, c), orient(p, q, c, a)
@@ -222,9 +237,11 @@ def strict_intersections(body_a, body_b, x):
 def surface_signed_distance(points, tri_points, reach):
     """Signed distance of points to a closed outward triangle surface (negative inside, by winding number).
 
-    Distances are exact against the triangles whose boxes, inflated by ``reach``, overlap the points' box.
-    Returns (d, nearest triangle, barycentrics, inside, deep); a point whose nearest candidate lies beyond
-    ``reach`` keeps that distance, then only an upper bound of the true one (flagged deep when inside).
+    Distances are computed against the triangles whose boxes, inflated by ``reach``, overlap the points'
+    box; every other triangle is farther than ``reach`` from every point. Returns (d, nearest triangle,
+    barycentrics, inside, deep). A point whose nearest candidate lies beyond ``reach`` keeps that candidate
+    distance, which is then an UPPER bound of its true distance; for an inside (deep) point the resulting
+    depth and intrusion are upper bounds as well.
     """
     points = np.asarray(points, dtype=float)
     lo, hi = tri_points.min(axis=1), tri_points.max(axis=1)
@@ -382,7 +399,7 @@ def load_run(directory):
                 parts[key].append(data[key])
     frames = {key: np.concatenate(value) for key, value in parts.items()}
     frames["step"] = frames["step"].astype(np.int64)
-    for key in ("x", "v", "contact_particle_force", "tet_contact_particle_force", "body_q"):
+    for key in ("x", "v", "contact_particle_force", "tet_contact_particle_force", "body_q", "body_qd"):
         if key in frames:
             frames[key] = frames[key].astype(float)
     if frames["step"][0] != 0 or np.any(np.diff(frames["step"]) != 1):
@@ -469,6 +486,112 @@ def shape_penalty(samples, weights, frame_body_q, topology, recipe):
     return energy, deepest
 
 
+def plate_energy(recipe, frames, dt):
+    """Kinetic energy [J] and PD spring energy [J] of the E2 plates per frame, from the recipe and body states.
+
+    Each plate is a prismatic link driven by implicit PD toward the recipe target; with a stationary
+    target (the free phase) the PD is a passive spring-damper to a fixed anchor, so balls + plates +
+    spring energy cannot increase. The prismatic joint keeps the angular velocity zero, so the kinetic
+    energy is m |body_qd|^2 / 2 over all six components.
+    """
+    from .tet_contact_scenes import plate_inward  # noqa: PLC0415
+
+    spec = recipe["plates"]
+    axis = np.asarray(spec["axis"], dtype=float)
+    centers = np.asarray(spec["centers_m"], dtype=float)
+    mass, ke = float(spec["mass_kg"]), float(spec["pd"]["ke"])
+    signs = np.where(centers @ axis > 0, -1.0, 1.0)
+    kinetic, spring = np.zeros(len(frames["step"])), np.zeros(len(frames["step"]))
+    for k, step in enumerate(frames["step"]):
+        u, _ = plate_inward(recipe, float(step) * dt)
+        for body, (center, sign) in enumerate(zip(centers, signs, strict=True)):
+            q = float((frames["body_q"][k][body][:3] - center) @ axis)
+            kinetic[k] += 0.5 * mass * float(np.sum(np.asarray(frames["body_qd"][k][body], dtype=float) ** 2))
+            spring[k] += 0.5 * ke * (q - sign * u) ** 2
+    return kinetic, spring
+
+
+def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=None):
+    """Largest normal approach [m] of src samples toward dst between two frames, and the near samples now.
+
+    Samples within ``reach`` of dst's surface in either frame are compared; the approach is the decrease
+    of their signed distance (positive = moving toward or into dst), so a sample that tunnels from just
+    outside to deep inside within one step is caught. Deep samples carry upper-bound depths.
+    """
+    if near_now is None:
+        ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach)
+        near_now = ids_now[np.abs(d_now) <= reach]
+    union = np.union1d(near_now, previous_ids).astype(np.int64)
+    if not len(union):
+        return 0.0, near_now
+    a, *_ = surface_signed_distance(src.samples(x_prev)[union], dst.tri_points(x_prev), reach)
+    b, *_ = surface_signed_distance(src.samples(x_now)[union], dst.tri_points(x_now), reach)
+    return float(max(0.0, np.max(a - b))), near_now
+
+
+def acceptance_configuration(arguments):
+    """Whether a run used the PRD acceptance configuration: FP32, CUDA, production graph."""
+    return (
+        arguments.get("precision") == "fp32"
+        and str(arguments.get("device", "")).startswith("cuda")
+        and bool(arguments.get("graph"))
+    )
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
+    """Identity conditions a PASS needs, in P9c ladder order; returns (first failed label or None, details)."""
+    frozen_method = FROZEN_METHOD if frozen_method is None else Path(frozen_method)
+    fixtures = FIXTURES if fixtures is None else Path(fixtures)
+    arguments = manifest["arguments"]
+    method_on = arguments.get("tet_contact") == "method"
+    recipe = manifest.get("recipe") or {}
+    recipe_file = fixtures / CANONICAL_RECIPES[scene]
+    recipe_canonical = (
+        recipe_file.is_file()
+        and manifest.get("recipe_sha256") == _sha256(recipe_file)
+        and recipe == json.loads(recipe_file.read_text())
+    )
+    method = manifest.get("method")
+    method_canonical = (
+        method_on
+        and frozen_method.is_file()
+        and manifest.get("method_sha256") == _sha256(frozen_method)
+        and method == json.loads(frozen_method.read_text())
+    )
+    eps_consistent = method is None or float(method["tet_contact"]["thickness"]) == float(gates["eps_m"])
+    source_clean = (
+        manifest.get("git_status") == ""
+        and not manifest.get("untracked_files_sha256")
+        and manifest.get("source_files_changed_during_run") == []
+    )
+    details = {
+        "gates_frozen": gates.get("status") == "frozen",
+        "recipe_frozen": recipe.get("status") == "frozen",
+        "recipe_canonical": bool(recipe_canonical),
+        "recipe_canonical_file": str(recipe_file),
+        "method_on_or_ungated": method_on or scene not in GATED_SCENES,
+        "method_canonical_or_off": bool(method_canonical) or not method_on,
+        "method_canonical_file": str(frozen_method),
+        "eps_consistent": bool(eps_consistent),
+        "source_clean": bool(source_clean),
+    }
+    ladder = (
+        ("gates_frozen", "PASS_ON_DRAFT_GATES"),
+        ("recipe_frozen", "NOT_FROZEN_RECIPE"),
+        ("recipe_canonical", "NON_CANONICAL_RECIPE"),
+        ("method_on_or_ungated", "METHOD_OFF"),
+        ("method_canonical_or_off", "NOT_FROZEN_METHOD"),
+        ("eps_consistent", "EPS_MISMATCH"),
+        ("source_clean", "DIRTY_SOURCE"),
+    )
+    failed = next((label for key, label in ladder if not details[key]), None)
+    return failed, details
+
+
 def evaluate(run, gates):
     """Compute every criterion of ``gates`` on a loaded run; returns (criteria, per-frame series)."""
     manifest, summary = run.manifest, run.summary
@@ -487,9 +610,11 @@ def evaluate(run, gates):
         "evaluator": evaluator_identity(),
         "recipe_sha256": manifest.get("recipe_sha256"),
         "recipe_status": recipe.get("status"),
-        "source_clean": manifest.get("git_status") == ""
-        and not manifest.get("untracked_files_sha256")
-        and manifest.get("source_files_changed_during_run") == [],
+        "method_sha256": manifest.get("method_sha256"),
+        "acceptance_configuration": acceptance_configuration(manifest["arguments"]),
+        "verdict_scope": "acceptance (FP32 CUDA production graph)"
+        if acceptance_configuration(manifest["arguments"])
+        else "diagnostic: not the PRD acceptance configuration (FP32 CUDA production graph)",
     }
     if run.frames is None:
         base.update(
@@ -522,9 +647,17 @@ def evaluate(run, gates):
     tet_body = np.zeros(len(energy_model.tets), dtype=np.int64)
     for body in bodies:
         tet_body[int(topo["tet_ranges"][body.index][0]) : int(topo["tet_ranges"][body.index][1])] = body.index
-    method_config = (manifest.get("method") or {}).get("tet_contact") or {}
+    method = manifest.get("method") or {}
+    method_config = method.get("tet_contact") or {}
     tet_k = float(method_config.get("normal_stiffness", 0.0)) if method_on else 0.0
-    tet_smoothing = float(method_config.get("normal_smoothing", 0.0))
+    # The tet-tet penalty law (its smoothing width) is fixed by P9e PR3a; until a method file states it
+    # (tet_contact.normal_smoothing or judge_penalty_law.normal_smoothing), the tet-tet energy is not available.
+    tet_smoothing = method_config.get(
+        "normal_smoothing", (method.get("judge_penalty_law") or {}).get("normal_smoothing")
+    )
+    tet_law_bound = not method_on or isinstance(tet_smoothing, (int, float))
+    tet_smoothing = float(tet_smoothing) if isinstance(tet_smoothing, (int, float)) else 0.0
+    previous_near = {}
     weights_all = np.concatenate([b.sample_weight for b in bodies])
     for k in range(count):
         x, v = frames["x"][k], frames["v"][k]
@@ -547,30 +680,32 @@ def evaluate(run, gates):
                 intersection_first.append(
                     {"step": int(frames["step"][k]), "bodies": [i, j], "triangles": [int(ia[0]), int(ib[0])]}
                 )
+            near_now = {}
             for src, dst in ((a, b), (b, a)):
-                ids, d, tri, bary, inside, deep = sample_distances(src, dst, x, reach)
+                ids, d, _, _, inside, deep = sample_distances(src, dst, x, reach)
+                near_now[(src.index, dst.index)] = ids[np.abs(d) <= reach]
                 if not len(ids):
                     continue
                 intrusion_peak[k] = max(intrusion_peak[k], float(np.max(np.maximum(0.0, eps - d))))
                 inside_samples[k] += int(inside.sum())
                 deep_samples[k] += int(deep.sum())
                 min_signed[k] = min(min_signed[k], float(d.min()))
-                if tet_k > 0:
+                if tet_k > 0 and tet_law_bound:
                     tet_energy[k] += float(
                         np.sum(0.5 * src.sample_weight[ids] * penalty(d - eps, tet_k, tet_smoothing))
                     )
-                keep = np.abs(d) <= reach
+            for src, dst in ((a, b), (b, a)):
+                key = (src.index, dst.index)
                 if k > 0:
-                    # Relative displacement of each near sample and its closest point since the previous frame.
-                    xp = frames["x"][k - 1]
-                    s_now = src.samples(x)[ids[keep]]
-                    s_prev = src.samples(xp)[ids[keep]]
-                    c_now = np.einsum("si,sij->sj", bary[keep], dst.tri_points(x)[tri[keep]])
-                    c_prev = np.einsum("si,sij->sj", bary[keep], dst.tri_points(xp)[tri[keep]])
-                    if keep.any():
-                        rel = (s_now - s_prev) - (c_now - c_prev)
-                        approach[k] = max(approach[k], float(np.linalg.norm(rel, axis=1).max()))
-    total = kinetic + potential + elastic + shape_energy + tet_energy
+                    previous = previous_near.get(key, np.empty(0, dtype=np.int64))
+                    value, _ = relative_approach(
+                        src, dst, frames["x"][k - 1], x, reach, previous, near_now=near_now[key]
+                    )
+                    approach[k] = max(approach[k], value)
+                previous_near[key] = near_now[key]
+    plates = recipe.get("kind") == "plates"
+    plate_kinetic, plate_spring = plate_energy(recipe, frames, dt) if plates else (np.zeros(count), np.zeros(count))
+    total = kinetic + potential + elastic + shape_energy + tet_energy + plate_kinetic + plate_spring
 
     # ---- gates and gate-shaped results -------------------------------------------------
     counts = summary["publication_counts"]
@@ -596,7 +731,8 @@ def evaluate(run, gates):
             "value": float(intrusion_peak.max()),
             "limit": limit,
             "pass": bool(intrusion_peak.max() <= limit),
-            "lower_bound": bool(deep_samples.any()),
+            # Deep samples (inside, nearest candidate beyond eps + padding) have upper-bound depths.
+            "upper_bound": bool(deep_samples.any()),
         }
     results["min_det_f"] = {
         "value": float(min_det_f.min()),
@@ -662,6 +798,12 @@ def evaluate(run, gates):
     # Energy in undriven phases.
     energy_phases = gates["energy"]["phases"].get(scene, [])
     energy_report = {}
+    if not tet_law_bound:
+        available["energy_nonincrease"] = not_available(
+            "tet contact on, but the method file states no tet-tet penalty smoothing (normal_smoothing); the "
+            "judge must use the law P9e PR3a implements and does not assume a default"
+        )
+        energy_phases = []
     for name in energy_phases:
         first, last = phases[name]
         window = np.flatnonzero((steps >= first - 1) & (steps <= last))
@@ -698,34 +840,36 @@ def evaluate(run, gates):
         }
 
     # ---- verdict -----------------------------------------------------------------------
-    gated = scene in ("E1", "E2", "E3")
     passed = all(r["pass"] for r in results.values())
     missing = [name for name, entry in available.items() if entry.get("status") == "NOT_AVAILABLE"]
+    failed_condition, conditions = qualification(scene, gates, manifest)
+    base["qualification"] = conditions
+    base["source_clean"] = conditions["source_clean"]
     if not complete:
         verdict = "PARTIAL" if summary["status"] == "PARTIAL" else "FAIL"
     elif not passed:
         verdict = "FAIL"
     elif missing:
         verdict = "INCOMPLETE_CRITERIA"
-    elif gates.get("status") != "frozen":
-        verdict = "PASS_ON_DRAFT_GATES"
-    elif recipe.get("status") != "frozen":
-        verdict = "NOT_FROZEN_RECIPE"
-    elif gated and not method_on:
-        verdict = "METHOD_OFF"
-    elif not base["source_clean"]:
-        verdict = "DIRTY_SOURCE"
     else:
-        verdict = "PASS"
+        verdict = failed_condition or "PASS"
     stopped = summary.get("stopped_steps", [])
     rows = [r for r in run.steps if "nonlinear_iterations" in r]
     published_rows = [r for r in rows if r.get("publication_status") != "HARD_FAILURE"]
     times = np.asarray([r["step_seconds"] for r in published_rows]) if published_rows else np.zeros(0)
-    initial_centroids = [frames["x"][0][b.particles].mean(axis=0) for b in bodies]
-    slip = [
-        float(np.max(np.linalg.norm(frames["x"][:, b.particles].mean(axis=1)[:, :2] - c[:2], axis=1)))
-        for b, c in zip(bodies, initial_centroids, strict=True)
-    ]
+    # Lateral slip: centroid displacement perpendicular to gravity, or to the plate axis without gravity (E2).
+    if np.linalg.norm(gravity) > 0:
+        normal, slip_definition = gravity / np.linalg.norm(gravity), "perpendicular to gravity"
+    elif plates:
+        normal, slip_definition = np.asarray(recipe["plates"]["axis"], dtype=float), "perpendicular to the plate axis"
+    else:
+        normal, slip_definition = None, "full centroid displacement (no gravity, no plates)"
+    slip = []
+    for b in bodies:
+        shift = frames["x"][:, b.particles].mean(axis=1) - frames["x"][0][b.particles].mean(axis=0)
+        if normal is not None:
+            shift = shift - np.outer(shift @ normal, normal)
+        slip.append(float(np.max(np.linalg.norm(shift, axis=1))))
     diagnostics = {
         "eps_m": eps,
         "padding_m": padding,
@@ -738,7 +882,8 @@ def evaluate(run, gates):
         "intrusion_peak_step": int(steps[int(np.argmax(intrusion_peak))]) if multi else None,
         "intrusion_deep_samples_max": int(deep_samples.max()),
         "intrusion_scope": "samples within eps + padding of the other body's bounding box; deep samples (inside, "
-        "nearest triangle beyond eps + padding) make the peak a lower bound",
+        "nearest candidate triangle beyond eps + padding) carry upper-bound depths, so the peak is then an upper "
+        "bound",
         "min_signed_distance_m": float(min_signed.min()) if np.isfinite(min_signed).any() else None,
         "inside_samples_max": int(inside_samples.max()),
         "inside_samples_frames": int(np.count_nonzero(inside_samples)),
@@ -747,13 +892,17 @@ def evaluate(run, gates):
         "strict_intersection_first": intersection_first,
         "min_det_f_per_body": body_min_det_f.min(axis=0).tolist(),
         "relative_approach_max_m": float(approach.max()),
+        "relative_approach_definition": "largest decrease of a sample's signed distance to another body between "
+        "consecutive frames, over samples within eps + padding of it in either frame (normal approach)",
         "relative_approach_step": int(steps[int(np.argmax(approach))]),
         "shape_penetration_max_m": float(shape_depth.max()) if np.isfinite(shape_depth).any() else None,
         "lateral_slip_max_m": slip,
+        "lateral_slip_definition": slip_definition,
         "pcg_iterations_total": int(sum(r["linear_iterations"] for r in rows)),
         "pcg_iterations_per_step_max": int(max((r["linear_iterations"] for r in rows), default=0)),
         "newton_iterations_total": int(sum(r["nonlinear_iterations"] for r in rows)),
         "non_positive_curvature_count": int(sum(r.get("non_positive_curvature", 0) for r in rows)),
+        "near_zero_curvature_count": int(sum(r.get("near_zero_curvature", 0) for r in rows)),
         "regularization_retries_total": int(sum(r["regularization_retries"] for r in rows)),
         "contact_keys_max": max((r.get("contact_keys") or 0 for r in rows), default=None),
         "triplet_count_max": max((r["triplet_count"] for r in rows), default=None),
@@ -772,11 +921,18 @@ def evaluate(run, gates):
         + ", FP64) + tet-shape penalty (P1Q3 samples, no orientation weight, contact_stiffness and normal_smoothing "
         "of the recipe)"
         + (
-            " + tet-tet penalty (PRD decision 4: 0.5 weight per direction, g = d - eps)"
-            if tet_k > 0
+            f" + tet-tet penalty (PRD decision 4: 0.5 weight per direction, g = d - eps, smoothing {tet_smoothing} m "
+            "from the method file; to be bound to the P9e PR3a law)"
+            if tet_k > 0 and tet_law_bound
+            else "; tet-tet penalty NOT_AVAILABLE (law not bound)"
+            if not tet_law_bound
             else "; tet-tet penalty is zero (tet contact off)"
         )
-        + ("; driven plates are external and excluded" if "plate_bodies" in topo else ""),
+        + (
+            " + plate kinetic energy + plate PD spring energy to the recipe target (passive with a stationary target)"
+            if plates
+            else ""
+        ),
         "energy_initial_J": float(total[0]),
         "energy_final_J": float(total[-1]),
         "frames": count,
@@ -797,6 +953,8 @@ def evaluate(run, gates):
         "elastic": elastic,
         "shape_penalty": shape_energy,
         "tet_penalty": tet_energy,
+        "plate_kinetic": plate_kinetic,
+        "plate_spring": plate_spring,
         "total_energy": total,
     }
     return base, series
@@ -831,7 +989,8 @@ def main(argv=None):
     write_json(output, criteria)
     if series:
         np.savez_compressed(output.with_name(output.stem + "-series.npz"), **series)
-    print(json.dumps({"verdict": criteria["verdict"], "gates": criteria["gates"]}, indent=1, default=str))
+    summary = {key: criteria.get(key) for key in ("verdict", "verdict_scope", "precision", "device", "use_cuda_graph")}
+    print(json.dumps({**summary, "gates": criteria["gates"]}, indent=1, default=str))
     return 0
 
 

@@ -6,5 +6,9 @@
     "normal_stiffness": 6000000.0,
     "thickness": 0.0005,
     "candidate_padding": 0.0005
+  },
+  "judge_penalty_law": {
+    "normal_smoothing": null,
+    "todo": "TODO(P9e PR3a): bind to the tet-tet penalty law the solver implements (smoothing width of _penalty64 for tet-tet contact) and state it here or as tet_contact.normal_smoothing; until then tet_contact_criteria reports the energy criterion of tet-contact runs as NOT_AVAILABLE instead of assuming a default."
   }
 }
