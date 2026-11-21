@@ -1,0 +1,538 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Offline judge, survey, recipes, receipts and bitwise tracing for multi-tet contact (P9e PR0)."""
+
+import copy
+import hashlib
+import itertools
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from newton.examples.softbody.monolithic_soft_ball import DENSITY, POISSON_RATIO, YOUNG_MODULUS
+from scripts.monolithic_reference import tet_bitwise_trace
+from scripts.monolithic_reference.tet_contact_criteria import (
+    Body,
+    TetEnergy,
+    boundary_triangles,
+    box_signed_distance,
+    closest_point_triangle,
+    elastic_energy_density,
+    evaluate,
+    load_run,
+    momentum_contact_force,
+    strict_intersections,
+    strict_tri_tri,
+    surface_signed_distance,
+    winding_number,
+)
+from scripts.monolithic_reference.tet_contact_scenes import (
+    build_model,
+    load_recipe,
+    plate_inward,
+    tet_contact_supported,
+    validate_recipe,
+)
+from scripts.monolithic_reference.tet_contact_survey import survey
+from scripts.monolithic_reference.tet_oracle import material as oracle_material
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "scripts/monolithic_reference/fixtures"
+RECIPES = {
+    "E1": FIXTURES / "tet_contact_e1_stack_v1.json",
+    "E2": FIXTURES / "tet_contact_e2_balls_v1.json",
+    "E3": FIXTURES / "tet_contact_e3_bin_v1.json",
+    "single": FIXTURES / "tet_contact_single_v1.json",
+}
+GATES = json.loads((FIXTURES / "tet_contact_gates_draft_v1.json").read_text())
+METHOD = FIXTURES / "tet_contact_method_draft_v1.json"
+MU = YOUNG_MODULUS / (2 * (1 + POISSON_RATIO))
+LAMBDA = YOUNG_MODULUS * POISSON_RATIO / ((1 + POISSON_RATIO) * (1 - 2 * POISSON_RATIO))
+
+
+def _asset(name):
+    with np.load(FIXTURES / name, allow_pickle=False) as data:
+        return data["vertices"].astype(float), data["tet_indices"].reshape(-1, 4).astype(np.int64)
+
+
+def _cube(edge=1.0):
+    """Unit (or scaled) cube of five tets, centred at the origin."""
+    v = np.array(list(itertools.product((0.0, 1.0), repeat=3))) - 0.5
+    tets = np.array([[0, 1, 2, 4], [1, 3, 2, 7], [1, 2, 4, 7], [1, 4, 5, 7], [2, 4, 7, 6]])
+    return v * edge, tets
+
+
+class TestTriangleIntersection(unittest.TestCase):
+    def tri(self, *points):
+        return np.asarray(points, dtype=float)[None]
+
+    def test_crossing_triangles_intersect(self):
+        """A triangle piercing another through its interior is a strict intersection."""
+        a = self.tri((0, 0, 0), (1, 0, 0), (0, 1, 0))
+        b = self.tri((0.2, 0.2, -0.5), (0.2, 0.2, 0.5), (0.6, 0.1, 0.5))
+        self.assertTrue(strict_tri_tri(a, b)[0])
+        self.assertTrue(strict_tri_tri(b, a)[0])
+
+    def test_separate_triangles(self):
+        a = self.tri((0, 0, 0), (1, 0, 0), (0, 1, 0))
+        b = self.tri((0.2, 0.2, 0.1), (0.8, 0.1, 0.1), (0.1, 0.8, 0.2))
+        self.assertFalse(strict_tri_tri(a, b)[0])
+        # Same plane offset by one FP64 step above: still apart.
+        c = a + np.array([0.0, 0.0, np.nextafter(0.0, 1.0)])
+        self.assertFalse(strict_tri_tri(a, c)[0])
+
+    def test_coplanar_and_shared_features_are_not_strict(self):
+        """Coplanar overlap, a shared edge, a shared vertex and a vertex touching the interior are contact only."""
+        a = self.tri((0, 0, 0), (1, 0, 0), (0, 1, 0))
+        cases = {
+            "coplanar overlap": self.tri((0.1, 0.1, 0), (0.9, 0.1, 0), (0.1, 0.9, 0)),
+            "shared edge": self.tri((0, 0, 0), (1, 0, 0), (0.3, 0.2, 0.7)),
+            "shared vertex": self.tri((0, 0, 0), (-1, 0.3, 0.2), (-0.2, -1, 0.5)),
+            "vertex on interior": self.tri((0.2, 0.2, 0), (0.5, 0.2, 1), (0.2, 0.5, 1)),
+        }
+        for name, b in cases.items():
+            with self.subTest(case=name):
+                self.assertFalse(strict_tri_tri(a, b)[0])
+
+    def test_edge_through_interior_counts_from_either_side(self):
+        """The crossing is found whichever triangle owns the piercing edge (asymmetric T configuration)."""
+        a = self.tri((0, 0, 0), (2, 0, 0), (0, 2, 0))
+        b = self.tri((0.5, 0.5, -1), (0.5, 0.5, 1), (5, 5, 0.3))
+        self.assertTrue(strict_tri_tri(a, b)[0])
+
+    def test_body_pairs(self):
+        """Two five-tet cubes: apart, face-touching and interpenetrating."""
+        v, tets = _cube()
+        rest = np.vstack([v, v])
+        tet_all = np.vstack([tets, tets + 8])
+        a = Body(0, (0, 8), (0, 5), tet_all, rest)
+        b = Body(1, (8, 16), (5, 10), tet_all, rest)
+        for shift, expected in ((1.5, False), (1.0, False), (0.7, True)):
+            with self.subTest(shift=shift):
+                x = np.vstack([v, v + np.array([shift, 0.1, 0.05])])
+                self.assertEqual(len(strict_intersections(a, b, x)[0]) > 0, expected)
+
+
+class TestSignedDistance(unittest.TestCase):
+    def test_closest_point_regions(self):
+        """Face, edge and vertex regions of the closest-point query against analytic answers."""
+        a, b, c = np.array([0.0, 0, 0]), np.array([1.0, 0, 0]), np.array([0.0, 1, 0])
+        cases = {
+            (0.2, 0.2, 0.5): (0.2, 0.2, 0.0),
+            (-1.0, -1.0, 0.0): (0.0, 0.0, 0.0),
+            (2.0, -0.5, 0.0): (1.0, 0.0, 0.0),
+            (0.5, -1.0, 0.3): (0.5, 0.0, 0.0),
+            (1.0, 1.0, 0.0): (0.5, 0.5, 0.0),
+            (-0.5, 0.5, 0.0): (0.0, 0.5, 0.0),
+            (-0.2, 3.0, 0.0): (0.0, 1.0, 0.0),
+        }
+        for point, expected in cases.items():
+            q, bary = closest_point_triangle(np.array(point), a, b, c)
+            np.testing.assert_allclose(q, expected, atol=1e-15)
+            np.testing.assert_allclose(bary.sum(), 1.0, atol=1e-15)
+
+    def test_cube_matches_box_distance(self):
+        """The 40 mm cube asset surface is the box itself: signed distances match the analytic box SDF."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        tris = v[boundary_triangles(tets, v)]
+        rng = np.random.default_rng(3)
+        points = rng.uniform(-0.024, 0.024, size=(400, 3))
+        # The analytic box of the asset's own (float32) corner coordinates.
+        lo, hi = v.min(axis=0), v.max(axis=0)
+        exact = box_signed_distance(points, (lo + hi) / 2, np.eye(3), (hi - lo) / 2)
+        d, _, _, inside, _ = surface_signed_distance(points, tris, reach=0.05)
+        np.testing.assert_allclose(d, exact, rtol=0, atol=1e-15)
+        np.testing.assert_array_equal(inside, exact < 0)
+        self.assertGreater(np.count_nonzero(inside), 50)
+        self.assertGreater(np.count_nonzero(~inside), 50)
+
+    def test_ball_matches_sphere_within_facet_bound(self):
+        """Signed distances to the ball asset match |p| - R within the facet sagitta of the tessellation."""
+        v, tets = _asset("soft_ball/ball_r3.npz")
+        tris = v[boundary_triangles(tets, v)]
+        radius = 0.020
+        # Hausdorff bound between the inscribed polyhedron and the sphere: deepest facet below the sphere.
+        centroid_q, _ = closest_point_triangle(np.zeros((len(tris), 3)), tris[:, 0], tris[:, 1], tris[:, 2])
+        bound = float(np.max(radius - np.linalg.norm(centroid_q, axis=1)))
+        self.assertLess(bound, 0.05 * radius)
+        rng = np.random.default_rng(5)
+        directions = rng.normal(size=(300, 3))
+        directions /= np.linalg.norm(directions, axis=1)[:, None]
+        radii = np.concatenate(
+            [rng.uniform(0.3 * radius, radius - 2 * bound, 150), rng.uniform(radius + bound, 0.03, 150)]
+        )
+        points = directions * radii[:, None]
+        d, _, _, inside, _ = surface_signed_distance(points, tris, reach=0.03)
+        # Asset coordinates are float32: allow their rounding (about 1e-9 m) on top of the facet bound.
+        np.testing.assert_array_less(np.abs(d - (radii - radius)), bound + 1e-8)
+        np.testing.assert_array_equal(inside, radii < radius)
+
+    def test_winding_number(self):
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        tris = v[boundary_triangles(tets, v)]
+        w = winding_number(np.array([[0, 0, 0], [0.019, -0.019, 0.01], [0.03, 0, 0], [0, 0, -0.05]]), tris)
+        np.testing.assert_allclose(w, [1, 1, 0, 0], atol=1e-12)
+
+    def test_boundary_and_samples(self):
+        """Outward boundary of the cube asset: 192 triangles, area 6 x 0.04^2, P1Q3 weights sum to the area."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        body = Body(0, (0, len(v)), (0, len(tets)), tets, v)
+        self.assertEqual(len(body.triangles), 192)
+        half = v.max(axis=0)  # float32 asset coordinates: 0.02 to within 1e-9
+        np.testing.assert_allclose(
+            body.sample_weight.sum(), 8 * (half[0] * half[1] + half[1] * half[2] + half[0] * half[2]), rtol=1e-12
+        )
+        tri = v[body.triangles]
+        normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        self.assertTrue(np.all(np.einsum("ij,ij->i", normals, tri.mean(axis=1)) > 0))
+        samples = body.samples(v)
+        np.testing.assert_allclose(samples[0], (2 / 3) * tri[0, 0] + (1 / 6) * (tri[0, 1] + tri[0, 2]), atol=1e-15)
+
+
+class TestEnergyAndForce(unittest.TestCase):
+    def test_elastic_density_matches_tet_oracle(self):
+        rng = np.random.default_rng(11)
+        f = np.eye(3) + 0.2 * rng.normal(size=(20, 3, 3))
+        f = f[np.linalg.det(f) > 0.2]
+        for model, smith in (("smith_log_stabilized", True), ("kim_stable_no_log", False)):
+            ours = elastic_energy_density(f, MU, LAMBDA, model)
+            reference = [oracle_material(g, MU, LAMBDA, smith)[0] for g in f]
+            np.testing.assert_allclose(ours, reference, rtol=1e-13, atol=1e-12)
+            self.assertAlmostEqual(float(elastic_energy_density(np.eye(3)[None], MU, LAMBDA, model)[0]), 0.0, places=12)
+
+    def test_consistent_kinetic_energy_matches_assembled_mass(self):
+        v, tets = _cube(0.04)
+        topology = _topology([v], [tets], density=DENSITY)
+        energy = TetEnergy(topology, "smith_log_stabilized", "consistent")
+        rng = np.random.default_rng(2)
+        vel = rng.normal(size=v.shape)
+        mass = np.zeros((len(v), len(v)))
+        for ids, volume in zip(tets, energy.volume, strict=True):
+            mass[np.ix_(ids, ids)] += DENSITY * volume / 20 * (np.ones((4, 4)) + np.eye(4))
+        expected = 0.5 * np.einsum("ia,ij,ja->", vel, mass, vel)
+        self.assertAlmostEqual(energy.kinetic(vel), expected, delta=1e-14 * abs(expected))
+        # Row sums equal the lumped masses, so momentum is the same with either mass.
+        np.testing.assert_allclose(mass.sum(axis=1), topology["particle_mass"], rtol=1e-13)
+
+    def test_momentum_contact_force(self):
+        mass = np.array([1.0, 2.0])
+        g = np.array([0.0, 0.0, -10.0])
+        rest = np.zeros((2, 3))
+        np.testing.assert_allclose(momentum_contact_force(mass, rest, rest, 0.01, g), [0, 0, 30.0])
+        falling = rest + np.array([0.0, 0.0, -0.1])
+        np.testing.assert_allclose(momentum_contact_force(mass, rest, falling, 0.01, g), [0, 0, 0.0], atol=1e-12)
+
+    def test_stack_judge_positive_and_negative(self):
+        """Synthetic resting stacks: balanced, without load path, overlapping and energy-gaining records."""
+        with tempfile.TemporaryDirectory() as directory:
+            good = _write_stack(Path(directory) / "good", gap=0.0003)
+            criteria, _ = evaluate(load_run(good), GATES)
+            gates = criteria["gates"]
+            self.assertAlmostEqual(gates["force_balance_ratio"]["value"], 1.0, places=9)
+            self.assertTrue(gates["force_balance_ratio"]["pass"])
+            self.assertEqual(gates["strict_intersection_max_pairs_per_frame"]["value"], 0)
+            # Float32 asset coordinates: the 0.3 mm gap holds to about 1e-9 m.
+            self.assertAlmostEqual(gates["envelope_intrusion_peak_m"]["value"], 0.0002, delta=1e-8)
+            self.assertTrue(gates["envelope_intrusion_peak_m"]["pass"])
+            self.assertTrue(gates["energy_nonincrease"]["pass"])
+            self.assertEqual(criteria["verdict"], "PASS_ON_DRAFT_GATES")
+            no_load = _write_stack(Path(directory) / "no-load", gap=0.0003, ground_carries="bottom")
+            gates = evaluate(load_run(no_load), GATES)[0]["gates"]
+            self.assertAlmostEqual(gates["force_balance_ratio"]["value"], 0.0, places=9)
+            self.assertFalse(gates["force_balance_ratio"]["pass"])
+            # Offset sideways: exactly aligned overlapping cubes cross only through coplanar faces and edges,
+            # which the strict test does not count (the intrusion criterion still sees them).
+            aligned = _write_stack(Path(directory) / "aligned", gap=-0.002)
+            criteria = evaluate(load_run(aligned), GATES)[0]
+            self.assertEqual(criteria["gates"]["strict_intersection_max_pairs_per_frame"]["value"], 0)
+            self.assertFalse(criteria["gates"]["envelope_intrusion_peak_m"]["pass"])
+            deep = _write_stack(Path(directory) / "deep", gap=-0.002, shift=(0.003, 0.002))
+            criteria = evaluate(load_run(deep), GATES)[0]
+            self.assertGreater(criteria["gates"]["strict_intersection_max_pairs_per_frame"]["value"], 0)
+            self.assertAlmostEqual(criteria["gates"]["envelope_intrusion_peak_m"]["value"], 0.0025, delta=1e-8)
+            self.assertGreater(criteria["diagnostics"]["inside_samples_max"], 0)
+            self.assertEqual(criteria["verdict"], "FAIL")
+            hot = _write_stack(Path(directory) / "hot", gap=0.0003, kick=0.1)
+            gates = evaluate(load_run(hot), GATES)[0]["gates"]
+            self.assertFalse(gates["energy_nonincrease"]["pass"])
+
+    def test_force_balance_unavailable_without_split_field(self):
+        """With tet contact on, the published contact force cannot be split before the solver publishes it."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = _write_stack(Path(directory) / "on", gap=0.0003, tet_contact="method")
+            criteria = evaluate(load_run(run), GATES)[0]
+            self.assertNotIn("force_balance_ratio", criteria["gates"])
+            self.assertEqual(criteria["diagnostics"]["force_balance"]["status"], "NOT_AVAILABLE")
+            self.assertEqual(criteria["verdict"], "INCOMPLETE_CRITERIA")
+
+
+def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.0002):
+    rest = np.vstack(vertex_sets)
+    ranges, tet_ranges, tets, start, tet_start = [], [], [], 0, 0
+    for v, t in zip(vertex_sets, tet_sets, strict=True):
+        ranges.append((start, start + len(v)))
+        tet_ranges.append((tet_start, tet_start + len(t)))
+        tets.append(t + start)
+        start, tet_start = start + len(v), tet_start + len(t)
+    tets = np.vstack(tets)
+    volume = np.abs(np.linalg.det(np.stack([rest[tets[:, k]] - rest[tets[:, 0]] for k in (1, 2, 3)], axis=-1))) / 6
+    mass = np.zeros(len(rest))
+    np.add.at(mass, tets.ravel(), np.repeat(density * volume / 4, 4))
+    return {
+        "particle_ranges": np.asarray(ranges),
+        "tet_ranges": np.asarray(tet_ranges),
+        "rest_positions": rest,
+        "tet_indices": tets,
+        "tet_mu": np.full(len(tets), MU),
+        "tet_lambda": np.full(len(tets), LAMBDA),
+        "particle_mass": mass,
+        "density": np.array([density]),
+        "gravity": np.array([0.0, 0.0, -9.81]),
+        "dt": np.array([0.001]),
+        "ground_height": np.array([ground]),
+        "particle_radius": np.array([radius]),
+        "shape_margin": np.array([0.0]),
+        "wall_centers": np.zeros((0, 3)),
+        "wall_half_extents": np.zeros((0, 3)),
+    }
+
+
+def _write_stack(directory, *, gap, ground_carries="all", kick=0.0, tet_contact="off", shift=(0.0, 0.0)):
+    """A record of three resting cube_r1 blocks (E1 roles) over four published steps."""
+    v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+    radius = 0.0002
+    z0 = 0.02 + radius
+    offsets = [np.array([*(shift if k == 1 else (0.0, 0.0)), z0 + k * (0.04 + gap)]) for k in range(3)]
+    bodies = [v + offset for offset in offsets]
+    topology = _topology(bodies, [tets] * 3, radius=radius)
+    # The rest geometry is each block's own asset shape; only the placement differs.
+    x = np.vstack(bodies)
+    mass = topology["particle_mass"]
+    force = np.zeros_like(x)
+    bottom = np.flatnonzero(np.isclose(x[:125, 2], radius))
+    carried = mass.sum() if ground_carries == "all" else mass[:125].sum()
+    force[bottom, 2] = carried * 9.81 / len(bottom)
+    recipe = load_recipe(RECIPES["E1"])
+    recipe["phases"] = [{"name": "settle", "steps": 1, "driven": False}, {"name": "rest", "steps": 3, "driven": False}]
+    recipe["bodies"] = [{"asset": "cube_r1", "position_m": [0, 0, z0 + k * (0.04 + gap)]} for k in range(3)]
+    directory.mkdir(parents=True)
+    frames = {"step": [], "x": [], "v": [], "contact_particle_force": []}
+    for step in range(5):
+        velocity = np.zeros_like(x)
+        if kick and step == 3:
+            velocity[250:] = [kick, 0, 0]
+        for key, value in (("step", step), ("x", x), ("v", velocity), ("contact_particle_force", force)):
+            frames[key].append(np.asarray(value))
+    np.savez(directory / "initial.npz", **{k: v[0] for k, v in frames.items()})
+    np.savez(directory / "frames-0000.npz", **{k: np.stack(v[1:]) for k, v in frames.items()})
+    np.savez(directory / "topology.npz", **topology)
+    method = json.loads(METHOD.read_text()) if tet_contact == "method" else None
+    manifest = {
+        "recipe": recipe,
+        "arguments": {"scene": "E1", "precision": "fp64", "device": "cpu", "graph": False, "tet_contact": tet_contact},
+        "source_sha": "synthetic",
+        "git_status": "",
+        "recipe_sha256": None,
+        "method": method,
+        "untracked_files_sha256": {},
+        "source_files_changed_during_run": [],
+    }
+    summary = {
+        "status": "COMPLETE",
+        "publication_counts": {"CONVERGED": 4, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 0},
+        "stopped_steps": [],
+        "chunks": ["frames-0000.npz"],
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    (directory / "summary.json").write_text(json.dumps(summary))
+    row = {
+        "nonlinear_iterations": 2,
+        "linear_iterations": 10,
+        "regularization_retries": 0,
+        "triplet_count": 0,
+        "step_seconds": 0.1,
+        "graph_captures": 0,
+        "publication_status": "CONVERGED",
+    }
+    (directory / "steps.jsonl").write_text("".join(json.dumps(row) + "\n" for _ in range(4)))
+    return directory
+
+
+class TestRecipes(unittest.TestCase):
+    def test_fixtures_validate_and_build(self):
+        """All draft recipes validate; models place each asset separately and start apart."""
+        expected = {"E1": (3, 1029), "E2": (2, 686), "E3": (8, 1000)}
+        for scene, (bodies, particles) in expected.items():
+            with self.subTest(scene=scene):
+                recipe = load_recipe(RECIPES[scene])
+                self.assertEqual(recipe["status"], "draft")
+                self.assertEqual(sum(p["steps"] for p in recipe["phases"]), {"E1": 2000, "E2": 2300, "E3": 2500}[scene])
+                model, info = build_model(recipe, scene)
+                self.assertEqual(len(info["particle_ranges"]), bodies)
+                self.assertEqual(model.particle_count, particles)
+                self.assertGreaterEqual(min(info["initial_gaps_m"].values()), 0.0)
+        single = load_recipe(RECIPES["single"])
+        for scene in ("single-cube", "single-ball"):
+            model, info = build_model(single, scene)
+            self.assertEqual(len(info["particle_ranges"]), 1)
+
+    def test_missing_unknown_and_invalid_fields_are_named(self):
+        base = load_recipe(RECIPES["E2"])
+        cases = [
+            (lambda r: r.pop("dt_s"), "lacks field dt_s"),
+            (lambda r: r["solver"].pop("contact_stiffness"), "lacks field solver.contact_stiffness"),
+            (lambda r: r["plates"]["pd"].pop("ke"), "lacks field plates.pd.ke"),
+            (lambda r: r["phases"][1].pop("plate_inward_end_m"), r"lacks field phases\[1\].plate_inward_end_m"),
+            (lambda r: r.update(extra=1), "unknown field extra"),
+            (lambda r: r["solver"].update(contact_model="C-IE"), "unknown field solver.contact_model"),
+            (lambda r: r["phases"][0].update(steps=300.0), r"phases\[0\].steps must be an integer"),
+            (lambda r: r["phases"][0].update(steps="300"), r"phases\[0\].steps must be an integer"),
+            (lambda r: r["phases"][0].update(steps=True), r"phases\[0\].steps must be an integer"),
+            (
+                lambda r: r["solver"].update(newton_max_iterations=2.5),
+                "solver.newton_max_iterations must be an integer",
+            ),
+            (lambda r: r.update(dt_s=-1), "dt_s must be a finite positive number"),
+            (lambda r: r["bodies"][0].update(asset="cube_r9"), r"bodies\[0\].asset must be one of"),
+        ]
+        for mutate, message in cases:
+            with self.subTest(message=message):
+                recipe = copy.deepcopy(base)
+                mutate(recipe)
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_recipe(recipe)
+
+    def test_overlapping_start_is_rejected(self):
+        recipe = load_recipe(RECIPES["E1"])
+        recipe["bodies"][1]["position_m"][2] = recipe["bodies"][0]["position_m"][2] + 0.0402
+        with self.assertRaisesRegex(ValueError, "bodies 0 and 1 start"):
+            build_model(recipe, "E1")
+
+    def test_plate_profile(self):
+        """E2 plates follow the recipe's phase end displacements with C2 ramps and zero end velocity."""
+        recipe = load_recipe(RECIPES["E2"])
+        ends, t = [], 0.0
+        for phase in recipe["phases"]:
+            t += phase["steps"] * recipe["dt_s"]
+            u, du = plate_inward(recipe, t)
+            ends.append(u)
+            self.assertAlmostEqual(du, 0.0, places=12)
+        self.assertEqual(ends, [p["plate_inward_end_m"] for p in recipe["phases"]])
+
+    def test_survey_counts(self):
+        """Packed E1: two 72-triangle interfaces, three samples each, both directions."""
+        report = survey(load_recipe(RECIPES["E1"]), json.loads(METHOD.read_text()))
+        self.assertEqual(report["samples_total"], 3 * 432 * 3)
+        self.assertEqual(report["states"]["initial"]["contacts"], 0)
+        packed = report["states"]["packed"]
+        self.assertEqual(packed["contacts"], 2 * 72 * 3 * 2)
+        self.assertEqual(packed["pre_compressed_samples"], 2 * 72 * 3 * 2)
+        self.assertEqual(packed["inside_samples"], 0)
+        self.assertEqual(packed["strict_intersections"], 0)
+
+
+class TestRunnerReceipt(unittest.TestCase):
+    def test_receipt_binds_sha_and_inputs(self):
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            code = run_main(
+                [
+                    "single-cube",
+                    "--recipe",
+                    str(RECIPES["single"]),
+                    "--method",
+                    str(METHOD),
+                    "--precision",
+                    "fp64",
+                    "--max-steps",
+                    "1",
+                    "--output",
+                    str(output),
+                ]
+            )
+            self.assertEqual(code, 0)
+            manifest = json.loads((output / "manifest.json").read_text())
+            summary = json.loads((output / "summary.json").read_text())
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            self.assertEqual(manifest["source_sha"], head)
+            self.assertEqual(manifest["recipe_sha256"], hashlib.sha256(RECIPES["single"].read_bytes()).hexdigest())
+            self.assertEqual(manifest["method_sha256"], hashlib.sha256(METHOD.read_bytes()).hexdigest())
+            self.assertFalse(manifest["method_used_by_solver"])
+            hashes = manifest["source_files_sha256"]
+            self.assertEqual(hashes[str(RECIPES["single"].resolve())], manifest["recipe_sha256"])
+            self.assertIn(str((ROOT / "scripts/monolithic_reference/run_tet_contact.py").resolve()), hashes)
+            self.assertEqual(summary["status"], "PARTIAL")
+            self.assertEqual(sum(summary["publication_counts"].values()), 1)
+            for line in (output / "files.sha256").read_text().splitlines():
+                digest, name = line.split("  ")
+                self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
+            with np.load(output / "frames-0000.npz") as frames:
+                self.assertEqual(set(frames.files), {"step", "x", "v", "contact_particle_force"})
+
+    def test_method_and_scene_errors(self):
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = ["--precision", "fp64", "--output", str(Path(directory) / "x")]
+            if not tet_contact_supported():
+                with self.assertRaisesRegex(NotImplementedError, "not implemented in this checkout"):
+                    run_main(
+                        [
+                            "E1",
+                            "--recipe",
+                            str(RECIPES["E1"]),
+                            "--method",
+                            str(METHOD),
+                            "--tet-contact",
+                            "method",
+                            *base,
+                        ]
+                    )
+            with self.assertRaisesRegex(ValueError, "needs --method"):
+                run_main(["E1", "--recipe", str(RECIPES["E1"]), "--tet-contact", "method", *base])
+            with self.assertRaisesRegex(ValueError, "differs from the recipe scene"):
+                run_main(["E2", "--recipe", str(RECIPES["E1"]), *base])
+            with self.assertRaisesRegex(ValueError, "requires a CUDA device"):
+                run_main(["E1", "--recipe", str(RECIPES["E1"]), "--graph", *base])
+            self.assertFalse((Path(directory) / "x").exists())
+
+
+class TestBitwiseTrace(unittest.TestCase):
+    def test_digest_detects_one_bit(self):
+        values = np.linspace(0.0, 1.0, 12).reshape(4, 3)
+        flipped = values.copy()
+        flipped.reshape(-1).view(np.uint64)[5] ^= 1
+        self.assertNotEqual(tet_bitwise_trace.digest([("x", values)]), tet_bitwise_trace.digest([("x", flipped)]))
+        self.assertEqual(tet_bitwise_trace.digest([("x", values)]), tet_bitwise_trace.digest([("x", values.copy())]))
+        # Same bytes under another dtype or shape are a different record.
+        self.assertNotEqual(
+            tet_bitwise_trace.digest([("x", values)]), tet_bitwise_trace.digest([("x", values.reshape(3, 4))])
+        )
+
+    def test_repeated_trace_is_identical_and_perturbation_is_detected(self):
+        scenes, steps = ["single-cube-r2"], 2
+        a = tet_bitwise_trace.trace(scenes, steps, ["cpu"])
+        b = tet_bitwise_trace.trace(scenes, steps, ["cpu"])
+        c = tet_bitwise_trace.trace(scenes, steps, ["cpu"], perturb=("single-cube-r2/cpu/fp64", 2))
+        same = tet_bitwise_trace.compare(a, b)
+        self.assertEqual(same["single-cube-r2/cpu/fp64"]["verdict"], "IDENTICAL")
+        self.assertEqual(same["single-cube-r2/cpu/fp32"]["verdict"], "IDENTICAL")
+        self.assertEqual(same["single-cube-r2/cuda:0/fp64"]["verdict"], "NOT_RUN")
+        changed = tet_bitwise_trace.compare(a, c)
+        self.assertEqual(changed["single-cube-r2/cpu/fp64"]["verdict"], "DIFFERENT")
+        self.assertEqual(changed["single-cube-r2/cpu/fp64"]["first_step"], 2)
+        self.assertIn("state", changed["single-cube-r2/cpu/fp64"]["fields"])
+        self.assertEqual(changed["single-cube-r2/cpu/fp32"]["verdict"], "IDENTICAL")
+        quick = tet_bitwise_trace.trace(["quick-franka-grasp"], 1, ["cpu"])
+        self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

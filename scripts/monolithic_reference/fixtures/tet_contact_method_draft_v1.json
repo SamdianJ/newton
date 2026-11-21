@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "description": "DRAFT tet-tet contact method parameters (plan K3, K12), AWAITING USER APPROVAL; initial values only. The stiffness follows the K12 estimate (E1 bottom interface pressure about 785 Pa from two 64 g blocks on 40 mm x 40 mm, intrusion <= 0.25 eps -> about 6e6 Pa/m). Values are frozen into tet_contact_method_frozen_v1.json only after the PR3b stiffness sweep. Capacities are omitted, so the solver defaults of K3 apply; see tet_contact_survey for a capacity suggestion. The runner passes only the tet_contact object to SolverMonolithic.",
+  "tet_contact": {
+    "normal_stiffness": 6000000.0,
+    "thickness": 0.0005,
+    "candidate_padding": 0.0005
+  }
+}

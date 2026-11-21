@@ -1,0 +1,422 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Per-step SHA-256 traces of single-tet scenes, for bitwise comparison of two checkouts (P9e set X2).
+
+    python -m scripts.monolithic_reference.tet_bitwise_trace trace --output a.json \\
+        [--scenes ...] [--steps 100] [--devices cpu] [--expect-checkout DIR] [--perturb KEY:STEP]
+    python -m scripts.monolithic_reference.tet_bitwise_trace compare a.json b.json
+
+Each step hashes every Warp array of the state (including the solver's private
+namespaces), the published contact forces and the Stats counters (status, Newton,
+line-search and PCG counts, regularization, linear attempt statuses, graph captures;
+wall-clock fields excluded). The quick snapshot windows need CUDA (Sharpa/Franka
+meshes); their CPU entries are NOT_APPLICABLE, not PASS.
+
+To trace another checkout with this tool, run from a directory outside both checkouts
+with ``PYTHONPATH=<checkout>``: ``newton`` and the existing ``scripts.monolithic_reference``
+modules then resolve into that checkout, while this file (absent there) resolves into
+the tool's worktree through the namespace package. ``--expect-checkout`` makes the
+trace refuse a ``newton`` import from anywhere else; the report records the import, the
+checkout HEAD and its ``newton/`` status. ``--perturb KEY:STEP`` flips the lowest bit of
+one particle velocity component right after step STEP of the configuration KEY
+(``scene/device/precision``), to prove that ``compare`` detects a one-bit change.
+"""
+
+import argparse
+import dataclasses
+import enum
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import warp as wp
+
+import newton
+
+TOOL = Path(__file__).resolve()
+# (device, precision, use_cuda_graph)
+CONFIGS = {
+    "quick-windows": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    "default": (("cpu", "fp64", False), ("cpu", "fp32", False), ("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+}
+
+
+def _arrays(obj, prefix, seen):
+    """Yield (name, numpy array) for every Warp array reachable through plain newton attributes."""
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    for name, value in sorted(vars(obj).items()):
+        if isinstance(value, wp.array):
+            yield f"{prefix}{name}", value.numpy()
+        elif hasattr(value, "__dict__") and not callable(value) and type(value).__module__.startswith("newton"):
+            yield from _arrays(value, f"{prefix}{name}.", seen)
+
+
+def digest(pairs):
+    """SHA-256 over (name, dtype, shape, raw bytes) of each named array, in the given order."""
+    h = hashlib.sha256()
+    for name, raw in pairs:
+        value = np.asarray(raw)
+        h.update(name.encode())
+        h.update(str(value.dtype).encode() + str(value.shape).encode())
+        h.update(np.ascontiguousarray(value).tobytes())
+    return h.hexdigest()
+
+
+def _plain_scalar(value):
+    return isinstance(value, (int, float, str, bool, enum.Enum, type(None)))
+
+
+def stats_record(stats):
+    """Exact repr of every Stats scalar and numeric tuple, without wall-clock fields."""
+    record = {}
+    for field in dataclasses.fields(stats):
+        if "time" in field.name or "seconds" in field.name:
+            continue
+        value = getattr(stats, field.name)
+        if _plain_scalar(value) or (isinstance(value, tuple) and all(_plain_scalar(v) for v in value)):
+            record[field.name] = repr(value)
+    v = stats.variational or {}
+    record["publication"] = str(v.get("publication_status"))
+    record["linear_attempts"] = repr(
+        [
+            (a.get("iteration"), a.get("retry"), a.get("iterations"), a.get("status"))
+            for a in v.get("linear_direction_attempts", [])
+        ]
+    )
+    graphs = v.get("graphs") or {}
+    record["graph_captures"] = repr(
+        {name: (s.get("captures"), s.get("replays")) for name, s in (graphs.get("segments") or {}).items()}
+    )
+    residual = v.get("residual")
+    if isinstance(residual, np.ndarray):
+        record["residual"] = digest([("residual", residual)])
+    return record
+
+
+def step_record(solver, state):
+    stats = solver.last_stats
+    record = {"state": digest(_arrays(state, "", set()))}
+    if not stats.rolled_back:
+        forces = solver.get_contact_forces(state)
+        record["forces"] = digest(
+            (name, getattr(forces, name))
+            for name in ("particle_force", "body_wrench", "joint_force", "cable_torque")
+            if getattr(forces, name, None) is not None
+        )
+    record["stats"] = stats_record(stats)
+    return record
+
+
+def flip_lowest_bit(state):
+    """Flip the lowest bit of the first nonzero particle velocity component, consistently in the state and the
+    solver's bound history copy (the solver rejects a state that differs from its bound history)."""
+    v = state.particle_qd.numpy()
+    flat = v.reshape(-1)
+    index = int(np.flatnonzero(flat != 0)[0]) if np.any(flat != 0) else 0
+    for array in (state.particle_qd, state._monolithic_coupled.bound_v):
+        values = array.numpy()
+        bits = values.reshape(-1).view(np.uint32 if values.dtype == np.float32 else np.uint64)
+        bits[index] ^= 1
+        array.assign(values)
+    return index
+
+
+# ---------------------------------------------------------------------------
+# Scenes: each factory returns (solver, state, advance) where advance() runs one step.
+# ---------------------------------------------------------------------------
+
+
+def _quick(case_id):
+    def build(device, precision, graph):
+        from scripts.monolithic_reference.quick_scenes import WINDOWS  # noqa: PLC0415
+        from scripts.monolithic_reference.retained_assets import ASSET_ROOT  # noqa: PLC0415
+        from scripts.monolithic_reference.state_snapshots import load_snapshot  # noqa: PLC0415
+
+        fixtures = Path(sys.modules["scripts.monolithic_reference.quick_scenes"].__file__).with_name("fixtures")
+        cases = json.loads((fixtures / "quick_cases_v1.json").read_text())["cases"]
+        suffix = "-fp32" if precision == "fp32" else ""
+        case = next(c for c in cases if c["id"] in (case_id + suffix, case_id) and precision in c["gates"])
+        window = WINDOWS[case["scene"]](precision, device)
+        values, model_values = load_snapshot(ASSET_ROOT / "data" / case["snapshot"]["path"], case["snapshot"]["sha256"])
+        window.start(values, model_values, case["snapshot"]["step"])
+        return window.solver, window.state, window.advance
+
+    return build
+
+
+def _tet(cells):
+    def build(device, precision, graph):
+        from scripts.monolithic_reference.tet_benchmarks import TetBenchmark  # noqa: PLC0415
+
+        bench = TetBenchmark(
+            "cantilever", cells=cells, device=device, pcg_mode="production", use_cuda_graph=graph, precision=precision
+        )
+        return bench.solver, bench.state, bench.step
+
+    return build
+
+
+def _actor_coupling(device, precision, graph):
+    """actor_coupling_v1.json (pusher, two rigid boxes, one tet) from t = 0 with its recorded control program."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    from scripts.monolithic_reference.run_actor_coupling import (  # noqa: PLC0415
+        build_model,
+        load_case,
+        production_solver_options,
+        targets,
+    )
+
+    case = load_case()
+    model = build_model(device=device)
+    options = production_solver_options(case["solver"])
+    options.update(precision=precision, use_cuda_graph=graph, pcg_mode="production")
+    solver = SolverMonolithic(
+        model,
+        **options,
+        contact_stiffness=case["contact_stiffness"],
+        normal_smoothing=case["normal_smoothing_m"],
+        friction_coefficient=case["friction_coefficient"],
+        friction_velocity_scale=case["friction_velocity_scale"],
+        joint_terms=SolverMonolithic.JointTerms(implicit_pd=True),
+        tet_rest_density=wp.full(model.tet_count, case["density_kg_m3"], dtype=float, device=model.device),
+    )
+    state, control = solver.create_state(dt=case["dt"]), model.control()
+    actor = solver._articulation_actor
+    clock = {"step": 0}
+
+    def advance():
+        clock["step"] += 1
+        q, v, _ = targets(case, clock["step"])
+        tq, tv = control.joint_target_q.numpy(), control.joint_target_qd.numpy()
+        tq[list(actor.target_indices)] = q
+        tv[list(actor.dof_indices)] = v
+        control.joint_target_q.assign(tq)
+        control.joint_target_qd.assign(tv)
+        solver.step(state, state, control, dt=case["dt"])
+
+    return solver, state, advance
+
+
+def _single(scene, obj):
+    def build(device, precision, graph):
+        from scripts.monolithic_reference.tet_contact_scenes import (  # noqa: PLC0415
+            FIXTURES,
+            TetContactScene,
+            load_recipe,
+        )
+
+        recipe = load_recipe(FIXTURES / "tet_contact_single_v1.json")
+        run = TetContactScene(recipe, scene, device=device, precision=precision, use_cuda_graph=graph, obj=obj)
+        return run.solver, run.state, run.step
+
+    return build
+
+
+SCENES = {
+    "quick-sharpa-close": (_quick("sharpa-close"), "quick-windows"),
+    "quick-sharpa-lift": (_quick("sharpa-lift"), "quick-windows"),
+    "quick-franka-grasp": (_quick("franka-grasp"), "quick-windows"),
+    "quick-franka-release": (_quick("franka-release"), "quick-windows"),
+    "tet-cantilever-2": (_tet((20, 2, 2)), "default"),
+    "tet-cantilever-4": (_tet((40, 4, 4)), "default"),
+    "actor-coupling": (_actor_coupling, "default"),
+    "single-cube-r2": (_single("single-cube", "cube_r2"), "default"),
+    "single-ball-r2": (_single("single-ball", "ball_r2"), "default"),
+}
+# (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes), wherever that module
+# resolves; "checkout" files are read by modules of the traced checkout.
+INPUTS = (
+    ("scripts/monolithic_reference/fixtures/tet_contact_single_v1.json", "helpers"),
+    ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r2.npz", "helpers"),
+    ("scripts/monolithic_reference/fixtures/soft_ball/ball_r2.npz", "helpers"),
+    ("scripts/monolithic_reference/fixtures/actor_coupling_v1.json", "checkout"),
+    ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r1.npz", "checkout"),
+    ("scripts/monolithic_reference/tet_recipes.json", "checkout"),
+    ("scripts/monolithic_reference/fixtures/quick_cases_v1.json", "checkout"),
+)
+
+
+def _git(root, *command):
+    try:
+        return subprocess.check_output(["git", *command], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def identity(expect_checkout=None):
+    """Where newton and the scene helpers were imported from, and the content of the tool and its inputs."""
+    checkout = Path(newton.__file__).resolve().parents[1]
+    if expect_checkout is not None and checkout != Path(expect_checkout).resolve():
+        raise RuntimeError(f"newton imports from {checkout}, not from the expected checkout {expect_checkout}")
+    from scripts.monolithic_reference import tet_contact_scenes  # noqa: PLC0415
+
+    roots = {"checkout": checkout, "helpers": Path(tet_contact_scenes.__file__).resolve().parents[2]}
+    inputs = {}
+    for name, owner in INPUTS:
+        path = roots[owner] / name
+        inputs[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    return {
+        "newton_file": newton.__file__,
+        "checkout": str(checkout),
+        "checkout_head": _git(checkout, "rev-parse", "HEAD"),
+        "checkout_newton_status": _git(checkout, "status", "--porcelain", "--", "newton"),
+        "tool": str(TOOL),
+        "tool_sha256": hashlib.sha256(TOOL.read_bytes()).hexdigest(),
+        "tool_head": _git(TOOL.parents[2], "rev-parse", "HEAD"),
+        "warp": wp.__version__,
+        "numpy": np.__version__,
+        "input_sha256": inputs,
+    }
+
+
+def trace(scenes, steps, devices, *, perturb=None):
+    report = {"steps": steps, "scenes": {}}
+    for name in scenes:
+        factory, kind = SCENES[name]
+        configs = CONFIGS[kind]
+        if kind == "quick-windows":
+            for precision in ("fp64", "fp32"):
+                report["scenes"][f"{name}/cpu/{precision}"] = {
+                    "status": "NOT_APPLICABLE",
+                    "reason": "quick snapshot windows need CUDA (Sharpa/Franka meshes and SDF)",
+                }
+        for device, precision, graph in configs:
+            key = f"{name}/{device}/{precision}"
+            if device not in devices:
+                report["scenes"][key] = {"status": "NOT_RUN", "reason": f"device {device} not requested"}
+                continue
+            try:
+                solver, state, advance = factory(device, precision, graph and device.startswith("cuda"))
+            except Exception as failure:
+                report["scenes"][key] = {"status": "NOT_RUN", "error": f"{type(failure).__name__}: {failure}"}
+                continue
+            records, perturbed = [], None
+            for step in range(1, steps + 1):
+                try:
+                    advance()
+                    error = None
+                except Exception as failure:  # Keep the hash of the failing step too.
+                    error = f"{type(failure).__name__}: {failure}"
+                if perturb is not None and perturb == (key, step):
+                    perturbed = flip_lowest_bit(state)
+                record = step_record(solver, state)
+                record["error"] = error
+                records.append(record)
+            entry = {"status": "TRACED", "graph": bool(graph and device.startswith("cuda")), "records": records}
+            if perturbed is not None:
+                entry["perturbed"] = {"step": perturb[1], "particle_qd_flat_index": perturbed}
+            report["scenes"][key] = entry
+    return report
+
+
+def compare(a, b):
+    """Per configuration: IDENTICAL, DIFFERENT (first step and fields), ERRORS, MISSING or NOT_APPLICABLE."""
+    result = {}
+    for key in sorted(set(a["scenes"]) | set(b["scenes"])):
+        x, y = a["scenes"].get(key), b["scenes"].get(key)
+        if (
+            x is not None
+            and y is not None
+            and x["status"] == y["status"]
+            and x["status"] in ("NOT_APPLICABLE", "NOT_RUN")
+        ):
+            result[key] = {
+                "verdict": x["status"],
+                "a": x.get("reason") or x.get("error"),
+                "b": y.get("reason") or y.get("error"),
+            }
+            continue
+        if x is None or y is None or x["status"] != "TRACED" or y["status"] != "TRACED":
+            result[key] = {"verdict": "MISSING", "a": x and x["status"], "b": y and y["status"]}
+            continue
+        if len(x["records"]) != len(y["records"]):
+            result[key] = {"verdict": "DIFFERENT", "reason": "step counts differ"}
+            continue
+        if not x["records"]:
+            result[key] = {"verdict": "MISSING", "reason": "no traced steps"}
+            continue
+        errors = sum(1 for r in x["records"] + y["records"] if r.get("error"))
+        # A scene that fails in a checkout proves nothing about bit identity, even if both fail alike.
+        verdict = {"verdict": "ERRORS" if errors else "IDENTICAL", "steps": len(x["records"]), "error_records": errors}
+        fields_a, fields_b = set(x["records"][0]["stats"]), set(y["records"][0]["stats"])
+        if fields_a != fields_b:
+            # A Stats field added or removed between checkouts is not a numeric difference.
+            verdict["stats_fields"] = {"only_a": sorted(fields_a - fields_b), "only_b": sorted(fields_b - fields_a)}
+        shared = fields_a & fields_b
+        for i, (ra, rb) in enumerate(zip(x["records"], y["records"], strict=True)):
+            p = dict(ra, stats={k: v for k, v in ra["stats"].items() if k in shared})
+            q = dict(rb, stats={k: v for k, v in rb["stats"].items() if k in shared})
+            fields = [f for f in ("state", "forces", "stats", "error") if p.get(f) != q.get(f)]
+            if fields:
+                stats = sorted(k for k in shared if p["stats"][k] != q["stats"][k]) if "stats" in fields else []
+                verdict = {"verdict": "DIFFERENT", "first_step": i + 1, "fields": fields, "stats_fields": stats}
+                break
+        result[key] = verdict
+    return result
+
+
+def inputs_differ(a, b):
+    """Inputs whose content differs between the two traces (paths may differ, bytes must not)."""
+    x, y = a["identity"]["input_sha256"], b["identity"]["input_sha256"]
+    return sorted(k for k in set(x) | set(y) if (x.get(k) or {}).get("sha256") != (y.get(k) or {}).get("sha256"))
+
+
+def _perturbation(text):
+    key, _, step = text.rpartition(":")
+    if not key or not step.isdigit() or int(step) < 1:
+        raise argparse.ArgumentTypeError("--perturb takes scene/device/precision:STEP with STEP >= 1")
+    return key, int(step)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    t = sub.add_parser("trace")
+    t.add_argument("--output", type=Path, required=True)
+    t.add_argument("--scenes", nargs="+", choices=sorted(SCENES), default=sorted(SCENES))
+    t.add_argument("--steps", type=int, default=100)
+    t.add_argument("--devices", nargs="+", default=["cpu", "cuda:0"])
+    t.add_argument("--expect-checkout", type=Path)
+    t.add_argument("--perturb", type=_perturbation)
+    c = sub.add_parser("compare")
+    c.add_argument("a", type=Path)
+    c.add_argument("b", type=Path)
+    c.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    if args.command == "trace":
+        if args.steps < 1:
+            raise SystemExit("--steps must be positive")
+        report = {"identity": identity(args.expect_checkout)}
+        report.update(trace(args.scenes, args.steps, args.devices, perturb=args.perturb))
+        if args.perturb is not None:
+            report["perturb"] = list(args.perturb)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report) + "\n")
+        print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
+        return 0
+    a, b = json.loads(args.a.read_text()), json.loads(args.b.read_text())
+    result = {
+        "a": {"file": str(args.a), **{k: a["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
+        "b": {"file": str(args.b), **{k: b["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
+        "tool_sha256_equal": a["identity"]["tool_sha256"] == b["identity"]["tool_sha256"],
+        "inputs_differ": inputs_differ(a, b),
+        "scenes": compare(a, b),
+    }
+    text = json.dumps(result, indent=2)
+    if args.output is not None:
+        args.output.write_text(text + "\n")
+    print(text)
+    verdicts = {v["verdict"] for v in result["scenes"].values()}
+    identical = verdicts <= {"IDENTICAL", "NOT_APPLICABLE", "NOT_RUN"} and "IDENTICAL" in verdicts
+    return 0 if identical and result["tool_sha256_equal"] and not result["inputs_differ"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
