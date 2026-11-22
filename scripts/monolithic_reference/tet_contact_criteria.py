@@ -30,7 +30,7 @@ the canonical frozen recipe of the scene (content and hash), tet contact enabled
 the canonical frozen method file (content and hash), the method thickness equal to the
 gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
 first missing condition. The verdict is reported with precision, device and graph mode;
-only FP32 CUDA production-graph runs whose step rows show graph replays are acceptance runs (PRD
+only FP32 CUDA production-graph runs whose step rows show graph replays growing are acceptance runs (PRD
 section 5): every other configuration
 that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 """
@@ -547,11 +547,28 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
     return float(max(0.0, np.max(a - b))), near_now
 
 
+def graph_replay_growth(rows):
+    """Measured CUDA graph replay evidence of the step rows: (grows, first, last, decreasing rows).
+
+    ``graph_replays`` in a row is the solver's cumulative replay count after that step. It grows when it is
+    larger at the last row than at the first one and never decreases (a cumulative counter that drops means a
+    broken or mixed record). A strict increase on every step is not required: the counter covers the solver's
+    stable-segment caches, and whether every step enters a captured segment (e.g. a step accepted at the
+    predictor without a linear solve) has not been measured on CUDA yet (P9e PR0 ran on CPU only).
+    """
+    counts = [int(r.get("graph_replays") or 0) for r in rows]
+    if not counts:
+        return False, 0, 0, 0
+    decreasing = sum(1 for a, b in itertools.pairwise(counts) if b < a)
+    return counts[-1] > counts[0] and decreasing == 0, counts[0], counts[-1], decreasing
+
+
 def acceptance_configuration(arguments, rows=None):
     """Whether a run used the PRD acceptance configuration: FP32, CUDA and production graphs actually replayed.
 
-    The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must report CUDA graph replays
-    (cumulative ``graph_replays`` > 0 in some row). Without rows only the requested configuration is checked.
+    The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must show the cumulative replay
+    count growing over the run (``graph_replay_growth``). Without rows only the requested configuration is
+    checked.
     """
     requested = (
         arguments.get("precision") == "fp32"
@@ -560,7 +577,7 @@ def acceptance_configuration(arguments, rows=None):
     )
     if rows is None:
         return requested
-    return requested and max((int(r.get("graph_replays") or 0) for r in rows), default=0) > 0
+    return requested and graph_replay_growth(rows)[0]
 
 
 def _sha256(path):
@@ -649,6 +666,9 @@ def evaluate(run, gates):
         "method_sha256": manifest.get("method_sha256"),
         "acceptance_configuration": accepted_configuration,
         "graph_replays_measured": max((int(r.get("graph_replays") or 0) for r in rows), default=0),
+        "graph_replay_growth": dict(
+            zip(("grows", "first", "last", "decreasing_rows"), graph_replay_growth(rows), strict=True)
+        ),
         "verdict_scope": "acceptance (FP32 CUDA production graph, replays measured)"
         if accepted_configuration
         else "diagnostic: not the PRD acceptance configuration (FP32 CUDA production graph with measured replays)",

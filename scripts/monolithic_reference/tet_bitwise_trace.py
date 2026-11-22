@@ -5,7 +5,7 @@
 two checkouts (P9e set X2).
 
     python -m scripts.monolithic_reference.tet_bitwise_trace trace --output a.json \\
-        [--scenes ...] [--steps 100] [--devices cpu] [--expect-checkout DIR] \\
+        [--scenes ...] [--steps N | --scene-steps SCENE=N ...] [--devices cpu] [--expect-checkout DIR] \\
         [--perturb KEY:STEP [--perturb-field velocity|force]]
     python -m scripts.monolithic_reference.tet_bitwise_trace compare a.json b.json [--output c.json]
 
@@ -31,7 +31,15 @@ exits non-zero unless every configuration is IDENTICAL, NOT_APPLICABLE, or NOT_R
 because its device was not requested on either side, and at least one is IDENTICAL.
 The trace command exits non-zero when any requested configuration is ERROR, and a
 ``--perturb`` that names no traced configuration and step raises; one whose configuration
-fails to build is written to the report with the construction error and exits non-zero.
+fails to build, or has no particle arrays to flip (the floating hand), is written to the
+report with the reason and exits non-zero.
+
+Steps: 100 per configuration by default; the floating-hand window defaults to the approach
+phase plus 100 steps on CUDA (600, into the close/contact phase) and 100 on CPU (about
+0.9 s per step there). ``--steps`` sets every configuration, ``--scene-steps`` one scene.
+Only the inputs of the scenes a trace builds are hashed; a missing input fails the trace,
+and ``compare`` counts an input hashed on one side only, or not at all, as a difference.
+
 The report records the solver's graph capture/replay totals from its Stats and the
 hashed state array names.
 """
@@ -144,6 +152,11 @@ def flip_lowest_bit(state, field="velocity"):
     flips only the published ``_monolithic_coupled.contact_particle_force``, which the next step overwrites:
     it tests that the force record and the private history arrays are hashed, independently of dynamics.
     """
+    if getattr(state, "particle_qd", None) is None or state.particle_qd.size == 0:
+        raise ValueError(
+            "the configuration has no particle arrays; --perturb flips a particle velocity or the particle contact "
+            "force only"
+        )
     history = state._monolithic_coupled
     if field == "velocity":
         arrays = {"particle_qd": state.particle_qd, "_monolithic_coupled.bound_v": history.bound_v}
@@ -269,6 +282,26 @@ def _floating_hand(recipe_name):
     return build
 
 
+DEFAULT_STEPS = 100
+FLOATING_RECIPE = "floating_hand_e1a_capsule_v1.json"
+
+
+def floating_window_steps(recipe_name=FLOATING_RECIPE, after_approach=100):
+    """Steps of a floating-hand window that reaches the close (contact) phase: approach + ``after_approach``."""
+    recipe = json.loads((Path(__file__).with_name("fixtures") / recipe_name).read_text())
+    return round(recipe["phases_s"]["approach"] / recipe["dt_s"]) + after_approach
+
+
+def default_steps(name, device):
+    """Default traced steps of a scene on a device; the floating window reaches contact on CUDA.
+
+    On CPU the floating hand costs about 0.9 s per step, so it keeps the common 100-step window there.
+    """
+    if name == "floating-hand-e1a" and str(device).startswith("cuda"):
+        return floating_window_steps()
+    return DEFAULT_STEPS
+
+
 SCENES = {
     "quick-sharpa-close": (_quick("sharpa-close"), "quick-windows"),
     "quick-sharpa-lift": (_quick("sharpa-lift"), "quick-windows"),
@@ -280,20 +313,47 @@ SCENES = {
     "single-cube-r2": (_single("single-cube", "cube_r2"), "default"),
     "single-ball-r2": (_single("single-ball", "ball_r2"), "default"),
     # P9d floating base (Allegro hand on a floating wrist, capsule object); needs the retained Allegro asset.
-    "floating-hand-e1a": (_floating_hand("floating_hand_e1a_capsule_v1.json"), "default"),
+    "floating-hand-e1a": (_floating_hand(FLOATING_RECIPE), "default"),
 }
-# (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes), wherever that module
-# resolves; "checkout" files are read by modules of the traced checkout.
-INPUTS = (
-    ("scripts/monolithic_reference/fixtures/tet_contact_single_frozen_v1.json", "helpers"),
-    ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r2.npz", "helpers"),
-    ("scripts/monolithic_reference/fixtures/soft_ball/ball_r2.npz", "helpers"),
-    ("scripts/monolithic_reference/fixtures/actor_coupling_v1.json", "checkout"),
-    ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r1.npz", "checkout"),
-    ("scripts/monolithic_reference/tet_recipes.json", "checkout"),
-    ("scripts/monolithic_reference/fixtures/quick_cases_v1.json", "checkout"),
-    ("scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json", "checkout"),
-)
+# Inputs per scene, as (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes),
+# wherever that module resolves; "checkout" files are read by modules of the traced checkout. A trace hashes only
+# the inputs of the scenes it builds; a missing one fails the trace.
+_FIXTURES = "scripts/monolithic_reference/fixtures/"
+_QUICK_INPUTS = ((_FIXTURES + "quick_cases_v1.json", "checkout"),)
+SCENE_INPUTS = {
+    "quick-sharpa-close": _QUICK_INPUTS,
+    "quick-sharpa-lift": _QUICK_INPUTS,
+    "quick-franka-grasp": _QUICK_INPUTS,
+    "quick-franka-release": _QUICK_INPUTS,
+    "tet-cantilever-2": (("scripts/monolithic_reference/tet_recipes.json", "checkout"),),
+    "tet-cantilever-4": (("scripts/monolithic_reference/tet_recipes.json", "checkout"),),
+    "actor-coupling": (
+        (_FIXTURES + "actor_coupling_v1.json", "checkout"),
+        (_FIXTURES + "soft_cube_40mm/cube_r1.npz", "checkout"),
+    ),
+    "single-cube-r2": (
+        (_FIXTURES + "tet_contact_single_frozen_v1.json", "helpers"),
+        (_FIXTURES + "soft_cube_40mm/cube_r2.npz", "helpers"),
+    ),
+    "single-ball-r2": (
+        (_FIXTURES + "tet_contact_single_frozen_v1.json", "helpers"),
+        (_FIXTURES + "soft_ball/ball_r2.npz", "helpers"),
+    ),
+    "floating-hand-e1a": ((_FIXTURES + FLOATING_RECIPE, "checkout"),),
+}
+
+
+def scene_inputs(scenes, devices):
+    """(path, owner) inputs of the scenes that will be built; quick windows are built on CUDA only."""
+    cuda = any(str(d).startswith("cuda") for d in devices)
+    wanted = []
+    for name in scenes:
+        if SCENES[name][1] == "quick-windows" and not cuda:
+            continue
+        for entry in SCENE_INPUTS[name]:
+            if entry not in wanted:
+                wanted.append(entry)
+    return wanted
 
 
 def _git(root, *command):
@@ -303,8 +363,9 @@ def _git(root, *command):
         return None
 
 
-def identity(expect_checkout=None):
-    """Where newton and the scene helpers were imported from, and the content of the tool and its inputs."""
+def identity(expect_checkout=None, scenes=(), devices=()):
+    """Where newton and the scene helpers were imported from, and the content of the tool and of the inputs of
+    the scenes to be traced; a missing input raises FileNotFoundError."""
     checkout = Path(newton.__file__).resolve().parents[1]
     if expect_checkout is not None and checkout != Path(expect_checkout).resolve():
         raise RuntimeError(f"newton imports from {checkout}, not from the expected checkout {expect_checkout}")
@@ -312,11 +373,11 @@ def identity(expect_checkout=None):
 
     roots = {"checkout": checkout, "helpers": Path(tet_contact_scenes.__file__).resolve().parents[2]}
     inputs = {}
-    for name, owner in INPUTS:
+    for name, owner in scene_inputs(scenes, devices):
         path = roots[owner] / name
-        # An input absent from an older checkout is recorded as None (compare then reports it as different).
-        value = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        inputs[name] = {"path": str(path), "sha256": value}
+        if not path.is_file():
+            raise FileNotFoundError(f"Trace input {name} is missing at {path}")
+        inputs[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     return {
         "newton_file": newton.__file__,
         "checkout": str(checkout),
@@ -331,29 +392,38 @@ def identity(expect_checkout=None):
     }
 
 
-def trace(scenes, steps, devices, *, perturb=None):
+def config_steps(name, device, steps=None, scene_steps=None):
+    """Traced steps of one configuration: --scene-steps, else --steps, else the scene default."""
+    if scene_steps and name in scene_steps:
+        return int(scene_steps[name])
+    return int(steps) if steps is not None else default_steps(name, device)
+
+
+def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
     """Trace each requested configuration; ``perturb`` is (configuration key, step, field) or None.
 
     A configuration on a requested device whose construction raises is recorded as ERROR, never NOT_RUN;
     NOT_RUN only marks devices that were not requested. A perturbation must name a configuration that is
-    traced here and a step in 1..steps (otherwise this raises ValueError before tracing). Whether it was
-    applied is recorded in ``report["perturb"]``; if its configuration failed to build, that entry keeps
-    the construction error and ``main`` still writes the report and exits non-zero.
+    traced here and a step within that configuration's steps (otherwise this raises ValueError before
+    tracing). ``steps`` None uses each scene's default (``default_steps``); ``scene_steps`` overrides it per
+    scene. Whether the perturbation was applied is recorded in ``report["perturb"]``; if its configuration
+    failed to build or has no particle arrays, that entry keeps the reason and ``main`` still writes the
+    report and exits non-zero.
     """
     if perturb is not None:
         traced = {
-            f"{name}/{device}/{precision}"
+            f"{name}/{device}/{precision}": config_steps(name, device, steps, scene_steps)
             for name in scenes
             for device, precision, _ in CONFIGS[SCENES[name][1]]
             if device in devices
         }
-        if perturb[0] not in traced or not 1 <= perturb[1] <= steps:
+        if perturb[0] not in traced or not 1 <= perturb[1] <= traced[perturb[0]]:
             raise ValueError(
                 f"--perturb {perturb[0]}:{perturb[1]} names no traced configuration and step "
-                f"(configurations {sorted(traced)}, steps 1..{steps})"
+                f"(configurations and steps {dict(sorted(traced.items()))})"
             )
-    applied = False
-    report = {"steps": steps, "scenes": {}}
+    applied, perturb_error = False, None
+    report = {"steps": steps, "scene_steps": dict(scene_steps or {}), "scenes": {}}
     for name in scenes:
         factory, kind = SCENES[name]
         configs = CONFIGS[kind]
@@ -374,20 +444,25 @@ def trace(scenes, steps, devices, *, perturb=None):
                 report["scenes"][key] = {"status": "ERROR", "error": f"{type(failure).__name__}: {failure}"}
                 continue
             records, perturbed = [], None
-            for step in range(1, steps + 1):
+            count = config_steps(name, device, steps, scene_steps)
+            for step in range(1, count + 1):
                 try:
                     advance()
                     error = None
                 except Exception as failure:  # Keep the hash of the failing step too.
                     error = f"{type(failure).__name__}: {failure}"
                 if perturb is not None and perturb[:2] == (key, step):
-                    perturbed = flip_lowest_bit(state, perturb[2])
-                    applied = True
+                    try:
+                        perturbed = flip_lowest_bit(state, perturb[2])
+                        applied = True
+                    except ValueError as failure:
+                        perturb_error = f"{key}: {failure}"
                 record = step_record(solver, state)
                 record["error"] = error
                 records.append(record)
             entry = {
                 "status": "TRACED",
+                "steps": count,
                 "graph_requested": bool(graph and device.startswith("cuda")),
                 # Cumulative CUDA graph captures and replays reported by the solver's Stats after the last step.
                 **_graph_totals(solver.last_stats.variational),
@@ -409,7 +484,9 @@ def trace(scenes, steps, devices, *, perturb=None):
             "step": perturb[1],
             "field": perturb[2],
             "applied": applied,
-            "error": None if applied else target.get("error") or f"configuration status {target.get('status')}",
+            "error": None
+            if applied
+            else perturb_error or target.get("error") or f"configuration status {target.get('status')}",
         }
     return report
 
@@ -472,7 +549,16 @@ def compare(a, b):
 def inputs_differ(a, b):
     """Inputs whose content differs between the two traces (paths may differ, bytes must not)."""
     x, y = a["identity"]["input_sha256"], b["identity"]["input_sha256"]
-    return sorted(k for k in set(x) | set(y) if (x.get(k) or {}).get("sha256") != (y.get(k) or {}).get("sha256"))
+
+    def digest_of(inputs, key):
+        return (inputs.get(key) or {}).get("sha256")
+
+    # An input hashed on one side only, or not hashed (None) on either side, counts as a difference.
+    return sorted(
+        k
+        for k in set(x) | set(y)
+        if digest_of(x, k) is None or digest_of(y, k) is None or digest_of(x, k) != digest_of(y, k)
+    )
 
 
 def _perturbation(text):
@@ -489,7 +575,8 @@ def main(argv=None):
     t = sub.add_parser("trace")
     t.add_argument("--output", type=Path, required=True)
     t.add_argument("--scenes", nargs="+", choices=sorted(SCENES), default=sorted(SCENES))
-    t.add_argument("--steps", type=int, default=100)
+    t.add_argument("--steps", type=int, help="steps of every configuration (default: per scene, see default_steps)")
+    t.add_argument("--scene-steps", nargs="+", default=[], metavar="SCENE=N", help="per-scene step overrides")
     t.add_argument("--devices", nargs="+", default=["cpu", "cuda:0"])
     t.add_argument("--expect-checkout", type=Path)
     t.add_argument("--perturb", type=_perturbation)
@@ -500,11 +587,17 @@ def main(argv=None):
     c.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.command == "trace":
-        if args.steps < 1:
+        if args.steps is not None and args.steps < 1:
             raise SystemExit("--steps must be positive")
-        report = {"identity": identity(args.expect_checkout)}
+        scene_steps = {}
+        for item in args.scene_steps:
+            name, _, value = item.partition("=")
+            if name not in SCENES or not value.isdigit() or int(value) < 1:
+                raise SystemExit(f"--scene-steps takes SCENE=N with a known scene and N >= 1, got {item!r}")
+            scene_steps[name] = int(value)
+        report = {"identity": identity(args.expect_checkout, args.scenes, args.devices)}
         perturb = None if args.perturb is None else (*args.perturb, args.perturb_field)
-        report.update(trace(args.scenes, args.steps, args.devices, perturb=perturb))
+        report.update(trace(args.scenes, args.steps, args.devices, perturb=perturb, scene_steps=scene_steps))
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report) + "\n")
         print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
