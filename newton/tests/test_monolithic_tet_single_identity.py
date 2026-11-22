@@ -7,15 +7,17 @@ Multi-tet support must leave every single-tet scene structurally identical to th
 actor layout payload and identity, configuration and physics digests, layout groups,
 problem blocks, convergence rows, producer order, triplet capacities, state schema,
 tet contact sample sources and the pair diagnostic fields. ``EXPECTED`` was captured on
-the reference checkout of trunk 11fa4b1d (``dev/monolithic/test/scratch/P9e/ref-11fa4b1d``,
+the reference checkout of trunk 026f3881 (``dev/monolithic/test/scratch/P9e/ref-026f3881``,
 CPU, ``PYTHONPATH`` pointing to that checkout) by importing this file and calling
-``capture()``. It is a structural identity check, not a parameter regression: recapture
-only when the trunk itself legitimately changes these values, and record why.
+``capture()``; it equals the earlier 11fa4b1d capture. It is a structural identity
+check, not a parameter regression: recapture only when the trunk itself legitimately
+changes these values, and record why.
 
-Each tet rests on the ground and the tree link and FREE body touch its top face. On the
-trunk, ``actor_contact_pairs`` lists tet-shape pairs only for dynamic rigid targets and
-in material mode; plain tet-ground contact and tree-link targets are not listed (pinned
-as such in ``EXPECTED``). ``tet_pair_loaded`` records that a listed tet pair carries load.
+Each tet rests on the ground; the tree link and FREE body touch its top face. On the trunk,
+``actor_contact_pairs`` lists no tet-ground pair in non-material mode and no tree-link pair;
+the FREE body's tet pair is listed as kind ``R-T``, and in material mode (cloth, cable) the
+tet-ground pair is listed as ``tet-shape``. ``tet_pair_loaded`` records that a listed tet pair
+carries load.
 
 The quick snapshot cases compare the ``history.actor_layout`` and ``history.layout_digest``
 the trunk wrote into the six quick snapshots with the ``ActorTable`` rebuilt from the
@@ -36,7 +38,7 @@ from newton._src.solvers.monolithic.actors import ActorTable
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-REFERENCE_SHA = "11fa4b1d"
+REFERENCE_SHA = "026f3881"
 FIXTURES = ("tet", "tet_tree", "tet_free", "tet_cloth", "tet_cable")
 PRECISIONS = ("fp64", "fp32")
 
@@ -46,9 +48,10 @@ def build_fixture(name, device, precision):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     shape = builder.ShapeConfig(density=0.0, margin=0.0)
     builder.add_shape_plane(width=0.0, length=0.0, cfg=shape)
-    # The tree link and the FREE body each touch the tet's top face (z = 0.01). On the trunk only the FREE body's
-    # tet-shape pair is listed (and loaded) in actor_contact_pairs; the plain tet-ground contact and the tree link
-    # are not listed there at all (EXPECTED pins this), so for those fixtures no tet pair carries load.
+    # Every tet rests on the ground; the tree link and the FREE body touch its top face (z = 0.01). On the trunk,
+    # without materials (tet, tet_tree, tet_free) actor_contact_pairs does not list the tet-ground contact, nor
+    # the tree link; the FREE body's tet pair is listed with kind "R-T" and loaded. In material mode
+    # (tet_cloth, tet_cable) the tet-ground pair is listed as "tet-shape" and loaded. EXPECTED pins all of this.
     if name == "tet_tree":
         body = builder.add_link(
             xform=wp.transform(wp.vec3(0.01, 0.005, 0.015), wp.quat_identity()),
@@ -179,9 +182,10 @@ def capture(device="cpu"):
     }
 
 
-# Captured on 11fa4b1d (reference checkout dev/monolithic/test/scratch/P9e/ref-11fa4b1d, CPU, 2026-11-22; recaptured
-# after the fixtures were put in contact);
-# see the module docstring. Material-mode scenes also carry cloth (-2) or cable sample sources.
+# Captured on trunk 026f3881 (P9d merged; reference checkout dev/monolithic/test/scratch/P9e/ref-026f3881, CPU,
+# 2026-11-22, sync checkpoint S). Every value equals the 11fa4b1d capture: the P9d additions (floating-root
+# schema +100 and digest field, self-collision identity) are gated on features these fixtures do not use.
+# Material-mode scenes also carry cloth (-2) or cable (-3) sample sources.
 EXPECTED = {
     "tet/fp32": {
         "actor_kinds": ["tet"],

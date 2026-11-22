@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-step SHA-256 traces of single-tet scenes, for bitwise comparison of two checkouts (P9e set X2).
+"""Per-step SHA-256 traces of single-tet scenes and a P9d floating-base window, for bitwise comparison of
+two checkouts (P9e set X2).
 
     python -m scripts.monolithic_reference.tet_bitwise_trace trace --output a.json \\
         [--scenes ...] [--steps 100] [--devices cpu] [--expect-checkout DIR] \\
@@ -29,7 +30,8 @@ A requested configuration whose construction raises is recorded as ERROR; ``comp
 exits non-zero unless every configuration is IDENTICAL, NOT_APPLICABLE, or NOT_RUN
 because its device was not requested on either side, and at least one is IDENTICAL.
 The trace command exits non-zero when any requested configuration is ERROR, and a
-``--perturb`` that names no traced configuration and step, or is never applied, raises.
+``--perturb`` that names no traced configuration and step raises; one whose configuration
+fails to build is written to the report with the construction error and exits non-zero.
 The report records the solver's graph capture/replay totals from its Stats and the
 hashed state array names.
 """
@@ -251,6 +253,22 @@ def _single(scene, obj):
     return build
 
 
+def _floating_hand(recipe_name):
+    """A P9d floating-base recipe (floating mount) traced from t = 0, with its scheduled controls (sync check S)."""
+
+    def build(device, precision, graph):
+        from scripts.monolithic_reference.floating_hand_scenes import FloatingHandScene, load_recipe  # noqa: PLC0415
+
+        module = sys.modules["scripts.monolithic_reference.floating_hand_scenes"]
+        recipe = load_recipe(Path(module.__file__).with_name("fixtures") / recipe_name)
+        scene = FloatingHandScene(recipe, device=device, precision=precision, use_cuda_graph=graph)
+        if scene.mount != "floating" or not scene.solver._floating.count:
+            raise ValueError(f"{recipe_name} does not build a floating-base tree")
+        return scene.solver, scene.state, scene.step
+
+    return build
+
+
 SCENES = {
     "quick-sharpa-close": (_quick("sharpa-close"), "quick-windows"),
     "quick-sharpa-lift": (_quick("sharpa-lift"), "quick-windows"),
@@ -261,6 +279,8 @@ SCENES = {
     "actor-coupling": (_actor_coupling, "default"),
     "single-cube-r2": (_single("single-cube", "cube_r2"), "default"),
     "single-ball-r2": (_single("single-ball", "ball_r2"), "default"),
+    # P9d floating base (Allegro hand on a floating wrist, capsule object); needs the retained Allegro asset.
+    "floating-hand-e1a": (_floating_hand("floating_hand_e1a_capsule_v1.json"), "default"),
 }
 # (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes), wherever that module
 # resolves; "checkout" files are read by modules of the traced checkout.
@@ -272,6 +292,7 @@ INPUTS = (
     ("scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r1.npz", "checkout"),
     ("scripts/monolithic_reference/tet_recipes.json", "checkout"),
     ("scripts/monolithic_reference/fixtures/quick_cases_v1.json", "checkout"),
+    ("scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json", "checkout"),
 )
 
 
@@ -293,7 +314,9 @@ def identity(expect_checkout=None):
     inputs = {}
     for name, owner in INPUTS:
         path = roots[owner] / name
-        inputs[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        # An input absent from an older checkout is recorded as None (compare then reports it as different).
+        value = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        inputs[name] = {"path": str(path), "sha256": value}
     return {
         "newton_file": newton.__file__,
         "checkout": str(checkout),
@@ -313,7 +336,9 @@ def trace(scenes, steps, devices, *, perturb=None):
 
     A configuration on a requested device whose construction raises is recorded as ERROR, never NOT_RUN;
     NOT_RUN only marks devices that were not requested. A perturbation must name a configuration that is
-    traced here and a step in 1..steps, and must actually be applied; otherwise this raises ValueError.
+    traced here and a step in 1..steps (otherwise this raises ValueError before tracing). Whether it was
+    applied is recorded in ``report["perturb"]``; if its configuration failed to build, that entry keeps
+    the construction error and ``main`` still writes the report and exits non-zero.
     """
     if perturb is not None:
         traced = {
@@ -377,8 +402,15 @@ def trace(scenes, steps, devices, *, perturb=None):
                     "flat_index": perturbed[1],
                 }
             report["scenes"][key] = entry
-    if perturb is not None and not applied:
-        raise ValueError(f"--perturb {perturb[0]}:{perturb[1]} was never applied (configuration not traced)")
+    if perturb is not None:
+        target = report["scenes"].get(perturb[0], {})
+        report["perturb"] = {
+            "key": perturb[0],
+            "step": perturb[1],
+            "field": perturb[2],
+            "applied": applied,
+            "error": None if applied else target.get("error") or f"configuration status {target.get('status')}",
+        }
     return report
 
 
@@ -473,11 +505,12 @@ def main(argv=None):
         report = {"identity": identity(args.expect_checkout)}
         perturb = None if args.perturb is None else (*args.perturb, args.perturb_field)
         report.update(trace(args.scenes, args.steps, args.devices, perturb=perturb))
-        if perturb is not None:
-            report["perturb"] = list(perturb)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report) + "\n")
         print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
+        if perturb is not None and not report["perturb"]["applied"]:
+            print(f"--perturb was not applied: {report['perturb']['error']}", file=sys.stderr)
+            return 1
         # A requested configuration that could not be traced fails the trace command.
         return 1 if any(v["status"] == "ERROR" for v in report["scenes"].values()) else 0
     a, b = json.loads(args.a.read_text()), json.loads(args.b.read_text())

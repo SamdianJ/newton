@@ -30,7 +30,8 @@ the canonical frozen recipe of the scene (content and hash), tet contact enabled
 the canonical frozen method file (content and hash), the method thickness equal to the
 gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
 first missing condition. The verdict is reported with precision, device and graph mode;
-only FP32 CUDA production-graph runs are acceptance runs (PRD section 5): every other configuration
+only FP32 CUDA production-graph runs whose step rows show graph replays are acceptance runs (PRD
+section 5): every other configuration
 that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 """
 
@@ -546,22 +547,30 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
     return float(max(0.0, np.max(a - b))), near_now
 
 
-def acceptance_configuration(arguments):
-    """Whether a run used the PRD acceptance configuration: FP32, CUDA, production graph."""
-    return (
+def acceptance_configuration(arguments, rows=None):
+    """Whether a run used the PRD acceptance configuration: FP32, CUDA and production graphs actually replayed.
+
+    The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must report CUDA graph replays
+    (cumulative ``graph_replays`` > 0 in some row). Without rows only the requested configuration is checked.
+    """
+    requested = (
         arguments.get("precision") == "fp32"
         and str(arguments.get("device", "")).startswith("cuda")
         and bool(arguments.get("graph"))
     )
+    if rows is None:
+        return requested
+    return requested and max((int(r.get("graph_replays") or 0) for r in rows), default=0) > 0
 
 
 def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def passing_verdict(arguments):
-    """PASS for the PRD acceptance configuration (FP32 CUDA production graph); PASS_DIAGNOSTIC otherwise."""
-    return "PASS" if acceptance_configuration(arguments) else "PASS_DIAGNOSTIC"
+def passing_verdict(arguments, rows):
+    """PASS for the PRD acceptance configuration (FP32 CUDA production graph with measured replays in the step
+    rows); PASS_DIAGNOSTIC otherwise."""
+    return "PASS" if acceptance_configuration(arguments, rows) else "PASS_DIAGNOSTIC"
 
 
 def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
@@ -623,6 +632,8 @@ def evaluate(run, gates):
     recipe = manifest["recipe"]
     scene = manifest["arguments"]["scene"]
     method_on = manifest["arguments"].get("tet_contact") == "method"
+    rows = [r for r in run.steps if "nonlinear_iterations" in r]
+    accepted_configuration = acceptance_configuration(manifest["arguments"], rows)
     base = {
         "scene": scene,
         "run_status": summary["status"],
@@ -636,10 +647,11 @@ def evaluate(run, gates):
         "recipe_sha256": manifest.get("recipe_sha256"),
         "recipe_status": recipe.get("status"),
         "method_sha256": manifest.get("method_sha256"),
-        "acceptance_configuration": acceptance_configuration(manifest["arguments"]),
-        "verdict_scope": "acceptance (FP32 CUDA production graph)"
-        if acceptance_configuration(manifest["arguments"])
-        else "diagnostic: not the PRD acceptance configuration (FP32 CUDA production graph)",
+        "acceptance_configuration": accepted_configuration,
+        "graph_replays_measured": max((int(r.get("graph_replays") or 0) for r in rows), default=0),
+        "verdict_scope": "acceptance (FP32 CUDA production graph, replays measured)"
+        if accepted_configuration
+        else "diagnostic: not the PRD acceptance configuration (FP32 CUDA production graph with measured replays)",
     }
     if run.frames is None:
         base.update(
@@ -877,9 +889,8 @@ def evaluate(run, gates):
     elif missing:
         verdict = "INCOMPLETE_CRITERIA"
     else:
-        verdict = failed_condition or passing_verdict(manifest["arguments"])
+        verdict = failed_condition or passing_verdict(manifest["arguments"], rows)
     stopped = summary.get("stopped_steps", [])
-    rows = [r for r in run.steps if "nonlinear_iterations" in r]
     published_rows = [r for r in rows if r.get("publication_status") != "HARD_FAILURE"]
     times = np.asarray([r["step_seconds"] for r in published_rows]) if published_rows else np.zeros(0)
     # Lateral slip: centroid displacement perpendicular to gravity, or to the plate axis without gravity (E2).

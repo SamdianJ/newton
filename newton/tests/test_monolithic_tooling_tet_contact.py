@@ -472,14 +472,22 @@ class TestQualification(unittest.TestCase):
             self.assertTrue(criteria["verdict_scope"].startswith("diagnostic"))
 
     def test_pass_label_depends_on_configuration(self):
-        """Only FP32 CUDA production-graph runs can be PASS; any other configuration is PASS_DIAGNOSTIC."""
-        self.assertEqual(passing_verdict({"precision": "fp32", "device": "cuda:0", "graph": True}), "PASS")
+        """Only FP32 CUDA graph runs with measured replays can be PASS; anything else is PASS_DIAGNOSTIC."""
+        acceptance = {"precision": "fp32", "device": "cuda:0", "graph": True}
+        replayed = [{"graph_replays": 0}, {"graph_replays": 7}]
+        self.assertEqual(passing_verdict(acceptance, replayed), "PASS")
+        # --graph requested but no replay in any step row: not evidence of the production graph path.
+        self.assertEqual(passing_verdict(acceptance, [{"graph_replays": 0}, {"graph_replays": 0}]), "PASS_DIAGNOSTIC")
+        self.assertEqual(passing_verdict(acceptance, []), "PASS_DIAGNOSTIC")
         for change in ({"precision": "fp64"}, {"device": "cpu", "graph": False}, {"graph": False}):
-            arguments = dict({"precision": "fp32", "device": "cuda:0", "graph": True}, **change)
-            self.assertEqual(passing_verdict(arguments), "PASS_DIAGNOSTIC")
+            arguments = dict(acceptance, **change)
+            self.assertEqual(passing_verdict(arguments, replayed), "PASS_DIAGNOSTIC")
 
     def test_acceptance_configuration(self):
         self.assertTrue(acceptance_configuration({"precision": "fp32", "device": "cuda:0", "graph": True}))
+        graph = {"precision": "fp32", "device": "cuda:0", "graph": True}
+        self.assertFalse(acceptance_configuration(graph, [{"graph_replays": 0}]))
+        self.assertTrue(acceptance_configuration(graph, [{"graph_replays": 3}]))
         for change in ({"precision": "fp64"}, {"device": "cpu"}, {"graph": False}):
             arguments = dict({"precision": "fp32", "device": "cuda:0", "graph": True}, **change)
             self.assertFalse(acceptance_configuration(arguments))
@@ -790,7 +798,7 @@ class TestBitwiseTrace(unittest.TestCase):
         self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
 
     def test_perturbation_must_fire(self):
-        """A misspelled perturbation key, a step beyond --steps, or a perturbation that never runs raises."""
+        """A misspelled key or a step beyond --steps raises; a target that fails to build is reported and fails."""
 
         def broken(device, precision, graph):
             raise RuntimeError("scene construction failed")
@@ -802,8 +810,35 @@ class TestBitwiseTrace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "names no traced configuration"):
             tet_bitwise_trace.trace(["single-cube-r2"], 2, ["cpu"], perturb=("single-cube-r2/cuda:0/fp64", 1, "force"))
         with mock.patch.dict(tet_bitwise_trace.SCENES, {"broken": (broken, "default")}):
-            with self.assertRaisesRegex(ValueError, "never applied"):
-                tet_bitwise_trace.trace(["broken"], 1, ["cpu"], perturb=("broken/cpu/fp64", 1, "force"))
+            report = tet_bitwise_trace.trace(["broken"], 1, ["cpu"], perturb=("broken/cpu/fp64", 1, "force"))
+            self.assertFalse(report["perturb"]["applied"])
+            self.assertIn("scene construction failed", report["perturb"]["error"])
+            with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                output = Path(directory) / "trace.json"
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = tet_bitwise_trace.main(
+                        [
+                            "trace",
+                            "--scenes",
+                            "broken",
+                            "--steps",
+                            "1",
+                            "--devices",
+                            "cpu",
+                            "--perturb",
+                            "broken/cpu/fp64:1",
+                            "--perturb-field",
+                            "force",
+                            "--output",
+                            str(output),
+                        ]
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("scene construction failed", stderr.getvalue())
+                written = json.loads(output.read_text())  # the report is still written
+                self.assertFalse(written["perturb"]["applied"])
+                self.assertIn("scene construction failed", written["perturb"]["error"])
+                self.assertEqual(written["scenes"]["broken/cpu/fp64"]["status"], "ERROR")
 
     def test_failed_requested_configuration_is_an_error(self):
         """A requested configuration whose construction raises is ERROR, and compare exits non-zero."""
