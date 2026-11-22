@@ -550,13 +550,15 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
 def graph_replay_growth(rows):
     """Measured CUDA graph replay evidence of the step rows: (grows, first, last, decreasing rows).
 
-    ``graph_replays`` in a row is the solver's cumulative replay count after that step. It grows when it is
-    larger at the last row than at the first one and never decreases (a cumulative counter that drops means a
-    broken or mixed record). A strict increase on every step is not required: the counter covers the solver's
-    stable-segment caches, and whether every step enters a captured segment (e.g. a step accepted at the
-    predictor without a linear solve) has not been measured on CUDA yet (P9e PR0 ran on CPU only).
+    ``graph_replays`` in a row is the solver's cumulative launch count, which includes the launch right after
+    each capture (segment_graph.py); ``graph_captures`` is the cumulative capture count. The evidence is the
+    cumulative count of replays of already captured graphs, ``graph_replays - graph_captures``: it grows when
+    it is larger at the last row than at the first and never decreases (a cumulative counter that drops means a
+    broken or mixed record). A strict increase on every step is not required: whether every step enters a
+    captured segment (e.g. a step accepted at the predictor without a linear solve) has not been measured on
+    CUDA yet (P9e PR0 ran on CPU only).
     """
-    counts = [int(r.get("graph_replays") or 0) for r in rows]
+    counts = [int(r.get("graph_replays") or 0) - int(r.get("graph_captures") or 0) for r in rows]
     if not counts:
         return False, 0, 0, 0
     decreasing = sum(1 for a, b in itertools.pairwise(counts) if b < a)
@@ -566,9 +568,9 @@ def graph_replay_growth(rows):
 def acceptance_configuration(arguments, rows=None):
     """Whether a run used the PRD acceptance configuration: FP32, CUDA and production graphs actually replayed.
 
-    The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must show the cumulative replay
-    count growing over the run (``graph_replay_growth``). Without rows only the requested configuration is
-    checked.
+    The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must show the cumulative count of
+    replays of captured graphs (launches minus captures) growing over the run (``graph_replay_growth``).
+    Without rows only the requested configuration is checked.
     """
     requested = (
         arguments.get("precision") == "fp32"

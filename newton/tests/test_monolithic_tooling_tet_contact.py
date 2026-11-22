@@ -497,6 +497,13 @@ class TestQualification(unittest.TestCase):
             self.assertEqual(criteria["graph_replays_measured"], 0)
             self.assertFalse(criteria["graph_replay_growth"]["grows"])
             self.assertTrue(all(criteria["qualification"].values()))
+            # Launch counts that grow only with captures (every launch is a capture launch) are not replay evidence.
+            recaptured = _write_single(
+                Path(directory) / "recaptured", replays=lambda step: 3 * step, captures=lambda step: 3 * step
+            )
+            criteria = evaluate(load_run(recaptured), frozen)[0]
+            self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+            self.assertFalse(criteria["graph_replay_growth"]["grows"])
             growing = _write_single(Path(directory) / "growing", replays=lambda step: 3 * step)
             criteria = evaluate(load_run(growing), frozen)[0]
             self.assertEqual(criteria["verdict"], "PASS")
@@ -627,7 +634,7 @@ def _write_stack(
     return directory
 
 
-def _write_single(directory, *, replays):
+def _write_single(directory, *, replays, captures=lambda step: 4):
     """A complete canonical single-cube record (frozen single recipe, cube_r2 at rest on the ground, 2000 steps,
     FP32 CUDA graph arguments) whose steps.jsonl rows carry ``replays(step)`` cumulative graph replays."""
     recipe_file = RECIPES["single"]
@@ -683,7 +690,7 @@ def _write_single(directory, *, replays):
             "regularization_retries": 0,
             "triplet_count": 0,
             "step_seconds": 0.01,
-            "graph_captures": 4,
+            "graph_captures": captures(step),
             "graph_replays": replays(step),
             "publication_status": "CONVERGED",
         }
@@ -900,6 +907,14 @@ class TestBitwiseTrace(unittest.TestCase):
         self.assertEqual(quick_cpu, {})  # not built on CPU
         quick_cuda = tet_bitwise_trace.identity(None, ["quick-franka-grasp"], ["cuda:0"])["input_sha256"]
         self.assertEqual(set(quick_cuda), {"scripts/monolithic_reference/fixtures/quick_cases_v1.json"})
+        # The same device predicate as the trace: quick windows are configured on cuda:0 only.
+        self.assertEqual(tet_bitwise_trace.scene_inputs(["quick-franka-grasp"], ["cuda:1"]), [])
+        for scenes, devices in (([], ["cpu"]), (["single-cube-r2"], [])):
+            with self.assertRaisesRegex(ValueError, "needs the traced scenes and devices"):
+                tet_bitwise_trace.identity(None, scenes, devices)
+        assets = tet_bitwise_trace.identity(None, ["single-cube-r2"], ["cpu"])["assets"]
+        manifest = ROOT / "asset/monolithic/files.sha256"
+        self.assertEqual(assets["manifest_sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
         missing = {"single-cube-r2": (("scripts/monolithic_reference/fixtures/absent_v1.json", "helpers"),)}
         with mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, missing):
             with self.assertRaisesRegex(FileNotFoundError, "absent_v1.json"):
@@ -910,7 +925,13 @@ class TestBitwiseTrace(unittest.TestCase):
         scenes = {
             "key/cpu/fp64": {"status": "TRACED", "records": [{"state": "s", "forces": "f", "stats": {}, "error": None}]}
         }
-        identity = {"checkout": "x", "checkout_head": "0", "newton_file": "x", "tool_sha256": "0"}
+        identity = {
+            "checkout": "x",
+            "checkout_head": "0",
+            "newton_file": "x",
+            "tool_sha256": "0",
+            "assets": {"manifest_sha256": "m"},
+        }
         cases = (
             ({"f": {"sha256": None}}, {"f": {"sha256": None}}),
             ({"f": {"sha256": "a"}}, {}),
@@ -927,6 +948,19 @@ class TestBitwiseTrace(unittest.TestCase):
                 self.assertEqual(tet_bitwise_trace.main(["compare", *map(str, paths)]), 1)
         same = {"identity": dict(identity, input_sha256={"f": {"sha256": "a"}}), "scenes": scenes}
         self.assertEqual(tet_bitwise_trace.inputs_differ(same, same), [])
+        # Equal inputs but different (or missing) asset manifests fail the comparison.
+        other = {"identity": dict(same["identity"], assets={"manifest_sha256": "n"}), "scenes": scenes}
+        unknown = {"identity": dict(same["identity"], assets={"manifest_sha256": None}), "scenes": scenes}
+        self.assertTrue(tet_bitwise_trace.assets_equal(same, same))
+        self.assertFalse(tet_bitwise_trace.assets_equal(same, other))
+        self.assertFalse(tet_bitwise_trace.assets_equal(unknown, unknown))
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            paths = [Path(directory) / "a.json", Path(directory) / "b.json"]
+            for path, report in zip(paths, (same, same), strict=True):
+                path.write_text(json.dumps(report))
+            self.assertEqual(tet_bitwise_trace.main(["compare", *map(str, paths)]), 0)
+            paths[1].write_text(json.dumps(other))
+            self.assertEqual(tet_bitwise_trace.main(["compare", *map(str, paths)]), 1)
 
     def test_perturbation_without_particles_is_reported(self):
         """--perturb on a configuration without particle arrays: reason recorded, report written, exit 1."""
@@ -962,11 +996,11 @@ class TestBitwiseTrace(unittest.TestCase):
                 self.assertIn("no particle arrays", json.loads(output.read_text())["perturb"]["error"])
 
     def test_scene_steps(self):
-        """Per-scene steps: the floating window reaches the close phase on CUDA; overrides apply per scene."""
-        recipe = json.loads((FIXTURES / "floating_hand_e1a_capsule_v1.json").read_text())
-        close_start = round(recipe["phases_s"]["approach"] / recipe["dt_s"])
-        self.assertEqual(tet_bitwise_trace.default_steps("floating-hand-e1a", "cuda:0"), close_start + 100)
-        self.assertGreaterEqual(tet_bitwise_trace.default_steps("floating-hand-e1a", "cuda:0"), 600)
+        """Per-scene steps: fixed floating windows trace their fixture window; overrides apply per scene."""
+        for name, (fixed, _) in tet_bitwise_trace.FLOATING_WINDOWS.items():
+            first, last = json.loads((FIXTURES / fixed).read_text())["window_steps"]
+            self.assertEqual(tet_bitwise_trace.default_steps(name, "cuda:0"), last - first)
+        self.assertEqual(tet_bitwise_trace.default_steps("floating-hand-e1a", "cuda:0"), 100)
         self.assertEqual(tet_bitwise_trace.default_steps("floating-hand-e1a", "cpu"), 100)
         self.assertEqual(tet_bitwise_trace.default_steps("single-cube-r2", "cuda:0"), 100)
         self.assertEqual(tet_bitwise_trace.config_steps("floating-hand-e1a", "cuda:0", steps=7), 7)
@@ -977,6 +1011,65 @@ class TestBitwiseTrace(unittest.TestCase):
             tet_bitwise_trace.trace(
                 ["single-cube-r2"], None, ["cpu"], perturb=("single-cube-r2/cpu/fp64", 101, "force")
             )
+        # Fixed windows are CUDA-only: CPU entries are NOT_APPLICABLE without building anything.
+        report = tet_bitwise_trace.trace(["floating-fist-self"], None, ["cpu"])
+        self.assertEqual(report["scenes"]["floating-fist-self/cpu/fp32"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(report["scenes"]["floating-fist-self/cuda:0/fp32"]["status"], "NOT_RUN")
+
+    def test_activity_probe_and_inactive_window(self):
+        """Loaded hand-object and A-self pairs are counted; a window without its required activity is INACTIVE."""
+        model = SimpleNamespace(shape_body=wp.array(np.array([-1, 0, 1, 2], dtype=np.int32), device="cpu"))
+        probe = tet_bitwise_trace.activity_probe(model, object_body=2)
+        loaded, idle = [[1.0, 0, 0, 0, 0, 0], [0.0] * 6], [[0.0] * 6, [0.0] * 6]
+        pairs = [
+            {"source": 1, "target": 3, "kind": "A-R", "world_wrench": loaded},  # hand-object, loaded
+            {"source": 3, "target": 0, "kind": "R-static", "world_wrench": loaded},  # object-ground, loaded
+            {"source": 1, "target": 3, "kind": "A-R", "world_wrench": idle},  # hand-object, idle
+            {"source": 1, "target": 2, "kind": "A-self", "world_wrench": loaded},  # self pair, loaded
+        ]
+        counts = probe(SimpleNamespace(variational={"actor_contact_pairs": pairs}))
+        # Only the loaded hand (body 0) - object (body 2) pair counts; object-ground (body -1) does not.
+        self.assertEqual(counts, {"object_active_pairs": 1, "self_active_pairs": 1})
+
+        def quiet(device, precision, graph):
+            from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+            solver = SimpleNamespace(last_stats=SolverMonolithic.Stats(SolverMonolithic.Status.SUCCESS, variational={}))
+            state = SimpleNamespace(particle_qd=wp.zeros(0, dtype=wp.vec3, device="cpu"))
+            return solver, state, lambda: None, lambda stats: {"object_active_pairs": 0, "self_active_pairs": 0}
+
+        with (
+            mock.patch.dict(tet_bitwise_trace.SCENES, {"quiet": (quiet, "default")}),
+            mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, {"quiet": ()}),
+            mock.patch.dict(tet_bitwise_trace.REQUIRED_ACTIVITY, {"quiet": "object_active_pairs"}),
+            mock.patch.object(tet_bitwise_trace, "step_record", lambda solver, state: {"state": "s", "stats": {}}),
+        ):
+            report = tet_bitwise_trace.trace(["quiet"], 3, ["cpu"])
+            entry = report["scenes"]["quiet/cpu/fp64"]
+            self.assertEqual(entry["status"], "INACTIVE")
+            self.assertEqual(entry["activity"]["object_active_pairs"], {"steps_active": 0, "max": 0})
+            self.assertIn("does not test that contact", entry["error"])
+            self.assertEqual(tet_bitwise_trace.compare(report, report)["quiet/cpu/fp64"]["verdict"], "INACTIVE")
+            with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                output = Path(directory) / "trace.json"
+                code = tet_bitwise_trace.main(
+                    ["trace", "--scenes", "quiet", "--steps", "3", "--devices", "cpu", "--output", str(output)]
+                )
+                self.assertEqual(code, 1)
+
+    def test_floating_windows_are_active_on_cuda(self):
+        """CUDA only: both fixed-state windows replay to their start and show their required activity."""
+        from scripts.monolithic_reference import floating_hand_scenes  # noqa: PLC0415
+
+        if not wp.get_cuda_device_count():
+            self.skipTest("fixed-state floating windows need CUDA")
+        if not floating_hand_scenes.ALLEGRO.is_dir():
+            self.skipTest(f"retained Allegro asset missing at {floating_hand_scenes.ALLEGRO}")
+        report = tet_bitwise_trace.trace(list(tet_bitwise_trace.FLOATING_WINDOWS), 5, ["cuda:0"])
+        for name, (_, required) in tet_bitwise_trace.FLOATING_WINDOWS.items():
+            entry = report["scenes"][f"{name}/cuda:0/fp32"]
+            self.assertEqual(entry["status"], "TRACED", entry.get("error"))
+            self.assertGreater(entry["activity"][required]["steps_active"], 0)
 
     def test_floating_hand_factory_steps_on_cpu(self):
         """The P9d floating-base window builds a floating tree and publishes one CPU FP64 step."""
@@ -986,13 +1079,15 @@ class TestBitwiseTrace(unittest.TestCase):
             self.skipTest(f"retained Allegro asset missing at {floating_hand_scenes.ALLEGRO}")
         factory, kind = tet_bitwise_trace.SCENES["floating-hand-e1a"]
         self.assertEqual(kind, "default")
-        solver, _state, advance = factory("cpu", "fp64", False)
+        solver, _state, advance, probe = factory("cpu", "fp64", False)
         self.assertGreater(solver._floating.count, 0)
         advance()
         stats = solver.last_stats
         self.assertFalse(stats.rolled_back)
         self.assertIn(stats.variational["publication_status"], ("CONVERGED", "STOPPED_ACCEPTED"))
         self.assertIn("floating_com", solver._states.schema)
+        # The approach step has no hand-object or self contact (E1a has no self-collision block).
+        self.assertEqual(probe(stats), {"object_active_pairs": 0, "self_active_pairs": 0})
 
     def test_perturbation_must_fire(self):
         """A misspelled key or a step beyond --steps raises; a target that fails to build is reported and fails."""
@@ -1069,6 +1164,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "newton_file": "x",
             "tool_sha256": "0",
             "input_sha256": {},
+            "assets": {"manifest_sha256": "m"},
         }
         good = {
             "key/cpu/fp64": {"status": "TRACED", "records": [{"state": "s", "forces": "f", "stats": {}, "error": None}]}
