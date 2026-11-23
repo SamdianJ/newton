@@ -200,8 +200,12 @@ def test_reset_replays_the_first_steps(test, device):
             solver.reset_state(state, dt=mws.DT)
             test.assertIsNone(mw.first_difference(mw.state_arrays(state), initial))
             if kind == "floating":
+                # The fingers carry load by step 8 (the recorder test replays 8 steps) and at the end.
                 tree = [i for i, label in enumerate(model.body_label) if label.rsplit("/", 1)[-1] in ("left", "right")]
-                test.assertGreater(float(np.abs(first[-1]["contact_body_force"][tree, :3]).max()), 0.0)
+                for index in (7, count - 1):
+                    test.assertGreater(float(np.abs(first[index]["contact_body_force"][tree, :3]).max()), 1.0e-3)
+            # The trace tool records every compared Stats field, also those kept as NumPy scalars in FP32.
+            test.assertLessEqual(set(criteria.STEP_FIELDS), set(trace.step_record(solver, state)["stats"]))
             for a, b in zip(first, advance(count), strict=True):
                 differing = {name for name in a if a[name].tobytes() != b[name].tobytes()}
                 test.assertLessEqual(differing, set(runner.COUNTERS))
@@ -738,6 +742,19 @@ class TestMultiWorldCriteria(unittest.TestCase):
                 {"batch_worlds": (0,), "skip_solo": (1, 2)},
                 "the batch holds worlds [0], not all 3 worlds of the fixture",
             ),
+            # Receipt and batch agree on two worlds; only the committed fixture knows there are three.
+            "batch and receipt agree on fewer worlds": (
+                {"batch_worlds": (0, 1), "skip_solo": (2,), "batch": {"fixture_world_count": 2}},
+                "the batch holds worlds [0, 1], not all 3 worlds of the fixture",
+            ),
+            "batch without the input manifest": (
+                {
+                    "batch": {"input_manifest_sha256": None},
+                    **{f"solo-w{w}": {"input_manifest_sha256": None} for w in range(3)},
+                    "recording_receipt": {"input_manifest_sha256": None},
+                },
+                "the batch did not record the frozen input manifest",
+            ),
             "batch without a reset world": (
                 {"batch_worlds": (0, 2)},
                 "the batch lacks worlds of the reset plan",
@@ -761,6 +778,43 @@ class TestMultiWorldCriteria(unittest.TestCase):
                 _, verdict = self._judge("NOT_RUN", **options)
                 self.assertEqual(verdict["failed"], [])
                 self.assertIn(problem, verdict["binding_problems"])
+        # A solo record of an earlier recorder, without the newer keys: unbound, not an exception.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "fp32"
+            _write_case(root)
+            path = root / "solo-w1/run.json"
+            old = json.loads(path.read_text())
+            del old["input_manifest_sha256"], old["fixture"]
+            path.write_text(json.dumps(old))
+            with (
+                patch.object(criteria, "judge_identity", lambda: {"commit": COMMIT, "file_status": ""}),
+                patch.object(
+                    criteria,
+                    "committed_blob",
+                    lambda c, p: FIXTURE_BLOB if "sharpa" in p else criteria.GATES_PATH.read_bytes(),
+                ),
+            ):
+                _, verdict = criteria.evaluate(root)
+            self.assertEqual(verdict["verdict"], "NOT_RUN")
+            self.assertIn("solo-w1 differs from the batch in input_manifest_sha256", verdict["binding_problems"])
+            self.assertIn("solo-w1 differs from the batch in fixture", verdict["binding_problems"])
+        # The reset must follow the complete scene.
+        receipt = {
+            "source_sha": COMMIT,
+            "scene": "sharpa-recorded-10mm",
+            "worlds": [0, 1, 2],
+            "fixture": criteria.SCENE_FIXTURES["sharpa-recorded-10mm"],
+            "fixture_sha256": hashlib.sha256(FIXTURE_BLOB).hexdigest(),
+            "fixture_world_count": 3,
+            "reset_plan": PLAN,
+            "scene_steps": SCENE_STEPS,
+        }
+        judge = {"commit": COMMIT, "file_status": ""}
+        blob = lambda c, p: FIXTURE_BLOB if "sharpa" in p else criteria.GATES_PATH.read_bytes()  # noqa: E731
+        with patch.object(criteria, "committed_blob", blob):
+            self.assertEqual(criteria.binding_problems(receipt, judge, criteria.GATES_PATH), [])
+            shorter = criteria.binding_problems({**receipt, "scene_steps": SCENE_STEPS - 1}, judge, criteria.GATES_PATH)
+        self.assertEqual(shorter, ["the reset does not follow the complete scene"])
         _, verdict = self._judge("NOT_RUN", skip_solo=(2,))
         self.assertEqual((verdict["failed"], verdict["not_run"]), ([], ["world 2: gates", "world 2: solo"]))
         _, verdict = self._judge("NOT_RUN", replay_steps=REPLAY - 2)

@@ -387,8 +387,11 @@ def evaluate(directory, gates_path=GATES_PATH):
             "reset_plan",
             "input_manifest_sha256",
         ):
-            if run[key] != receipt[key]:
+            # ``get``: a record written by an earlier recorder lacks newer keys and is then unbound, not an error.
+            if run.get(key) != receipt.get(key):
                 binding.append(f"{name} differs from the batch in {key}")
+    if not isinstance(receipt.get("input_manifest_sha256"), str):
+        binding.append("the batch did not record the frozen input manifest")
     regression, regression_dir = None, None
     recordings = sorted((directory / "regression-sharpa").glob("**/recording/trajectory-index.json"))
     if len(recordings) == 1:
