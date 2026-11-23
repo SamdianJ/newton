@@ -70,9 +70,11 @@ with ``--allow-module-diff`` (an acknowledged builder change, kept in the compar
 output). The retained asset root and the sha256 of its tracked manifest are recorded,
 and ``compare`` requires equal manifests. ``compare`` also fails when either traced
 checkout's ``newton/`` status is not empty (unknown counts as dirty), and ``trace``
-re-hashes the ``newton/`` status, the tool and the scene-builder modules after tracing
-and exits non-zero on any change (``identity_drift``). The comparison output records
-``passed`` and ``unacknowledged_module_diffs``.
+recomputes the checkout HEAD and ``newton/`` status, the tool and its HEAD, the inputs
+and the scene-builder modules after tracing and exits non-zero on any change
+(``identity_drift``). ``compare`` fails when either report lacks ``identity_drift`` or
+was written by a tool other than the one comparing (``tool_sha256``). The comparison
+output records ``passed`` and ``unacknowledged_module_diffs``.
 
 The report records the solver's graph capture/replay totals from its Stats and the
 hashed state array names.
@@ -800,21 +802,35 @@ def modules_differ(a, b):
     )
 
 
-# Identity fields that must not change while a trace runs: the traced checkout's newton/ status, the tool and the
-# scene-builder modules. ``trace`` re-hashes them at the end and fails on any change.
-STABLE_IDENTITY = ("checkout_newton_status", "tool_sha256", "scene_modules")
+# Identity fields that must not change while a trace runs: the traced checkout's HEAD and newton/ status, the
+# tool (content and its checkout's HEAD), the inputs and the scene-builder modules. ``trace`` recomputes them at
+# the end and fails on any change, so a commit made in the traced worktree during a trace (clean before and after)
+# is caught by the HEAD.
+STABLE_IDENTITY = (
+    "checkout_head",
+    "checkout_newton_status",
+    "tool_sha256",
+    "tool_head",
+    "input_sha256",
+    "scene_modules",
+)
 
 
 def identity_drift(initial, scenes, devices):
     """Fields of ``STABLE_IDENTITY`` whose value at the end of a trace differs from ``initial``: {field: (before,
-    after)}."""
-    checkout = Path(initial["checkout"])
-    now = {
-        "checkout_newton_status": _git(checkout, "status", "--porcelain", "--", "newton"),
-        "tool_sha256": hashlib.sha256(TOOL.read_bytes()).hexdigest(),
-        "scene_modules": scene_modules(scenes, devices),
-    }
+    after)}. An identity that can no longer be computed (e.g. a deleted input) is a drift of ``identity``."""
+    try:
+        now = identity(None, scenes, devices)
+    except (OSError, ValueError, RuntimeError) as failure:
+        return {"identity": (None, f"{type(failure).__name__}: {failure}")}
+    if now["checkout"] != initial.get("checkout"):
+        return {"checkout": (initial.get("checkout"), now["checkout"])}
     return {name: (initial.get(name), now[name]) for name in STABLE_IDENTITY if initial.get(name) != now[name]}
+
+
+def tool_sha256():
+    """sha256 of this tool's file as it runs now."""
+    return hashlib.sha256(TOOL.read_bytes()).hexdigest()
 
 
 def newton_clean(report):
@@ -892,9 +908,15 @@ def main(argv=None):
         "a": {"file": str(args.a), **{k: a["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
         "b": {"file": str(args.b), **{k: b["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
         "tool_sha256_equal": a["identity"]["tool_sha256"] == b["identity"]["tool_sha256"],
-        # A trace of a dirty (or unknown) newton/ tree, or one whose identity drifted while tracing, proves nothing.
+        # Both traces were made by the tool that compares them (a report of an older tool may lack checks).
+        "tool_sha256_matches_compare": {
+            "a": a["identity"].get("tool_sha256") == tool_sha256(),
+            "b": b["identity"].get("tool_sha256") == tool_sha256(),
+        },
+        # A trace of a dirty (or unknown) newton/ tree, or one whose identity drifted while tracing (or that did
+        # not record the end-of-trace check at all), proves nothing.
         "newton_clean": {"a": newton_clean(a), "b": newton_clean(b)},
-        "identity_drift": {"a": a.get("identity_drift", {}), "b": b.get("identity_drift", {})},
+        "identity_drift": {"a": a.get("identity_drift"), "b": b.get("identity_drift")},
         "assets_equal": assets_equal(a, b),
         "inputs_differ": inputs_differ(a, b),
         "modules_differ": modules_differ(a, b),
@@ -911,8 +933,9 @@ def main(argv=None):
         and result["assets_equal"]
         and not result["inputs_differ"]
         and not result["unacknowledged_module_diffs"]
+        and all(result["tool_sha256_matches_compare"].values())
         and all(result["newton_clean"].values())
-        and not any(result["identity_drift"].values())
+        and all(drift == {} for drift in result["identity_drift"].values())
     )
     text = json.dumps(result, indent=2)
     if args.output is not None:

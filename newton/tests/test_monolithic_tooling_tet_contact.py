@@ -64,6 +64,8 @@ RECIPES = {
     "single": FIXTURES / "tet_contact_single_frozen_v1.json",
 }
 GATES = json.loads((FIXTURES / "tet_contact_gates_frozen_v1.json").read_text())
+# Synthetic trace reports for compare: written by this tool, with an empty end-of-trace identity drift.
+TOOL_SHA = hashlib.sha256(tet_bitwise_trace.TOOL.read_bytes()).hexdigest()
 # The ladder's first rung (draft gates) is exercised with an explicit draft copy.
 DRAFT_GATES = dict(GATES, status="draft")
 METHOD = FIXTURES / "tet_contact_method_draft_v1.json"
@@ -988,7 +990,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout": "x",
             "checkout_head": "0",
             "newton_file": "x",
-            "tool_sha256": "0",
+            "tool_sha256": TOOL_SHA,
             "checkout_newton_status": "",
             "assets": {"manifest_sha256": "m"},
         }
@@ -998,18 +1000,22 @@ class TestBitwiseTrace(unittest.TestCase):
             ({"f": {"sha256": "a"}}, {"f": {"sha256": "b"}}),
         )
         for left, right in cases:
-            a = {"identity": dict(identity, input_sha256=left), "scenes": scenes}
-            b = {"identity": dict(identity, input_sha256=right), "scenes": scenes}
+            a = {"identity": dict(identity, input_sha256=left), "scenes": scenes, "identity_drift": {}}
+            b = {"identity": dict(identity, input_sha256=right), "scenes": scenes, "identity_drift": {}}
             self.assertEqual(tet_bitwise_trace.inputs_differ(a, b), ["f"])
             with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
                 paths = [Path(directory) / "a.json", Path(directory) / "b.json"]
                 for path, report in zip(paths, (a, b), strict=True):
                     path.write_text(json.dumps(report))
                 self.assertEqual(tet_bitwise_trace.main(["compare", *map(str, paths)]), 1)
-        same = {"identity": dict(identity, input_sha256={"f": {"sha256": "a"}}), "scenes": scenes}
+        same = {"identity": dict(identity, input_sha256={"f": {"sha256": "a"}}), "scenes": scenes, "identity_drift": {}}
         self.assertEqual(tet_bitwise_trace.inputs_differ(same, same), [])
         # Equal inputs but different (or missing) asset manifests fail the comparison.
-        other = {"identity": dict(same["identity"], assets={"manifest_sha256": "n"}), "scenes": scenes}
+        other = {
+            "identity": dict(same["identity"], assets={"manifest_sha256": "n"}),
+            "scenes": scenes,
+            "identity_drift": {},
+        }
         unknown = {"identity": dict(same["identity"], assets={"manifest_sha256": None}), "scenes": scenes}
         self.assertTrue(tet_bitwise_trace.assets_equal(same, same))
         self.assertFalse(tet_bitwise_trace.assets_equal(same, other))
@@ -1218,7 +1224,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout": "x",
             "checkout_head": "0",
             "newton_file": "x",
-            "tool_sha256": "0",
+            "tool_sha256": TOOL_SHA,
             "checkout_newton_status": "",
             "input_sha256": {},
             "assets": {"manifest_sha256": "m"},
@@ -1227,9 +1233,17 @@ class TestBitwiseTrace(unittest.TestCase):
         scenes = {
             "key/cpu/fp64": {"status": "TRACED", "records": [{"state": "s", "forces": "f", "stats": {}, "error": None}]}
         }
-        a = {"identity": identity, "scenes": scenes}
-        b = {"identity": dict(identity, scene_modules={"m1": {"path": "b/m1.py", "sha256": "1"}}), "scenes": scenes}
-        c = {"identity": dict(identity, scene_modules={"m1": {"path": "a/m1.py", "sha256": "2"}}), "scenes": scenes}
+        a = {"identity": identity, "scenes": scenes, "identity_drift": {}}
+        b = {
+            "identity": dict(identity, scene_modules={"m1": {"path": "b/m1.py", "sha256": "1"}}),
+            "scenes": scenes,
+            "identity_drift": {},
+        }
+        c = {
+            "identity": dict(identity, scene_modules={"m1": {"path": "a/m1.py", "sha256": "2"}}),
+            "scenes": scenes,
+            "identity_drift": {},
+        }
         self.assertEqual(tet_bitwise_trace.modules_differ(a, b), [])  # paths may differ, bytes must not
         self.assertEqual(tet_bitwise_trace.modules_differ(a, c), ["m1"])
         self.assertEqual(tet_bitwise_trace.modules_differ(a, {"identity": dict(identity, scene_modules={})}), ["m1"])
@@ -1247,12 +1261,12 @@ class TestBitwiseTrace(unittest.TestCase):
             self.assertEqual((written["modules_differ"], written["modules_allowed_to_differ"]), (["m1"], ["m1"]))
 
     @staticmethod
-    def _report(status="", drift=None):
+    def _report(status="", drift=None, *, tool=None):
         identity = {
             "checkout": "x",
             "checkout_head": "0",
             "newton_file": "x",
-            "tool_sha256": "0",
+            "tool_sha256": TOOL_SHA,
             "input_sha256": {},
             "assets": {"manifest_sha256": "m"},
             "scene_modules": {},
@@ -1262,9 +1276,11 @@ class TestBitwiseTrace(unittest.TestCase):
         scenes = {
             "key/cpu/fp64": {"status": "TRACED", "records": [{"state": "s", "forces": "f", "stats": {}, "error": None}]}
         }
+        if tool is not None:
+            identity["tool_sha256"] = tool
         report = {"identity": identity, "scenes": scenes}
-        if drift is not None:
-            report["identity_drift"] = drift
+        if drift != "missing":
+            report["identity_drift"] = {} if drift is None else drift
         return report
 
     def _compare(self, a, b):
@@ -1277,7 +1293,8 @@ class TestBitwiseTrace(unittest.TestCase):
             return code, json.loads(output.read_text())
 
     def test_compare_requires_clean_newton_trees(self):
-        """A dirty or unknown newton/ status on either side fails the comparison; passed is recorded."""
+        """A dirty or unknown newton/ status, a drift, a missing drift record or another tool's report fails the
+        comparison; passed is recorded."""
         code, result = self._compare(self._report(), self._report())
         self.assertEqual((code, result["passed"], result["unacknowledged_module_diffs"]), (0, True, []))
         for a, b in (
@@ -1291,9 +1308,18 @@ class TestBitwiseTrace(unittest.TestCase):
             self.assertFalse(all(result["newton_clean"].values()))
         code, result = self._compare(self._report(drift={"tool_sha256": ["0", "1"]}), self._report())
         self.assertEqual((code, result["passed"]), (1, False))
+        # Reports without the end-of-trace check (an older tool) or from another tool version never pass.
+        code, result = self._compare(self._report(drift="missing"), self._report(drift="missing"))
+        self.assertEqual((code, result["passed"], result["identity_drift"]), (1, False, {"a": None, "b": None}))
+        code, result = self._compare(self._report(tool="0"), self._report(tool="0"))
+        self.assertTrue(result["tool_sha256_equal"])
+        self.assertEqual(
+            (code, result["passed"], result["tool_sha256_matches_compare"]), (1, False, {"a": False, "b": False})
+        )
 
     def test_trace_fails_when_identity_changes(self):
-        """trace re-hashes the newton/ status, the tool and the scene-builder modules at the end and fails on change."""
+        """trace recomputes the checkout HEAD and newton/ status, the tool and its HEAD, the inputs and the
+        scene-builder modules at the end and fails on any change; an unchanged trace passes."""
 
         def quiet(device, precision, graph):
             from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
@@ -1304,28 +1330,38 @@ class TestBitwiseTrace(unittest.TestCase):
 
         git = tet_bitwise_trace._git
         with tempfile.TemporaryDirectory() as directory:
-            tool = Path(directory) / "tool.py"
-            tool.write_text("tool")
-            status = {"value": ""}
+            tool, data = Path(directory) / "tool.py", Path(directory) / "input.json"
+            git_state = {"status": "", "head": "a" * 40}
 
             def fake_git(root, *command):
-                return status["value"] if command[:1] == ("status",) else git(root, *command)
+                if command[:1] == ("status",):
+                    return git_state["status"]
+                if command == ("rev-parse", "HEAD"):
+                    return git_state["head"]
+                return git(root, *command)
 
-            modules = {"value": {"m": {"path": "m.py", "sha256": "1"}}}
+            modules = {}
             cases = {
-                "checkout_newton_status": lambda: status.update(value=" M newton/_src/x.py"),
-                "tool_sha256": lambda: tool.write_text("edited"),
-                "scene_modules": lambda: modules.update(value={"m": {"path": "m.py", "sha256": "2"}}),
+                None: (lambda: None, set()),
+                "checkout_newton_status": (lambda: git_state.update(status=" M newton/_src/x.py"), None),
+                # A commit in the traced worktree while tracing: the tree is clean before and after, HEAD moves.
+                "checkout_head": (lambda: git_state.update(head="b" * 40), {"checkout_head", "tool_head"}),
+                "tool_sha256": (lambda: tool.write_text("edited"), None),
+                "input_sha256": (lambda: data.write_text("rewritten"), None),
+                "scene_modules": (lambda: modules.update(value={"m": {"path": "m.py", "sha256": "2"}}), None),
             }
-            for field, change in cases.items():
+            for field, (change, expected) in cases.items():
                 with self.subTest(field=field):
-                    status["value"], modules["value"] = "", {"m": {"path": "m.py", "sha256": "1"}}
+                    git_state.update(status="", head="a" * 40)
+                    modules["value"] = {"m": {"path": "m.py", "sha256": "1"}}
                     tool.write_text("tool")
+                    data.write_text("input")
                     changes = [change]
                     output = Path(directory) / f"{field}.json"
+                    # An absolute input name resolves to itself under any root.
                     with (
                         mock.patch.dict(tet_bitwise_trace.SCENES, {"quiet": (quiet, "default")}),
-                        mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, {"quiet": ()}),
+                        mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, {"quiet": ((str(data), "checkout"),)}),
                         mock.patch.dict(tet_bitwise_trace.SCENE_MODULES, {"quiet": ()}),
                         mock.patch.object(tet_bitwise_trace, "_git", fake_git),
                         mock.patch.object(tet_bitwise_trace, "TOOL", tool),
@@ -1337,9 +1373,13 @@ class TestBitwiseTrace(unittest.TestCase):
                         code = tet_bitwise_trace.main(
                             ["trace", "--scenes", "quiet", "--steps", "1", "--devices", "cpu", "--output", str(output)]
                         )
-                    self.assertEqual(code, 1)
-                    self.assertIn("identity changed during the trace", stderr.getvalue())
-                    self.assertEqual(list(json.loads(output.read_text())["identity_drift"]), [field])
+                    drift = json.loads(output.read_text())["identity_drift"]
+                    self.assertEqual(set(drift), {field} if expected is None else expected)
+                    if field is None:
+                        self.assertEqual(code, 0, stderr.getvalue())
+                    else:
+                        self.assertEqual(code, 1)
+                        self.assertIn("identity changed during the trace", stderr.getvalue())
 
     def test_floating_windows_are_active_on_cuda(self):
         """CUDA only: both fixed-state windows replay to their start and show their required activity, in every
@@ -1459,7 +1499,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout": "x",
             "checkout_head": "0",
             "newton_file": "x",
-            "tool_sha256": "0",
+            "tool_sha256": TOOL_SHA,
             "checkout_newton_status": "",
             "input_sha256": {},
             "assets": {"manifest_sha256": "m"},
@@ -1471,7 +1511,7 @@ class TestBitwiseTrace(unittest.TestCase):
             paths = {}
             for name, scenes in (("good", good), ("broken", {**good, **report["scenes"]})):
                 paths[name] = Path(directory) / f"{name}.json"
-                paths[name].write_text(json.dumps({"identity": identity, "scenes": scenes}))
+                paths[name].write_text(json.dumps({"identity": identity, "scenes": scenes, "identity_drift": {}}))
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(tet_bitwise_trace.main(["compare", str(paths["good"]), str(paths["good"])]), 0)
                 self.assertEqual(tet_bitwise_trace.main(["compare", str(paths["broken"]), str(paths["broken"])]), 1)
