@@ -1,0 +1,22 @@
+{
+  "schema": "monolithic-multi-world-sharpa/v1",
+  "scene": "sharpa-recorded-10mm",
+  "description": "Eight co-located worlds of the recorded Sharpa cube grasp. World 0 is the unchanged scene; the others shift the cube's initial position in the table plane and scale the tet shear modulus. After the recorded trajectory, three worlds are reset to their initial state and replay to the end of the close window.",
+  "units": {"cube_offset_m": "m, table-plane x and y", "shear_modulus_scale": "dimensionless factor on the tet shear modulus"},
+  "worlds": [
+    {"cube_offset_m": [0.0, 0.0], "shear_modulus_scale": 1.0},
+    {"cube_offset_m": [0.001, 0.0], "shear_modulus_scale": 0.95},
+    {"cube_offset_m": [-0.001, 0.0], "shear_modulus_scale": 0.97},
+    {"cube_offset_m": [0.0, 0.001], "shear_modulus_scale": 0.99},
+    {"cube_offset_m": [0.0, -0.001], "shear_modulus_scale": 1.01},
+    {"cube_offset_m": [0.0007, 0.0007], "shear_modulus_scale": 1.03},
+    {"cube_offset_m": [-0.0007, 0.0007], "shear_modulus_scale": 1.05},
+    {"cube_offset_m": [0.0005, -0.0005], "shear_modulus_scale": 1.0}
+  ],
+  "reset_plan": {
+    "after_step": 8667,
+    "worlds": [1, 4, 6],
+    "replay_steps": 3510,
+    "others": "hold the targets of the last recorded step"
+  }
+}
