@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "status": "draft",
-  "description": "DRAFT gate proposal for P9e E1-E3 (plan K12), AWAITING USER APPROVAL. Not frozen: tet_contact_criteria never awards PASS against this file (verdict PASS_ON_DRAFT_GATES at best). When the user approves, the values move unchanged into tet_contact_gates_frozen_v1.json (guarded by guard_monolithic.py). The energy tolerances are placeholders until the FP64 judge has measured its noise on the B0 baselines (K12).",
+  "status": "frozen",
+  "description": "P9e E1-E3 acceptance gates, frozen by user approval 2026-11-23 with the draft values unchanged (plan K12). B0 single-body baselines at 4eba1579 (FP32 and FP64 CUDA graph, 2000 steps each) measured every rest-phase frame energy increment <= 0, far below the energy tolerance. Guarded by guard_monolithic.py; the judge's PASS requires this file.",
   "eps_m": 0.0005,
   "hard_failure_max": 0,
   "strict_intersection": {

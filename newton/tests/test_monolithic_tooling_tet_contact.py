@@ -60,7 +60,9 @@ RECIPES = {
     "E3": FIXTURES / "tet_contact_e3_bin_frozen_v1.json",
     "single": FIXTURES / "tet_contact_single_frozen_v1.json",
 }
-GATES = json.loads((FIXTURES / "tet_contact_gates_draft_v1.json").read_text())
+GATES = json.loads((FIXTURES / "tet_contact_gates_frozen_v1.json").read_text())
+# The ladder's first rung (draft gates) is exercised with an explicit draft copy.
+DRAFT_GATES = dict(GATES, status="draft")
 METHOD = FIXTURES / "tet_contact_method_draft_v1.json"
 MU = YOUNG_MODULUS / (2 * (1 + POISSON_RATIO))
 LAMBDA = YOUNG_MODULUS * POISSON_RATIO / ((1 + POISSON_RATIO) * (1 - 2 * POISSON_RATIO))
@@ -256,7 +258,7 @@ class TestEnergyAndForce(unittest.TestCase):
         """Synthetic resting stacks: balanced, without load path, overlapping and energy-gaining records."""
         with tempfile.TemporaryDirectory() as directory:
             good = _write_stack(Path(directory) / "good", gap=0.0003)
-            criteria, _ = evaluate(load_run(good), GATES)
+            criteria, _ = evaluate(load_run(good), DRAFT_GATES)
             gates = criteria["gates"]
             self.assertAlmostEqual(gates["force_balance_ratio"]["value"], 1.0, places=9)
             self.assertTrue(gates["force_balance_ratio"]["pass"])
@@ -430,7 +432,7 @@ class TestQualification(unittest.TestCase):
             draft_recipe = directory / "draft.json"
             draft_recipe.write_text(json.dumps(draft))
             cases = [
-                (GATES, self.manifest(), canonical_method, "PASS_ON_DRAFT_GATES"),
+                (DRAFT_GATES, self.manifest(), canonical_method, "PASS_ON_DRAFT_GATES"),
                 (frozen, self.manifest(recipe_file=draft_recipe), canonical_method, "NOT_FROZEN_RECIPE"),
                 (frozen, self.manifest(recipe_file=changed_recipe), canonical_method, "NON_CANONICAL_RECIPE"),
                 # Canonical hash but altered content in the record.
