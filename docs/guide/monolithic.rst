@@ -294,7 +294,13 @@ tolerances use only its own reference residual, and its ratios are reported in
 ``Stats.variational["tet_min_det_f"]`` lists the minimum det F of each body,
 and a ``TET_INVERSION`` failure names the bodies below the guard. Tet-shape
 pairs in ``actor_contact_pairs`` are split per body and carry a ``"tet"`` key;
-a single body keeps the records without it. Different tet bodies do not touch
+a single body keeps the records without it. Tet pair records exist only for
+actor-sampled contact: FREE rigid targets (kind ``R-T``) and, when the scene
+has cloth or cables, every particle-colliding shape (kind ``tet-shape``).
+Without cloth or cables, tet contact with static shapes and articulation links
+uses the legacy sample path and produces no pair record, so a scene of tets and
+static shapes only (such as a stack or a bin) has none.
+Different tet bodies do not touch
 each other: there is no tet-tet contact, so overlapping bodies pass through
 each other.
 

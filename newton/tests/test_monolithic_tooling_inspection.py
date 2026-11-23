@@ -597,6 +597,47 @@ def check_guards(test, device, precision):
     test.assertTrue(run.last_stats.converged)
 
 
+def test_several_tets_capture(test, device):
+    """Schema 2 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
+    from newton.tests.test_monolithic_tet_multibody import (  # noqa: PLC0415
+        face_tet_by_position,
+        make_solver,
+        tet_builder,
+    )
+
+    builder, cables = tet_builder(ground=True, cable=True)
+    model = builder.finalize(device=device)
+    run = make_solver(model, cable_inputs=cables)
+    state = run.create_state(dt=0.001)
+    run.step(state, state, run.create_control(), dt=0.001)
+    test.assertTrue(run.last_stats.converged, run.last_stats)
+    result = inspection.capture(run, state)
+    schema, arrays = result["schema"], result["arrays"]
+    test.assertEqual(schema["schema_version"], 2)
+    # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
+    centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
+    np.testing.assert_array_equal(arrays["tet_element_tet"], np.where(centers < 0.05, 0, 1))
+    pairs = run.last_stats.variational["actor_contact_pairs"]
+    expected = [p["tet"] if p["source"] == -1 else -1 for p in pairs]
+    test.assertEqual(sorted(t for t in expected if t >= 0), [0, 1])
+    np.testing.assert_array_equal(arrays["pair_tet"], expected)
+    test.assertTrue((arrays["pair_tet"][arrays["pair_source"] != -1] == -1).all())
+    # Each tet-shape pair wrench is the sum of the records of its tet's faces.
+    faces = run._contact._batch.all_samples.faces.numpy()[arrays["contact_identity"].astype(np.int64)]
+    face_tet = face_tet_by_position(model)
+    for index in np.flatnonzero(arrays["pair_source"] == -1):
+        mask = (arrays["contact_source"] == -1) & (face_tet[faces] == arrays["pair_tet"][index])
+        mask &= arrays["contact_identity"].astype(np.int64) >= run._contact.legacy_count
+        wrench = arrays["pair_wrench"][index]
+        # The summation order differs (fixed tree vs. sequential): components that cancel to ~1e-20 differ there.
+        np.testing.assert_allclose(
+            wrench,
+            arrays["contact_wrench"][mask].astype(np.float64).sum(axis=0),
+            rtol=1e-12,
+            atol=1e-12 * np.abs(wrench).max(),
+        )
+
+
 class TestToolingInspection(unittest.TestCase):
     pass
 
@@ -613,6 +654,7 @@ for function in (
     test_cable_contact_capture,
     test_self_collision_capture,
     test_guards,
+    test_several_tets_capture,
 ):
     add_function_test(TestToolingInspection, function.__name__, function, devices=get_test_devices())
 
