@@ -68,7 +68,11 @@ all, as a difference. The path and sha256 of the scene-builder modules those sce
 are recorded as well; ``compare`` fails on a module whose bytes differ unless it is named
 with ``--allow-module-diff`` (an acknowledged builder change, kept in the comparison
 output). The retained asset root and the sha256 of its tracked manifest are recorded,
-and ``compare`` requires equal manifests.
+and ``compare`` requires equal manifests. ``compare`` also fails when either traced
+checkout's ``newton/`` status is not empty (unknown counts as dirty), and ``trace``
+re-hashes the ``newton/`` status, the tool and the scene-builder modules after tracing
+and exits non-zero on any change (``identity_drift``). The comparison output records
+``passed`` and ``unacknowledged_module_diffs``.
 
 The report records the solver's graph capture/replay totals from its Stats and the
 hashed state array names.
@@ -796,6 +800,28 @@ def modules_differ(a, b):
     )
 
 
+# Identity fields that must not change while a trace runs: the traced checkout's newton/ status, the tool and the
+# scene-builder modules. ``trace`` re-hashes them at the end and fails on any change.
+STABLE_IDENTITY = ("checkout_newton_status", "tool_sha256", "scene_modules")
+
+
+def identity_drift(initial, scenes, devices):
+    """Fields of ``STABLE_IDENTITY`` whose value at the end of a trace differs from ``initial``: {field: (before,
+    after)}."""
+    checkout = Path(initial["checkout"])
+    now = {
+        "checkout_newton_status": _git(checkout, "status", "--porcelain", "--", "newton"),
+        "tool_sha256": hashlib.sha256(TOOL.read_bytes()).hexdigest(),
+        "scene_modules": scene_modules(scenes, devices),
+    }
+    return {name: (initial.get(name), now[name]) for name in STABLE_IDENTITY if initial.get(name) != now[name]}
+
+
+def newton_clean(report):
+    """The traced checkout's newton/ tree was clean (git status empty; unknown or missing counts as dirty)."""
+    return report["identity"].get("checkout_newton_status") == ""
+
+
 def assets_equal(a, b):
     """Both traces used retained assets with the same tracked manifest (a missing manifest never matches)."""
     x = (a["identity"].get("assets") or {}).get("manifest_sha256")
@@ -847,9 +873,14 @@ def main(argv=None):
         report = {"identity": identity(args.expect_checkout, args.scenes, args.devices)}
         perturb = None if args.perturb is None else (*args.perturb, args.perturb_field)
         report.update(trace(args.scenes, args.steps, args.devices, perturb=perturb, scene_steps=scene_steps))
+        # The checkout, the tool and the scene builders must be the ones hashed at the start.
+        report["identity_drift"] = identity_drift(report["identity"], args.scenes, args.devices)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report) + "\n")
         print(json.dumps({k: v["status"] for k, v in report["scenes"].items()}, indent=1))
+        if report["identity_drift"]:
+            print(f"identity changed during the trace: {sorted(report['identity_drift'])}", file=sys.stderr)
+            return 1
         if perturb is not None and not report["perturb"]["applied"]:
             print(f"--perturb was not applied: {report['perturb']['error']}", file=sys.stderr)
             return 1
@@ -861,28 +892,33 @@ def main(argv=None):
         "a": {"file": str(args.a), **{k: a["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
         "b": {"file": str(args.b), **{k: b["identity"][k] for k in ("checkout", "checkout_head", "newton_file")}},
         "tool_sha256_equal": a["identity"]["tool_sha256"] == b["identity"]["tool_sha256"],
+        # A trace of a dirty (or unknown) newton/ tree, or one whose identity drifted while tracing, proves nothing.
+        "newton_clean": {"a": newton_clean(a), "b": newton_clean(b)},
+        "identity_drift": {"a": a.get("identity_drift", {}), "b": b.get("identity_drift", {})},
         "assets_equal": assets_equal(a, b),
         "inputs_differ": inputs_differ(a, b),
         "modules_differ": modules_differ(a, b),
         "modules_allowed_to_differ": sorted(args.allow_module_diff),
         "scenes": compare(a, b),
     }
-    text = json.dumps(result, indent=2)
-    if args.output is not None:
-        args.output.write_text(text + "\n")
-    print(text)
     verdicts = {v["verdict"] for v in result["scenes"].values()}
     # Any requested configuration that was not traced on either side (ERROR, MISSING) fails the comparison.
     identical = verdicts <= {"IDENTICAL", "NOT_APPLICABLE", "NOT_RUN"} and "IDENTICAL" in verdicts
-    unacknowledged = sorted(set(result["modules_differ"]) - set(args.allow_module_diff))
-    passed = (
+    result["unacknowledged_module_diffs"] = sorted(set(result["modules_differ"]) - set(args.allow_module_diff))
+    result["passed"] = bool(
         identical
         and result["tool_sha256_equal"]
         and result["assets_equal"]
         and not result["inputs_differ"]
-        and not unacknowledged
+        and not result["unacknowledged_module_diffs"]
+        and all(result["newton_clean"].values())
+        and not any(result["identity_drift"].values())
     )
-    return 0 if passed else 1
+    text = json.dumps(result, indent=2)
+    if args.output is not None:
+        args.output.write_text(text + "\n")
+    print(text)
+    return 0 if result["passed"] else 1
 
 
 if __name__ == "__main__":

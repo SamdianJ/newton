@@ -989,6 +989,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout_head": "0",
             "newton_file": "x",
             "tool_sha256": "0",
+            "checkout_newton_status": "",
             "assets": {"manifest_sha256": "m"},
         }
         cases = (
@@ -1218,6 +1219,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout_head": "0",
             "newton_file": "x",
             "tool_sha256": "0",
+            "checkout_newton_status": "",
             "input_sha256": {},
             "assets": {"manifest_sha256": "m"},
             "scene_modules": {"m1": {"path": "a/m1.py", "sha256": "1"}},
@@ -1243,6 +1245,101 @@ class TestBitwiseTrace(unittest.TestCase):
             self.assertEqual(code, 0)
             written = json.loads(output.read_text())
             self.assertEqual((written["modules_differ"], written["modules_allowed_to_differ"]), (["m1"], ["m1"]))
+
+    @staticmethod
+    def _report(status="", drift=None):
+        identity = {
+            "checkout": "x",
+            "checkout_head": "0",
+            "newton_file": "x",
+            "tool_sha256": "0",
+            "input_sha256": {},
+            "assets": {"manifest_sha256": "m"},
+            "scene_modules": {},
+        }
+        if status is not None:
+            identity["checkout_newton_status"] = status
+        scenes = {
+            "key/cpu/fp64": {"status": "TRACED", "records": [{"state": "s", "forces": "f", "stats": {}, "error": None}]}
+        }
+        report = {"identity": identity, "scenes": scenes}
+        if drift is not None:
+            report["identity_drift"] = drift
+        return report
+
+    def _compare(self, a, b):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            paths = [Path(directory) / "a.json", Path(directory) / "b.json"]
+            for path, report in zip(paths, (a, b), strict=True):
+                path.write_text(json.dumps(report))
+            output = Path(directory) / "out.json"
+            code = tet_bitwise_trace.main(["compare", *map(str, paths), "--output", str(output)])
+            return code, json.loads(output.read_text())
+
+    def test_compare_requires_clean_newton_trees(self):
+        """A dirty or unknown newton/ status on either side fails the comparison; passed is recorded."""
+        code, result = self._compare(self._report(), self._report())
+        self.assertEqual((code, result["passed"], result["unacknowledged_module_diffs"]), (0, True, []))
+        for a, b in (
+            (self._report(" M newton/_src/x.py"), self._report()),
+            (self._report(), self._report(" M newton/_src/x.py")),
+            (self._report(None), self._report()),
+        ):
+            code, result = self._compare(a, b)
+            self.assertEqual(code, 1)
+            self.assertFalse(result["passed"])
+            self.assertFalse(all(result["newton_clean"].values()))
+        code, result = self._compare(self._report(drift={"tool_sha256": ["0", "1"]}), self._report())
+        self.assertEqual((code, result["passed"]), (1, False))
+
+    def test_trace_fails_when_identity_changes(self):
+        """trace re-hashes the newton/ status, the tool and the scene-builder modules at the end and fails on change."""
+
+        def quiet(device, precision, graph):
+            from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+            solver = SimpleNamespace(last_stats=SolverMonolithic.Stats(SolverMonolithic.Status.SUCCESS, variational={}))
+            state = SimpleNamespace(particle_qd=wp.zeros(0, dtype=wp.vec3, device="cpu"))
+            return solver, state, changes.pop(0) if changes else (lambda: None)
+
+        git = tet_bitwise_trace._git
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "tool.py"
+            tool.write_text("tool")
+            status = {"value": ""}
+
+            def fake_git(root, *command):
+                return status["value"] if command[:1] == ("status",) else git(root, *command)
+
+            modules = {"value": {"m": {"path": "m.py", "sha256": "1"}}}
+            cases = {
+                "checkout_newton_status": lambda: status.update(value=" M newton/_src/x.py"),
+                "tool_sha256": lambda: tool.write_text("edited"),
+                "scene_modules": lambda: modules.update(value={"m": {"path": "m.py", "sha256": "2"}}),
+            }
+            for field, change in cases.items():
+                with self.subTest(field=field):
+                    status["value"], modules["value"] = "", {"m": {"path": "m.py", "sha256": "1"}}
+                    tool.write_text("tool")
+                    changes = [change]
+                    output = Path(directory) / f"{field}.json"
+                    with (
+                        mock.patch.dict(tet_bitwise_trace.SCENES, {"quiet": (quiet, "default")}),
+                        mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, {"quiet": ()}),
+                        mock.patch.dict(tet_bitwise_trace.SCENE_MODULES, {"quiet": ()}),
+                        mock.patch.object(tet_bitwise_trace, "_git", fake_git),
+                        mock.patch.object(tet_bitwise_trace, "TOOL", tool),
+                        mock.patch.object(tet_bitwise_trace, "scene_modules", lambda *_: dict(modules["value"])),
+                        mock.patch.object(tet_bitwise_trace, "step_record", lambda s, x: {"state": "s", "stats": {}}),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    ):
+                        code = tet_bitwise_trace.main(
+                            ["trace", "--scenes", "quiet", "--steps", "1", "--devices", "cpu", "--output", str(output)]
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertIn("identity changed during the trace", stderr.getvalue())
+                    self.assertEqual(list(json.loads(output.read_text())["identity_drift"]), [field])
 
     def test_floating_windows_are_active_on_cuda(self):
         """CUDA only: both fixed-state windows replay to their start and show their required activity, in every
@@ -1363,6 +1460,7 @@ class TestBitwiseTrace(unittest.TestCase):
             "checkout_head": "0",
             "newton_file": "x",
             "tool_sha256": "0",
+            "checkout_newton_status": "",
             "input_sha256": {},
             "assets": {"manifest_sha256": "m"},
         }
