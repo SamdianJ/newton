@@ -547,22 +547,30 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
     return float(max(0.0, np.max(a - b))), near_now
 
 
-def graph_replay_growth(rows):
-    """Measured CUDA graph replay evidence of the step rows: (grows, first, last, decreasing rows).
+def captured_graph_replays(row):
+    """Cumulative replays of already captured graphs in one step row: ``graph_replays - graph_captures``.
 
-    ``graph_replays`` in a row is the solver's cumulative launch count, which includes the launch right after
-    each capture (segment_graph.py); ``graph_captures`` is the cumulative capture count. The evidence is the
-    cumulative count of replays of already captured graphs, ``graph_replays - graph_captures``: it grows when
-    it is larger at the last row than at the first and never decreases (a cumulative counter that drops means a
-    broken or mixed record). A strict increase on every step is not required: whether every step enters a
-    captured segment (e.g. a step accepted at the predictor without a linear solve) has not been measured on
-    CUDA yet (P9e PR0 ran on CPU only).
+    ``graph_replays`` in a row is the solver's cumulative launch count, which includes the launch right after each
+    capture (segment_graph.py); ``graph_captures`` is the cumulative capture count."""
+    return int(row.get("graph_replays") or 0) - int(row.get("graph_captures") or 0)
+
+
+def graph_replay_growth(rows):
+    """Measured CUDA graph replay evidence of the step rows: (grows, first, last, decreasing rows, broken rows).
+
+    The evidence is the cumulative count of replays of already captured graphs (``captured_graph_replays``): it
+    grows when it is larger at the last row than at the first and never decreases (a cumulative counter that drops
+    means a broken or mixed record). A row with fewer launches than captures is a broken record as well (every capture is
+    launched once), and so is any record that contains one. A strict increase on every step is not required:
+    whether every step enters a captured segment (e.g. a step accepted at the predictor without a linear solve) has
+    not been measured on CUDA yet (P9e PR0 ran on CPU only).
     """
-    counts = [int(r.get("graph_replays") or 0) - int(r.get("graph_captures") or 0) for r in rows]
+    counts = [captured_graph_replays(r) for r in rows]
     if not counts:
-        return False, 0, 0, 0
+        return False, 0, 0, 0, 0
     decreasing = sum(1 for a, b in itertools.pairwise(counts) if b < a)
-    return counts[-1] > counts[0] and decreasing == 0, counts[0], counts[-1], decreasing
+    broken = sum(1 for c in counts if c < 0)
+    return counts[-1] > counts[0] and decreasing == 0 and broken == 0, counts[0], counts[-1], decreasing, broken
 
 
 def acceptance_configuration(arguments, rows=None):
@@ -667,9 +675,10 @@ def evaluate(run, gates):
         "recipe_status": recipe.get("status"),
         "method_sha256": manifest.get("method_sha256"),
         "acceptance_configuration": accepted_configuration,
-        "graph_replays_measured": max((int(r.get("graph_replays") or 0) for r in rows), default=0),
+        # Replays of captured graphs (launches minus captures), not raw launches.
+        "graph_replays_measured": max((captured_graph_replays(r) for r in rows), default=0),
         "graph_replay_growth": dict(
-            zip(("grows", "first", "last", "decreasing_rows"), graph_replay_growth(rows), strict=True)
+            zip(("grows", "first", "last", "decreasing_rows", "broken_rows"), graph_replay_growth(rows), strict=True)
         ),
         "verdict_scope": "acceptance (FP32 CUDA production graph, replays measured)"
         if accepted_configuration

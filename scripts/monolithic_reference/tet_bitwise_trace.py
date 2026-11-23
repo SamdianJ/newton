@@ -30,10 +30,10 @@ history, to prove that ``compare`` detects a one-bit change in that field.
 A requested configuration whose construction raises is recorded as ERROR; ``compare``
 exits non-zero unless every configuration is IDENTICAL, NOT_APPLICABLE, or NOT_RUN
 because its device was not requested on either side, and at least one is IDENTICAL.
-The trace command exits non-zero when any requested configuration is ERROR, and a
-``--perturb`` that names no traced configuration and step raises; one whose configuration
-fails to build, or has no particle arrays to flip (the floating hand), is written to the
-report with the reason and exits non-zero.
+The trace command exits non-zero when any requested configuration is ERROR or INACTIVE,
+and a ``--perturb`` that names no traced configuration and step raises; one whose
+configuration fails to build, or has no particle arrays to flip (the floating hand), is
+written to the report with the reason and exits non-zero.
 
 Scenes: five single-tet scenes; ``floating-hand-e1a``, a P9d floating-base recipe traced
 from t = 0 (its first steps are the approach: floating-root drive and dynamics, no
@@ -41,17 +41,34 @@ contact); and two frozen P9d fixed-state windows on CUDA, ``floating-grasp-box``
 (hand-object contact) and ``floating-fist-self`` (same-tree self-collision). The fixtures
 store no state: their protocol replays the recipe from t = 0 to the window start, which
 the trace does before tracing the window (CPU entries NOT_APPLICABLE: 1100-2600 replay
-steps at about 0.9 s per step). Each floating configuration records per-step activity
-from the published ``actor_contact_pairs`` (loaded hand-object pairs, loaded ``A-self``
-pairs); a window whose required activity is zero on every traced step is INACTIVE, which
-fails the trace and the comparison.
+steps at about 0.9 s per step). The fixtures freeze FP32 with CUDA graphs; the trace also
+runs an FP64 graph entry of each window, which is a diagnostic extension and not the P9d
+frozen protocol (each entry records ``protocol``). The window factory refuses a fixture
+whose frozen precision and graph setting are not among the traced configurations. The
+digest of the replayed window-start state and the replayed step count are recorded and
+compared separately from the window records, so a replay difference is told apart from
+a difference inside the window.
+
+Activity: each floating configuration records per-step activity from the published
+``actor_contact_pairs`` (loaded hand-object pairs, loaded ``A-self`` pairs). A step
+counts only when ``advance()`` returned without raising, the solver's step generation
+moved and the step was not rolled back. The entry records ``steps_active`` and the
+traced ``steps``. A window is INACTIVE, which fails the trace and the comparison, when
+its required activity breaks the window's rule: ``floating-fist-self`` needs self
+contact on every traced step (its fixture was selected as the earliest window with self
+contact on every step); ``floating-grasp-box`` needs hand-object contact on at least one
+step (its fixture is the hold phase of an analytic grasp state, selected without a
+per-step activity rule).
 
 Steps: 100 per configuration by default, the fixture window length (200) for the fixed
 windows. ``--steps`` sets every configuration, ``--scene-steps`` one scene. Only the inputs
 of the scenes a trace builds are hashed (same device predicate as the trace); a missing
 input fails the trace, and ``compare`` counts an input hashed on one side only, or not at
-all, as a difference. The retained asset root and the sha256 of its tracked manifest
-are recorded, and ``compare`` requires equal manifests.
+all, as a difference. The path and sha256 of the scene-builder modules those scenes import
+are recorded as well; ``compare`` fails on a module whose bytes differ unless it is named
+with ``--allow-module-diff`` (an acknowledged builder change, kept in the comparison
+output). The retained asset root and the sha256 of its tracked manifest are recorded,
+and ``compare`` requires equal manifests.
 
 The report records the solver's graph capture/replay totals from its Stats and the
 hashed state array names.
@@ -61,6 +78,7 @@ import argparse
 import dataclasses
 import enum
 import hashlib
+import importlib.util
 import json
 import subprocess
 import sys
@@ -326,7 +344,12 @@ def _floating_hand(recipe_name):
 
 def _floating_window(fixed_name):
     """A frozen P9d fixed-state window (floating mount): the recipe is replayed deterministically from t = 0 to the
-    window start (the fixture's protocol; no state file exists), then the window is traced."""
+    window start (the fixture's protocol; no state file exists), then the window is traced.
+
+    The fixture freezes one precision and graph setting (FP32 with graphs); that configuration must be among the
+    traced ones (``CONFIGS["floating-windows"]``), otherwise this raises. Other traced configurations (FP64) are a
+    diagnostic extension, labelled ``protocol: extension``. The fifth element is the replayed window start: the
+    step count reached and the digest of the state there."""
 
     def build(device, precision, graph):
         module = _floating_module()
@@ -334,6 +357,13 @@ def _floating_window(fixed_name):
         fixed = json.loads((root / _FIXTURES / fixed_name).read_text())
         if fixed.get("status") != "FROZEN" or "floating" not in fixed["mounts"]:
             raise ValueError(f"{fixed_name} is not a FROZEN fixed state with a floating mount")
+        frozen = (fixed.get("precision"), bool(fixed.get("use_cuda_graph")))
+        traced = {(p, g) for _, p, g in CONFIGS["floating-windows"]}
+        if frozen not in traced:
+            raise ValueError(
+                f"{fixed_name} freezes precision/graph {frozen}, which is not among the traced configurations "
+                f"{sorted(traced)}"
+            )
         recipe = module.load_recipe(root / fixed["recipe"])
         scene = module.FloatingHandScene(
             recipe, device=device, precision=precision, use_cuda_graph=graph, mount="floating"
@@ -344,19 +374,27 @@ def _floating_window(fixed_name):
             scene.step()
             if scene.steps == before:
                 raise RuntimeError(f"{fixed_name}: replay to the window start rolled back at step {before}")
-        return scene.solver, scene.state, scene.step, activity_probe(scene.model, scene.object_body)
+        window_start = {
+            "steps": scene.steps,
+            "state": digest(_arrays(scene.state, "", set())),
+            "protocol": "frozen" if (precision, bool(graph)) == frozen else "extension",
+        }
+        return scene.solver, scene.state, scene.step, activity_probe(scene.model, scene.object_body), window_start
 
     return build
 
 
 DEFAULT_STEPS = 100
 FLOATING_RECIPE = "floating_hand_e1a_capsule_v1.json"
+# name -> (fixture, required activity, rule). "every": the activity on every traced step (fist-self was selected as
+# the earliest window with self contact on every step); "any": on at least one step (grasp-box is the hold phase of an
+# analytic grasp state, selected without a per-step activity rule).
 FLOATING_WINDOWS = {
-    "floating-grasp-box": ("floating_hand_fixed_grasp_box_v1.json", "object_active_pairs"),
-    "floating-fist-self": ("floating_hand_fixed_fist_self_v1.json", "self_active_pairs"),
+    "floating-grasp-box": ("floating_hand_fixed_grasp_box_v1.json", "object_active_pairs", "any"),
+    "floating-fist-self": ("floating_hand_fixed_fist_self_v1.json", "self_active_pairs", "every"),
 }
-# Activity a scene must show in its traced steps; a window without it is INACTIVE (it would not test contact).
-REQUIRED_ACTIVITY = {name: required for name, (_, required) in FLOATING_WINDOWS.items()}
+# Activity a scene must show in its traced steps; a window that breaks its rule is INACTIVE (it would not test contact).
+REQUIRED_ACTIVITY = {name: (required, rule) for name, (_, required, rule) in FLOATING_WINDOWS.items()}
 CPU_NOT_APPLICABLE = {
     "quick-windows": "quick snapshot windows need CUDA (Sharpa/Franka meshes and SDF)",
     "floating-windows": "fixed-state floating windows replay 1100-2600 recipe steps first, about 0.9 s per step "
@@ -391,7 +429,7 @@ SCENES = {
     # P9d floating base (Allegro hand on a floating wrist, capsule object) from t = 0: approach only, no contact.
     "floating-hand-e1a": (_floating_hand(FLOATING_RECIPE), "default"),
     # P9d fixed-state windows (CUDA): hand-object contact (grasp box hold) and same-tree self-collision (fist).
-    **{name: (_floating_window(fixed), "floating-windows") for name, (fixed, _) in FLOATING_WINDOWS.items()},
+    **{name: (_floating_window(fixed), "floating-windows") for name, (fixed, *_) in FLOATING_WINDOWS.items()},
 }
 # Inputs per scene, as (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes),
 # wherever that module resolves; "checkout" files are read by modules of the traced checkout. A trace hashes only
@@ -429,13 +467,56 @@ SCENE_INPUTS = {
 }
 
 
+# Scene-builder modules (``scripts.monolithic_reference.<name>``) each scene imports, with their module-level
+# dependencies; their path and sha256 are recorded, so a builder change between checkouts is visible.
+_QUICK_MODULES = ("quick_scenes", "retained_assets", "robot_contact_acceptance", "state_snapshots")
+_FLOATING_MODULES = ("floating_hand_scenes", "retained_assets", "floating_hand_criteria")
+SCENE_MODULES = {
+    "quick-sharpa-close": _QUICK_MODULES,
+    "quick-sharpa-lift": _QUICK_MODULES,
+    "quick-franka-grasp": _QUICK_MODULES,
+    "quick-franka-release": _QUICK_MODULES,
+    "tet-cantilever-2": ("tet_benchmarks", "tet_analytic"),
+    "tet-cantilever-4": ("tet_benchmarks", "tet_analytic"),
+    "actor-coupling": ("run_actor_coupling", "check_recording", "contact_routes"),
+    "single-cube-r2": ("tet_contact_scenes",),
+    "single-ball-r2": ("tet_contact_scenes",),
+    "floating-hand-e1a": _FLOATING_MODULES,
+    "floating-grasp-box": _FLOATING_MODULES,
+    "floating-fist-self": _FLOATING_MODULES,
+}
+# Helpers of this tool, hashed for every trace.
+TOOL_MODULES = ("run_tet_contact", "cloth_contact_run")
+
+
+def _built(scenes, devices):
+    """Scenes with a CONFIGS device among ``devices``: those ``trace`` builds."""
+    return [name for name in scenes if any(device in devices for device, _, _ in CONFIGS[SCENES[name][1]])]
+
+
+def scene_modules(scenes, devices):
+    """{module: {path, sha256}} of the tool helpers and the builder modules of the scenes that will be built; a
+    module that cannot be found raises ModuleNotFoundError."""
+    names = list(TOOL_MODULES)
+    for name in _built(scenes, devices):
+        if name not in SCENE_MODULES:
+            raise KeyError(f"Scene {name!r} has no SCENE_MODULES entry; list the builder modules it imports")
+        names += [m for m in SCENE_MODULES[name] if m not in names]
+    modules = {}
+    for name in names:
+        spec = importlib.util.find_spec(f"scripts.monolithic_reference.{name}")
+        if spec is None or spec.origin is None:
+            raise ModuleNotFoundError(f"Scene-builder module scripts.monolithic_reference.{name} is not importable")
+        path = Path(spec.origin).resolve()
+        modules[name] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    return modules
+
+
 def scene_inputs(scenes, devices):
     """(path, owner) inputs of the scenes that will be built: those with a CONFIGS device among ``devices`` (the
     same predicate ``trace`` uses)."""
     wanted = []
-    for name in scenes:
-        if not any(device in devices for device, _, _ in CONFIGS[SCENES[name][1]]):
-            continue
+    for name in _built(scenes, devices):
         for entry in SCENE_INPUTS[name]:
             if entry not in wanted:
                 wanted.append(entry)
@@ -451,8 +532,9 @@ def _git(root, *command):
 
 def identity(expect_checkout=None, scenes=(), devices=()):
     """Where newton and the scene helpers were imported from, and the content of the tool and of the inputs of
-    the scenes to be traced; a missing input raises FileNotFoundError. The retained asset root and the sha256 of
-    its tracked manifest (``asset/monolithic/files.sha256``) are recorded too."""
+    the scenes to be traced (a missing input raises FileNotFoundError) and of the scene-builder modules they import
+    (``scene_modules``). The retained asset root and the sha256 of its tracked manifest
+    (``asset/monolithic/files.sha256``) are recorded too."""
     if not scenes or not devices:
         raise ValueError(f"identity needs the traced scenes and devices, got scenes={scenes!r}, devices={devices!r}")
     checkout = Path(newton.__file__).resolve().parents[1]
@@ -487,6 +569,7 @@ def identity(expect_checkout=None, scenes=(), devices=()):
         "warp": wp.__version__,
         "numpy": np.__version__,
         "input_sha256": inputs,
+        "scene_modules": scene_modules(scenes, devices),
     }
 
 
@@ -543,10 +626,12 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                 continue
             solver, state, advance = built[:3]
             probe = built[3] if len(built) > 3 else None
+            window_start = built[4] if len(built) > 4 else None
             activity = {"object_active_pairs": [], "self_active_pairs": []}
             records, perturbed = [], None
             count = config_steps(name, device, steps, scene_steps)
             for step in range(1, count + 1):
+                generation = _step_generation(solver)
                 try:
                     advance()
                     error = None
@@ -561,8 +646,13 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                 record = step_record(solver, state)
                 record["error"] = error
                 records.append(record)
-                if probe is not None and not solver.last_stats.rolled_back:
-                    for field, value in probe(solver.last_stats).items():
+                # A step counts only if it ran (no exception), published a new generation and was not rolled back;
+                # otherwise last_stats may still describe the previous step.
+                moved = generation is not None and _step_generation(solver) != generation
+                if probe is not None:
+                    counted = error is None and moved and not solver.last_stats.rolled_back
+                    sample = probe(solver.last_stats) if counted else dict.fromkeys(activity, 0)
+                    for field, value in sample.items():
                         activity[field].append(value)
             entry = {
                 "status": "TRACED",
@@ -573,15 +663,24 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                 "state_arrays": state_array_names(state),
                 "records": records,
             }
+            if window_start is not None:
+                entry["window_start"] = window_start
             if probe is not None:
                 entry["activity"] = {
-                    field: {"steps_active": sum(v > 0 for v in values), "max": max(values, default=0)}
+                    field: {"steps_active": sum(v > 0 for v in values), "steps": count, "max": max(values, default=0)}
                     for field, values in activity.items()
                 }
             required = REQUIRED_ACTIVITY.get(name)
-            if required is not None and (probe is None or entry["activity"][required]["steps_active"] == 0):
-                entry["status"] = "INACTIVE"
-                entry["error"] = f"no step of the window has {required} > 0; the window does not test that contact"
+            if required is not None:
+                field, rule = required
+                active = 0 if probe is None else entry["activity"][field]["steps_active"]
+                if active == 0 or (rule == "every" and active < count):
+                    entry["status"] = "INACTIVE"
+                    entry["error"] = (
+                        f"{field} > 0 on {active} of {count} steps; the window rule needs it on "
+                        f"{'every step' if rule == 'every' else 'at least one step'}, so the window does not test "
+                        "that contact"
+                    )
             if perturbed is not None:
                 entry["perturbed"] = {
                     "step": perturb[1],
@@ -602,6 +701,11 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
             else perturb_error or target.get("error") or f"configuration status {target.get('status')}",
         }
     return report
+
+
+def _step_generation(solver):
+    """The solver's published step generation, or None when the solver does not expose one."""
+    return getattr(solver, "_step_generation", None)
 
 
 def compare(a, b):
@@ -656,6 +760,13 @@ def compare(a, b):
                 stats = sorted(k for k in shared if p["stats"][k] != q["stats"][k]) if "stats" in fields else []
                 verdict = {"verdict": "DIFFERENT", "first_step": i + 1, "fields": fields, "stats_fields": stats}
                 break
+        if "window_start" in x or "window_start" in y:
+            # A replayed window: its start is compared apart from the window records.
+            same_start = x.get("window_start") is not None and x.get("window_start") == y.get("window_start")
+            verdict["window_start"] = "IDENTICAL" if same_start else "DIFFERENT"
+            if not same_start and verdict["verdict"] == "IDENTICAL":
+                verdict["verdict"] = "DIFFERENT"
+                verdict["reason"] = "the replayed window start differs"
         result[key] = verdict
     return result
 
@@ -672,6 +783,16 @@ def inputs_differ(a, b):
         k
         for k in set(x) | set(y)
         if digest_of(x, k) is None or digest_of(y, k) is None or digest_of(x, k) != digest_of(y, k)
+    )
+
+
+def modules_differ(a, b):
+    """Scene-builder modules whose bytes differ between the two traces, or that one trace did not hash."""
+    x, y = a["identity"].get("scene_modules") or {}, b["identity"].get("scene_modules") or {}
+    return sorted(
+        k
+        for k in set(x) | set(y)
+        if (x.get(k) or {}).get("sha256") is None or x[k]["sha256"] != (y.get(k) or {}).get("sha256")
     )
 
 
@@ -706,6 +827,13 @@ def main(argv=None):
     c.add_argument("a", type=Path)
     c.add_argument("b", type=Path)
     c.add_argument("--output", type=Path)
+    c.add_argument(
+        "--allow-module-diff",
+        nargs="+",
+        default=[],
+        metavar="MODULE",
+        help="scene-builder modules whose acknowledged difference does not fail the comparison",
+    )
     args = parser.parse_args(argv)
     if args.command == "trace":
         if args.steps is not None and args.steps < 1:
@@ -725,8 +853,8 @@ def main(argv=None):
         if perturb is not None and not report["perturb"]["applied"]:
             print(f"--perturb was not applied: {report['perturb']['error']}", file=sys.stderr)
             return 1
-        # A requested configuration that could not be traced fails the trace command.
-        # A requested configuration that could not be traced, or a window without its required activity, fails.
+        # A requested configuration that could not be traced (ERROR), or a window without its required activity
+        # (INACTIVE), fails the trace command.
         return 1 if any(v["status"] in ("ERROR", "INACTIVE") for v in report["scenes"].values()) else 0
     a, b = json.loads(args.a.read_text()), json.loads(args.b.read_text())
     result = {
@@ -735,6 +863,8 @@ def main(argv=None):
         "tool_sha256_equal": a["identity"]["tool_sha256"] == b["identity"]["tool_sha256"],
         "assets_equal": assets_equal(a, b),
         "inputs_differ": inputs_differ(a, b),
+        "modules_differ": modules_differ(a, b),
+        "modules_allowed_to_differ": sorted(args.allow_module_diff),
         "scenes": compare(a, b),
     }
     text = json.dumps(result, indent=2)
@@ -744,7 +874,14 @@ def main(argv=None):
     verdicts = {v["verdict"] for v in result["scenes"].values()}
     # Any requested configuration that was not traced on either side (ERROR, MISSING) fails the comparison.
     identical = verdicts <= {"IDENTICAL", "NOT_APPLICABLE", "NOT_RUN"} and "IDENTICAL" in verdicts
-    passed = identical and result["tool_sha256_equal"] and result["assets_equal"] and not result["inputs_differ"]
+    unacknowledged = sorted(set(result["modules_differ"]) - set(args.allow_module_diff))
+    passed = (
+        identical
+        and result["tool_sha256_equal"]
+        and result["assets_equal"]
+        and not result["inputs_differ"]
+        and not unacknowledged
+    )
     return 0 if passed else 1
 
 
