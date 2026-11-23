@@ -563,12 +563,17 @@ class TetProducer(_Producer):
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
 
             def message(flags):
-                # Several tets: name each tet below the guard with its min det F (one read, failure path only).
+                # Several tets: on TET_INVERSION (flag 1) only, name each tet below the guard with its min det F
+                # (one read, failure path only). Nonfinite inputs (2) and moved fixed nodes (3) take precedence in
+                # the flag and get no det F attribution.
+                code = flags.numpy().tolist()
+                if code != [1]:
+                    return f"Invalid tet candidate: {code}"
                 values = tuple(float(value) for value in solver._tet.tet_min_det_f.numpy())
                 solver._variational["tet_min_det_f"] = values
                 below = [f"tet {k} (min det F {value:.6g})" for k, value in enumerate(values) if value < solver._guard]
                 return (
-                    f"Invalid tet candidate: {flags.numpy().tolist()}; det F below the guard {solver._guard:g} in "
+                    f"Invalid tet candidate: {code}; det F below the guard {solver._guard:g} in "
                     f"{', '.join(below) if below else 'no tet'}; min det F per tet {list(values)}"
                 )
 

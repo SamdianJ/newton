@@ -136,15 +136,16 @@ def tet_actors(solver):
     return [actor for actor in solver._actors.actors if actor.kind == "tet"]
 
 
-def interleaved_model(device):
-    """The two grids of ``tet_builder`` with interleaved particle ids: tet 0 even, tet 1 odd."""
+def interleaved_model(device, **options):
+    """The two grids of ``tet_builder`` with interleaved particle ids: tet 0 even, tet 1 odd (after any cable
+    particles); ``options`` (ground, cable) as in ``tet_builder``. Returns (model, cable inputs)."""
     parts = []
     for x in OFFSETS:
         part = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         add_grid(part, x)
         parts.append(part)
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    count = len(parts[0].particle_q)
+    builder, cables = tet_builder((), **options)
+    base, count = builder.particle_count, len(parts[0].particle_q)
     for i in range(count):
         for part in parts:
             builder.add_particle(
@@ -152,13 +153,25 @@ def interleaved_model(device):
             )
     for c, part in enumerate(parts):
         for tet, material in zip(part.tet_indices, part.tet_materials, strict=True):
-            builder.add_tetrahedron(*(2 * i + c for i in tet), *material)
+            builder.add_tetrahedron(*(base + 2 * i + c for i in tet), *material)
     for c, part in enumerate(parts):
         for tri in part.tri_indices:
             builder.add_triangle(
-                *(2 * i + c for i in tri), tri_ke=0.0, tri_ka=0.0, tri_kd=0.0, tri_drag=0.0, tri_lift=0.0
+                *(base + 2 * i + c for i in tri), tri_ke=0.0, tri_ka=0.0, tri_kd=0.0, tri_drag=0.0, tri_lift=0.0
             )
-    return builder.finalize(device=device)
+    return builder.finalize(device=device), cables
+
+
+def interleaved_ids(base, count=12):
+    """Interleaved particle id of each contiguous id ``base + 12 c + i`` (tet c, local i)."""
+    return np.array([base + 2 * i + c for c in range(2) for i in range(count)])
+
+
+def face_tet_by_position(model):
+    """Tet of each triangle from its rest position (grid 0 near x = 0, grid 1 near x = 0.1), independent of the
+    solver's tables; -1 for triangles of no grid."""
+    x = model.particle_q.numpy()[model.tri_indices.numpy()][:, :, 0].mean(axis=1)
+    return np.where(x < 0.05, 0, 1)
 
 
 def test_two_tets_are_adjacent_actors(test, device):
@@ -188,7 +201,7 @@ def test_two_tets_are_adjacent_actors(test, device):
 
 def test_interleaved_particle_ids(test, device):
     """Interleaved ids (tet 0 even, tet 1 odd): mapping, residual and tangent equal the contiguous scene."""
-    interleaved = make_solver(interleaved_model(device))
+    interleaved = make_solver(interleaved_model(device)[0])
     actors = tet_actors(interleaved)
     test.assertEqual([a.particle_indices for a in actors], [tuple(range(0, 24, 2)), tuple(range(1, 24, 2))])
     rows = interleaved._actors.maps["particle_to_global"]
@@ -292,9 +305,9 @@ def test_per_tet_convergence_groups(test, device):
     test.assertEqual(floors[1:], [both._config.residual_floor_x] * 2)
 
 
-def test_tet_shape_pairs_split_by_tet(test, device):
-    """Two tets on the ground: the tet-shape pair splits into one record per tet, each the sum of its samples."""
-    solver = tet_solver(device, ground=True, cable=True, z=0.0)
+def _ground_pairs(test, solver):
+    """One step on the ground; returns the tet-shape pair records after checking each against its samples, with
+    the face -> tet map derived from rest positions (not from the solver's face_tet)."""
     state = solver.create_state(dt=DT)
     solver.step(state, state, solver.create_control(), dt=DT)
     test.assertTrue(solver.last_stats.converged, solver.last_stats)
@@ -306,18 +319,62 @@ def test_tet_shape_pairs_split_by_tet(test, device):
     identities, values = records.identities.numpy()[:count], records.pairs.numpy()[:count].astype(np.float64)
     samples = contact._batch.all_samples
     sources, faces = samples.sources.numpy(), samples.faces.numpy()
-    face_tet = np.asarray(solver._actors.face_tet)
-    sums = np.zeros((2, 2, 6))
+    face_tet = face_tet_by_position(solver.model)
+    sums, counted = np.zeros((2, 2, 6)), np.zeros(2, dtype=int)
     for key, value in zip(identities.astype(np.int64), values, strict=True):
         if key >= contact.legacy_count and sources[key] == -1:
             sums[face_tet[faces[key]]] += value
+            counted[face_tet[faces[key]]] += 1
+    test.assertTrue((counted > 0).all())
     for pair in pairs:
         wrench = np.asarray(pair["world_wrench"])
-        test.assertGreater(wrench[0, 2], 0.0)  # each tet carries its own weight on the ground
+        test.assertGreater(wrench[0, 2], 0.0)  # each tet rests on the ground
         np.testing.assert_allclose(wrench, sums[pair["tet"]], rtol=1e-12, atol=1e-15)
+    return state, pairs
+
+
+def test_tet_shape_pairs_split_by_tet(test, device):
+    """Two tets on the ground: the tet-shape pair splits into one record per tet, each the sum of its samples;
+    with interleaved particle ids the contact rows (particle_to_global) give the same step bit for bit."""
+    builder, cables = tet_builder(ground=True, cable=True)
+    contiguous = make_solver(builder.finalize(device=device), cable_inputs=cables)
+    state, pairs = _ground_pairs(test, contiguous)
     # The two identical tets, side by side, carry the same normal load (up to the rounding of their offsets).
     loads = [pair["world_wrench"][0][2] for pair in pairs]
     test.assertAlmostEqual(loads[0], loads[1], delta=1e-6 * loads[0])
+    model, cables = interleaved_model(device, ground=True, cable=True)
+    interleaved = make_solver(model, cable_inputs=cables)
+    other, other_pairs = _ground_pairs(test, interleaved)
+    base = len(cables[0].particle_ids)
+    ids = interleaved_ids(base)
+    for name in ("particle_q", "particle_qd"):
+        np.testing.assert_array_equal(getattr(other, name).numpy()[ids], getattr(state, name).numpy()[base:])
+    np.testing.assert_array_equal(
+        other._monolithic_coupled.contact_particle_force.numpy()[ids],
+        state._monolithic_coupled.contact_particle_force.numpy()[base:],
+    )
+    for a, b in zip(pairs, other_pairs, strict=True):
+        test.assertEqual(a["world_wrench"], b["world_wrench"])
+
+
+def test_forced_stop_reports_each_tet(test, device):
+    """A STOPPED_ACCEPTED two-tet step lists each tet group in the stopped candidate's final ratios."""
+    builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0), fix_left=True)
+    solver = make_solver(builder.finalize(device=device), newton_max_iterations=1, publish_policy="current_iterate")
+    state = solver.create_state(dt=DT)
+    force = np.zeros((solver.model.particle_count, 3), dtype=np.float32)
+    force[:, 2] = -2.0
+    state.particle_f.assign(force)
+    solver.step(state, state, solver.create_control(), dt=DT)
+    stats = solver.last_stats
+    test.assertFalse(stats.converged)
+    test.assertFalse(stats.rolled_back, stats.failure_reason)
+    test.assertEqual(stats.variational["publication_status"], "STOPPED_ACCEPTED")
+    ratios = stats.variational["stopped_candidate"]["final_ratios"]
+    test.assertIn("tet_0_x", ratios)
+    test.assertIn("tet_1_x", ratios)
+    test.assertNotIn("x", ratios)
+    test.assertEqual(ratios["tet_0_x"], stats.variational["tet_blocks"]["tet_0_x"]["convergence_ratio_tet_0_x"])
 
 
 def test_radius_and_world_rules(test, device):
@@ -360,6 +417,38 @@ def test_inversion_names_the_tet(test, device):
     # Rest poses are float32: det F is 1 (and -1 mirrored) to float32 rounding.
     test.assertAlmostEqual(per_tet[0], 1.0, delta=1e-6)
     test.assertAlmostEqual(per_tet[1], -1.0, delta=1e-6)
+    # Nonfinite inputs and a moved fixed node take precedence in the flag: no det F attribution, though tet 1 is
+    # inverted as well.
+    from newton._src.solvers.monolithic.solver_types import _StepFailure  # noqa: PLC0415
+
+    for case in ("nan_force", "moved_fixed_node"):
+        with test.subTest(case=case):
+            builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0), fix_left=True)
+            model = builder.finalize(device=device)
+            model.particle_q.assign(positions)
+            failing = make_solver(model)
+            state = failing.create_state(dt=DT)
+            failing.step(state, state, failing.create_control(), dt=DT)
+            test.assertEqual(failing.last_stats.status, SolverMonolithic.Status.TET_INVERSION)
+            start = failing._original.particle_q.numpy()
+            failing._trial.particle_q.assign(start)
+            failing._displacement(failing._trial).zero_()
+            if case == "nan_force":
+                forces = failing._frozen_force.numpy()
+                forces[0, 2] = np.nan
+                failing._frozen_force.assign(forces)
+            else:
+                fixed = int(np.flatnonzero(model.particle_inv_mass.numpy() == 0)[0])
+                moved = start.copy()
+                moved[fixed, 2] += 1e-3
+                failing._trial.particle_q.assign(moved)
+                delta = np.zeros_like(start)
+                delta[fixed, 2] = 1e-3
+                failing._displacement(failing._trial).assign(delta)
+            with test.assertRaises(_StepFailure) as raised:
+                failing._evaluate(failing._trial, DT)
+            test.assertEqual(raised.exception.status, SolverMonolithic.Status.NONFINITE)
+            test.assertEqual(str(raised.exception), f"Invalid tet candidate: [{2 if case == 'nan_force' else 3}]")
     # A healthy step reports both values and the global minimum.
     healthy = tet_solver(device)
     state = healthy.create_state(dt=DT)
@@ -429,6 +518,7 @@ for device in get_test_devices():
         "test_actor_order_keeps_tets_contiguous",
         "test_per_tet_convergence_groups",
         "test_tet_shape_pairs_split_by_tet",
+        "test_forced_stop_reports_each_tet",
         "test_radius_and_world_rules",
         "test_inversion_names_the_tet",
         "test_checkpoint_round_trip",
