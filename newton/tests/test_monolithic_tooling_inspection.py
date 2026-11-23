@@ -28,8 +28,9 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 1: name -> (binding, unit, frame). A change here needs a new schema version.
-FIELDS_V1 = {
+# Frozen schema version 2: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# (P9e K8) added tet_element_tet and pair_tet to version 1.
+FIELDS_V2 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -55,15 +56,17 @@ FIELDS_V1 = {
     "producer_energy": ("last_evaluation", "J", "none"),
     "tet_min_det_f": ("last_evaluation", "1", "none"),
     "tet_det_f": ("derived", "1", "element"),
+    "tet_element_tet": ("static", "1", "element"),
     "contact_identity": ("last_evaluation", "1", "none"),
     "contact_source": ("last_evaluation", "1", "none"),
     "contact_target": ("last_evaluation", "1", "none"),
     "contact_wrench": ("last_evaluation", "N|N m", "world"),
     "pair_source": ("last_evaluation", "1", "none"),
     "pair_target": ("last_evaluation", "1", "none"),
+    "pair_tet": ("last_evaluation", "1", "none"),
     "pair_wrench": ("last_evaluation", "N|N m", "world"),
 }
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V1.items() if binding in ("last_evaluation", "derived")}
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V2.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -85,7 +88,7 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 1 and round-trip it through disk."""
+    """Freeze schema version 2 and round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -93,13 +96,13 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 1)
-            test.assertEqual(inspection.SCHEMA_VERSION, 1)
+            test.assertEqual(schema["schema_version"], 2)
+            test.assertEqual(inspection.SCHEMA_VERSION, 2)
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V1))
+            test.assertEqual(names, set(FIELDS_V2))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V1[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V2[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -107,7 +110,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V1[name][0]
+                binding = FIELDS_V2[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):

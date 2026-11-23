@@ -235,12 +235,16 @@ class MonolithicLinearLayout:
         """Derive the supported linear view without imposing an actor order."""
         arms = [actor for actor in table.actors if actor.kind == "articulation"]
         tets = [actor for actor in table.actors if actor.kind == "tet"]
-        if len(tets) > 1:
-            raise ValueError("Coupled entry permits at most one tet")
+        # Tet actors share one objective over one row range: contiguous, in ascending tet number k.
+        for k, (tet, following) in enumerate(itertools.pairwise(tets)):
+            if tet.source_index != k or following.dof_start != tet.dof_start + tet.dof_count:
+                raise ValueError("Tet actors must be contiguous rows in ascending tet order")
+        if tets and tets[-1].source_index != len(tets) - 1:
+            raise ValueError("Tet actors must be contiguous rows in ascending tet order")
         arm, tet = next(iter(arms), None), next(iter(tets), None)
         return cls(
             sum(a.dof_count for a in arms),
-            0 if tet is None else len(tet.dynamic_particle_indices),
+            sum(len(t.dynamic_particle_indices) for t in tets),
             0 if arm is None else arm.dof_start,
             0 if tet is None else tet.dof_start,
             table.identity,
@@ -293,6 +297,9 @@ class MonolithicLinearLayout:
         rigid_ids = {start: source for source, start in self.rigid_ranges}
         material_ids = {(kind, start): (source, xyz, theta) for kind, source, start, xyz, theta in self.material_ranges}
         arm_ids = {start: source for source, start, _ in self.articulation_ranges}
+        # One tet keeps the group "tet"; several are named by tet number k (their order in actor_ranges).
+        multiple_tets = sum(kind == "tet" for kind, _, _ in self.actor_ranges) > 1
+        tet_number = 0
         for kind, start, count in self.actor_ranges:
             if kind == "rigid":
                 groups.extend(
@@ -306,6 +313,10 @@ class MonolithicLinearLayout:
                     groups.append((f"{kind}_{source}_theta", start + xyz, theta))
             elif kind == "articulation" and count and len(arm_ids) > 1:
                 groups.append((f"articulation_{arm_ids[start]}", start, count))
+            elif kind == "tet" and multiple_tets:
+                if count:
+                    groups.append((f"tet_{tet_number}_x", start, count))
+                tet_number += 1
             elif count:
                 groups.append((kind, start, count))
         return tuple(groups)

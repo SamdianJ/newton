@@ -236,16 +236,30 @@ class _PooledContactObjective(ContactObjective):
         values = records.pairs[:count].numpy() if count else np.empty((0, 2, 6), dtype=self.numpy_dtype)
         samples = self._batch.all_samples
         sources, targets = samples.sources.numpy(), samples.targets.numpy()
-        grouped = {pair: [] for pair in self.actor_samples.pair_kinds}
+        # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face (face_tet); the
+        # samples keep source -1. One tet keeps the trunk records without a "tet" key.
+        actors = self.actor_samples.actors
+        tet_count = sum(actor.kind == "tet" for actor in actors.actors)
+        face_tet = np.asarray(actors.face_tet, dtype=np.int64) if tet_count > 1 else None
+        faces = samples.faces.numpy() if face_tet is not None else None
+        grouped = {}
+        for pair in self.actor_samples.pair_kinds:
+            if face_tet is not None and pair[0] == -1:
+                grouped.update({(*pair, k): [] for k in range(tet_count)})
+            else:
+                grouped[pair] = []
         for i in np.argsort(identities, kind="stable"):
             key = int(identities[i])
             if key < self.legacy_count:
                 continue
             source, target = int(sources[key]), int(targets[key])
             label = (source, target) if source < 0 else tuple(sorted((source, target)))
+            if face_tet is not None and source == -1:
+                label = (*label, int(face_tet[int(faces[key])]))
             grouped.setdefault(label, []).append(values[i, ::-1] if source >= 0 and source != label[0] else values[i])
         result = []
-        for (source, target), entries in grouped.items():
+        for label, entries in grouped.items():
+            source, target = label[:2]
             tree = np.zeros((1 << max(0, len(entries) - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
             if entries:
                 tree[: len(entries)] = entries
@@ -253,15 +267,16 @@ class _PooledContactObjective(ContactObjective):
             while step < len(tree):
                 tree[:: 2 * step] += tree[step :: 2 * step]
                 step *= 2
-            result.append(
-                {
-                    "source": source,
-                    "target": target,
-                    "kind": self.actor_samples.pair_kinds[source, target],
-                    "world_wrench": tree[0].tolist(),
-                    "bounds": {},
-                }
-            )
+            record = {
+                "source": source,
+                "target": target,
+                "kind": self.actor_samples.pair_kinds[source, target],
+                "world_wrench": tree[0].tolist(),
+                "bounds": {},
+            }
+            if len(label) == 3:
+                record["tet"] = label[2]
+            result.append(record)
         return result
 
 

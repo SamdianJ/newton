@@ -559,7 +559,20 @@ class TetProducer(_Producer):
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
         self.energies = ((solver._tet, "parts", None),)
-        self.checks = ((solver._tet, "flags", {1: solver.Status.TET_INVERSION}, "Invalid tet candidate"),)
+        message = "Invalid tet candidate"
+        if getattr(solver._tet, "tet_min_det_f", None) is not None:
+
+            def message(flags):
+                # Several tets: name each tet below the guard with its min det F (one read, failure path only).
+                values = tuple(float(value) for value in solver._tet.tet_min_det_f.numpy())
+                solver._variational["tet_min_det_f"] = values
+                below = [f"tet {k} (min det F {value:.6g})" for k, value in enumerate(values) if value < solver._guard]
+                return (
+                    f"Invalid tet candidate: {flags.numpy().tolist()}; det F below the guard {solver._guard:g} in "
+                    f"{', '.join(below) if below else 'no tet'}; min det F per tet {list(values)}"
+                )
+
+        self.checks = ((solver._tet, "flags", {1: solver.Status.TET_INVERSION}, message),)
         self.assembly_checks = (
             (
                 solver._tet_assembly,

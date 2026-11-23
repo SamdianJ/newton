@@ -18,7 +18,7 @@ from ...sim import JointType, Model
 from ..solver import SolverBase
 from . import convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
-from .actors import ActorTable, articulation_view
+from .actors import ActorTable, articulation_view, tet_view
 from .articulation import ArticulationObjective, _TreeKinematics
 from .cable_contact import _CableContact
 from .cable_gauge import CableGauges
@@ -266,7 +266,9 @@ class SolverMonolithic(SolverBase):
         self._layout = layout
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
         self._articulation_actor = articulation_view(self._articulation_actors)
-        tet_actor = next((actor for actor in self._actors.actors if actor.kind == "tet"), None)
+        # Every tet actor (one per connected tet body, contiguous rows in k order) shares one tet objective.
+        tet_actors = tuple(actor for actor in self._actors.actors if actor.kind == "tet")
+        tet_actor = tet_view(tet_actors) if tet_actors else None
         self._precision = options.precision
         self._dtype = wp.float64 if self._precision == self.Precision.FP64 else wp.float32
         self._numpy_dtype = np.float64 if self._precision == self.Precision.FP64 else np.float32
@@ -282,8 +284,23 @@ class SolverMonolithic(SolverBase):
         tet_radius = 0.0
         if tet_actor is not None:
             radii = model.particle_radius.numpy()[list(tet_actor.particle_indices)]
-            if not np.isfinite(radii).all() or np.any(radii < 0) or not np.all(radii == radii[0]):
+            if not np.isfinite(radii).all() or np.any(radii < 0):
                 raise ValueError("Coupled particles require one finite nonnegative radius")
+            if not np.all(radii == radii[0]):
+                if len(tet_actors) == 1:
+                    raise ValueError("Coupled particles require one finite nonnegative radius")
+                firsts = [float(model.particle_radius.numpy()[actor.particle_indices[0]]) for actor in tet_actors]
+                for actor in tet_actors:
+                    values = np.unique(model.particle_radius.numpy()[list(actor.particle_indices)])
+                    if len(values) > 1:
+                        raise ValueError(
+                            f"Tet particles require one radius: tet {actor.source_index} has radii {values.tolist()}"
+                        )
+                other = next(k for k, value in enumerate(firsts) if value != firsts[0])
+                raise ValueError(
+                    f"All tet particles require one radius: tet 0 has {firsts[0]:.9g} m and tet {other} has "
+                    f"{firsts[other]:.9g} m"
+                )
             tet_radius = float(radii[0])
         if joint_terms is None:
             joint_terms = self.JointTerms()
@@ -312,6 +329,7 @@ class SolverMonolithic(SolverBase):
                 dtype=self._dtype,
                 actor=tet_actor,
                 allow_cloth=bool(self._materials is not None and self._materials.cloth),
+                element_tet=self._actors.element_tet if len(tet_actors) > 1 else None,
             )
             if self._has_tet
             else _AbsentTet(model, self._dtype)
@@ -1059,7 +1077,7 @@ class SolverMonolithic(SolverBase):
             detail["stopped_candidate"]["final_ratios"].update(
                 {
                     name: values["convergence_ratio_" + name]
-                    for category in ("material_blocks", "articulation_blocks")
+                    for category in ("material_blocks", "articulation_blocks", "tet_blocks")
                     for name, values in detail.get(category, {}).items()
                 }
             )

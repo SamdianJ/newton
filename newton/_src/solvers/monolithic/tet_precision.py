@@ -171,6 +171,28 @@ def _combine_parts(particle: wp.array2d[Any], element: wp.array2d[Any], parts: w
 
 
 @wp.kernel
+def _tet_min_det(
+    xn: wp.array[Any],
+    dx: wp.array[Any],
+    indices: wp.array2d[int],
+    poses: wp.array[wp.mat33],
+    element_tet: wp.array[int],
+    like: Any,
+    min_det: wp.array[Any],
+):
+    """Per-tet minimum det F, by the formula of ``_elements`` (several tets only; order-independent minimum)."""
+    zero = scalar_value(like)
+    e = wp.tid()
+    pose = wp.matrix(poses[e], shape=(3, 3), dtype=type(zero))
+    n0, n1, n2, n3 = indices[e, 0], indices[e, 1], indices[e, 2], indices[e, 3]
+    start = wp.matrix_from_cols(xn[n1] - xn[n0], xn[n2] - xn[n0], xn[n3] - xn[n0]) * pose
+    step = wp.matrix_from_cols(dx[n1] - dx[n0], dx[n2] - dx[n0], dx[n3] - dx[n0]) * pose
+    det = wp.determinant(start + step)
+    if wp.isfinite(det):
+        wp.atomic_min(min_det, element_tet[e], det)
+
+
+@wp.kernel
 def _finite(residual: wp.array[Any], flags: wp.array[int]):
     if not wp.isfinite(wp.length(residual[wp.tid()])):
         wp.atomic_max(flags, 0, 2)
@@ -180,8 +202,19 @@ class TetObjective:
     """Own native E/r scratch; input coordinates and step history remain read-only."""
 
     def __init__(
-        self, model, *, material_model, mass_mode, density=None, dtype=wp.float64, actor=None, allow_cloth=False
+        self,
+        model,
+        *,
+        material_model,
+        mass_mode,
+        density=None,
+        dtype=wp.float64,
+        actor=None,
+        allow_cloth=False,
+        element_tet=None,
     ):
+        """``element_tet`` (tet number of each element) enables the per-tet min det F of several tets; with one tet
+        it is None and ``tet_min_det_f`` stays None."""
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Tet E/r requires float64 or float32")
         self.dtype = dtype
@@ -223,6 +256,13 @@ class TetObjective:
         self.min_det_f = wp.zeros(1, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
+        self.element_tet = self.tet_min_det_f = None
+        if element_tet is not None:
+            element_tet = np.asarray(element_tet, dtype=np.int32)
+            if element_tet.shape != (model.tet_count,) or element_tet.min(initial=0) < 0:
+                raise ValueError("element_tet requires one nonnegative tet number per element")
+            self.element_tet = wp.array(element_tet, dtype=int, device=model.device)
+            self.tet_min_det_f = wp.zeros(int(element_tet.max()) + 1, dtype=self.dtype, device=model.device)
 
     def evaluate(self, x, xn, vn, forces, gravity, *, dt, min_det_f_guard=0.2, displacement=None, dt_buffer=None):
         """Evaluate directly in the selected dtype, without promoting a rounded residual.
@@ -313,6 +353,22 @@ class TetObjective:
             ],
             device=self.model.device,
         )
+        if self.tet_min_det_f is not None:
+            self.tet_min_det_f.fill_(float("inf"))
+            wp.launch(
+                _tet_min_det,
+                self.model.tet_count,
+                [
+                    xn,
+                    displacement,
+                    physics.indices,
+                    physics.poses,
+                    self.element_tet,
+                    self.min_det_f,
+                    self.tet_min_det_f,
+                ],
+                device=self.model.device,
+            )
         wp.launch(
             _accumulate_rows,
             self.residual.size,
