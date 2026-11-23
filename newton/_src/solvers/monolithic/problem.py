@@ -600,7 +600,7 @@ class _MonolithicProblem:
             solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
         else:
             # Several tets: one read of the min det F of each tet k (diagnostic); the global value is their exact
-            # minimum, which the tet evaluation also stored in min_det_f.
+            # minimum (the tet evaluation does not write min_det_f then).
             values = per_tet.numpy()
             solver._metrics["min_det_f"] = float(values.min())
             solver._variational["tet_min_det_f"] = tuple(float(value) for value in values)

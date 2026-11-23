@@ -4,6 +4,7 @@
 """Native FP64/FP32 tet E/r from the formula source shared with the tangent assembly."""
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -171,15 +172,6 @@ def _combine_parts(particle: wp.array2d[Any], element: wp.array2d[Any], parts: w
 
 
 @wp.kernel
-def _minimum(values: wp.array[Any], result: wp.array[Any]):
-    """result[0] = min(values) (exact; one thread, fixed order)."""
-    smallest = values[0]
-    for i in range(1, values.shape[0]):
-        smallest = wp.min(smallest, values[i])
-    result[0] = smallest
-
-
-@wp.kernel
 def _finite(residual: wp.array[Any], flags: wp.array[int]):
     if not wp.isfinite(wp.length(residual[wp.tid()])):
         wp.atomic_max(flags, 0, 2)
@@ -187,6 +179,9 @@ def _finite(residual: wp.array[Any], flags: wp.array[int]):
 
 class TetObjective:
     """Own native E/r scratch; input coordinates and step history remain read-only."""
+
+    RUN_WARNING_RATIO = 4
+    """Contiguous element runs per tet above which construction warns (several tets only)."""
 
     def __init__(
         self,
@@ -200,9 +195,13 @@ class TetObjective:
         allow_cloth=False,
         element_tet=None,
     ):
-        """``element_tet`` (tet number of each element) enables the per-tet min det F of several tets
-        (``tet_min_det_f``; ``min_det_f`` is their exact minimum); with one tet it is None, ``tet_min_det_f`` stays
-        None and the element kernel runs once over all elements, as before."""
+        """``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
+
+        With one tet it is None: ``tet_min_det_f`` stays None, the element kernel runs once over all elements and
+        writes ``min_det_f``, as before. With several tets the element kernel runs once per contiguous run of
+        elements of one tet (one launch per run, so an element order that alternates between tets costs one launch
+        per element), writes ``tet_min_det_f`` per tet and leaves ``min_det_f`` unset (+inf); the global minimum is
+        the minimum of ``tet_min_det_f``. More than ``RUN_WARNING_RATIO`` runs per tet raises a RuntimeWarning."""
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Tet E/r requires float64 or float32")
         self.dtype = dtype
@@ -272,6 +271,14 @@ class TetObjective:
                     )
                     start = end
             self._element_runs = tuple(runs)
+            if len(runs) > self.RUN_WARNING_RATIO * len(set(element_tet.tolist())):
+                warnings.warn(
+                    f"The tet elements form {len(runs)} contiguous runs for {len(set(element_tet.tolist()))} tets "
+                    f"(more than {self.RUN_WARNING_RATIO} per tet); the element kernel launches once per run. "
+                    "Add each tet body's elements contiguously to the Model to avoid the extra launches.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     def evaluate(self, x, xn, vn, forces, gravity, *, dt, min_det_f_guard=0.2, displacement=None, dt_buffer=None):
         """Evaluate directly in the selected dtype, without promoting a rounded residual.
@@ -390,7 +397,6 @@ class TetObjective:
                     ],
                     device=self.model.device,
                 )
-            wp.launch(_minimum, 1, [self.tet_min_det_f, self.min_det_f], device=self.model.device)
         wp.launch(
             _accumulate_rows,
             self.residual.size,

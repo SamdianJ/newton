@@ -168,10 +168,46 @@ def interleaved_ids(base, count=12):
 
 
 def face_tet_by_position(model):
-    """Tet of each triangle from its rest position (grid 0 near x = 0, grid 1 near x = 0.1), independent of the
-    solver's tables; -1 for triangles of no grid."""
+    """Tet of each triangle from its rest position (grid k spans x in [OFFSETS[k], OFFSETS[k] + 0.02]), independent
+    of the solver's tables; -1 for a triangle outside both grids."""
     x = model.particle_q.numpy()[model.tri_indices.numpy()][:, :, 0].mean(axis=1)
-    return np.where(x < 0.05, 0, 1)
+    result = np.full(len(x), -1)
+    for k, offset in enumerate(OFFSETS):
+        result[(x >= offset - 1e-9) & (x <= offset + 0.02 + 1e-9)] = k
+    return result
+
+
+def element_interleaved_model(device, *, mirror_tet1=False):
+    """The two grids of ``tet_builder`` with contiguous particles but tets added alternately from grid 0 and grid 1
+    (element order 0, 1, 0, 1, ...); ``mirror_tet1`` mirrors grid 1's start positions (det F = -1)."""
+    parts = []
+    for x in OFFSETS:
+        part = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        add_grid(part, x)
+        parts.append(part)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    bases = []
+    for part in parts:
+        bases.append(builder.particle_count)
+        for i in range(len(part.particle_q)):
+            builder.add_particle(
+                part.particle_q[i], part.particle_qd[i], part.particle_mass[i], part.particle_radius[i]
+            )
+    for row in range(len(parts[0].tet_indices)):
+        for part, base in zip(parts, bases, strict=True):
+            builder.add_tetrahedron(*(base + i for i in part.tet_indices[row]), *part.tet_materials[row])
+    for part, base in zip(parts, bases, strict=True):
+        for tri in part.tri_indices:
+            builder.add_triangle(
+                *(base + i for i in tri), tri_ke=0.0, tri_ka=0.0, tri_kd=0.0, tri_drag=0.0, tri_lift=0.0
+            )
+    model = builder.finalize(device=device)
+    if mirror_tet1:
+        positions = model.particle_q.numpy()
+        center = positions[bases[1] :].mean(axis=0)
+        positions[bases[1] :, 0] = 2 * center[0] - positions[bases[1] :, 0]
+        model.particle_q.assign(positions)
+    return model
 
 
 def test_two_tets_are_adjacent_actors(test, device):
@@ -214,6 +250,31 @@ def test_interleaved_particle_ids(test, device):
     test.assertEqual(energy, expected[0])
     np.testing.assert_array_equal(residual, expected[1])
     np.testing.assert_array_equal(matrix, expected[2])
+
+
+def test_interleaved_elements(test, device):
+    """Tets of two bodies added alternately: one element run per element (with a warning), residual and tangent
+    bit for bit those of the contiguous scene, and an inversion of tet 1 attributed to tet 1 only."""
+    with test.assertWarnsRegex(RuntimeWarning, r"20 contiguous runs for 2 tets \(more than 4 per tet\)"):
+        interleaved = make_solver(element_interleaved_model(device))
+    test.assertEqual(len(interleaved._tet._element_runs), interleaved.model.tet_count)
+    np.testing.assert_array_equal(interleaved._actors.element_tet, np.tile([0, 1], interleaved.model.tet_count // 2))
+    expected = evaluate_system(tet_solver(device))
+    energy, residual, matrix = evaluate_system(interleaved)
+    test.assertAlmostEqual(energy, expected[0], delta=1e-12 * max(1.0, abs(energy)))
+    np.testing.assert_array_equal(residual, expected[1])
+    np.testing.assert_array_equal(matrix, expected[2])
+    with test.assertWarns(RuntimeWarning):
+        mirrored = make_solver(element_interleaved_model(device, mirror_tet1=True))
+    state = mirrored.create_state(dt=DT)
+    mirrored.step(state, state, mirrored.create_control(), dt=DT)
+    stats = mirrored.last_stats
+    test.assertEqual(stats.status, SolverMonolithic.Status.TET_INVERSION)
+    test.assertRegex(stats.failure_reason, r"det F below the guard 0\.2 in tet 1 \(min det F -1")
+    test.assertNotIn("tet 0 (", stats.failure_reason)
+    per_tet = stats.variational["tet_min_det_f"]
+    test.assertAlmostEqual(per_tet[0], 1.0, delta=1e-6)
+    test.assertAlmostEqual(per_tet[1], -1.0, delta=1e-6)
 
 
 def test_component_boundary_is_validated(test, device):
@@ -514,6 +575,7 @@ for device in get_test_devices():
     for name in (
         "test_two_tets_are_adjacent_actors",
         "test_interleaved_particle_ids",
+        "test_interleaved_elements",
         "test_component_boundary_is_validated",
         "test_actor_order_keeps_tets_contiguous",
         "test_per_tet_convergence_groups",
