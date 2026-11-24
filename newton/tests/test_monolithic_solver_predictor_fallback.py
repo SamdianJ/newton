@@ -1,0 +1,477 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Restart of a step from its start x_n when the inertial predictor x_n + h v_n cannot be evaluated.
+
+Every step's first Newton iterate is the inertial prediction. Two failures there restart the step,
+once, from the step start with zero increments: the prediction leaving the local domain of a joint,
+rotation or cable path (``"domain"``), and the shape-contact geometry guard (codes 2 and 5) rejecting
+the prediction's first evaluation (``"contact_geometry"``). Every other failure keeps its status.
+
+The impact scene: a soft 40 mm cube (6x6x6 cells, E = 10 kPa, nu = 0.3) reaches a ground plane at
+1.28 m/s with dt = 1 ms. The first contact step converges and its published state passes the
+step-start alignment check. In the next step the prediction pushes the bottom layer about 0.76 mm
+into the plane while the bottom edge keeps its outward Poisson velocity, so quadrature samples on
+the lowest side-face triangles lie below the plane with an outward normal that points slightly up:
+the ``guard`` policy rejects them (P9e-GND-01). A Newton solve started from the step start converges
+to a state without such samples.
+"""
+
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.monolithic.contact import ContactStatus
+from newton._src.solvers.monolithic.solver_types import _StepFailure
+from newton.examples.softbody.monolithic_soft_cube import generate_cube
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.test_monolithic_cable_contact import cable_contact_solver, cloth_and_cable_solver, strands
+from newton.tests.test_monolithic_rigid_dynamics import rigid_scene, rigid_solver
+from newton.tests.test_monolithic_solver_coupled import scene, snapshot, solver
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+DT = 1e-3
+EDGE = 0.04
+RADIUS = 2e-4
+DENSITY = 1000.0  # monolithic_soft_ball.DENSITY, the cube's consistent-mass rest density [kg/m^3]
+# The published state one step before first contact in the P9e B1-E1 probe (rigid shape, uniform velocity).
+BOTTOM_Z = 4.678517e-4
+SPEED = 1.2753
+PRECISIONS = ("fp64", "fp32")
+
+
+def impact_solver(device, precision, *, graph=False, **options):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_plane(width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    # cube_r2: 6x6x6 cells, 6 tets per cell, centered at the origin (density and Lame constants on the mesh).
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, BOTTOM_Z + 0.5 * EDGE),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0, 0.0, -SPEED),
+        mesh=generate_cube(2),
+        particle_radius=RADIUS,
+        add_surface_mesh_edges=False,
+    )
+    model = builder.finalize(device=device)
+    settings = {
+        "contact_stiffness": 1e7,
+        "friction_coefficient": 0.5,
+        "friction_velocity_scale": 0.01,
+        "normal_smoothing": 1e-4,
+        "material_model": "smith_log_stabilized",
+        "mass_mode": "consistent",
+        "min_det_f_guard": 0.2,
+        "newton_max_iterations": 20,
+        "line_search_max_iterations": 8,
+        "linear_max_iterations": 300,
+        "publish_policy": "current_iterate",
+    }
+    settings.update(options)
+    run = SolverMonolithic(
+        model,
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        use_cuda_graph=graph,
+        tet_rest_density=wp.full(model.tet_count, DENSITY, dtype=float, device=model.device),
+        **settings,
+    )
+    return model, run
+
+
+def impact_configurations(device):
+    """FP64 and FP32 on every device, and both again with CUDA graphs on CUDA."""
+    return [(precision, graph) for graph in ((False, True) if device.is_cuda else (False,)) for precision in PRECISIONS]
+
+
+def back_facing_samples(model, x):
+    """Return the (face, slot) surface quadrature samples (2/3, 1/6, 1/6) below the plane whose outward
+    normal has n_z > 0.
+
+    This is the ``guard`` alignment predicate for a plane at z = 0 with zero margin: gap < 0 and
+    soft_normal . grad(d) > 0, grad(d) = (0, 0, 1). Normals are oriented outward from the body centroid.
+    """
+    tri = model.tri_indices.numpy()
+    if len(tri) != 432:
+        raise AssertionError(f"Expected the 432 cube_r2 surface triangles, got {len(tri)}")
+    x = np.asarray(x, dtype=np.float64)
+    center = x.mean(axis=0)
+    samples = set()
+    for face, ids in enumerate(tri):
+        v = x[ids]
+        n = np.cross(v[1] - v[0], v[2] - v[0])
+        if np.dot(n, v.mean(axis=0) - center) < 0.0:
+            n = -n
+        if n[2] <= 0.0:
+            continue
+        for slot in range(3):
+            w = np.full(3, 1.0 / 6.0)
+            w[slot] = 2.0 / 3.0
+            if (w @ v)[2] - RADIUS < 0.0:
+                samples.add((face, slot))
+    return samples
+
+
+def back_facing_penetrations(model, x):
+    return len(back_facing_samples(model, x))
+
+
+def first_contact_step(test, model, run):
+    """Take the first contact step and check that the next prediction holds back-facing penetrations."""
+    state, control = run.create_state(dt=DT), run.create_control()
+    run.step(state, state, control, dt=DT)
+    stats = run.last_stats
+    test.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS, stats.failure_reason)
+    x = state.particle_q.numpy().astype(np.float64)
+    v = state.particle_qd.numpy().astype(np.float64)
+    test.assertLess(x[:, 2].min(), 0.0, "the first step must already be in contact")
+    test.assertEqual(back_facing_penetrations(model, x), 0, "step-start state must pass the alignment check")
+    # Precondition: the inertial prediction of the next step holds back-facing penetrating samples.
+    test.assertGreater(back_facing_penetrations(model, x + DT * v), 0, "the case no longer reaches the guard")
+    return state, control, stats
+
+
+def assert_zero_step_rates(test, x, v, xn, h, precision, message):
+    """Published rates of a restarted step are its step displacement over h, v = (x - x_n) / h."""
+    x, v, xn = (np.asarray(a, dtype=np.float64) for a in (x, v, xn))
+    eps = np.finfo(np.float64 if precision == "fp64" else np.float32).eps
+    # x and x_n are rounded positions; their difference carries a few ulps of |x|.
+    tolerance = 4 * eps * max(1.0, float(np.abs(x).max()))
+    np.testing.assert_allclose(v * h, x - xn, rtol=0, atol=tolerance, err_msg=message)
+
+
+def test_impact_predictor_restarts_from_step_start(test, device):
+    """A contact-geometry failure at the predictor restarts once from x_n and publishes a guard-clean state."""
+    for precision, graph in impact_configurations(device):
+        with test.subTest(precision=precision, graph=graph):
+            model, run = impact_solver(device, precision, graph=graph)
+            state, control, first = first_contact_step(test, model, run)
+            xn = state.particle_q.numpy().copy()
+            run.step(state, state, control, dt=DT)
+            stats = run.last_stats
+            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+            test.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS, stats.failure_reason)
+            x = state.particle_q.numpy().astype(np.float64)
+            test.assertEqual(back_facing_penetrations(model, x), 0, "published state violates the alignment check")
+            test.assertEqual(first.predictor_fallbacks, 0)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            record = stats.variational["predictor_fallback"]
+            test.assertEqual(record["trigger"], "contact_geometry")
+            test.assertTrue(record["reason"].startswith("Invalid contact geometry: [2, "), record["reason"])
+            test.assertGreater(stats.nonlinear_iterations, 0)
+            test.assertGreater(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
+            assert_zero_step_rates(
+                test, state.particle_q.numpy(), state.particle_qd.numpy(), xn, DT, precision, "particle rates"
+            )
+            # The next step starts from the published state; its prediction no longer needs the restart.
+            run.step(state, state, control, dt=DT)
+            test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            if graph:
+                segments = run._graphs.summary()["segments"].values()
+                test.assertGreater(sum(segment["replays"] for segment in segments), 0)
+
+
+def test_contact_geometry_and_domain_restarts_publish_the_same_step(test, device):
+    """The geometry restart leaves nothing of the failed predictor evaluation: it publishes, bit for bit, the step
+    of a restart forced at the predictor's domain check, before any contact evaluation."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            published = {}
+            for trigger in ("contact_geometry", "domain"):
+                model, run = impact_solver(device, precision)
+                state, control, _ = first_contact_step(test, model, run)
+                if trigger == "domain":
+                    original, calls = run._domain, []
+
+                    def first_outside(candidate, original=original, calls=calls):
+                        calls.append(candidate)
+                        return False if len(calls) == 1 else original(candidate)
+
+                    with patch.object(run, "_domain", side_effect=first_outside):
+                        run.step(state, state, control, dt=DT)
+                else:
+                    run.step(state, state, control, dt=DT)
+                stats = run.last_stats
+                test.assertFalse(stats.rolled_back, f"{trigger}: {stats.status}: {stats.failure_reason}")
+                test.assertEqual(stats.predictor_fallbacks, 1)
+                test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+                published[trigger] = (snapshot(state), stats.nonlinear_iterations, stats.line_search_iterations)
+            geometry, domain = published["contact_geometry"], published["domain"]
+            test.assertEqual(geometry[1:], domain[1:])
+            test.assertEqual(geometry[0].keys(), domain[0].keys())
+            for name, value in domain[0].items():
+                np.testing.assert_array_equal(geometry[0][name], value, err_msg=name)
+
+
+def _velocity(run, state, scale):
+    """Give the tet and the joints a velocity, so the prediction differs from the step start."""
+    qd = state.joint_qd.numpy()
+    qd[:] = [0.3 * scale, -0.02 * scale]
+    v = state.particle_qd.numpy()
+    v[:] = np.asarray([0.01, -0.02, -0.05]) * scale
+    state.joint_qd.assign(qd)
+    state.particle_qd.assign(v)
+    run.reset_state(state, dt=DT)
+
+
+def test_domain_restart_resets_every_owner(test, device):
+    """A predictor outside the local domain restarts every owner, not only the joints (ARCH-02)."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            model = scene(device)
+            run = solver(model, precision=precision)
+            test.assertEqual(run._rigid.count + run._floating.count, 0)
+            state, control = run.create_state(dt=DT), model.control()
+            _velocity(run, state, 1.0)
+            vn = state.particle_qd.numpy().astype(np.float64)
+            test.assertGreater(np.abs(DT * vn[run._tet.ids.numpy()]).max(), 0, "the prediction must move the tet")
+            xn, qn = state.particle_q.numpy().copy(), state.joint_q.numpy().copy()
+            original, calls, starts = run._domain, [], []
+
+            def first_outside(candidate, original=original, calls=calls):
+                calls.append(candidate)
+                return False if len(calls) == 1 else original(candidate)
+
+            iterate = run._iterate_articulation
+
+            def record_start(dt, run=run, iterate=iterate, starts=starts):
+                accepted = run._accepted
+                starts.append(
+                    {
+                        "x": accepted.particle_q.numpy().copy(),
+                        "v": accepted.particle_qd.numpy().copy(),
+                        "q": accepted.joint_q.numpy().copy(),
+                        "qd": accepted.joint_qd.numpy().copy(),
+                        "steps": [a.numpy().copy() for a in run._steps[id(accepted)]],
+                    }
+                )
+                return iterate(dt)
+
+            with (
+                patch.object(run, "_domain", side_effect=first_outside),
+                patch.object(run, "_iterate_articulation", side_effect=record_start),
+            ):
+                run.step(state, state, control, dt=DT)
+            start = starts[0]
+            np.testing.assert_array_equal(start["steps"][0], 0, err_msg="particle displacement x - x_n")
+            np.testing.assert_array_equal(start["x"], xn)
+            np.testing.assert_array_equal(start["q"], qn)
+            for index, increment in enumerate(start["steps"]):
+                if index in (4, 6):
+                    np.testing.assert_array_equal(increment.reshape(-1, 4), np.tile([0, 0, 0, 1], (len(increment), 1)))
+                else:
+                    np.testing.assert_array_equal(increment, 0, err_msg=f"increment {index}")
+            np.testing.assert_array_equal(start["v"], 0)
+            np.testing.assert_array_equal(start["qd"], 0)
+            stats = run.last_stats
+            test.assertTrue(stats.converged, stats.failure_reason)
+            test.assertGreater(len(calls), 1)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "domain")
+            assert_zero_step_rates(
+                test, state.particle_q.numpy(), state.particle_qd.numpy(), xn, DT, precision, "particle rates"
+            )
+            assert_zero_step_rates(
+                test, state.joint_q.numpy(), state.joint_qd.numpy(), qn, DT, precision, "joint rates"
+            )
+
+
+def _trunk_rigid_restart(run):
+    """The rigid/floating-root branch of the trunk step: whole step start and every increment, rates kept."""
+    original = run._domain
+    calls = []
+
+    def restart(candidate):
+        calls.append(candidate)
+        result = original(candidate)
+        if len(calls) == 1:
+            run._accepted.assign(run._original)
+            for target, source in zip(run._steps[id(run._accepted)], run._steps[id(run._original)], strict=True):
+                wp.copy(target, source)
+            return True
+        return result
+
+    return restart
+
+
+def test_rigid_domain_restart_keeps_its_step(test, device):
+    """With rigid actors the domain restart publishes the step of the existing whole-step-start restart and
+    counts it."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            published = {}
+            for name in ("restart", "reference"):
+                model = rigid_scene(device)
+                run = rigid_solver(model, precision=precision)
+                test.assertGreater(run._rigid.count, 0)
+                state, control = run.create_state(dt=DT), model.control()
+                run.step(state, state, control, dt=DT)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                if name == "restart":
+                    original, calls = run._domain, []
+
+                    def first_outside(candidate, original=original, calls=calls):
+                        calls.append(candidate)
+                        return False if len(calls) == 1 else original(candidate)
+
+                    side_effect = first_outside
+                else:
+                    side_effect = _trunk_rigid_restart(run)
+                with patch.object(run, "_domain", side_effect=side_effect):
+                    run.step(state, state, control, dt=DT)
+                stats = run.last_stats
+                test.assertTrue(stats.converged, stats.failure_reason)
+                test.assertGreater(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
+                published[name] = (snapshot(state), stats)
+            for key, value in published["reference"][0].items():
+                np.testing.assert_array_equal(published["restart"][0][key], value, err_msg=key)
+            test.assertEqual(published["restart"][1].predictor_fallbacks, 1)
+            test.assertEqual(published["restart"][1].variational["predictor_fallback"]["trigger"], "domain")
+            test.assertEqual(published["reference"][1].predictor_fallbacks, 0)
+            test.assertNotIn("predictor_fallback", published["reference"][1].variational)
+
+
+def test_failed_restart_is_not_retried(test, device):
+    """A restart whose step-start evaluation fails again rolls back with the second reason, after one restart."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            model, run = impact_solver(device, precision)
+            state, control, _ = first_contact_step(test, model, run)
+            before = snapshot(state)
+            batch = run._contact._batch
+            evaluate, calls = batch.evaluate, []
+
+            def invalid_at_step_start(*args, evaluate=evaluate, calls=calls, batch=batch, **kwargs):
+                evaluate(*args, **kwargs)
+                calls.append(batch.flags.numpy().tolist())
+                if len(calls) >= 2:
+                    # The restarted evaluation at x_n reports the geometry guard as well.
+                    batch.flags.assign(np.array([int(ContactStatus.INVALID_GEOMETRY), 7], dtype=np.int32))
+
+            with patch.object(batch, "evaluate", side_effect=invalid_at_step_start):
+                run.step(state, state, control, dt=DT)
+            stats = run.last_stats
+            test.assertTrue(stats.rolled_back)
+            test.assertEqual(stats.status, SolverMonolithic.Status.NONFINITE)
+            test.assertEqual(len(calls), 2, "evaluate the predictor and the step start once each")
+            test.assertEqual(stats.failure_reason, "Invalid contact geometry: [2, 7]")
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            record = stats.variational["predictor_fallback"]
+            test.assertEqual(record["trigger"], "contact_geometry")
+            test.assertEqual(record["reason"], f"Invalid contact geometry: {calls[0]}")
+            test.assertEqual(calls[0][0], int(ContactStatus.INVALID_GEOMETRY))
+            for name, value in before.items():
+                np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+
+
+def test_restart_rates_match_the_zero_step(test, device):
+    """A restarted step published without any accepted trial returns x_n with zero rates."""
+
+    def reject_every_trial(run):
+        return patch.object(run._problem, "evaluate_trial", return_value=None)
+
+    for precision in PRECISIONS:
+        with test.subTest(scene="impact", precision=precision):
+            model, run = impact_solver(device, precision)
+            state, control, _ = first_contact_step(test, model, run)
+            xn = state.particle_q.numpy().copy()
+            with reject_every_trial(run):
+                run.step(state, state, control, dt=DT)
+            stats = run.last_stats
+            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+            test.assertTrue(stats.variational["zero_accepted_publication"])
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            np.testing.assert_array_equal(state.particle_q.numpy(), xn)
+            np.testing.assert_array_equal(state.particle_qd.numpy(), 0)
+        with test.subTest(scene="rigid", precision=precision):
+            model = rigid_scene(device)
+            run = rigid_solver(model, precision=precision, publish_policy="current_iterate")
+            state, control = run.create_state(dt=DT), model.control()
+            run.step(state, state, control, dt=DT)
+            test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            qn, xn = state.joint_q.numpy().copy(), state.particle_q.numpy().copy()
+            test.assertGreater(np.abs(state.joint_qd.numpy()).max(), 0)
+            original, calls = run._domain, []
+
+            def first_outside(candidate, original=original, calls=calls):
+                calls.append(candidate)
+                return False if len(calls) == 1 else original(candidate)
+
+            with reject_every_trial(run), patch.object(run, "_domain", side_effect=first_outside):
+                run.step(state, state, control, dt=DT)
+            stats = run.last_stats
+            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+            test.assertTrue(stats.variational["zero_accepted_publication"])
+            np.testing.assert_array_equal(state.joint_q.numpy(), qn)
+            np.testing.assert_array_equal(state.joint_qd.numpy(), 0)
+            np.testing.assert_array_equal(state.body_qd.numpy(), 0)
+            np.testing.assert_array_equal(state.particle_q.numpy(), xn)
+            np.testing.assert_array_equal(state.particle_qd.numpy(), 0)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+
+
+def test_restart_trigger_table(test, device):
+    """Only the shape-contact geometry guard, with code 2 or 5, restarts a failed predictor evaluation."""
+    _, impact = impact_solver(device, "fp64")
+    cloth_cable, _ = cloth_and_cable_solver(device=device)
+    points, chains = strands()
+    grounded, _ = cable_contact_solver(points, chains, ground=-0.01, device=device)
+    restart = {int(ContactStatus.INVALID_GEOMETRY), int(ContactStatus.UNCERTIFIED_BOUNDARY)}
+    seen = set()
+    for run in (impact, cloth_cable, grounded):
+        problem = run._problem
+        for producer in problem.producers:
+            for index, binding in enumerate(producer.checks):
+                seen.add((producer.name, index))
+                for code in range(1, 6):
+                    status = binding[2].get(code, SolverMonolithic.Status.NONFINITE)
+                    error = _StepFailure(status, f"{binding[3]}: [{code}, 0]", check=binding, code=code)
+                    expected = producer.name == "contact" and index == 0 and code in restart
+                    test.assertEqual(
+                        problem.contact_geometry_failure(error), expected, f"{producer.name} check {index} code {code}"
+                    )
+        for error in (
+            _StepFailure(SolverMonolithic.Status.NONFINITE, "Nonfinite coupled E/r"),
+            _StepFailure(SolverMonolithic.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation"),
+            # A message alone does not identify the source.
+            _StepFailure(SolverMonolithic.Status.NONFINITE, "Invalid contact geometry: [2, 0]"),
+        ):
+            test.assertFalse(problem.contact_geometry_failure(error), str(error))
+    # The table covers tet inversion, the cable contact frame, cloth and cable contact and the material producers.
+    required = {
+        ("contact", 0),
+        ("contact", 1),
+        ("tet", 0),
+        ("cloth_contact", 0),
+        ("cloth_contact", 1),
+        ("cable_contact", 0),
+        ("cable_contact", 1),
+    }
+    test.assertLessEqual(required, seen)
+    test.assertTrue(any(name.startswith("cloth_") and name != "cloth_contact" for name, _ in seen), seen)
+    test.assertTrue(any(name.startswith("cable_") and name != "cable_contact" for name, _ in seen), seen)
+    tet = next(p for p in impact._problem.producers if p.name == "tet").checks[0]
+    test.assertEqual(tet[2][1], SolverMonolithic.Status.TET_INVERSION)
+
+
+class TestMonolithicSolverPredictorFallback(unittest.TestCase):
+    pass
+
+
+for _test in (
+    test_impact_predictor_restarts_from_step_start,
+    test_contact_geometry_and_domain_restarts_publish_the_same_step,
+    test_domain_restart_resets_every_owner,
+    test_rigid_domain_restart_keeps_its_step,
+    test_failed_restart_is_not_retried,
+    test_restart_rates_match_the_zero_step,
+    test_restart_trigger_table,
+):
+    add_function_test(TestMonolithicSolverPredictorFallback, _test.__name__, _test, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

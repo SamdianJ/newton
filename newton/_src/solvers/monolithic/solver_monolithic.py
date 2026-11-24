@@ -952,6 +952,7 @@ class SolverMonolithic(SolverBase):
         self._metrics = {
             "matrix_assembly_count": 0,
             "regularization_retries": 0,
+            "predictor_fallbacks": 0,
             "linear_iterations": 0,
             "linear_scheduled_slots": 0,
             "line_search_iterations": 0,
@@ -965,20 +966,10 @@ class SolverMonolithic(SolverBase):
         cable_preconditioner = self._linear._cable_preconditioner
         if cable_preconditioner is not None:
             cable_preconditioner.step_shift_max.zero_()
-        k, obj = self._kinematics, self._objective
+        k = self._kinematics
         k.evaluate_state(self._accepted)
         if not self._domain(self._accepted):
-            # Native poses (rigid actors, floating roots) fall back to the whole step start.
-            if self._rigid.count or self._floating.count:
-                self._accepted.assign(self._original)
-                for target, source in zip(
-                    self._steps[id(self._accepted)], self._steps[id(self._original)], strict=True
-                ):
-                    wp.copy(target, source)
-            else:
-                wp.copy(self._accepted.joint_q, obj.qn)
-                self._accepted.joint_qd.zero_()
-                self._joint_step(self._accepted).zero_()
+            self._restart_from_step_start("domain", "Inertial prediction left the local domain")
         failure = None
         status = self.Status.NONFINITE
         published = False
@@ -1069,6 +1060,27 @@ class SolverMonolithic(SolverBase):
             failure_reason=(self._stopped_failure or stats.status.value) if stopped else stats.failure_reason,
         )
         return state_out
+
+    def _restart_from_step_start(self, trigger, reason):
+        """Start the step's Newton iteration from the step start x_n instead of the inertial prediction.
+
+        ``trigger`` is ``"domain"`` (the prediction left the local domain) or ``"contact_geometry"`` (the
+        shape-contact geometry check rejected its first evaluation). Every owner returns to its step-start
+        state with zero increments (identity rotation increments) and the zero rates of that step, so a
+        publication without an accepted trial has v = (x - x_n) / h; trials overwrite the rates. At most
+        once per step; the restart is counted and its trigger and first failure are recorded.
+        """
+        if self._metrics["predictor_fallbacks"]:
+            raise RuntimeError(f"Step {self._step_generation} already restarted from its start; {trigger}: {reason}")
+        accepted = self._accepted
+        accepted.assign(self._original)
+        for target, source in zip(self._steps[id(accepted)], self._steps[id(self._original)], strict=True):
+            wp.copy(target, source)
+        # assign() restored the step-start rates v_n; the zero step has zero rates.
+        accepted.particle_qd.zero_()
+        accepted.joint_qd.zero_()
+        self._metrics["predictor_fallbacks"] = 1
+        self._variational["predictor_fallback"] = {"trigger": trigger, "reason": reason}
 
     def _can_publish(self, status):
         return status == self.Status.SUCCESS or (

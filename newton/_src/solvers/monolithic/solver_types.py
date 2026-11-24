@@ -170,6 +170,10 @@ class Stats:
     linear_output_valid: bool = False
     """Whether the most recent production solve published a finite direction."""
     regularization_retries: int = 0
+    predictor_fallbacks: int = 0
+    """Restarts of the step from its start x_n (0 or 1): the inertial prediction left the local domain or
+    failed the shape-contact geometry checks. ``variational["predictor_fallback"]`` holds the trigger
+    (``"domain"`` or ``"contact_geometry"``) and the first failure."""
     matrix_assembly_count: int = 0
     matrix_nnz: int = 0
     triplet_count: int = 0
@@ -293,6 +297,15 @@ class _SolverMonolithicInternalConfig:
 
 
 class _StepFailure(RuntimeError):
-    def __init__(self, status: Status, reason: str):
+    """A failed step with its status and reason.
+
+    A failure raised by an evaluation check also names its source: ``check`` is
+    the producer's check binding ``(owner, field, statuses, message)`` whose flag
+    was set and ``code`` that flag's nonzero code. Both are None otherwise.
+    """
+
+    def __init__(self, status: Status, reason: str, *, check: tuple | None = None, code: int | None = None):
         self.status = status
+        self.check = check
+        self.code = code
         super().__init__(reason)

@@ -133,6 +133,26 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     return False
 
 
+def evaluate_first(solver, dt):
+    """Refresh and evaluate the step's first iterate, the inertial prediction x_n + h v_n.
+
+    When the shape-contact geometry check rejects the prediction (codes 2 and
+    5), restart once from the step start x_n, whose geometry passed the
+    step-start checks, and evaluate there. Any other failure, a failure at x_n
+    and a failure after an earlier restart in the step end the step.
+    """
+    problem = solver._problem
+    try:
+        problem.refresh()
+        return problem.evaluate_accepted(dt)
+    except _StepFailure as error:
+        if not problem.contact_geometry_failure(error) or solver._metrics["predictor_fallbacks"]:
+            raise
+        solver._restart_from_step_start("contact_geometry", str(error))
+    problem.refresh()
+    return problem.evaluate_accepted(dt)
+
+
 def iterate(solver, dt):
     """Keep one direction, one line search, and every row's physical tolerance per iterate."""
     self = solver
@@ -145,14 +165,18 @@ def iterate(solver, dt):
     small = False
     best_energy = best_merit = math.inf
     for iteration in range(self.newton_max_iterations + 1):
-        problem.refresh()
-        e, residual, absolute = problem.evaluate_accepted(dt)
         if iteration == 0:
+            e, residual, absolute = evaluate_first(self, dt)
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
             # cancels, so a fast body would loosen its whole block's tolerance
-            # and stop at the predictor with its load unresolved.
+            # and stop at the predictor with its load unresolved. A step that
+            # restarted from x_n (the prediction was not evaluable) has only
+            # r(x_n), as for every restart.
             reference = problem.freeze_reference(residual)
+        else:
+            problem.refresh()
+            e, residual, absolute = problem.evaluate_accepted(dt)
         scale = problem.linearize(iteration)
         self._reference_residual = reference
         assessment = measure(self, residual, reference, scale)

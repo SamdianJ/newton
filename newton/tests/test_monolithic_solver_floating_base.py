@@ -361,6 +361,10 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
     np.testing.assert_allclose(b.floating_com.numpy(), a.floating_com.numpy(), atol=1e-10)
     np.testing.assert_allclose(b.floating_rotation.numpy(), a.floating_rotation.numpy(), atol=1e-10)
     np.testing.assert_allclose(states[1][0].joint_q.numpy(), states[0][0].joint_q.numpy(), atol=1e-9)
+    # The restart is counted, not silent.
+    test.assertEqual(fallback.last_stats.predictor_fallbacks, 1)
+    test.assertEqual(fallback.last_stats.variational["predictor_fallback"]["trigger"], "domain")
+    test.assertEqual(reference.last_stats.predictor_fallbacks, 0)
 
 
 def test_zero_gravity_conserves_linear_momentum(test, device):
