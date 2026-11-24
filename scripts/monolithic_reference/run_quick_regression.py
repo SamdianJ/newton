@@ -54,10 +54,14 @@ def run_case(case, precision, *, device, asset_root, windows):
                 break
         gates = evaluate(rows, case["gates"][precision], weight=window.weight, expected_steps=case["steps"])
         status = "PASS" if all(gate["passed"] for gate in gates.values()) else "FAIL"
+        # Diagnostic, not a gate: steps that restarted from their start instead of the inertial prediction.
+        fallback_steps = [row["step"] for row in rows if row.get("predictor_fallbacks")]
         return {
             **receipt,
             "status": status,
             "gates": gates,
+            "predictor_fallbacks": len(fallback_steps),
+            "predictor_fallback_steps": fallback_steps,
             "rows": rows,
             "scene_checks": window.scene_checks,
             "import": window.import_report,
@@ -87,7 +91,8 @@ def run(manifest_path, output, *, precisions, device, asset_root=SNAPSHOT_ROOT, 
             path = output / case["id"] / precision / "receipt.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(receipt, indent=2) + "\n")
-            entry = {name: receipt.get(name) for name in ("id", "precision", "status", "gates", "error")}
+            names = ("id", "precision", "status", "gates", "error", "predictor_fallbacks", "predictor_fallback_steps")
+            entry = {name: receipt.get(name) for name in names}
             cases.append({**entry, "receipt": str(path)})
     summary = {
         "manifest": manifest["path"],
