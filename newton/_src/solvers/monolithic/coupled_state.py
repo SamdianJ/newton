@@ -10,6 +10,7 @@ from ...sim import Model
 from . import state_checks
 from .articulation_state import ArticulationState
 from .material_inputs import _cable_geometry, _rounding_tilt, _shell_geometry
+from .world_fields import WorldPartition
 
 
 class CoupledState(ArticulationState):
@@ -61,6 +62,16 @@ class CoupledState(ArticulationState):
             force_valid=((1,), wp.int32),
             precision=((1,), wp.int32),
         )
+        self.classes.update(
+            bound_x="particle",
+            bound_v="particle",
+            contact_particle_force="particle",
+            contact_body_force="body",
+            contact_joint_force="joint_dof",
+            force_generation="world",
+            force_valid="world",
+            precision="batch",
+        )
         self.cloth_contact = cloth_contact
         if cloth_contact:
             self.version = 8
@@ -68,6 +79,7 @@ class CoupledState(ArticulationState):
                 cloth_contact_particle_force=((n,), self.vector),
                 cloth_contact_summary=((6,), self.dtype),
             )
+            self.classes.update(cloth_contact_particle_force="particle", cloth_contact_summary="batch")
         # Cable contact supersedes 6/7/8 as cloth contact supersedes 6/7: 9 alone, 10 with cloth contact.
         self.cable_contact = cable_contact
         if cable_contact:
@@ -76,6 +88,8 @@ class CoupledState(ArticulationState):
                 cable_contact_particle_force=((n,), self.vector),
                 cable_contact_summary=((8,), self.dtype),
             )
+            self.classes.update(cable_contact_particle_force="particle", cable_contact_summary="batch")
+        edges = twists = 0
         if materials is not None:
             edges = materials.theta_count
             twists = sum(len(obj["ref_twist"]) for obj in materials.cable)
@@ -89,8 +103,10 @@ class CoupledState(ArticulationState):
                 ("cable_bound_ref_twist", (twists,), self.dtype),
             ):
                 self.schema[name] = (shape, dtype)
+                self.classes[name] = "cable_twist" if name.endswith("ref_twist") else "cable_theta"
         for name, value in self.layout_metadata.items():
             self.schema[name] = (value.shape, wp.int32 if value.dtype == np.int32 else wp.uint8)
+            self.classes[name] = "batch"
         count = 0 if rigid is None else rigid.count
         self.schema.update(
             rigid_com=((count,), self.vector),
@@ -101,6 +117,7 @@ class CoupledState(ArticulationState):
             rigid_bound_com=((count,), self.vector),
             rigid_bound_rotation=((count,), wp.quatd if self.dtype == wp.float64 else wp.quat),
         )
+        self.classes.update(dict.fromkeys((name for name in self.schema if name.startswith("rigid_")), "rigid"))
         if floating is not None and floating.count:
             # Floating-base schemas are disjoint from every fixed-base version.
             self.version += 100
@@ -111,6 +128,28 @@ class CoupledState(ArticulationState):
                 floating_bound_com=((floating.count,), self.vector),
                 floating_bound_rotation=((floating.count,), quaternion),
             )
+            self.classes.update(
+                dict.fromkeys((name for name in self.schema if name.startswith("floating_")), "floating_root")
+            )
+        undeclared = sorted(set(self.schema) - set(self.classes))
+        if undeclared:
+            raise ValueError(f"State fields without an element class: {undeclared}")
+        # One world until batches are admitted: every element is in world 0.
+        self.worlds = WorldPartition(1, device=self.device)
+        for element_class, size in (
+            ("particle", n),
+            ("body", b),
+            ("joint_coord", self.model.joint_coord_count),
+            ("joint_dof", q),
+            ("tree_joint", kinematics.joints),
+            ("tree_dof", kinematics.count),
+            ("link", kinematics.bodies),
+            ("rigid", count),
+            ("floating_root", 0 if floating is None else floating.count),
+            ("cable_theta", edges),
+            ("cable_twist", twists),
+        ):
+            self.worlds.declare(element_class, size)
         self._layout_expected = {
             name: wp.array(value, dtype=self.schema[name][1], device=self.device)
             for name, value in self.layout_metadata.items()

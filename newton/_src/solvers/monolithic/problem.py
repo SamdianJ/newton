@@ -16,6 +16,10 @@ from .producers import validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
+# Element classes of the step increments: particle displacement, cable angle, joint, rigid COM and
+# rotation, floating-root COM and rotation.
+STEP_CLASSES = ("particle", "cable_theta", "tree_dof", "rigid", "rigid", "floating_root", "floating_root")
+
 wp.set_module_options({"fuse_fp": False})
 
 
@@ -32,8 +36,18 @@ def _energy_terms(
 
 
 @wp.kernel
-def _copy_flag(source: wp.array[int], index: int, flags: wp.array[int]):
-    flags[index] = source[0]
+def _copy_flag(source: wp.array[int], index: int, flags: wp.array2d[int]):
+    # Element w of a producer's flag array is the flag of world w.
+    world = wp.tid()
+    flags[world, index] = source[world]
+
+
+@wp.kernel
+def _finite(values: wp.array[Any], world: wp.array[int], flags: wp.array2d[int]):
+    # ``values`` holds whole repeats of the elements ``world`` describes.
+    i = wp.tid()
+    if not wp.isfinite(values[i]):
+        wp.atomic_max(flags, world[i % world.shape[0]], 0, 1)
 
 
 @dataclass(frozen=True)
@@ -93,21 +107,42 @@ class _MonolithicProblem:
             *(binding for producer in self.producers for binding in producer.finite_values),
         )
         self._evaluation_copies = {}
+        # Flags, alpha and energy sums are per world: element (or row) w belongs to world w.
+        self.worlds = worlds = solver._states.worlds
+        if worlds.count != 1:
+            single = [producer.name for producer in self.producers if producer.single_world]
+            if single:
+                raise ValueError(f"Producers that support one world only: {', '.join(single)}")
         self._bind_evaluation()
         self._energy_shapes = tuple(energy.shape for energy, _ in self.energies)
         self.owners = tuple(p for p in self.producers if not p.interaction)
         self.interactions = tuple(p for p in self.producers if p.interaction)
         count = sum(energy.size for energy, _ in self.energies)
         self.energy_terms = wp.zeros((2, count), dtype=solver._dtype, device=solver.model.device)
+        energy_world = self._energy_worlds()
+        if energy_world.size != count:
+            raise ValueError(f"Energy terms without a world: {count} terms, {energy_world.size} worlds")
+        self.energy_world = wp.array(energy_world, dtype=int, device=solver.model.device)
         self.energy_reduction = SegmentedReduction(
-            count, [np.arange(count)], 2, dtype=solver._dtype, device=solver.model.device
+            count,
+            [np.flatnonzero(energy_world == world) for world in range(worlds.count)],
+            2,
+            dtype=solver._dtype,
+            device=solver.model.device,
         )
-        self.flags = wp.zeros(1 + len(self.checks), dtype=int, device=solver.model.device)
-        self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
-        self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
+        self.flags = wp.zeros((worlds.count, 1 + len(self.checks)), dtype=int, device=solver.model.device)
+        self.domain_flags = wp.zeros(worlds.count, dtype=int, device=solver.model.device)
+        self.assembly_flags = wp.zeros(
+            (worlds.count, len(self._assembly_bindings)), dtype=int, device=solver.model.device
+        )
+        # Values a producer has not laid out by world belong to world 0 of a single world.
+        self._single_world = wp.zeros(1, dtype=int, device=solver.model.device)
         self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
         self.dt = wp.zeros(1, dtype=solver._dtype, device=solver.model.device)
-        self.alpha = wp.zeros_like(self.dt)
+        self.alpha = wp.zeros(worlds.count, dtype=solver._dtype, device=solver.model.device)
+        # Worlds whose trial the next ``accept`` takes; the host loop accepts for all of them.
+        self.accept_mask = wp.ones(worlds.count, dtype=int, device=solver.model.device)
+        self._accept = None
         self.inv_dt_sq = wp.zeros_like(self.dt)
         self._dt_value = None
         self._dt_binding = None
@@ -126,14 +161,42 @@ class _MonolithicProblem:
     def _storage_layout(array):
         return array.shape, array.dtype, array.device
 
+    def _energy_worlds(self):
+        """Return the world of every scalar energy term, in the order of ``self.energies``.
+
+        A producer names the element class of an energy array in ``energy_classes``;
+        the first axis of the array then follows that class, and each element may
+        hold several scalar terms. Arrays without a class are not laid out by world
+        and are admitted in a single world only.
+        """
+        worlds, result = self.worlds, []
+        bindings = [(producer, name) for producer in self.producers for _, name, _ in producer.energies]
+        for (producer, name), (energy, _) in zip(bindings, self.energies, strict=True):
+            element_class = producer.energy_classes.get(name)
+            if element_class is None:
+                if worlds.count != 1:
+                    raise ValueError(f"Energy {producer.name}/{name} is not laid out by world; it supports one world")
+                result.append(np.zeros(energy.size, dtype=np.int32))
+                continue
+            world = worlds.world(element_class).numpy()
+            # ``energy`` is the scalar view: ``terms`` scalars for each element of the class.
+            terms = energy.size // world.size if world.size else 0
+            if terms * world.size != energy.size:
+                raise ValueError(
+                    f"Energy {producer.name}/{name} has {energy.size} scalar terms, "
+                    f"not a multiple of the {world.size} elements of class {element_class}"
+                )
+            result.append(np.repeat(world, terms).astype(np.int32))
+        return np.concatenate(result) if result else np.zeros(0, dtype=np.int32)
+
     def _set_timestep(self, dt):
         # The tet inverse uses the supplied host value before native rounding.
         dt = float(dt)
         binding = (self.dt, self.inv_dt_sq)
-        for array in (*binding, self.alpha):
+        for array, length in ((self.dt, 1), (self.inv_dt_sq, 1), (self.alpha, self.worlds.count)):
             if (
                 not isinstance(array, wp.array)
-                or array.shape != (1,)
+                or array.shape != (length,)
                 or array.dtype != self.solver._dtype
                 or array.device != self.solver.model.device
                 or not array.is_contiguous
@@ -207,13 +270,24 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.assemble(solver, assembly, dt)
         for index, (owner, field, _, _) in enumerate(self._assembly_bindings):
-            wp.launch(_copy_flag, 1, [getattr(owner, field), index, self.assembly_flags], device=solver.model.device)
-        flags = self.assembly_flags.numpy()
+            wp.launch(
+                _copy_flag,
+                self.worlds.count,
+                [self._world_flags(getattr(owner, field), field), index, self.assembly_flags],
+                device=solver.model.device,
+            )
+        # Any flagged world fails the step until worlds conclude separately.
+        flags = self.assembly_flags.numpy().max(axis=0, initial=0)
         for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
             if flags[index]:
                 raise _StepFailure(
                     statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
                 )
+
+    def _world_flags(self, flags, name):
+        if not isinstance(flags, wp.array) or flags.ndim != 1 or flags.shape[0] < self.worlds.count:
+            raise ValueError(f"Producer flags {name} need one entry per world ({self.worlds.count})")
+        return flags
 
     def _bind_groups(self):
         """Derive reporting and linear policy independently of physical row groups."""
@@ -418,8 +492,25 @@ class _MonolithicProblem:
             return None
 
     def accept(self):
+        """Copy the trial of every accepting world into the accepted iterate.
+
+        The copy covers every state array and the step increments, so the
+        accepted and trial objects keep their identity and their graph bindings.
+        """
         solver = self.solver
-        solver._accepted, solver._trial = solver._trial, solver._accepted
+        fields = solver._states.copy_fields(solver._trial, solver._accepted)
+        fields.extend(
+            (f"step.{index}", source, target, element_class)
+            for index, (source, target, element_class) in enumerate(
+                zip(solver._steps[id(solver._trial)], solver._steps[id(solver._accepted)], STEP_CLASSES, strict=True)
+            )
+        )
+        if self._accept is None or not self._accept.matches(fields):
+            self._accept = solver._states.worlds.plan(fields)
+        accept = self._accept
+        solver._graphs.run(
+            "problem_accept", (), [*accept.buffers, self.accept_mask], lambda: accept.run(self.accept_mask)
+        )
 
     def refresh(self):
         if self.solver._contact_spatial:
@@ -458,7 +549,8 @@ class _MonolithicProblem:
         if shapes != getattr(self, "_energy_shapes", shapes):
             raise ValueError("Energy replacement changed the contribution layout")
         self.checks = [
-            (getattr(owner, name), statuses, message) for owner, name, statuses, message in self._check_bindings
+            (self._world_flags(getattr(owner, name), name), statuses, message)
+            for owner, name, statuses, message in self._check_bindings
         ]
         self.finite_values = [scalar_binding(owner, name) for owner, name in self._finite_bindings]
         self._evaluation_copies = copies
@@ -494,7 +586,7 @@ class _MonolithicProblem:
             [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags],
             execute,
         )
-        return not bool(self.domain_flags.numpy()[0])
+        return not bool(self.domain_flags.numpy().any())
 
     def _buffers(self, state):
         solver = self.solver
@@ -553,6 +645,11 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
+        # Rows carry their world; other registered values belong to the single world.
+        row_world = self.worlds.world("row")
+        finite_worlds = [row_world, row_world, *([self._single_world] * (len(self.finite_values) - 2))]
+        energy_terms, energy_world = self.energy_terms.flatten(), self.energy_world
+
         def summarize():
             solver._complete_a.zero_()
             for producer in self.producers:
@@ -571,19 +668,21 @@ class _MonolithicProblem:
                 offset += energy.size
             self.energy_reduction.reduce(self.energy_terms)
             self.flags.zero_()
-            for values in (*self.finite_values, self.energy_terms.flatten()):
-                wp.launch(state_checks.finite, values.size, [values, self.flags, 0], device=solver.model.device)
+            for values, world in (*zip(self.finite_values, finite_worlds, strict=True), (energy_terms, energy_world)):
+                wp.launch(_finite, values.size, [values, world, self.flags], device=solver.model.device)
             for index, (flags, _, _) in enumerate(self.checks, 1):
-                wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
+                wp.launch(_copy_flag, self.worlds.count, [flags, index, self.flags], device=solver.model.device)
 
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        result_buffers.extend((row_world, self._single_world, energy_world))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        flags = self.flags.numpy()
+        # Any flagged world fails the step until worlds conclude separately.
+        flags = self.flags.numpy().max(axis=0, initial=0)
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 raise _StepFailure(
@@ -593,7 +692,7 @@ class _MonolithicProblem:
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
-        solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
+        solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy().min())
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute

@@ -161,6 +161,9 @@ def test_domain_boundary(test, device):
         rn = wp.array(np.array([np.eye(3), np.eye(3)], dtype=native), dtype=matrix, device=device)
         rotations = wp.clone(rn)
         flag = wp.zeros(1, dtype=int, device=device)
+        world = wp.zeros(2, dtype=int, device=device)
+        # The two coordinates and links in separate worlds: a violation flags its own world only.
+        split, flags = wp.array([0, 1], dtype=int, device=device), wp.zeros(2, dtype=int, device=device)
         for case in range(5):
             values = np.zeros(2, dtype=native)
             mats = np.array([np.eye(3), np.eye(3)], dtype=native)
@@ -176,9 +179,21 @@ def test_domain_boundary(test, device):
             rotations.assign(mats)
             flag.zero_()
             wp.launch(
-                _articulation_domain, 2, [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), flag], device=device
+                _articulation_domain,
+                2,
+                [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), world, world, flag],
+                device=device,
             )
             test.assertEqual(bool(flag.numpy()[0]), case in (1, 3, 4))
+            flags.zero_()
+            wp.launch(
+                _articulation_domain,
+                2,
+                [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), split, split, flags],
+                device=device,
+            )
+            # Every violation of this fixture is in coordinate 0 or link 0, which belong to world 0.
+            test.assertEqual(flags.numpy().tolist(), [int(case in (1, 3, 4)), 0])
 
 
 add_function_test(TestReductions, "test_domain_boundary", test_domain_boundary, devices=get_test_devices())

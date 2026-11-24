@@ -370,6 +370,7 @@ def _elastic_state(
     tet_poses: wp.array[wp.mat33],
     tet_materials: wp.array2d[float],
     tet_energy: wp.array[Any],
+    tet_world: wp.array[int],
     min_det_f: wp.array[Any],
     failure_flags: wp.array[int],
     tangent: bool,
@@ -393,7 +394,8 @@ def _elastic_state(
         wp.atomic_max(failure_flags, 0, 2)
         valid = False
     else:
-        wp.atomic_min(min_det_f, 0, determinant)
+        # One minimum per world; a minimum does not depend on the order of its updates.
+        wp.atomic_min(min_det_f, tet_world[tet], determinant)
         if determinant < min_det_f_guard:
             wp.atomic_max(failure_flags, 0, 1)
             valid = False

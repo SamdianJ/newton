@@ -13,6 +13,7 @@ from ...sim.model import Model
 from .numeric_parameters import scalar_value
 from .residual import _accumulate_rows, _row_gather_map
 from .tet_common import (
+    _tet_worlds,
     _validate_candidate_particles,
     _validate_evaluation,
     _validate_mapping,
@@ -47,9 +48,11 @@ class TetAssemblyWorkspace:
     tet_energy: wp.array
     """Per-element energy in the assembly precision."""
     min_det_f: wp.array
-    """Smallest determinant of F in the assembly precision."""
+    """Smallest determinant of F of each world, in the assembly precision."""
     failure_flags: wp.array[int]
     physics: object = None
+    tet_world: wp.array[int] = None
+    """World of every element."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,9 +89,19 @@ def build_tet_triplet_pattern(
 
 
 def create_tet_assembly_workspace(
-    pattern: TetTripletPattern, *, tet_count: int, device: wp.DeviceLike, dtype, physics=None
+    pattern: TetTripletPattern,
+    *,
+    tet_count: int,
+    device: wp.DeviceLike,
+    dtype,
+    physics=None,
+    tet_world=None,
+    world_count: int = 1,
 ) -> TetAssemblyWorkspace:
-    """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``."""
+    """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``.
+
+    ``tet_world`` names the world of every element; by default all elements are in world 0 of one world.
+    """
     if pattern.elastic_block_slots.shape != (tet_count, 16):
         raise ValueError("tet_count disagrees with elastic slot map")
     if dtype not in (wp.float32, wp.float64):
@@ -101,9 +114,10 @@ def create_tet_assembly_workspace(
         slots,
         wp.zeros(4 * tet_count, dtype=vector, device=device),
         wp.zeros(tet_count, dtype=dtype, device=device),
-        wp.zeros(1, dtype=dtype, device=device),
+        wp.zeros(world_count, dtype=dtype, device=device),
         wp.zeros(1, dtype=int, device=device),
         physics,
+        _tet_worlds(tet_world, tet_count, world_count, device),
     )
 
 
@@ -215,6 +229,7 @@ def _assemble_elastic_residual_tangent(
     ax_values: wp.array[Any],
     global_values: wp.array[Any],
     tet_energy: wp.array[Any],
+    tet_world: wp.array[int],
     min_det_f: wp.array[Any],
     failure_flags: wp.array[int],
 ):
@@ -229,6 +244,7 @@ def _assemble_elastic_residual_tangent(
         tet_poses,
         tet_materials,
         tet_energy,
+        tet_world,
         min_det_f,
         failure_flags,
         True,
@@ -449,6 +465,7 @@ def assemble_tet_residual_tangent(
             scatter.ax_values,
             scatter.global_values,
             workspace.tet_energy,
+            workspace.tet_world,
             workspace.min_det_f,
             workspace.failure_flags,
         ],

@@ -208,6 +208,21 @@ def _validate_candidate_particles(
                 wp.atomic_max(failure_flags, 0, 3)
 
 
+def _tet_worlds(tet_world, tet_count, world_count, device):
+    """Return the device array naming the world of every tet; all in world 0 when omitted for one world."""
+    if int(world_count) < 1:
+        raise ValueError(f"A tet evaluation needs at least one world, got {world_count}")
+    if tet_world is None:
+        if world_count != 1 and tet_count:
+            raise ValueError(f"Missing the world of the tets of {world_count} worlds")
+        worlds = np.zeros(tet_count, dtype=np.int32)
+    else:
+        worlds = np.asarray(tet_world, dtype=np.int32)
+        if worlds.shape != (tet_count,) or np.any(worlds < 0) or np.any(worlds >= world_count):
+            raise ValueError(f"tet_world must name a world in 0..{world_count - 1} for each of {tet_count} tets")
+    return wp.array(worlds, dtype=int, device=device)
+
+
 def _validate_evaluation(model, args):
     """Check one-precision tet inputs and return the NumPy scalar type of that precision."""
     dt, guard, workspace = args["dt"], args["min_det_f_guard"], args["workspace"]
@@ -240,9 +255,13 @@ def _validate_evaluation(model, args):
     for array, dtype, shape in (
         (workspace.elastic_block_slots, wp.int32, (model.tet_count, 16)),
         (workspace.tet_energy, scalar, (model.tet_count,)),
-        (workspace.min_det_f, scalar, (1,)),
         (workspace.failure_flags, wp.int32, (1,)),
+        (workspace.tet_world, wp.int32, (model.tet_count,)),
     ):
-        if array.dtype != dtype or array.shape != shape or array.device != model.device:
+        if not isinstance(array, wp.array) or (array.dtype, array.shape, array.device) != (dtype, shape, model.device):
             raise ValueError("tet workspace has incompatible dtype, shape or device")
+    # One det F minimum per world; ``tet_world`` was checked against that count at construction.
+    minimum = workspace.min_det_f
+    if minimum.dtype != scalar or minimum.ndim != 1 or not minimum.size or minimum.device != model.device:
+        raise ValueError("tet workspace has incompatible dtype, shape or device")
     return native

@@ -4,7 +4,7 @@
 """Step contract shared by every monolithic physical producer."""
 
 from functools import cache
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 import numpy as np
 import warp as wp
@@ -29,11 +29,20 @@ class Producer(Protocol):
     ``scale_policy`` is ``"diagonal"`` (dynamic diagonal) or ``"coordinate"``
     (fixed per-row unit scale). Producers without rows, such as contact, add
     coupling terms to rows owned by others.
+
+    Quantities exchanged with the problem are shaped by world: check flags,
+    assembly flags and the domain ``flags`` passed to :meth:`domain` hold one
+    entry per world, and ``energy_classes`` names the element class of each
+    energy array, which gives the world of every term. A producer whose terms
+    are not laid out by world sets ``single_world``; it reads and writes entry
+    0 and is admitted in one world only.
     """
 
     name: str
     rows: np.ndarray
     energy_fields: tuple[str, ...]
+    energy_classes: dict[str, str]
+    single_world: bool
     scale_policy: str
 
     def begin_step(self, solver: Any, state_in: Any) -> None: ...
@@ -159,30 +168,32 @@ def _articulation_domain(
     rn: wp.array[Any],
     revolute: int,
     half_pi: Any,
+    dof_world: wp.array[int],
+    link_world: wp.array[int],
     flags: wp.array[int],
 ):
     i = wp.tid()
     if i < q.shape[0] and types[dof_joint[i]] == revolute:
         if wp.abs(q[i] - qn[i]) >= half_pi:
-            wp.atomic_max(flags, 0, 1)
+            wp.atomic_max(flags, dof_world[i], 1)
     if i < rotations.shape[0]:
         value = type(q[0])(0.0)
         for a in range(3):
             for b in range(3):
                 value += rotations[i][a, b] * rn[i][a, b]
         if not (value > type(q[0])(1.0)):
-            wp.atomic_max(flags, 0, 1)
+            wp.atomic_max(flags, link_world[i], 1)
 
 
 @wp.kernel
-def _rotation_domain(rotations: wp.array[Any], original: wp.array[Any], flags: wp.array[int]):
+def _rotation_domain(rotations: wp.array[Any], original: wp.array[Any], world: wp.array[int], flags: wp.array[int]):
     i = wp.tid()
     value = type(rotations[0][0, 0])(0)
     for a in range(3):
         for b in range(3):
             value += rotations[i][a, b] * original[i][a, b]
     if not (value > type(value)(1)):
-        wp.atomic_max(flags, 0, 1)
+        wp.atomic_max(flags, world[i], 1)
 
 
 @cache
@@ -257,6 +268,9 @@ class _Producer:
 
     interaction = False
     scale_policy = "diagonal"
+    # Element class of each energy array, by field name; a field without one is not laid out by world.
+    energy_classes: ClassVar[dict[str, str]] = {}
+    single_world = False
     # Step-start predictions read state_in; articulation and rigid prediction run last.
     begin_rank = 0
 
@@ -278,6 +292,12 @@ class ArticulationProducer(_Producer):
 
     begin_rank = 1
     energy_fields = ("link_energy", "joint_energy")
+    # ``energy`` is the floating roots' drive and wrench energy.
+    energy_classes: ClassVar[dict[str, str]] = {
+        "link_energy": "link",
+        "joint_energy": "tree_dof",
+        "energy": "floating_root",
+    }
 
     def __init__(self, solver):
         super().__init__("articulation", solver._layout.articulation_indices())
@@ -431,6 +451,8 @@ class ArticulationProducer(_Producer):
                 obj.rn,
                 int(JointType.REVOLUTE),
                 solver._dtype(np.pi / 2),
+                solver._states.worlds.world("tree_dof"),
+                solver._states.worlds.world("link"),
                 flags,
             ],
             device=solver.model.device,
@@ -472,6 +494,7 @@ class RigidProducer(_Producer):
 
     begin_rank = 2
     energy_fields = ("energy",)
+    energy_classes: ClassVar[dict[str, str]] = {"energy": "rigid"}
 
     def __init__(self, solver):
         super().__init__("rigid", solver._rigid.rows_numpy.ravel())
@@ -545,7 +568,12 @@ class RigidProducer(_Producer):
             [candidate._monolithic_coupled.rigid_rotation, rigid.rotations],
             device=solver.model.device,
         )
-        wp.launch(_rotation_domain, rigid.count, [rigid.rotations, rigid.rn, flags], device=solver.model.device)
+        wp.launch(
+            _rotation_domain,
+            rigid.count,
+            [rigid.rotations, rigid.rn, solver._states.worlds.world("rigid"), flags],
+            device=solver.model.device,
+        )
 
     def publish(self, solver, state):
         solver._rigid.recover(state, solver._rigid_steps(state), solver._dt, dt_buffer=solver._problem.dt)
@@ -693,6 +721,7 @@ class _MaterialProducer(_Producer):
     """One cloth or cable object expanded into a typed device execution plan."""
 
     scale_policy = "coordinate"
+    single_world = True
 
     def __init__(self, solver, kind, block):
         source = block.actor.source_index
@@ -1016,6 +1045,7 @@ class _ClothContactProducer(_Producer):
     """Add weighted shell interactions to the existing shared nonlinear rows."""
 
     interaction = True
+    single_world = True
     scale_policy = "none"
     energy_fields = ("energy",)
 
@@ -1107,6 +1137,7 @@ class _CableContactProducer(_Producer):
     """Add cable self and inter-cable contact to the rows of the cable positions it touches."""
 
     interaction = True
+    single_world = True
     scale_policy = "none"
     energy_fields = ("energy",)
 

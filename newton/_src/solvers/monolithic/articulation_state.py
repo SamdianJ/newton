@@ -12,6 +12,7 @@ from ...sim import JointType, Model
 from . import state_checks
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
+from .world_fields import STANDARD
 
 
 @wp.func
@@ -159,6 +160,7 @@ class ArticulationState:
             np.frombuffer(kinematics.digest, dtype=np.uint8), dtype=wp.uint8, device=self.device
         )
         self._graphs = None
+        self._array_names = None
         self.schema = {
             "joint_v": ((j,), self.vector),
             "joint_omega": ((j,), self.vector),
@@ -172,6 +174,21 @@ class ArticulationState:
             "schema_version": ((1,), wp.int32),
             "valid": ((1,), wp.int32),
             "config_digest": ((32,), wp.uint8),
+        }
+        # Element class of every schema field (see ``world_fields``); it gives the world of each element.
+        self.classes = {
+            "joint_v": "tree_joint",
+            "joint_omega": "tree_joint",
+            "joint_vsym": "tree_joint",
+            "link_v_com": "link",
+            "link_omega": "link",
+            "link_vsym": "link",
+            "bound_q": "joint_coord",
+            "bound_qd": "joint_dof",
+            "last_dt": "world",
+            "schema_version": "batch",
+            "valid": "world",
+            "config_digest": "batch",
         }
 
     def create(self, *, dt, source=None):
@@ -210,6 +227,21 @@ class ArticulationState:
         setattr(state, self.namespace, history)
         state.assign(source)
         return state
+
+    def copy_fields(self, source, target):
+        """Return ``(name, source array, target array, element class)`` for every array of two states."""
+        if self._array_names is None:
+            # The set of standard arrays is fixed by the Model; read it once.
+            self._array_names = tuple(name for name, value in vars(source).items() if isinstance(value, wp.array))
+        fields = [
+            (name, getattr(source, name), getattr(target, name, None), STANDARD.get(name)) for name in self._array_names
+        ]
+        mine, theirs = getattr(source, self.namespace), getattr(target, self.namespace)
+        fields.extend(
+            (f"{self.namespace}.{name}", getattr(mine, name), getattr(theirs, name), self.classes.get(name))
+            for name in self.schema
+        )
+        return fields
 
     def _copy_coordinates(self, state, source):
         for name in ("joint_q", "joint_qd"):

@@ -12,7 +12,7 @@ import warp as wp
 from .convergence import abs3
 from .numeric_parameters import scalar_value
 from .residual import _accumulate_rows, _row_gather_map
-from .tet_common import TetPhysicsWorkspace, _validate_candidate_particles, validate_tet_scope
+from .tet_common import TetPhysicsWorkspace, _tet_worlds, _validate_candidate_particles, validate_tet_scope
 from .tet_material import (
     _cofactor_offset,
     _energy_stress_from,
@@ -87,6 +87,7 @@ def _elements(
     terms: wp.array[Any],
     absolute_terms: wp.array[Any],
     parts: wp.array2d[Any],
+    tet_world: wp.array[int],
     min_det: wp.array[Any],
     flags: wp.array[int],
 ):
@@ -105,7 +106,8 @@ def _elements(
     if not wp.isfinite(det):
         wp.atomic_max(flags, 0, 2)
         return
-    wp.atomic_min(min_det, 0, det)
+    # One minimum per world; a minimum does not depend on the order of its updates.
+    wp.atomic_min(min_det, tet_world[e], det)
     if det < guard:
         wp.atomic_max(flags, 0, 1)
         return
@@ -180,7 +182,17 @@ class TetObjective:
     """Own native E/r scratch; input coordinates and step history remain read-only."""
 
     def __init__(
-        self, model, *, material_model, mass_mode, density=None, dtype=wp.float64, actor=None, allow_cloth=False
+        self,
+        model,
+        *,
+        material_model,
+        mass_mode,
+        density=None,
+        dtype=wp.float64,
+        actor=None,
+        allow_cloth=False,
+        tet_world=None,
+        world_count=1,
     ):
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Tet E/r requires float64 or float32")
@@ -220,7 +232,9 @@ class TetObjective:
         self._element_parts = wp.zeros((2, model.tet_count), dtype=self.dtype, device=model.device)
         self._particle_sums = wp.zeros((2, 1), dtype=self.dtype, device=model.device)
         self._element_sums = wp.zeros((2, 1), dtype=self.dtype, device=model.device)
-        self.min_det_f = wp.zeros(1, dtype=self.dtype, device=model.device)
+        # Smallest det F of each world; ``tet_world`` names the world of every element (all in world 0 by default).
+        self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
+        self.min_det_f = wp.zeros(world_count, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
 
@@ -308,6 +322,7 @@ class TetObjective:
                 self._residual_terms,
                 self._absolute_terms,
                 self._element_parts,
+                self.tet_world,
                 self.min_det_f,
                 self.flags,
             ],

@@ -84,7 +84,7 @@ class _AbsentTet:
         self.residual = wp.zeros(0, dtype=wp.vec3d if dtype == wp.float64 else wp.vec3, device=device)
         self.absolute = wp.zeros_like(self.residual)
         self.parts = wp.zeros(0, dtype=dtype, device=device)
-        self.min_det_f = wp.ones(1, dtype=dtype, device=device)
+        self.min_det_f = wp.ones(1, dtype=dtype, device=device)  # one world
         self.flags = wp.zeros(1, dtype=int, device=device)
         self.physics = SimpleNamespace(dynamic_mass_diagonal=wp.zeros(0, dtype=float, device=device))
 
@@ -490,6 +490,7 @@ class SolverMonolithic(SolverBase):
         self._self_collision.bind(self._articulation_actors)
         self._self_collision.check()
         self._states = self._make_states()
+        self._states.worlds.declare("row", layout.scalar_dof_count)
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
         self._input_status = wp.zeros(4, dtype=int, device=device)
@@ -936,7 +937,7 @@ class SolverMonolithic(SolverBase):
             self._original = self._states.copy(state_in)
             self._accepted = self._states.copy(state_in)
             self._trial = self._states.copy(state_in)
-            # The mapping follows the state objects when accepted/trial swap.
+            # Acceptance copies the trial into the accepted state, so each state keeps its increments.
             self._steps = {
                 id(state): tuple(wp.zeros_like(a) for a in self._external_steps)
                 for state in (self._original, self._accepted, self._trial)
