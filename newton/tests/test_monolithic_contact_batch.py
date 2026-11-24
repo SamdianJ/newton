@@ -19,7 +19,12 @@ from newton.tests.test_monolithic_contact_components import batch_matrix, contac
 from newton.tests.test_monolithic_contact_mesh import synthetic
 from newton.tests.test_monolithic_contact_precision import native_inputs as precision_inputs
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
-from newton.tests.test_monolithic_solver_predictor_fallback import DT, PRECISIONS, first_contact_step, impact_solver
+from newton.tests.test_monolithic_solver_predictor_fallback import (
+    DT,
+    first_contact_step,
+    impact_configurations,
+    impact_solver,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.actor_contact_oracle import fixture_terms
 from scripts.monolithic_reference.contact_oracle import evaluate
@@ -353,9 +358,9 @@ def test_batch_failure_identity(test, device):
     The fast tet impact of the predictor-fallback tests evaluates its inertial prediction, where the
     ``guard`` policy rejects penetrating side-face samples whose outward normal points up (P9e-GND-01).
     """
-    for precision in PRECISIONS:
-        with test.subTest(precision=precision):
-            model, run = impact_solver(device, precision)
+    for precision, graph in impact_configurations(device):
+        with test.subTest(precision=precision, graph=graph):
+            model, run = impact_solver(device, precision, graph=graph)
             state, control, _ = first_contact_step(test, model, run)
             batch = run._contact._batch
             evaluate, calls = batch.evaluate, []

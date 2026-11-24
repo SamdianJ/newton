@@ -178,11 +178,11 @@ def test_impact_predictor_restarts_from_step_start(test, device):
 def test_contact_geometry_and_domain_restarts_publish_the_same_step(test, device):
     """The geometry restart leaves nothing of the failed predictor evaluation: it publishes, bit for bit, the step
     of a restart forced at the predictor's domain check, before any contact evaluation."""
-    for precision in PRECISIONS:
-        with test.subTest(precision=precision):
+    for precision, graph in impact_configurations(device):
+        with test.subTest(precision=precision, graph=graph):
             published = {}
             for trigger in ("contact_geometry", "domain"):
-                model, run = impact_solver(device, precision)
+                model, run = impact_solver(device, precision, graph=graph)
                 state, control, _ = first_contact_step(test, model, run)
                 if trigger == "domain":
                     original, calls = run._domain, []
@@ -337,9 +337,9 @@ def test_rigid_domain_restart_keeps_its_step(test, device):
 
 def test_failed_restart_is_not_retried(test, device):
     """A restart whose step-start evaluation fails again rolls back with the second reason, after one restart."""
-    for precision in PRECISIONS:
-        with test.subTest(precision=precision):
-            model, run = impact_solver(device, precision)
+    for precision, graph in impact_configurations(device):
+        with test.subTest(precision=precision, graph=graph):
+            model, run = impact_solver(device, precision, graph=graph)
             state, control, _ = first_contact_step(test, model, run)
             before = snapshot(state)
             batch = run._contact._batch
@@ -374,9 +374,9 @@ def test_restart_rates_match_the_zero_step(test, device):
     def reject_every_trial(run):
         return patch.object(run._problem, "evaluate_trial", return_value=None)
 
-    for precision in PRECISIONS:
-        with test.subTest(scene="impact", precision=precision):
-            model, run = impact_solver(device, precision)
+    for precision, graph in impact_configurations(device):
+        with test.subTest(scene="impact", precision=precision, graph=graph):
+            model, run = impact_solver(device, precision, graph=graph)
             state, control, _ = first_contact_step(test, model, run)
             xn = state.particle_q.numpy().copy()
             with reject_every_trial(run):
@@ -387,6 +387,7 @@ def test_restart_rates_match_the_zero_step(test, device):
             test.assertEqual(stats.predictor_fallbacks, 1)
             np.testing.assert_array_equal(state.particle_q.numpy(), xn)
             np.testing.assert_array_equal(state.particle_qd.numpy(), 0)
+    for precision in PRECISIONS:
         with test.subTest(scene="rigid", precision=precision):
             model = rigid_scene(device)
             run = rigid_solver(model, precision=precision, publish_policy="current_iterate")
