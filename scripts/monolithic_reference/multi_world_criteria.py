@@ -14,10 +14,13 @@
 
 Four conditions are judged per world and written to ``criteria.json``:
 
-1. gates    phase A satisfies the frozen physical gates of the scene. Counts
-            and det F come from the batch; penetration is measured on the solo
-            run and attributed through condition 2, so a world that fails
-            condition 2 has no penetration verdict and fails.
+1. gates    phases A and B together satisfy the frozen physical gates of the
+            scene: hard failures and the stopped fraction over the steps of
+            both phases, det F and penetration on every published step.
+            Counts and det F come from the batch; penetration is measured on
+            the solo run and attributed through condition 2, so a world that
+            fails condition 2 has no penetration verdict and fails. The grasp
+            window, where a scene has one, is reported and not judged here.
 2. solo     every step of phases A and B equals the solo run: state digest,
             force generation, publication, status and iteration counts.
 3. reset    a reset world replays its first steps: phase B equals phase A
@@ -132,39 +135,45 @@ def compare_runs(a, b, phases=("A", "B")):
     return {"passed": True, "steps": compared, "identity_arrays_equal": identity}
 
 
-def check_gates(rows, receipt, solo_rows, solo_passed, gates):
-    """Condition 1 for one world, with the frozen robot gates of the scene.
+def _all_steps(rows):
+    """Keys of one world's rows in run order: phase A, then phase B."""
+    return [("A", step) for step in _phase(rows, "A")] + [("B", step) for step in _phase(rows, "B")]
 
-    A gate needs a finite measurement on every published step of phase A. A
-    missing or non-finite det F or penetration is no measurement: the gate
-    then fails instead of being skipped by ``min`` or ``max``.
+
+def check_gates(rows, receipt, solo_rows, solo_passed, gates):
+    """Condition 1 for one world, with the frozen robot gates of the scene, over both phases.
+
+    A gate needs a finite measurement on every published step. A missing or
+    non-finite det F or penetration is no measurement: the gate then fails
+    instead of being skipped by ``min`` or ``max``.
     """
-    counts = dict.fromkeys(PUBLICATIONS, 0)
+    counts = {phase: dict.fromkeys(PUBLICATIONS, 0) for phase in ("A", "B")}
     det_f = []
-    for step in _phase(rows, "A"):
-        record = rows[("A", step)]
+    for key in _all_steps(rows):
+        record = rows[key]
         publication = record["stats"]["publication"]
-        if publication not in counts:
+        if publication not in counts[key[0]]:
             raise ValueError(f"Unknown publication {publication!r}")
-        counts[publication] += 1
+        counts[key[0]][publication] += 1
         if publication != "HARD_FAILURE":
             det_f.append(float(record["min_det_f"]))
-    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    total = {name: counts["A"][name] + counts["B"][name] for name in PUBLICATIONS}
+    planned = receipt["scene_steps"] + (receipt["reset_plan"]["replay_steps"] if receipt.get("reset_plan") else 0)
     minimum = min(det_f) if det_f and all(math.isfinite(v) for v in det_f) else None
     penetration, measured = None, "not run" if solo_passed is None else "not established"
     if solo_passed and solo_rows is not None:
         values = [
-            solo_rows[("A", step)].get("penetration_m")
-            for step in _phase(solo_rows, "A")
-            if solo_rows[("A", step)]["stats"]["publication"] != "HARD_FAILURE"
+            solo_rows[key].get("penetration_m")
+            for key in _all_steps(solo_rows)
+            if solo_rows[key]["stats"]["publication"] != "HARD_FAILURE"
         ]
         if values and all(v is not None and math.isfinite(v) for v in values):
             penetration, measured = max(values), "measured on the solo run"
         else:
             measured = "not measured on every published step of the solo run"
     summary = {
-        "complete": published == receipt["scene_steps"],
-        "counts": counts,
+        "complete": total["CONVERGED"] + total["STOPPED_ACCEPTED"] == planned,
+        "counts": total,
         # Without a measurement the gate fails; the frozen limits themselves are never changed.
         "maximum_penetration_m": float("inf") if penetration is None else penetration,
         "minimum_det_f": float("-inf") if minimum is None else minimum,
@@ -178,13 +187,14 @@ def check_gates(rows, receipt, solo_rows, solo_passed, gates):
     return {
         "passed": passed,
         "failures": failures,
-        "counts": counts,
-        "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(sum(counts.values()), 1),
+        "counts": total,
+        "counts_by_phase": counts,
+        "planned_steps": planned,
+        "stopped_fraction": total["STOPPED_ACCEPTED"] / max(sum(total.values()), 1),
         "minimum_det_f": minimum,
         "det_f": "measured" if minimum is not None else "not finite on every published step",
         "maximum_penetration_m": penetration,
         "penetration": measured,
-        "grasp": result["grasp"],
     }
 
 

@@ -347,6 +347,9 @@ def test_recorder_small_scene(test, device):
         for record in a + b:
             test.assertLessEqual(set(criteria.STEP_FIELDS), set(record["stats"]))
         test.assertTrue(all(np.isfinite(float(x["stats"]["accepted_alpha"])) for x in a))
+        # det F is recorded on every published step of both phases (this scene has no penetration measure).
+        test.assertTrue(all(np.isfinite(x["min_det_f"]) for x in a + b))
+        test.assertEqual(receipt["totals"][0]["min_det_f"], min(x["min_det_f"] for x in a + b))
         run = criteria.load_run(root / "run")
         compared = criteria.compare_runs(run["rows"][2], run["rows"][2])
         test.assertEqual((compared["passed"], compared["steps"]), (True, steps + replay))
@@ -571,10 +574,13 @@ def _write_case(
             continue
         solo = rows(world, solo_edit)
         for phase, step, record in solo:
-            if phase == "A" and record["stats"]["publication"] != "HARD_FAILURE":
+            if record["stats"]["publication"] != "HARD_FAILURE":
                 record["penetration_m"] = (penetration or {}).get(world, 1.0e-4)
-                if (world, step) in (penetration_steps or {}):
-                    value = penetration_steps[(world, step)]
+                # Keys are (world, step) for phase A, or (world, phase, step).
+                steps = penetration_steps or {}
+                key = (world, phase, step) if (world, phase, step) in steps else (world, step)
+                if key in steps and (len(key) == 3 or phase == "A"):
+                    value = steps[key]
                     if value is None:
                         del record["penetration_m"]
                     else:
@@ -670,6 +676,14 @@ class TestMultiWorldCriteria(unittest.TestCase):
                 {"batch_edit": _at(2, "A", 12, linear_iterations="7")},
                 ["world 2: gates", "world 2: solo"],
             ),
+            # The gates cover phase B: a held world (2) and a reset world (1) are judged there too.
+            "hard failure of a held world in phase B": (
+                {"edit": _at(2, "B", 2, publication="HARD_FAILURE")},
+                ["world 2: gates"],
+            ),
+            "det F in phase B": ({"edit": _at(2, "B", 4, det_f=0.15)}, ["world 2: gates"]),
+            "penetration in phase B": ({"penetration_steps": {(2, "B", 3): 0.003}}, ["world 2: gates"]),
+            "penetration not measured in phase B": ({"penetration_steps": {(1, "B", 1): None}}, ["world 1: gates"]),
             "replay differs": ({"edit": _at(1, "B", 3, state="other")}, ["world 1: reset"]),
             "identity changes inside the run": ({"edit": _at(1, "B", 3, identity="other")}, ["world 1: reset"]),
             "generation stuck": ({"edit": stuck}, ["world 2: reset"]),
@@ -691,6 +705,21 @@ class TestMultiWorldCriteria(unittest.TestCase):
         self.assertEqual(detail["worlds"]["2"]["gates"]["penetration"], "not established")
         self.assertEqual(detail["worlds"]["2"]["gates"]["failures"], ["penetration"])
         self.assertEqual(detail["worlds"]["2"]["solo"]["first_step"], 7)
+
+        # Stopped steps count over both phases: 2 of 205 is within one percent, 3 of 205 is not.
+        def stopped_in_both(extra):
+            def edit(world, phase, step, record):
+                if world == 2 and (phase, step) in {("A", 10), ("B", 2), *extra}:
+                    record["stats"]["publication"] = "STOPPED_ACCEPTED"
+
+            return edit
+
+        detail, _ = self._judge("PASS", edit=stopped_in_both(()))
+        gates = detail["worlds"]["2"]["gates"]
+        self.assertEqual((gates["planned_steps"], gates["counts"]["STOPPED_ACCEPTED"]), (SCENE_STEPS + REPLAY, 2))
+        self.assertEqual(gates["counts_by_phase"]["B"]["STOPPED_ACCEPTED"], 1)
+        _, verdict = self._judge("FAIL", edit=stopped_in_both({("B", 4)}))
+        self.assertEqual(verdict["failed"], ["world 2: gates"])
         detail, _ = self._judge("FAIL", edit=_at(0, "A", 5, det_f=nan))
         self.assertEqual(detail["worlds"]["0"]["gates"]["failures"], ["det_f"])
         self.assertIsNone(detail["worlds"]["0"]["gates"]["minimum_det_f"])
@@ -817,8 +846,12 @@ class TestMultiWorldCriteria(unittest.TestCase):
         self.assertEqual(shorter, ["the reset does not follow the complete scene"])
         _, verdict = self._judge("NOT_RUN", skip_solo=(2,))
         self.assertEqual((verdict["failed"], verdict["not_run"]), ([], ["world 2: gates", "world 2: solo"]))
-        _, verdict = self._judge("NOT_RUN", replay_steps=REPLAY - 2)
+        # A phase B shorter than planned: the replay has no verdict, and the run is incomplete,
+        # which the frozen recipe counts as a failed gate.
+        detail, verdict = self._judge("FAIL", replay_steps=REPLAY - 2)
         self.assertEqual(verdict["not_run"], [f"world {w}: reset" for w in range(3)])
+        self.assertEqual(verdict["failed"], [f"world {w}: gates" for w in range(3)])
+        self.assertEqual(detail["worlds"]["0"]["gates"]["failures"], ["complete"])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "fp32"
             _write_case(root)

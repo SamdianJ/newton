@@ -13,6 +13,9 @@ phase B follows: the planned worlds return to their initial coordinates
 through ``reset_state`` and replay their controls from the first step; the
 other worlds keep the controls of the last phase-A step.
 
+Penetration (where the scene measures it) and det F are recorded on every
+published step of both phases.
+
 Each step writes one line to ``steps.jsonl.gz`` with, per world: a digest of
 the world's coordinates, history and published forces; a digest of the
 batch identity arrays; the force generation; the publication and the Stats
@@ -262,7 +265,8 @@ def run(args):
                     total["failures"].append(
                         {"phase": phase, "step": step, "status": str(stats.status), "reason": stats.failure_reason}
                     )
-                elif phase == "A":
+                else:
+                    # Both phases: the physical gates cover every published step.
                     total["det_f"].append(float(stats.min_det_f))
                     if scene.measure is not None:
                         record["penetration_m"] = float(scene.measure(solver, state)["penetration"])
@@ -300,7 +304,7 @@ def run(args):
                 "world": t["world"],
                 "A": dict(t["A"]),
                 "B": dict(t["B"]),
-                # None when a published phase-A step has no finite value: unmeasured is not a bound.
+                # Over both phases; None when a published step has no finite value: unmeasured is not a bound.
                 "min_det_f": _extreme(t["det_f"], min),
                 "max_penetration_m": _extreme(t["penetration"], max),
                 "failures": t["failures"],
