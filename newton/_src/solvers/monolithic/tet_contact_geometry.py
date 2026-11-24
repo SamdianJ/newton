@@ -698,7 +698,12 @@ def support_component(beta: Any, gamma: Any, n: Any, k: int):
 
 
 class TetIntersectionError(ValueError):
-    """Bodies intersect at the initial state; ``intersections`` lists every item found."""
+    """Bodies intersect at the initial state; ``intersections`` lists every item found.
+
+    The check has zero tolerance (plan K5, user decision 2026-11-25): bodies must start with a gap. Exactly touching
+    bodies whose contact plane is not aligned with the coordinate axes no longer share a plane in FP64 and are
+    rejected at rounding depth (about 1e-18 m).
+    """
 
     def __init__(self, intersections, limit=10):
         self.intersections = intersections
@@ -707,8 +712,9 @@ class TetIntersectionError(ValueError):
         if more > 0:
             lines.append(f"... and {more} more")
         super().__init__(
-            f"Tet bodies intersect initially ({len(intersections)} item(s)); tet contact requires "
-            "intersection-free assets:\n  " + "\n  ".join(lines)
+            f"Tet bodies intersect initially ({len(intersections)} item(s)); tet contact requires intersection-free "
+            "assets, and bodies must start with a gap: the check has zero tolerance, so exactly touching bodies can "
+            "be rejected at rounding depth:\n  " + "\n  ".join(lines)
         )
 
 

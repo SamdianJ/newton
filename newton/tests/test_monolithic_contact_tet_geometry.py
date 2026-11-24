@@ -796,6 +796,7 @@ def test_initial_intersections(test, device):
                 with test.assertRaises(TetIntersectionError) as raised:
                     initial_intersections(scene.positions, scene.tables, EPS)
                 message = str(raised.exception)
+                test.assertIn("must start with a gap", message)
                 test.assertIn("tet 0", message)
                 test.assertIn("tet 1", message)
                 test.assertIn("triangle", message)
@@ -948,19 +949,34 @@ def test_sign_switches_with_incomplete_candidates(test, device):
     point is checked against the rule, so the tau branch is exercised); inside-element and the winding number stay
     inside and continuous. Path 2, x = 8 mm, z = 3 mm, y from 4.8 to 5.2 mm, crossing the arm's top face: the
     whole-target methods switch at the true surface where |x - c| is about 3 mm, so d jumps by about 6 mm, while the
-    pseudo-normal and the hybrid stay outside and continuous (and wrong for y < 5 mm). With every triangle as a
-    candidate both paths are 1-Lipschitz for every method (FP64)."""
-    scene = l_scene()
-    candidates = _x5_face_above_corner(scene)
+    pseudo-normal and the hybrid stay outside and continuous (and wrong for y < 5 mm). Path 3, the 10 mm cube with
+    only its top-face triangles as candidates (``test_false_inside_with_incomplete_candidates_is_recorded``), y =
+    3.3 mm, z = 9 mm, x from 9.8 to 10.3 mm, crossing the side face: (x - c) . n_hat < 0 on the whole path, so the
+    hybrid follows the winding number and, like inside-element and the winding number, jumps by about 2 mm at the
+    true surface inside its arbitration zone; the pseudo-normal stays inside and continuous (false inside for x > 10
+    mm). With every triangle as a candidate all paths are 1-Lipschitz for every method (FP64)."""
     step = 1.0e-6
+    l_prism, cube = l_scene(), cube_scene()
+    cube_triangles = cube.positions[cube.tables.triangles]
+    top = [t for t in range(len(cube_triangles)) if np.allclose(cube_triangles[t, :, 2], 1.0e-2)]
     s1 = np.arange(5.02e-3, 5.6e-3, step)
     s2 = np.arange(4.8e-3, 5.2e-3, step)
+    s3 = np.arange(9.8e-3, 10.3e-3, step)
     paths = {
-        "x_arm": np.stack([s1, np.full_like(s1, 4.9e-3), np.full_like(s1, 3.0e-3)], axis=1),
-        "top_face": np.stack([np.full_like(s2, 8.0e-3), s2, np.full_like(s2, 3.0e-3)], axis=1),
+        "x_arm": (
+            l_prism,
+            _x5_face_above_corner(l_prism),
+            np.stack([s1, np.full_like(s1, 4.9e-3), np.full_like(s1, 3.0e-3)], axis=1),
+        ),
+        "top_face": (
+            l_prism,
+            _x5_face_above_corner(l_prism),
+            np.stack([np.full_like(s2, 8.0e-3), s2, np.full_like(s2, 3.0e-3)], axis=1),
+        ),
+        "side_face": (cube, top, np.stack([s3, np.full_like(s3, 3.3e-3), np.full_like(s3, 9.0e-3)], axis=1)),
     }
-    body = scene.bodies[0]
-    for name, points in paths.items():
+    for name, (scene, candidates, points) in paths.items():
+        body = scene.bodies[0]
         lists = [candidates] * len(points)
         reference = oracle.signed_distance(points, scene.positions, body, "pseudo_normal", candidates=candidates)
         distance = np.abs(reference["d"])
@@ -985,6 +1001,9 @@ def test_sign_switches_with_incomplete_candidates(test, device):
                     ("x_arm", "hybrid"): 1,
                     ("top_face", "inside_element"): 1,
                     ("top_face", "winding_number"): 1,
+                    ("side_face", "inside_element"): 1,
+                    ("side_face", "winding_number"): 1,
+                    ("side_face", "hybrid"): 1,
                 }.get((name, method), 0)
                 test.assertEqual(len(jumps), expected)
                 if (name, method) == ("x_arm", "hybrid"):
@@ -993,6 +1012,12 @@ def test_sign_switches_with_incomplete_candidates(test, device):
                     test.assertLess(along[j] - TAU * distance[j], 0.0)
                     test.assertGreaterEqual(along[j + 1] - TAU * distance[j + 1], 0.0)
                     test.assertGreater(along[j], 0.0)
+                if (name, method) == ("side_face", "hybrid"):
+                    j = jumps[0]
+                    # Inside the arbitration zone: the switch is at the true surface x = 10 mm.
+                    test.assertTrue((along < 0).all())
+                    test.assertLess(points[j, 0], 1.0e-2 + step)
+                    test.assertGreaterEqual(points[j + 1, 0], 1.0e-2 - step)
                 complete = evaluate(device, "fp64", scene, points, 0, method)
                 gaps = np.abs(np.diff(complete["d"]))
                 test.assertTrue(
@@ -1149,14 +1174,17 @@ def test_response_matches_penalty(test, device):
 
 
 def test_slivers_and_degenerate_triangles(test, device):
-    """Nearest points on caps and needles of aspect 1e3 and 1e4 (5 mm long) match the FP64 oracle (Ericson's
-    region tests, an independent algorithm): FP64 within 1e-15 m; FP32 never closer than the reference by more
-    than 8 u32 L (L = 7.5 mm, the coordinate scale) and never farther by more than that plus the triangle's
-    height h (the face test can miss for points projecting into a sliver; the previous Ericson code erred by up to
-    0.37 mm on aspect 1e4 caps, probes/sliver_face.py). Points lie within -h..2h of the long edge in the triangle's plane (h the triangle's height) and
-    +-0.25 mm off it, so the face branch is exercised (asserted). Barycentrics lie in [0, 1], sum to 1 and rebuild
-    the point. A triangle with a zero normal is DEGENERATE, skipped among candidates, and only-degenerate
-    candidates give STATUS_NO_CANDIDATE."""
+    """Nearest points on caps and needles of aspect A = 1e3 and 1e4 (L = 5 mm long) against the FP64 oracle
+    (Ericson's region tests, an independent algorithm; its own FP64 error of about u64 L A^2 enters the bounds).
+
+    Points lie along -0.25..1.25 L, -h..2h from the long edge in the triangle's plane (h = L / A) and, for half of
+    them, exactly in the plane (z = 0), else +-0.25 mm off it; at least 5% fall in the face region (asserted). The
+    error of an accepted face point comes from the rounding of its barycentrics (triple products over |n|^2 with
+    |n| = L h): the point slides along the sliver by about s = u |a p| A, and |p - c| errs by up to s as z -> 0. So
+    each point's error must stay within s + 8 u L above and 8 u L below the reference (u the unit roundoff; observed
+    up to 0.45 s, probes in the PR-02 record). Barycentrics lie in [0, 1], sum to 1 and rebuild the point. A
+    triangle with a zero normal is DEGENERATE, skipped among candidates, and only-degenerate candidates give
+    STATUS_NO_CANDIDATE."""
     rng = np.random.default_rng(0)
     length = 5.0e-3
     for kind, aspect in itertools.product(("cap", "needle"), (1.0e3, 1.0e4)):
@@ -1166,12 +1194,9 @@ def test_slivers_and_degenerate_triangles(test, device):
         c = np.tile([length / 2 if kind == "cap" else length / aspect, length / aspect, 0.0], (n, 1))
         frame = np.linalg.qr(rng.normal(size=(3, 3)))[0]
         height = length / aspect
+        offset = np.where(np.arange(n) % 2 == 0, 0.0, rng.uniform(-2.5e-4, 2.5e-4, n))
         local = np.stack(
-            [
-                rng.uniform(-0.25, 1.25, n) * length,
-                rng.uniform(-height, 2 * height, n),
-                rng.uniform(-2.5e-4, 2.5e-4, n),
-            ],
+            [rng.uniform(-0.25, 1.25, n) * length, rng.uniform(-height, 2 * height, n), offset],
             axis=1,
         )
         a, b, c = a @ frame.T, b @ frame.T, c @ frame.T
@@ -1187,17 +1212,15 @@ def test_slivers_and_degenerate_triangles(test, device):
                 reference = oracle.closest_point(pr, ar, br, cr)[0]
                 q, w = out.numpy().astype(float), bary.numpy().astype(float)
                 error = np.linalg.norm(pr - q, axis=1) - np.linalg.norm(pr - reference, axis=1)
-                if precision == "fp32":
-                    # The FP32 normal of a sliver is ill-conditioned (relative error about u32 L / h), so a point
-                    # that projects into the face can fall back to the nearest edge: the returned point is still on
-                    # the triangle, at most the smallest height h away from the true one, never closer than d.
-                    rounding = 8 * UNIT["fp32"] * 7.5e-3
-                    test.assertGreaterEqual(error.min(), -rounding)
-                    test.assertLessEqual(error.max(), rounding + height)
-                else:
-                    test.assertLessEqual(np.abs(error).max(), 1e-15)
+                rounding = 8 * UNIT[precision] * 7.5e-3
+                slide = UNIT[precision] * np.linalg.norm(pr - ar, axis=1) * aspect
+                # The FP64 Ericson reference cancels in its region products (about u64 L A^2, observed <= 0.07 of
+                # it): in FP64 it is the larger error and bounds the comparison from both sides.
+                reference_error = UNIT["fp64"] * length * aspect**2
+                np.testing.assert_array_less(-(rounding + reference_error), error)
+                np.testing.assert_array_less(error, slide + rounding + reference_error)
                 test.assertTrue((region.numpy() >= 0).all())
-                test.assertGreater(int((region.numpy() == REGION_FACE).sum()), n // 10)
+                test.assertGreater(int((region.numpy() == REGION_FACE).sum()), n // 20)
                 test.assertTrue((w >= 0).all() and (w <= 1).all())
                 np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=8 * UNIT[precision])
                 rebuilt = w[:, :1] * ar + w[:, 1:2] * br + w[:, 2:3] * cr
@@ -1300,8 +1323,18 @@ def test_nonfinite_inputs(test, device):
     up = frame @ np.array([0.0, 0.0, 1.0])
     top_tilted = [t for t in range(len(tt)) if np.allclose(xt[tt[t]] @ up, 1.0e-2)]
     query_tilted = (np.array([2.6e-3, 6.1e-3, 1.0e-2 - 3.0e-4]) @ frame.T)[None]
-    far_vertex = 18  # +Inf in x leaves every arctangent finite with the old winding number (found by search)
+    far_vertex = 18
     test.assertNotIn(far_vertex, np.unique(tt[top_tilted]))
+    # The premise: with +Inf in this vertex's x, the unguarded Van Oosterom-Strackee sum is finite (and wrong).
+    poisoned = xt.copy()
+    poisoned[far_vertex, 0] = np.inf
+    with np.errstate(all="ignore"):
+        r = poisoned[tt] - query_tilted[0]
+        la, lb, lc = (np.linalg.norm(r[:, k], axis=1) for k in range(3))
+        dots = [np.einsum("ij,ij->i", r[:, i], r[:, j]) for i, j in ((0, 1), (0, 2), (1, 2))]
+        numerator = np.einsum("ij,ij->i", r[:, 0], np.cross(r[:, 1], r[:, 2]))
+        unguarded = np.arctan2(numerator, la * lb * lc + dots[0] * lc + dots[1] * lb + dots[2] * la).sum() / (2 * np.pi)
+    test.assertTrue(np.isfinite(unguarded))
     for precision, method in itertools.product(DTYPES, SIGN_METHODS):
         with test.subTest(precision=precision, method=method, far_side_inf=True):
             bad = xt.copy()
@@ -1381,6 +1414,34 @@ def test_initial_triangle_depth_is_the_corner_depth(test, device):
     test.assertEqual(len(pairs), sum(1 for item in reference if item["kind"] == "triangles"))
 
 
+def test_oracle_guards(test, device):
+    """The FP64 oracle refuses what it cannot answer instead of returning NaN: a non-finite input or a degenerate
+    triangle reached in the face branch (closest point), a non-finite query or vertex, or a query on a vertex
+    (winding number)."""
+    del device
+    a, b, c = np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    point, _bary, region = oracle.closest_point(np.array([0.2, 0.3, 0.5]), a, b, c)
+    np.testing.assert_allclose(point, (0.2, 0.3, 0.0))
+    test.assertEqual(int(region), oracle.FACE)
+    with test.assertRaisesRegex(ValueError, "finite"):
+        oracle.closest_point(np.array([np.nan, 0.0, 0.0]), a, b, c)
+    # Exactly degenerate triangles resolve in Ericson's vertex and edge branches (finite points on the segment);
+    # the face-branch guard against total == 0 is defensive.
+    for corners in ((a, b, 2 * b), (a, a, c), (b, b, b)):
+        point, _bary, region = oracle.closest_point(np.array([0.5, 0.2, 1.0]), *corners)
+        test.assertTrue(np.isfinite(point).all())
+        test.assertNotEqual(int(region), oracle.FACE)
+    scene = cube_scene()
+    body = scene.bodies[0]
+    test.assertEqual(
+        oracle.winding_number(np.array([[5.0e-3, 5.0e-3, 5.0e-3]]), scene.positions, body)[0].round(12), 1.0
+    )
+    with test.assertRaisesRegex(ValueError, "finite"):
+        oracle.winding_number(np.array([[np.nan, 0.0, 0.0]]), scene.positions, body)
+    with test.assertRaisesRegex(ValueError, "vertex"):
+        oracle.winding_number(scene.positions[body.vertices[:1]], scene.positions, body)
+
+
 class TestMonolithicContactTetGeometry(unittest.TestCase):
     pass
 
@@ -1408,6 +1469,7 @@ for _test in (
     test_initial_triangle_depth_is_the_corner_depth,
     test_false_inside_with_incomplete_candidates_is_recorded,
     test_initial_check_tilted_touching_is_recorded,
+    test_oracle_guards,
 ):
     add_function_test(TestMonolithicContactTetGeometry, _test.__name__, _test, devices=devices)
 

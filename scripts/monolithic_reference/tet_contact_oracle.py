@@ -123,8 +123,11 @@ class Body:
 def closest_point(p, a, b, c):
     """Nearest point of p on triangle abc: (point, barycentrics, region), by Ericson's Voronoi-region tests
     (Real-Time Collision Detection, 5.1.5) in FP64. The solver uses a different construction (plane projection
-    with triple-product barycentrics, else the nearest clamped edge)."""
+    with triple-product barycentrics, else the nearest clamped edge). Non-finite input, or a degenerate triangle
+    reached in the face branch, raises instead of returning NaN."""
     p, a, b, c = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in (p, a, b, c)))
+    if not all(np.isfinite(v).all() for v in (p, a, b, c)):
+        raise ValueError("closest_point needs finite points and triangle vertices")
 
     def ratio(n, d):
         return np.where(d != 0, n / np.where(d != 0, d, 1.0), 0.0)
@@ -155,6 +158,8 @@ def closest_point(p, a, b, c):
         (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + w[..., None] * (c - b), np.stack([zeros, 1 - w, w], -1), EDGE12
     )
     total = va + vb + vc
+    if (~done & (total == 0)).any():
+        raise ValueError("closest_point reached the face branch of a degenerate (zero-area) triangle")
     v, w = ratio(vb, total), ratio(vc, total)
     take(np.ones(shape, dtype=bool), a + v[..., None] * ab + w[..., None] * ac, np.stack([1 - v - w, v, w], -1), FACE)
     return point, bary, region
@@ -232,6 +237,8 @@ def winding_number(points, x, body):
     """
     points = np.atleast_2d(np.asarray(points, dtype=float))
     tri = np.asarray(x, dtype=float)[body.triangles]
+    if not (np.isfinite(points).all() and np.isfinite(tri).all()):
+        raise ValueError("winding_number needs finite query points and surface vertices")
     result = np.zeros(len(points))
     step = max(1, (1 << 17) // len(tri))
     for start in range(0, len(points), step):
