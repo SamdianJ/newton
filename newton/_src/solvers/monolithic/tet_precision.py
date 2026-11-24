@@ -268,6 +268,11 @@ class TetObjective:
                 self.model.device,
             ):
                 raise ValueError("Incompatible native tet inputs")
+        if (self.min_det_f.shape, self.tet_world.shape) != ((self.world_count,), (self.model.tet_count,)):
+            raise ValueError(
+                f"Tet det F storage has shapes {self.min_det_f.shape} and {self.tet_world.shape}, "
+                f"expected ({self.world_count},) and ({self.model.tet_count},)"
+            )
         if derived:
             displacement = self._difference
             wp.launch(_difference, x.size, [x, xn, displacement], device=self.model.device)

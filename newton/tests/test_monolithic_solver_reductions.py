@@ -201,7 +201,49 @@ def test_domain_boundary(test, device):
             test.assertEqual(flags.numpy().tolist(), [int(case in (1, 3, 4, 6)), int(case in (5, 6))])
 
 
+def test_domain_worlds(test, device):
+    """Flag the world of the violating coordinate or link, with different world maps for the two."""
+    count = 4
+    # Neither map is the identity and they differ, so writing ``flags[i]`` or swapping the maps is visible.
+    dof_world, link_world = [2, 0, 1, 0], [1, 1, 0, 2]
+    for dtype, native, matrix in ((wp.float32, np.float32, wp.mat33), (wp.float64, np.float64, wp.mat33d)):
+        qn = wp.zeros(count, dtype=dtype, device=device)
+        ids = wp.array(np.arange(count), dtype=int, device=device)
+        types = wp.ones(count, dtype=int, device=device)  # every coordinate is revolute
+        rn = wp.array(np.array([np.eye(3)] * count, dtype=native), dtype=matrix, device=device)
+        worlds = [wp.array(values, dtype=int, device=device) for values in (dof_world, link_world)]
+        for kind, index in [("joint", i) for i in range(count)] + [("link", i) for i in range(count)]:
+            values = np.zeros(count, dtype=native)
+            mats = np.array([np.eye(3)] * count, dtype=native)
+            if kind == "joint":
+                values[index] = native(np.pi / 2)
+            else:
+                mats[index, 0, 0] = -1
+            flags = wp.zeros(count, dtype=int, device=device)
+            wp.launch(
+                _articulation_domain,
+                count,
+                [
+                    wp.array(values, dtype=dtype, device=device),
+                    qn,
+                    ids,
+                    types,
+                    wp.array(mats, dtype=matrix, device=device),
+                    rn,
+                    1,
+                    dtype(np.pi / 2),
+                    *worlds,
+                    flags,
+                ],
+                device=device,
+            )
+            expected = np.zeros(count, dtype=np.int32)
+            expected[(dof_world if kind == "joint" else link_world)[index]] = 1
+            np.testing.assert_array_equal(flags.numpy(), expected, err_msg=f"{kind} {index}")
+
+
 add_function_test(TestReductions, "test_domain_boundary", test_domain_boundary, devices=get_test_devices())
+add_function_test(TestReductions, "test_domain_worlds", test_domain_worlds, devices=get_test_devices())
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,10 @@ def test_candidate_parameters(test, device):
             np.testing.assert_allclose(moved, alpha * direction, atol=32 * np.finfo(run._numpy_dtype).eps)
             run._problem.accept()
         if device.is_cuda:
-            test.assertLessEqual(run._graphs.captures["problem_candidate"] - before, 2)
+            # Accepted and trial keep their roles: one candidate graph serves the step and every trial here.
+            test.assertLessEqual(run._graphs.captures["problem_candidate"] - before, 1, precision)
+            test.assertEqual(run._graphs.captures["problem_candidate"], 1, precision)
+            test.assertEqual(len(run._graphs.entries["problem_candidate"]), 1, precision)
             test.assertEqual(run._graphs.evictions["problem_candidate"], 0)
 
 

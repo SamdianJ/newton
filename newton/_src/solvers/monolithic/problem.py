@@ -127,17 +127,7 @@ class _MonolithicProblem:
                     f"Step increment {index} has {increment.shape[0]} elements, "
                     f"its class {element_class} has {worlds.sizes[element_class]}"
                 )
-        energy_world = self._energy_worlds()
-        if energy_world.size != count:
-            raise ValueError(f"Energy terms without a world: {count} terms, {energy_world.size} worlds")
-        self.energy_world = wp.array(energy_world, dtype=int, device=solver.model.device)
-        self.energy_reduction = SegmentedReduction(
-            count,
-            [np.flatnonzero(energy_world == world) for world in range(worlds.count)],
-            2,
-            dtype=solver._dtype,
-            device=solver.model.device,
-        )
+        self._group_energies(count, solver._dtype, solver.model.device)
         self.flags = wp.zeros((worlds.count, 1 + len(self.checks)), dtype=int, device=solver.model.device)
         self.domain_flags = wp.zeros(worlds.count, dtype=int, device=solver.model.device)
         self.assembly_flags = wp.zeros(
@@ -168,6 +158,20 @@ class _MonolithicProblem:
     @staticmethod
     def _storage_layout(array):
         return array.shape, array.dtype, array.device
+
+    def _group_energies(self, count, dtype, device):
+        """Assign each of the ``count`` scalar energy terms to its world and build one reduction group per world."""
+        energy_world = self._energy_worlds()
+        if energy_world.size != count:
+            raise ValueError(f"Energy terms without a world: {count} terms, {energy_world.size} worlds")
+        self.energy_world = wp.array(energy_world, dtype=int, device=device)
+        self.energy_reduction = SegmentedReduction(
+            count,
+            [np.flatnonzero(energy_world == world) for world in range(self.worlds.count)],
+            2,
+            dtype=dtype,
+            device=device,
+        )
 
     def _energy_worlds(self):
         """Return the world of every scalar energy term, in the order of ``self.energies``.

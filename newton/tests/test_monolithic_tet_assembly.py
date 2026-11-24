@@ -135,6 +135,11 @@ def test_world_det_f(test, device):
         objective.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
         test.assertEqual(int(objective.flags.numpy()[0]), 0)
         np.testing.assert_allclose(objective.min_det_f.numpy(), reference, rtol=1e-12)
+        minimum = objective.min_det_f
+        objective.min_det_f = wp.zeros(world_count + 1, dtype=wp.float64, device=device)
+        with test.assertRaisesRegex(ValueError, rf"Tet det F storage has shapes \({world_count + 1},\)"):
+            objective.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
+        objective.min_det_f = minimum
         pattern = build_tet_triplet_pattern(indices, objective.mapping.numpy(), x_dof_start=0)
         workspace = create_tet_assembly_workspace(
             pattern,

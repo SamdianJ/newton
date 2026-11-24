@@ -19,7 +19,6 @@ from newton._src.solvers.monolithic.problem import (
     _MonolithicProblem,
 )
 from newton._src.solvers.monolithic.producers import _rotation_domain
-from newton._src.solvers.monolithic.reductions import SegmentedReduction
 from newton._src.solvers.monolithic.state_checks import scalar_view
 from newton.tests.test_monolithic_material_state import scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -165,24 +164,25 @@ def test_partition_contracts(test, device):
 def test_world_routing(test, device):
     """Flags reach the world of the element that raised them, in three worlds."""
     partition = _partition(device)
-    # Rotation chart of rigid actors: actor i is in world i.
-    eye = np.eye(3)
-    for bad in range(WORLDS):
-        rotations = np.array([eye] * WORLDS)
+    # Rotation chart of rigid actors: five actors in three worlds, not in world order.
+    eye, rigid_world = np.eye(3), [2, 0, 1, 1, 0]
+    for bad in range(len(rigid_world)):
+        rotations = np.array([eye] * len(rigid_world))
         rotations[bad, 0, 0] = -1
-        flags = wp.zeros(WORLDS, dtype=int, device=device)
+        # As long as the actor list, so that a flag written at the actor index stays in bounds and is seen.
+        flags = wp.zeros(len(rigid_world), dtype=int, device=device)
         wp.launch(
             _rotation_domain,
-            WORLDS,
+            len(rigid_world),
             [
                 wp.array(rotations, dtype=wp.mat33d, device=device),
-                wp.array(np.array([eye] * WORLDS), dtype=wp.mat33d, device=device),
-                partition.world("rigid"),
+                wp.array(np.array([eye] * len(rigid_world)), dtype=wp.mat33d, device=device),
+                wp.array(rigid_world, dtype=int, device=device),
                 flags,
             ],
             device=device,
         )
-        test.assertEqual(flags.numpy().tolist(), [int(w == bad) for w in range(WORLDS)])
+        test.assertEqual(flags.numpy().tolist(), [int(w == rigid_world[bad]) for w in range(len(rigid_world))])
     # Finite check: ``values`` holds whole repeats of the elements (two metric rows over seven particles here).
     world = partition.world("particle").numpy()
     for bad in (0, 3, 6, 7, 12):
@@ -251,31 +251,27 @@ def test_energy_groups(test, device):
         producers=(producer,),
         energies=[(scalar_view(array), None) for array, _ in arrays.values()],
     )
-    worlds = _MonolithicProblem._energy_worlds(stub)
     count = sum(energy.size for energy, _ in stub.energies)
     test.assertEqual(count, 3 + 21 + 6)
-    expected_world = np.concatenate(
-        [np.repeat(partition.world(c).numpy(), scalar_view(a).size // a.shape[0]) for a, c in arrays.values()]
-    )
-    np.testing.assert_array_equal(worlds, expected_world)
-    # The same construction as the problem: one reduction group per world over the stored term order.
+    # The problem's own grouping: worlds of the terms and one reduction group per world.
+    stub._energy_worlds = lambda: _MonolithicProblem._energy_worlds(stub)
+    _MonolithicProblem._group_energies(stub, count, wp.float64, device)
+    test.assertEqual(stub.energy_world.shape, (count,))
     terms = wp.zeros((2, count), dtype=wp.float64, device=device)
     offset = 0
     for energy, _ in stub.energies:
         wp.launch(_energy_terms, energy.size, [energy, energy, False, offset, terms], device=device)
         offset += energy.size
-    reduction = SegmentedReduction(
-        count, [np.flatnonzero(worlds == world) for world in range(WORLDS)], 2, dtype=wp.float64, device=device
-    )
-    reduction.reduce(terms)
-    values = np.concatenate([energy.numpy() for energy, _ in stub.energies])
-    result = reduction.result.numpy()
-    for world in range(WORLDS):
-        mine = values[worlds == world]
-        test.assertGreater(mine.size, 0)
-        np.testing.assert_allclose(result[world], [mine.sum(), np.abs(mine).sum()], rtol=1e-13, atol=1e-13)
-    # A term counted in no world changes the total by an O(1) amount.
-    np.testing.assert_allclose(result[:, 0].sum(), values.sum(), rtol=1e-13, atol=1e-13)
+    stub.energy_reduction.reduce(terms)
+    result = stub.energy_reduction.result.numpy()
+    # Expected sums from the stored arrays, element by element: every scalar of element e belongs to e's world.
+    expected = np.zeros((WORLDS, 2))
+    for array, element_class in arrays.values():
+        rows = array.numpy().reshape(array.shape[0], -1)
+        for element, world in enumerate(partition.world(element_class).numpy()):
+            expected[world] += [rows[element].sum(), np.abs(rows[element]).sum()]
+    test.assertTrue((expected[:, 1] > 0).all())
+    np.testing.assert_allclose(result, expected, rtol=1e-13, atol=1e-13)
 
     # A class whose element count does not divide the scalar terms, and an energy without a class in a batch.
     producer.energy_classes["rigid_energy"] = "particle"
@@ -290,6 +286,10 @@ def test_energy_groups(test, device):
         single.declare(name, size)
     stub.worlds = single
     np.testing.assert_array_equal(_MonolithicProblem._energy_worlds(stub), np.zeros(count, dtype=np.int32))
+    # A grouping that leaves terms without a world is rejected.
+    stub._energy_worlds = lambda: np.zeros(count - 1, dtype=np.int32)
+    with test.assertRaisesRegex(ValueError, f"Energy terms without a world: {count} terms, {count - 1} worlds"):
+        _MonolithicProblem._group_energies(stub, count, wp.float64, device)
 
 
 def _solver_arrays(run, state):
@@ -388,6 +388,11 @@ def test_class_sizes_checked_at_construction(test, device):
     with patch.object(run, "_external_steps", short):
         with test.assertRaisesRegex(ValueError, "Step increment 0 has 1 elements, its class particle has"):
             _MonolithicProblem(run)
+    # A State array without an element class never reaches a step: state validation rejects it.
+    extended = mws.build_model("basic", [0], device=device)
+    extended.request_state_attributes("body_qdd")
+    with test.assertRaisesRegex(ValueError, "Unsupported articulation state array: body_qdd"):
+        mws.make_solver(extended, "basic").create_state(dt=mws.DT)
 
 
 def test_single_world_producers(test, device):
