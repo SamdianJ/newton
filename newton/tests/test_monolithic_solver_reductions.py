@@ -164,7 +164,7 @@ def test_domain_boundary(test, device):
         world = wp.zeros(2, dtype=int, device=device)
         # The two coordinates and links in separate worlds: a violation flags its own world only.
         split, flags = wp.array([0, 1], dtype=int, device=device), wp.zeros(2, dtype=int, device=device)
-        for case in range(5):
+        for case in range(7):
             values = np.zeros(2, dtype=native)
             mats = np.array([np.eye(3), np.eye(3)], dtype=native)
             if case == 1:
@@ -175,6 +175,11 @@ def test_domain_boundary(test, device):
                 mats[0, 0, 0] = -1
             if case == 4:
                 mats[0, 1, 1] = np.nan
+            if case >= 5:
+                # Link 1 leaves the rotation chart; case 6 adds the joint violation of coordinate 0.
+                mats[1, 0, 0] = -1
+            if case == 6:
+                values[0] = native(np.pi / 2)
             q.assign(values)
             rotations.assign(mats)
             flag.zero_()
@@ -184,7 +189,7 @@ def test_domain_boundary(test, device):
                 [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), world, world, flag],
                 device=device,
             )
-            test.assertEqual(bool(flag.numpy()[0]), case in (1, 3, 4))
+            test.assertEqual(bool(flag.numpy()[0]), case in (1, 3, 4, 5, 6))
             flags.zero_()
             wp.launch(
                 _articulation_domain,
@@ -192,8 +197,8 @@ def test_domain_boundary(test, device):
                 [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), split, split, flags],
                 device=device,
             )
-            # Every violation of this fixture is in coordinate 0 or link 0, which belong to world 0.
-            test.assertEqual(flags.numpy().tolist(), [int(case in (1, 3, 4)), 0])
+            # Coordinate 0 and link 0 belong to world 0, link 1 to world 1.
+            test.assertEqual(flags.numpy().tolist(), [int(case in (1, 3, 4, 6)), int(case in (5, 6))])
 
 
 add_function_test(TestReductions, "test_domain_boundary", test_domain_boundary, devices=get_test_devices())

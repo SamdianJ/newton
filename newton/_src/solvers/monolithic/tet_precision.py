@@ -234,6 +234,7 @@ class TetObjective:
         self._element_sums = wp.zeros((2, 1), dtype=self.dtype, device=model.device)
         # Smallest det F of each world; ``tet_world`` names the world of every element (all in world 0 by default).
         self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
+        self.world_count = int(world_count)
         self.min_det_f = wp.zeros(world_count, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)

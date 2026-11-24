@@ -260,8 +260,8 @@ def _validate_evaluation(model, args):
     ):
         if not isinstance(array, wp.array) or (array.dtype, array.shape, array.device) != (dtype, shape, model.device):
             raise ValueError("tet workspace has incompatible dtype, shape or device")
-    # One det F minimum per world; ``tet_world`` was checked against that count at construction.
+    # One det F minimum per world; ``tet_world`` was checked against ``world_count`` at construction.
     minimum = workspace.min_det_f
-    if minimum.dtype != scalar or minimum.ndim != 1 or not minimum.size or minimum.device != model.device:
+    if (minimum.dtype, minimum.shape, minimum.device) != (scalar, (workspace.world_count,), model.device):
         raise ValueError("tet workspace has incompatible dtype, shape or device")
     return native

@@ -35,7 +35,8 @@ class Producer(Protocol):
     entry per world, and ``energy_classes`` names the element class of each
     energy array, which gives the world of every term. A producer whose terms
     are not laid out by world sets ``single_world``; it reads and writes entry
-    0 and is admitted in one world only.
+    0 (its flag arrays may hold further entries of its own) and is admitted in
+    one world only.
     """
 
     name: str
@@ -583,6 +584,8 @@ class TetProducer(_Producer):
     """Dynamic tet particles with inertia, elasticity and frozen external forces."""
 
     energy_fields = ("parts",)
+    # One set of energy parts and one flag for all tets.
+    single_world = True
 
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
@@ -905,6 +908,8 @@ class ContactProducer(_Producer):
     scale_policy = "none"
     interaction = True
     energy_fields = ("energy",)
+    # One pool, one capacity and one status (with the smallest failing key in entry 1) for all worlds.
+    single_world = True
 
     def __init__(self, solver):
         super().__init__("contact", np.empty(0, dtype=np.int32))

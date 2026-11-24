@@ -150,6 +150,13 @@ class CoupledState(ArticulationState):
             ("cable_twist", twists),
         ):
             self.worlds.declare(element_class, size)
+        for name, (shape, _) in self.schema.items():
+            element_class = self.classes[name]
+            if element_class != "batch" and shape[0] != self.worlds.sizes[element_class]:
+                raise ValueError(
+                    f"State field {name} has {shape[0]} elements, "
+                    f"its class {element_class} has {self.worlds.sizes[element_class]}"
+                )
         self._layout_expected = {
             name: wp.array(value, dtype=self.schema[name][1], device=self.device)
             for name, value in self.layout_metadata.items()

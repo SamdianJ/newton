@@ -20,7 +20,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
 def test_candidate_parameters(test, device):
-    """Reuse both state roles across more alpha values than the resident graph budget."""
+    """Keep one candidate graph across more alpha values and acceptances than the resident graph budget."""
     for precision in ("fp32", "fp64"):
         _, run = scene(
             mechanical=True,

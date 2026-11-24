@@ -101,6 +101,8 @@ class _MonolithicProblem:
         self._energy_bindings = tuple(binding for producer in self.producers for binding in producer.energies)
         self._check_bindings = tuple(binding for producer in self.producers for binding in producer.checks)
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
+        self._check_single = tuple(p.single_world for p in self.producers for _ in p.checks)
+        self._assembly_single = tuple(p.single_world for p in self.producers for _ in p.assembly_checks)
         self._finite_bindings = (
             (solver, "_complete_r"),
             (solver, "_complete_a"),
@@ -119,6 +121,12 @@ class _MonolithicProblem:
         self.interactions = tuple(p for p in self.producers if p.interaction)
         count = sum(energy.size for energy, _ in self.energies)
         self.energy_terms = wp.zeros((2, count), dtype=solver._dtype, device=solver.model.device)
+        for index, (increment, element_class) in enumerate(zip(solver._external_steps, STEP_CLASSES, strict=True)):
+            if increment.shape[0] != worlds.sizes[element_class]:
+                raise ValueError(
+                    f"Step increment {index} has {increment.shape[0]} elements, "
+                    f"its class {element_class} has {worlds.sizes[element_class]}"
+                )
         energy_world = self._energy_worlds()
         if energy_world.size != count:
             raise ValueError(f"Energy terms without a world: {count} terms, {energy_world.size} worlds")
@@ -269,25 +277,47 @@ class _MonolithicProblem:
         solver._graphs.run("problem_assemble", (), buffers, execute)
         for producer in self.interactions:
             producer.assemble(solver, assembly, dt)
-        for index, (owner, field, _, _) in enumerate(self._assembly_bindings):
+        for index, ((owner, field, _, _), single) in enumerate(
+            zip(self._assembly_bindings, self._assembly_single, strict=True)
+        ):
             wp.launch(
                 _copy_flag,
                 self.worlds.count,
-                [self._world_flags(getattr(owner, field), field), index, self.assembly_flags],
+                [self._world_flags(getattr(owner, field), field, single), index, self.assembly_flags],
                 device=solver.model.device,
             )
-        # Any flagged world fails the step until worlds conclude separately.
-        flags = self.assembly_flags.numpy().max(axis=0, initial=0)
+        flags = self._flagged(self.assembly_flags.numpy())
         for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
             if flags[index]:
                 raise _StepFailure(
                     statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
                 )
 
-    def _world_flags(self, flags, name):
-        if not isinstance(flags, wp.array) or flags.ndim != 1 or flags.shape[0] < self.worlds.count:
-            raise ValueError(f"Producer flags {name} need one entry per world ({self.worlds.count})")
+    def _world_flags(self, flags, name, single):
+        """Check a producer's flag array: one entry per world, or entry 0 of a single-world producer."""
+        count = self.worlds.count
+        if not isinstance(flags, wp.array) or flags.ndim != 1 or flags.dtype != wp.int32:
+            raise ValueError(f"Producer flags {name} must be a one-dimensional int array")
+        if single:
+            if count != 1 or flags.shape[0] < 1:
+                raise ValueError(f"Producer flags {name} are not laid out by world; they support one world")
+        elif flags.shape[0] != count:
+            raise ValueError(f"Producer flags {name} have {flags.shape[0]} entries, expected one per world ({count})")
         return flags
+
+    @staticmethod
+    def _flagged(flags):
+        """Return, per check, the code of the first flagged world, or 0.
+
+        Any flagged world fails the step until worlds conclude separately. Codes
+        are compared with zero, not ordered: they may be bit sets or negative.
+        """
+        codes = np.zeros(flags.shape[1], dtype=flags.dtype)
+        for index in range(flags.shape[1]):
+            raised = flags[:, index][flags[:, index] != 0]
+            if raised.size:
+                codes[index] = raised[0]
+        return codes
 
     def _bind_groups(self):
         """Derive reporting and linear policy independently of physical row groups."""
@@ -549,8 +579,8 @@ class _MonolithicProblem:
         if shapes != getattr(self, "_energy_shapes", shapes):
             raise ValueError("Energy replacement changed the contribution layout")
         self.checks = [
-            (self._world_flags(getattr(owner, name), name), statuses, message)
-            for owner, name, statuses, message in self._check_bindings
+            (self._world_flags(getattr(owner, name), name, single), statuses, message)
+            for (owner, name, statuses, message), single in zip(self._check_bindings, self._check_single, strict=True)
         ]
         self.finite_values = [scalar_binding(owner, name) for owner, name in self._finite_bindings]
         self._evaluation_copies = copies
@@ -580,10 +610,11 @@ class _MonolithicProblem:
             for producer in self.producers:
                 producer.domain(solver, accepted, candidate, self.domain_flags)
 
+        # The world arrays the domain kernels read join the key.
         solver._graphs.run(
             "problem_domain",
             (),
-            [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags],
+            [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags, *self.worlds.buffers()],
             execute,
         )
         return not bool(self.domain_flags.numpy().any())
@@ -681,8 +712,7 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        # Any flagged world fails the step until worlds conclude separately.
-        flags = self.flags.numpy().max(axis=0, initial=0)
+        flags = self._flagged(self.flags.numpy())
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 raise _StepFailure(

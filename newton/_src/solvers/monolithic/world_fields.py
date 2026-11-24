@@ -99,6 +99,10 @@ class WorldPartition:
             raise ValueError(f"No per-element world for element class {element_class!r}")
         return self._world[element_class]
 
+    def buffers(self):
+        """Return every world index array, for the key of a graph whose kernels read them."""
+        return tuple(self._world.values())
+
     def plan(self, fields):
         """Bind ``(name, source, target, element_class)`` fields into a reusable copy."""
         return _SelectedCopy(self, fields)
@@ -131,6 +135,8 @@ class _SelectedCopy:
                 raise ValueError(
                     f"State array {name} has {source.shape[0]} elements, class {element_class} has {world.size}"
                 )
+            # The world arrays are read inside the copy, so they belong to the key of a graph that runs it.
+            self.buffers.append(world)
             self._launches.append(
                 (_copy_selected, values.size, [values, values.size // source.shape[0], world, None, out])
             )

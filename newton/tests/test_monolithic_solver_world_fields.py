@@ -4,12 +4,23 @@
 """Check element classes of the solver state, copies restricted to worlds and acceptance by copy."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import world_fields
-from newton._src.solvers.monolithic.problem import STEP_CLASSES
+from newton._src.solvers.monolithic.problem import (
+    STEP_CLASSES,
+    _copy_flag,
+    _energy_terms,
+    _finite,
+    _MonolithicProblem,
+)
+from newton._src.solvers.monolithic.producers import _rotation_domain
+from newton._src.solvers.monolithic.reductions import SegmentedReduction
+from newton._src.solvers.monolithic.state_checks import scalar_view
 from newton.tests.test_monolithic_material_state import scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
@@ -151,6 +162,136 @@ def test_partition_contracts(test, device):
         single.world("link")
 
 
+def test_world_routing(test, device):
+    """Flags reach the world of the element that raised them, in three worlds."""
+    partition = _partition(device)
+    # Rotation chart of rigid actors: actor i is in world i.
+    eye = np.eye(3)
+    for bad in range(WORLDS):
+        rotations = np.array([eye] * WORLDS)
+        rotations[bad, 0, 0] = -1
+        flags = wp.zeros(WORLDS, dtype=int, device=device)
+        wp.launch(
+            _rotation_domain,
+            WORLDS,
+            [
+                wp.array(rotations, dtype=wp.mat33d, device=device),
+                wp.array(np.array([eye] * WORLDS), dtype=wp.mat33d, device=device),
+                partition.world("rigid"),
+                flags,
+            ],
+            device=device,
+        )
+        test.assertEqual(flags.numpy().tolist(), [int(w == bad) for w in range(WORLDS)])
+    # Finite check: ``values`` holds whole repeats of the elements (two metric rows over seven particles here).
+    world = partition.world("particle").numpy()
+    for bad in (0, 3, 6, 7, 12):
+        values = np.ones(2 * world.size)
+        values[bad] = np.nan if bad % 2 else np.inf
+        flags = wp.zeros((WORLDS, 2), dtype=int, device=device)
+        wp.launch(
+            _finite,
+            values.size,
+            [wp.array(values, dtype=wp.float64, device=device), partition.world("particle"), flags],
+            device=device,
+        )
+        expected = np.zeros((WORLDS, 2), dtype=np.int32)
+        expected[world[bad % world.size], 0] = 1
+        np.testing.assert_array_equal(flags.numpy(), expected)
+    # A producer's flag array holds one code per world; each lands in its world's row.
+    source = wp.array([0, 7, -3], dtype=int, device=device)
+    flags = wp.zeros((WORLDS, 3), dtype=int, device=device)
+    wp.launch(_copy_flag, WORLDS, [source, 2, flags], device=device)
+    np.testing.assert_array_equal(flags.numpy(), [[0, 0, 0], [0, 0, 7], [0, 0, -3]])
+    # The host takes the first flagged world's code per check; a negative code is a failure too.
+    np.testing.assert_array_equal(
+        _MonolithicProblem._flagged(np.array([[0, 0, 0, 0], [0, 4, -3, 0], [0, 1, 5, 2]], dtype=np.int32)),
+        [0, 4, -3, 2],
+    )
+    np.testing.assert_array_equal(_MonolithicProblem._flagged(np.zeros((WORLDS, 0), dtype=np.int32)), [])
+
+    def check(flags, single, count=WORLDS):
+        stub = SimpleNamespace(worlds=SimpleNamespace(count=count))
+        return _MonolithicProblem._world_flags(stub, flags, "flags", single)
+
+    test.assertIs(check(source, False), source)
+    two = wp.zeros(2, dtype=int, device=device)
+    with test.assertRaisesRegex(ValueError, r"have 2 entries, expected one per world \(3\)"):
+        check(two, False)
+    with test.assertRaisesRegex(ValueError, "not laid out by world; they support one world"):
+        check(two, True)
+    # A single-world producer keeps further entries of its own (contact: status and smallest failing key).
+    test.assertIs(check(two, True, count=1), two)
+    with test.assertRaisesRegex(ValueError, r"have 2 entries, expected one per world \(1\)"):
+        check(two, False, count=1)
+    with test.assertRaisesRegex(ValueError, "one-dimensional int array"):
+        check(wp.zeros((1, 1), dtype=int, device=device), False, count=1)
+    with test.assertRaisesRegex(ValueError, "one-dimensional int array"):
+        check(wp.zeros(3, dtype=wp.int64, device=device), False)
+
+
+def test_energy_groups(test, device):
+    """Energy terms sum per world in their stored order, with vector-valued and multi-column energy arrays."""
+    partition = _partition(device)
+    rng = np.random.default_rng(11)
+    arrays = {
+        "rigid_energy": (wp.array(rng.normal(size=3), dtype=wp.float64, device=device), "rigid"),
+        # Three scalar terms per element, as in the cable bend-twist energy.
+        "vector_energy": (wp.array(rng.normal(size=(7, 3)), dtype=wp.vec3d, device=device), "particle"),
+        "column_energy": (wp.array(rng.normal(size=(3, 2)), dtype=wp.float64, device=device), "link"),
+    }
+    owner = SimpleNamespace(**{name: array for name, (array, _) in arrays.items()})
+    producer = SimpleNamespace(
+        name="stub",
+        energies=tuple((owner, name, None) for name in arrays),
+        energy_classes={name: element_class for name, (_, element_class) in arrays.items()},
+    )
+    stub = SimpleNamespace(
+        worlds=partition,
+        producers=(producer,),
+        energies=[(scalar_view(array), None) for array, _ in arrays.values()],
+    )
+    worlds = _MonolithicProblem._energy_worlds(stub)
+    count = sum(energy.size for energy, _ in stub.energies)
+    test.assertEqual(count, 3 + 21 + 6)
+    expected_world = np.concatenate(
+        [np.repeat(partition.world(c).numpy(), scalar_view(a).size // a.shape[0]) for a, c in arrays.values()]
+    )
+    np.testing.assert_array_equal(worlds, expected_world)
+    # The same construction as the problem: one reduction group per world over the stored term order.
+    terms = wp.zeros((2, count), dtype=wp.float64, device=device)
+    offset = 0
+    for energy, _ in stub.energies:
+        wp.launch(_energy_terms, energy.size, [energy, energy, False, offset, terms], device=device)
+        offset += energy.size
+    reduction = SegmentedReduction(
+        count, [np.flatnonzero(worlds == world) for world in range(WORLDS)], 2, dtype=wp.float64, device=device
+    )
+    reduction.reduce(terms)
+    values = np.concatenate([energy.numpy() for energy, _ in stub.energies])
+    result = reduction.result.numpy()
+    for world in range(WORLDS):
+        mine = values[worlds == world]
+        test.assertGreater(mine.size, 0)
+        np.testing.assert_allclose(result[world], [mine.sum(), np.abs(mine).sum()], rtol=1e-13, atol=1e-13)
+    # A term counted in no world changes the total by an O(1) amount.
+    np.testing.assert_allclose(result[:, 0].sum(), values.sum(), rtol=1e-13, atol=1e-13)
+
+    # A class whose element count does not divide the scalar terms, and an energy without a class in a batch.
+    producer.energy_classes["rigid_energy"] = "particle"
+    with test.assertRaisesRegex(ValueError, "stub/rigid_energy has 3 scalar terms, not a multiple of the 7"):
+        _MonolithicProblem._energy_worlds(stub)
+    del producer.energy_classes["rigid_energy"]
+    with test.assertRaisesRegex(ValueError, "stub/rigid_energy is not laid out by world"):
+        _MonolithicProblem._energy_worlds(stub)
+    # In one world every term of an unclassified energy belongs to world 0.
+    single = world_fields.WorldPartition(1, device=device)
+    for name, size in SIZES.items():
+        single.declare(name, size)
+    stub.worlds = single
+    np.testing.assert_array_equal(_MonolithicProblem._energy_worlds(stub), np.zeros(count, dtype=np.int32))
+
+
 def _solver_arrays(run, state):
     """Every array acceptance must carry: the state, its private history and the step increments."""
     arrays = {name: value for name, value in vars(state).items() if isinstance(value, wp.array)}
@@ -226,6 +367,46 @@ def test_schema_classes(test, device):
         {"particle", "body", "joint_coord", "joint_dof", "tree_joint", "link", "rigid", "floating_root"}
         | {"cable_theta", "cable_twist", "world", "batch"},
     )
+
+
+def test_class_sizes_checked_at_construction(test, device):
+    """A state field or step increment whose length differs from its class fails when the solver is built."""
+    if device.is_cuda:
+        test.skipTest("Host construction checks; covered on CPU")
+    model = mws.build_model("basic", [0], device=device)
+    declare = world_fields.WorldPartition.declare
+
+    def shrink(self, element_class, size, worlds=None):
+        # Declare one particle fewer than the Model has.
+        declare(self, element_class, size - 1 if element_class == "particle" else size, worlds)
+
+    with patch.object(world_fields.WorldPartition, "declare", shrink):
+        with test.assertRaisesRegex(ValueError, r"State field \w+ has \d+ elements, its class particle has \d+"):
+            mws.make_solver(model, "basic")
+    run = mws.make_solver(model, "basic")
+    short = (wp.zeros(1, dtype=run._states.vector, device=device), *run._external_steps[1:])
+    with patch.object(run, "_external_steps", short):
+        with test.assertRaisesRegex(ValueError, "Step increment 0 has 1 elements, its class particle has"):
+            _MonolithicProblem(run)
+
+
+def test_single_world_producers(test, device):
+    """Producers that are not laid out by world say so, and a batch names them when it rejects them."""
+    if device.is_cuda:
+        test.skipTest("Host construction checks; covered on CPU")
+    _, run = scene(mechanical=True, rigid=True, tet=True, device=device)
+    single = {producer.name: producer.single_world for producer in run._producers}
+    test.assertEqual(
+        single,
+        {"articulation": False, "rigid": False, "tet": True, "cloth_0": True, "cable_0": True, "cable_1": True}
+        | {"contact": True},
+    )
+    batch = world_fields.WorldPartition(2, device=device)
+    with patch.object(run._states, "worlds", batch):
+        with test.assertRaisesRegex(
+            ValueError, "Producers that support one world only: tet, cloth_0, cable_0, cable_1, contact"
+        ):
+            _MonolithicProblem(run)
 
 
 def test_accept_copies_trial(test, device):
@@ -323,6 +504,10 @@ class TestSolverWorldFields(unittest.TestCase):
 for function in (
     test_selected_copy,
     test_partition_contracts,
+    test_world_routing,
+    test_energy_groups,
+    test_class_sizes_checked_at_construction,
+    test_single_world_producers,
     test_schema_classes,
     test_accept_copies_trial,
     test_accept_keeps_graph_bindings,

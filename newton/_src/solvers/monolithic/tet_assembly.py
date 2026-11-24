@@ -53,6 +53,8 @@ class TetAssemblyWorkspace:
     physics: object = None
     tet_world: wp.array[int] = None
     """World of every element."""
+    world_count: int = 1
+    """Number of worlds: the length of ``min_det_f`` and the bound of ``tet_world``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,7 @@ def create_tet_assembly_workspace(
         wp.zeros(1, dtype=int, device=device),
         physics,
         _tet_worlds(tet_world, tet_count, world_count, device),
+        int(world_count),
     )
 
 

@@ -105,6 +105,84 @@ def test_objective_and_assembly(test, device):
         np.testing.assert_allclose(matrix, expected_b[np.ix_(oracle.dofs, oracle.dofs)], atol=1e-6, rtol=1e-10)
 
 
+def test_world_det_f(test, device):
+    """Keep one det F minimum per world in the objective and the assembly, and reject inconsistent world data."""
+    model = build_model(device, cantilever=True)
+    count = model.tet_count
+    test.assertGreaterEqual(count, 6)
+    initial = model.particle_q.numpy().astype(float)
+    # A stretch that grows along x, so the elements have different determinants.
+    positions = initial.copy()
+    positions[:, 0] *= 1 + 0.25 * initial[:, 0]
+    positions[:, 1] *= 1 - 0.1 * initial[:, 0]
+    indices, poses = model.tet_indices.numpy(), model.tet_poses.numpy().astype(float)
+    determinants = np.array(
+        [
+            np.linalg.det((positions[ids[1:]] - positions[ids[0]]).T @ pose)
+            for ids, pose in zip(indices, poses, strict=True)
+        ]
+    )
+    worlds = (np.arange(count) % 3).astype(np.int32)
+    expected = np.array([determinants[worlds == world].min() for world in range(3)])
+    # The fixture separates the worlds: a minimum written to the wrong world changes the result.
+    test.assertEqual(len(np.unique(np.round(expected, 6))), 3)
+    x, xn = (wp.array(a, dtype=wp.vec3d, device=device) for a in (positions, initial))
+    vn = wp.zeros_like(xn)
+    forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
+    options = {"material_model": "kim_stable_no_log", "mass_mode": "lumped"}
+    for tet_world, world_count, reference in ((worlds, 3, expected), (None, 1, [determinants.min()])):
+        objective = TetObjective(model, tet_world=tet_world, world_count=world_count, **options)
+        objective.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
+        test.assertEqual(int(objective.flags.numpy()[0]), 0)
+        np.testing.assert_allclose(objective.min_det_f.numpy(), reference, rtol=1e-12)
+        pattern = build_tet_triplet_pattern(indices, objective.mapping.numpy(), x_dof_start=0)
+        workspace = create_tet_assembly_workspace(
+            pattern,
+            tet_count=count,
+            device=device,
+            physics=objective.physics,
+            dtype=wp.float64,
+            tet_world=tet_world,
+            world_count=world_count,
+        )
+        arguments = {
+            "candidate_particle_q": x,
+            "particle_q_n": xn,
+            "particle_qd_n": vn,
+            "frozen_particle_f": forces,
+            "dynamic_particle_ids": objective.ids,
+            "particle_to_dynamic": objective.mapping,
+            "residual_x": wp.empty(objective.ids.size, dtype=wp.vec3d, device=device),
+            "dt": 0.001,
+            "min_det_f_guard": 0.2,
+            "workspace": workspace,
+            "scatter": TetScatterBuffers(
+                wp.empty(len(pattern.ax_rows), dtype=wp.mat33d, device=device),
+                wp.empty(len(pattern.global_rows), dtype=wp.float64, device=device),
+            ),
+        }
+        assemble_tet_residual_tangent(model, **arguments)
+        test.assertEqual(int(workspace.failure_flags.numpy()[0]), 0)
+        np.testing.assert_allclose(workspace.min_det_f.numpy(), reference, rtol=1e-12)
+        # The minimum array must have one entry per world of the workspace.
+        workspace.min_det_f = wp.zeros(world_count + 1, dtype=wp.float64, device=device)
+        with test.assertRaisesRegex(ValueError, "tet workspace has incompatible dtype, shape or device"):
+            assemble_tet_residual_tangent(model, **arguments)
+    for tet_world, world_count, message in (
+        (None, 2, "Missing the world of the tets of 2 worlds"),
+        (worlds, 2, r"name a world in 0\.\.1"),
+        (worlds[:-1], 3, r"name a world in 0\.\.2 for each of"),
+        (-worlds, 3, r"name a world in 0\.\.2"),
+        (None, 0, "at least one world"),
+    ):
+        with test.assertRaisesRegex(ValueError, message):
+            TetObjective(model, tet_world=tet_world, world_count=world_count, **options)
+        with test.assertRaisesRegex(ValueError, message):
+            create_tet_assembly_workspace(
+                pattern, tet_count=count, device=device, dtype=wp.float64, tet_world=tet_world, world_count=world_count
+            )
+
+
 class TestTetComponents(unittest.TestCase):
     def test_import_boundary(self):
         """Load production tet and iteration components without either historical tet module."""
@@ -124,6 +202,7 @@ class TestTetComponents(unittest.TestCase):
 
 for _device in get_test_devices():
     add_function_test(TestTetComponents, "test_objective_and_assembly", test_objective_and_assembly, devices=[_device])
+    add_function_test(TestTetComponents, "test_world_det_f", test_world_det_f, devices=[_device])
 
 
 if __name__ == "__main__":
