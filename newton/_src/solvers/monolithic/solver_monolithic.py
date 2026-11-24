@@ -1065,20 +1065,23 @@ class SolverMonolithic(SolverBase):
         """Start the step's Newton iteration from the step start x_n instead of the inertial prediction.
 
         ``trigger`` is ``"domain"`` (the prediction left the local domain) or ``"contact_geometry"`` (the
-        shape-contact geometry check rejected its first evaluation). Every owner returns to its step-start
-        state with zero increments (identity rotation increments) and the zero rates of that step, so a
-        publication without an accepted trial has v = (x - x_n) / h; trials overwrite the rates. At most
-        once per step; the restart is counted and its trigger and first failure are recorded.
+        shape-contact geometry check rejected its first evaluation). The restart point is each owner's own
+        zero step from the step start: a candidate along a zero direction with alpha 0, accepted. Free
+        coordinates return to x_n with zero increments (identity rotation increments) and zero rates;
+        prescribed coordinates (fixed cable vertices and angles) stay on their control targets, as in every
+        trial and in the prediction, with the rates of that motion. A publication without an accepted trial
+        therefore has v = (x - x_n) / h. At most once per step; the restart is counted and its trigger and
+        first failure are recorded.
         """
         if self._metrics["predictor_fallbacks"]:
             raise RuntimeError(f"Step {self._step_generation} already restarted from its start; {trigger}: {reason}")
-        accepted = self._accepted
-        accepted.assign(self._original)
-        for target, source in zip(self._steps[id(accepted)], self._steps[id(self._original)], strict=True):
-            wp.copy(target, source)
-        # assign() restored the step-start rates v_n; the zero step has zero rates.
-        accepted.particle_qd.zero_()
-        accepted.joint_qd.zero_()
+        for state in (self._accepted, self._trial):
+            state.assign(self._original)
+            for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
+                wp.copy(target, source)
+        self._delta.zero_()
+        self._problem.candidate(self._numpy_dtype(0), self._dt)
+        self._problem.accept()
         self._metrics["predictor_fallbacks"] = 1
         self._variational["predictor_fallback"] = {"trigger": trigger, "reason": reason}
 

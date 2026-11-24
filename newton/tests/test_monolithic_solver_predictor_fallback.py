@@ -4,9 +4,10 @@
 """Restart of a step from its start x_n when the inertial predictor x_n + h v_n cannot be evaluated.
 
 Every step's first Newton iterate is the inertial prediction. Two failures there restart the step,
-once, from the step start with zero increments: the prediction leaving the local domain of a joint,
-rotation or cable path (``"domain"``), and the shape-contact geometry guard (codes 2 and 5) rejecting
-the prediction's first evaluation (``"contact_geometry"``). Every other failure keeps its status.
+once, from its zero step (free coordinates at x_n with zero increments, prescribed cable coordinates on
+their targets): the prediction leaving the local domain of a joint, rotation or cable path
+(``"domain"``), and the shape-contact geometry guard (codes 2 and 5) rejecting the prediction's first
+evaluation (``"contact_geometry"``). Every other failure keeps its status.
 
 The impact scene: a soft 40 mm cube (6x6x6 cells, E = 10 kPa, nu = 0.3) reaches a ground plane at
 1.28 m/s with dt = 1 ms. The first contact step converges and its published state passes the
@@ -18,6 +19,7 @@ to a state without such samples.
 """
 
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import numpy as np
@@ -29,6 +31,7 @@ from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cable_contact import cable_contact_solver, cloth_and_cable_solver, strands
+from newton.tests.test_monolithic_material_state import scene as material_scene
 from newton.tests.test_monolithic_rigid_dynamics import rigid_scene, rigid_solver
 from newton.tests.test_monolithic_solver_coupled import scene, snapshot, solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -41,6 +44,7 @@ DENSITY = 1000.0  # monolithic_soft_ball.DENSITY, the cube's consistent-mass res
 BOTTOM_Z = 4.678517e-4
 SPEED = 1.2753
 PRECISIONS = ("fp64", "fp32")
+CABLE_DT = 0.01
 
 
 def impact_solver(device, precision, *, graph=False, **options):
@@ -415,6 +419,102 @@ def test_restart_rates_match_the_zero_step(test, device):
             test.assertEqual(stats.predictor_fallbacks, 1)
 
 
+def test_restart_keeps_prescribed_cable_targets(test, device):
+    """A restarted step keeps prescribed cable vertices and angles on their control targets.
+
+    Every candidate, the prediction included, places a fixed cable vertex on its target. The restart point is
+    the zero step from the step start: free coordinates sit at x_n with zero rates and prescribed ones on their
+    targets. A prescribed collapsed edge is therefore still rejected (the step rolls back) and a moved target is
+    published, for the domain and the contact-geometry trigger alike.
+    """
+    cases = (("collapsed", "domain"), ("moved", "domain"), ("moved", "contact_geometry"))
+    for precision in PRECISIONS:
+        for case, trigger in cases:
+            with test.subTest(precision=precision, case=case, trigger=trigger):
+                _, run = material_scene(
+                    cloth=False,
+                    cables=1,
+                    fixed_particles=(1,),
+                    device=device,
+                    precision=SolverMonolithic.Precision(precision),
+                )
+                state, control = run.create_state(dt=CABLE_DT), run.create_control()
+                cable = control._monolithic_cable
+                target = cable.target_position.numpy().copy()
+                # Particles 0 and 1 are fixed, particle 2 is free; edge angle 0 is free and angle 1 fixed.
+                target[1] = target[0] if case == "collapsed" else target[1] + np.asarray([0.0, 0.02, 0.0])
+                cable.target_position.assign(target)
+                target = cable.target_position.numpy()
+                theta_target = cable.target_theta.numpy()
+                xn = state.particle_q.numpy().copy()
+                theta_n = state._monolithic_coupled.cable_theta.numpy().copy()
+                before = snapshot(state)
+                problem, starts, calls = run._problem, [], []
+                evaluate = problem.evaluate_accepted
+
+                def first_evaluation(
+                    dt, run=run, problem=problem, evaluate=evaluate, starts=starts, calls=calls, trigger=trigger
+                ):
+                    calls.append(dt)
+                    if trigger == "contact_geometry" and len(calls) == 1:
+                        raise _StepFailure(
+                            SolverMonolithic.Status.NONFINITE,
+                            "Invalid contact geometry: [2, 0]",
+                            check=problem._contact_geometry,
+                            code=int(ContactStatus.INVALID_GEOMETRY),
+                        )
+                    if not starts:
+                        accepted = run._accepted
+                        starts.append(
+                            {
+                                "x": accepted.particle_q.numpy().copy(),
+                                "v": accepted.particle_qd.numpy().copy(),
+                                "theta": accepted._monolithic_coupled.cable_theta.numpy().copy(),
+                                "dx": run._displacement(accepted).numpy().copy(),
+                                "dtheta": run._theta_step(accepted).numpy().copy(),
+                            }
+                        )
+                    return evaluate(dt)
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(problem, "evaluate_accepted", side_effect=first_evaluation))
+                    if case == "moved" and trigger == "domain":
+                        original, domain_calls = run._domain, []
+
+                        def first_outside(candidate, original=original, domain_calls=domain_calls):
+                            domain_calls.append(candidate)
+                            return False if len(domain_calls) == 1 else original(candidate)
+
+                        stack.enter_context(patch.object(run, "_domain", side_effect=first_outside))
+                    run.step(state, state, control, dt=CABLE_DT)
+                start, stats = starts[0], run.last_stats
+                np.testing.assert_array_equal(
+                    start["x"][1], target[1], err_msg="prescribed vertex left at its step start"
+                )
+                np.testing.assert_array_equal(start["x"][0], target[0])
+                np.testing.assert_array_equal(start["x"][2], xn[2], err_msg="free vertex moved from x_n")
+                np.testing.assert_array_equal(start["dx"][2], 0)
+                np.testing.assert_array_equal(start["theta"][1], theta_target[1])
+                np.testing.assert_array_equal(start["theta"][0], theta_n[0])
+                np.testing.assert_array_equal(start["dtheta"][0], 0)
+                assert_zero_step_rates(test, start["x"], start["v"], xn, CABLE_DT, precision, "restart rates")
+                test.assertEqual(stats.predictor_fallbacks, 1)
+                test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+                if case == "collapsed":
+                    # The restart point holds the prescribed collapsed edge, whose evaluation rejects the step.
+                    test.assertTrue(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+                    test.assertEqual(stats.status, SolverMonolithic.Status.NONFINITE)
+                    test.assertTrue(stats.failure_reason.startswith("Invalid cable"), stats.failure_reason)
+                    for name, value in before.items():
+                        np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+                else:
+                    test.assertTrue(stats.converged, f"{stats.status}: {stats.failure_reason}")
+                    x = state.particle_q.numpy()
+                    np.testing.assert_array_equal(x[1], target[1], err_msg="published prescribed vertex")
+                    np.testing.assert_array_equal(state._monolithic_coupled.cable_theta.numpy()[1], theta_target[1])
+                    assert_zero_step_rates(test, x, state.particle_qd.numpy(), xn, CABLE_DT, precision, "rates")
+
+
 def test_restart_trigger_table(test, device):
     """Only the shape-contact geometry guard, with code 2 or 5, restarts a failed predictor evaluation."""
     _, impact = impact_solver(device, "fp64")
@@ -470,6 +570,7 @@ for _test in (
     test_rigid_domain_restart_keeps_its_step,
     test_failed_restart_is_not_retried,
     test_restart_rates_match_the_zero_step,
+    test_restart_keeps_prescribed_cable_targets,
     test_restart_trigger_table,
 ):
     add_function_test(TestMonolithicSolverPredictorFallback, _test.__name__, _test, devices=get_test_devices())
