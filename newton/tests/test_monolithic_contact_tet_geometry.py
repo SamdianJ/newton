@@ -1,0 +1,841 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tet-tet contact geometry (P9e PR2): sample-to-surface signed distance, sign methods, local response and the
+initial intersection check, against the independent FP64 reference ``tet_contact_oracle``.
+
+Plan items (dev/monolithic/P9e/plan.md, PR2): 1 region continuity and gradient, 2 signs at features and deep
+penetration, 3 planar press load, 4 bounded load under translation, 5 action and reaction, 6 candidate order, 7
+FP32 against the FP64 reference, 8 initial intersections. Every sign method is tested; the choice between them
+(K9) is the user's.
+"""
+
+import itertools
+import unittest
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.monolithic.actors import ActorTable
+from newton._src.solvers.monolithic.tet_contact_geometry import (
+    P1Q3,
+    REGION_FACE,
+    REGION_VERTEX0,
+    SIGN_METHODS,
+    STATUS_VALID,
+    SUPPORT_COMPONENTS,
+    Surface,
+    TetIntersectionError,
+    build_tables,
+    device_surface,
+    find_initial_intersections,
+    initial_intersections,
+    nearest_triangle,
+    sample_position,
+    support_component,
+    tables_from_model,
+    tet_pair_response,
+    tet_signed_distance,
+)
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference import tet_contact_oracle as oracle
+
+FIXTURES = Path(__file__).resolve().parents[2] / "scripts/monolithic_reference/fixtures"
+EPS = 5.0e-4  # contact thickness [m]
+K = 1.0e6  # face stiffness [Pa/m]
+TAU = 0.1  # hybrid ambiguity threshold
+DTYPES = {"fp64": (wp.float64, wp.vec3d, np.float64), "fp32": (wp.float32, wp.vec3f, np.float32)}
+# Unit roundoff of each precision.
+UNIT = {"fp64": 2.0**-53, "fp32": 2.0**-24}
+
+
+@wp.kernel
+def _evaluate(
+    x0: wp.array[Any],
+    u: wp.array[Any],
+    surface: Surface,
+    sample_vertices: wp.array[wp.vec3i],
+    beta: wp.array[Any],
+    target: wp.array[int],
+    candidates: wp.array[int],
+    start: wp.array[int],
+    end: wp.array[int],
+    method: int,
+    tau: Any,
+    weight: wp.array[Any],
+    eps: Any,
+    stiffness: Any,
+    smoothing: Any,
+    status: wp.array[int],
+    distance: wp.array[Any],
+    triangle: wp.array[int],
+    gamma: wp.array[Any],
+    region: wp.array[int],
+    normal: wp.array[Any],
+    ambiguous: wp.array[int],
+    energy: wp.array[Any],
+    load: wp.array[Any],
+    coefficient: wp.array[Any],
+    support: wp.array2d[Any],
+):
+    i = wp.tid()
+    p = sample_position(x0, u, sample_vertices[i], beta[i])
+    s, d, t, g, r, n, a = tet_signed_distance(
+        method, tau, p, x0, u, sample_vertices[i][0], surface, target[i], candidates, start[i], end[i]
+    )
+    status[i] = s
+    distance[i] = d
+    triangle[i] = t
+    gamma[i] = g
+    region[i] = r
+    normal[i] = n
+    ambiguous[i] = a
+    if s == 0:
+        rs, e, f, c = tet_pair_response(d, weight[i], eps, stiffness, smoothing)
+        status[i] = rs
+        energy[i] = e
+        load[i] = f
+        coefficient[i] = c
+        for k in range(18):
+            support[i, k] = support_component(beta[i], g, n, k)
+
+
+@wp.kernel
+def _distance_squared(
+    x0: wp.array[Any],
+    u: wp.array[Any],
+    surface: Surface,
+    sample_vertices: wp.array[wp.vec3i],
+    beta: wp.array[Any],
+    candidates: wp.array[int],
+    out: wp.array[Any],
+):
+    """Squared distance of sample 0 to each candidate alone (one candidate per thread)."""
+    j = wp.tid()
+    p = sample_position(x0, u, sample_vertices[0], beta[0])
+    _t, d2, _c, _b, _r = nearest_triangle(p, x0, u, sample_vertices[0][0], surface, candidates, j, j + 1)
+    out[j] = d2
+
+
+# ---- meshes ---------------------------------------------------------------------------------------------------
+
+
+def grid_body(shape, spacing, origin=(0.0, 0.0, 0.0), cells=None):
+    """Kuhn (6-tet) split of the cells of a grid; ``cells`` selects a subset of (i, j, k). Returns (vertices, tets)."""
+    shape = tuple(int(v) for v in shape)
+    spacing = np.broadcast_to(np.asarray(spacing, dtype=float), (3,))
+    cells = sorted(itertools.product(*(range(n) for n in shape))) if cells is None else sorted(cells)
+    nodes = {}
+
+    def node(i, j, k):
+        return nodes.setdefault((i, j, k), len(nodes))
+
+    tets = []
+    for i, j, k in cells:
+        for order in itertools.permutations(range(3)):
+            corner = [i, j, k]
+            path = [node(*corner)]
+            for axis in order:
+                corner[axis] += 1
+                path.append(node(*corner))
+            tets.append(path)
+    vertices = np.zeros((len(nodes), 3))
+    for (i, j, k), index in nodes.items():
+        vertices[index] = np.asarray(origin) + spacing * (i, j, k)
+    tets = np.asarray(tets, dtype=np.int64)
+    # Positive rest volume (ModelBuilder.add_soft_mesh rejects inverted elements).
+    flip = oracle.orient(*(vertices[tets[:, i]] for i in range(4))) < 0
+    tets[flip, 0], tets[flip, 1] = tets[flip, 1], tets[flip, 0].copy()
+    return vertices, tets
+
+
+def fixture_body(name, offset=(0.0, 0.0, 0.0), rotation=None):
+    with np.load(FIXTURES / name, allow_pickle=False) as data:
+        vertices = data["vertices"].astype(float)
+        tets = data["tet_indices"].reshape(-1, 4).astype(np.int64)
+    if rotation is not None:
+        vertices = vertices @ np.asarray(rotation).T
+    return vertices + np.asarray(offset), tets
+
+
+def rotation(axis, degrees):
+    axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    a = np.radians(degrees)
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    return np.eye(3) + np.sin(a) * k + (1 - np.cos(a)) * k @ k
+
+
+class Scene:
+    """Several bodies in one particle array: tables (solver), oracle bodies and the Model-free tet arrays."""
+
+    def __init__(self, *bodies):
+        positions, tets, owner = [], [], []
+        base = 0
+        for k, (vertices, body_tets) in enumerate(bodies):
+            positions.append(vertices)
+            tets.append(body_tets + base)
+            owner.append(np.full(len(body_tets), k))
+            base += len(vertices)
+        self.positions = np.concatenate(positions)
+        self.tets = np.concatenate(tets)
+        self.element_tet = np.concatenate(owner)
+        self.tables = build_tables(self.positions, self.tets, self.element_tet)
+        self.bodies = [oracle.Body(self.positions, self.tets[self.element_tet == k]) for k in range(len(bodies))]
+
+    def triangle_key(self, index):
+        return tuple(sorted(int(v) for v in self.tables.triangles[index]))
+
+
+def evaluate(
+    device,
+    precision,
+    scene,
+    queries,
+    target,
+    method,
+    *,
+    positions=None,
+    increments=None,
+    candidates=None,
+    tau=TAU,
+    weight=1.0e-6,
+    eps=EPS,
+    stiffness=K,
+    smoothing=0.0,
+    sample_size=2.0e-3,
+    samples=None,
+):
+    """Evaluate sample points against body ``target`` on the device.
+
+    ``queries`` (Q, 3) become the P1Q3 point (2/3, 1/6, 1/6) of a small sample triangle appended to the particles
+    (``samples`` instead gives (particle triangles, barycentrics) of existing particles). ``candidates`` is one
+    triangle list per query (default: every triangle of the target). Returns host arrays and the FP64 sample
+    points rebuilt from the (rounded) inputs.
+    """
+    scalar, vector, numpy_type = DTYPES[precision]
+    x = scene.positions if positions is None else np.asarray(positions, dtype=float)
+    if samples is None:
+        queries = np.atleast_2d(np.asarray(queries, dtype=float))
+        e1, e2 = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+        v0 = queries - sample_size / 6 * (e1 + e2)
+        extra = np.stack([v0, v0 + sample_size * e1, v0 + sample_size * e2], axis=1).reshape(-1, 3)
+        base = len(x)
+        x = np.concatenate([x, extra])
+        triangles = base + np.arange(3 * len(queries)).reshape(-1, 3)
+        beta = np.tile(P1Q3[0], (len(queries), 1))
+    else:
+        triangles, beta = (np.asarray(v) for v in samples)
+    count = len(triangles)
+    du = (
+        np.zeros_like(x)
+        if increments is None
+        else np.concatenate([increments, np.zeros((len(x) - len(increments), 3))])
+    )
+    rounded = x.astype(numpy_type).astype(float), du.astype(numpy_type).astype(float)
+    beta_rounded = beta.astype(numpy_type).astype(float)
+    with wp.ScopedDevice(device):
+        x0 = wp.array(x.astype(numpy_type), dtype=vector)
+        u = wp.array(du.astype(numpy_type), dtype=vector)
+        surface = device_surface(scene.tables, device)
+        start_t, end_t = (int(v) for v in scene.tables.tet_triangle_start[target : target + 2])
+        lists = [
+            np.arange(start_t, end_t) if candidates is None else np.asarray(c) for c in (candidates or [None] * count)
+        ]
+        offsets = np.r_[0, np.cumsum([len(c) for c in lists])].astype(np.int32)
+        flat = np.concatenate(lists).astype(np.int32) if offsets[-1] else np.zeros(1, dtype=np.int32)
+        out = {
+            "status": wp.zeros(count, dtype=int),
+            "d": wp.zeros(count, dtype=scalar),
+            "triangle": wp.zeros(count, dtype=int),
+            "gamma": wp.zeros(count, dtype=vector),
+            "region": wp.zeros(count, dtype=int),
+            "n": wp.zeros(count, dtype=vector),
+            "ambiguous": wp.zeros(count, dtype=int),
+            "energy": wp.zeros(count, dtype=scalar),
+            "load": wp.zeros(count, dtype=scalar),
+            "coefficient": wp.zeros(count, dtype=scalar),
+            "support": wp.zeros((count, SUPPORT_COMPONENTS), dtype=scalar),
+        }
+        wp.launch(
+            _evaluate,
+            dim=count,
+            inputs=[
+                x0,
+                u,
+                surface,
+                wp.array(np.asarray(triangles, dtype=np.int32), dtype=wp.vec3i),
+                wp.array(beta.astype(numpy_type), dtype=vector),
+                wp.array(np.full(count, target, dtype=np.int32), dtype=int),
+                wp.array(flat, dtype=int),
+                wp.array(offsets[:-1], dtype=int),
+                wp.array(offsets[1:], dtype=int),
+                SIGN_METHODS[method],
+                scalar(tau),
+                wp.array(np.broadcast_to(np.asarray(weight, dtype=float), (count,)).astype(numpy_type), dtype=scalar),
+                scalar(eps),
+                scalar(stiffness),
+                scalar(smoothing),
+                *out.values(),
+            ],
+        )
+        result = {key: value.numpy() for key, value in out.items()}
+    current = rounded[0] + rounded[1]
+    result["points"] = np.einsum("si,sij->sj", beta_rounded, current[np.asarray(triangles)])
+    result["positions"] = current
+    result["triangles"] = np.asarray(triangles)
+    result["beta"] = beta_rounded
+    return result
+
+
+def truth(scene, positions, points, target):
+    """FP64 winding-number signed distance (the reference sign) of points to body ``target``."""
+    return oracle.signed_distance(points, positions, scene.bodies[target], "winding_number")
+
+
+def cube_scene():
+    """A 10 mm cube (2 x 2 x 2 cells): convex 90 degree edges and corners, flat internal edges."""
+    return Scene(grid_body((2, 2, 2), 5.0e-3))
+
+
+def l_scene():
+    """An L-shaped prism (cells (0,0), (1,0), (0,1), 5 mm, two layers): a concave edge along z at (5, 5) mm."""
+    return Scene(grid_body((2, 2, 2), 5.0e-3, cells=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1)]))
+
+
+# ---- 1. region continuity and gradient ------------------------------------------------------------------------
+
+
+def _paths():
+    """(name, scene, points) paths that cross face, edge and vertex regions at 0.3 mm, outside and inside."""
+    cube, l_prism = cube_scene(), l_scene()
+    angles = np.radians(np.linspace(-60.0, 150.0, 1401))
+    paths = []
+    for r in (3.0e-4, -3.0e-4):
+        # Around the convex edge x = 10 mm, z = 10 mm at y = 3 mm: face z -> edge -> face x (outside), the
+        # bisector switch of the two faces (inside).
+        arc = np.stack(
+            [1.0e-2 + abs(r) * np.sin(angles), np.full_like(angles, 3.0e-3), 1.0e-2 + abs(r) * np.cos(angles)], 1
+        )
+        if r < 0:
+            # 1 mm deep, across the bisector plane x = z.
+            line = np.linspace(-0.9e-3, 0.9e-3, 1401)
+            arc = np.stack([9.0e-3 + line, np.full_like(line, 3.0e-3), 9.0e-3 - line], 1)
+        paths.append((f"convex_edge_{'out' if r > 0 else 'in'}", cube, arc))
+        # A straight line past the corner (10, 10, 10) mm at offset r: face -> edge -> vertex -> edge -> face.
+        t = np.linspace(-2.0e-3, 2.0e-3, 1601)
+        corner = np.stack([1.0e-2 + t, 1.0e-2 + r * np.ones_like(t), 1.0e-2 + r * np.ones_like(t)], 1)
+        paths.append((f"corner_{'out' if r > 0 else 'in'}", cube, corner))
+        # Across the concave edge x = y = 5 mm at z = 3 mm: bisector switch outside, inside the edge region.
+        line = np.linspace(-1.5e-3, 1.5e-3, 1501)
+        concave = np.stack([5.0e-3 + r + line, 5.0e-3 + r - line, np.full_like(line, 3.0e-3)], 1)
+        paths.append((f"concave_edge_{'out' if r > 0 else 'in'}", l_prism, concave))
+        # Over a flat face crossing internal mesh edges.
+        flat = np.stack([np.linspace(1.0e-3, 9.0e-3, 801), np.full(801, 4.0e-3), np.full(801, 1.0e-2 + r)], 1)
+        paths.append((f"flat_{'out' if r > 0 else 'in'}", cube, flat))
+    return paths
+
+
+def test_regions_are_continuous(test, device):
+    """The signed distance is 1-Lipschitz along paths that cross face, edge and vertex regions (outside and
+    inside, convex and concave), equals the FP64 reference, and n_pseudo . (x - c) would not be."""
+    for name, scene, points in _paths():
+        reference = truth(scene, scene.positions, points, 0)
+        for method in SIGN_METHODS:
+            with test.subTest(path=name, method=method):
+                result = evaluate(device, "fp64", scene, points, 0, method)
+                test.assertTrue((result["status"] == STATUS_VALID).all())
+                np.testing.assert_allclose(result["d"], reference["d"], rtol=0, atol=1e-15)
+                step = np.linalg.norm(np.diff(result["points"], axis=0), axis=1)
+                jump = np.abs(np.diff(result["d"]))
+                test.assertTrue((jump <= step * (1 + 1e-9) + 1e-17).all(), f"max jump/step {np.max(jump / step)}")
+        # The rejected formula d = n_pseudo . (x - c) jumps at the region boundaries of the outside paths.
+        if name in ("convex_edge_out", "corner_out"):
+            pitfall = oracle.formula_pitfall(points, scene.positions, scene.bodies[0])
+            step = np.linalg.norm(np.diff(points, axis=0), axis=1)
+            test.assertGreater(np.max(np.abs(np.diff(pitfall)) / step), 10.0, name)
+
+
+def test_gradient_matches_finite_differences(test, device):
+    """The 18-component gradient of w phi(d - eps) equals central differences of the device energy (FP64) in
+    face, edge and vertex regions, outside (0 < d < eps) and inside (d < 0), with smoothing."""
+    scene = cube_scene()
+    # (point, expected region kind) away from region boundaries.
+    points = np.array(
+        [
+            [3.2e-3, 2.1e-3, 1.0e-2 + 2.0e-4],  # face, outside
+            [3.2e-3, 2.1e-3, 1.0e-2 - 2.0e-4],  # face, inside
+            [1.0e-2 + 1.5e-4, 3.3e-3, 1.0e-2 + 2.0e-4],  # convex edge, outside
+            [1.0e-2 + 1.5e-4, 1.0e-2 + 2.0e-4, 1.0e-2 + 1.0e-4],  # corner, outside
+        ]
+    )
+    expect = ["face", "face", "edge", "vertex"]
+    for method in SIGN_METHODS:
+        base = evaluate(device, "fp64", scene, points, 0, method, smoothing=1.0e-4, weight=2.0e-6)
+        x = base["positions"]
+        for q in range(len(points)):
+            with test.subTest(method=method, point=q):
+                region = int(base["region"][q])
+                kind = "face" if region == REGION_FACE else ("vertex" if region >= REGION_VERTEX0 else "edge")
+                test.assertEqual(kind, expect[q])
+                vertices = np.r_[base["triangles"][q], scene.tables.triangles[base["triangle"][q]]]
+                gradient = -base["load"][q] * base["support"][q].reshape(6, 3)
+                h = 1.0e-9
+                numeric = np.zeros((6, 3))
+                for v, axis in itertools.product(range(6), range(3)):
+                    energies = []
+                    for sign in (1.0, -1.0):
+                        shifted = x.copy()
+                        shifted[vertices[v], axis] += sign * h
+                        moved = evaluate(
+                            device,
+                            "fp64",
+                            scene,
+                            None,
+                            0,
+                            method,
+                            positions=shifted,
+                            smoothing=1.0e-4,
+                            weight=2.0e-6,
+                            samples=(base["triangles"][q : q + 1], base["beta"][q : q + 1]),
+                        )
+                        energies.append(moved["energy"][0])
+                    numeric[v, axis] = (energies[0] - energies[1]) / (2 * h)
+                scale = np.abs(gradient).max()
+                np.testing.assert_allclose(gradient, numeric, rtol=0, atol=1e-6 * scale)
+
+
+# ---- 2. signs at features, deep penetration (R4) --------------------------------------------------------------
+
+
+def _feature_points(scene, features, depths):
+    """Points c + h n at features (c, outward direction n), for every h in depths (positive outside)."""
+    points, inside = [], []
+    for c, direction in features:
+        n = np.asarray(direction, dtype=float) / np.linalg.norm(direction)
+        for h in depths:
+            points.append(np.asarray(c) + h * n)
+            inside.append(h < 0)
+    return np.asarray(points), np.asarray(inside)
+
+
+def test_signs_at_features(test, device):
+    """Every sign method classifies points at convex edges, concave edges, convex corners and saddle vertices,
+    1 um to 1 mm on either side, like the FP64 winding number; the hybrid also when GWN arbitrates."""
+    depths = [s * h for h in (1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3) for s in (1.0, -1.0)]
+    cases = {
+        "convex_edge": (cube_scene(), [((1.0e-2, 3.0e-3, 1.0e-2), (1, 0, 1)), ((0.0, 7.0e-3, 0.0), (-1, 0, -1))]),
+        "convex_corner": (cube_scene(), [((1.0e-2, 1.0e-2, 1.0e-2), (1, 1, 1)), ((0.0, 1.0e-2, 0.0), (-1, 1, -1))]),
+        "concave_edge": (l_scene(), [((5.0e-3, 5.0e-3, 3.0e-3), (1, 1, 0)), ((5.0e-3, 5.0e-3, 7.0e-3), (1, 1, 0))]),
+        # Where the concave edge meets the top face: a saddle vertex.
+        "saddle_vertex": (l_scene(), [((5.0e-3, 5.0e-3, 1.0e-2), (1, 1, 1)), ((5.0e-3, 5.0e-3, 0.0), (1, 1, -1))]),
+    }
+    for name, (scene, features) in cases.items():
+        points, inside = _feature_points(scene, features, depths)
+        reference = truth(scene, scene.positions, points, 0)
+        test.assertTrue(np.array_equal(reference["d"] < 0, inside), name)
+        for method in SIGN_METHODS:
+            with test.subTest(case=name, method=method):
+                result = evaluate(device, "fp64", scene, points, 0, method)
+                np.testing.assert_array_equal(result["d"] < 0, inside)
+                np.testing.assert_allclose(np.abs(result["d"]), np.abs(reference["d"]), rtol=0, atol=1e-15)
+                if method == "hybrid":
+                    # GWN decides wherever the pseudo-normal says inside.
+                    test.assertTrue(result["ambiguous"][inside].all())
+
+
+def test_deep_penetration_is_recorded(test, device):
+    """R4 (record only): a point past the mid-plane of a 2 mm slab is inside for every method, and the nearest
+    face is the far one, so n points through the far side; with only the entry face as candidates the depth is
+    measured from the entry face and n points back out of it."""
+    scene = Scene(grid_body((2, 2, 1), (5.0e-3, 5.0e-3, 2.0e-3)))
+    point = np.array([[3.3e-3, 4.1e-3, 2.0e-3 - 1.5e-3]])  # 1.5 mm below the top face of a 2 mm slab
+    top = [
+        t
+        for t in range(scene.tables.tet_triangle_start[1])
+        if np.allclose(scene.positions[scene.tables.triangles[t], 2], 2.0e-3)
+    ]
+    for method in SIGN_METHODS:
+        with test.subTest(method=method):
+            full = evaluate(device, "fp64", scene, point, 0, method)
+            test.assertAlmostEqual(full["d"][0], -0.5e-3, delta=1e-15)
+            np.testing.assert_allclose(full["n"][0], (0.0, 0.0, -1.0), atol=1e-12)
+            entry = evaluate(device, "fp64", scene, point, 0, method, candidates=[top])
+            test.assertAlmostEqual(entry["d"][0], -1.5e-3, delta=1e-15)
+            np.testing.assert_allclose(entry["n"][0], (0.0, 0.0, 1.0), atol=1e-12)
+
+
+# ---- 3. planar press ------------------------------------------------------------------------------------------
+
+
+def _all_pairs(device, precision, scene, method, *, eps=EPS, positions=None):
+    """Every (sample, other body) pair of the scene, both directions: per pair results with sample ids."""
+    tables = scene.tables
+    x = scene.positions if positions is None else positions
+    results = []
+    for source in range(tables.tet_count):
+        rows = np.flatnonzero(tables.sample_tet == source)
+        triangles = tables.triangles[tables.sample_triangle[rows]]
+        for target in range(tables.tet_count):
+            if target == source:
+                continue
+            r = evaluate(
+                device,
+                precision,
+                scene,
+                None,
+                target,
+                method,
+                positions=x,
+                eps=eps,
+                weight=tables.sample_weight[rows],
+                samples=(triangles, tables.sample_bary[rows]),
+            )
+            r["source"], r["target"], r["rows"] = source, target, rows
+            results.append(r)
+    return results
+
+
+def test_planar_press_load(test, device):
+    """Two aligned 20 x 20 mm plates at gap g < eps: the total normal load of both directions is
+    k (eps - g) A (0.5 per direction), it pushes the plates apart, and side samples carry none."""
+    gap = 2.5e-4
+    lower = grid_body((4, 4, 1), 5.0e-3)
+    upper = grid_body((4, 4, 1), 5.0e-3, origin=(0.0, 0.0, 5.0e-3 + gap))
+    scene = Scene(lower, upper)
+    area = 4.0e-4
+    for precision in DTYPES:
+        for method in SIGN_METHODS:
+            with test.subTest(precision=precision, method=method):
+                results = _all_pairs(device, precision, scene, method)
+                total = sum(float(np.sum(r["load"].astype(float))) for r in results)
+                tolerance = 1e-12 if precision == "fp64" else 2e-5
+                test.assertAlmostEqual(total / (K * (EPS - gap) * area), 1.0, delta=tolerance)
+                for r in results:
+                    loaded = r["load"] > 0
+                    # Only the facing faces carry load; the force on the target is along -n (apart).
+                    up = 1.0 if r["source"] == 0 else -1.0
+                    np.testing.assert_allclose(r["n"][loaded], np.tile((0.0, 0.0, -up), (loaded.sum(), 1)), atol=1e-6)
+                    test.assertEqual(loaded.sum(), 96)
+
+
+# ---- 4. bounded load under translation ------------------------------------------------------------------------
+
+
+def test_translation_changes_load_boundedly(test, device):
+    """A 10 x 10 mm plate pressed at gap g on a 40 mm cube face, translated by half a target triangle (x, y and
+    diagonal, also rotated 30 degrees): the plate-to-cube load is unchanged (every plate sample is over the flat
+    face, so its d is the plane distance g whatever the phase), and the cube-to-plate load changes at most by
+    k eps sum(w) over cube samples whose lateral distance to the plate's footprint boundary is below
+    |shift| + eps + 1 mm (each sample's load is at most k w eps; samples farther inside keep d = g, samples
+    farther outside stay beyond eps)."""
+    gap = 2.0e-4
+    cube = fixture_body("soft_cube_40mm/cube_r1.npz")
+    half = 0.5 * 1.0e-2  # half of the 10 mm target triangle leg
+    for degrees in (0.0, 30.0):
+        plate_vertices, plate_tets = grid_body((2, 2, 1), 5.0e-3, origin=(-5.0e-3, -5.0e-3, 0.0))
+        plate_vertices = plate_vertices @ rotation((0, 0, 1), degrees).T + (1.3e-3, -2.2e-3, 2.0e-2 + gap)
+        for shift in ((half, 0.0, 0.0), (0.0, half, 0.0), (half, half, 0.0)):
+            loads = []
+            for offset in (np.zeros(3), np.asarray(shift)):
+                scene = Scene(cube, (plate_vertices + offset, plate_tets))
+                results = _all_pairs(device, "fp64", scene, "winding_number")
+                loads.append({(r["source"], r["target"]): float(np.sum(r["load"])) for r in results})
+            with test.subTest(degrees=degrees, shift=shift):
+                test.assertAlmostEqual(loads[1][(1, 0)] / loads[0][(1, 0)], 1.0, delta=1e-12)
+                tables = scene.tables
+                rows = np.flatnonzero(tables.sample_tet == 0)
+                points = oracle.Body(scene.positions, scene.tets[scene.element_tet == 0]).samples(scene.positions)
+                top = np.abs(points[:, 2] - 2.0e-2) < 1e-9
+                local = (points[:, :2] - (1.3e-3, -2.2e-3)) @ rotation((0, 0, 1), degrees)[:2, :2]
+                boundary = np.abs(np.max(np.abs(local - np.asarray(shift)[:2] / 2), axis=1) - 5.0e-3)
+                strip = top & (boundary < np.linalg.norm(shift) + EPS + 1.0e-3)
+                bound = K * EPS * tables.sample_weight[rows][strip].sum()
+                test.assertLessEqual(abs(loads[1][(0, 1)] - loads[0][(0, 1)]), bound)
+
+
+# ---- 5. action and reaction -----------------------------------------------------------------------------------
+
+
+def test_action_reaction(test, device):
+    """A tilted cube pressed into another cube's corner region (face, edge and vertex pairs, outside and inside):
+    each pair's 18 force components sum to zero and their torque about any point vanishes, both to rounding
+    (32 u sum |r_k| |F_k|, u the unit roundoff)."""
+    lower = grid_body((2, 2, 2), 5.0e-3)
+    upper_vertices, upper_tets = grid_body((2, 2, 2), 5.0e-3, origin=(-5.0e-3, -5.0e-3, -5.0e-3))
+    upper_vertices = upper_vertices @ rotation((1, -1, 0.3), 40.0).T + (1.1e-2, 1.1e-2, 1.55e-2)
+    scene = Scene(lower, (upper_vertices, upper_tets))
+    origin = np.array([0.3, -0.2, 0.1])
+    for precision in DTYPES:
+        for method in SIGN_METHODS:
+            results = _all_pairs(device, precision, scene, method, eps=2.0e-3)
+            pairs = 0
+            for r in results:
+                for q in np.flatnonzero(r["load"] > 0):
+                    with test.subTest(precision=precision, method=method, pair=(r["source"], q)):
+                        vertices = np.r_[r["triangles"][q], scene.tables.triangles[r["triangle"][q]]]
+                        forces = r["load"][q].astype(float) * r["support"][q].astype(float).reshape(6, 3)
+                        arms = r["positions"][vertices] - origin
+                        scale = np.sum(np.linalg.norm(forces, axis=1))
+                        np.testing.assert_allclose(forces.sum(axis=0), 0.0, atol=32 * UNIT[precision] * scale)
+                        torque = np.cross(arms, forces).sum(axis=0)
+                        bound = (
+                            32 * UNIT[precision] * np.sum(np.linalg.norm(arms, axis=1) * np.linalg.norm(forces, axis=1))
+                        )
+                        test.assertLessEqual(np.linalg.norm(torque), bound)
+                        pairs += 1
+            regions = np.concatenate([r["region"][r["load"] > 0] for r in results])
+            inside = np.concatenate([r["d"][r["load"] > 0] < 0 for r in results])
+            # The configuration exercises face, edge and vertex regions, and samples inside the other body.
+            kinds = {"face" if g == REGION_FACE else ("vertex" if g >= REGION_VERTEX0 else "edge") for g in regions}
+            test.assertEqual(kinds, {"face", "edge", "vertex"})
+            test.assertTrue(inside.any() and (~inside).any())
+            test.assertGreater(pairs, 10)
+
+
+# ---- 6. candidate order ---------------------------------------------------------------------------------------
+
+
+def test_candidate_order_is_irrelevant(test, device):
+    """Shuffled candidate lists give bitwise identical results, including exact ties at a cube corner and edge,
+    where the smallest triangle index among the tied minima is taken."""
+    scene = cube_scene()
+    points = np.array(
+        [
+            [1.0e-2 + 3.0e-4, 1.0e-2 + 3.0e-4, 1.0e-2 + 3.0e-4],  # corner: every triangle at the corner ties
+            [1.0e-2 + 3.0e-4, 4.0e-3, 1.0e-2 + 3.0e-4],  # convex edge: the triangles of both faces tie
+            [2.6e-3, 6.1e-3, 1.0e-2 + 1.0e-4],  # face
+            [2.6e-3, 6.1e-3, 1.0e-2 - 2.0e-3],  # inside
+        ]
+    )
+    start, end = (int(v) for v in scene.tables.tet_triangle_start[:2])
+    rng = np.random.default_rng(7)
+    for precision, (scalar, vector, numpy_type) in DTYPES.items():
+        for method in SIGN_METHODS:
+            reference = evaluate(device, precision, scene, points, 0, method)
+            for trial in range(4):
+                lists = [rng.permutation(np.arange(start, end)) for _ in points]
+                shuffled = evaluate(device, precision, scene, points, 0, method, candidates=lists)
+                with test.subTest(precision=precision, method=method, trial=trial):
+                    for key in ("status", "d", "triangle", "gamma", "region", "n", "energy", "load", "support"):
+                        np.testing.assert_array_equal(shuffled[key], reference[key], key)
+        # Tie rule: the chosen triangle is the smallest index with the minimal squared distance.
+        for q in range(2):
+            with test.subTest(precision=precision, tie=q):
+                single = evaluate(device, precision, scene, points[q : q + 1], 0, "winding_number")
+                x = single["positions"].astype(numpy_type)
+                out = wp.zeros(end - start, dtype=scalar, device=device)
+                wp.launch(
+                    _distance_squared,
+                    dim=end - start,
+                    inputs=[
+                        wp.array(x, dtype=vector, device=device),
+                        wp.zeros(len(x), dtype=vector, device=device),
+                        device_surface(scene.tables, device),
+                        wp.array(single["triangles"].astype(np.int32), dtype=wp.vec3i, device=device),
+                        wp.array(single["beta"].astype(numpy_type), dtype=vector, device=device),
+                        wp.array(np.arange(start, end, dtype=np.int32), dtype=int, device=device),
+                        out,
+                    ],
+                    device=device,
+                )
+                d2 = out.numpy()
+                tied = np.flatnonzero(d2 == d2.min()) + start
+                test.assertGreater(len(tied), 1)
+                test.assertEqual(single["triangle"][0], tied.min())
+
+
+# ---- 7. FP32 against the FP64 reference -----------------------------------------------------------------------
+
+
+def test_fp32_signs_and_rounding(test, device):
+    """cube_r1 at a world offset of (0.3, -0.2, 0.15) m in FP32, anchor-relative inputs: at 1 um and 10 um from
+    faces, convex edges and corners every method has the sign of the FP64 winding number on the same rounded
+    inputs, and |d32 - d64| <= 64 u32 L with L the largest anchor-relative coordinate (rounding of the relative
+    coordinates and of the closest-point arithmetic)."""
+    offset = np.array([0.3, -0.2, 0.15])
+    scene = Scene(fixture_body("soft_cube_40mm/cube_r1.npz", offset))
+    h = 2.0e-2
+    features = [
+        (offset + np.array((3.3e-3, -4.4e-3, h)), (0, 0, 1)),
+        (offset + np.array((h, 1.7e-3, h)), (1, 0, 1)),
+        (offset + np.array((-h, h, -1.3e-3)), (-1, 1, 0)),
+        (offset + np.array((h, h, h)), (1, 1, 1)),
+        (offset + np.array((-h, -h, h)), (-1, -1, 1)),
+    ]
+    points, inside = _feature_points(scene, features, [1.0e-6, -1.0e-6, 1.0e-5, -1.0e-5])
+    for method in SIGN_METHODS:
+        with test.subTest(method=method):
+            result = evaluate(device, "fp32", scene, points, 0, method)
+            reference = truth(scene, result["positions"], result["points"], 0)
+            np.testing.assert_array_equal(reference["d"] < 0, inside)
+            np.testing.assert_array_equal(result["d"] < 0, inside)
+            x = result["positions"]
+            for q in range(len(points)):
+                anchor = x[result["triangles"][q, 0]]
+                used = np.r_[x[result["triangles"][q]], x[scene.tables.triangles[result["triangle"][q]]]] - anchor
+                bound = 64 * UNIT["fp32"] * np.abs(used).max()
+                test.assertLessEqual(abs(float(result["d"][q]) - reference["d"][q]), bound, q)
+
+
+# ---- 8. initial intersections ---------------------------------------------------------------------------------
+
+
+def test_initial_intersections(test, device):
+    """Overlapping bodies are rejected with tet, triangle and depth; a body inside another without crossing
+    triangles is rejected by its samples; touching (d = 0) and pre-compressed (0 <= d < eps) samples are
+    returned separately, matching the FP64 reference."""
+    del device
+    lower = grid_body((2, 2, 2), 5.0e-3)
+    cases = {
+        "overlap": (grid_body((2, 2, 2), 5.0e-3, origin=(3.0e-3, 2.0e-3, 1.0e-2 - 1.2e-3)), True),
+        "nested": (grid_body((1, 1, 1), 2.0e-3, origin=(4.0e-3, 4.0e-3, 4.0e-3)), True),
+        "touching": (grid_body((2, 2, 2), 5.0e-3, origin=(0.0, 0.0, 1.0e-2)), False),
+        "pre_compressed": (grid_body((2, 2, 2), 5.0e-3, origin=(2.5e-3, 1.5e-3, 1.0e-2 + 2.0e-4)), False),
+        "apart": (grid_body((2, 2, 2), 5.0e-3, origin=(0.0, 0.0, 1.0e-2 + 1.0e-3)), False),
+    }
+    for name, (upper, rejected) in cases.items():
+        with test.subTest(case=name):
+            scene = Scene(lower, upper)
+            reference, reference_pre = oracle.initial_intersections(scene.positions, scene.bodies, EPS)
+            found, pre = find_initial_intersections(scene.positions, scene.tables, EPS)
+            test.assertEqual(bool(found), rejected)
+            test.assertEqual(bool(reference), rejected)
+            # Same intersecting triangle pairs and inside samples as the reference (by particle triples).
+            ours = {
+                ("triangles", tuple(sorted(scene.triangle_key(t) for t in item["triangles"])))
+                for item in found
+                if item["kind"] == "triangles"
+            }
+            theirs = {
+                (
+                    "triangles",
+                    tuple(
+                        sorted(
+                            tuple(sorted(scene.bodies[b].triangles[t]))
+                            for b, t in zip(item["tets"], item["triangles"], strict=True)
+                        )
+                    ),
+                )
+                for item in reference
+                if item["kind"] == "triangles"
+            }
+            test.assertEqual(ours, theirs)
+            # Samples by (source tet, target tet, body-local sample index): the tables number samples globally.
+            start = 3 * np.asarray(scene.tables.tet_triangle_start)
+            depth = {
+                (*item["tets"], item["sample"] - start[item["tets"][0]]): item["depth"]
+                for item in found
+                if item["kind"] == "sample"
+            }
+            expected = {
+                (*item["tets"], item["sample"]): item["depth"] for item in reference if item["kind"] == "sample"
+            }
+            test.assertEqual(set(depth), set(expected))
+            for key, value in depth.items():
+                test.assertAlmostEqual(value, expected[key], delta=1e-15)
+            ours_pre = sorted((int(a), int(b), int(s - start[a])) for a, s, b, _d in pre)
+            test.assertEqual(ours_pre, sorted((a, b, s) for a, s, b, _d in reference_pre))
+            if rejected:
+                with test.assertRaises(TetIntersectionError) as raised:
+                    initial_intersections(scene.positions, scene.tables, EPS)
+                message = str(raised.exception)
+                test.assertIn("tet 0", message)
+                test.assertIn("tet 1", message)
+                test.assertIn("triangle", message)
+                test.assertIn("depth", message)
+            else:
+                returned = initial_intersections(scene.positions, scene.tables, EPS)
+                test.assertEqual(len(returned), len(pre))
+                if name in ("touching", "pre_compressed"):
+                    test.assertGreater(len(pre), 0)
+                    test.assertTrue(all(0.0 <= d < EPS for *_rest, d in pre))
+                else:
+                    test.assertEqual(len(pre), 0)
+
+
+# ---- tables ---------------------------------------------------------------------------------------------------
+
+
+def test_tables_from_model(test, device):
+    """Tables from a two-body Model: each tet's boundary equals its Model faces (ids kept), outward winding,
+    P1Q3 samples weighted 0.5 rest_area / 3, closed edge and vertex adjacency; a mismatched tri_indices is
+    rejected."""
+    builder = newton.ModelBuilder()
+    for k, origin in enumerate(((0.0, 0.0, 0.0), (0.05, 0.0, 0.0))):
+        vertices, tets = grid_body((2, 1, 1), 5.0e-3, origin=origin)
+        builder.add_soft_mesh(
+            pos=(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=(0.0, 0.0, 0.0),
+            vertices=[wp.vec3(*v) for v in vertices],
+            indices=tets.ravel().tolist(),
+            density=1000.0,
+            k_mu=1.0e4,
+            k_lambda=1.0e4,
+            k_damp=0.0,
+        )
+        del k
+    model = builder.finalize(device=device)
+    actors = ActorTable.from_model(model)
+    tables = tables_from_model(model, actors)
+    rest = model.particle_q.numpy().astype(float)
+    test.assertEqual(tables.tet_count, 2)
+    tri_indices = model.tri_indices.numpy()
+    for k in range(2):
+        rows = range(tables.tet_triangle_start[k], tables.tet_triangle_start[k + 1])
+        ours = {tuple(sorted(tables.triangles[t])) for t in rows}
+        faces = [f for f, owner in enumerate(actors.face_tet) if owner == k]
+        test.assertEqual(ours, {tuple(sorted(tri_indices[f])) for f in faces})
+        for t in rows:
+            test.assertEqual(tuple(sorted(tri_indices[tables.triangle_face[t]])), tuple(sorted(tables.triangles[t])))
+        body = oracle.Body(rest, model.tet_indices.numpy()[np.asarray(actors.element_tet) == k])
+        tri = rest[tables.triangles[list(rows)]]
+        normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        outside = tri.mean(axis=1) + 1.0e-5 * normal / np.linalg.norm(normal, axis=1, keepdims=True)
+        np.testing.assert_allclose(oracle.winding_number(outside, rest, body), 0.0, atol=1e-9)
+    area = (
+        np.linalg.norm(np.cross(*(rest[tables.triangles[:, i]] - rest[tables.triangles[:, 0]] for i in (1, 2))), axis=1)
+        / 2
+    )
+    np.testing.assert_allclose(tables.sample_weight, np.repeat(0.5 * area / 3, 3), rtol=1e-15)
+    np.testing.assert_allclose(tables.sample_bary, np.tile(P1Q3, (len(area), 1)), rtol=0)
+    for t, edges in enumerate(tables.triangle_edges):
+        for local, edge in enumerate(edges):
+            test.assertIn(t, tables.edge_triangles[edge])
+            pair = {int(tables.triangles[t][local]), int(tables.triangles[t][(local + 1) % 3])}
+            test.assertEqual(pair, set(tables.edge_vertices[edge].tolist()))
+    test.assertTrue((tables.edge_triangles >= 0).all())
+    ring_sizes = np.diff(tables.ring_start)
+    test.assertEqual(ring_sizes.sum(), 3 * len(tables.triangles))
+    with test.assertRaisesRegex(ValueError, "tri_indices"):
+        build_tables(rest, model.tet_indices.numpy(), np.asarray(actors.element_tet), tri_indices=tri_indices[1:])
+
+
+class TestMonolithicContactTetGeometry(unittest.TestCase):
+    pass
+
+
+devices = get_test_devices()
+for _test in (
+    test_regions_are_continuous,
+    test_gradient_matches_finite_differences,
+    test_signs_at_features,
+    test_deep_penetration_is_recorded,
+    test_planar_press_load,
+    test_translation_changes_load_boundedly,
+    test_action_reaction,
+    test_candidate_order_is_irrelevant,
+    test_fp32_signs_and_rounding,
+    test_initial_intersections,
+    test_tables_from_model,
+):
+    add_function_test(TestMonolithicContactTetGeometry, _test.__name__, _test, devices=devices)
+
+
+if __name__ == "__main__":
+    wp.clear_kernel_cache()
+    unittest.main(verbosity=2)
