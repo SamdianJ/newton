@@ -528,9 +528,10 @@ def test_translation_changes_load_boundedly(test, device):
     """A 10 x 10 mm plate pressed at gap g on a 40 mm cube face, translated by half a target triangle (x, y and
     diagonal, also rotated 30 degrees): the plate-to-cube load is unchanged (every plate sample is over the flat
     face, so its d is the plane distance g whatever the phase), and the cube-to-plate load changes at most by
-    k eps sum(w) over cube samples whose lateral distance to the plate's footprint boundary is below
-    |shift| + eps + 1 mm (each sample's load is at most k w eps; samples farther inside keep d = g, samples
-    farther outside stay beyond eps)."""
+    k eps sum(w) over the cube's top samples that are not under the plate footprint in both positions nor at
+    least eps outside it in both (bound source: a sample under the footprint in both positions keeps d = g; a
+    sample at least eps outside it laterally in both has d >= eps, hence no load; every sample's load is at most
+    k w eps since d >= 0)."""
     gap = 2.0e-4
     cube = fixture_body("soft_cube_40mm/cube_r1.npz")
     half = 0.5 * 1.0e-2  # half of the 10 mm target triangle leg
@@ -549,9 +550,16 @@ def test_translation_changes_load_boundedly(test, device):
                 rows = np.flatnonzero(tables.sample_tet == 0)
                 points = oracle.Body(scene.positions, scene.tets[scene.element_tet == 0]).samples(scene.positions)
                 top = np.abs(points[:, 2] - 2.0e-2) < 1e-9
-                local = (points[:, :2] - (1.3e-3, -2.2e-3)) @ rotation((0, 0, 1), degrees)[:2, :2]
-                boundary = np.abs(np.max(np.abs(local - np.asarray(shift)[:2] / 2), axis=1) - 5.0e-3)
-                strip = top & (boundary < np.linalg.norm(shift) + EPS + 1.0e-3)
+                # Chebyshev distance (negative inside) of each sample to the footprint boundary, in the plate
+                # frame, for both plate positions; it never exceeds the Euclidean lateral distance outside.
+                frame = rotation((0, 0, 1), degrees)[:2, :2]
+                chebyshev = [
+                    np.max(np.abs((points[:, :2] - (1.3e-3, -2.2e-3) - offset[:2]) @ frame), axis=1) - 5.0e-3
+                    for offset in (np.zeros(3), np.asarray(shift))
+                ]
+                unchanged = ((chebyshev[0] < 0) & (chebyshev[1] < 0)) | ((chebyshev[0] >= EPS) & (chebyshev[1] >= EPS))
+                strip = top & ~unchanged
+                test.assertGreater(strip.sum(), 0)
                 bound = K * EPS * tables.sample_weight[rows][strip].sum()
                 test.assertLessEqual(abs(loads[1][(0, 1)] - loads[0][(0, 1)]), bound)
 
