@@ -25,6 +25,16 @@ the PR2 comparison; ``surface_sign`` keeps the methods apart so the chosen one c
 - ``hybrid``: the pseudo-normal, with the winding number deciding when the pseudo-normal says
   inside or on the surface, or when |(x - c) . n_hat| < tau |x - c|.
 
+Candidates: |x - c| and the pseudo-normal only see the frozen candidate triangles. When these
+contain the target's nearest feature (every sample within eps + padding of the target at the
+refresh positions, by the box query), every method gives the exact signed distance and d is
+continuous. Otherwise (deeper samples, or trial motion beyond the padding) |x - c| over-estimates
+the distance for every method; ``inside_element`` and ``winding_number`` still read the whole
+target and keep the right sign, while ``pseudo_normal`` and ``hybrid`` (when (x - c) . n_hat >=
+tau |x - c|) can call an inside sample outside. d then jumps by 2 |x - c| wherever the sign
+changes with |x - c| > 0: at the true surface for the whole-target methods, at (x - c) . n_hat = 0
+for the pseudo-normal and at (x - c) . n_hat = tau |x - c| for the hybrid.
+
 The gradient is exact: dd/dx = n and dd/dy_j = -gamma_j n, with gamma the barycentrics of c on
 its triangle (envelope theorem; also in the edge and vertex regions) and n = s e the outward unit
 direction, e = (x - c) / |x - c| (the face normal oriented to x in the face region; the unit
@@ -41,7 +51,8 @@ the exact step increment), so FP32 keeps sub-micrometre gaps.
 Host tables (``build_tables``, FP64 and int) give each tet's outward boundary triangles, edges with
 their two triangles, surface vertices with their triangle rings (angle weights are evaluated on the
 current geometry), the elements of each tet and the sample table. ``initial_intersections`` is the
-host FP64 check of PRD decision 3 and plan K5.
+host FP64 check of PRD decision 3 and plan K5 (all triangles of every other tet; the winding number
+decides inside, a sample exactly on its nearest feature's plane is touching).
 """
 
 from dataclasses import dataclass
@@ -315,55 +326,76 @@ def sample_position(x0: wp.array[Any], u: wp.array[Any], vertices: wp.vec3i, bet
 
 
 @wp.func
-def _ratio(numerator: Any, denominator: Any):
-    if denominator > type(denominator)(0.0):
-        return numerator / denominator
-    return type(denominator)(0.0)
+def _clamped_edge(p: Any, a: Any, b: Any):
+    """Nearest point of p on segment ab, its parameter t in [0, 1] and the squared distance; t = 0 and t = 1
+    return the end points exactly."""
+    zero = type(p[0])(0.0)
+    one = type(p[0])(1.0)
+    e = b - a
+    ee = wp.dot(e, e)
+    t = zero
+    if ee > zero:
+        t = wp.clamp(wp.dot(p - a, e) / ee, zero, one)
+    q = a + t * e
+    if t <= zero:
+        q = a
+    if t >= one:
+        q = b
+    return q, t, wp.dot(p - q, p - q)
+
+
+@wp.func
+def _edge_region(t: Any, edge: int):
+    """Region of a clamped edge parameter: the edge itself, or the vertex it clamps to."""
+    first = REGION_VERTEX0 + edge
+    last = REGION_VERTEX0 + (edge + 1) % 3
+    region = REGION_EDGE01 + edge
+    if t <= type(t)(0.0):
+        region = first
+    if t >= type(t)(1.0):
+        region = last
+    return region
 
 
 @wp.func
 def triangle_closest_point(p: Any, a: Any, b: Any, c: Any):
-    """Nearest point of p on triangle abc, its barycentrics and region (Ericson's region tests).
+    """Nearest point of p on triangle abc, its barycentrics and region.
 
-    Returns ``REGION_DEGENERATE`` (and the vertex a) for a triangle of zero area reached in the face region.
+    The projection on the plane is taken when its barycentrics (from triple products with the normal) lie in
+    the triangle; otherwise the nearest of the three clamped edges (ties keep the first edge; a clamped end point
+    is returned exactly). This stays accurate for slivers in FP32, where Ericson's products of dot products
+    cancel. A triangle with an exactly zero normal returns ``REGION_DEGENERATE`` (callers skip it).
     """
     zero = type(p[0])(0.0)
     one = type(p[0])(1.0)
     ab = b - a
     ac = c - a
-    ap = p - a
-    d1 = wp.dot(ab, ap)
-    d2 = wp.dot(ac, ap)
-    if d1 <= zero and d2 <= zero:
-        return a, type(p)(one, zero, zero), REGION_VERTEX0
-    bp = p - b
-    d3 = wp.dot(ab, bp)
-    d4 = wp.dot(ac, bp)
-    if d3 >= zero and d4 <= d3:
-        return b, type(p)(zero, one, zero), REGION_VERTEX1
-    vc = d1 * d4 - d3 * d2
-    if vc <= zero and d1 >= zero and d3 <= zero:
-        v = _ratio(d1, d1 - d3)
-        return a + v * ab, type(p)(one - v, v, zero), REGION_EDGE01
-    cp = p - c
-    d5 = wp.dot(ab, cp)
-    d6 = wp.dot(ac, cp)
-    if d6 >= zero and d5 <= d6:
-        return c, type(p)(zero, zero, one), REGION_VERTEX2
-    vb = d5 * d2 - d1 * d6
-    if vb <= zero and d2 >= zero and d6 <= zero:
-        w = _ratio(d2, d2 - d6)
-        return a + w * ac, type(p)(one - w, zero, w), REGION_EDGE20
-    va = d3 * d6 - d5 * d4
-    if va <= zero and d4 - d3 >= zero and d5 - d6 >= zero:
-        w = _ratio(d4 - d3, (d4 - d3) + (d5 - d6))
-        return b + w * (c - b), type(p)(zero, one - w, w), REGION_EDGE12
-    total = va + vb + vc
-    if not (total > zero):
+    n = wp.cross(ab, ac)
+    nn = wp.dot(n, n)
+    if not (nn > zero):
         return a, type(p)(one, zero, zero), REGION_DEGENERATE
-    v = vb / total
-    w = vc / total
-    return a + v * ab + w * ac, type(p)(one - v - w, v, w), REGION_FACE
+    ap = p - a
+    v = wp.dot(wp.cross(ap, ac), n) / nn
+    w = wp.dot(wp.cross(ab, ap), n) / nn
+    if v >= zero and w >= zero and v + w <= one:
+        return a + v * ab + w * ac, type(p)(one - v - w, v, w), REGION_FACE
+    q0, t0, e0 = _clamped_edge(p, a, b)
+    q1, t1, e1 = _clamped_edge(p, b, c)
+    q2, t2, e2 = _clamped_edge(p, c, a)
+    point = q0
+    bary = type(p)(one - t0, t0, zero)
+    region = _edge_region(t0, 0)
+    best = e0
+    if e1 < best:
+        point = q1
+        bary = type(p)(zero, one - t1, t1)
+        region = _edge_region(t1, 1)
+        best = e1
+    if e2 < best:
+        point = q2
+        bary = type(p)(t2, zero, one - t2)
+        region = _edge_region(t2, 2)
+    return point, bary, region
 
 
 @wp.func
@@ -379,34 +411,37 @@ def nearest_triangle(
 ):
     """Nearest of the candidate triangles ``candidates[start:end]`` to p (anchor-relative).
 
-    Returns (triangle or -1, squared distance, nearest point, its barycentrics, region). Equal squared distances
-    take the smaller triangle index, so the result does not depend on the candidate order. Triangles of zero
-    area are skipped (their edges belong to neighbouring triangles).
+    Returns (triangle or -1, squared distance, nearest point, its barycentrics, region, finite). Equal squared
+    distances take the smaller triangle index, so the result does not depend on the candidate order. Triangles
+    with a zero normal are skipped (their edges belong to neighbouring triangles). ``finite`` is 0 when p or a
+    vertex of any candidate is not finite, whatever its position in the list.
     """
     best = int(-1)
     best_d2 = type(p[0])(0.0)
     best_point = type(p)(type(p[0])(0.0))
     best_bary = type(p)(type(p[0])(0.0))
     best_region = int(REGION_DEGENERATE)
+    finite = int(1)
     for j in range(start, end):
         t = candidates[j]
         tri = surface.triangles[t]
-        q, bary, region = triangle_closest_point(
-            p,
-            anchor_relative(x0, u, tri[0], anchor),
-            anchor_relative(x0, u, tri[1], anchor),
-            anchor_relative(x0, u, tri[2], anchor),
-        )
-        if region != REGION_DEGENERATE:
-            e = p - q
-            d2 = wp.dot(e, e)
-            if best < 0 or d2 < best_d2 or (d2 == best_d2 and t < best):
-                best = t
-                best_d2 = d2
-                best_point = q
-                best_bary = bary
-                best_region = region
-    return best, best_d2, best_point, best_bary, best_region
+        a = anchor_relative(x0, u, tri[0], anchor)
+        b = anchor_relative(x0, u, tri[1], anchor)
+        c = anchor_relative(x0, u, tri[2], anchor)
+        if not (wp.isfinite(p) and wp.isfinite(a) and wp.isfinite(b) and wp.isfinite(c)):
+            finite = int(0)
+        else:
+            q, bary, region = triangle_closest_point(p, a, b, c)
+            if region != REGION_DEGENERATE:
+                e = p - q
+                d2 = wp.dot(e, e)
+                if best < 0 or d2 < best_d2 or (d2 == best_d2 and t < best):
+                    best = t
+                    best_d2 = d2
+                    best_point = q
+                    best_bary = bary
+                    best_region = region
+    return best, best_d2, best_point, best_bary, best_region, finite
 
 
 @wp.func
@@ -487,8 +522,10 @@ def _orientation(a: Any, b: Any, c: Any, d: Any):
 
 @wp.func
 def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, surface: Surface, tet: int):
-    """1 when p lies in (or on) an element of ``tet``: its four barycentric volumes have the element's sign."""
+    """1 when p lies in (or on) an element of ``tet`` (its four barycentric volumes have the element's sign), 0
+    when it lies in none, -1 when p or an element vertex is not finite."""
     found = int(0)
+    finite = int(1)
     zero = type(p[0])(0.0)
     for m in range(surface.tet_element_start[tet], surface.tet_element_start[tet + 1]):
         e = surface.elements[m]
@@ -497,7 +534,9 @@ def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, sur
         c = anchor_relative(x0, u, e[2], anchor)
         d = anchor_relative(x0, u, e[3], anchor)
         volume = _orientation(a, b, c, d)
-        if volume != zero:
+        if not (wp.isfinite(p) and wp.isfinite(volume)):
+            finite = int(0)
+        elif volume != zero:
             s = wp.sign(volume)
             if (
                 s * _orientation(p, b, c, d) >= zero
@@ -506,7 +545,18 @@ def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, sur
                 and s * _orientation(a, b, c, p) >= zero
             ):
                 found = int(1)
+    if finite == 0:
+        found = int(-1)
     return found
+
+
+@wp.func
+def _winding_sign(w: Any):
+    """-1 inside (w > 0.5), +1 outside, NaN when w is not finite."""
+    s = wp.where(w > type(w)(0.5), type(w)(-1.0), type(w)(1.0))
+    if not wp.isfinite(w):
+        s = type(w)(wp.nan)
+    return s
 
 
 @wp.func
@@ -526,21 +576,29 @@ def surface_sign(
 ):
     """Sign s (+1 outside, -1 inside ``tet``) of a sample at ``distance`` from its nearest ``point``.
 
-    Returns (s, unit pseudo-normal of the nearest feature, 1 when the hybrid's winding number decided).
+    Returns (s, unit pseudo-normal of the nearest feature, 1 when the hybrid's winding number decided). s is NaN
+    when an input the method reads is not finite, so the caller reports NONFINITE instead of a silent sign.
+    Only ``inside_element`` and ``winding_number`` read the whole target; the pseudo-normal reads the nearest
+    feature's triangles, so with incomplete candidates (a, hybrid) can keep s = +1 inside the target.
     """
     one = type(tau)(1.0)
     n_hat = feature_normal(triangle, region, x0, u, anchor, surface)
     along = wp.dot(p - point, n_hat)
     s = wp.where(along >= type(tau)(0.0), one, -one)
+    if not wp.isfinite(along):
+        s = type(tau)(wp.nan)
     decided = int(0)
     if method == SIGN_INSIDE_ELEMENT:
-        s = wp.where(inside_element(p, x0, u, anchor, surface, tet) != 0, -one, one)
+        inside = inside_element(p, x0, u, anchor, surface, tet)
+        s = wp.where(inside > 0, -one, one)
+        if inside < 0:
+            s = type(tau)(wp.nan)
     elif method == SIGN_WINDING_NUMBER:
-        s = wp.where(winding_number(p, x0, u, anchor, surface, tet) > type(tau)(0.5), -one, one)
+        s = _winding_sign(winding_number(p, x0, u, anchor, surface, tet))
     elif method == SIGN_HYBRID:
-        if along <= type(tau)(0.0) or wp.abs(along) < tau * distance:
+        if not (along > type(tau)(0.0) and wp.abs(along) >= tau * distance):
             decided = int(1)
-            s = wp.where(winding_number(p, x0, u, anchor, surface, tet) > type(tau)(0.5), -one, one)
+            s = _winding_sign(winding_number(p, x0, u, anchor, surface, tet))
     return s, n_hat, decided
 
 
@@ -562,10 +620,17 @@ def tet_signed_distance(
 
     Returns (status, d, nearest triangle, gamma, region, n, decided): d = s |p - c|, gamma the barycentrics of
     the nearest point c, n the outward unit gradient dd/dp, ``decided`` 1 when the hybrid used the winding
-    number. Status 2 when no candidate remains, 1 when a value is not finite.
+    number. Status 1 when p, a candidate vertex or a value the sign method reads is not finite; status 2 when no
+    candidate with a nonzero normal remains.
+
+    |p - c| is the distance to the frozen candidates only; it equals the distance to the target when the
+    candidates contain the target's nearest feature (true for every sample within eps + padding of the target
+    at the refresh positions, by the box query), and over-estimates it otherwise.
     """
     zero = type(tau)(0.0)
-    triangle, d2, point, gamma, region = nearest_triangle(p, x0, u, anchor, surface, candidates, start, end)
+    triangle, d2, point, gamma, region, finite = nearest_triangle(p, x0, u, anchor, surface, candidates, start, end)
+    if finite == 0:
+        return STATUS_NONFINITE, zero, int(-1), type(p)(zero), int(REGION_DEGENERATE), type(p)(zero), int(0)
     if triangle < 0:
         return STATUS_NO_CANDIDATE, zero, int(-1), type(p)(zero), int(REGION_DEGENERATE), type(p)(zero), int(0)
     distance = wp.sqrt(d2)
@@ -642,51 +707,44 @@ def _describe(item):
 
 
 def _closest_points(p, a, b, c):
-    """Vectorized FP64 version of ``triangle_closest_point`` (same region tests and order)."""
+    """Vectorized FP64 version of ``triangle_closest_point`` (same projection, clamped edges and tie order)."""
     p, a, b, c = np.broadcast_arrays(*(np.asarray(v, dtype=np.float64) for v in (p, a, b, c)))
 
     def dot(x, y):
         return np.einsum("...i,...i->...", x, y)
 
-    def ratio(n, d):
-        return np.where(d > 0, n / np.where(d > 0, d, 1.0), 0.0)
-
-    ab, ac, ap, bp, cp = b - a, c - a, p - a, p - b, p - c
-    d1, d2, d3, d4, d5, d6 = dot(ab, ap), dot(ac, ap), dot(ab, bp), dot(ac, bp), dot(ab, cp), dot(ac, cp)
-    vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+    ab, ac, ap = b - a, c - a, p - a
+    n = np.cross(ab, ac)
+    nn = dot(n, n)
+    safe = np.where(nn > 0, nn, 1.0)
+    v = dot(np.cross(ap, ac), n) / safe
+    w = dot(np.cross(ab, ap), n) / safe
     shape = p.shape[:-1]
-    point = np.zeros(p.shape)
-    bary = np.zeros(p.shape)
-    region = np.full(shape, int(REGION_DEGENERATE))
-    done = np.zeros(shape, dtype=bool)
-
-    def take(mask, q, weights, code):
-        mask = mask & ~done
-        point[mask] = q[mask]
-        bary[mask] = weights[mask]
-        region[mask] = code
-        done[mask] = True
-
-    zeros = np.zeros(shape)
-    ones = np.ones(shape)
-    take((d1 <= 0) & (d2 <= 0), a, np.stack([ones, zeros, zeros], -1), int(REGION_VERTEX0))
-    take((d3 >= 0) & (d4 <= d3), b, np.stack([zeros, ones, zeros], -1), int(REGION_VERTEX1))
-    v = ratio(d1, d1 - d3)
-    take((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + v[..., None] * ab, np.stack([1 - v, v, zeros], -1), int(REGION_EDGE01))
-    take((d6 >= 0) & (d5 <= d6), c, np.stack([zeros, zeros, ones], -1), int(REGION_VERTEX2))
-    w = ratio(d2, d2 - d6)
-    take((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + w[..., None] * ac, np.stack([1 - w, zeros, w], -1), int(REGION_EDGE20))
-    w = ratio(d4 - d3, (d4 - d3) + (d5 - d6))
-    take(
-        (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0),
-        b + w[..., None] * (c - b),
-        np.stack([zeros, 1 - w, w], -1),
-        int(REGION_EDGE12),
-    )
-    total = va + vb + vc
-    v, w = ratio(vb, total), ratio(vc, total)
-    take(total > 0, a + v[..., None] * ab + w[..., None] * ac, np.stack([1 - v - w, v, w], -1), int(REGION_FACE))
-    point[~done] = a[~done]
+    face = (nn > 0) & (v >= 0) & (w >= 0) & (v + w <= 1)
+    point = a + v[..., None] * ab + w[..., None] * ac
+    bary = np.stack([1 - v - w, v, w], axis=-1)
+    region = np.where(face, int(REGION_FACE), int(REGION_DEGENERATE))
+    best = np.full(shape, np.inf)
+    corners = (a, b, c)
+    for k in range(3):
+        start, end = corners[k], corners[(k + 1) % 3]
+        e = end - start
+        ee = dot(e, e)
+        t = np.where(ee > 0, np.clip(dot(p - start, e) / np.where(ee > 0, ee, 1.0), 0.0, 1.0), 0.0)
+        q = np.where((t <= 0)[..., None], start, np.where((t >= 1)[..., None], end, start + t[..., None] * e))
+        d2 = dot(p - q, p - q)
+        take = (nn > 0) & ~face & (d2 < best)
+        weights = np.zeros(p.shape)
+        weights[..., k] = 1 - t
+        weights[..., (k + 1) % 3] = t
+        code = np.where(
+            t <= 0, int(REGION_VERTEX0) + k, np.where(t >= 1, int(REGION_VERTEX0) + (k + 1) % 3, int(REGION_EDGE01) + k)
+        )
+        point = np.where(take[..., None], q, point)
+        bary = np.where(take[..., None], weights, bary)
+        region = np.where(take, code, region)
+        best = np.where(take, d2, best)
+    point = np.where((nn > 0)[..., None], point, a)
     return point, bary, region
 
 
@@ -726,8 +784,6 @@ def _host_unit(v):
 
 
 def _host_feature_normal(x, tables, triangle, region):
-    tri = tables.triangles[triangle]
-
     def face(t):
         a, b, c = x[tables.triangles[t]]
         return _host_unit(np.cross(b - a, c - a))
@@ -746,7 +802,6 @@ def _host_feature_normal(x, tables, triangle, region):
         lengths = np.linalg.norm(e1) * np.linalg.norm(e2)
         if lengths > 0:
             n += np.arccos(np.clip(np.dot(e1, e2) / lengths, -1.0, 1.0)) * face(t)
-    del tri
     return _host_unit(n)
 
 
@@ -771,8 +826,11 @@ def _host_winding(points, x, tables, tet, chunk=1 << 18):
 
 
 def _host_signed(points, x, tables, tet):
-    """(d, nearest triangle) of points to ``tet`` over all its triangles, FP64. Inside needs both the pseudo-normal
-    ((x - c) . n < 0) and the winding number (w > 0.5); a point exactly on a face plane is touching (d = +|x - c|)."""
+    """(d, nearest triangle) of points to ``tet`` over all its triangles, FP64.
+
+    The winding number decides inside (w > 0.5). A point exactly on the plane of its nearest feature
+    ((x - c) . n == 0 in FP64, e.g. a sample of a face lying on another body's coplanar face) is touching and
+    counts as outside, d = +|x - c|: there the winding number is decided by the sign of a zero."""
     distance, triangle, point, region = _host_nearest(points, x, tables, tet)
     along = np.array(
         [
@@ -780,9 +838,7 @@ def _host_signed(points, x, tables, tet):
             for i in range(len(points))
         ]
     ).reshape(len(points))
-    inside = along < 0
-    if inside.any():
-        inside[inside] = _host_winding(points[inside], x, tables, tet) > 0.5
+    inside = (_host_winding(points, x, tables, tet) > 0.5) & (along != 0)
     return np.where(inside, -distance, distance), triangle
 
 
@@ -813,8 +869,9 @@ def find_initial_intersections(positions, tables: SurfaceTables, eps):
 
     Returns (intersections, pre_compressed). ``intersections`` lists dicts: ``kind`` "triangles" (a strictly
     intersecting boundary triangle pair, depth = the deepest vertex of either triangle inside the other tet, 0
-    when only edges cross) or "sample" (a sample inside another tet, depth = -d). ``pre_compressed`` lists
-    (source tet, sample, target tet, d) with 0 <= d < eps, i.e. -eps <= g < 0.
+    when only edges cross) or "sample" (a sample inside another tet by the winding number over all its
+    triangles, depth = -d). ``pre_compressed`` lists (source tet, sample, target tet, d) with 0 <= d < eps, i.e.
+    -eps <= g < 0. Coplanar overlaps have no strict triangle crossing; their samples catch them.
     """
     x = np.asarray(positions, dtype=np.float64)
     if not (np.isfinite(eps) and eps >= 0):
@@ -871,10 +928,9 @@ def _triangle_items(x, tables, a, b):
         hit = overlap[strict_triangle_intersections(np.repeat(pa[i : i + 1], len(overlap), 0), pb[overlap])]
         for j in hit:
             depth = 0.0
-            for source, target, vertices in ((a, b, pa[i]), (b, a, pb[j])):
+            for target, vertices in ((b, pa[i]), (a, pb[j])):
                 d, _ = _host_signed(vertices, x, tables, target)
                 depth = max(depth, float(np.max(-d, initial=0.0)))
-                del source
             items.append(
                 {
                     "kind": "triangles",

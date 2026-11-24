@@ -14,17 +14,22 @@ import itertools
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import tet_contact_geometry as geometry
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.tet_contact_geometry import (
     P1Q3,
+    REGION_DEGENERATE,
     REGION_FACE,
     REGION_VERTEX0,
     SIGN_METHODS,
+    STATUS_NO_CANDIDATE,
+    STATUS_NONFINITE,
     STATUS_VALID,
     SUPPORT_COMPONENTS,
     Surface,
@@ -39,6 +44,7 @@ from newton._src.solvers.monolithic.tet_contact_geometry import (
     tables_from_model,
     tet_pair_response,
     tet_signed_distance,
+    triangle_closest_point,
 )
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import tet_contact_oracle as oracle
@@ -116,8 +122,45 @@ def _distance_squared(
     """Squared distance of sample 0 to each candidate alone (one candidate per thread)."""
     j = wp.tid()
     p = sample_position(x0, u, sample_vertices[0], beta[0])
-    _t, d2, _c, _b, _r = nearest_triangle(p, x0, u, sample_vertices[0][0], surface, candidates, j, j + 1)
+    _t, d2, _c, _b, _r, _f = nearest_triangle(p, x0, u, sample_vertices[0][0], surface, candidates, j, j + 1)
     out[j] = d2
+
+
+@wp.kernel
+def _closest(
+    p: wp.array[Any],
+    a: wp.array[Any],
+    b: wp.array[Any],
+    c: wp.array[Any],
+    out: wp.array[Any],
+    bary: wp.array[Any],
+    region: wp.array[int],
+):
+    i = wp.tid()
+    q, w, r = triangle_closest_point(p[i], a[i], b[i], c[i])
+    out[i] = q
+    bary[i] = w
+    region[i] = r
+
+
+@wp.kernel
+def _response(
+    d: wp.array[Any],
+    weight: Any,
+    eps: Any,
+    stiffness: Any,
+    smoothing: Any,
+    status: wp.array[int],
+    energy: wp.array[Any],
+    load: wp.array[Any],
+    coefficient: wp.array[Any],
+):
+    i = wp.tid()
+    s, e, f, c = tet_pair_response(d[i], weight, eps, stiffness, smoothing)
+    status[i] = s
+    energy[i] = e
+    load[i] = f
+    coefficient[i] = c
 
 
 # ---- meshes ---------------------------------------------------------------------------------------------------
@@ -360,18 +403,20 @@ def test_regions_are_continuous(test, device):
 
 def test_gradient_matches_finite_differences(test, device):
     """The 18-component gradient of w phi(d - eps) equals central differences of the device energy (FP64) in
-    face, edge and vertex regions, outside (0 < d < eps) and inside (d < 0), with smoothing."""
+    face, edge and vertex regions, outside (0 < d < eps), inside (d < 0) and inside the smoothing band
+    (|eps - d| < smoothing)."""
     scene = cube_scene()
     # (point, expected region kind) away from region boundaries.
     points = np.array(
         [
             [3.2e-3, 2.1e-3, 1.0e-2 + 2.0e-4],  # face, outside
             [3.2e-3, 2.1e-3, 1.0e-2 - 2.0e-4],  # face, inside
+            [4.1e-3, 6.2e-3, 1.0e-2 + 4.5e-4],  # face, |eps - d| = 50 um < smoothing (100 um): the C2 band
             [1.0e-2 + 1.5e-4, 3.3e-3, 1.0e-2 + 2.0e-4],  # convex edge, outside
             [1.0e-2 + 1.5e-4, 1.0e-2 + 2.0e-4, 1.0e-2 + 1.0e-4],  # corner, outside
         ]
     )
-    expect = ["face", "face", "edge", "vertex"]
+    expect = ["face", "face", "face", "edge", "vertex"]
     for method in SIGN_METHODS:
         base = evaluate(device, "fp64", scene, points, 0, method, smoothing=1.0e-4, weight=2.0e-6)
         x = base["positions"]
@@ -535,16 +580,16 @@ def test_translation_changes_load_boundedly(test, device):
     gap = 2.0e-4
     cube = fixture_body("soft_cube_40mm/cube_r1.npz")
     half = 0.5 * 1.0e-2  # half of the 10 mm target triangle leg
-    for degrees in (0.0, 30.0):
+    for method, degrees in itertools.product(SIGN_METHODS, (0.0, 30.0)):
         plate_vertices, plate_tets = grid_body((2, 2, 1), 5.0e-3, origin=(-5.0e-3, -5.0e-3, 0.0))
         plate_vertices = plate_vertices @ rotation((0, 0, 1), degrees).T + (1.3e-3, -2.2e-3, 2.0e-2 + gap)
         for shift in ((half, 0.0, 0.0), (0.0, half, 0.0), (half, half, 0.0)):
             loads = []
             for offset in (np.zeros(3), np.asarray(shift)):
                 scene = Scene(cube, (plate_vertices + offset, plate_tets))
-                results = _all_pairs(device, "fp64", scene, "winding_number")
+                results = _all_pairs(device, "fp64", scene, method)
                 loads.append({(r["source"], r["target"]): float(np.sum(r["load"])) for r in results})
-            with test.subTest(degrees=degrees, shift=shift):
+            with test.subTest(method=method, degrees=degrees, shift=shift):
                 test.assertAlmostEqual(loads[1][(1, 0)] / loads[0][(1, 0)], 1.0, delta=1e-12)
                 tables = scene.tables
                 rows = np.flatnonzero(tables.sample_tet == 0)
@@ -627,7 +672,8 @@ def test_candidate_order_is_irrelevant(test, device):
                 lists = [rng.permutation(np.arange(start, end)) for _ in points]
                 shuffled = evaluate(device, precision, scene, points, 0, method, candidates=lists)
                 with test.subTest(precision=precision, method=method, trial=trial):
-                    for key in ("status", "d", "triangle", "gamma", "region", "n", "energy", "load", "support"):
+                    keys = ("status", "d", "triangle", "gamma", "region", "n", "ambiguous", "energy", "load")
+                    for key in (*keys, "coefficient", "support"):
                         np.testing.assert_array_equal(shuffled[key], reference[key], key)
         # Tie rule: the chosen triangle is the smallest index with the minimal squared distance.
         for q in range(2):
@@ -772,7 +818,7 @@ def test_tables_from_model(test, device):
     P1Q3 samples weighted 0.5 rest_area / 3, closed edge and vertex adjacency; a mismatched tri_indices is
     rejected."""
     builder = newton.ModelBuilder()
-    for k, origin in enumerate(((0.0, 0.0, 0.0), (0.05, 0.0, 0.0))):
+    for origin in ((0.0, 0.0, 0.0), (0.05, 0.0, 0.0)):
         vertices, tets = grid_body((2, 1, 1), 5.0e-3, origin=origin)
         builder.add_soft_mesh(
             pos=(0.0, 0.0, 0.0),
@@ -786,7 +832,6 @@ def test_tables_from_model(test, device):
             k_lambda=1.0e4,
             k_damp=0.0,
         )
-        del k
     model = builder.finalize(device=device)
     actors = ActorTable.from_model(model)
     tables = tables_from_model(model, actors)
@@ -823,6 +868,411 @@ def test_tables_from_model(test, device):
         build_tables(rest, model.tet_indices.numpy(), np.asarray(actors.element_tet), tri_indices=tri_indices[1:])
 
 
+# ---- incomplete candidates (K9 record) ------------------------------------------------------------------------
+
+
+def with_samples(positions, queries, sample_size=2.0e-3):
+    """``positions`` with one small sample triangle per query appended, its P1Q3 point (2/3, 1/6, 1/6) at the
+    query; returns (positions, sample triangles, barycentrics)."""
+    queries = np.atleast_2d(np.asarray(queries, dtype=float))
+    e1, e2 = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    v0 = queries - sample_size / 6 * (e1 + e2)
+    extra = np.stack([v0, v0 + sample_size * e1, v0 + sample_size * e2], axis=1).reshape(-1, 3)
+    base = len(positions)
+    triangles = base + np.arange(3 * len(queries)).reshape(-1, 3)
+    return np.concatenate([positions, extra]), triangles, np.tile(P1Q3[0], (len(queries), 1))
+
+
+def _x5_face_above_corner(scene):
+    """Boundary triangles of the L-prism's x = 5 mm face at y in [5, 10] mm (the y-arm's +x face)."""
+    x = scene.positions[scene.tables.triangles]
+    return [t for t in range(len(x)) if np.allclose(x[t, :, 0], 5.0e-3) and (x[t, :, 1] > 5.0e-3 - 1e-12).all()]
+
+
+def test_incomplete_candidates_are_recorded(test, device):
+    """Record (K9 input, no fix): a sample 0.1 mm inside the L-prism's x-arm at (8.0, 4.9, 3.0) mm with only the
+    triangles of the x = 5 mm face at y in [5, 10] mm as candidates (the arm's y = 5 mm face, its nearest feature, is
+    missing). Every method measures |x - c| to the concave edge point (5, 5, 3) mm, sqrt(3^2 + 0.1^2) mm. The
+    pseudo-normal and the hybrid ((x - c) . n_hat = 0.68 |x - c| >= tau) call the sample outside, d = +3.0017 mm;
+    inside-element and the winding number read the whole target and call it inside, d = -3.0017 mm. With every
+    triangle as a candidate all methods give the true d = -0.1 mm."""
+    scene = l_scene()
+    point = np.array([[8.0e-3, 4.9e-3, 3.0e-3]])
+    candidates = _x5_face_above_corner(scene)
+    test.assertGreater(len(candidates), 1)
+    magnitude = np.hypot(3.0e-3, 1.0e-4)
+    for precision, method in itertools.product(DTYPES, SIGN_METHODS):
+        with test.subTest(precision=precision, method=method):
+            tolerance = 1e-15 if precision == "fp64" else 64 * UNIT["fp32"] * 1.0e-2
+            partial = evaluate(device, precision, scene, point, 0, method, candidates=[candidates])
+            test.assertEqual(partial["status"][0], STATUS_VALID)
+            sign = 1.0 if method in ("pseudo_normal", "hybrid") else -1.0
+            test.assertAlmostEqual(float(partial["d"][0]), sign * magnitude, delta=tolerance)
+            test.assertEqual(partial["ambiguous"][0], 0)
+            full = evaluate(device, precision, scene, point, 0, method)
+            test.assertAlmostEqual(float(full["d"][0]), -1.0e-4, delta=tolerance)
+
+
+def test_sign_switches_with_incomplete_candidates(test, device):
+    """Record (K9 input): with the candidates of ``test_incomplete_candidates_are_recorded``, d jumps by 2 |x - c|
+    wherever a method's sign changes while |x - c| > 0, and the energy w phi(d - eps) jumps with it.
+
+    Path 1, y = 4.9 mm, z = 3 mm, x from 5.02 to 5.6 mm, all inside the x-arm, |x - c| 0.10-0.61 mm: the
+    pseudo-normal switches at (x - c) . n_hat = 0 and the hybrid at (x - c) . n_hat = tau |x - c| (tau = 0.1; every
+    point is checked against the rule, so the tau branch is exercised); inside-element and the winding number stay
+    inside and continuous. Path 2, x = 8 mm, z = 3 mm, y from 4.8 to 5.2 mm, crossing the arm's top face: the
+    whole-target methods switch at the true surface where |x - c| is about 3 mm, so d jumps by about 6 mm, while the
+    pseudo-normal and the hybrid stay outside and continuous (and wrong for y < 5 mm). With every triangle as a
+    candidate both paths are 1-Lipschitz for every method (FP64)."""
+    scene = l_scene()
+    candidates = _x5_face_above_corner(scene)
+    step = 1.0e-6
+    s1 = np.arange(5.02e-3, 5.6e-3, step)
+    s2 = np.arange(4.8e-3, 5.2e-3, step)
+    paths = {
+        "x_arm": np.stack([s1, np.full_like(s1, 4.9e-3), np.full_like(s1, 3.0e-3)], axis=1),
+        "top_face": np.stack([np.full_like(s2, 8.0e-3), s2, np.full_like(s2, 3.0e-3)], axis=1),
+    }
+    body = scene.bodies[0]
+    for name, points in paths.items():
+        lists = [candidates] * len(points)
+        reference = oracle.signed_distance(points, scene.positions, body, "pseudo_normal", candidates=candidates)
+        distance = np.abs(reference["d"])
+        along = np.einsum("ij,ij->i", points - reference["closest"], reference["n_pseudo"])
+        inside = oracle.winding_number(points, scene.positions, body) > 0.5
+        rules = {
+            "pseudo_normal": np.where(along >= 0, 1.0, -1.0),
+            "inside_element": np.where(inside, -1.0, 1.0),
+            "winding_number": np.where(inside, -1.0, 1.0),
+            "hybrid": np.where((along > 0) & (along >= TAU * distance), 1.0, np.where(inside, -1.0, 1.0)),
+        }
+        for method in SIGN_METHODS:
+            with test.subTest(path=name, method=method):
+                partial = evaluate(device, "fp64", scene, points, 0, method, candidates=lists)
+                np.testing.assert_allclose(partial["d"], rules[method] * distance, rtol=0, atol=1e-15)
+                jumps = np.flatnonzero(np.abs(np.diff(partial["d"])) > 3 * step)
+                for j in jumps:
+                    # A sign switch at |x - c| > 0: the jump is 2 |x - c|.
+                    test.assertAlmostEqual(abs(partial["d"][j + 1] - partial["d"][j]), 2 * distance[j], delta=4 * step)
+                expected = {
+                    ("x_arm", "pseudo_normal"): 1,
+                    ("x_arm", "hybrid"): 1,
+                    ("top_face", "inside_element"): 1,
+                    ("top_face", "winding_number"): 1,
+                }.get((name, method), 0)
+                test.assertEqual(len(jumps), expected)
+                if (name, method) == ("x_arm", "hybrid"):
+                    j = jumps[0]
+                    # The hybrid switches where (x - c) . n_hat crosses tau |x - c|, not where it crosses 0.
+                    test.assertLess(along[j] - TAU * distance[j], 0.0)
+                    test.assertGreaterEqual(along[j + 1] - TAU * distance[j + 1], 0.0)
+                    test.assertGreater(along[j], 0.0)
+                complete = evaluate(device, "fp64", scene, points, 0, method)
+                gaps = np.abs(np.diff(complete["d"]))
+                test.assertTrue(
+                    (gaps <= np.linalg.norm(np.diff(complete["points"], axis=0), axis=1) * (1 + 1e-9) + 1e-17).all()
+                )
+
+
+# ---- increments (anchor-relative inputs) ----------------------------------------------------------------------
+
+
+def test_increments_are_exact(test, device):
+    """Positions enter as (x0_i - x0_a) + (u_i - u_a). cube_r1 at a world offset of (0.3, -0.2, 0.15) m, the same
+    current positions split three ways between x0 and u (random per-particle increments up to 1 mm, up to 0.5 mm,
+    none): in FP32 every method has the sign of the FP64 winding number on that split's own rounded inputs, 1 um
+    and 10 um from faces, edges and corners, and |d32 - d64| <= 64 u32 L as in test 7; two splits agree within the
+    sum of their bounds plus twice the largest difference of their rounded current positions (d is 1-Lipschitz in
+    every position). In FP64 the energy gradient with respect to u equals central differences of the device
+    energy."""
+    offset = np.array([0.3, -0.2, 0.15])
+    scene = Scene(fixture_body("soft_cube_40mm/cube_r1.npz", offset))
+    h = 2.0e-2
+    features = [
+        (offset + np.array((3.3e-3, -4.4e-3, h)), (0, 0, 1)),
+        (offset + np.array((h, 1.7e-3, h)), (1, 0, 1)),
+        (offset + np.array((h, h, h)), (1, 1, 1)),
+    ]
+    points, inside = _feature_points(scene, features, [1.0e-6, -1.0e-6, 1.0e-5, -1.0e-5])
+    current, triangles, beta = with_samples(scene.positions, points)
+    rng = np.random.default_rng(13)
+    splits = {"none": np.zeros_like(current)}
+    splits["1mm"] = rng.uniform(-1.0e-3, 1.0e-3, current.shape)
+    splits["0.5mm"] = rng.uniform(-5.0e-4, 5.0e-4, current.shape)
+    for method in SIGN_METHODS:
+        results = {}
+        for name, du in splits.items():
+            with test.subTest(method=method, split=name):
+                r = evaluate(
+                    device,
+                    "fp32",
+                    scene,
+                    None,
+                    0,
+                    method,
+                    positions=current - du,
+                    increments=du,
+                    samples=(triangles, beta),
+                )
+                reference = truth(scene, r["positions"], r["points"], 0)
+                np.testing.assert_array_equal(reference["d"] < 0, inside)
+                np.testing.assert_array_equal(r["d"] < 0, inside)
+                bounds = np.empty(len(points))
+                for q in range(len(points)):
+                    anchor = r["positions"][triangles[q, 0]]
+                    used = np.r_[r["positions"][triangles[q]], r["positions"][scene.tables.triangles[r["triangle"][q]]]]
+                    bounds[q] = 64 * UNIT["fp32"] * np.abs(used - anchor).max()
+                np.testing.assert_array_less(np.abs(r["d"].astype(float) - reference["d"]), bounds)
+                results[name] = (r, bounds)
+        for a, b in itertools.combinations(results, 2):
+            (ra, ba), (rb, bb) = results[a], results[b]
+            moved = np.abs(ra["positions"] - rb["positions"]).max()
+            difference = np.abs(ra["d"].astype(float) - rb["d"].astype(float))
+            np.testing.assert_array_less(difference, ba + bb + 2 * np.sqrt(3) * moved + 1e-18)
+    # FP64 gradient with respect to u, with nonzero increments.
+    base_points = np.array([[1.2e-3, 2.3e-3, 2.0e-2 + 2.0e-4], [2.0e-2 + 1.5e-4, 3.1e-3, 2.0e-2 + 2.0e-4]]) + offset
+    current, triangles, beta = with_samples(scene.positions, base_points)
+    du = rng.uniform(-1.0e-3, 1.0e-3, current.shape)
+    x0 = current - du
+    for method in SIGN_METHODS:
+        base = evaluate(
+            device,
+            "fp64",
+            scene,
+            None,
+            0,
+            method,
+            positions=x0,
+            increments=du,
+            samples=(triangles, beta),
+            smoothing=1.0e-4,
+            weight=2.0e-6,
+        )
+        for q in range(len(base_points)):
+            with test.subTest(method=method, gradient=q):
+                vertices = np.r_[triangles[q], scene.tables.triangles[base["triangle"][q]]]
+                gradient = -base["load"][q] * base["support"][q].reshape(6, 3)
+                numeric = np.zeros((6, 3))
+                for v, axis in itertools.product(range(6), range(3)):
+                    energies = []
+                    for sign in (1.0, -1.0):
+                        moved = du.copy()
+                        moved[vertices[v], axis] += sign * 1.0e-9
+                        r = evaluate(
+                            device,
+                            "fp64",
+                            scene,
+                            None,
+                            0,
+                            method,
+                            positions=x0,
+                            increments=moved,
+                            samples=(triangles[q : q + 1], beta[q : q + 1]),
+                            smoothing=1.0e-4,
+                            weight=2.0e-6,
+                        )
+                        energies.append(r["energy"][0])
+                    numeric[v, axis] = (energies[0] - energies[1]) / 2.0e-9
+                np.testing.assert_allclose(gradient, numeric, rtol=0, atol=1e-6 * np.abs(gradient).max())
+
+
+# ---- response, slivers, degenerate and non-finite inputs ------------------------------------------------------
+
+
+def test_response_matches_penalty(test, device):
+    """tet_pair_response against oracle.penalty for d in the zero branch (d - eps >= smoothing), on both edges and
+    inside the C2 band (|d - eps| < smoothing) and in the deep branch, also for d < 0: energy w phi, load w k P P'
+    and the Gauss-Newton coefficient w phi'' (>= 0); in FP64 the coefficient equals -d(load)/dd by central
+    differences."""
+    eps, smoothing, weight = 5.0e-4, 1.0e-4, 2.0e-6
+    d = np.array([7.0e-4, 6.0e-4, 5.7e-4, 5.0e-4, 4.6e-4, 4.0e-4, 2.0e-4, -3.0e-4])
+    phi, load, curvature = oracle.penalty(d - eps, K, smoothing)
+
+    def run(precision, values):
+        scalar, _vector, numpy_type = DTYPES[precision]
+        out = [wp.zeros(len(values), dtype=t, device=device) for t in (int, scalar, scalar, scalar)]
+        wp.launch(
+            _response,
+            dim=len(values),
+            inputs=[
+                wp.array(values.astype(numpy_type), dtype=scalar, device=device),
+                scalar(weight),
+                scalar(eps),
+                scalar(K),
+                scalar(smoothing),
+                *out,
+            ],
+            device=device,
+        )
+        return [a.numpy() for a in out]
+
+    for precision in DTYPES:
+        with test.subTest(precision=precision):
+            status, energy, force, coefficient = run(precision, d)
+            rtol = 1e-13 if precision == "fp64" else 2e-5
+            test.assertTrue((status == STATUS_VALID).all())
+            for ours, theirs in ((energy, weight * phi), (force, weight * load), (coefficient, weight * curvature)):
+                np.testing.assert_allclose(ours.astype(float), theirs, rtol=rtol, atol=rtol * np.abs(theirs).max())
+            test.assertTrue((coefficient >= 0).all())
+            test.assertEqual(coefficient[0], 0.0)
+    step = 1.0e-10
+    _s, _e, plus, _c = run("fp64", d + step)
+    _s, _e, minus, _c = run("fp64", d - step)
+    _s, _e, _f, coefficient = run("fp64", d)
+    np.testing.assert_allclose(-(plus - minus) / (2 * step), coefficient, rtol=1e-6, atol=1e-6 * coefficient.max())
+
+
+def test_slivers_and_degenerate_triangles(test, device):
+    """Nearest points on caps and needles of aspect 1e3 and 1e4 (5 mm long) match the FP64 oracle: FP32 within
+    8 u32 L (L = 7.5 mm, the coordinate scale), FP64 within 1e-15 m (the oracle's own FP64 error on aspect 1e4
+    caps is 2e-16 m); barycentrics lie in [0, 1], sum to 1 and rebuild the point. A triangle with a zero normal is
+    DEGENERATE, skipped among candidates, and only-degenerate candidates give STATUS_NO_CANDIDATE."""
+    rng = np.random.default_rng(0)
+    length = 5.0e-3
+    for kind, aspect in itertools.product(("cap", "needle"), (1.0e3, 1.0e4)):
+        n = 4000
+        a = np.zeros((n, 3))
+        b = np.tile([length, 0.0, 0.0], (n, 1))
+        c = np.tile([length / 2 if kind == "cap" else length / aspect, length / aspect, 0.0], (n, 1))
+        frame = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        a, b, c = a @ frame.T, b @ frame.T, c @ frame.T
+        p = rng.uniform(-1, 1, (n, 3)) * length * np.array([1.5, 0.05, 0.05]) @ frame.T + 0.5 * (a + b)
+        for precision, (_scalar, vector, numpy_type) in DTYPES.items():
+            with test.subTest(kind=kind, aspect=aspect, precision=precision):
+                arrays = [wp.array(v.astype(numpy_type), dtype=vector, device=device) for v in (p, a, b, c)]
+                out = wp.zeros(n, dtype=vector, device=device)
+                bary = wp.zeros(n, dtype=vector, device=device)
+                region = wp.zeros(n, dtype=int, device=device)
+                wp.launch(_closest, dim=n, inputs=[*arrays, out, bary, region], device=device)
+                pr, ar, br, cr = (v.astype(numpy_type).astype(float) for v in (p, a, b, c))
+                reference = oracle.closest_point(pr, ar, br, cr)[0]
+                q, w = out.numpy().astype(float), bary.numpy().astype(float)
+                error = np.abs(np.linalg.norm(pr - q, axis=1) - np.linalg.norm(pr - reference, axis=1))
+                bound = 8 * UNIT["fp32"] * 7.5e-3 if precision == "fp32" else 1e-15
+                test.assertLessEqual(error.max(), bound)
+                test.assertTrue((region.numpy() >= 0).all())
+                test.assertTrue((w >= 0).all() and (w <= 1).all())
+                np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=8 * UNIT[precision])
+                rebuilt = w[:, :1] * ar + w[:, 1:2] * br + w[:, 2:3] * cr
+                np.testing.assert_allclose(rebuilt, q, rtol=0, atol=8 * UNIT[precision] * 7.5e-3)
+    # A zero-normal triangle in a scene: collapse a top-face triangle by moving one vertex onto another.
+    scene = cube_scene()
+    x = scene.positions.copy()
+    tri = scene.tables.triangles
+    top = [t for t in range(len(tri)) if np.allclose(x[tri[t], 2], 1.0e-2)]
+    collapsed = top[0]
+    x[tri[collapsed][2]] = x[tri[collapsed][0]]
+    other = next(t for t in top if not set(tri[t]) & set(tri[collapsed]))
+    centre = x[tri[other]].mean(axis=0) + np.array([0.0, 0.0, 3.0e-4])
+    for precision, method in itertools.product(DTYPES, SIGN_METHODS):
+        with test.subTest(precision=precision, method=method, degenerate=True):
+            only = evaluate(device, precision, scene, centre, 0, method, positions=x, candidates=[[collapsed]])
+            test.assertEqual(only["status"][0], STATUS_NO_CANDIDATE)
+            both = evaluate(device, precision, scene, centre, 0, method, positions=x, candidates=[[collapsed, other]])
+            test.assertEqual(both["status"][0], STATUS_VALID)
+            test.assertEqual(both["triangle"][0], other)
+    _scalar, vector, _numpy_type = DTYPES["fp64"]
+    flat = [
+        wp.array(np.array([v], dtype=np.float64), dtype=vector, device=device)
+        for v in ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2.0, 2.0, 2.0))
+    ]
+    out, bary, region = (
+        wp.zeros(1, dtype=vector, device=device),
+        wp.zeros(1, dtype=vector, device=device),
+        wp.zeros(1, dtype=int, device=device),
+    )
+    wp.launch(_closest, dim=1, inputs=[*flat, out, bary, region], device=device)
+    test.assertEqual(region.numpy()[0], REGION_DEGENERATE)
+
+
+def test_nonfinite_inputs(test, device):
+    """A NaN or Inf in a candidate triangle's vertex (first or last in the list) or in the sample triangle gives
+    STATUS_NONFINITE for every method, never a silently ignored candidate. A NaN in a target vertex outside the
+    candidates is read by inside-element and the winding number (NONFINITE); the pseudo-normal does not read it,
+    nor does the hybrid when it keeps the pseudo-normal's sign (recorded: VALID)."""
+    scene = cube_scene()
+    x = scene.positions
+    tri = scene.tables.triangles
+    top = [t for t in range(len(tri)) if np.allclose(x[tri[t], 2], 1.0e-2)]
+    query = np.array([[2.6e-3, 6.1e-3, 1.0e-2 + 3.0e-4]])
+    reference = evaluate(device, "fp64", scene, query, 0, "winding_number", candidates=[top])
+    nearest = int(reference["triangle"][0])
+    far = next(t for t in top if not set(tri[t]) & set(tri[nearest]))
+    poisoned_vertex = int(next(v for v in tri[far] if v not in tri[nearest]))
+    bottom_vertex = int(next(v for v in range(len(x)) if np.isclose(x[v, 2], 0.0) and v not in np.unique(tri[top])))
+    for precision, method in itertools.product(DTYPES, SIGN_METHODS):
+        for value in (np.nan, np.inf):
+            with test.subTest(precision=precision, method=method, value=value):
+                bad = x.copy()
+                bad[poisoned_vertex, 0] = value
+                ordered = [far] + [t for t in top if t != far]
+                for order in (ordered, ordered[::-1]):
+                    r = evaluate(device, precision, scene, query, 0, method, positions=bad, candidates=[order])
+                    test.assertEqual(r["status"][0], STATUS_NONFINITE, order[0])
+                current, triangles, beta = with_samples(x, query)
+                current[triangles[0, 1], 2] = value
+                r = evaluate(
+                    device,
+                    precision,
+                    scene,
+                    None,
+                    0,
+                    method,
+                    positions=current,
+                    samples=(triangles, beta),
+                    candidates=[top],
+                )
+                test.assertEqual(r["status"][0], STATUS_NONFINITE)
+                bad = x.copy()
+                bad[bottom_vertex, 1] = value
+                r = evaluate(device, precision, scene, query, 0, method, positions=bad, candidates=[top])
+                expected = STATUS_NONFINITE if method in ("inside_element", "winding_number") else STATUS_VALID
+                test.assertEqual(r["status"][0], expected)
+
+
+# ---- initial check rules --------------------------------------------------------------------------------------
+
+
+def test_initial_check_inside_is_the_winding_number(test, device):
+    """The K5 host check calls a sample inside when the winding number says so, whatever the pseudo-normal says
+    (checked with the host pseudo-normals flipped); a sample exactly on the plane of its nearest feature is
+    touching either way."""
+    del device
+    lower = grid_body((2, 2, 2), 5.0e-3)
+    original = geometry._host_feature_normal
+    with mock.patch.object(geometry, "_host_feature_normal", lambda *args: -original(*args)):
+        nested = Scene(lower, grid_body((1, 1, 1), 2.0e-3, origin=(4.0e-3, 4.0e-3, 4.0e-3)))
+        found, _pre = find_initial_intersections(nested.positions, nested.tables, EPS)
+        inside = [item for item in found if item["kind"] == "sample"]
+        test.assertEqual(len(inside), len(nested.tables.sample_weight) - 3 * int(nested.tables.tet_triangle_start[1]))
+        touching = Scene(lower, grid_body((2, 2, 2), 5.0e-3, origin=(0.0, 0.0, 1.0e-2)))
+        found, pre = find_initial_intersections(touching.positions, touching.tables, EPS)
+        test.assertEqual(found, [])
+        test.assertGreater(len(pre), 0)
+
+
+def test_initial_triangle_depth_is_the_corner_depth(test, device):
+    """A cube corner pushed delta = 0.7 mm into another cube's top face, far from its sides: the strictly
+    intersecting triangle pairs are reported with the analytic depth delta (the corner vertex is the deepest vertex
+    of either triangle inside the other body), like the oracle's pairs."""
+    del device
+    delta = 7.0e-4
+    lower = grid_body((2, 2, 2), 5.0e-3)
+    vertices, tets = grid_body((2, 2, 2), 5.0e-3, origin=(-5.0e-3, -5.0e-3, -5.0e-3))
+    axis = np.cross((-1.0, -1.0, -1.0), (0.0, 0.0, -1.0))
+    angle = np.degrees(np.arccos(1.0 / np.sqrt(3.0)))
+    vertices = vertices @ rotation(axis, angle).T
+    corner = int(np.argmin(vertices[:, 2]))
+    vertices += np.array([5.3e-3, 4.6e-3, 1.0e-2 - delta]) - vertices[corner]
+    scene = Scene(lower, (vertices, tets))
+    found, _pre = find_initial_intersections(scene.positions, scene.tables, EPS)
+    pairs = [item for item in found if item["kind"] == "triangles"]
+    test.assertGreater(len(pairs), 0)
+    test.assertAlmostEqual(max(item["depth"] for item in pairs), delta, delta=1e-15)
+    reference, _ = oracle.initial_intersections(scene.positions, scene.bodies, EPS)
+    test.assertEqual(len(pairs), sum(1 for item in reference if item["kind"] == "triangles"))
+
+
 class TestMonolithicContactTetGeometry(unittest.TestCase):
     pass
 
@@ -840,6 +1290,14 @@ for _test in (
     test_fp32_signs_and_rounding,
     test_initial_intersections,
     test_tables_from_model,
+    test_incomplete_candidates_are_recorded,
+    test_sign_switches_with_incomplete_candidates,
+    test_increments_are_exact,
+    test_response_matches_penalty,
+    test_slivers_and_degenerate_triangles,
+    test_nonfinite_inputs,
+    test_initial_check_inside_is_the_winding_number,
+    test_initial_triangle_depth_is_the_corner_depth,
 ):
     add_function_test(TestMonolithicContactTetGeometry, _test.__name__, _test, devices=devices)
 

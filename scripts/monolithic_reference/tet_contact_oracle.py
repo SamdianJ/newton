@@ -39,10 +39,14 @@ x lies on the surface); the 18 support components are (beta_i n, -gamma_j n). Th
 is the non-negative Gauss-Newton term w phi'' J J^T.
 
 Initial intersections: strict triangle-triangle intersection between different bodies
-(FP64 orientation tests, not exact predicates) or a sample inside another body, i.e.
-the pseudo-normal over all triangles says inside ((x - c) . n < 0) and the winding
-number confirms it (w > 0.5). A sample exactly on a face plane ((x - c) . n == 0) is
-touching, d = +|x - c|; samples with 0 <= d < eps are pre-compressed.
+(FP64 edge-plane crossing points, not exact predicates) or a sample inside another body by
+the winding number (w > 0.5). A sample exactly on the plane of its nearest feature
+((x - c) . n == 0) is touching, d = +|x - c|; samples with 0 <= d < eps are pre-compressed.
+
+Independent of the solver in algorithm: the nearest point (plane projection, else clamped
+edges), the solid angle (Girard's spherical excess), the strict triangle test (crossing point
+and barycentrics). The pseudo-normal, the inside-element test, the penalty and the 18-component
+response follow the same definitions as the solver, implemented separately in NumPy.
 
 This module never imports the solver; the tests compare the Warp functions with it.
 """
@@ -213,19 +217,30 @@ def pseudo_normal(x, body, triangle, region):
     return n / np.linalg.norm(n)
 
 
+def _spherical_angle(u, v, w):
+    """Angle at unit vertex u of the spherical triangle (u, v, w): between the planes (u, v) and (u, w)."""
+    nv, nw = np.cross(u, v), np.cross(u, w)
+    return np.arctan2(np.linalg.norm(np.cross(nv, nw), axis=-1), _dot(nv, nw))
+
+
 def winding_number(points, x, body):
-    """Generalized winding number of each point w.r.t. the body's closed boundary (1 inside, 0 outside)."""
+    """Generalized winding number of each point w.r.t. the body's closed boundary (1 inside, 0 outside).
+
+    Each triangle's solid angle is the spherical excess A + B + C - pi of its projection on the unit sphere
+    (Girard's theorem), signed by the orientation a . (b x c); a different formula from the solver's
+    Van Oosterom-Strackee arctangent.
+    """
     points = np.atleast_2d(np.asarray(points, dtype=float))
     tri = np.asarray(x, dtype=float)[body.triangles]
     result = np.zeros(len(points))
-    step = max(1, (1 << 18) // len(tri))
+    step = max(1, (1 << 17) // len(tri))
     for start in range(0, len(points), step):
         r = tri[None] - points[start : start + step, None, None, :]
-        a, b, c = r[..., 0, :], r[..., 1, :], r[..., 2, :]
-        la, lb, lc = (np.linalg.norm(v, axis=-1) for v in (a, b, c))
-        numerator = _dot(a, np.cross(b, c))
-        denominator = la * lb * lc + _dot(a, b) * lc + _dot(a, c) * lb + _dot(b, c) * la
-        result[start : start + step] = np.sum(2 * np.arctan2(numerator, denominator), axis=1) / (4 * np.pi)
+        unit = r / np.linalg.norm(r, axis=-1, keepdims=True)
+        a, b, c = unit[..., 0, :], unit[..., 1, :], unit[..., 2, :]
+        excess = _spherical_angle(a, b, c) + _spherical_angle(b, c, a) + _spherical_angle(c, a, b) - np.pi
+        solid = np.sign(_dot(r[..., 0, :], np.cross(r[..., 1, :], r[..., 2, :]))) * excess
+        result[start : start + step] = solid.sum(axis=1) / (4 * np.pi)
     return result
 
 
@@ -346,38 +361,21 @@ def pair_response(beta, gamma, n, d, weight, eps, stiffness, smoothing):
     return weight * phi[0], -weight * load[0] * jacobian, weight * curvature[0], jacobian
 
 
-def body_response(x, source, target, eps, stiffness, smoothing, method="winding_number", reach=None):
-    """Total energy and the particle gradient of the source's samples against the target (both directions summed
-    by the caller). ``reach`` limits the samples to d < reach (all when None)."""
-    x = np.asarray(x, dtype=float)
-    points = source.samples(x)
-    result = signed_distance(points, x, target, method)
-    energy, gradient = 0.0, np.zeros_like(x)
-    for s in range(len(points)):
-        if reach is not None and result["d"][s] >= reach:
-            continue
-        e, g, _c, _j = pair_response(
-            source.sample_bary[s],
-            result["gamma"][s],
-            result["n"][s],
-            result["d"][s],
-            source.sample_weight[s],
-            eps,
-            stiffness,
-            smoothing,
-        )
-        energy += e
-        np.add.at(gradient, source.triangles[source.sample_triangle[s]], g[:3])
-        np.add.at(gradient, target.triangles[result["triangle"][s]], g[3:])
-    return energy, gradient
-
-
 def _crosses(p, q, a, b, c):
-    """Segment pq strictly crosses the interior of triangle abc (FP64 orientation tests)."""
-    sp, sq = orient(a, b, c, p), orient(a, b, c, q)
-    s1, s2, s3 = orient(p, q, a, b), orient(p, q, b, c), orient(p, q, c, a)
-    inside = ((s1 > 0) & (s2 > 0) & (s3 > 0)) | ((s1 < 0) & (s2 < 0) & (s3 < 0))
-    return (sp * sq < 0) & inside
+    """Segment pq strictly crosses the interior of triangle abc: its end points lie strictly on both sides of
+    the plane and the crossing point has strictly positive barycentrics (a different construction from the
+    solver's orientation tests)."""
+    n = np.cross(b - a, c - a)
+    sp, sq = _dot(p - a, n), _dot(q - a, n)
+    straddle = sp * sq < 0
+    t = sp / np.where(straddle, sp - sq, 1.0)
+    point = p + t[..., None] * (q - p)
+    nn = _dot(n, n)
+    safe = np.where(nn > 0, nn, 1.0)
+    l0 = _dot(np.cross(b - point, c - point), n) / safe
+    l1 = _dot(np.cross(c - point, a - point), n) / safe
+    l2 = _dot(np.cross(a - point, b - point), n) / safe
+    return straddle & (nn > 0) & (l0 > 0) & (l1 > 0) & (l2 > 0)
 
 
 def strict_tri_tri(t1, t2):
@@ -418,9 +416,8 @@ def initial_intersections(x, bodies, eps):
             points = body_a.samples(x)
             result = signed_distance(points, x, body_b, "pseudo_normal")
             distance = np.abs(result["d"])
-            inside = result["d"] < 0
-            if inside.any():
-                inside[inside] = winding_number(points[inside], x, body_b) > 0.5
+            along = _dot(points - result["closest"], result["n_pseudo"])
+            inside = (winding_number(points, x, body_b) > 0.5) & (along != 0)
             d = np.where(inside, -distance, distance)
             for s in np.flatnonzero(inside):
                 intersections.append({"kind": "sample", "tets": (a, b), "sample": int(s), "depth": float(-d[s])})
