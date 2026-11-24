@@ -291,7 +291,7 @@ numerics.
 With more than one body each has its own convergence group ``tet_<k>_x``: its
 tolerances use only its own reference residual, and its ratios are reported in
 ``Stats.variational["tet_blocks"]`` instead of ``convergence_ratio_x``.
-``Stats.variational["tet_min_det_f"]`` lists the minimum det F of each body,
+``Stats.variational["per_tet_min_det_f"]`` lists the minimum det F of each body,
 and a ``TET_INVERSION`` failure names the bodies below the guard. Tet-shape
 pairs in ``actor_contact_pairs`` are split per body and carry a ``"tet"`` key;
 a single body keeps the records without it. Tet pair records exist only for

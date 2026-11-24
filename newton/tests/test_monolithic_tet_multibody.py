@@ -272,7 +272,7 @@ def test_interleaved_elements(test, device):
     test.assertEqual(stats.status, SolverMonolithic.Status.TET_INVERSION)
     test.assertRegex(stats.failure_reason, r"det F below the guard 0\.2 in tet 1 \(min det F -1")
     test.assertNotIn("tet 0 (", stats.failure_reason)
-    per_tet = stats.variational["tet_min_det_f"]
+    per_tet = stats.variational["per_tet_min_det_f"]
     test.assertAlmostEqual(per_tet[0], 1.0, delta=1e-6)
     test.assertAlmostEqual(per_tet[1], -1.0, delta=1e-6)
 
@@ -473,7 +473,7 @@ def test_inversion_names_the_tet(test, device):
     test.assertEqual(stats.status, SolverMonolithic.Status.TET_INVERSION)
     test.assertRegex(stats.failure_reason, r"det F below the guard 0\.2 in tet 1 \(min det F -1")
     test.assertNotIn("tet 0 (", stats.failure_reason)
-    per_tet = stats.variational["tet_min_det_f"]
+    per_tet = stats.variational["per_tet_min_det_f"]
     test.assertEqual(len(per_tet), 2)
     # Rest poses are float32: det F is 1 (and -1 mirrored) to float32 rounding.
     test.assertAlmostEqual(per_tet[0], 1.0, delta=1e-6)
@@ -510,11 +510,12 @@ def test_inversion_names_the_tet(test, device):
                 failing._evaluate(failing._trial, DT)
             test.assertEqual(raised.exception.status, SolverMonolithic.Status.NONFINITE)
             test.assertEqual(str(raised.exception), f"Invalid tet candidate: [{2 if case == 'nan_force' else 3}]")
-    # A healthy step reports both values and the global minimum.
+    # A healthy step reports both values and the global minimum (an independent per-element check is in
+    # test_monolithic_tooling_inspection.test_several_tets_capture).
     healthy = tet_solver(device)
     state = healthy.create_state(dt=DT)
     healthy.step(state, state, healthy.create_control(), dt=DT)
-    values = healthy.last_stats.variational["tet_min_det_f"]
+    values = healthy.last_stats.variational["per_tet_min_det_f"]
     test.assertEqual(len(values), 2)
     test.assertEqual(min(values), healthy.last_stats.min_det_f)
 

@@ -6,12 +6,15 @@
 import contextlib
 import copy
 import hashlib
+import importlib
 import io
 import itertools
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1318,8 +1321,10 @@ class TestBitwiseTrace(unittest.TestCase):
         )
 
     def test_trace_fails_when_identity_changes(self):
-        """trace recomputes the checkout HEAD and newton/ status, the tool and its HEAD, the inputs and the
-        scene-builder modules at the end and fails on any change; an unchanged trace passes."""
+        """trace recomputes the checkout HEAD and newton/ status, the tool and its HEAD, the inputs, the
+        scene-builder modules and the retained assets at the end and fails on any change; an unchanged trace
+        passes."""
+        from scripts.monolithic_reference import retained_assets  # noqa: PLC0415
 
         def quiet(device, precision, graph):
             from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
@@ -1331,6 +1336,10 @@ class TestBitwiseTrace(unittest.TestCase):
         git = tet_bitwise_trace._git
         with tempfile.TemporaryDirectory() as directory:
             tool, data = Path(directory) / "tool.py", Path(directory) / "input.json"
+            # A patched retained-asset root: its tracked manifest is rewritten during one trace.
+            asset_root = Path(directory) / "asset"
+            (asset_root / "data").mkdir(parents=True)
+            manifest = asset_root / "files.sha256"
             git_state = {"status": "", "head": "a" * 40}
 
             def fake_git(root, *command):
@@ -1349,6 +1358,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "tool_sha256": (lambda: tool.write_text("edited"), None),
                 "input_sha256": (lambda: data.write_text("rewritten"), None),
                 "scene_modules": (lambda: modules.update(value={"m": {"path": "m.py", "sha256": "2"}}), None),
+                "assets": (lambda: manifest.write_text("0" * 64 + "  data/replaced.npz\n"), None),
             }
             for field, (change, expected) in cases.items():
                 with self.subTest(field=field):
@@ -1356,6 +1366,7 @@ class TestBitwiseTrace(unittest.TestCase):
                     modules["value"] = {"m": {"path": "m.py", "sha256": "1"}}
                     tool.write_text("tool")
                     data.write_text("input")
+                    manifest.write_text("1" * 64 + "  data/asset.npz\n")
                     changes = [change]
                     output = Path(directory) / f"{field}.json"
                     # An absolute input name resolves to itself under any root.
@@ -1367,19 +1378,78 @@ class TestBitwiseTrace(unittest.TestCase):
                         mock.patch.object(tet_bitwise_trace, "TOOL", tool),
                         mock.patch.object(tet_bitwise_trace, "scene_modules", lambda *_: dict(modules["value"])),
                         mock.patch.object(tet_bitwise_trace, "step_record", lambda s, x: {"state": "s", "stats": {}}),
+                        mock.patch.object(retained_assets, "ASSET_ROOT", asset_root),
                         contextlib.redirect_stdout(io.StringIO()),
                         contextlib.redirect_stderr(io.StringIO()) as stderr,
                     ):
                         code = tet_bitwise_trace.main(
                             ["trace", "--scenes", "quiet", "--steps", "1", "--devices", "cpu", "--output", str(output)]
                         )
-                    drift = json.loads(output.read_text())["identity_drift"]
+                    report = json.loads(output.read_text())
+                    self.assertEqual(report["identity"]["assets"]["asset_root"], str(asset_root))
+                    drift = report["identity_drift"]
                     self.assertEqual(set(drift), {field} if expected is None else expected)
                     if field is None:
                         self.assertEqual(code, 0, stderr.getvalue())
                     else:
                         self.assertEqual(code, 1)
                         self.assertIn("identity changed during the trace", stderr.getvalue())
+
+    def test_trace_reports_an_identity_it_cannot_recompute(self):
+        """An identity that can no longer be computed at the end of a trace (a builder module deleted before it
+        was ever imported, a scene that lost its module list) is reported as a drift of ``identity``: the report
+        is written and the trace exits non-zero instead of raising."""
+
+        def quiet(device, precision, graph):
+            from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+            solver = SimpleNamespace(last_stats=SolverMonolithic.Stats(SolverMonolithic.Status.SUCCESS, variational={}))
+            state = SimpleNamespace(particle_qd=wp.zeros(0, dtype=wp.vec3, device="cpu"))
+            return solver, state, changes.pop(0) if changes else (lambda: None)
+
+        name = f"_trace_probe_{uuid.uuid4().hex[:12]}"
+        with tempfile.TemporaryDirectory() as directory:
+            # A namespace portion of scripts.monolithic_reference that holds one not-yet-imported module.
+            portion = Path(directory) / "scripts" / "monolithic_reference"
+            portion.mkdir(parents=True)
+            module = portion / f"{name}.py"
+            data = Path(directory) / "input.json"
+            data.write_text("input")
+
+            def delete_module():
+                module.unlink()
+                importlib.invalidate_caches()
+
+            def drop_module_list():
+                del tet_bitwise_trace.SCENE_MODULES["quiet"]
+
+            cases = {"ModuleNotFoundError": delete_module, "KeyError": drop_module_list}
+            for error, change in cases.items():
+                with self.subTest(error=error):
+                    module.write_text("VALUE = 1\n")
+                    importlib.invalidate_caches()
+                    changes = [change]
+                    output = Path(directory) / f"{error}.json"
+                    with (
+                        mock.patch.object(sys, "path", [*sys.path, directory]),
+                        mock.patch.dict(tet_bitwise_trace.SCENES, {"quiet": (quiet, "default")}),
+                        mock.patch.dict(tet_bitwise_trace.SCENE_INPUTS, {"quiet": ((str(data), "checkout"),)}),
+                        mock.patch.dict(tet_bitwise_trace.SCENE_MODULES, {"quiet": (name,)}),
+                        mock.patch.object(tet_bitwise_trace, "step_record", lambda s, x: {"state": "s", "stats": {}}),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    ):
+                        code = tet_bitwise_trace.main(
+                            ["trace", "--scenes", "quiet", "--steps", "1", "--devices", "cpu", "--output", str(output)]
+                        )
+                    self.assertNotIn(f"scripts.monolithic_reference.{name}", sys.modules)
+                    report = json.loads(output.read_text())
+                    # The start identity hashed the module; the end could not.
+                    self.assertEqual(report["identity"]["scene_modules"][name]["path"], str(module.resolve()))
+                    self.assertEqual(set(report["identity_drift"]), {"identity"})
+                    self.assertTrue(report["identity_drift"]["identity"][1].startswith(f"{error}: "))
+                    self.assertEqual(code, 1)
+                    self.assertIn("identity changed during the trace", stderr.getvalue())
 
     def test_floating_windows_are_active_on_cuda(self):
         """CUDA only: both fixed-state windows replay to their start and show their required activity, in every

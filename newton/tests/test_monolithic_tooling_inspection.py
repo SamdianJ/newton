@@ -616,7 +616,20 @@ def test_several_tets_capture(test, device):
     test.assertEqual(schema["schema_version"], 2)
     # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
     centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
-    np.testing.assert_array_equal(arrays["tet_element_tet"], np.where(centers < 0.05, 0, 1))
+    element_tet = np.where(centers < 0.05, 0, 1)
+    np.testing.assert_array_equal(arrays["tet_element_tet"], element_tet)
+    # min det F checked independently of the solver's per-tet slots: the capture's per-element det F (its own
+    # kernel on the published step) grouped by the rest-position element -> tet map. The capture field
+    # tet_min_det_f is the global scalar; the per-tet tuple is Stats.variational["per_tet_min_det_f"].
+    stats = run.last_stats
+    per_tet = stats.variational["per_tet_min_det_f"]
+    test.assertNotIn("tet_min_det_f", stats.variational)
+    test.assertEqual(len(per_tet), 2)
+    for k in (0, 1):
+        test.assertEqual(per_tet[k], float(arrays["tet_det_f"][element_tet == k].min()), f"tet {k}")
+    test.assertEqual(stats.min_det_f, float(arrays["tet_det_f"].min()))
+    test.assertEqual(arrays["tet_min_det_f"].shape, (1,))
+    test.assertEqual(arrays["tet_min_det_f"].item(), stats.min_det_f)
     pairs = run.last_stats.variational["actor_contact_pairs"]
     expected = [p["tet"] if p["source"] == -1 else -1 for p in pairs]
     test.assertEqual(sorted(t for t in expected if t >= 0), [0, 1])

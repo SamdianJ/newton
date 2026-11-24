@@ -603,7 +603,7 @@ class _MonolithicProblem:
             # minimum (the tet evaluation does not write min_det_f then).
             values = per_tet.numpy()
             solver._metrics["min_det_f"] = float(values.min())
-            solver._variational["tet_min_det_f"] = tuple(float(value) for value in values)
+            solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in values)
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute

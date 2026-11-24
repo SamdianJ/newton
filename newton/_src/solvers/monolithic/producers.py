@@ -570,7 +570,7 @@ class TetProducer(_Producer):
                 if code != [1]:
                     return f"Invalid tet candidate: {code}"
                 values = tuple(float(value) for value in solver._tet.tet_min_det_f.numpy())
-                solver._variational["tet_min_det_f"] = values
+                solver._variational["per_tet_min_det_f"] = values
                 below = [f"tet {k} (min det F {value:.6g})" for k, value in enumerate(values) if value < solver._guard]
                 return (
                     f"Invalid tet candidate: {code}; det F below the guard {solver._guard:g} in "

@@ -70,9 +70,10 @@ with ``--allow-module-diff`` (an acknowledged builder change, kept in the compar
 output). The retained asset root and the sha256 of its tracked manifest are recorded,
 and ``compare`` requires equal manifests. ``compare`` also fails when either traced
 checkout's ``newton/`` status is not empty (unknown counts as dirty), and ``trace``
-recomputes the checkout HEAD and ``newton/`` status, the tool and its HEAD, the inputs
-and the scene-builder modules after tracing and exits non-zero on any change
-(``identity_drift``). ``compare`` fails when either report lacks ``identity_drift`` or
+recomputes the checkout HEAD and ``newton/`` status, the tool and its HEAD, the inputs,
+the scene-builder modules and the retained assets (root, resolved data link, manifest
+sha256) after tracing and exits non-zero on any change (``identity_drift``); an identity
+that can no longer be computed at the end (a deleted input or module) is a drift too. ``compare`` fails when either report lacks ``identity_drift`` or
 was written by a tool other than the one comparing (``tool_sha256``). The comparison
 output records ``passed`` and ``unacknowledged_module_diffs``.
 
@@ -803,9 +804,10 @@ def modules_differ(a, b):
 
 
 # Identity fields that must not change while a trace runs: the traced checkout's HEAD and newton/ status, the
-# tool (content and its checkout's HEAD), the inputs and the scene-builder modules. ``trace`` recomputes them at
-# the end and fails on any change, so a commit made in the traced worktree during a trace (clean before and after)
-# is caught by the HEAD.
+# tool (content and its checkout's HEAD), the inputs, the scene-builder modules and the retained assets (root,
+# resolved data link and manifest sha256). ``trace`` recomputes them at the end and fails on any change, so a
+# commit made in the traced worktree during a trace (clean before and after) is caught by the HEAD, and a
+# replaced asset manifest or data link by ``assets``.
 STABLE_IDENTITY = (
     "checkout_head",
     "checkout_newton_status",
@@ -813,15 +815,17 @@ STABLE_IDENTITY = (
     "tool_head",
     "input_sha256",
     "scene_modules",
+    "assets",
 )
 
 
 def identity_drift(initial, scenes, devices):
     """Fields of ``STABLE_IDENTITY`` whose value at the end of a trace differs from ``initial``: {field: (before,
-    after)}. An identity that can no longer be computed (e.g. a deleted input) is a drift of ``identity``."""
+    after)}. An identity that can no longer be computed (a deleted input, a builder module that is no longer
+    importable, a scene without its module list) is a drift of ``identity``, so the report is still written."""
     try:
         now = identity(None, scenes, devices)
-    except (OSError, ValueError, RuntimeError) as failure:
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as failure:
         return {"identity": (None, f"{type(failure).__name__}: {failure}")}
     if now["checkout"] != initial.get("checkout"):
         return {"checkout": (initial.get("checkout"), now["checkout"])}
