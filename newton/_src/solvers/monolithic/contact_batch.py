@@ -206,7 +206,9 @@ def _contact_pool_failure(flags: wp.array[int], records: Any):
     if records.flags[0] != 0:
         status = wp.where((records.flags[0] & 4) != 0, 1, 2)
         wp.atomic_max(flags, 0, status)
-        wp.atomic_min(flags, 1, -1)
+        # Keep the identity a chunk or the step start reported (one thread); -1 marks a failure without one.
+        if flags[1] == 2147483647:
+            flags[1] = -1
 
 
 @wp.kernel

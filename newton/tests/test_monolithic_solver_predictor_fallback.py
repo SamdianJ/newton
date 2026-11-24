@@ -161,6 +161,7 @@ def test_impact_predictor_restarts_from_step_start(test, device):
             record = stats.variational["predictor_fallback"]
             test.assertEqual(record["trigger"], "contact_geometry")
             test.assertTrue(record["reason"].startswith("Invalid contact geometry: [2, "), record["reason"])
+            test.assertNotIn("-1", record["reason"])
             test.assertGreater(stats.nonlinear_iterations, 0)
             test.assertGreater(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
             assert_zero_step_rates(

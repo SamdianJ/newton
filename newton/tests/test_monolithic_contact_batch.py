@@ -11,6 +11,7 @@ import warp as wp
 
 from newton._src.geometry import GeoType
 from newton._src.geometry.sdf_texture import TextureSDFData, create_sparse_sdf_textures
+from newton._src.solvers.monolithic.contact import ContactStatus
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.solvers.experimental.monolithic import build_smooth_sdf
 from newton.tests.test_monolithic_contact_actor_pairs import native_inputs, perturb, physical
@@ -18,6 +19,7 @@ from newton.tests.test_monolithic_contact_components import batch_matrix, contac
 from newton.tests.test_monolithic_contact_mesh import synthetic
 from newton.tests.test_monolithic_contact_precision import native_inputs as precision_inputs
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
+from newton.tests.test_monolithic_solver_predictor_fallback import DT, PRECISIONS, first_contact_step, impact_solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.actor_contact_oracle import fixture_terms
 from scripts.monolithic_reference.contact_oracle import evaluate
@@ -345,6 +347,47 @@ def test_batch_graph_submission(test, device):
             test.assertEqual(int(batch.flags.numpy()[0]), 0)
 
 
+def test_batch_failure_identity(test, device):
+    """A rejected sample keeps its identity in the batch flags; -1 marks only a failure without one.
+
+    The fast tet impact of the predictor-fallback tests evaluates its inertial prediction, where the
+    ``guard`` policy rejects penetrating side-face samples whose outward normal points up (P9e-GND-01).
+    """
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            model, run = impact_solver(device, precision)
+            state, control, _ = first_contact_step(test, model, run)
+            batch = run._contact._batch
+            evaluate, calls = batch.evaluate, []
+
+            def observe(x, *args, evaluate=evaluate, calls=calls, batch=batch, **kwargs):
+                evaluate(x, *args, **kwargs)
+                calls.append((x.numpy().astype(np.float64), batch.flags.numpy().tolist()))
+
+            with patch.object(batch, "evaluate", side_effect=observe):
+                run.step(state, state, control, dt=DT)
+            x, flags = calls[0]
+            test.assertEqual(flags[0], int(ContactStatus.INVALID_GEOMETRY))
+            key = flags[1]
+            test.assertGreaterEqual(key, 0, f"the failure names no sample: {flags}")
+            samples, c = batch.all_samples, batch.contact
+            test.assertLess(key, samples.faces.shape[0])
+            # The named sample fails the guard: below the plane, with an outward normal pointing up.
+            vertices = x[c.triangles.numpy()[int(samples.faces.numpy()[key])]]
+            weights = np.full(3, 1.0 / 6.0)
+            weights[int(samples.slots.numpy()[key]) % 3] = 2.0 / 3.0
+            normal = np.cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
+            if np.dot(normal, vertices.mean(axis=0) - x.mean(axis=0)) < 0.0:
+                normal = -normal
+            gap = (
+                (weights @ vertices)[2]
+                - float(c.parameters[4])
+                - float(c.margins.numpy()[samples.targets.numpy()[key]])
+            )
+            test.assertLess(gap, 0.0)
+            test.assertGreater(normal[2], 0.0)
+
+
 class TestContactBatch(unittest.TestCase):
     pass
 
@@ -361,6 +404,7 @@ for _device in get_test_devices():
         test_batch_mesh,
         test_batch_storage_contract,
         test_batch_storage_rebinding,
+        test_batch_failure_identity,
     ):
         add_function_test(TestContactBatch, _test.__name__, _test, devices=[_device])
 
