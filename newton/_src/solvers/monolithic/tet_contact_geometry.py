@@ -414,7 +414,7 @@ def nearest_triangle(
     Returns (triangle or -1, squared distance, nearest point, its barycentrics, region, finite). Equal squared
     distances take the smaller triangle index, so the result does not depend on the candidate order. Triangles
     with a zero normal are skipped (their edges belong to neighbouring triangles). ``finite`` is 0 when p or a
-    vertex of any candidate is not finite, whatever its position in the list.
+    vertex of any candidate is not finite, whatever its position in the list (also for an empty list).
     """
     best = int(-1)
     best_d2 = type(p[0])(0.0)
@@ -422,6 +422,8 @@ def nearest_triangle(
     best_bary = type(p)(type(p[0])(0.0))
     best_region = int(REGION_DEGENERATE)
     finite = int(1)
+    if not wp.isfinite(p):
+        finite = int(0)
     for j in range(start, end):
         t = candidates[j]
         tri = surface.triangles[t]
@@ -463,17 +465,21 @@ def _normalized(n: Any):
 
 @wp.func
 def _triangle_normal(x0: wp.array[Any], u: wp.array[Any], anchor: int, surface: Surface, t: int):
+    """Unit normal of triangle t; NaN when one of its vertices is not finite."""
     tri = surface.triangles[t]
-    return _unit_normal(
-        anchor_relative(x0, u, tri[0], anchor),
-        anchor_relative(x0, u, tri[1], anchor),
-        anchor_relative(x0, u, tri[2], anchor),
-    )
+    a = anchor_relative(x0, u, tri[0], anchor)
+    b = anchor_relative(x0, u, tri[1], anchor)
+    c = anchor_relative(x0, u, tri[2], anchor)
+    n = _unit_normal(a, b, c)
+    if not (wp.isfinite(a) and wp.isfinite(b) and wp.isfinite(c)):
+        n = n * type(n[0])(wp.nan)
+    return n
 
 
 @wp.func
 def feature_normal(triangle: int, region: int, x0: wp.array[Any], u: wp.array[Any], anchor: int, surface: Surface):
-    """Unit angle-weighted pseudo-normal of the feature of ``triangle`` named by ``region`` (current geometry)."""
+    """Unit angle-weighted pseudo-normal of the feature of ``triangle`` named by ``region`` (current geometry);
+    NaN when a vertex it reads is not finite."""
     if region == REGION_FACE or region == REGION_DEGENERATE:
         return _triangle_normal(x0, u, anchor, surface, triangle)
     if region <= REGION_EDGE20:
@@ -490,6 +496,8 @@ def feature_normal(triangle: int, region: int, x0: wp.array[Any], u: wp.array[An
         corner = anchor_relative(x0, u, tri[k], anchor)
         e1 = anchor_relative(x0, u, tri[(k + 1) % 3], anchor) - corner
         e2 = anchor_relative(x0, u, tri[(k + 2) % 3], anchor) - corner
+        if not (wp.isfinite(corner) and wp.isfinite(e1) and wp.isfinite(e2)):
+            n = n * type(n[0])(wp.nan)
         lengths = wp.length(e1) * wp.length(e2)
         if lengths > type(lengths)(0.0):
             cosine = wp.clamp(wp.dot(e1, e2) / lengths, type(lengths)(-1.0), type(lengths)(1.0))
@@ -499,20 +507,33 @@ def feature_normal(triangle: int, region: int, x0: wp.array[Any], u: wp.array[An
 
 @wp.func
 def winding_number(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, surface: Surface, tet: int):
-    """Generalized winding number of the closed boundary of ``tet`` at p (brute force over its triangles)."""
+    """Generalized winding number of the closed boundary of ``tet`` at p (brute force over its triangles).
+
+    NaN when p or any vertex it reads is not finite: an infinite vertex can otherwise leave every arctangent finite
+    (e.g. atan2(inf, inf)) and give a finite, wrong winding number.
+    """
     total = type(p[0])(0.0)
+    finite = int(1)
+    if not wp.isfinite(p):
+        finite = int(0)
     for t in range(surface.tet_triangle_start[tet], surface.tet_triangle_start[tet + 1]):
         tri = surface.triangles[t]
         a = anchor_relative(x0, u, tri[0], anchor) - p
         b = anchor_relative(x0, u, tri[1], anchor) - p
         c = anchor_relative(x0, u, tri[2], anchor) - p
-        la = wp.length(a)
-        lb = wp.length(b)
-        lc = wp.length(c)
-        numerator = wp.dot(a, wp.cross(b, c))
-        denominator = la * lb * lc + wp.dot(a, b) * lc + wp.dot(a, c) * lb + wp.dot(b, c) * la
-        total += wp.atan2(numerator, denominator)
-    return total / (type(p[0])(2.0) * type(p[0])(wp.pi))
+        if not (wp.isfinite(a) and wp.isfinite(b) and wp.isfinite(c)):
+            finite = int(0)
+        else:
+            la = wp.length(a)
+            lb = wp.length(b)
+            lc = wp.length(c)
+            numerator = wp.dot(a, wp.cross(b, c))
+            denominator = la * lb * lc + wp.dot(a, b) * lc + wp.dot(a, c) * lb + wp.dot(b, c) * la
+            total += wp.atan2(numerator, denominator)
+    w = total / (type(p[0])(2.0) * type(p[0])(wp.pi))
+    if finite == 0:
+        w = type(w)(wp.nan)
+    return w
 
 
 @wp.func

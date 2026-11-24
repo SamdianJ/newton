@@ -30,22 +30,22 @@ The magnitude is ``|x - c|`` in every method (``s * |x - c|``); writing the edge
 vertex regions as ``n_pseudo . (x - c)`` instead makes d jump at region boundaries
 (``formula_pitfall`` reproduces that for the probes).
 
-The nearest point is computed by a different algorithm than the solver's region tests:
-the projection on the triangle's plane when it falls inside the triangle, otherwise the
-nearest of the three clamped edges. Ties between triangles take the smaller triangle
-index. The gradient is exact: dd/dx = n, dd/dy_j = -gamma_j n with gamma the barycentrics
-of c and n the unit outward direction s (x - c) / |x - c| (the unit pseudo-normal when
-x lies on the surface); the 18 support components are (beta_i n, -gamma_j n). The tangent
-is the non-negative Gauss-Newton term w phi'' J J^T.
+The nearest point uses Ericson's region tests, a different algorithm from the solver's.
+Ties between triangles take the smaller triangle index. The gradient is exact: dd/dx = n,
+dd/dy_j = -gamma_j n with gamma the barycentrics of c and n the unit outward direction
+s (x - c) / |x - c| (the unit pseudo-normal when x lies on the surface); the 18 support
+components are (beta_i n, -gamma_j n). The tangent is the non-negative Gauss-Newton term
+w phi'' J J^T.
 
 Initial intersections: strict triangle-triangle intersection between different bodies
 (FP64 edge-plane crossing points, not exact predicates) or a sample inside another body by
 the winding number (w > 0.5). A sample exactly on the plane of its nearest feature
 ((x - c) . n == 0) is touching, d = +|x - c|; samples with 0 <= d < eps are pre-compressed.
 
-Independent of the solver in algorithm: the nearest point (plane projection, else clamped
-edges), the solid angle (Girard's spherical excess), the strict triangle test (crossing point
-and barycentrics). The pseudo-normal, the inside-element test, the penalty and the 18-component
+Independent of the solver in algorithm: the nearest point (Ericson's Voronoi-region tests in
+FP64; the solver projects on the plane and clamps edges), the solid angle (Girard's spherical
+excess; a query point on a surface vertex raises), the strict triangle test (crossing point and
+barycentrics). The pseudo-normal, the inside-element test, the penalty and the 18-component
 response follow the same definitions as the solver, implemented separately in NumPy.
 
 This module never imports the solver; the tests compare the Warp functions with it.
@@ -120,44 +120,44 @@ class Body:
         return float(np.linalg.norm(e[:, 1] - e[:, 0], axis=1).mean())
 
 
-def segment_closest(p, a, b):
-    """Nearest point of p on segment ab and its parameter t in [0, 1]."""
-    e = b - a
-    length2 = _dot(e, e)
-    t = np.clip(_dot(p - a, e) / np.where(length2 > 0, length2, 1.0), 0.0, 1.0)
-    t = np.where(length2 > 0, t, 0.0)
-    return a + t[..., None] * e, t
-
-
 def closest_point(p, a, b, c):
-    """Nearest point of p on triangle abc: (point, barycentrics, region). Plane projection, else nearest edge."""
+    """Nearest point of p on triangle abc: (point, barycentrics, region), by Ericson's Voronoi-region tests
+    (Real-Time Collision Detection, 5.1.5) in FP64. The solver uses a different construction (plane projection
+    with triple-product barycentrics, else the nearest clamped edge)."""
     p, a, b, c = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in (p, a, b, c)))
-    n = np.cross(b - a, c - a)
-    n2 = _dot(n, n)
-    safe = np.where(n2 > 0, n2, 1.0)
-    q = p - (_dot(p - a, n) / safe)[..., None] * n
-    l0 = _dot(np.cross(b - q, c - q), n) / safe
-    l1 = _dot(np.cross(c - q, a - q), n) / safe
-    l2 = 1.0 - l0 - l1
-    inside = (n2 > 0) & (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
-    best_point = q
-    best_bary = np.stack([l0, l1, l2], axis=-1)
-    region = np.full(p.shape[:-1], FACE)
-    best = np.where(inside, _dot(p - q, p - q), np.inf)
-    corners = (a, b, c)
-    for k, (i, j) in enumerate(((0, 1), (1, 2), (2, 0))):
-        point, t = segment_closest(p, corners[i], corners[j])
-        dist = _dot(p - point, p - point)
-        take = ~inside & (dist < best)
-        bary = np.zeros((*p.shape[:-1], 3))
-        bary[..., i] = 1 - t
-        bary[..., j] = t
-        code = np.where(t <= 0, VERTEX0 + i, np.where(t >= 1, VERTEX0 + j, EDGE01 + k))
-        best_point = np.where(take[..., None], point, best_point)
-        best_bary = np.where(take[..., None], bary, best_bary)
-        region = np.where(take, code, region)
-        best = np.where(take, dist, best)
-    return best_point, best_bary, region
+
+    def ratio(n, d):
+        return np.where(d != 0, n / np.where(d != 0, d, 1.0), 0.0)
+
+    ab, ac, ap, bp, cp = b - a, c - a, p - a, p - b, p - c
+    d1, d2, d3, d4, d5, d6 = _dot(ab, ap), _dot(ac, ap), _dot(ab, bp), _dot(ac, bp), _dot(ab, cp), _dot(ac, cp)
+    vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+    shape = p.shape[:-1]
+    point, bary = np.zeros(p.shape), np.zeros(p.shape)
+    region = np.full(shape, FACE)
+    done = np.zeros(shape, dtype=bool)
+    zeros, ones = np.zeros(shape), np.ones(shape)
+
+    def take(mask, q, weights, code):
+        mask = mask & ~done
+        point[mask], bary[mask], region[mask] = q[mask], weights[mask], code
+        done[mask] = True
+
+    take((d1 <= 0) & (d2 <= 0), a, np.stack([ones, zeros, zeros], -1), VERTEX0)
+    take((d3 >= 0) & (d4 <= d3), b, np.stack([zeros, ones, zeros], -1), VERTEX1)
+    v = ratio(d1, d1 - d3)
+    take((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + v[..., None] * ab, np.stack([1 - v, v, zeros], -1), EDGE01)
+    take((d6 >= 0) & (d5 <= d6), c, np.stack([zeros, zeros, ones], -1), VERTEX2)
+    w = ratio(d2, d2 - d6)
+    take((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + w[..., None] * ac, np.stack([1 - w, zeros, w], -1), EDGE20)
+    w = ratio(d4 - d3, (d4 - d3) + (d5 - d6))
+    take(
+        (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + w[..., None] * (c - b), np.stack([zeros, 1 - w, w], -1), EDGE12
+    )
+    total = va + vb + vc
+    v, w = ratio(vb, total), ratio(vc, total)
+    take(np.ones(shape, dtype=bool), a + v[..., None] * ab + w[..., None] * ac, np.stack([1 - v - w, v, w], -1), FACE)
+    return point, bary, region
 
 
 def nearest(points, x, body, candidates=None):
@@ -236,7 +236,14 @@ def winding_number(points, x, body):
     step = max(1, (1 << 17) // len(tri))
     for start in range(0, len(points), step):
         r = tri[None] - points[start : start + step, None, None, :]
-        unit = r / np.linalg.norm(r, axis=-1, keepdims=True)
+        length = np.linalg.norm(r, axis=-1, keepdims=True)
+        on_vertex = np.flatnonzero((length == 0).any(axis=(1, 2, 3)))
+        if len(on_vertex):
+            raise ValueError(
+                f"query point {start + int(on_vertex[0])} coincides with a surface vertex; the winding number is "
+                "undefined there"
+            )
+        unit = r / length
         a, b, c = unit[..., 0, :], unit[..., 1, :], unit[..., 2, :]
         excess = _spherical_angle(a, b, c) + _spherical_angle(b, c, a) + _spherical_angle(c, a, b) - np.pi
         solid = np.sign(_dot(r[..., 0, :], np.cross(r[..., 1, :], r[..., 2, :]))) * excess
