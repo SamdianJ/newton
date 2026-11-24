@@ -103,6 +103,21 @@ point in the same direction. Robot surface contact can instead explicitly use
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
 
+Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
+When the prediction leaves the local domain of a joint, a rotation or a cable
+path, or when its first evaluation fails the shape-contact geometry checks (an
+invalid or uncertified sample geometry, such as a penetrating sample that
+``"guard"`` rejects during a fast impact), the step restarts once from its start
+``x_n``: every actor returns to its step-start pose with zero increments and
+zero rates. The relative tolerances of that step then refer to the residual at
+``x_n``, which still carries the momentum that the prediction cancels, so they
+are looser than at the prediction. ``Stats.predictor_fallbacks`` counts the
+restart (0 or 1) and ``Stats.variational["predictor_fallback"]`` records its
+trigger, ``"domain"`` or ``"contact_geometry"``, and the first failure. Other
+failures of the first evaluation (nonfinite values, capacity or assembly
+failures, tet inversion, cloth or cable contact geometry) and any failure at the
+restarted start end the step and roll it back.
+
 Experimental ``alignment_policy="frozen"`` evaluates each sample's orientation
 weight once, at the physical step start, and keeps it through every Newton
 iterate, trial and candidate refresh of the step; the weight has no derivative
