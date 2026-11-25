@@ -768,9 +768,10 @@ class _ContactPool:
     until all batches finish. Determinism is required only without overflow.
     Three FP32 factors and all their COO records retain the existing arithmetic;
     fixed BSR topology/duplicate reduction remain with linear assembly.
+    ``force_terms`` is the width of each contact's particle/body force rows.
     """
 
-    FORCE_TERMS = 15  # Three tet vertices plus one body; joint force comes from r.
+    FORCE_TERMS = 15  # Default width: three tet vertices plus one body; joint force comes from r.
 
     def __init__(
         self,
@@ -787,6 +788,7 @@ class _ContactPool:
         contact_triplet_capacity=None,
         use_cuda_graph=False,
         batch_capacity=None,
+        force_terms=FORCE_TERMS,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -795,6 +797,7 @@ class _ContactPool:
             ("capacity", capacity, 0, 2**31 - 1),
             ("max_support", max_support, 1, 2**31 - 1),
             ("identity_count", identity_count, 1, 2**64 - 1),
+            ("force_terms", force_terms, 1, 2**31 - 1),
         ):
             if (
                 isinstance(value, (bool, np.bool_))
@@ -829,7 +832,7 @@ class _ContactPool:
                 c = min(c, int(limit) // 3)
             if name == "triplet" and 3 * k * min(m * k, c) > limit:
                 c = min(c, int(limit) // (3 * k))
-        n, r, f = min(m, c), min(m * k, c), self.FORCE_TERMS
+        n, r, f = min(m, c), min(m * k, c), int(force_terms)
         t = 3 * k * r
         p = b + 1  # Include the existing base and the final total.
         if 3 * k * k >= 2**31:
@@ -917,6 +920,7 @@ class _ContactPool:
         self.row_count, self.force_row_count = int(row_count), int(force_row_count)
         self.capacity, self.requested_capacity = c, requested_capacity
         self.candidate_capacity, self.max_support, self.batch_capacity = m, k, b
+        self.force_terms = f
         self.contact_capacity, self.support_capacity, self.triplet_capacity = n, r, t
         self.identity_count, self.dtype, self.device = int(identity_count), dtype, wp.get_device(device)
         self._specs = (candidate_spec, record_spec)
@@ -1042,7 +1046,7 @@ class _ContactPool:
                 (candidate_count, self.candidate_capacity),
                 (4 * contacts, self.energy.capacity),
                 (support, self.residual.capacity),
-                (self.FORCE_TERMS * contacts, self.force.capacity),
+                (self.force_terms * contacts, self.force.capacity),
                 (contacts, self.contact_capacity),
                 (3 * self.max_support * support, self.triplet_capacity),
             )
