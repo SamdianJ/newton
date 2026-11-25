@@ -614,7 +614,12 @@ class SolverMonolithic(SolverBase):
             (dof_types == int(JointType.REVOLUTE)) | root_rotation, convergence.Unit.TORQUE, convergence.Unit.FORCE
         )
         self._criterion = convergence.Criterion(
-            convergence.row_groups(layout, units), self._config.convergence, dtype=self._dtype, device=device
+            convergence.row_groups(layout, units),
+            self._config.convergence,
+            dtype=self._dtype,
+            device=device,
+            row_world=self._states.worlds.world("row").numpy(),
+            world_count=self._states.worlds.count,
         )
         iteration_device.initialize(self)
         self._gauges = CableGauges(self)
@@ -986,11 +991,12 @@ class SolverMonolithic(SolverBase):
         failure = None
         status = self.Status.NONFINITE
         published = False
-        control = self._control
+        # Not named ``control``: that is the step's control input.
+        record = self._control
         publishing = concluded = False
         try:
             status = self._iterate_articulation(dt)
-            if not control.failed and self._can_publish(status) and self._validate_final(dt, status):
+            if not record.failed and self._can_publish(status) and self._validate_final(dt, status):
                 publishing = True
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
@@ -1004,15 +1010,15 @@ class SolverMonolithic(SolverBase):
                 self._metrics.update(self._joint_force_metrics(state_out))
                 self._publish_diagnostics()
                 published = True
-            if control.failed:
+            if record.failed:
                 # A failure the loop recorded concludes the step as the same failure raised did.
-                status, failure = control.status, control.message
+                status, failure = record.status, record.message
             concluded = True
         except _StepFailure as error:
             # Publication and injected failures still arrive as exceptions; a failure the loop
             # recorded before stands.
-            control.fail(error.status, str(error), "publish" if publishing else "exception")
-            status, failure = control.status, control.message
+            record.fail(error.status, str(error), "publish" if publishing else "exception")
+            status, failure = record.status, record.message
             concluded = True
         except Exception as error:
             status, failure = self.Status.NONFINITE, str(error)
@@ -1052,11 +1058,11 @@ class SolverMonolithic(SolverBase):
                 # The record is written only for a step that concluded: while an exception propagates
                 # (any kind, an interrupt included) it keeps the previous step's entry and generation.
                 if concluded:
-                    control.publish(self._last_stats, published)
+                    record.publish(self._last_stats, published)
             finally:
                 # Nothing stays pending between steps, so entries called outside a step see only
                 # their own failure.
-                control.end_step()
+                record.end_step()
         stats = self._last_stats
         stopped = not stats.converged and not stats.rolled_back
         detail = dict(stats.variational)

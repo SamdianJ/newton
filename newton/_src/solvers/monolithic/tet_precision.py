@@ -11,6 +11,7 @@ import warp as wp
 
 from .convergence import abs3
 from .numeric_parameters import scalar_value
+from .reductions import SegmentedReduction
 from .residual import _accumulate_rows, _row_gather_map
 from .tet_common import TetPhysicsWorkspace, _tet_worlds, _validate_candidate_particles, validate_tet_scope
 from .tet_material import (
@@ -167,15 +168,37 @@ def _elements(
 
 @wp.kernel
 def _combine_parts(particle: wp.array2d[Any], element: wp.array2d[Any], parts: wp.array[Any]):
-    parts[0] = particle[0, 0] + element[0, 0]
-    parts[1] = element[1, 0]
-    parts[2] = particle[1, 0]
+    # Sums are indexed [world, metric]; the three parts of world w are stored at 3 w.
+    w = wp.tid()
+    parts[3 * w] = particle[w, 0] + element[w, 0]
+    parts[3 * w + 1] = element[w, 1]
+    parts[3 * w + 2] = particle[w, 1]
 
 
 @wp.kernel
 def _finite(residual: wp.array[Any], flags: wp.array[int]):
     if not wp.isfinite(wp.length(residual[wp.tid()])):
         wp.atomic_max(flags, 0, 2)
+
+
+def _particle_worlds(indices, tet_world, ids, particle_count, world_count):
+    """Return the world of every dynamic particle: the world of the tets that contain it."""
+    if world_count == 1:
+        return np.zeros(len(ids), dtype=np.int32)
+    world = np.full(particle_count, -1, dtype=np.int32)
+    for node in range(4):
+        world[indices[:, node]] = tet_world
+    for node in range(4):
+        mixed = np.flatnonzero(world[indices[:, node]] != tet_world)
+        if mixed.size:
+            tet = int(mixed[0])
+            particle = int(indices[tet, node])
+            first, second = sorted((int(tet_world[tet]), int(world[particle])))
+            raise ValueError(f"Particle {particle} belongs to tets of worlds {first} and {second}")
+    result = world[np.asarray(ids)]
+    if np.any(result < 0):
+        raise ValueError(f"Dynamic particle {int(ids[np.flatnonzero(result < 0)[0]])} belongs to no tet of a world")
+    return result
 
 
 class TetObjective:
@@ -225,16 +248,36 @@ class TetObjective:
         self._absolute_terms = wp.zeros(4 * model.tet_count, dtype=self.vector, device=model.device)
         self.residual = wp.zeros(len(ids), dtype=self.vector, device=model.device)
         self.absolute = wp.zeros(len(ids), dtype=self.vector, device=model.device)
-        self.parts = wp.zeros(3, dtype=self.dtype, device=model.device)
+        self.world_count = int(world_count)
+        # Inertial, elastic and external energy of each world, three entries per world.
+        self.parts = wp.zeros(3 * self.world_count, dtype=self.dtype, device=model.device)
         # Per-particle (inertia, external) and per-element (inertia, elastic)
         # energies reduce in a fixed order rather than by atomic accumulation.
         self._particle_parts = wp.zeros((2, len(ids)), dtype=self.dtype, device=model.device)
         self._element_parts = wp.zeros((2, model.tet_count), dtype=self.dtype, device=model.device)
-        self._particle_sums = wp.zeros((2, 1), dtype=self.dtype, device=model.device)
-        self._element_sums = wp.zeros((2, 1), dtype=self.dtype, device=model.device)
         # Smallest det F of each world; ``tet_world`` names the world of every element (all in world 0 by default).
         self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
-        self.world_count = int(world_count)
+        # Each world's sums follow a tree fixed by its own particles and elements: chunks in their
+        # order, then the chunk sums in order. The arrays are direct attributes so that they join graph keys.
+        particle_world = _particle_worlds(
+            self.physics.indices.numpy(), self.tet_world.numpy(), ids, model.particle_count, self.world_count
+        )
+        for prefix, size, worlds in (
+            ("_particle", len(ids), particle_world),
+            ("_element", model.tet_count, self.tet_world.numpy()),
+        ):
+            reduction = SegmentedReduction(
+                size,
+                [np.flatnonzero(worlds == world) for world in range(self.world_count)],
+                2,
+                dtype=self.dtype,
+                device=model.device,
+            )
+            setattr(self, prefix + "_reduction", reduction)
+            for name, array in zip(
+                ("rows", "starts", "ends", "offsets", "partials", "sums"), reduction.buffers(), strict=True
+            ):
+                setattr(self, f"{prefix}_{name}", array)
         self.min_det_f = wp.zeros(world_count, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
@@ -346,7 +389,12 @@ class TetObjective:
             [self._residual_offsets, self._residual_slots, self._absolute_terms, self.absolute],
             device=self.model.device,
         )
-        wp.utils.array_sum(self._particle_parts, out=self._particle_sums, axis=1)
-        wp.utils.array_sum(self._element_parts, out=self._element_sums, axis=1)
-        wp.launch(_combine_parts, 1, [self._particle_sums, self._element_sums, self.parts], device=self.model.device)
+        self._particle_reduction.reduce(self._particle_parts)
+        self._element_reduction.reduce(self._element_parts)
+        wp.launch(
+            _combine_parts,
+            self.world_count,
+            [self._particle_sums, self._element_sums, self.parts],
+            device=self.model.device,
+        )
         wp.launch(_finite, self.residual.size, [self.residual, self.flags], device=self.model.device)

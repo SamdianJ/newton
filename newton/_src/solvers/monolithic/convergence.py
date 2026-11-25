@@ -22,6 +22,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from .reductions import SegmentedReduction
+
 wp.set_module_options({"fuse_fp": False})
 
 
@@ -250,7 +252,16 @@ def _assess_rows(
 class Criterion:
     """Device storage for one solver's row tolerances and assessments."""
 
-    def __init__(self, rows, policy, *, dtype, device):
+    def __init__(self, rows, policy, *, dtype, device, row_world=None, world_count=1):
+        """
+        Args:
+            rows: Unit and convergence group of every scalar row.
+            policy: Per-unit tolerances.
+            dtype: Solver scalar type.
+            device: Device of the storage.
+            row_world: World of every row; may be omitted for one world.
+            world_count: Number of worlds. The merit square sum has one entry per world.
+        """
         self.rows, self.policy = rows, policy
         self.dtype = dtype
         native = np.float64 if dtype == wp.float64 else np.float32
@@ -270,8 +281,24 @@ class Criterion:
         self.physical = wp.zeros(n, dtype=dtype, device=device)
         self.worst = wp.zeros(count, dtype=dtype, device=device)
         self.limited = wp.zeros(count, dtype=int, device=device)
-        self.squares = wp.zeros(n, dtype=dtype, device=device)
-        self.square_sum = wp.zeros(1, dtype=dtype, device=device)
+        if int(world_count) < 1:
+            raise ValueError(f"A criterion needs at least one world, got {world_count}")
+        if row_world is None:
+            if world_count != 1 and n:
+                raise ValueError(f"Missing the world of the rows of {world_count} worlds")
+            worlds = np.zeros(n, dtype=np.int32)
+        else:
+            worlds = np.asarray(row_world, dtype=np.int32)
+            if worlds.shape != (n,) or np.any(worlds < 0) or np.any(worlds >= world_count):
+                raise ValueError(f"row_world must name a world in 0..{world_count - 1} for each of {n} rows")
+        # The merit square sum of a world is summed in a tree fixed by that world's rows alone:
+        # chunks of its rows in order, then the chunk sums in order.
+        self._square_terms = wp.zeros((1, n), dtype=dtype, device=device)
+        self._merit_reduction = SegmentedReduction(
+            n, [np.flatnonzero(worlds == world) for world in range(world_count)], 1, dtype=dtype, device=device
+        )
+        self.squares = self._square_terms.flatten()
+        self.square_sum = self._merit_reduction.result.flatten()
 
     def buffers(self):
         return (
@@ -287,6 +314,8 @@ class Criterion:
             self.limited,
             self.squares,
             self.square_sum,
+            self._square_terms,
+            *self._merit_reduction.buffers(),
         )
 
     def freeze_reference(self, reference):
@@ -341,4 +370,4 @@ class Criterion:
             [residual, self.tau, self.physical, self.groups, self.worst, self.limited, self.squares],
             device=self.groups.device,
         )
-        wp.utils.array_sum(self.squares, out=self.square_sum)
+        self._merit_reduction.reduce(self._square_terms)

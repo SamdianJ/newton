@@ -18,6 +18,7 @@ from newton._src.solvers.monolithic.tet_assembly import (
     create_tet_assembly_workspace,
 )
 from newton._src.solvers.monolithic.tet_precision import TetObjective
+from newton.tests.test_monolithic_tet_precision import grids
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_fixtures import build_model
 from scripts.monolithic_reference.tet_oracle import TetOracle, material
@@ -107,11 +108,12 @@ def test_objective_and_assembly(test, device):
 
 def test_world_det_f(test, device):
     """Keep one det F minimum per world in the objective and the assembly, and reject inconsistent world data."""
-    model = build_model(device, cantilever=True)
+    # Three disconnected bodies, one per world: a particle belongs to the tets of one world only.
+    model = grids(device, [0.0, 0.7, 1.4], cells=(2, 1, 1), fixed=False)
     count = model.tet_count
-    test.assertGreaterEqual(count, 6)
+    test.assertEqual(count % 3, 0)
     initial = model.particle_q.numpy().astype(float)
-    # A stretch that grows along x, so the elements have different determinants.
+    # A stretch that grows along x, so the bodies and their elements have different determinants.
     positions = initial.copy()
     positions[:, 0] *= 1 + 0.25 * initial[:, 0]
     positions[:, 1] *= 1 - 0.1 * initial[:, 0]
@@ -122,7 +124,7 @@ def test_world_det_f(test, device):
             for ids, pose in zip(indices, poses, strict=True)
         ]
     )
-    worlds = (np.arange(count) % 3).astype(np.int32)
+    worlds = np.repeat(np.arange(3), count // 3).astype(np.int32)
     expected = np.array([determinants[worlds == world].min() for world in range(3)])
     # The fixture separates the worlds: a minimum written to the wrong world changes the result.
     test.assertEqual(len(np.unique(np.round(expected, 6))), 3)

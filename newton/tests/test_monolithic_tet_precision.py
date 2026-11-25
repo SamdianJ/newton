@@ -9,7 +9,9 @@ from itertools import product
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic.tet_precision import TetObjective
+from newton.tests.test_monolithic_solver_reductions import tree_sum
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_fixtures import build_model
 from scripts.monolithic_reference.tet_oracle import TetOracle
@@ -161,6 +163,104 @@ def test_rotated_rest_coverage(test, device):
             test.assertLessEqual(float(np.max(jitter / allowance)), 1.0)
 
 
+def grids(device, offsets, *, cells=(6, 5, 5), fixed=True):
+    """Disconnected soft grids at the given x offsets [m]; by default 6 x 5 x 5 cells (750 tets, 252 particles) each."""
+    builder = newton.ModelBuilder(gravity=(0.3, -0.2, -9.81))
+    for offset in offsets:
+        builder.add_soft_grid(
+            pos=wp.vec3(offset, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0),
+            dim_x=cells[0],
+            dim_y=cells[1],
+            dim_z=cells[2],
+            cell_x=0.05,
+            cell_y=0.04,
+            cell_z=0.04,
+            density=1000,
+            k_mu=10000 / 2.6,
+            k_lambda=10000 * 0.3 / (1.3 * 0.4),
+            k_damp=0,
+            fix_left=fixed,
+            add_surface_mesh_edges=False,
+            particle_radius=0.001,
+        )
+    return builder.finalize(device=device)
+
+
+def _evaluated(model, dtype, vector, native, **options):
+    """Evaluate a deformed, moving state and return the objective."""
+    obj = TetObjective(model, material_model="kim_stable_no_log", mass_mode="lumped", dtype=dtype, **options)
+    initial = model.particle_q.numpy().astype(np.float64)
+    free = model.particle_inv_mass.numpy() > 0
+    step = 1e-3 * np.sin(37.0 * initial + np.array([0.3, 1.1, 2.3]))
+    step[~free] = 0.0
+    xn = wp.array(initial.astype(native), dtype=vector, device=model.device)
+    x = wp.array((initial + step).astype(native), dtype=vector, device=model.device)
+    velocity = 0.05 * np.cos(11.0 * initial)
+    velocity[~free] = 0.0
+    vn = wp.array(velocity.astype(native), dtype=vector, device=model.device)
+    forces = wp.full(model.particle_count, wp.vec3(0.002, -0.001, 0.003), dtype=wp.vec3, device=model.device)
+    obj.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
+    if int(obj.flags.numpy()[0]):
+        raise AssertionError("The fixture state must be a valid tet candidate")
+    return obj
+
+
+def _tree_parts(particle, element):
+    """The three energy parts from per-particle and per-element terms, summed in the fixed tree."""
+    inertia = particle.dtype.type(tree_sum(particle[0]) + tree_sum(element[0]))
+    return np.array([inertia, tree_sum(element[1]), tree_sum(particle[1])], dtype=particle.dtype)
+
+
+def test_energy_sum_order(test, device):
+    """The energy parts follow the fixed tree of the world's particles and elements, so CPU and CUDA agree bitwise."""
+    model = grids(device, [0.0])
+    for dtype, vector, native in ((wp.float64, wp.vec3d, np.float64), (wp.float32, wp.vec3, np.float32)):
+        with test.subTest(dtype=native.__name__):
+            obj = _evaluated(model, dtype, vector, native)
+            particle, element = obj._particle_parts.numpy(), obj._element_parts.numpy()
+            test.assertGreater(particle.shape[1], 128)
+            test.assertGreater(element.shape[1], 128)
+            parts = obj.parts.numpy()
+            test.assertEqual(parts.shape, (3,))
+            test.assertEqual(parts.tobytes(), _tree_parts(particle, element).tobytes())
+            # The fixture distinguishes the tree from a plain left-to-right sum of the elastic energies.
+            plain = native(0)
+            for value in element[1]:
+                plain = native(plain + value)
+            test.assertNotEqual(plain.tobytes(), tree_sum(element[1]).tobytes())
+
+
+def test_energy_sum_worlds(test, device):
+    """Two tet bodies evaluated as two worlds give each world the energy parts it has alone."""
+    offsets = (0.0, 0.7)
+    both = grids(device, offsets)
+    tets, particles = both.tet_count // 2, both.particle_count // 2
+    worlds = np.repeat(np.arange(2), tets).astype(np.int32)
+    for dtype, vector, native in ((wp.float64, wp.vec3d, np.float64), (wp.float32, wp.vec3, np.float32)):
+        with test.subTest(dtype=native.__name__):
+            batch = _evaluated(both, dtype, vector, native, tet_world=worlds, world_count=2)
+            parts = batch.parts.numpy()
+            test.assertEqual(parts.shape, (6,))
+            ids = batch.ids.numpy()
+            for world, offset in enumerate(offsets):
+                solo = _evaluated(grids(device, [offset]), dtype, vector, native)
+                mine = ids // particles == world
+                # The per-particle and per-element terms of a world do not depend on the other world.
+                np.testing.assert_array_equal(batch._particle_parts.numpy()[:, mine], solo._particle_parts.numpy())
+                np.testing.assert_array_equal(
+                    batch._element_parts.numpy()[:, worlds == world], solo._element_parts.numpy()
+                )
+                test.assertEqual(parts[3 * world : 3 * world + 3].tobytes(), solo.parts.numpy().tobytes())
+            test.assertFalse(np.array_equal(parts[:3], parts[3:]))
+    # A particle shared by tets of two worlds has no world.
+    shared = worlds.copy()
+    shared[0] = 1
+    with test.assertRaisesRegex(ValueError, "belongs to tets of worlds 0 and 1"):
+        TetObjective(both, material_model="kim_stable_no_log", mass_mode="lumped", tet_world=shared, world_count=2)
+
+
 def test_input_rejection(test, device):
     """Reject mixed coordinates and unrepresentable native timesteps before changing scratch."""
     model = build_model(device)
@@ -209,6 +309,8 @@ for _device in get_test_devices():
     add_function_test(TestTetPrecision, "test_near_rest_displacement", test_near_rest_displacement, devices=[_device])
     add_function_test(TestTetPrecision, "test_rotated_rest_coverage", test_rotated_rest_coverage, devices=[_device])
     add_function_test(TestTetPrecision, "test_input_rejection", test_input_rejection, devices=[_device])
+    add_function_test(TestTetPrecision, "test_energy_sum_order", test_energy_sum_order, devices=[_device])
+    add_function_test(TestTetPrecision, "test_energy_sum_worlds", test_energy_sum_worlds, devices=[_device])
     if _device.is_cuda:
         add_function_test(TestTetPrecision, "test_graph_replay", test_graph_replay, devices=[_device])
 
