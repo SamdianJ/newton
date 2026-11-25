@@ -1174,15 +1174,19 @@ def test_response_matches_penalty(test, device):
 
 
 def test_slivers_and_degenerate_triangles(test, device):
-    """Nearest points on caps and needles of aspect A = 1e3 and 1e4 (L = 5 mm long) against the FP64 oracle
-    (Ericson's region tests, an independent algorithm; its own FP64 error of about u64 L A^2 enters the bounds).
+    """Nearest points on caps and needles of aspect A = 1e3 and 1e4 (L = 5 mm long) against an exact reference: the
+    squared distance in rational arithmetic on the same rounded inputs (``oracle.closest_distance_exact``).
 
     Points lie along -0.25..1.25 L, -h..2h from the long edge in the triangle's plane (h = L / A) and, for half of
     them, exactly in the plane (z = 0), else +-0.25 mm off it; at least 5% fall in the face region (asserted). The
     error of an accepted face point comes from the rounding of its barycentrics (triple products over |n|^2 with
-    |n| = L h): the point slides along the sliver by about s = u |a p| A, and |p - c| errs by up to s as z -> 0. So
-    each point's error must stay within s + 8 u L above and 8 u L below the reference (u the unit roundoff; observed
-    up to 0.45 s, probes in the PR-02 record). Barycentrics lie in [0, 1], sum to 1 and rebuild the point. A
+    |n| = L h): the point slides along the sliver by about s = u |a p| A, and |p - c| errs by up to s as z -> 0.
+    Each in-plane point must stay within -8 u L .. s + 8 u L of the reference (u the unit roundoff); the constant 1
+    in front of s is empirical (CPU, FP32 and FP64: up to 0.48 s, a margin of about 2). Off-plane points keep the
+    FP64 bound of 1e-15 m (measured <= 4e-19 m); off-plane FP32 points use the in-plane bound. The FP32 subtest at
+    A = 1e3 (bound about 3.7e-7 m, measured 2.7e-8 m, height 5 um) is the one that separates a face test falling
+    back to an edge (error up to h, the round-2 failure) and the previous Ericson code (9.9 um); at A = 1e4 the
+    bound (about 3.7e-6 m) exceeds the 0.5 um height. Barycentrics lie in [0, 1], sum to 1 and rebuild the point. A
     triangle with a zero normal is DEGENERATE, skipped among candidates, and only-degenerate candidates give
     STATUS_NO_CANDIDATE."""
     rng = np.random.default_rng(0)
@@ -1209,16 +1213,18 @@ def test_slivers_and_degenerate_triangles(test, device):
                 region = wp.zeros(n, dtype=int, device=device)
                 wp.launch(_closest, dim=n, inputs=[*arrays, out, bary, region], device=device)
                 pr, ar, br, cr = (v.astype(numpy_type).astype(float) for v in (p, a, b, c))
-                reference = oracle.closest_point(pr, ar, br, cr)[0]
+                reference = oracle.closest_distance_exact(pr, ar, br, cr)
                 q, w = out.numpy().astype(float), bary.numpy().astype(float)
-                error = np.linalg.norm(pr - q, axis=1) - np.linalg.norm(pr - reference, axis=1)
+                error = np.linalg.norm(pr - q, axis=1) - reference
                 rounding = 8 * UNIT[precision] * 7.5e-3
                 slide = UNIT[precision] * np.linalg.norm(pr - ar, axis=1) * aspect
-                # The FP64 Ericson reference cancels in its region products (about u64 L A^2, observed <= 0.07 of
-                # it): in FP64 it is the larger error and bounds the comparison from both sides.
-                reference_error = UNIT["fp64"] * length * aspect**2
-                np.testing.assert_array_less(-(rounding + reference_error), error)
-                np.testing.assert_array_less(error, slide + rounding + reference_error)
+                in_plane = offset == 0
+                np.testing.assert_array_less(-rounding, error)
+                if precision == "fp64":
+                    np.testing.assert_array_less(error[in_plane], slide[in_plane] + rounding)
+                    test.assertLessEqual(np.abs(error[~in_plane]).max(), 1e-15)
+                else:
+                    np.testing.assert_array_less(error, slide + rounding)
                 test.assertTrue((region.numpy() >= 0).all())
                 test.assertGreater(int((region.numpy() == REGION_FACE).sum()), n // 20)
                 test.assertTrue((w >= 0).all() and (w <= 1).all())
@@ -1415,9 +1421,9 @@ def test_initial_triangle_depth_is_the_corner_depth(test, device):
 
 
 def test_oracle_guards(test, device):
-    """The FP64 oracle refuses what it cannot answer instead of returning NaN: a non-finite input or a degenerate
-    triangle reached in the face branch (closest point), a non-finite query or vertex, or a query on a vertex
-    (winding number)."""
+    """The FP64 oracle refuses what it cannot answer instead of returning NaN or a wrong point: a non-finite input or
+    a degenerate or nearly collinear triangle reached in the face branch (closest point), a non-finite query or
+    vertex, or a query on a vertex (winding number)."""
     del device
     a, b, c = np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
     point, _bary, region = oracle.closest_point(np.array([0.2, 0.3, 0.5]), a, b, c)
@@ -1425,8 +1431,19 @@ def test_oracle_guards(test, device):
     test.assertEqual(int(region), oracle.FACE)
     with test.assertRaisesRegex(ValueError, "finite"):
         oracle.closest_point(np.array([np.nan, 0.0, 0.0]), a, b, c)
-    # Exactly degenerate triangles resolve in Ericson's vertex and edge branches (finite points on the segment);
-    # the face-branch guard against total == 0 is defensive.
+    # A nearly collinear triangle with non-representable vertices reaches the face branch with rounding-sized
+    # va, vb, vc (here total = 4.9e-17 against |ab|^2 |ac|^2 = 0.29; the unguarded result is a "face" point 1.5e-5 m
+    # farther than the segment): refused.
+    with test.assertRaisesRegex(ValueError, "nearly collinear"):
+        oracle.closest_point(
+            np.array([0.5327930025449658, 0.6332550881259066, 0.7186277941469303]),
+            np.array([0.1, 0.2, 0.3]),
+            np.array([0.4, 0.5, 0.6]),
+            np.array([0.7, 0.8, 0.9]),
+        )
+    # The exact reference agrees with the face distance of a regular triangle.
+    test.assertAlmostEqual(oracle.closest_distance_exact(np.array([0.2, 0.3, 0.5]), a, b, c)[0], 0.5, delta=1e-16)
+    # Exactly degenerate triangles resolve in Ericson's vertex and edge branches (finite points on the segment).
     for corners in ((a, b, 2 * b), (a, a, c), (b, b, b)):
         point, _bary, region = oracle.closest_point(np.array([0.5, 0.2, 1.0]), *corners)
         test.assertTrue(np.isfinite(point).all())

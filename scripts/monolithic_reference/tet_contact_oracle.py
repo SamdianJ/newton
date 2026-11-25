@@ -123,8 +123,8 @@ class Body:
 def closest_point(p, a, b, c):
     """Nearest point of p on triangle abc: (point, barycentrics, region), by Ericson's Voronoi-region tests
     (Real-Time Collision Detection, 5.1.5) in FP64. The solver uses a different construction (plane projection
-    with triple-product barycentrics, else the nearest clamped edge). Non-finite input, or a degenerate triangle
-    reached in the face branch, raises instead of returning NaN."""
+    with triple-product barycentrics, else the nearest clamped edge). Non-finite input, or a degenerate or nearly
+    collinear triangle reached in the face branch, raises instead of returning NaN or a wrong point."""
     p, a, b, c = np.broadcast_arrays(*(np.asarray(v, dtype=float) for v in (p, a, b, c)))
     if not all(np.isfinite(v).all() for v in (p, a, b, c)):
         raise ValueError("closest_point needs finite points and triangle vertices")
@@ -158,11 +158,74 @@ def closest_point(p, a, b, c):
         (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + w[..., None] * (c - b), np.stack([zeros, 1 - w, w], -1), EDGE12
     )
     total = va + vb + vc
-    if (~done & (total == 0)).any():
-        raise ValueError("closest_point reached the face branch of a degenerate (zero-area) triangle")
     v, w = ratio(vb, total), ratio(vc, total)
+    # total is |ab x ac|^2 in exact arithmetic. A nearly collinear triangle can reach this branch with total and
+    # va, vb, vc at rounding size; refuse it (relative to |ab|^2 |ac|^2, sin^2 of the corner angle below 1e-12) and
+    # refuse barycentrics outside [0, 1] beyond rounding.
+    face = ~done
+    scale = _dot(ab, ab) * _dot(ac, ac)
+    tolerance = 1e-6
+    bad = face & (~(total > 1e-12 * scale) | (v < -tolerance) | (w < -tolerance) | (v + w > 1 + tolerance))
+    if bad.any():
+        raise ValueError("closest_point reached the face branch of a degenerate or nearly collinear triangle")
     take(np.ones(shape, dtype=bool), a + v[..., None] * ab + w[..., None] * ac, np.stack([1 - v - w, v, w], -1), FACE)
     return point, bary, region
+
+
+def closest_distance_exact(p, a, b, c):
+    """Distance from each point p to triangle abc (rows), computed from the exact squared distance in rational
+    arithmetic (fractions.Fraction) on the given floating-point values: Ericson's region tests without rounding.
+    Slow (pure Python); for test references on small point sets."""
+    from fractions import Fraction  # noqa: PLC0415
+
+    p, a, b, c = np.broadcast_arrays(*(np.atleast_2d(np.asarray(v, dtype=float)) for v in (p, a, b, c)))
+    if not all(np.isfinite(v).all() for v in (p, a, b, c)):
+        raise ValueError("closest_distance_exact needs finite points and triangle vertices")
+
+    def sub(x, y):
+        return [x[i] - y[i] for i in range(3)]
+
+    def dot(x, y):
+        return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]
+
+    def one(p, a, b, c):
+        p, a, b, c = ([Fraction(float(t)) for t in v] for v in (p, a, b, c))
+        ab, ac, ap = sub(b, a), sub(c, a), sub(p, a)
+
+        def at(q):
+            e = sub(p, q)
+            return dot(e, e)
+
+        d1, d2 = dot(ab, ap), dot(ac, ap)
+        if d1 <= 0 and d2 <= 0:
+            return at(a)
+        bp = sub(p, b)
+        d3, d4 = dot(ab, bp), dot(ac, bp)
+        if d3 >= 0 and d4 <= d3:
+            return at(b)
+        vc = d1 * d4 - d3 * d2
+        if vc <= 0 and d1 >= 0 and d3 <= 0:
+            v = d1 / (d1 - d3)
+            return at([a[i] + v * ab[i] for i in range(3)])
+        cp = sub(p, c)
+        d5, d6 = dot(ab, cp), dot(ac, cp)
+        if d6 >= 0 and d5 <= d6:
+            return at(c)
+        vb = d5 * d2 - d1 * d6
+        if vb <= 0 and d2 >= 0 and d6 <= 0:
+            w = d2 / (d2 - d6)
+            return at([a[i] + w * ac[i] for i in range(3)])
+        va = d3 * d6 - d5 * d4
+        if va <= 0 and d4 - d3 >= 0 and d5 - d6 >= 0:
+            w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+            return at([b[i] + w * (c[i] - b[i]) for i in range(3)])
+        total = va + vb + vc
+        if total == 0:
+            raise ValueError("closest_distance_exact: a zero-area triangle reached the face branch")
+        v, w = vb / total, vc / total
+        return at([a[i] + v * ab[i] + w * ac[i] for i in range(3)])
+
+    return np.sqrt(np.array([float(one(p[i], a[i], b[i], c[i])) for i in range(len(p))]))
 
 
 def nearest(points, x, body, candidates=None):
