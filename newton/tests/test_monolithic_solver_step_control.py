@@ -777,13 +777,14 @@ def test_reads_per_evaluation_and_trial(test, device):
         test.assertEqual(sites[site], 0, site)
     # The domain is read alone only at the step start and before publication.
     test.assertEqual(sites[("problem.py", "domain")], 2)
-    if not device.is_cuda:
-        # The whole step of this scene on CPU: 110 reads before the packets were merged. The count follows
-        # the step's work and the device (the CPU sparse build reads its status), so it is pinned for the
-        # step this fixture takes on CPU; the site counts above hold on every device.
-        work = (stats.nonlinear_iterations, stats.matrix_assembly_count, stats.line_search_iterations)
-        test.assertEqual(work, (2, 4, 2))
-        test.assertEqual(sum(sites.values()), 92, sorted(sites.items()))
+    # The whole step of this scene: 110 reads on CPU before the packets were merged. The count follows
+    # the step's work and the device (the CPU sparse build reads its status once per build), so it is
+    # pinned per device for the step this fixture takes; a new blocking read anywhere in the step fails here.
+    work = (stats.nonlinear_iterations, stats.matrix_assembly_count, stats.line_search_iterations)
+    test.assertEqual(work, (2, 4, 2))
+    builds = sites[("bsr_reduction.py", "_build")]
+    test.assertEqual(builds, 0 if device.is_cuda else stats.matrix_assembly_count)
+    test.assertEqual(sum(sites.values()), 88 + builds, sorted(sites.items()))
 
 
 class TestSolverStepControl(unittest.TestCase):
