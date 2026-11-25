@@ -388,15 +388,19 @@ def _finish_query(
     capacity: int,
     count: wp.array[int],
     overflow: wp.array[int],
+    excess: wp.array[int],
 ):
     samples = offsets.shape[0] - 1
     pairs_total = wp.int64(offsets[samples])
     contacts_total = wp.int64(groups[samples])
     count[0] = int(wp.min(contacts_total, wp.int64(capacity)))
-    excess = wp.max(contacts_total - wp.int64(capacity), wp.int64(0)) + wp.max(
-        pairs_total - wp.int64(pair_capacity), wp.int64(0)
-    )
-    overflow[0] = int(wp.min(excess, wp.int64(2147483647)))
+    # Contacts beyond the slots, then pairs beyond the pair buffer (samples whose pairs overflow emit no contact, so
+    # the first is a lower bound when the second is not zero).
+    slots = wp.max(contacts_total - wp.int64(capacity), wp.int64(0))
+    pairs = wp.max(pairs_total - wp.int64(pair_capacity), wp.int64(0))
+    excess[0] = int(wp.min(slots, wp.int64(2147483647)))
+    excess[1] = int(wp.min(pairs, wp.int64(2147483647)))
+    overflow[0] = int(wp.min(slots + pairs, wp.int64(2147483647)))
 
 
 @wp.func
@@ -638,6 +642,8 @@ class _TetContact:
         self.group_offsets = wp.zeros(self.sample_count + 1, dtype=int, device=self.device)
         self.pairs = wp.zeros(max(1, self.pair_capacity), dtype=int, device=self.device)
         self.contacts = wp.zeros(max(1, capacity), dtype=wp.vec4i, device=self.device)
+        # Excess of the last refresh: contacts beyond the slots, pairs beyond the pair buffer (read on failure only).
+        self.excess = wp.zeros(2, dtype=int, device=self.device)
         self.pool = _ContactPool(
             solver._layout.scalar_dof_count,
             3 * self.model.particle_count,
@@ -753,6 +759,7 @@ class _TetContact:
             self.query_flags,
             self.pool.candidates.count,
             self.pool.candidates.overflow,
+            self.excess,
         )
         self.graphs.run("tet_contact_query", (), (x, *metadata), lambda: self._refresh(x), warmup=False)
         # Freeze a conservative work bound with the candidate set, once per Newton refresh.
@@ -815,9 +822,25 @@ class _TetContact:
                 self.pool.candidate_capacity,
                 c.count,
                 c.overflow,
+                self.excess,
             ],
             device=self.device,
         )
+
+    def overflow_message(self, dropped):
+        """Name the full buffers of an incomplete evaluation (one read, failure path only)."""
+        slots, pairs = (int(v) for v in self.excess.numpy())
+        parts = []
+        if slots:
+            parts.append(f"{slots} contact(s) beyond candidate_capacity {self.pool.candidate_capacity}")
+        if pairs:
+            parts.append(
+                f"{pairs} sample-triangle pair(s) beyond the pair buffer {self.pair_capacity} "
+                f"({TRIANGLES_PER_CANDIDATE} x candidate_capacity)"
+            )
+        if dropped:
+            parts.append(f"{dropped} contact(s) dropped beyond support_capacity {self.pool.capacity}")
+        return "Incomplete tet contact evaluation: " + "; ".join(parts)
 
     def evaluate(self, steps, dt):
         """Write every frozen candidate's local response into the pool; ``dt`` is unused (no friction)."""

@@ -357,13 +357,13 @@ def test_translation_changes_load_boundedly(test, device):
 # ---- plan tests -----------------------------------------------------------------------------------------------
 
 
-def falling_scene(device, precision, config, *, cable=False, graph=False):
-    """A cube resting on the ground and a second one 2 mm above it falling at 0.6 m/s: no candidate in the first
-    step (ground contact only), candidates from the second step on."""
-    velocity = [(0.0, 0.0, 0.0), (0.0, 0.0, -0.6)]
+def falling_scene(device, precision, config, *, cable=False, graph=False, gap=2.0e-3, speed=0.6):
+    """A cube resting on the ground and a second one ``gap`` above it falling at ``speed``: by default no candidate
+    in the first step (ground contact only), candidates from the second step on."""
+    velocity = [(0.0, 0.0, 0.0), (0.0, 0.0, -speed)]
     return contact_solver(
         device,
-        cubes(2.0e-3),
+        cubes(gap),
         precision=precision,
         config=config,
         ground=True,
@@ -376,19 +376,38 @@ def falling_scene(device, precision, config, *, cable=False, graph=False):
     )
 
 
+#: Samples of ``cubes()`` (two 2 x 2 x 2 cubes: 48 triangles and 26 vertices each): sample_count * (tets - 1) is the
+#: largest possible number of contacts, so this candidate capacity can only overflow its pair buffer.
+CUBES_SAMPLES = 2 * (3 * 48 + 26)
+
+
 def test_capacity_overflow_rolls_back(test, device):
-    """Too few contact, pair or support slots report CONTACT_OVERFLOW and restore state_out, the force generation
-    and every published history, written nonzero by the steps before (ground and cable contact forces). The first
-    step has no tet candidate; a support overflow needs loaded contacts, so the cube falls until one fails."""
-    for precision, options in itertools.product(
-        PRECISIONS, ({"candidate_capacity": 0}, {"candidate_capacity": 1}, {"support_capacity": 1})
-    ):
+    """Too few contact slots, pair-buffer slots or support slots report CONTACT_OVERFLOW naming the full buffer and
+    restore state_out, the force generation and every published history, written nonzero by the steps before
+    (ground and cable contact forces). The first step has no tet candidate; a support overflow needs loaded
+    contacts, so the cube falls until one fails. The pair buffer alone overflows with candidate_capacity equal to
+    the largest possible contact count (samples x (tets - 1)) and a 20 mm padding, so each sample sees many
+    triangles of the other cube (the cube starts 30 mm up and falls at 5 m/s)."""
+    cases = (
+        # With capacity 0 the pair buffer is empty too: its overflow drops every sample before contacts are counted.
+        ({"candidate_capacity": 0}, {}, "beyond the pair buffer 0"),
+        ({"candidate_capacity": 1}, {}, "beyond (candidate_capacity 1|the pair buffer 16)"),
+        ({"support_capacity": 1}, {}, "dropped beyond support_capacity 1"),
+        (
+            {"candidate_capacity": CUBES_SAMPLES, "candidate_padding": 2.0e-2},
+            {"gap": 3.0e-2, "speed": 5.0},
+            "beyond the pair buffer",
+        ),
+    )
+    for precision, (options, scene, message) in itertools.product(PRECISIONS, cases):
         with test.subTest(precision=precision, options=options):
-            solver, state, _ranges = falling_scene(device, precision, {**CONFIG, **options}, cable=True)
+            solver, state, _ranges = falling_scene(device, precision, {**CONFIG, **options}, cable=True, **scene)
+            contact = solver._tet_contact
+            test.assertEqual(contact.sample_count * (contact.tet_count - 1), CUBES_SAMPLES)
             control = solver.create_control()
             solver.step(state, state, control, dt=DT)
             test.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
-            test.assertEqual(solver._tet_contact._candidate_count, 0)
+            test.assertEqual(contact._candidate_count, 0)
             for _ in range(8):
                 before = snapshot(state)
                 solver.step(state, state, control, dt=DT)
@@ -400,11 +419,205 @@ def test_capacity_overflow_rolls_back(test, device):
             test.assertGreater(np.abs(before["history.cable_contact_particle_force"]).max(), 0.0)
             test.assertEqual(solver.last_stats.status, solver.Status.CONTACT_OVERFLOW)
             test.assertTrue(solver.last_stats.rolled_back)
-            overflow, dropped, flags = (int(v) for v in solver._tet_contact.pool.status.numpy())
+            test.assertRegex(solver.last_stats.failure_reason, "^Incomplete tet contact evaluation: .*" + message)
+            overflow, dropped, flags = (int(v) for v in contact.pool.status.numpy())
             test.assertEqual(flags, 0)
             test.assertGreater(overflow + dropped, 0)
+            slots, pairs = (int(v) for v in contact.excess.numpy())
+            if message == "beyond the pair buffer":
+                test.assertEqual(slots, 0)
+                test.assertGreater(pairs, 0)
+                test.assertNotIn("beyond candidate_capacity", solver.last_stats.failure_reason)
             for name, value in before.items():
                 np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+
+
+def test_far_coordinates_fail_as_nonfinite(test, device):
+    """FP64: a body moved 1e7 m away puts its coordinates beyond 2^29 grid cells; the query flags it (3) and the step
+    fails as NONFINITE ("Invalid tet contact geometry: [3]") and rolls back. In FP32 such coordinates round the far
+    body's vertices together, so its triangle boxes and the grid width grow with the rounding and the cell index
+    stays in range; the flag then does not fire and is not tested there. The query-mismatch flag (4) guards an
+    internal invariant (the counting and the filling pass enumerate the same grid with the same predicate) and is
+    not reachable from inputs."""
+    solver, state, ranges = contact_solver(device, cubes())
+    x = state.particle_q.numpy()
+    x[ranges[1][0] : ranges[1][1], 0] += 1.0e7
+    state.particle_q.assign(x)
+    solver.reset_state(state, dt=DT)
+    contact = evaluate_at(solver, state)
+    test.assertEqual(int(contact.flags.numpy()[0]), 3)
+    before = snapshot(state)
+    solver.step(state, state, solver.create_control(), dt=DT)
+    test.assertEqual(solver.last_stats.status, solver.Status.NONFINITE)
+    test.assertIn("Invalid tet contact geometry: [3]", solver.last_stats.failure_reason)
+    test.assertTrue(solver.last_stats.rolled_back)
+    for name, value in before.items():
+        np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+
+
+def device_pairs(contact):
+    """(sample, triangle) pairs of the frozen candidates, with their contact slots' consistency checked."""
+    count = contact._candidate_count
+    entries = contact.contacts.numpy()[:count]
+    pairs = contact.pairs.numpy()
+    triangle_tet = contact.host_tables.triangle_tet
+    found, keys = [], set()
+    for s, target, begin, end in entries:
+        triangles = pairs[begin:end]
+        assert end > begin, (s, target)
+        assert (np.diff(triangles) > 0).all(), (s, target, triangles)  # sorted, no duplicate
+        assert (triangle_tet[triangles] == target).all(), (s, target)
+        assert (int(s), int(target)) not in keys, (s, target)
+        keys.add((int(s), int(target)))
+        found.extend((int(s), int(t)) for t in triangles)
+    return found
+
+
+def host_pairs(tables, fixed, positions, growth, band, width=None):
+    """Brute-force (sample, triangle) candidates from the definition: different tets, not both fixed, and the
+    sample (P1Q3 point in anchor form, or surface vertex) inside the triangle's box grown by ``growth`` at either
+    position set. Returns (definite, ambiguous, offsets): pairs inside by more than ``band`` at a position set;
+    pairs within ``band`` of a box face there and not definitely inside at the other; and, with the grid
+    ``width``, the set of neighbour-cell offsets (centroid cell minus sample cell, in the first position set where
+    the pair is definite) the definite pairs need."""
+    triangles = tables.triangles
+    vertex_tet = tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
+    sample_tet = np.r_[np.repeat(tables.triangle_tet, 3), vertex_tet]
+    allowed = sample_tet[:, None] != tables.triangle_tet[None, :]
+    allowed &= ~(fixed[sample_tet][:, None] & fixed[tables.triangle_tet][None, :])
+    inside_any = np.zeros(allowed.shape, dtype=bool)
+    near_any = np.zeros(allowed.shape, dtype=bool)
+    offsets = set()
+    for x in positions:
+        tri = x[triangles]
+        b = P1Q3
+        points = tri[:, None, 0] + b[None, :, 1:2] * (tri[:, None, 1] - tri[:, None, 0])
+        points = points + b[None, :, 2:3] * (tri[:, None, 2] - tri[:, None, 0])
+        points = np.r_[points.reshape(-1, 3), x[tables.vertex_particle]]
+        lo, hi = tri.min(axis=1) - growth, tri.max(axis=1) + growth
+        margin = np.minimum(points[:, None, :] - lo[None], hi[None] - points[:, None, :]).min(axis=2)
+        new = allowed & (margin > band) & ~inside_any
+        if width is not None:
+            s, k = np.nonzero(new)
+            cells = np.floor(points[s] / width) - np.floor(tri[k].mean(axis=1) / width)
+            offsets |= {tuple(int(v) for v in -c) for c in cells}
+        inside_any |= margin > band
+        near_any |= np.abs(margin) <= band
+    definite = {(int(s), int(t)) for s, t in zip(*np.nonzero(allowed & inside_any), strict=True)}
+    ambiguous = {(int(s), int(t)) for s, t in zip(*np.nonzero(allowed & near_any & ~inside_any), strict=True)}
+    return definite, ambiguous, offsets
+
+
+def test_candidate_query_matches_brute_force(test, device):
+    """The device query finds exactly the brute-force (sample, triangle) set (no duplicate, one contact per sample
+    and target tet, sorted triangle lists), FP64 and FP32.
+
+    Random scene: four tets of very different triangle sizes (2.5 mm, 5 mm and 40 mm cells), two of them fixed
+    (their pairs excluded, their pairs with the moving tets kept), randomly deformed and moved, with step-start and
+    current positions that differ: the fine cube meets the coarse one only at the step start, where the coarse
+    cube's triangles are 40 mm (it is shrunk to 4 mm now, so the grid width must come from both position sets), and
+    meets the fixed ones only now. The growth thickness + normal_smoothing + candidate_padding has a 1 mm smoothing
+    part. Each trial moves the whole scene by a random offset, and the trials together need all 27 neighbour cells
+    (asserted with the device's grid width). Pairs within the rounding band of a box face (``band``) may go either
+    way and are counted. Dyadic scene: 2^-8 m cells and a dyadic growth, one cube exactly ``growth`` above another
+    (its bottom samples lie on the grown boxes' faces: inside, inclusive) and one cube 2^-16 m higher (outside):
+    exact set equality."""
+    rng = np.random.default_rng(3)
+    config = {"normal_stiffness": K, "thickness": 1.0e-3, "candidate_padding": 1.0e-3, "normal_smoothing": 1.0e-3}
+    growth = 3.0e-3
+    rest = [
+        cube((0.0, 0.0, 0.0), (4, 4, 4), 2.5e-3),
+        cube((0.03, 0.0, 0.0), (1, 1, 1), 4.0e-2),
+        cube((0.0, 0.05, 0.0)),
+        cube((0.0, 0.05, 1.2e-2)),
+    ]
+    vector_types = {"fp64": (wp.vec3d, np.float64, 2.0**-53), "fp32": (wp.vec3, np.float32, 2.0**-24)}
+    for precision in PRECISIONS:
+        vector, numpy_type, unit = vector_types[precision]
+        solver, _state, ranges = contact_solver(device, rest, precision=precision, config=config, fixed=(2, 3))
+        contact = solver._tet_contact
+        tables = contact.host_tables
+        test.assertEqual(list(contact.tet_fixed), [False, False, True, True])
+        x_rest = solver.model.particle_q.numpy().astype(np.float64)
+        (a0, a1), (b0, b1), (c0, _c1), (d0, d1) = ranges
+        sample_tet = np.r_[
+            np.repeat(tables.triangle_tet, 3), tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
+        ]
+        offsets = set()
+        for trial in range(9):
+            # Trials 0-2: the step start has the 40 mm triangles; trials 3-8: every triangle is at most 5 mm in both
+            # position sets (a grid width of 8 mm, so that pairs cross cell boundaries in all directions).
+            big = trial < 3
+            current, start = x_rest.copy(), x_rest.copy()
+            centre_b = x_rest[b0:b1].mean(axis=0)
+            # Now: B shrunk to 4 mm, 2 mm beside A in x; the fixed C 1.5 mm beside A in y, the fixed D 1 mm on C.
+            current[b0:b1] = (0.014, 0.005, 0.005) + 0.1 * (x_rest[b0:b1] - centre_b)
+            current[c0:d1] += (0.0, -0.0385, 0.0)
+            current[d0:d1, 2] -= 1.0e-3
+            if big:
+                # Step start: A beside the -x face of the full-size B (2.5 mm), near its far corner; C, D 2 mm apart.
+                start[a0:a1] += (0.0175, 0.026 + 0.001 * trial, 0.027)
+            else:
+                # Step start: the current scene with each body moved by up to 1 mm.
+                start = current.copy()
+                for a, b in ranges:
+                    start[a:b] += rng.uniform(-1.0e-3, 1.0e-3, 3)
+            shift = rng.uniform(-0.05, 0.05, 3)
+            current += shift + rng.uniform(-3.0e-4, 3.0e-4, current.shape)
+            start += shift + rng.uniform(-3.0e-4, 3.0e-4, start.shape)
+            current, start = current.astype(numpy_type).astype(np.float64), start.astype(numpy_type).astype(np.float64)
+            wp.copy(contact.start, wp.array(start.astype(numpy_type), dtype=vector, device=device))
+            contact.refresh(wp.array(current.astype(numpy_type), dtype=vector, device=device))
+            test.assertEqual(int(contact.query_flags.numpy()[0]), 0)
+            test.assertEqual(int(contact.pool.candidates.overflow.numpy()[0]), 0)
+            found = device_pairs(contact)
+            band = 16 * unit * (np.abs(np.r_[current, start]).max() + growth)
+            width = float(contact.width.numpy()[0])
+            definite, ambiguous, needed = host_pairs(tables, contact.tet_fixed, (current, start), growth, band, width)
+            offsets |= needed
+            with test.subTest(precision=precision, trial=trial):
+                test.assertEqual(len(found), len(set(found)))
+                found = set(found)
+                test.assertEqual(definite - found, set())
+                test.assertEqual(found - definite - ambiguous, set())
+                test.assertLessEqual(len(ambiguous), 2)
+                # Step-start-only pairs, pairs within the smoothing part of the growth, and every tet pairing except
+                # the fixed-fixed one.
+                current_only = host_pairs(tables, contact.tet_fixed, (current,), growth, band)[0]
+                test.assertGreater(len(definite - current_only), 20 if big else 0)
+                smooth = host_pairs(tables, contact.tet_fixed, (current, start), growth - 1.0e-3, band)[0]
+                test.assertGreater(len(definite - smooth), 20)
+                pairings = {(int(sample_tet[s]), int(tables.triangle_tet[t])) for s, t in found}
+                test.assertTrue({(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0)} <= pairings)
+                test.assertFalse({(2, 3), (3, 2)} & pairings)
+        with test.subTest(precision=precision, neighbours=True):
+            test.assertEqual(offsets, set(itertools.product((-1, 0, 1), repeat=3)))
+    # Dyadic scene: exact boundaries.
+    cell = 2.0**-8
+    dyadic = {"normal_stiffness": K, "thickness": 2.0**-10, "candidate_padding": 2.0**-10, "normal_smoothing": 2.0**-11}
+    growth = 2.0**-9 + 2.0**-11
+    top = 2 * cell
+    bodies = [
+        cube((0.0, 0.0, 0.0), (2, 2, 2), cell),
+        cube((cell / 2, cell / 2, top + growth), (1, 1, 1), cell),
+        cube((-cell, cell, top + growth + 2.0**-16), (1, 1, 1), cell),
+    ]
+    for precision in PRECISIONS:
+        solver, state, ranges = contact_solver(device, bodies, precision=precision, config=dyadic)
+        contact = evaluate_at(solver, state)
+        x = state.particle_q.numpy().astype(np.float64)
+        definite, ambiguous, _offsets = host_pairs(contact.host_tables, contact.tet_fixed, (x, x), growth, 0.0)
+        found = device_pairs(contact)
+        with test.subTest(precision=precision, dyadic=True):
+            test.assertEqual(len(found), len(set(found)))
+            test.assertEqual(set(found), definite | ambiguous)
+            # B's bottom vertices lie exactly on the grown boxes of A's top triangles (inside); C's lie 2^-16 m above.
+            tables = contact.host_tables
+            vertices, offset = tables.vertex_particle, 3 * contact.triangle_count
+            to_a = [(s, t) for s, t in found if s >= offset and tables.triangle_tet[t] == 0]
+            owners = [next(k for k, (a, b) in enumerate(ranges) if a <= vertices[s - offset] < b) for s, _t in to_a]
+            test.assertGreater(owners.count(1), 0)
+            test.assertEqual(owners.count(2), 0)
 
 
 def test_configuration_enters_the_checkpoint_identity(test, device):
@@ -854,6 +1067,8 @@ for _test in (
     test_planar_press_load,
     test_translation_changes_load_boundedly,
     test_capacity_overflow_rolls_back,
+    test_far_coordinates_fail_as_nonfinite,
+    test_candidate_query_matches_brute_force,
     test_configuration_enters_the_checkpoint_identity,
     test_slot_order_does_not_change_results,
     test_far_apart_matches_disabled,

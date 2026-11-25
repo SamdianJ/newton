@@ -1239,7 +1239,7 @@ class _TetContactProducer(_Producer):
         contact.evaluate(solver._displacement(state), dt)
         overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
         if overflow or dropped:
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete tet contact evaluation")
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, contact.overflow_message(dropped))
         if flags:
             raise _StepFailure(solver.Status.NONFINITE, "Invalid tet contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
