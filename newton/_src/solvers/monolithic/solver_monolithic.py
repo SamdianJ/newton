@@ -64,6 +64,7 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
+from .tet_contact import _TetContact
 from .tet_precision import TetObjective
 
 
@@ -146,6 +147,23 @@ class SolverMonolithic(SolverBase):
     lifetime and checkpoint identity. ``get_cable_contact_diagnostics`` returns
     publication-bound counts, loads and overlaps; enabled checkpoints use schema
     9 (10 together with ``cloth_contact``).
+
+    Experimental ``tet_contact`` enables frictionless contact between different
+    tet bodies (two or more; same-body self-contact is not modeled). Its
+    dictionary requires ``normal_stiffness`` (face stiffness [Pa/m]) and
+    ``thickness`` (contact thickness eps [m]), and accepts
+    ``candidate_padding`` [m] (default ``thickness``), ``normal_smoothing`` [m]
+    (penalty smoothing width, default the solver's ``normal_smoothing``) and
+    bounded ``candidate_capacity`` (sample/target-tet contacts) and
+    ``support_capacity``. Samples are the P1Q3 points of every boundary
+    triangle and every boundary vertex; the sign of the sample distance comes
+    from the target's generalized winding number. Detection is discrete at each
+    Newton refresh: fast crossings are not prevented and deep penetration can be
+    pushed out on the wrong side. Bodies must start without intersection: the
+    check at construction, ``create_state`` and ``reset_state`` (host FP64, zero
+    tolerance) raises ``TetIntersectionError``, so bodies must start with a
+    gap; pre-compressed samples are listed in ``tet_contact_report``. The
+    configuration is fixed for the solver lifetime and checkpoint identity.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -232,6 +250,7 @@ class SolverMonolithic(SolverBase):
         cable_inputs=(),
         cable_contact=None,
         self_collision=None,
+        tet_contact=None,
     ):
         # Reject invalid options before building actors or allocating storage.
         options = MonolithicConfig(
@@ -442,6 +461,19 @@ class SolverMonolithic(SolverBase):
             if cable_contact is None
             else _CableContact(self, cable_contact, smoothing=normal_smoothing, use_cuda_graph=use_cuda_graph)
         )
+        # Raises TetIntersectionError when the Model's positions intersect (plan K5).
+        self._tet_contact = (
+            None
+            if tet_contact is None
+            else _TetContact(self, tet_contact, smoothing=normal_smoothing, use_cuda_graph=use_cuda_graph)
+        )
+        if self._tet_contact is not None and self._tet_contact.report:
+            warnings.warn(
+                f"tet_contact: {len(self._tet_contact.report)} sample(s) start pre-compressed "
+                "(0 <= distance < thickness); see tet_contact_report",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self._guard = min_det_f_guard
 
         # Checkpoint identity.
@@ -492,6 +524,8 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["cloth_contact"] = self._cloth_contact.identity
         if self._cable_contact is not None:
             self._coupled_config["cable_contact"] = self._cable_contact.identity
+        if self._tet_contact is not None:
+            self._coupled_config["tet_contact"] = self._tet_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
         self._kinematics = self._make_kinematics(
@@ -535,7 +569,8 @@ class SolverMonolithic(SolverBase):
                 len(global_rows)
                 + self._contact.triplet_capacity
                 + (0 if self._cloth_contact is None else self._cloth_contact.pool.triplet_capacity)
-                + (0 if self._cable_contact is None else self._cable_contact.pool.triplet_capacity),
+                + (0 if self._cable_contact is None else self._cable_contact.pool.triplet_capacity)
+                + (0 if self._tet_contact is None else self._tet_contact.pool.triplet_capacity),
                 len(internal_rows),
                 0,
                 self.linear_max_iterations,
@@ -803,7 +838,14 @@ class SolverMonolithic(SolverBase):
         """Initialize full integration history with positive dt, optionally from ordinary model state."""
         state = self._states.create(dt=dt, source=source)
         self._self_collision.check(state)
+        if self._tet_contact is not None:
+            self._tet_contact.check(state.particle_q)
         return state
+
+    @property
+    def tet_contact_report(self):
+        """Tet contact samples pre-compressed (0 <= distance < thickness) at the last intersection check."""
+        return () if self._tet_contact is None else tuple(dict(row) for row in self._tet_contact.report)
 
     @property
     def self_collision_report(self):
@@ -816,6 +858,8 @@ class SolverMonolithic(SolverBase):
         try:
             self._states.reset(state, dt=dt)
             self._self_collision.check(state)
+            if self._tet_contact is not None:
+                self._tet_contact.check(state.particle_q)
         except Exception:
             state.assign(backup)
             raise
@@ -1162,6 +1206,8 @@ class SolverMonolithic(SolverBase):
                 self._cloth_contact.refresh(state.particle_q)
             if self._cable_contact is not None:
                 self._cable_contact.refresh(state.particle_q)
+            if self._tet_contact is not None:
+                self._tet_contact.refresh(state.particle_q)
         except ValueError as error:
             raise _StepFailure(self.Status.NONFINITE, str(error)) from error
 
@@ -1171,8 +1217,9 @@ class SolverMonolithic(SolverBase):
             and not self._rigid.has_torque
             and not self._floating.has_torque
             and (self._cloth_contact is None or self._cloth_contact.mu == 0.0)
-            # v1 cable contact is frictionless; keep the condition for when friction is added.
+            # v1 cable and tet contact are frictionless; keep the conditions for when friction is added.
             and (self._cable_contact is None or self._cable_contact.mu == 0.0)
+            and (self._tet_contact is None or self._tet_contact.mu == 0.0)
         )
 
     def _trial_evaluation(self, dt, *, device_result=False):

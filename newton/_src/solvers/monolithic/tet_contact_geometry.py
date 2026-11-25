@@ -759,6 +759,11 @@ class TetIntersectionError(ValueError):
 
 def _describe(item):
     a, b = item["tets"]
+    if item["kind"] == "vertex":
+        return (
+            f"tet {a} vertex sample {item['sample']} (particle {item['particle']}) is inside tet {b} at depth "
+            f"{item['depth']:.6g} m (nearest triangle {item['target_triangle']})"
+        )
     if item["kind"] == "triangles":
         ta, tb = item["triangles"]
         fa, fb = item["faces"]
@@ -930,7 +935,7 @@ def _tet_range(tables, k):
     return range(int(tables.tet_triangle_start[k]), int(tables.tet_triangle_start[k + 1]))
 
 
-def find_initial_intersections(positions, tables: SurfaceTables, eps):
+def find_initial_intersections(positions, tables: SurfaceTables, eps, *, vertex_samples=False):
     """Host FP64 check of every pair of different tets (PRD decision 3, plan K5).
 
     Returns (intersections, pre_compressed). ``intersections`` lists dicts: ``kind`` "triangles" (a strictly
@@ -938,6 +943,10 @@ def find_initial_intersections(positions, tables: SurfaceTables, eps):
     when only edges cross) or "sample" (a sample inside another tet by the winding number over all its
     triangles, depth = -d). ``pre_compressed`` lists (source tet, sample, target tet, d) with 0 <= d < eps, i.e.
     -eps <= g < 0. Coplanar overlaps have no strict triangle crossing; their samples catch them.
+
+    With ``vertex_samples`` the boundary vertices are samples too (the tet contact's samples ``3 T + v`` for
+    surface vertex v): a vertex inside another tet is a "vertex" item (with its particle), and pre-compressed
+    vertices are listed with sample ``3 T + v``.
     """
     x = np.asarray(positions, dtype=np.float64)
     if not (np.isfinite(eps) and eps >= 0):
@@ -979,6 +988,34 @@ def find_initial_intersections(positions, tables: SurfaceTables, eps):
                 )
             for i in np.flatnonzero((d >= 0) & (d < eps)):
                 pre.append((a, int(rows[near[i]]), b, float(d[i])))
+    if vertex_samples:
+        offset = len(tables.sample_triangle)
+        vertex_tet = tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
+        for a in range(tables.tet_count):
+            rows = np.flatnonzero(vertex_tet == a)
+            points = x[tables.vertex_particle[rows]]
+            for b in range(tables.tet_count):
+                if a == b:
+                    continue
+                lo, hi = boxes[b]
+                near = np.flatnonzero(np.all((points >= lo - eps) & (points <= hi + eps), axis=1))
+                if not len(near):
+                    continue
+                d, triangle = _host_signed(points[near], x, tables, b)
+                for i in np.flatnonzero(d < 0):
+                    v = int(rows[near[i]])
+                    intersections.append(
+                        {
+                            "kind": "vertex",
+                            "tets": (a, b),
+                            "sample": offset + v,
+                            "particle": int(tables.vertex_particle[v]),
+                            "target_triangle": int(triangle[i]),
+                            "depth": float(-d[i]),
+                        }
+                    )
+                for i in np.flatnonzero((d >= 0) & (d < eps)):
+                    pre.append((a, offset + int(rows[near[i]]), b, float(d[i])))
     return intersections, pre
 
 
