@@ -120,6 +120,29 @@ class Body:
         return float(np.linalg.norm(e[:, 1] - e[:, 0], axis=1).mean())
 
 
+def face_barycentrics(ab, ac, va, vb, vc, face):
+    """Barycentrics (v, w) = (vb, vc) / (va + vb + vc) of Ericson's face branch, refusing what it cannot answer.
+
+    va + vb + vc is |ab x ac|^2 in exact arithmetic, but its computed value carries the rounding of the dot products
+    it is built from, which grows with the query's distance: a far query can lift a nearly collinear triangle's total
+    above any relative threshold. Degeneracy is therefore decided from |ab x ac|^2 itself, which does not depend on
+    the query (relative to |ab|^2 |ac|^2: sin^2 of the corner angle at or below 1e-12 raises). Rows of ``face`` whose
+    barycentrics lie outside [0, 1] by more than 1e-6 raise as well; other rows are not checked.
+    """
+    total = va + vb + vc
+    safe = np.where(total != 0, total, 1.0)
+    v, w = np.where(total != 0, vb / safe, 0.0), np.where(total != 0, vc / safe, 0.0)
+    normal = np.cross(ab, ac)
+    degenerate = face & ~(_dot(normal, normal) > 1e-12 * _dot(ab, ab) * _dot(ac, ac))
+    if degenerate.any():
+        raise ValueError("closest_point reached the face branch of a degenerate or nearly collinear triangle")
+    tolerance = 1e-6
+    outside = face & ((v < -tolerance) | (w < -tolerance) | (v + w > 1 + tolerance))
+    if outside.any():
+        raise ValueError("closest_point face barycentrics lie outside [0, 1] beyond rounding")
+    return v, w
+
+
 def closest_point(p, a, b, c):
     """Nearest point of p on triangle abc: (point, barycentrics, region), by Ericson's Voronoi-region tests
     (Real-Time Collision Detection, 5.1.5) in FP64. The solver uses a different construction (plane projection
@@ -157,17 +180,7 @@ def closest_point(p, a, b, c):
     take(
         (va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0), b + w[..., None] * (c - b), np.stack([zeros, 1 - w, w], -1), EDGE12
     )
-    total = va + vb + vc
-    v, w = ratio(vb, total), ratio(vc, total)
-    # total is |ab x ac|^2 in exact arithmetic. A nearly collinear triangle can reach this branch with total and
-    # va, vb, vc at rounding size; refuse it (relative to |ab|^2 |ac|^2, sin^2 of the corner angle below 1e-12) and
-    # refuse barycentrics outside [0, 1] beyond rounding.
-    face = ~done
-    scale = _dot(ab, ab) * _dot(ac, ac)
-    tolerance = 1e-6
-    bad = face & (~(total > 1e-12 * scale) | (v < -tolerance) | (w < -tolerance) | (v + w > 1 + tolerance))
-    if bad.any():
-        raise ValueError("closest_point reached the face branch of a degenerate or nearly collinear triangle")
+    v, w = face_barycentrics(ab, ac, va, vb, vc, ~done)
     take(np.ones(shape, dtype=bool), a + v[..., None] * ab + w[..., None] * ac, np.stack([1 - v - w, v, w], -1), FACE)
     return point, bary, region
 
@@ -175,12 +188,20 @@ def closest_point(p, a, b, c):
 def closest_distance_exact(p, a, b, c):
     """Distance from each point p to triangle abc (rows), computed from the exact squared distance in rational
     arithmetic (fractions.Fraction) on the given floating-point values: Ericson's region tests without rounding.
-    Slow (pure Python); for test references on small point sets."""
+    Slow (pure Python); for test references on small point sets. A triangle with two coincident vertices (a
+    zero-length edge, whose edge parameter would divide 0 by 0) raises, naming the row and its vertices."""
     from fractions import Fraction  # noqa: PLC0415
 
     p, a, b, c = np.broadcast_arrays(*(np.atleast_2d(np.asarray(v, dtype=float)) for v in (p, a, b, c)))
     if not all(np.isfinite(v).all() for v in (p, a, b, c)):
         raise ValueError("closest_distance_exact needs finite points and triangle vertices")
+    coincident = np.all(a == b, axis=-1) | np.all(b == c, axis=-1) | np.all(c == a, axis=-1)
+    if coincident.any():
+        row = int(np.flatnonzero(coincident)[0])
+        raise ValueError(
+            f"closest_distance_exact: triangle {row} has coincident vertices "
+            f"a={a[row].tolist()}, b={b[row].tolist()}, c={c[row].tolist()}"
+        )
 
     def sub(x, y):
         return [x[i] - y[i] for i in range(3)]

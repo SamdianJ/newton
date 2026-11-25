@@ -573,6 +573,11 @@ def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, sur
     """1 when p lies in (or on) an element of ``tet``, 0 when it lies in none, -1 when p or an element vertex is
     not finite or the orientation arithmetic overflows.
 
+    Preconditions: the elements, in the anchor-relative coordinates given, form a valid tiling of the body: none is
+    inverted and none is degenerate (each keeps the orientation of its rest volume, away from zero). An inverted
+    element overlaps its neighbours and the union is no longer the body, so the answer is undefined; an element
+    whose computed volume is exactly zero is skipped.
+
     Closed test: p is in an element (of nonzero computed volume) unless one of its four barycentric volumes has,
     beyond its rounding bound, the opposite sign of the element. Shared vertices have identical anchor-relative
     coordinates, so the elements tile exactly in those coordinates; a point there in or on the union is accepted

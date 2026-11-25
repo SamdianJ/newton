@@ -1181,56 +1181,72 @@ def test_slivers_and_degenerate_triangles(test, device):
     them, exactly in the plane (z = 0), else +-0.25 mm off it; at least 5% fall in the face region (asserted). The
     error of an accepted face point comes from the rounding of its barycentrics (triple products over |n|^2 with
     |n| = L h): the point slides along the sliver by about s = u |a p| A, and |p - c| errs by up to s as z -> 0.
-    Each in-plane point must stay within -8 u L .. s + 8 u L of the reference (u the unit roundoff); the constant 1
-    in front of s is empirical (CPU, FP32 and FP64: up to 0.48 s, a margin of about 2). Off-plane points keep the
-    FP64 bound of 1e-15 m (measured <= 4e-19 m); off-plane FP32 points use the in-plane bound. The FP32 subtest at
-    A = 1e3 (bound about 3.7e-7 m, measured 2.7e-8 m, height 5 um) is the one that separates a face test falling
-    back to an edge (error up to h, the round-2 failure) and the previous Ericson code (9.9 um); at A = 1e4 the
-    bound (about 3.7e-6 m) exceeds the 0.5 um height. Barycentrics lie in [0, 1], sum to 1 and rebuild the point. A
-    triangle with a zero normal is DEGENERATE, skipped among candidates, and only-degenerate candidates give
-    STATUS_NO_CANDIDATE."""
-    rng = np.random.default_rng(0)
+    Each in-plane point must stay within -8 u L .. s + 8 u L of the reference (u the unit roundoff). The constant 1
+    in front of s is empirical: on this test's points (CPU) the largest in-plane error is 0.26 s (FP64) and 0.30 s
+    (FP32), both for the A = 1e4 cap; the 0.48 s of the PR2 record came from a probe's point set. Off-plane points
+    keep the FP64 bound of 1e-15 m (measured <= 4e-19 m); off-plane FP32 points use the in-plane bound. The FP32
+    subtest at A = 1e3 (bound about 3.7e-7 m, measured 2.7e-8 m, height 5 um) is the one that separates a face test
+    falling back to an edge (error up to h, the round-2 failure) and the previous Ericson code (9.9 um); at A = 1e4
+    the bound (about 3.7e-6 m) exceeds the 0.5 um height.
+
+    The solver evaluates the target triangle relative to the sample's anchor, so its vertex a is not at the origin.
+    A second set translates every point by 10 mm (a random direction): the differences b - a, c - a and p - a now
+    round by about u |a| as well, which the bound covers by s = u (|a p| + |a|) A and the rounding 8 u M (M the
+    largest input norm of the row); at the origin |a| = 0 and M < 7.5 mm, so both reduce to the bounds above.
+    Measured on this test's translated points (CPU): in-plane errors at most 0.06 s, and no error below -0.14 of
+    the rounding term.
+
+    Barycentrics lie in [0, 1], sum to 1 and rebuild the point. A triangle with a zero normal is DEGENERATE, skipped
+    among candidates, and only-degenerate candidates give STATUS_NO_CANDIDATE."""
     length = 5.0e-3
-    for kind, aspect in itertools.product(("cap", "needle"), (1.0e3, 1.0e4)):
-        n = 4000
-        a = np.zeros((n, 3))
-        b = np.tile([length, 0.0, 0.0], (n, 1))
-        c = np.tile([length / 2 if kind == "cap" else length / aspect, length / aspect, 0.0], (n, 1))
-        frame = np.linalg.qr(rng.normal(size=(3, 3)))[0]
-        height = length / aspect
-        offset = np.where(np.arange(n) % 2 == 0, 0.0, rng.uniform(-2.5e-4, 2.5e-4, n))
-        local = np.stack(
-            [rng.uniform(-0.25, 1.25, n) * length, rng.uniform(-height, 2 * height, n), offset],
-            axis=1,
-        )
-        a, b, c = a @ frame.T, b @ frame.T, c @ frame.T
-        p = local @ frame.T
-        for precision, (_scalar, vector, numpy_type) in DTYPES.items():
-            with test.subTest(kind=kind, aspect=aspect, precision=precision):
-                arrays = [wp.array(v.astype(numpy_type), dtype=vector, device=device) for v in (p, a, b, c)]
-                out = wp.zeros(n, dtype=vector, device=device)
-                bary = wp.zeros(n, dtype=vector, device=device)
-                region = wp.zeros(n, dtype=int, device=device)
-                wp.launch(_closest, dim=n, inputs=[*arrays, out, bary, region], device=device)
-                pr, ar, br, cr = (v.astype(numpy_type).astype(float) for v in (p, a, b, c))
-                reference = oracle.closest_distance_exact(pr, ar, br, cr)
-                q, w = out.numpy().astype(float), bary.numpy().astype(float)
-                error = np.linalg.norm(pr - q, axis=1) - reference
-                rounding = 8 * UNIT[precision] * 7.5e-3
-                slide = UNIT[precision] * np.linalg.norm(pr - ar, axis=1) * aspect
-                in_plane = offset == 0
-                np.testing.assert_array_less(-rounding, error)
-                if precision == "fp64":
-                    np.testing.assert_array_less(error[in_plane], slide[in_plane] + rounding)
-                    test.assertLessEqual(np.abs(error[~in_plane]).max(), 1e-15)
-                else:
-                    np.testing.assert_array_less(error, slide + rounding)
-                test.assertTrue((region.numpy() >= 0).all())
-                test.assertGreater(int((region.numpy() == REGION_FACE).sum()), n // 20)
-                test.assertTrue((w >= 0).all() and (w <= 1).all())
-                np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=8 * UNIT[precision])
-                rebuilt = w[:, :1] * ar + w[:, 1:2] * br + w[:, 2:3] * cr
-                np.testing.assert_allclose(rebuilt, q, rtol=0, atol=8 * UNIT[precision] * 7.5e-3)
+    for shift in (0.0, 1.0e-2):
+        rng = np.random.default_rng(0)
+        for kind, aspect in itertools.product(("cap", "needle"), (1.0e3, 1.0e4)):
+            n = 4000
+            a = np.zeros((n, 3))
+            b = np.tile([length, 0.0, 0.0], (n, 1))
+            c = np.tile([length / 2 if kind == "cap" else length / aspect, length / aspect, 0.0], (n, 1))
+            frame = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+            height = length / aspect
+            offset = np.where(np.arange(n) % 2 == 0, 0.0, rng.uniform(-2.5e-4, 2.5e-4, n))
+            local = np.stack(
+                [rng.uniform(-0.25, 1.25, n) * length, rng.uniform(-height, 2 * height, n), offset],
+                axis=1,
+            )
+            a, b, c = a @ frame.T, b @ frame.T, c @ frame.T
+            p = local @ frame.T
+            if shift:
+                direction = rng.normal(size=3)
+                translation = shift * direction / np.linalg.norm(direction)
+                a, b, c, p = a + translation, b + translation, c + translation, p + translation
+            for precision, (_scalar, vector, numpy_type) in DTYPES.items():
+                with test.subTest(kind=kind, aspect=aspect, precision=precision, shift=shift):
+                    arrays = [wp.array(v.astype(numpy_type), dtype=vector, device=device) for v in (p, a, b, c)]
+                    out = wp.zeros(n, dtype=vector, device=device)
+                    bary = wp.zeros(n, dtype=vector, device=device)
+                    region = wp.zeros(n, dtype=int, device=device)
+                    wp.launch(_closest, dim=n, inputs=[*arrays, out, bary, region], device=device)
+                    pr, ar, br, cr = (v.astype(numpy_type).astype(float) for v in (p, a, b, c))
+                    reference = oracle.closest_distance_exact(pr, ar, br, cr)
+                    q, w = out.numpy().astype(float), bary.numpy().astype(float)
+                    error = np.linalg.norm(pr - q, axis=1) - reference
+                    largest = np.max([np.linalg.norm(v, axis=1) for v in (pr, ar, br, cr)], axis=0)
+                    test.assertTrue(shift or (largest < 7.5e-3).all())
+                    rounding = 8 * UNIT[precision] * np.maximum(7.5e-3, largest)
+                    slide = UNIT[precision] * (np.linalg.norm(pr - ar, axis=1) + np.linalg.norm(ar, axis=1)) * aspect
+                    in_plane = offset == 0
+                    np.testing.assert_array_less(-rounding, error)
+                    if precision == "fp64":
+                        np.testing.assert_array_less(error[in_plane], slide[in_plane] + rounding[in_plane])
+                        test.assertLessEqual(np.abs(error[~in_plane]).max(), 1e-15)
+                    else:
+                        np.testing.assert_array_less(error, slide + rounding)
+                    test.assertTrue((region.numpy() >= 0).all())
+                    test.assertGreater(int((region.numpy() == REGION_FACE).sum()), n // 20)
+                    test.assertTrue((w >= 0).all() and (w <= 1).all())
+                    np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=8 * UNIT[precision])
+                    rebuilt = w[:, :1] * ar + w[:, 1:2] * br + w[:, 2:3] * cr
+                    np.testing.assert_allclose(rebuilt, q, rtol=0, atol=rounding.max())
     # A zero-normal triangle in a scene: collapse a top-face triangle by moving one vertex onto another.
     scene = cube_scene()
     x = scene.positions.copy()
@@ -1422,8 +1438,10 @@ def test_initial_triangle_depth_is_the_corner_depth(test, device):
 
 def test_oracle_guards(test, device):
     """The FP64 oracle refuses what it cannot answer instead of returning NaN or a wrong point: a non-finite input or
-    a degenerate or nearly collinear triangle reached in the face branch (closest point), a non-finite query or
-    vertex, or a query on a vertex (winding number)."""
+    a degenerate or nearly collinear triangle reached in the face branch (closest point; decided by |ab x ac|^2,
+    whatever the query's distance), face barycentrics outside [0, 1], coincident vertices in the exact reference, a
+    non-finite query or vertex, or a query on a vertex (winding number). The exact reference matches analytic
+    distances in vertex, edge and face regions."""
     del device
     a, b, c = np.zeros(3), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
     point, _bary, region = oracle.closest_point(np.array([0.2, 0.3, 0.5]), a, b, c)
@@ -1431,18 +1449,71 @@ def test_oracle_guards(test, device):
     test.assertEqual(int(region), oracle.FACE)
     with test.assertRaisesRegex(ValueError, "finite"):
         oracle.closest_point(np.array([np.nan, 0.0, 0.0]), a, b, c)
+
+    def sine_squared(a, b, c):
+        normal = np.cross(b - a, c - a)
+        return float(normal @ normal / (((b - a) @ (b - a)) * ((c - a) @ (c - a))))
+
     # A nearly collinear triangle with non-representable vertices reaches the face branch with rounding-sized
-    # va, vb, vc (here total = 4.9e-17 against |ab|^2 |ac|^2 = 0.29; the unguarded result is a "face" point 1.5e-5 m
-    # farther than the segment): refused.
+    # va, vb, vc (the unguarded result was a "face" point 1.5e-5 m farther than the segment): refused, since
+    # |ab x ac|^2 / (|ab|^2 |ac|^2) is far below 1e-12.
+    collinear = (np.array([0.1, 0.2, 0.3]), np.array([0.4, 0.5, 0.6]), np.array([0.7, 0.8, 0.9]))
+    test.assertLess(sine_squared(*collinear), 1e-24)
     with test.assertRaisesRegex(ValueError, "nearly collinear"):
-        oracle.closest_point(
-            np.array([0.5327930025449658, 0.6332550881259066, 0.7186277941469303]),
-            np.array([0.1, 0.2, 0.3]),
-            np.array([0.4, 0.5, 0.6]),
-            np.array([0.7, 0.8, 0.9]),
-        )
-    # The exact reference agrees with the face distance of a regular triangle.
-    test.assertAlmostEqual(oracle.closest_distance_exact(np.array([0.2, 0.3, 0.5]), a, b, c)[0], 0.5, delta=1e-16)
+        oracle.closest_point(np.array([0.5327930025449658, 0.6332550881259066, 0.7186277941469303]), *collinear)
+    # A far query (1e6 m off a tilted triangle of height 1e-8 m on a 1 m base, sin^2 = 4e-16): the rounding of
+    # the query-dependent va + vb + vc lifts it to about 2e-10 |ab|^2 |ac|^2, which a threshold on that sum let
+    # through to a wrong face point (barycentrics (0.25, 0.25, 0.5) for the true (0.35, 0.35, 0.3)); the
+    # query-independent |ab x ac|^2 refuses it.
+    sliver = (
+        np.zeros(3),
+        np.array([-0.23813772081825824, 0.8979892602955535, 0.37000772196986603]),
+        np.array([-0.11906886996242495, 0.44899462866859513, 0.1850038584263083]),
+    )
+    test.assertLess(sine_squared(*sliver), 1e-12)
+    with test.assertRaisesRegex(ValueError, "nearly collinear"):
+        oracle.closest_point(np.array([-175031.0115605591, -414409.3802015977, 893100.7841186039]), *sliver)
+    # The same far query on a regular triangle is answered: distance to rounding.
+    far = np.array([0.2, 0.3, 1.0e6])
+    point, _bary, region = oracle.closest_point(far, a, b, c)
+    test.assertEqual(int(region), oracle.FACE)
+    test.assertEqual(float(np.linalg.norm(far - point)), 1.0e6)
+    # The barycentric guard of the face branch (rounding can only reach it, so its inputs are set directly).
+    ab, ac = b - a, c - a
+    v, w = oracle.face_barycentrics(ab, ac, np.array(0.5), np.array(0.2), np.array(0.3), np.array(True))
+    test.assertEqual((float(v), float(w)), (0.2, 0.3))
+    for va, vb, vc in ((0.5, -0.1, 0.6), (0.5, 0.6, -0.1), (-0.5, 0.8, 0.7)):
+        with test.assertRaisesRegex(ValueError, "outside"):
+            oracle.face_barycentrics(ab, ac, np.array(va), np.array(vb), np.array(vc), np.array(True))
+        # Rows outside the face branch are not checked.
+        oracle.face_barycentrics(ab, ac, np.array(va), np.array(vb), np.array(vc), np.array(False))
+    # The exact reference: face, edge and vertex regions against analytic distances.
+    for p, expected in (
+        ((0.2, 0.3, 0.5), 0.5),  # face
+        ((-0.3, -0.4, 0.12), np.sqrt(0.3**2 + 0.4**2 + 0.12**2)),  # vertex a
+        ((1.5, -0.5, 0.2), np.sqrt(0.5**2 + 0.5**2 + 0.2**2)),  # vertex b
+        ((-0.1, 1.25, -0.3), np.sqrt(0.1**2 + 0.25**2 + 0.3**2)),  # vertex c
+        ((0.4, -0.7, 0.3), np.sqrt(0.7**2 + 0.3**2)),  # edge ab
+        ((0.8, 0.8, -0.1), np.sqrt(0.6**2 / 2 + 0.1**2)),  # edge bc
+        ((-0.25, 0.5, 0.1), np.sqrt(0.25**2 + 0.1**2)),  # edge ca
+    ):
+        with test.subTest(exact=p):
+            distance = oracle.closest_distance_exact(np.array(p), a, b, c)[0]
+            test.assertAlmostEqual(distance, expected, delta=4e-16)
+            test.assertAlmostEqual(
+                distance,
+                float(np.linalg.norm(np.array(p) - oracle.closest_point(np.array(p), a, b, c)[0])),
+                delta=4e-16,
+            )
+    # Coincident vertices (a zero-length edge) raise naming the row and its vertices, not ZeroDivisionError.
+    for corners in ((a, a, c), (a, b, b), (c, b, c)):
+        with test.assertRaisesRegex(ValueError, r"triangle 1 has coincident vertices"):
+            oracle.closest_distance_exact(
+                np.array([[0.3, 0.2, 0.1], [0.5, 0.2, 1.0]]),
+                np.stack([a, corners[0]]),
+                np.stack([b, corners[1]]),
+                np.stack([c, corners[2]]),
+            )
     # Exactly degenerate triangles resolve in Ericson's vertex and edge branches (finite points on the segment).
     for corners in ((a, b, 2 * b), (a, a, c), (b, b, b)):
         point, _bary, region = oracle.closest_point(np.array([0.5, 0.2, 1.0]), *corners)
@@ -1488,6 +1559,32 @@ def test_inside_element_is_closed_on_shared_faces(test, device):
                 test.assertEqual(len(outside), 0, f"{len(outside)} of {len(triangles)} points not inside: {outside}")
 
 
+def test_inside_element_slack_is_capped(test, device):
+    """The closed inside-element test moves a boundary face outward by at most 48 u L^3 / A (A the face area, L the
+    largest distance from the point to the face's vertices; ``inside_element``): a point 4 times that far outside a
+    boundary face of a rotated cube is outside, in FP64 and FP32. One point over the centroid of each of the 48
+    boundary triangles; the FP64 reference confirms each point lies outside its face by the intended height on the
+    rounded inputs."""
+    vertices, tets = grid_body((2, 2, 2), 5.0e-3, origin=(-5.0e-3, -5.0e-3, -5.0e-3))
+    vertices = vertices @ rotation((1, 2, 3), 37.0).T
+    scene = Scene((vertices, tets))
+    corners = vertices[scene.tables.triangles]
+    normal = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    area = 0.5 * np.linalg.norm(normal, axis=1)
+    unit = normal / (2.0 * area[:, None])
+    centroid = corners.mean(axis=1)
+    reach = np.linalg.norm(corners - centroid[:, None, :], axis=2).max(axis=1)
+    for precision in DTYPES:
+        with test.subTest(precision=precision):
+            height = 4.0 * 48.0 * UNIT[precision] * reach**3 / area
+            points = centroid + height[:, None] * unit
+            result = evaluate(device, precision, scene, points, 0, "inside_element")
+            reference = truth(scene, result["positions"], result["points"], 0)
+            np.testing.assert_allclose(reference["d"], height, rtol=0.05)
+            outside = np.flatnonzero(~(result["d"] > 0))
+            test.assertEqual(len(outside), 0, f"{len(outside)} of {len(points)} points not outside: {outside}")
+
+
 class TestMonolithicContactTetGeometry(unittest.TestCase):
     pass
 
@@ -1498,6 +1595,7 @@ for _test in (
     test_gradient_matches_finite_differences,
     test_signs_at_features,
     test_inside_element_is_closed_on_shared_faces,
+    test_inside_element_slack_is_capped,
     test_deep_penetration_is_recorded,
     test_planar_press_load,
     test_translation_changes_load_boundedly,
