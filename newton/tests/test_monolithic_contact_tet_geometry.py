@@ -1459,6 +1459,35 @@ def test_oracle_guards(test, device):
         oracle.winding_number(scene.positions[body.vertices[:1]], scene.positions, body)
 
 
+def test_inside_element_is_closed_on_shared_faces(test, device):
+    """Points on faces shared by two elements lie inside the body, and every sign method says so in FP64 and FP32.
+    Each shared face is itself the sample triangle (three anchors, two points each), so the sample point comes from
+    the same anchor-relative vertices as the elements and lies on the face up to rounding. An inclusive test
+    (barycentric volumes >= 0) has holes there: both elements can round the shared volume below zero (CPU here; on
+    CUDA, FMA contraction does so even at exactly symmetric points, test 2)."""
+    vertices, tets = grid_body((2, 2, 2), 5.0e-3)
+    rng = np.random.default_rng(0)
+    # A smooth deformation and a world offset: no symmetric coordinates; every element stays positive.
+    x = vertices + 4.0e-4 * np.sin(397.0 * vertices[:, [1, 2, 0]] + rng.uniform(0.0, 6.0, 3)) + (0.3, -0.2, 0.15)
+    test.assertTrue((oracle.orient(*(x[tets[:, i]] for i in range(4))) > 0).all())
+    scene = Scene((x, tets))
+    owners = {}
+    for tet in tets:
+        for skip in range(4):
+            owners.setdefault(tuple(sorted(int(v) for v in np.delete(tet, skip))), []).append(tet)
+    shared = [face for face, elements in owners.items() if len(elements) == 2]
+    triangles = np.array([np.roll(face, r % 3) for face in shared for r in range(6)])
+    beta = 0.1 + 0.7 * rng.dirichlet((2.0, 2.0, 2.0), len(triangles))  # each in [0.1, 0.8]
+    for precision in DTYPES:
+        for method in SIGN_METHODS:
+            with test.subTest(precision=precision, method=method):
+                result = evaluate(device, precision, scene, None, 0, method, samples=(triangles, beta))
+                reference = truth(scene, result["positions"], result["points"], 0)
+                test.assertTrue((reference["d"] < 0).all())
+                outside = np.flatnonzero(~(result["d"] < 0))
+                test.assertEqual(len(outside), 0, f"{len(outside)} of {len(triangles)} points not inside: {outside}")
+
+
 class TestMonolithicContactTetGeometry(unittest.TestCase):
     pass
 
@@ -1468,6 +1497,7 @@ for _test in (
     test_regions_are_continuous,
     test_gradient_matches_finite_differences,
     test_signs_at_features,
+    test_inside_element_is_closed_on_shared_faces,
     test_deep_penetration_is_recorded,
     test_planar_press_load,
     test_translation_changes_load_boundedly,

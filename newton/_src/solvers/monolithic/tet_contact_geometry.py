@@ -542,9 +542,44 @@ def _orientation(a: Any, b: Any, c: Any, d: Any):
 
 
 @wp.func
+def _unit_roundoff(x: wp.float32):
+    return wp.float32(5.9604644775390625e-08)  # 2^-24
+
+
+@wp.func
+def _unit_roundoff(x: wp.float64):
+    return wp.float64(1.1102230246251565e-16)  # 2^-53
+
+
+@wp.func
+def _orientation_with_bound(a: Any, b: Any, c: Any, d: Any):
+    """``_orientation`` and a bound on its rounding error: 16 u times the sum of the magnitudes of its six
+    products, twice the first-order bound 8 u (three rounded differences, at most five roundings in the products
+    and sums, with or without FMA contraction; Shewchuk's orient3d filter uses 7 u)."""
+    e = b - a
+    f = c - a
+    g = d - a
+    volume = wp.dot(e, wp.cross(f, g))
+    products = (
+        wp.abs(e[0]) * (wp.abs(f[1] * g[2]) + wp.abs(f[2] * g[1]))
+        + wp.abs(e[1]) * (wp.abs(f[2] * g[0]) + wp.abs(f[0] * g[2]))
+        + wp.abs(e[2]) * (wp.abs(f[0] * g[1]) + wp.abs(f[1] * g[0]))
+    )
+    return volume, type(volume)(16.0) * _unit_roundoff(volume) * products
+
+
+@wp.func
 def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, surface: Surface, tet: int):
-    """1 when p lies in (or on) an element of ``tet`` (its four barycentric volumes have the element's sign), 0
-    when it lies in none, -1 when p or an element vertex is not finite."""
+    """1 when p lies in (or on) an element of ``tet``, 0 when it lies in none, -1 when p or an element vertex is
+    not finite or the orientation arithmetic overflows.
+
+    Closed test: p is in an element (of nonzero computed volume) unless one of its four barycentric volumes has,
+    beyond its rounding bound, the opposite sign of the element. Shared vertices have identical anchor-relative
+    coordinates, so the elements tile exactly in those coordinates; a point there in or on the union is accepted
+    by some element. An inclusive test (volumes >= 0) leaves holes on shared faces where both elements round the
+    shared volume below zero, e.g. with FMA contraction on CUDA. The slack moves each face outward by at most
+    48 u L^3 / A (A the face area, L the largest distance from p to its vertices), about 110 u L for an
+    equilateral face."""
     found = int(0)
     finite = int(1)
     zero = type(p[0])(0.0)
@@ -555,16 +590,15 @@ def inside_element(p: Any, x0: wp.array[Any], u: wp.array[Any], anchor: int, sur
         c = anchor_relative(x0, u, e[2], anchor)
         d = anchor_relative(x0, u, e[3], anchor)
         volume = _orientation(a, b, c, d)
-        if not (wp.isfinite(p) and wp.isfinite(volume)):
+        v0, t0 = _orientation_with_bound(p, b, c, d)
+        v1, t1 = _orientation_with_bound(a, p, c, d)
+        v2, t2 = _orientation_with_bound(a, b, p, d)
+        v3, t3 = _orientation_with_bound(a, b, c, p)
+        if not (wp.isfinite(p) and wp.isfinite(volume) and wp.isfinite(t0 + t1 + t2 + t3)):
             finite = int(0)
         elif volume != zero:
             s = wp.sign(volume)
-            if (
-                s * _orientation(p, b, c, d) >= zero
-                and s * _orientation(a, p, c, d) >= zero
-                and s * _orientation(a, b, p, d) >= zero
-                and s * _orientation(a, b, c, p) >= zero
-            ):
+            if s * v0 >= -t0 and s * v1 >= -t1 and s * v2 >= -t2 and s * v3 >= -t3:
                 found = int(1)
     if finite == 0:
         found = int(-1)
