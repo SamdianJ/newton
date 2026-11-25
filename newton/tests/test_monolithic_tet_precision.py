@@ -163,8 +163,12 @@ def test_rotated_rest_coverage(test, device):
             test.assertLessEqual(float(np.max(jitter / allowance)), 1.0)
 
 
-def grids(device, offsets, *, cells=(6, 5, 5), fixed=True):
-    """Disconnected soft grids at the given x offsets [m]; by default 6 x 5 x 5 cells (750 tets, 252 particles) each."""
+def grids(device, offsets, *, cells=(6, 5, 5), fixed=True, row_sum_mass=False):
+    """Disconnected soft grids at the given x offsets [m]; by default 6 x 5 x 5 cells (750 tets, 252 particles) each.
+
+    ``fixed`` fixes the left face of every grid. ``row_sum_mass`` replaces the builder's particle
+    masses (a whole cell per node) by the tet row sums, which consistent mass requires.
+    """
     builder = newton.ModelBuilder(gravity=(0.3, -0.2, -9.81))
     for offset in offsets:
         builder.add_soft_grid(
@@ -185,14 +189,12 @@ def grids(device, offsets, *, cells=(6, 5, 5), fixed=True):
             add_surface_mesh_edges=False,
             particle_radius=0.001,
         )
-    if not fixed:
-        # The grid helper assigns each node a whole cell mass; consistent mass needs the tet row sums.
+    if row_sum_mass:
         mass = np.zeros(len(builder.particle_q))
         for ids, pose in zip(builder.tet_indices, builder.tet_poses, strict=True):
             volume = 1 / (6 * np.linalg.det(np.asarray(pose, dtype=float).reshape(3, 3)))
             np.add.at(mass, list(ids), 1000 * volume / 4)
         builder.particle_mass = mass.tolist()
-        builder.particle_inv_mass = (1 / mass).tolist()
     return builder.finalize(device=device)
 
 
@@ -225,26 +227,32 @@ def _tree_parts(particle, element):
 
 
 PRECISIONS = ((wp.float64, wp.vec3d, np.float64), (wp.float32, wp.vec3, np.float32))
+# Deformations. One sum can give a wrong order the same bits by chance, so the tests reduce several
+# and require their data to tell every wrong order apart at least once.
+PHASES = tuple(0.37 * index for index in range(12))
+WRONG_ORDERS = ("batch-aligned chunks", "reversed chunk sums")
 
 
-PHASES = (0.0, 0.7, 1.9)
-
-
-def _bodies(device, offsets, mass_mode):
-    """Consistent mass needs the builder's masses on every particle, so those bodies have no fixed face."""
-    return grids(device, offsets, fixed=mass_mode == "lumped")
+def _bodies(device, offsets, mass_mode, **options):
+    """Lumped mass on bodies with a fixed face; consistent mass on free bodies with tet row-sum masses."""
+    consistent = mass_mode == "consistent"
+    return grids(device, offsets, fixed=not consistent, row_sum_mass=consistent, **options)
 
 
 def test_energy_sum_order(test, device):
     """The energy parts follow the fixed tree of the world's particles and elements, not the device's order."""
     for (dtype, vector, native), mass_mode in product(PRECISIONS, ("lumped", "consistent")):
         model = _bodies(device, [0.0], mass_mode)
-        # One deformation may give a plain left-to-right sum the same bits by chance.
         separated = False
         for phase in PHASES:
+            obj = _evaluated(model, dtype, vector, native, mass_mode=mass_mode, phase=phase)
+            particle, element = obj._particle_parts.numpy(), obj._element_parts.numpy()
+            # Whether this data tells the tree from a plain left-to-right sum of the elastic energies.
+            plain = native(0)
+            for value in element[1]:
+                plain = native(plain + value)
+            separated |= plain.tobytes() != tree_sum(element[1]).tobytes()
             with test.subTest(dtype=native.__name__, mass_mode=mass_mode, phase=phase):
-                obj = _evaluated(model, dtype, vector, native, mass_mode=mass_mode, phase=phase)
-                particle, element = obj._particle_parts.numpy(), obj._element_parts.numpy()
                 test.assertGreater(particle.shape[1], 128)
                 test.assertGreater(element.shape[1], 128)
                 # Consistent mass puts the inertia on the elements, lumped mass on the particles.
@@ -252,56 +260,55 @@ def test_energy_sum_order(test, device):
                 parts = obj.parts.numpy()
                 test.assertEqual(parts.shape, (3,))
                 test.assertEqual(parts.tobytes(), _tree_parts(particle, element).tobytes())
-                plain = native(0)
-                for value in element[1]:
-                    plain = native(plain + value)
-                separated |= plain.tobytes() != tree_sum(element[1]).tobytes()
         with test.subTest(dtype=native.__name__, mass_mode=mass_mode):
             test.assertTrue(separated)
 
 
 def test_energy_sum_worlds(test, device):
-    """Two tet bodies evaluated as two worlds give each world the energy parts it has alone."""
-    offsets = (0.0, 0.7)
+    """Two tet bodies evaluated as two worlds give each world the energy parts it has alone, in its own tree."""
+    # 8 x 6 x 6 cells: 1440 tets (twelve chunks) and 441 particles (four chunks) per body, so that
+    # reversing the chunk sums changes the order of both reductions.
+    offsets, cells = (0.0, 0.7), (8, 6, 6)
     for (dtype, vector, native), mass_mode in product(PRECISIONS, ("lumped", "consistent")):
-        both = _bodies(device, offsets, mass_mode)
+        both = _bodies(device, offsets, mass_mode, cells=cells)
+        solos = [_bodies(device, [offset], mass_mode, cells=cells) for offset in offsets]
         tets, particles = both.tet_count // 2, both.particle_count // 2
-        worlds = np.repeat(np.arange(2), tets).astype(np.int32)
-        # Two orders the solver must not use: chunks aligned to the batch, and the chunk sums reversed.
-        # Each must differ from the second world's own tree on at least one sum of one deformation (its
-        # elements start at 750 and its particles at 216 or 252, none a multiple of the chunk).
-        separated = {"batch-aligned chunks": False, "reversed chunk sums": False}
-        for phase in PHASES:
-            with test.subTest(dtype=native.__name__, mass_mode=mass_mode, phase=phase):
+        # The second variant puts the first body in world 1: a world is not a position in the batch.
+        for order in ((0, 1), (1, 0)):
+            worlds = np.repeat(np.asarray(order, dtype=np.int32), tets)
+            separated = dict.fromkeys(product(("particle", "element"), WRONG_ORDERS), False)
+            for phase in PHASES:
                 options = {"mass_mode": mass_mode, "phase": phase}
                 batch = _evaluated(both, dtype, vector, native, tet_world=worlds, world_count=2, **options)
-                parts = batch.parts.numpy()
-                test.assertEqual(parts.shape, (6,))
-                ids = batch.ids.numpy()
-                element = batch._element_parts.numpy()
-                for world, offset in enumerate(offsets):
-                    solo = _evaluated(_bodies(device, [offset], mass_mode), dtype, vector, native, **options)
-                    mine = ids // particles == world
-                    # The per-particle and per-element terms of a world do not depend on the other world.
-                    np.testing.assert_array_equal(batch._particle_parts.numpy()[:, mine], solo._particle_parts.numpy())
-                    np.testing.assert_array_equal(element[:, worlds == world], solo._element_parts.numpy())
-                    test.assertEqual(parts[3 * world : 3 * world + 3].tobytes(), solo.parts.numpy().tobytes())
-                    # With consistent mass every world's element inertia is nonzero and enters its own inertia part.
-                    test.assertEqual(bool(element[0, worlds == world].any()), mass_mode == "consistent")
-                test.assertFalse(np.array_equal(parts[:3], parts[3:]))
-                # Every nonzero sum of the second world counts: a single sum of a few chunks can give a
-                # wrong order the same bits by chance.
-                particle = batch._particle_parts.numpy()
-                tets_2, particles_2 = np.flatnonzero(worlds == 1), np.flatnonzero(ids // particles == 1)
-                for terms, positions in ((element, tets_2), (particle, particles_2)):
+                parts, body = batch.parts.numpy(), batch.ids.numpy() // particles
+                particle, element = batch._particle_parts.numpy(), batch._element_parts.numpy()
+                # Whether this data tells the tree of the second body, whose terms do not start at the
+                # beginning of the batch nor at a chunk boundary, from the two wrong orders.
+                for name, terms, positions in (
+                    ("particle", particle, np.flatnonzero(body == 1)),
+                    ("element", element, np.arange(tets, 2 * tets)),
+                ):
                     for values in terms[:, positions]:
-                        if not values.any():
-                            continue
-                        expected = tree_sum(values).tobytes()
-                        separated["batch-aligned chunks"] |= expected != block_sum(values, positions).tobytes()
-                        separated["reversed chunk sums"] |= expected != tree_sum(values, reverse=True).tobytes()
-        with test.subTest(dtype=native.__name__, mass_mode=mass_mode):
-            test.assertEqual(separated, dict.fromkeys(separated, True))
+                        if values.any():
+                            expected = tree_sum(values).tobytes()
+                            separated[name, WRONG_ORDERS[0]] |= expected != block_sum(values, positions).tobytes()
+                            separated[name, WRONG_ORDERS[1]] |= expected != tree_sum(values, reverse=True).tobytes()
+                with test.subTest(dtype=native.__name__, mass_mode=mass_mode, order=order, phase=phase):
+                    test.assertEqual(parts.shape, (6,))
+                    for index, world in enumerate(order):
+                        solo = _evaluated(solos[index], dtype, vector, native, **options)
+                        mine, own = body == index, worlds == world
+                        # The per-particle and per-element terms of a world do not depend on the other world.
+                        np.testing.assert_array_equal(particle[:, mine], solo._particle_parts.numpy())
+                        np.testing.assert_array_equal(element[:, own], solo._element_parts.numpy())
+                        result = parts[3 * world : 3 * world + 3].tobytes()
+                        test.assertEqual(result, solo.parts.numpy().tobytes())
+                        test.assertEqual(result, _tree_parts(particle[:, mine], element[:, own]).tobytes())
+                        # With consistent mass every world's element inertia is nonzero and enters its own part.
+                        test.assertEqual(bool(element[0, own].any()), mass_mode == "consistent")
+                    test.assertFalse(np.array_equal(parts[:3], parts[3:]))
+            with test.subTest(dtype=native.__name__, mass_mode=mass_mode, order=order):
+                test.assertEqual(separated, dict.fromkeys(separated, True))
     both = grids(device, offsets)
     worlds = np.repeat(np.arange(2), both.tet_count // 2).astype(np.int32)
     # A particle shared by tets of two worlds has no world.
@@ -309,6 +316,9 @@ def test_energy_sum_worlds(test, device):
     shared[0] = 1
     with test.assertRaisesRegex(ValueError, "belongs to tets of worlds 0 and 1"):
         TetObjective(both, material_model="kim_stable_no_log", mass_mode="lumped", tet_world=shared, world_count=2)
+    for count in (0, -1):
+        with test.assertRaisesRegex(ValueError, "at least one world"):
+            TetObjective(both, material_model="kim_stable_no_log", mass_mode="lumped", world_count=count)
 
 
 def test_input_rejection(test, device):
