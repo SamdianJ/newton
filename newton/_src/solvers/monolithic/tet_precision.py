@@ -248,6 +248,8 @@ class TetObjective:
         self._absolute_terms = wp.zeros(4 * model.tet_count, dtype=self.vector, device=model.device)
         self.residual = wp.zeros(len(ids), dtype=self.vector, device=model.device)
         self.absolute = wp.zeros(len(ids), dtype=self.vector, device=model.device)
+        # World of every element (all in world 0 by default); validated before anything is sized by the count.
+        self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
         self.world_count = int(world_count)
         # Inertial, elastic and external energy of each world, three entries per world.
         self.parts = wp.zeros(3 * self.world_count, dtype=self.dtype, device=model.device)
@@ -255,8 +257,6 @@ class TetObjective:
         # energies reduce in a fixed order rather than by atomic accumulation.
         self._particle_parts = wp.zeros((2, len(ids)), dtype=self.dtype, device=model.device)
         self._element_parts = wp.zeros((2, model.tet_count), dtype=self.dtype, device=model.device)
-        # Smallest det F of each world; ``tet_world`` names the world of every element (all in world 0 by default).
-        self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
         # Each world's sums follow a tree fixed by its own particles and elements: chunks in their
         # order, then the chunk sums in order. The arrays are direct attributes so that they join graph keys.
         particle_world = _particle_worlds(
@@ -278,7 +278,8 @@ class TetObjective:
                 ("rows", "starts", "ends", "offsets", "partials", "sums"), reduction.buffers(), strict=True
             ):
                 setattr(self, f"{prefix}_{name}", array)
-        self.min_det_f = wp.zeros(world_count, dtype=self.dtype, device=model.device)
+        # Smallest det F of each world.
+        self.min_det_f = wp.zeros(self.world_count, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
 

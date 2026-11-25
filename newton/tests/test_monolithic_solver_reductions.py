@@ -202,30 +202,56 @@ def test_domain_boundary(test, device):
             test.assertEqual(flags.numpy().tolist(), [int(case in (1, 3, 4, 6)), int(case in (5, 6))])
 
 
-def tree_sum(values):
-    """Sum in the fixed order of the solver's reductions: chunks in sequence, then the chunk sums in sequence."""
+def tree_sum(values, *, reverse=False):
+    """Sum in the fixed order of the solver's reductions: chunks in sequence, then the chunk sums in sequence.
+
+    ``reverse`` adds the chunk sums from the last to the first, an order the solver must not use.
+    """
     native = values.dtype.type
-    total = native(0)
+    sums = []
     for start in range(0, len(values), SegmentedReduction.CHUNK_SIZE):
         part = native(0)
         for value in values[start : start + SegmentedReduction.CHUNK_SIZE]:
             part = native(part + value)
+        sums.append(part)
+    total = native(0)
+    for part in reversed(sums) if reverse else sums:
         total = native(total + part)
     return total
 
 
-def _criterion(rng, sizes, dtype, native, device, **options):
-    """A criterion over ``sum(sizes)`` rows with one convergence group per block, assessed on random data."""
-    n = sum(sizes)
-    groups = np.repeat(np.arange(len(sizes)), sizes).astype(np.int32)
-    rows = convergence.RowGroups(tuple(f"g{i}" for i in range(len(sizes))), np.zeros(n, dtype=np.int32), groups)
+def block_sum(values, positions):
+    """Sum with chunks aligned to the batch instead of the world: an order the solver must not use.
+
+    ``positions`` are the indices of the values in the whole batch; values in the
+    same block of the batch are added first, then the block sums in sequence.
+    """
+    native = values.dtype.type
+    total, part, block = native(0), native(0), None
+    for value, position in zip(values, positions, strict=True):
+        if block is not None and position // SegmentedReduction.CHUNK_SIZE != block:
+            total, part = native(total + part), native(0)
+        block = position // SegmentedReduction.CHUNK_SIZE
+        part = native(part + value)
+    return native(total + part)
+
+
+def _criterion(rng, groups, native):
+    """Rows with the given convergence groups and random data whose ratios are of similar size.
+
+    Rounding magnitudes are small, so each group's tolerance is uniform in both precisions and
+    the order of the additions shows in the last bits of the merit square sum.
+    """
+    groups = np.asarray(groups, dtype=np.int32)
+    n = groups.size
+    names = tuple(f"g{i}" for i in range(int(groups.max()) + 1))
+    rows = convergence.RowGroups(names, np.zeros(n, dtype=np.int32), groups)
     policy = convergence.ConvergencePolicy(
         absolute=(1e-9, 1e-10), relative=(1e-6, 1e-5), noise=(32.0, 16.0), relative_fp32=(1e-4, 1e-3)
     )
-    # Ratios of similar size, so that the order of the additions shows in the last bits of their sum.
     data = [
         (rng.standard_normal(n) * 10.0 ** rng.uniform(-3, -2, n)).astype(native),
-        (10.0 ** rng.uniform(0, 1, n)).astype(native),
+        (10.0 ** rng.uniform(-3, -2, n)).astype(native),
         (rng.uniform(0.5, 2.0, n) * rng.choice([-1.0, 1.0], n) * 1e-6).astype(native),
     ]
     return rows, policy, data
@@ -241,52 +267,79 @@ def _assessed(rows, policy, data, dtype, device, **options):
 
 
 def test_merit_sum_order(test, device):
-    """The merit square sum follows the fixed tree of its world's rows, so CPU and CUDA agree bitwise."""
-    rng = np.random.default_rng(41)
+    """The merit square sum follows the fixed tree of its world's rows, whatever the device."""
     for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
-        with test.subTest(dtype=native.__name__):
-            # 700 rows: five full chunks and a partial one.
-            rows, policy, data = _criterion(rng, [700], dtype, native, device)
-            criterion = _assessed(rows, policy, data, dtype, device)
-            squares = criterion.squares.numpy()
-            test.assertEqual(squares.dtype, native)
-            total = criterion.square_sum.numpy()
-            test.assertEqual(total.shape, (1,))
-            test.assertEqual(total[0].tobytes(), tree_sum(squares).tobytes())
-            # The fixture distinguishes the tree from a plain left-to-right sum.
-            plain = native(0)
-            for value in squares:
-                plain = native(plain + value)
-            test.assertNotEqual(plain.tobytes(), tree_sum(squares).tobytes())
+        # Row counts with a partial last chunk; several data sets, since one may hide an order by chance.
+        for seed, count in ((41, 700), (42, 5003), (43, 5003), (44, 20011)):
+            with test.subTest(dtype=native.__name__, seed=seed, rows=count):
+                rows, policy, data = _criterion(np.random.default_rng(seed), np.zeros(count), native)
+                criterion = _assessed(rows, policy, data, dtype, device)
+                squares = criterion.squares.numpy()
+                test.assertEqual(squares.dtype, native)
+                # Similar sizes: the largest square is within two decades of the smallest.
+                test.assertLess(squares.max() / squares.min(), 100)
+                total = criterion.square_sum.numpy()
+                test.assertEqual(total.shape, (1,))
+                test.assertEqual(total[0].tobytes(), tree_sum(squares).tobytes())
+                # The fixture distinguishes the tree from a plain left-to-right sum.
+                plain = native(0)
+                for value in squares:
+                    plain = native(plain + value)
+                test.assertNotEqual(plain.tobytes(), tree_sum(squares).tobytes())
+                if device.is_cuda:
+                    # The same rows on the CPU give the same terms and the same sum, bit for bit.
+                    host = _assessed(rows, policy, data, dtype, "cpu")
+                    test.assertEqual(host.squares.numpy().tobytes(), squares.tobytes())
+                    test.assertEqual(host.square_sum.numpy().tobytes(), total.tobytes())
 
 
 def test_merit_sum_worlds(test, device):
-    """Two worlds reduced together give each world the sum it has alone."""
-    rng = np.random.default_rng(43)
-    sizes = (300, 517)
+    """Two worlds reduced together give each world the sum it has alone, also with interleaved rows."""
+    sizes = (1300, 2517)
+    count = sum(sizes)
     for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
-        with test.subTest(dtype=native.__name__):
-            rows, policy, data = _criterion(rng, sizes, dtype, native, device)
-            world = np.repeat(np.arange(2), sizes).astype(np.int32)
-            batch = _assessed(rows, policy, data, dtype, device, row_world=world, world_count=2)
-            sums = batch.square_sum.numpy()
-            test.assertEqual(sums.shape, (2,))
-            start = 0
-            for index, size in enumerate(sizes):
-                part = slice(start, start + size)
-                alone = convergence.RowGroups((rows.names[index],), rows.units[part], np.zeros(size, dtype=np.int32))
-                solo = _assessed(alone, policy, [values[part] for values in data], dtype, device)
-                np.testing.assert_array_equal(solo.squares.numpy(), batch.squares.numpy()[part])
-                test.assertEqual(sums[index].tobytes(), solo.square_sum.numpy()[0].tobytes())
-                test.assertEqual(sums[index].tobytes(), tree_sum(batch.squares.numpy()[part]).tobytes())
-                start += size
-            test.assertNotEqual(sums[0], sums[1])
-    rows, policy, data = _criterion(rng, sizes, wp.float64, np.float64, device)
+        for layout in ("contiguous", "interleaved"):
+            # Two orders the solver must not use: chunks aligned to the batch, and the chunk sums reversed.
+            # One data set may give the same bits by chance, so several are reduced and each wrong order
+            # must differ from the world's own tree on at least one of them.
+            separated = {"batch-aligned chunks": False, "reversed chunk sums": False}
+            for seed in (47, 48, 49, 50):
+                with test.subTest(dtype=native.__name__, layout=layout, seed=seed):
+                    rng = np.random.default_rng(seed)
+                    world = np.repeat(np.arange(2), sizes).astype(np.int32)
+                    if layout == "interleaved":
+                        world = rng.permutation(world)
+                    # One convergence group per world, so a world's tolerances do not depend on the other.
+                    rows, policy, data = _criterion(rng, world, native)
+                    batch = _assessed(rows, policy, data, dtype, device, row_world=world, world_count=2)
+                    sums = batch.square_sum.numpy()
+                    test.assertEqual(sums.shape, (2,))
+                    squares = batch.squares.numpy()
+                    for index in range(2):
+                        mine = np.flatnonzero(world == index)
+                        alone = convergence.RowGroups(("g",), rows.units[mine], np.zeros(mine.size, dtype=np.int32))
+                        solo = _assessed(alone, policy, [values[mine] for values in data], dtype, device)
+                        np.testing.assert_array_equal(solo.squares.numpy(), squares[mine])
+                        test.assertEqual(sums[index].tobytes(), solo.square_sum.numpy()[0].tobytes())
+                        test.assertEqual(sums[index].tobytes(), tree_sum(squares[mine]).tobytes())
+                    test.assertNotEqual(sums[0], sums[1])
+                    # The world that does not start at row 0.
+                    mine = np.flatnonzero(world == 1)
+                    expected = tree_sum(squares[mine]).tobytes()
+                    separated["batch-aligned chunks"] |= expected != block_sum(squares[mine], mine).tobytes()
+                    separated["reversed chunk sums"] |= expected != tree_sum(squares[mine], reverse=True).tobytes()
+            with test.subTest(dtype=native.__name__, layout=layout):
+                test.assertEqual(separated, dict.fromkeys(separated, True))
+    rows, policy, data = _criterion(np.random.default_rng(3), np.zeros(count), np.float64)
     for options, message in (
         ({"world_count": 2}, "Missing the world of the rows of 2 worlds"),
-        ({"row_world": np.zeros(5, dtype=np.int32)}, r"row_world must name a world in 0\.\.0 for each of 817 rows"),
-        ({"row_world": np.full(817, 1, dtype=np.int32)}, r"row_world must name a world in 0\.\.0"),
+        (
+            {"row_world": np.zeros(5, dtype=np.int32)},
+            rf"row_world must name a world in 0\.\.0 for each of {count} rows",
+        ),
+        ({"row_world": np.full(count, 1, dtype=np.int32)}, r"row_world must name a world in 0\.\.0"),
         ({"world_count": 0}, "at least one world"),
+        ({"world_count": -1}, "at least one world"),
     ):
         with test.assertRaisesRegex(ValueError, message):
             convergence.Criterion(rows, policy, dtype=wp.float64, device=device, **options)

@@ -108,6 +108,8 @@ def create_tet_assembly_workspace(
         raise ValueError("tet_count disagrees with elastic slot map")
     if dtype not in (wp.float32, wp.float64):
         raise ValueError("Tet assembly requires float32 or float64")
+    # Validated before anything is sized by the world count.
+    worlds = _tet_worlds(tet_world, tet_count, world_count, device)
     offsets, slots = _row_gather_map(pattern.residual_rows, pattern.dynamic_count, device)
     vector = wp.vec3d if dtype == wp.float64 else wp.vec3
     return TetAssemblyWorkspace(
@@ -119,7 +121,7 @@ def create_tet_assembly_workspace(
         wp.zeros(world_count, dtype=dtype, device=device),
         wp.zeros(1, dtype=int, device=device),
         physics,
-        _tet_worlds(tet_world, tet_count, world_count, device),
+        worlds,
         int(world_count),
     )
 

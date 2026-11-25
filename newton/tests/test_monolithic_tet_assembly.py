@@ -124,7 +124,8 @@ def test_world_det_f(test, device):
             for ids, pose in zip(indices, poses, strict=True)
         ]
     )
-    worlds = np.repeat(np.arange(3), count // 3).astype(np.int32)
+    # The bodies are not in world order, so a world taken from the element's position is wrong.
+    worlds = np.repeat(np.array([2, 0, 1]), count // 3).astype(np.int32)
     expected = np.array([determinants[worlds == world].min() for world in range(3)])
     # The fixture separates the worlds: a minimum written to the wrong world changes the result.
     test.assertEqual(len(np.unique(np.round(expected, 6))), 3)
@@ -181,6 +182,7 @@ def test_world_det_f(test, device):
         (worlds[:-1], 3, r"name a world in 0\.\.2 for each of"),
         (-worlds, 3, r"name a world in 0\.\.2"),
         (None, 0, "at least one world"),
+        (None, -1, "at least one world"),
     ):
         with test.assertRaisesRegex(ValueError, message):
             TetObjective(model, tet_world=tet_world, world_count=world_count, **options)
