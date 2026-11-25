@@ -3,6 +3,7 @@
 """Exercise the fixed masked policy using real kernels and small dense systems."""
 
 import ast
+import functools
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -588,50 +589,243 @@ def test_fixed_order_reductions(test, device):
     np.testing.assert_allclose(solutions[0], np.linalg.solve(matrix, rhs), rtol=1e-4, atol=1e-5)
 
 
-def _rigid_worlds(device, worlds, count):
-    """Plan an identity system of identical worlds, each with `count` six-dimensional rigid actors."""
-    n = 6 * count * worlds
-    starts = range(0, n, 6)
+def _row_worlds(device, worlds, rows, dtype=wp.float32, *, matrix=None, config=None):
+    """Plan identical worlds of ``rows`` rows each: six-row rigid actors after a short articulation.
+
+    The system is the identity with identity factors unless ``matrix`` gives one
+    world's dense symmetric positive definite block, repeated in every world.
+    """
+    native = np.float32 if dtype == wp.float32 else np.float64
+    tree, n = rows % 6, rows * worlds
+    actors, rigid, trees = [], [], []
+    for w in range(worlds):
+        start = w * rows
+        if tree:
+            actors.append(("articulation", start, tree))
+            trees.append((w, start, tree))
+        for row in range(start + tree, start + rows, 6):
+            actors.append(("rigid", row, 6))
+            rigid.append((len(rigid), row))
     layout = MonolithicLinearLayout(
+        tree * worlds,
         0,
-        0,
-        actor_ranges=tuple(("rigid", start, 6) for start in starts),
-        rigid_ranges=tuple(enumerate(starts)),
-        world_segments=tuple(range(0, n + 1, 6 * count)),
+        actor_ranges=tuple(actors),
+        rigid_ranges=tuple(rigid),
+        world_segments=tuple(range(0, n + 1, rows)),
+        articulation_ranges=tuple(trees),
     )
+    if matrix is None:
+        offsets, columns, values = np.arange(n + 1), np.arange(n), np.ones(n)
+    else:
+        local = np.arange(rows)
+        offsets = np.arange(n + 1) * rows
+        columns = np.concatenate([np.tile(local + w * rows, rows) for w in range(worlds)])
+        values = np.tile(np.asarray(matrix).reshape(-1), worlds)
+    factor = np.eye(tree) if worlds == 1 else np.tile(np.eye(tree).reshape(-1), worlds).reshape(-1, 1)
+    starts = np.array([row for _, row in rigid], dtype=np.int32).reshape(-1)
     return impl.MaskedPcgPlan(
-        offsets=wp.array(np.arange(n + 1, dtype=np.int32), device=device),
-        columns=wp.array(np.arange(n, dtype=np.int32), device=device),
-        values=wp.ones(n, dtype=float, device=device),
-        scale=wp.ones(n, dtype=float, device=device),
+        offsets=wp.array(offsets.astype(np.int32), device=device),
+        columns=wp.array(columns.astype(np.int32), device=device),
+        values=wp.array(values.astype(native), dtype=dtype, device=device),
+        scale=wp.ones(n, dtype=dtype, device=device),
+        q_cholesky=wp.array(factor.astype(native).reshape(layout.q_matrix_shape), dtype=dtype, device=device),
+        x_cholesky=wp.zeros(0, dtype=wp.mat33 if dtype == wp.float32 else wp.mat33d, device=device),
+        rhs_hat=wp.ones(n, dtype=dtype, device=device),
+        y=wp.zeros(n, dtype=dtype, device=device),
+        layout=layout,
+        rigid_cholesky=wp.array(np.tile(np.eye(6, dtype=native), (len(rigid), 1, 1)), dtype=dtype, device=device),
+        rigid_rows=wp.array(np.add.outer(starts, np.arange(6)).astype(np.int32).reshape(-1, 6), device=device),
+        **({} if config is None else {"config": config}),
+    )
+
+
+def _vectors(seed, shape, native):
+    """Two vectors whose terms span many magnitudes, so that the order of a sum shows in its last bits."""
+    rng = np.random.default_rng(seed)
+    a = (rng.standard_normal(shape) * np.exp(rng.uniform(-6, 6, shape))).astype(native)
+    return a, rng.standard_normal(shape).astype(native)
+
+
+def _products(plan, a, b):
+    """The plan's dot product of ``a`` and ``b`` as its solve takes it: per world, and over all worlds."""
+    wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=plan.device)
+    plan.segment_products.fill_(123)
+    plan.products.fill_(123)
+    plan.r.assign(np.asarray(a).reshape(-1))
+    plan.z.assign(np.asarray(b).reshape(-1))
+    plan._emit_products(plan.r, plan.z)
+    return plan.segment_products.numpy().copy(), plan.products.numpy()[0]
+
+
+@functools.cache
+def _fused_reference(tile_size, dtype):
+    """The fused dot product of a single world as it was before the per-world tiles, kept as their reference."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def reference(a: wp.array[dtype], b: wp.array[dtype], products: wp.array[dtype]):
+        _, lane = wp.tid()
+        total = dtype(0.0)
+        for offset in range(0, a.shape[0], tile_size):
+            av = wp.tile_load(a, shape=tile_size, offset=offset)
+            bv = wp.tile_load(b, shape=tile_size, offset=offset)
+            total += wp.tile_sum(wp.tile_map(wp.mul, av, bv))[0]
+        if lane == 0:
+            products[0] = total
+
+    return reference
+
+
+PRECISIONS = ((wp.float32, np.float32), (wp.float64, np.float64))
+TILE_ROWS = (14, 303, 1052, 2048)
+
+
+def test_world_product_paths(test, device):
+    """Worlds of one row count that fits a tile take tiled dots on CUDA, whatever their number."""
+    for worlds in (1, 2, 5):
+        for rows, fits in ((1, True), (6, True), (2048, True), (2052, False)):
+            plan = _row_worlds(device, worlds, rows)
+            with test.subTest(worlds=worlds, rows=rows):
+                test.assertEqual(plan.layout.world_count, worlds)
+                test.assertEqual(plan._products_kernel is not None, device.is_cuda and fits)
+    # Worlds of different sizes keep the chunk reduction.
+    uneven = impl.MaskedPcgPlan(
+        offsets=wp.array(np.arange(19, dtype=np.int32), device=device),
+        columns=wp.array(np.arange(18, dtype=np.int32), device=device),
+        values=wp.ones(18, dtype=float, device=device),
+        scale=wp.ones(18, dtype=float, device=device),
         q_cholesky=wp.zeros((0, 0), dtype=float, device=device),
         x_cholesky=wp.zeros(0, dtype=wp.mat33, device=device),
-        rhs_hat=wp.ones(n, dtype=float, device=device),
-        y=wp.zeros(n, dtype=float, device=device),
-        layout=layout,
-        rigid_cholesky=wp.array(np.tile(np.eye(6, dtype=np.float32), (len(starts), 1, 1)), device=device),
-        rigid_rows=wp.array(np.add.outer(np.asarray(starts), np.arange(6)).astype(np.int32), device=device),
+        rhs_hat=wp.ones(18, dtype=float, device=device),
+        y=wp.zeros(18, dtype=float, device=device),
+        layout=MonolithicLinearLayout(
+            0,
+            0,
+            actor_ranges=tuple(("rigid", start, 6) for start in (0, 6, 12)),
+            rigid_ranges=tuple(enumerate((0, 6, 12))),
+            world_segments=(0, 6, 18),
+        ),
+        rigid_cholesky=wp.array(np.tile(np.eye(6, dtype=np.float32), (3, 1, 1)), device=device),
+        rigid_rows=wp.array(np.add.outer(np.array([0, 6, 12]), np.arange(6)).astype(np.int32), device=device),
     )
+    test.assertIsNone(uneven._products_kernel)
+    a, b = _vectors(3, 18, np.float32)
+    worlds, total = _products(uneven, a, b)
+    np.testing.assert_allclose(worlds, [a[:6].astype(float) @ b[:6], a[6:].astype(float) @ b[6:]], rtol=1e-5)
+    test.assertEqual(total, np.float32(np.float32(0) + worlds[0] + worlds[1]))
+    # A tiled plan takes products of its own vectors only.
+    tiled = _row_worlds(device, 2, 6)
+    if device.is_cuda:
+        with test.assertRaisesRegex(ValueError, "Tiled products are taken of the plan's own"):
+            tiled._emit_products(wp.zeros_like(tiled.r), tiled.z)
 
 
-def test_world_segment_products(test, device):
-    """Reduce each world's products over its own chunk tree, whatever the other worlds hold."""
-    count = 50  # 300 rows per world, so each world spans two chunks.
-    a, b = np.random.default_rng(5).normal(size=(2, 2 * 6 * count)).astype(np.float32)
-    plans = [_rigid_worlds(device, 2, count), _rigid_worlds(device, 1, count)]
-    test.assertEqual((plans[0].layout.world_count, plans[1].layout.world_count), (2, 1))
-    test.assertIsNone(plans[0]._products_kernel)
-    # A single-world plan may fuse its dot in one tile; compare the chunk trees.
-    plans[1]._products_kernel = None
-    for plan in plans:
-        wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
-    plans[0]._emit_products(wp.array(a, device=device), wp.array(b, device=device))
-    worlds = plans[0].segment_products.numpy()
-    for w, part in enumerate((slice(0, 6 * count), slice(6 * count, None))):
-        plans[1]._emit_products(wp.array(a[part], device=device), wp.array(b[part], device=device))
-        test.assertEqual(plans[1].products.numpy()[0].tobytes(), worlds[w].tobytes())
-    test.assertEqual(plans[0].products.numpy()[0], np.float32(np.float32(0) + worlds[0] + worlds[1]))
-    test.assertEqual(int(plans[0].error.numpy()[0]), 0)
+def test_tiled_products_match_fused(test, device):
+    """One world's tiled dot is bitwise the fused dot it replaces."""
+    for dtype, native in PRECISIONS:
+        for rows in TILE_ROWS:
+            plan = _row_worlds(device, 1, rows, dtype)
+            test.assertIsNotNone(plan._products_kernel)
+            tile = 1 << (rows - 1).bit_length()
+            for seed in range(4):
+                a, b = _vectors(100 * rows + seed, rows, native)
+                worlds, total = _products(plan, a, b)
+                expected = wp.zeros(1, dtype=dtype, device=device)
+                wp.launch_tiled(
+                    _fused_reference(tile, dtype),
+                    dim=1,
+                    inputs=[wp.array(a, dtype=dtype, device=device), wp.array(b, dtype=dtype, device=device), expected],
+                    block_dim=impl.PRODUCT_BLOCK_DIM,
+                    device=device,
+                )
+                with test.subTest(dtype=native.__name__, rows=rows, seed=seed):
+                    test.assertEqual(total.tobytes(), expected.numpy()[0].tobytes())
+                    test.assertEqual(worlds[0].tobytes(), total.tobytes())
+                    np.testing.assert_allclose(
+                        float(total), a.astype(np.longdouble) @ b.astype(np.longdouble), rtol=1e-3
+                    )
+
+
+def test_world_products(test, device):
+    """A world's dot in a batch is bitwise its dot alone, on the path each device selects by itself."""
+    for dtype, native in PRECISIONS:
+        for worlds in (2, 5):
+            for rows in (*TILE_ROWS, 300, 2052):
+                batch, alone = _row_worlds(device, worlds, rows, dtype), _row_worlds(device, 1, rows, dtype)
+                a, b = _vectors(7 * rows + worlds, (worlds, rows), native)
+                got, total = _products(batch, a, b)
+                with test.subTest(dtype=native.__name__, worlds=worlds, rows=rows):
+                    different = 0
+                    for w in range(worlds):
+                        single, single_total = _products(alone, a[w], b[w])
+                        # The product the solve of the world alone uses, then that plan's own per-world entry.
+                        test.assertEqual(got[w].tobytes(), single_total.tobytes(), w)
+                        test.assertEqual(single[0].tobytes(), single_total.tobytes(), w)
+                        # The same world placed first: the result does not depend on the world's position.
+                        moved, _ = _products(batch, np.roll(a, -w, axis=0), np.roll(b, -w, axis=0))
+                        test.assertEqual(moved[0].tobytes(), got[w].tobytes(), w)
+                        different += got[w] != got[0]
+                    test.assertGreater(different, 0)
+                    expected = native(0)
+                    for value in got:
+                        expected = expected + value
+                    test.assertEqual(total.tobytes(), native(expected).tobytes())
+                    test.assertEqual(int(batch.error.numpy()[0]), 0)
+                    # Both plans chose their path by themselves, and chose the same one.
+                    test.assertEqual(batch._products_kernel is None, alone._products_kernel is None)
+
+
+def test_world_products_isolated(test, device):
+    """Nonfinite rows of the neighbouring worlds leave a world's dot unchanged."""
+    for dtype, native in PRECISIONS:
+        for rows in (*TILE_ROWS, 2052):
+            plan = _row_worlds(device, 3, rows, dtype)
+            a, b = _vectors(11 * rows, (3, rows), native)
+            clean, _ = _products(plan, a, b)
+            poisoned_a, poisoned_b = a.copy(), b.copy()
+            # The rows next to both neighbours: the first and the last of the middle world.
+            poisoned_a[1, 0], poisoned_b[1, -1] = np.nan, np.inf
+            got, total = _products(plan, poisoned_a, poisoned_b)
+            with test.subTest(dtype=native.__name__, rows=rows):
+                for w in (0, 2):
+                    test.assertEqual(got[w].tobytes(), clean[w].tobytes(), w)
+                    test.assertTrue(np.isfinite(got[w]))
+                if plan._products_kernel is not None:
+                    # Tiled products carry the nonfinite value to the guards of the solve.
+                    test.assertFalse(np.isfinite(got[1]))
+                    test.assertFalse(np.isfinite(total))
+                else:
+                    test.assertNotEqual(int(plan.error.numpy()[0]), 0)
+
+
+def test_tiled_products_in_a_graph(test, device):
+    """A solve with tiled dots replays from its captured graph bitwise as it runs directly."""
+    for dtype, native in PRECISIONS:
+        for worlds in (1, 3):
+            rows = 303
+            rng = np.random.default_rng(17)
+            off = rng.uniform(-0.3, 0.3, rows - 1)
+            matrix = np.diag(rng.uniform(1.0, 4.0, rows)) + np.diag(off, 1) + np.diag(off, -1)
+            config = impl.MaskedPcgConfig(maximum_iterations=80, true_residual_interval=5, linear_tolerance=1e-6)
+            right = rng.normal(size=(2, worlds * rows)).astype(native)
+            runs = {}
+            for graph in (False, True):
+                plan = _row_worlds(device, worlds, rows, dtype, matrix=matrix, config=config)
+                test.assertIsNotNone(plan._products_kernel)
+                rows_out = []
+                for rhs in right:
+                    plan.rhs.assign(rhs)
+                    result = solve(plan, graph=graph)
+                    rows_out.append((result.status, result.iterations, plan.y.numpy().copy()))
+                test.assertEqual(plan.graph is not None, graph)
+                runs[graph] = rows_out
+            for index, (direct, replayed) in enumerate(zip(runs[False], runs[True], strict=True)):
+                with test.subTest(dtype=native.__name__, worlds=worlds, solve=index):
+                    test.assertEqual(direct[0], impl.ProductionStatus.SUCCESS)
+                    test.assertGreater(direct[1], 3)
+                    test.assertEqual(direct[:2], replayed[:2])
+                    test.assertEqual(direct[2].tobytes(), replayed[2].tobytes())
+                    solution = np.linalg.solve(matrix, right[index].reshape(worlds, rows).T.astype(float)).T
+                    np.testing.assert_allclose(direct[2].reshape(worlds, rows), solution, rtol=2e-3, atol=2e-4)
 
 
 def test_world_segment_layout(test, device):
@@ -674,7 +868,13 @@ for fn in (
     test_one_numerical_path,
     test_no_stagnation_exit,
     test_fixed_order_reductions,
-    test_world_segment_products,
+    test_world_product_paths,
+    test_world_products,
+    test_world_products_isolated,
     test_world_segment_layout,
 ):
     add_function_test(TestMonolithicPcgProduction, fn.__name__, fn, devices=get_test_devices())
+for fn in (test_tiled_products_match_fused, test_tiled_products_in_a_graph):
+    add_function_test(
+        TestMonolithicPcgProduction, fn.__name__, fn, devices=[d for d in get_test_devices() if d.is_cuda]
+    )

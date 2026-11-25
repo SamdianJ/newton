@@ -71,9 +71,14 @@ from .pcg_production_kernels import (
     _replace_recursive,
     _residual_and_maxima,
     _sum_products,
+    _sum_world_products,
 )
 
 PCG_POLICY = "masked_smart_restart_v3"
+# A world of at most this many rows takes each dot product in one tile; the result depends on the
+# thread block size, which is therefore fixed.
+PRODUCT_TILE_ROWS = 2048
+PRODUCT_BLOCK_DIM = 128
 
 wp.set_module_options({"enable_backward": False})
 
@@ -351,12 +356,16 @@ class MaskedPcgPlan:
             1, float(self.config.linear_absolute_tolerance), dtype=float, device=self.device
         )
         self._conditional_graph_supported = self.device.is_cuda and wp.is_conditional_graph_supported()
-        # Fuse single-tile dots of one world; retain the chunk reduction otherwise.
-        self._products_kernel = (
-            _make_products_kernel(1 << (self.n - 1).bit_length(), self.dtype)
-            if self.device.is_cuda and self.n <= 2048 and self.layout.world_count == 1
-            else None
-        )
+        # Worlds of one row count that fits a tile take their dots in one tile each, whatever the
+        # number of worlds; any other layout retains the chunk reduction.
+        rows = {end - start for start, end in itertools.pairwise(segments)}
+        rows = rows.pop() if len(rows) == 1 else 0
+        self._products_kernel, self._world_views = None, {}
+        if self.device.is_cuda and 0 < rows <= PRODUCT_TILE_ROWS:
+            self._products_kernel = _make_products_kernel(1 << (rows - 1).bit_length(), self.dtype)
+            # (worlds, rows) views of the vectors whose products are taken, over the same storage.
+            shape = (self.layout.world_count, rows)
+            self._world_views = {id(v): v.reshape(shape) for v in (self.r, self.z, self.p, self.ap)}
         self.graph = None
         self._workspace = None
         self._generation = None
@@ -571,13 +580,17 @@ class MaskedPcgPlan:
 
     def _emit_products(self, a, b):
         if self._products_kernel is not None:
+            views = self._world_views
+            if id(a) not in views or id(b) not in views:
+                raise ValueError("Tiled products are taken of the plan's own r, z, p and ap")
             wp.launch_tiled(
                 self._products_kernel,
-                dim=1,
-                inputs=[a, b, self.products, self.state],
-                block_dim=128,
+                dim=self.layout.world_count,
+                inputs=[views[id(a)], views[id(b)], self.segment_products, self.state],
+                block_dim=PRODUCT_BLOCK_DIM,
                 device=self.device,
             )
+            self._launch(_sum_world_products, 1, [self.segment_products, self.products, self.state])
         else:
             partials = self.product_partials
             self._launch(
@@ -762,7 +775,7 @@ class MaskedPcgPlan:
             raise RuntimeError("Prepare an idle plan before capture")
         wp.load_module(module=_initialize_state.module, device=self.device)
         if self._products_kernel is not None:
-            wp.load_module(module=self._products_kernel.module, device=self.device, block_dim=128)
+            wp.load_module(module=self._products_kernel.module, device=self.device, block_dim=PRODUCT_BLOCK_DIM)
         try:
             with wp.ScopedCapture(device=self.device) as capture:
                 self.enqueue_solve()

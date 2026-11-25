@@ -300,27 +300,43 @@ def _sum_products(
     products[0] = total
 
 
+@wp.kernel
+def _sum_world_products(
+    segment_products: wp.array[Any],
+    products: wp.array[Any],
+    state: wp.array[_DeviceResult],
+):
+    """Sum the worlds' products in world order."""
+    if state[0].enabled == 0:
+        return
+    total = products.dtype(0.0)
+    for w in range(segment_products.shape[0]):
+        total += segment_products[w]
+    products[0] = total
+
+
 @functools.cache
 def _make_products_kernel(tile_size, dtype):
     @wp.kernel(module="unique", enable_backward=False)
     def products_kernel(
-        a: wp.array[dtype],
-        b: wp.array[dtype],
-        products: wp.array[dtype],
+        a: wp.array2d[dtype],
+        b: wp.array2d[dtype],
+        segment_products: wp.array[dtype],
         state: wp.array[_DeviceResult],
     ):
         if state[0].enabled == 0:
             return
-        _, lane = wp.tid()
+        world, lane = wp.tid()
+        # Each world loads its own row of the (worlds, rows) views, so the tile ends where the
+        # world ends: no row of another world enters the product, finite or not.
+        av = wp.tile_load(a[world], shape=tile_size)
+        bv = wp.tile_load(b[world], shape=tile_size)
         total = dtype(0.0)
-        for offset in range(0, a.shape[0], tile_size):
-            av = wp.tile_load(a, shape=tile_size, offset=offset)
-            bv = wp.tile_load(b, shape=tile_size, offset=offset)
-            total += wp.tile_sum(wp.tile_map(wp.mul, av, bv))[0]
-        # A single CTA overwrites the result: no clear launch or atomic add.
+        total += wp.tile_sum(wp.tile_map(wp.mul, av, bv))[0]
+        # One CTA per world overwrites that world's result: no clear launch or atomic add.
         # Nonfinite inputs propagate to the existing alpha/gamma guards.
         if lane == 0:
-            products[0] = total
+            segment_products[world] = total
 
     return products_kernel
 

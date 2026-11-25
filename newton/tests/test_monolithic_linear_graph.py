@@ -237,24 +237,35 @@ def test_conditional_slot_budget(test, device):
 def test_fused_products(test, device):
     """Overwrite a masked dot in one launch, including partial tiles and nonfinite inputs."""
     plan = make_plan(device, np.eye(4), [1, 2, 3, 4])
-    kernel = impl._make_products_kernel(256, wp.float32)
-    for n in (1, 33, 2051):
+
+    def launch(kernel, av, bv):
+        inputs = [av.reshape((1, av.size)), bv.reshape((1, bv.size)), plan.segment_products, plan.state]
+        wp.launch_tiled(kernel, dim=1, inputs=inputs, block_dim=impl.PRODUCT_BLOCK_DIM, device=device)
+
+    for n in (1, 33, 2048):
+        kernel = impl._make_products_kernel(1 << (n - 1).bit_length(), wp.float32)
         a = np.linspace(-2, 3, n, dtype=np.float32)
         b = np.sin(a).astype(np.float32)
         av, bv = (wp.array(v, device=device) for v in (a, b))
         wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
-        plan.products.fill_(123)
-        wp.launch_tiled(kernel, dim=1, inputs=[av, bv, plan.products, plan.state], block_dim=128, device=device)
-        test.assertAlmostEqual(float(plan.products.numpy()[0]), float(a.astype(float) @ b.astype(float)), delta=1e-3)
+        plan.segment_products.fill_(123)
+        launch(kernel, av, bv)
+        test.assertAlmostEqual(
+            float(plan.segment_products.numpy()[0]), float(a.astype(float) @ b.astype(float)), delta=1e-3
+        )
     av.fill_(float("nan"))
-    wp.launch_tiled(kernel, dim=1, inputs=[av, bv, plan.products, plan.state], block_dim=128, device=device)
-    test.assertFalse(np.isfinite(plan.products.numpy()[0]))
+    launch(kernel, av, bv)
+    test.assertFalse(np.isfinite(plan.segment_products.numpy()[0]))
     state = plan.state.numpy()
     state["enabled"] = 0
     plan.state.assign(state)
-    plan.products.fill_(23)
-    wp.launch_tiled(kernel, dim=1, inputs=[av, bv, plan.products, plan.state], block_dim=128, device=device)
-    test.assertEqual(plan.products.numpy()[0], 23)
+    plan.segment_products.fill_(23)
+    launch(kernel, av, bv)
+    test.assertEqual(plan.segment_products.numpy()[0], 23)
+    # The sum over the worlds leaves a disabled solve's product as it is, too.
+    plan.products.fill_(29)
+    wp.launch(impl._sum_world_products, 1, [plan.segment_products, plan.products, plan.state], device=device)
+    test.assertEqual(plan.products.numpy()[0], 29)
     n = 2050
     large = impl.MaskedPcgPlan(
         offsets=wp.array(np.arange(n + 1, dtype=np.int32), device=device),
