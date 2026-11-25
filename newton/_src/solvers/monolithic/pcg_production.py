@@ -840,6 +840,25 @@ class MaskedPcgPlan:
         return result
 
 
+def _bind_device_limits(plan, limits):
+    """Copy the absolute tolerance and the group residual limits from device arrays into the plan."""
+    if not isinstance(limits, (tuple, list)) or len(limits) != 2:
+        raise ValueError(f"Device PCG limits must be the pair (absolute tolerance, group limits), got {limits!r}")
+    pairs = (
+        ("absolute tolerance", limits[0], plan.absolute_tolerance),
+        ("group residual limits", limits[1], plan.residual_norm_limits),
+    )
+    for name, source, target in pairs:
+        if not isinstance(source, wp.array):
+            raise ValueError(f"Device PCG {name} must be a Warp array, got {type(source).__name__}")
+        found = (source.shape, source.dtype, source.device)
+        expected = (target.shape, target.dtype, target.device)
+        if found != expected:
+            raise ValueError(f"Device PCG {name} has (shape, dtype, device) {found}, the plan stores {expected}")
+    for _, source, target in pairs:
+        wp.copy(target, source)
+
+
 def solve_pcg_production(
     workspace, rhs_hat, y, *, generation, warm_start, config, delta=None, use_graph=False, observe=False, limits=None
 ):
@@ -907,21 +926,15 @@ def solve_pcg_production(
         if limits is None:
             plan.absolute_tolerance.fill_(float(prod_config.linear_absolute_tolerance))
             plan.residual_norm_limits.assign(np.asarray(group_policy(workspace.layout, config)[1], dtype=np.float32))
-        else:
-            absolute, groups = limits
-            for source, target in ((absolute, plan.absolute_tolerance), (groups, plan.residual_norm_limits)):
-                if not isinstance(source, wp.array) or (source.shape, source.dtype, source.device) != (
-                    target.shape,
-                    target.dtype,
-                    target.device,
-                ):
-                    raise ValueError("Device PCG limits do not match the plan's limit storage")
-                wp.copy(target, source)
         plan.set_solve_parameters(
             regularization=workspace._lambda, zero_initial_guess=warm_start == MonolithicPcgWarmStart.ZERO
         )
     except (TypeError, ValueError, AttributeError):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
+    if limits is not None:
+        # Device limits that do not fit the plan are the caller's error, named here rather than
+        # reported as a status; both are checked before either is copied.
+        _bind_device_limits(plan, limits)
     prepare_seconds = time.perf_counter() - prepare_start
     capture_seconds = 0.0
     graph_rebuilt = False

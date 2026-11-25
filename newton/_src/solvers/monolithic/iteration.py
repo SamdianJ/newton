@@ -69,13 +69,18 @@ def decide_trial(solver, residual, eps):
     return solver._problem.trial_packet(residual, eps)
 
 
-def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, regularization):
+def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, regularization, device_limits=False):
     """Solve once, then qualify the direction on the device by its true residual in the solver precision.
 
-    The solve takes its residual limits from the device; ``limits`` are the
-    same values read back and are not used here.
+    The solve stops at the limits and the absolute tolerance of ``pcg`` and the
+    direction is held to ``limits``, as given. With ``device_limits`` both take
+    what the last assessment wrote on the device instead: ``limits`` and the
+    limits of ``pcg`` are then the host's copies of those values, for the
+    records, and nothing is uploaded. The Newton loop calls it that way.
     """
     self = solver
+    if not device_limits:
+        self._problem.force_limits(limits)
     native = self._numpy_dtype
     attempt = {
         "iteration": iteration,
@@ -93,7 +98,7 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
         warm_start=MonolithicPcgWarmStart.ZERO,
         config=pcg,
         delta=self._delta,
-        limits=(self._decisions.pcg_absolute, self._decisions.pcg_limits),
+        limits=(self._decisions.pcg_absolute, self._decisions.pcg_limits) if device_limits else None,
     )
     self._metrics["linear_iterations"] += result.iterations
     self._metrics["linear_scheduled_slots"] += result.scheduled_slots
@@ -242,7 +247,15 @@ def _iterate(solver, dt):
             ):
                 continue
             if not solve_direction(
-                self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
+                self,
+                residual,
+                scale,
+                limits,
+                pcg,
+                iteration=iteration,
+                retry=retry,
+                regularization=regularization,
+                device_limits=True,
             ):
                 continue
             for search in range(self.line_search_max_iterations):

@@ -332,6 +332,81 @@ def test_same_policy_oracle(test, device):
             np.testing.assert_allclose(plan.y.numpy(), expected["y"], rtol=1e-4, atol=1e-6)
 
 
+def test_device_limits(test, device):
+    """Device limits replace the configuration's, and a pair that does not fit the plan is named and not copied."""
+    workspace, generation = fixtures._ready_system(device, heterogeneous=True, pcg_mode="production")
+    rhs = wp.array(np.linspace(-1, 2, 11, dtype=np.float32), device=device)
+    y = wp.zeros(11, dtype=float, device=device)
+    kwargs = {
+        "generation": generation,
+        "warm_start": MonolithicPcgWarmStart.ZERO,
+        "config": fixtures._pcg_config(),
+        "delta": wp.zeros_like(y),
+    }
+    reference = workspace.solve_pcg(rhs, y, **kwargs)
+    test.assertEqual(reference.status, MonolithicLinearStatus.SUCCESS)
+    test.assertGreater(reference.iterations, 0)
+    plan = workspace._masked_pcg_plan
+    groups = plan.residual_norm_limits.shape[0]
+    test.assertEqual(plan.absolute_tolerance.shape, (1,))
+
+    def stored():
+        return plan.absolute_tolerance.numpy().copy(), plan.residual_norm_limits.numpy().copy()
+
+    configured = stored()
+
+    def arrays(absolute, limits, dtype=wp.float32, target=device):
+        return wp.array(absolute, dtype=dtype, device=target), wp.array(limits, dtype=dtype, device=target)
+
+    # Limits the first residual already meets stop the solve at once: the configuration's did not.
+    loose = arrays([1e30], np.linspace(1e29, 1e30, groups))
+    result = workspace.solve_pcg(rhs, y, **kwargs, limits=loose)
+    test.assertEqual(result.status, MonolithicLinearStatus.SUCCESS)
+    test.assertEqual(result.iterations, 0)
+    for found, given in zip(stored(), loose, strict=True):
+        test.assertEqual(found.tobytes(), given.numpy().tobytes())
+    test.assertIs(workspace._masked_pcg_plan, plan)
+    # Without device limits the next solve uploads the configuration's again.
+    result = workspace.solve_pcg(rhs, y, **kwargs)
+    test.assertEqual(result.iterations, reference.iterations)
+    tight = stored()
+    for found, first, given in zip(tight, configured, loose, strict=True):
+        test.assertEqual(found.tobytes(), first.tobytes())
+        test.assertNotEqual(found.tobytes(), given.numpy().tobytes())
+
+    other = "cpu" if device.is_cuda else (wp.get_cuda_devices() or [None])[0]
+    good = arrays([1e30], np.full(groups, 1e30))
+    cases = {
+        "not a pair": (good[0], "limits must be the pair"),
+        "three arrays": ((*good, good[0]), "limits must be the pair"),
+        "host limits": (
+            (good[0], np.full(groups, 1e30, dtype=np.float32)),
+            "group residual limits must be a Warp array",
+        ),
+        "host tolerance": ((1e30, good[1]), "absolute tolerance must be a Warp array"),
+        # The tolerance fits and the limits do not: the tolerance must not be copied either.
+        "limit count": ((good[0], arrays([1e30], np.full(groups + 1, 1e30))[1]), "group residual limits has"),
+        "limit dtype": ((good[0], arrays([1e30], np.full(groups, 1e30), wp.float64)[1]), "group residual limits has"),
+        "tolerance count": ((arrays([1e30, 1e30], [1e30])[0], good[1]), "absolute tolerance has"),
+        "tolerance dtype": ((arrays([1e30], [1e30], wp.float64)[0], good[1]), "absolute tolerance has"),
+    }
+    if other is not None:
+        cases["limit device"] = (
+            (good[0], arrays([1e30], np.full(groups, 1e30), target=other)[1]),
+            "group residual limits has",
+        )
+        cases["tolerance device"] = ((arrays([1e30], [1e30], target=other)[0], good[1]), "absolute tolerance has")
+    for name, (limits, message) in cases.items():
+        with test.subTest(case=name):
+            with test.assertRaisesRegex(ValueError, f"Device PCG {message}"):
+                workspace.solve_pcg(rhs, y, **kwargs, limits=limits)
+            for found, kept in zip(stored(), tight, strict=True):
+                test.assertEqual(found.tobytes(), kept.tobytes())
+    # The plan still solves after the rejections.
+    result = workspace.solve_pcg(rhs, y, **kwargs)
+    test.assertEqual((result.status, result.iterations), (MonolithicLinearStatus.SUCCESS, reference.iterations))
+
+
 def test_solver_production_transactions(test, device):
     """Use production PCG without host fallback and preserve complete rollback."""
     for graph in (False, True) if device.is_cuda else (False,):
@@ -590,6 +665,7 @@ for fn in (
     test_gap_recovery_and_block_gate,
     test_all_heavy_kernels_masked,
     test_binding_and_adapter,
+    test_device_limits,
     test_operator_and_factor_parity,
     test_same_policy_oracle,
     test_solver_production_transactions,

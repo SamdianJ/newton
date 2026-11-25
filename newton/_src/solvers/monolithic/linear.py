@@ -705,7 +705,8 @@ class MonolithicLinearWorkspace:
         Both PCG modes run the same masked kernels; the diagnostic mode only
         records every checkpoint's true-residual group norms.
         ``limits`` supplies the absolute tolerance and the group residual limits
-        as single-precision device arrays, replacing those of ``config``.
+        as single-precision device arrays, replacing those of ``config``; a
+        pair that does not fit the plan's limit storage raises ``ValueError``.
         """
         return solve_pcg_production(
             self,

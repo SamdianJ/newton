@@ -14,6 +14,7 @@ from newton._src.solvers.monolithic import iteration
 from newton._src.solvers.monolithic import iteration_device as device_layer
 from newton._src.solvers.monolithic.iteration import acceptance
 from newton._src.solvers.monolithic.pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
+from newton._src.solvers.monolithic.problem import Assessment
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
 
@@ -494,18 +495,26 @@ def _advance(run, control, state, steps, kind="basic"):
 
 
 def test_decisions_in_a_step(test, device):
-    """In real steps the device's decisions equal the host predicate, and the linear solve gets the device's limits."""
+    """In real steps the device decides as the host arithmetic does from the same inputs, and the solve gets its limits.
+
+    The allowances, the slope and the predicate are formed here from what the
+    evaluations and the reductions returned, not from the decision's own
+    summaries, so a decision bound to the wrong array is seen.
+    """
     for precision in ("fp32", "fp64"):
         for kind in ("basic", "floating"):
             run, control, state = _scene(device, precision, kind)
             native = run._numpy_dtype
-            current, solves = [], []
-            measure, solve = iteration.measure, iteration.solve_direction
-            evaluate = run._problem.evaluate_accepted
+            eps, tiny = native(np.finfo(native).eps), native(1e-30)
+            current, solves, decided = [], [], []
+            measure, solve, decide = iteration.measure, iteration.solve_direction, iteration.decide_trial
+            problem = run._problem
+            evaluate, evaluate_trial = problem.evaluate_accepted, problem.evaluate_trial
+            last = {}
 
             def evaluated(dt, evaluate=evaluate, current=current):
                 result = evaluate(dt)
-                current.append({"e": result[0]})
+                current.append({"e": result[0], "absolute": result[2]})
                 return result
 
             def measured(solver, *args, measure=measure, current=current):
@@ -530,52 +539,78 @@ def test_decisions_in_a_step(test, device):
                             [current[-1]["limits"][name] for name, _ in solver._problem.blocks],
                             dtype=solver._numpy_dtype,
                         ),
+                        options.get("device_limits"),
                     )
                 )
                 return accepted
 
+            def trial_evaluated(dt, evaluate_trial=evaluate_trial, last=last):
+                last["trial"] = evaluate_trial(dt)
+                return last["trial"]
+
+            def deciding(solver, residual, eps, decide=decide, decided=decided, last=last, current=current):
+                trial = decide(solver, residual, eps)
+                if trial.inside:
+                    # The trial merit as the host loop read it: the square sum over the row count.
+                    decided.append((dict(current[-1]), last["trial"], trial, solver._problem.merit()))
+                return trial
+
             with (
-                patch.object(run._problem, "evaluate_accepted", evaluated),
+                patch.object(problem, "evaluate_accepted", evaluated),
+                patch.object(problem, "evaluate_trial", trial_evaluated),
                 patch.object(iteration, "measure", measured),
                 patch.object(iteration, "solve_direction", solved),
+                patch.object(iteration, "decide_trial", deciding),
             ):
                 rows = []
                 for step in range(8):
                     current.clear()
+                    decided.clear()
                     mws.set_control(control, kind, [0], step)
                     run.step(state, state, control, dt=mws.DT)
                     test.assertFalse(run.last_stats.rolled_back, run.last_stats)
-                    # The final check evaluates the accepted iterate once more; iterates come first.
-                    rows.append((list(current), list(run.last_stats.variational["trials"])))
+                    rows.append((list(decided), list(run.last_stats.variational["trials"])))
             trials = 0
-            for iterates, records in rows:
-                for record in records:
-                    iterate = iterates[record["iteration"]]
+            for inputs, records in rows:
+                test.assertEqual(len(inputs), len(records))
+                for (iterate, (te, _, ta), trial, trial_merit), record in zip(inputs, records, strict=True):
                     with test.subTest(precision=precision, kind=kind, trial=trials):
+                        # The host loop's arithmetic before this change, on the inputs it used.
+                        alpha = record["alpha"]
+                        slope = trial.slope_dot / alpha
+                        allowance = native(128) * eps
+                        noise = {
+                            "energy_noise": allowance * max(tiny, iterate["absolute"], ta),
+                            "residual_noise": allowance * max(tiny, iterate["merit"], trial_merit),
+                            "slope_noise": allowance * max(tiny, trial.weighted),
+                        }
                         expected = acceptance(
                             iterate["e"],
-                            record["energy"],
-                            record["acceptance_slope"],
-                            record["alpha"],
+                            te,
+                            slope,
+                            alpha,
                             iterate["merit"],
-                            record["merit"],
-                            energy_noise=record["energy_noise"],
-                            residual_noise=record["residual_noise"],
-                            slope_noise=record["slope_noise"],
+                            trial_merit,
+                            **noise,
                             best_energy=record["best_energy"],
                             best_merit=record["best_merit"],
                             dtype=native,
                         )
                         got = (record["accepted"], record["energy_predicate"], record["ResNorm"], record["improved"])
                         test.assertEqual(got, expected)
-                        for name in ("energy", "merit", "acceptance_slope", "energy_noise", "residual_noise"):
+                        host = {"energy": te, "merit": trial_merit, "acceptance_slope": slope, **noise}
+                        for name, value in host.items():
                             test.assertIs(type(record[name]), native, name)
+                            test.assertTrue(_same(record[name], native(value)), (name, record[name], value))
                     trials += 1
             test.assertGreater(trials, 8)
             test.assertGreater(len(solves), 8)
-            for index, (plan_limits, plan_absolute, device_limits, device_absolute, read, host) in enumerate(solves):
+            for index, (plan_limits, plan_absolute, device_limits, device_absolute, read, host, flag) in enumerate(
+                solves
+            ):
                 with test.subTest(precision=precision, kind=kind, solve=index):
                     # What the solve used is what the device wrote, and equals what the host would have uploaded.
+                    test.assertIs(flag, True)
                     test.assertEqual(plan_limits.tobytes(), device_limits.tobytes())
                     test.assertEqual(plan_absolute.tobytes(), device_absolute.tobytes())
                     test.assertEqual(read.tobytes(), host.tobytes())
@@ -598,7 +633,8 @@ def test_host_copies_are_not_fed_back(test, device):
                 assessment,
                 merit=assessment.merit * 7,
                 caps={name: value * 3 for name, value in assessment.caps.items()},
-                limits={name: value * 5 for name, value in assessment.limits.items()},
+                # Limits loose enough to end a solve that used them before its first iteration.
+                limits={name: value * type(value)(1e20) for name, value in assessment.limits.items()},
             )
 
         def decided(solver, residual, eps, decide=decide):
@@ -673,6 +709,19 @@ def test_decision_state_contracts(test, device):
     decisions.begin_step(2, wp.float32(1e-4))
     test.assertEqual(decisions.tolerance.numpy()[0], np.float32(1e-4))
     test.assertEqual(decisions.pcg_limits.dtype, wp.float32)
+    # An assessment's ``converged`` and ``conclusion`` state the same thing: the loop reads one, the
+    # final check the other.
+    test.assertEqual(Assessment(True, 0.5, {}).conclusion, device_layer.CONVERGED)
+    test.assertEqual(Assessment(False, 0.5, {}).conclusion, device_layer.NEED_DIRECTION)
+    for conclusion in (device_layer.STAGNATED, device_layer.BUDGET_EXHAUSTED, device_layer.NONFINITE):
+        test.assertFalse(Assessment(False, 0.5, {}, None, conclusion).converged)
+    stopped = Assessment(False, 0.5, {}, None, device_layer.NEED_DIRECTION)
+    for flipped in (
+        lambda: replace(stopped, converged=True),
+        lambda: Assessment(False, 0.5, {}, None, device_layer.CONVERGED),
+    ):
+        with test.assertRaisesRegex(ValueError, "Assessment has converged="):
+            flipped()
 
 
 class TestSolverDecisions(unittest.TestCase):

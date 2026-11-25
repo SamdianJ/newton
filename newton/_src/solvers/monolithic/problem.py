@@ -3,6 +3,7 @@
 
 """Bound device computation for the composed monolithic nonlinear problem."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, NamedTuple
 
@@ -78,8 +79,16 @@ class Assessment:
     caps: dict
     limits: dict | None = None
     """Residual limit of each group's next linear solve."""
-    conclusion: int = iteration_device.NEED_DIRECTION
-    """One of the conclusions in ``iteration_device``."""
+    conclusion: int | None = None
+    """One of the conclusions in ``iteration_device``; omitted, it follows ``converged``."""
+
+    def __post_init__(self):
+        expected = iteration_device.CONVERGED if self.converged else iteration_device.NEED_DIRECTION
+        if self.conclusion is None:
+            object.__setattr__(self, "conclusion", expected)
+        elif bool(self.converged) != (self.conclusion == iteration_device.CONVERGED):
+            # The loop reads the conclusion and the final check reads ``converged``; they must not disagree.
+            raise ValueError(f"Assessment has converged={self.converged} with conclusion {self.conclusion}")
 
 
 class Trial(NamedTuple):
@@ -576,7 +585,10 @@ class _MonolithicProblem:
 
         ``residual`` is the accepted residual; the trial residual and energy are
         the last evaluation's. The decision is also written to ``accept_mask``,
-        so that :meth:`accept` copies the worlds that accepted.
+        so that :meth:`accept` copies the worlds that accepted, and an accepted
+        world's stagnation flag is set from its step. That holds outside a step
+        too: after a rejected decision :meth:`accept` copies nothing until the
+        decision is forced or the next step resets the mask.
         """
         solver, criterion = self.solver, self.solver._criterion
         native = solver._numpy_dtype
@@ -609,12 +621,26 @@ class _MonolithicProblem:
             weighted=values[0, 1],
         )
 
+    def force_limits(self, limits):
+        """Replace the limits the next posterior check holds each group's direction to.
+
+        For tests and tools that qualify a direction against their own limits;
+        the next assessment writes the device's limits again.
+        """
+        solver = self.solver
+        names = [name for name, _ in self.blocks]
+        if not isinstance(limits, Mapping) or set(limits) != set(names):
+            raise ValueError(f"Direction limits must name the groups {names}, got {limits!r}")
+        solver._decisions.limits.assign(np.array([limits[name] for name in names], dtype=solver._numpy_dtype))
+
     def force_trial(self, trial, accepted, *, unrepresentable=None):
         """Replace the device's decision on the last trial, for tests and tools that steer the line search.
 
         A trial outside its chart stays rejected. ``unrepresentable`` also
         replaces whether no row moved by more than its rounding, which an
-        accepted trial hands to the next assessment. Returns the trial as decided.
+        accepted trial hands to the next assessment; a forced rejection leaves
+        that flag as it was, since only an acceptance is followed by an
+        assessment and writes it first. Returns the trial as decided.
         """
         if not trial.inside:
             return trial

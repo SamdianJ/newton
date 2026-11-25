@@ -715,6 +715,134 @@ def test_entries_outside_the_loop(test, device):
     test.assertEqual((record.failed, record.phase), (False, "none"))
 
 
+def test_trial_decisions_conclude_cleanly(test, device):
+    """A non-finite trial raises from the loop, and every way a step ends leaves all worlds accepting."""
+    for precision in PRECISIONS:
+        run, control, state = _basic(device, precision)
+        mask, criterion = run._problem.accept_mask, run._criterion
+        assess = criterion.assess
+
+        def nonfinite(array, *args, assess=assess, run=run, criterion=criterion, **kwargs):
+            result = assess(array, *args, **kwargs)
+            # The trial's merit is assessed outside every captured graph, on the trial residual.
+            if array is run._complete_r:
+                criterion.square_sum.fill_(np.nan)
+            return result
+
+        with test.subTest(precision=precision, case="nonfinite trial"):
+            before = _snapshot(state)
+            with patch.object(criterion, "assess", nonfinite):
+                with test.assertRaisesRegex(ValueError, "^Nonfinite variational trial$"):
+                    run.step(state, state, control, dt=mws.DT)
+            # The trial that raised left no record, and the step restored its input.
+            test.assertEqual(run._variational["trials"], [])
+            test.assertTrue(run.last_stats.rolled_back)
+            for name, value in before.items():
+                np.testing.assert_array_equal(getattr(state, name).numpy(), value, err_msg=name)
+            np.testing.assert_array_equal(mask.numpy(), 1)
+        with test.subTest(precision=precision, case="every trial rejected"):
+            with steer_trials(lambda index, trial: False):
+                run.step(state, state, control, dt=mws.DT)
+            test.assertEqual(run.last_stats.failure_reason, EXHAUSTED)
+            test.assertTrue(run.last_stats.variational["trials"])
+            np.testing.assert_array_equal(mask.numpy(), 1)
+        with test.subTest(precision=precision, case="recorded failure after a rejection"):
+            # The first trial is rejected; the contact evaluation of the second one overflows.
+            contact, seen = run._contact.evaluate, [0]
+
+            def overflowing(*args, contact=contact, seen=seen, run=run, **kwargs):
+                contact(*args, **kwargs)
+                seen[0] += 1
+                if seen[0] == 3:
+                    raise _StepFailure(run.Status.CONTACT_OVERFLOW, "second trial overflow fixture")
+
+            with steer_trials(lambda index, trial: False), patch.object(run._contact, "evaluate", overflowing):
+                run.step(state, state, control, dt=mws.DT)
+            test.assertEqual(run.last_stats.failure_reason, "second trial overflow fixture")
+            test.assertEqual([trial["accepted"] for trial in run.last_stats.variational["trials"]], [False])
+            np.testing.assert_array_equal(mask.numpy(), 1)
+        with test.subTest(precision=precision, case="exception after a rejection"):
+            decide = iteration.decide_trial
+
+            def raising(solver, residual, eps, decide=decide):
+                solver._problem.force_trial(decide(solver, residual, eps), False)
+                test.assertEqual(int(solver._problem.accept_mask.numpy()[0]), 0)
+                raise _StepFailure(solver.Status.NONFINITE, "decision fixture")
+
+            with patch.object(iteration, "decide_trial", raising):
+                run.step(state, state, control, dt=mws.DT)
+            test.assertEqual(run.last_stats.failure_reason, "decision fixture")
+            np.testing.assert_array_equal(mask.numpy(), 1)
+        with test.subTest(precision=precision, case="the next step"):
+            run.step(state, state, control, dt=mws.DT)
+            test.assertTrue(run.last_stats.converged, run.last_stats)
+            test.assertTrue(any(trial["accepted"] for trial in run.last_stats.variational["trials"]))
+
+
+def test_trial_decision_outside_a_step(test, device):
+    """Outside a step the trial decision is written to the acceptance mask, and ``accept`` copies by it."""
+    for precision in PRECISIONS:
+        run, _control, _state = _basic(device, precision)
+        problem, decisions = run._problem, run._decisions
+        native = run._numpy_dtype
+        eps = native(np.finfo(native).eps)
+
+        def pairs(run=run):
+            fields = run._states.copy_fields(run._trial, run._accepted)
+            return [(name, source.numpy(), target.numpy()) for name, source, target, _ in fields]
+
+        run._take_trial(native(0.5), mws.DT)
+        test.assertIsNotNone(run._trial_evaluation(mws.DT, device_result=True))
+        np.testing.assert_array_equal(problem.accept_mask.numpy(), 1)
+        trial = problem.trial_packet(run._accepted_r, eps)
+        with test.subTest(precision=precision):
+            test.assertTrue(trial.inside)
+            # The fixture's trial differs from the accepted iterate, so a copy is visible.
+            test.assertTrue(any(not np.array_equal(source, target) for _, source, target in pairs()))
+            np.testing.assert_array_equal(problem.accept_mask.numpy(), int(trial.accepted))
+            # A rejection: nothing is copied, and the stagnation flag stays as it was. It is read only by
+            # the assessment after an acceptance, which writes it first.
+            decisions.small.fill_(1)
+            rejected = problem.force_trial(trial, False)
+            test.assertFalse(rejected.accepted)
+            test.assertEqual((rejected.armijo, rejected.resnorm, rejected.improved), (False, False, False))
+            np.testing.assert_array_equal(problem.accept_mask.numpy(), 0)
+            np.testing.assert_array_equal(decisions.small.numpy(), 1)
+            before = [target.copy() for _, _, target in pairs()]
+            problem.accept()
+            for (name, _, target), kept in zip(pairs(), before, strict=True):
+                np.testing.assert_array_equal(target, kept, err_msg=name)
+            # An acceptance: every field is copied, and the flag follows the trial.
+            for flag in (True, False):
+                accepted = problem.force_trial(trial, True, unrepresentable=flag)
+                test.assertTrue(accepted.accepted)
+                test.assertEqual(accepted.unrepresentable, flag)
+                np.testing.assert_array_equal(problem.accept_mask.numpy(), 1)
+                np.testing.assert_array_equal(decisions.small.numpy(), int(flag))
+            problem.accept()
+            for name, source, target in pairs():
+                np.testing.assert_array_equal(target, source, err_msg=name)
+            # A trial outside its chart cannot be forced.
+            outside = trial._replace(status=iteration_device.TRIAL_OUTSIDE)
+            test.assertFalse(outside.inside)
+            problem.accept_mask.fill_(0)
+            test.assertIs(problem.force_trial(outside, True), outside)
+            np.testing.assert_array_equal(problem.accept_mask.numpy(), 0)
+            # Limits of a direction qualified outside the loop are written as given, by group name.
+            names = [name for name, _ in problem.blocks]
+            given = {name: native(index + 2) * native(1e-3) for index, name in enumerate(reversed(names))}
+            problem.force_limits(given)
+            np.testing.assert_array_equal(
+                decisions.limits.numpy(), np.array([given[name] for name in names], dtype=native)
+            )
+            for bad in (None, [1.0], {**given, "elsewhere": 2.0}, dict.fromkeys(names[:-1], 1.0)):
+                with test.assertRaisesRegex(ValueError, "Direction limits must name the groups"):
+                    problem.force_limits(bad)
+            np.testing.assert_array_equal(
+                decisions.limits.numpy(), np.array([given[name] for name in names], dtype=native)
+            )
+
+
 def test_packets_match_separate_reads(test, device):
     """The evaluation and trial packets carry exactly the values the separate reads return."""
     for precision in PRECISIONS:
@@ -849,6 +977,8 @@ for function in (
     test_exceptions_conclude_the_step,
     test_failed_trial_is_rejected,
     test_entries_outside_the_loop,
+    test_trial_decisions_conclude_cleanly,
+    test_trial_decision_outside_a_step,
     test_packets_match_separate_reads,
     test_reads_per_evaluation_and_trial,
 ):

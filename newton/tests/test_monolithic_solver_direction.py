@@ -110,6 +110,39 @@ def test_single_posterior(test, device):
             np.testing.assert_array_equal(run._delta.numpy(), 0)
 
 
+def test_given_limits(test, device):
+    """Stop the solve at the limits of its configuration and hold the direction to the limits given.
+
+    The workspace has just stepped, so the device still holds the limits of that
+    step's last assessment; neither the solve nor the posterior may fall back to them.
+    """
+    for mode, graph in modes(device):
+        for mixed in (False, True):
+            run = identity_workspace(device, mode, graph, mixed=mixed)
+            native = run._numpy_dtype
+            residual = np.linspace(-0.5, 0.5, run._delta.size)
+            names = list(dict(blocks(run)))
+            loose, tight = dict.fromkeys(names, 1e30), dict.fromkeys(names, 1e-12)
+            # A solve stopped at once leaves the whole right-hand side unresolved: loose limits accept
+            # that direction, tight ones reject it, and a solve to the tight limits qualifies.
+            cases = ((loose, 1e30, True, 0), (tight, 1e30, False, 0), (tight, None, True, None))
+            for index, (limits, pcg_limit, qualifies, iterations) in enumerate(cases):
+                with test.subTest(mode=mode, graph=graph, mixed=mixed, case=index):
+                    test.assertEqual(qualify(run, residual, limits, pcg_limit=pcg_limit), qualifies)
+                    attempt = run._variational["linear_direction_attempts"][-1]
+                    test.assertEqual(attempt["failure_reason"], None if qualifies else "direction_posterior")
+                    if iterations is not None:
+                        test.assertEqual(attempt["iterations"], iterations)
+                        np.testing.assert_array_equal(run._delta.numpy(), 0)
+                    rows = run._variational["linear_postchecks"][-1]["blocks"]
+                    for name in names:
+                        # Each group is held to the limit given, or to its rounding floor when that is larger.
+                        expected = max(native(limits[name]), rows[name]["rounding_floor"])
+                        test.assertEqual(rows[name]["limit"], expected, name)
+                    test.assertEqual(rows["global"]["residual"] <= rows["global"]["limit"], qualifies)
+            test.assertEqual(len(run._variational["linear_postchecks"]), len(cases))
+
+
 def test_linear_failure(test, device):
     """Report an exhausted iteration budget as a linear failure, before any posterior."""
     for mode, graph in modes(device):
@@ -215,6 +248,7 @@ add_function_test(TestDirection, "test_regularized_posterior", test_regularized_
 for _test in (
     test_default_regularization_schedule,
     test_single_posterior,
+    test_given_limits,
     test_linear_failure,
     test_regularized_trial_and_final_gate,
     test_extreme_scale_and_lambda_updates,
