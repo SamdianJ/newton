@@ -6,28 +6,36 @@
 import traceback
 import unittest
 from collections import Counter
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic import iteration, step_control
+from newton._src.solvers.monolithic import iteration, iteration_device, step_control
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
 
 EXHAUSTED = "No direction/trial passed unchanged physical gates"
+STAGNATION = "Unrepresentable step with unresolved physical residual"
 ACCEPTANCE = iteration.acceptance
+PRECISIONS = ("fp32", "fp64")
 
 
-def _basic(device, precision="fp32", **options):
+def _basic(device, precision="fp32", *, converge=True, **options):
     """Three-joint arm pressing a soft block: every step takes Newton updates with line-search trials."""
     model = mws.build_model("basic", [0], device=device)
     run = mws.make_solver(model, "basic", precision=precision, use_cuda_graph=device.is_cuda, **options)
     control = run.create_control()
     mws.set_control(control, "basic", [0], 0)
-    return run, control
+    state = run.create_state(dt=mws.DT)
+    run.step(state, state, control, dt=mws.DT)
+    if converge and not run.last_stats.converged:
+        raise AssertionError(f"The fixture's first step must converge: {run.last_stats}")
+    return run, control, state
 
 
 class _Reads:
@@ -56,64 +64,24 @@ class _Reads:
         return sum(count for (file, _), count in self.sites.items() if file in files)
 
 
-def _record(run):
-    record = run._control.read()
-    return {name: record[name][0] for name in record.dtype.names}
+def _snapshot(state):
+    return {name: value.numpy().copy() for name, value in vars(state).items() if isinstance(value, wp.array)}
 
 
 def _assert_record(test, run, *, published, phase):
-    """The device record states what ``last_stats`` states."""
-    stats, record = run.last_stats, _record(run)
-    test.assertEqual(run._control.read().shape, (1,))
-    test.assertIs(run._control.statuses[record["status"]], stats.status)
-    test.assertEqual(step_control.PHASES[record["phase"]], phase)
-    test.assertEqual(bool(record["published"]), published)
-    test.assertEqual(bool(record["published"]), not stats.rolled_back)
-    test.assertEqual(bool(record["converged"]), stats.converged)
+    """The device record states what ``last_stats`` states, and no failure stays pending after the step."""
+    stats, record = run.last_stats, run._control.read()
+    test.assertEqual(record.shape, (1,))
+    test.assertFalse(run._control.failed)
+    test.assertIs(run._control.statuses[record["status"][0]], stats.status)
+    test.assertEqual(step_control.PHASES[record["phase"][0]], phase)
+    test.assertEqual(bool(record["published"][0]), published)
+    test.assertEqual(published, not stats.rolled_back)
+    test.assertEqual(bool(record["converged"][0]), stats.converged)
     for name in step_control.COUNTERS:
-        test.assertEqual(int(record[name]), getattr(stats, name), name)
+        test.assertEqual(int(record[name][0]), getattr(stats, name), name)
     for name in step_control.SCALARS:
-        np.testing.assert_array_equal(record[name], np.float64(getattr(stats, name)), err_msg=name)
-
-
-def test_control_record(test, device):
-    """Publish status, failure phase, publication and counters of converged, stopped and failed steps."""
-    for precision in ("fp32", "fp64"):
-        with test.subTest(precision=precision, case="converged"):
-            run, control = _basic(device, precision)
-            state = run.create_state(dt=mws.DT)
-            run.step(state, state, control, dt=mws.DT)
-            test.assertTrue(run.last_stats.converged, run.last_stats)
-            test.assertGreater(run.last_stats.line_search_iterations, 0)
-            test.assertGreater(run.last_stats.linear_iterations, 0)
-            test.assertTrue(np.isfinite(run.last_stats.min_det_f))
-            _assert_record(test, run, published=True, phase="none")
-        # No trial is ever accepted: the ladder is exhausted.
-        rejected = patch.dict(iteration.iterate.__globals__, acceptance=lambda *a, **k: (False, False, False, False))
-        with test.subTest(precision=precision, case="stopped"), rejected:
-            run, control = _basic(device, precision, publish_policy="current_iterate")
-            state = run.create_state(dt=mws.DT)
-            run.step(state, state, control, dt=mws.DT)
-            stats = run.last_stats
-            test.assertIs(stats.status, run.Status.REGULARIZATION_EXHAUSTED)
-            test.assertFalse(stats.converged or stats.rolled_back)
-            test.assertEqual(stats.failure_reason, EXHAUSTED)
-            test.assertEqual(stats.variational["stopped_candidate"]["original_failure"], EXHAUSTED)
-            _assert_record(test, run, published=True, phase="iterate")
-        with test.subTest(precision=precision, case="failed"), rejected:
-            run, control = _basic(device, precision, publish_policy="strict")
-            state = run.create_state(dt=mws.DT)
-            run.step(state, state, control, dt=mws.DT)
-            stats = run.last_stats
-            test.assertIs(stats.status, run.Status.REGULARIZATION_EXHAUSTED)
-            test.assertTrue(stats.rolled_back)
-            test.assertEqual(stats.failure_reason, EXHAUSTED)
-            _assert_record(test, run, published=False, phase="iterate")
-            # The next step starts clean.
-            with patch.dict(iteration.iterate.__globals__, acceptance=ACCEPTANCE):
-                run.step(state, state, control, dt=mws.DT)
-            test.assertTrue(run.last_stats.converged, run.last_stats)
-            _assert_record(test, run, published=True, phase="none")
+        np.testing.assert_array_equal(record[name][0], np.float64(getattr(stats, name)), err_msg=name)
 
 
 def _poison(run, target, value, *, calls):
@@ -145,62 +113,335 @@ def _flag_tangent(run):
     return patch.object(producer, "assemble", flagged)
 
 
-def test_loop_failures_are_recorded(test, device):
-    """The loop's own failures conclude the step through the control record, with their status and reason."""
-    run, control = _basic(device)
-    state = run.create_state(dt=mws.DT)
-    run.step(state, state, control, dt=mws.DT)
-    test.assertTrue(run.last_stats.converged, run.last_stats)
-    before = {name: value.numpy().copy() for name, value in vars(state).items() if isinstance(value, wp.array)}
-    cases = (
-        # (label, patch, status, reason, phase)
-        (
-            "tet inversion at the accepted iterate",
-            lambda: _poison(run, run._tet.flags, 1, calls={0}),
-            run.Status.TET_INVERSION,
-            "Invalid tet candidate: [1]",
-            "evaluate",
-        ),
-        (
-            "nonfinite energy at the accepted iterate",
-            lambda: _poison(run, run._tet.parts, np.nan, calls={0}),
-            run.Status.NONFINITE,
-            "Nonfinite coupled E/r",
-            "evaluate",
-        ),
-        (
-            "tangent projection failure",
-            lambda: _flag_tangent(run),
-            run.Status.TET_PROJECTION_FAILURE,
-            "Invalid tet tangent",
-            "assemble",
-        ),
-    )
-    for label, make, status, reason, phase in cases:
-        with test.subTest(case=label), make():
-            # No exception crosses the loop: iterate returns the status and leaves the failure pending.
-            run._control.begin_step()
-            with patch.object(run, "_can_publish", return_value=False):
-                test.assertIs(run._iterate_articulation(mws.DT), status)
-            test.assertTrue(run._control.failed)
-            test.assertEqual((run._control.status, run._control.message, run._control.phase), (status, reason, phase))
-        with test.subTest(case=label, through="step"), make():
+def _returning(owner, name, change, *, when=lambda: True):
+    """Wrap ``owner.name`` so that ``change(result)`` replaces its result whenever ``when()`` holds."""
+    original = getattr(owner, name)
+
+    def wrapped(*args, **kwargs):
+        result = original(*args, **kwargs)
+        return change(result) if when() else result
+
+    return patch.object(owner, name, wrapped)
+
+
+def _in_final(run):
+    """Return a patch that marks the final check before publication, and a predicate for it."""
+    final, inside = run._validate_final, [False]
+
+    def marked(dt, status):
+        inside[0] = True
+        try:
+            return final(dt, status)
+        finally:
+            inside[0] = False
+
+    return patch.object(run, "_validate_final", marked), lambda: inside[0]
+
+
+def _reject_after(count):
+    """An acceptance that passes its first ``count`` calls and rejects every later one."""
+    calls = [0]
+
+    def acceptance(*args, **kwargs):
+        calls[0] += 1
+        return ACCEPTANCE(*args, **kwargs) if calls[0] <= count else (False, False, False, False)
+
+    return patch.dict(iteration.iterate.__globals__, acceptance=acceptance)
+
+
+def test_control_record(test, device):
+    """Publish status, failure phase, publication and counters of converged, stopped and failed steps."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision, case="converged"):
+            run, _, _ = _basic(device, precision)
+            test.assertGreater(run.last_stats.line_search_iterations, 0)
+            test.assertGreater(run.last_stats.linear_iterations, 0)
+            test.assertTrue(np.isfinite(run.last_stats.min_det_f))
+            test.assertTrue(np.isfinite(run.last_stats.accepted_alpha))
+            _assert_record(test, run, published=True, phase="none")
+        for policy, published in (("current_iterate", True), ("last_accepted", False), ("strict", False)):
+            # No trial is ever accepted: the ladder is exhausted in the first iteration.
+            with test.subTest(precision=precision, case="exhausted", policy=policy):
+                run, control, state = _basic(device, precision, publish_policy=policy)
+                with _reject_after(0):
+                    run.step(state, state, control, dt=mws.DT)
+                stats = run.last_stats
+                test.assertIs(stats.status, run.Status.REGULARIZATION_EXHAUSTED)
+                test.assertFalse(stats.converged)
+                test.assertEqual(stats.failure_reason, EXHAUSTED)
+                test.assertEqual(stats.regularization_retries, len(run._config.regularization_values) - 1)
+                if published:
+                    test.assertEqual(stats.variational["stopped_candidate"]["original_failure"], EXHAUSTED)
+                _assert_record(test, run, published=published, phase="iterate")
+                # The next step starts clean.
+                run.step(state, state, control, dt=mws.DT)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                _assert_record(test, run, published=True, phase="none")
+        # One accepted update, then nothing passes: a recorded stop that ``last_accepted`` publishes.
+        with test.subTest(precision=precision, case="stopped after an accepted update"):
+            run, control, state = _basic(device, precision, publish_policy="last_accepted")
+            with _reject_after(1):
+                run.step(state, state, control, dt=mws.DT)
+            stats = run.last_stats
+            test.assertIs(stats.status, run.Status.REGULARIZATION_EXHAUSTED)
+            test.assertEqual(stats.failure_reason, EXHAUSTED)
+            test.assertEqual(stats.variational["accepted_count"], 1)
+            _assert_record(test, run, published=True, phase="iterate")
+        # A normal conclusion that the policy does not publish is no failure.
+        with test.subTest(precision=precision, case="iteration limit, strict"):
+            run, control, state = _basic(
+                device, precision, converge=False, publish_policy="strict", newton_max_iterations=1
+            )
             run.step(state, state, control, dt=mws.DT)
             stats = run.last_stats
-            test.assertIs(stats.status, status)
-            test.assertEqual(stats.failure_reason, reason)
-            test.assertTrue(stats.rolled_back)
-            _assert_record(test, run, published=False, phase=phase)
-            for name, value in before.items():
-                np.testing.assert_array_equal(getattr(state, name).numpy(), value, err_msg=name)
+            test.assertIs(stats.status, run.Status.NONLINEAR_MAX_ITERATIONS)
+            test.assertIsNone(stats.failure_reason)
+            _assert_record(test, run, published=False, phase="none")
+
+
+def _loop_failures(run):
+    """Injections for every failure the loop detects: label -> (patch factories, (status, reason, phase))."""
+    status = SimpleNamespace
+    nonfinite, overflow = run.Status.NONFINITE, run.Status.CONTACT_OVERFLOW
+    final, in_final = _in_final(run)
+    nan_packet = lambda packet: (packet["merit_square"].fill(np.nan), packet)[1]  # noqa: E731
+    return {
+        "tet inversion at the first evaluation": (
+            [lambda: _poison(run, run._tet.flags, 1, calls={0})],
+            (run.Status.TET_INVERSION, "Invalid tet candidate: [1]", "evaluate"),
+        ),
+        # Calls 0 and 1 are the first accepted evaluation and its trial.
+        "tet inversion at the second iterate": (
+            [lambda: _poison(run, run._tet.flags, 1, calls={2})],
+            (run.Status.TET_INVERSION, "Invalid tet candidate: [1]", "evaluate"),
+        ),
+        # Codes are compared with zero and looked up, not ordered: a negative and a bit-set code.
+        "negative check code": (
+            [lambda: _poison(run, run._tet.flags, -2, calls={0})],
+            (nonfinite, "Invalid tet candidate: [-2]", "evaluate"),
+        ),
+        "bit-set check code": (
+            [lambda: _poison(run, run._tet.flags, 6, calls={0})],
+            (nonfinite, "Invalid tet candidate: [6]", "evaluate"),
+        ),
+        "nonfinite energy": (
+            [lambda: _poison(run, run._tet.parts, np.nan, calls={0})],
+            (nonfinite, "Nonfinite coupled E/r", "evaluate"),
+        ),
+        "candidate refresh": (
+            [lambda: patch.object(run._contact, "refresh", side_effect=ValueError("refresh fixture"))],
+            (nonfinite, "refresh fixture", "refresh"),
+        ),
+        "tangent projection": (
+            [lambda: _flag_tangent(run)],
+            (run.Status.TET_PROJECTION_FAILURE, "Invalid tet tangent", "assemble"),
+        ),
+        "assembly finalization status": (
+            [
+                lambda: _returning(
+                    run._linear,
+                    "finalize_assembly",
+                    lambda result: status(status=MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW),
+                )
+            ],
+            (overflow, "GLOBAL_TRIPLET_OVERFLOW", "assemble"),
+        ),
+        "scaling status": (
+            [lambda: _returning(run._linear, "build_scaling", lambda result: MonolithicLinearStatus.INVALID_DIAGONAL)],
+            (nonfinite, "INVALID_DIAGONAL", "assemble"),
+        ),
+        "assessment": (
+            [lambda: _returning(iteration_device, "assessment", nan_packet)],
+            (nonfinite, "Nonfinite convergence summary", "assess"),
+        ),
+        "assessment of the final check": (
+            [lambda: final, lambda: _returning(iteration_device, "assessment", nan_packet, when=in_final)],
+            (nonfinite, "Nonfinite convergence summary", "assess"),
+        ),
+        "energy of the final check": (
+            [
+                lambda: final,
+                lambda: _returning(
+                    run._problem,
+                    "evaluate_accepted",
+                    lambda result: (run._numpy_dtype(np.nan), *result[1:]),
+                    when=in_final,
+                ),
+            ],
+            (nonfinite, "Final coupled candidate contains nonfinite E/r/scale", "final"),
+        ),
+        "domain of the final check": (
+            [lambda: final, lambda: _returning(run, "_domain", lambda result: False, when=in_final)],
+            (nonfinite, "Final coupled candidate left the local domain", "final"),
+        ),
+        "convergence of the final check": (
+            [
+                lambda: final,
+                lambda: _returning(
+                    run._problem,
+                    "assess",
+                    lambda result: type(result)(False, result.merit, result.caps),
+                    when=in_final,
+                ),
+            ],
+            (run.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates", "final"),
+        ),
+    }
+
+
+def test_loop_failures_are_recorded(test, device):
+    """Every failure the loop detects concludes the step with its status, reason and phase, and rolls back."""
+    for precision in PRECISIONS:
+        run, control, state = _basic(device, precision)
+        nonfinite = run.Status.NONFINITE
+        cases = _loop_failures(run)
+        test.assertFalse(run._coordinate_rows)  # the scaling case patches the diagonal-only scaling
+        for label, (patches, expected) in cases.items():
+            with test.subTest(precision=precision, case=label), ExitStack() as stack:
+                before = _snapshot(state)
+                for make in patches:
+                    stack.enter_context(make())
+                run.step(state, state, control, dt=mws.DT)
+                stats = run.last_stats
+                test.assertEqual((stats.status, stats.failure_reason), expected[:2])
+                test.assertTrue(stats.rolled_back)
+                _assert_record(test, run, published=False, phase=expected[2])
+                for name, value in before.items():
+                    np.testing.assert_array_equal(getattr(state, name).numpy(), value, err_msg=name)
+            # The scene recovers: the failure left nothing behind.
+            run.step(state, state, control, dt=mws.DT)
+            test.assertTrue(run.last_stats.converged, (label, run.last_stats))
+
+        # No exception crosses the loop: the iteration returns the status and leaves the failure pending.
+        with test.subTest(precision=precision, case="pending"), _poison(run, run._tet.parts, np.nan, calls={0}):
+            run._control.begin_step()
+            run._prepare_step(state, state, mws.DT)
+            test.assertIs(iteration.iterate(run, mws.DT), nonfinite)
+            pending = (run._control.status, run._control.message, run._control.phase)
+            test.assertEqual(pending, (nonfinite, "Nonfinite coupled E/r", "evaluate"))
+            run._control.end_step()
+        run.step(state, state, control, dt=mws.DT)
+        test.assertTrue(run.last_stats.converged, run.last_stats)
+
+
+def test_stagnation_and_linear_failures(test, device):
+    """Stagnation is recorded; a regularization that fails to factor or to solve is skipped, not fatal."""
+    for precision in PRECISIONS:
+        run, control, state = _basic(device, precision)
+        levels = len(run._config.regularization_values)
+        # Every accepted step is reported as unrepresentable: the next unconverged iterate stagnates.
+        small = lambda result: (*result[:5], True)  # noqa: E731
+        with test.subTest(precision=precision, case="stagnation"), _returning(run._problem, "trial_packet", small):
+            run.step(state, state, control, dt=mws.DT)
+            stats = run.last_stats
+            test.assertIs(stats.status, run.Status.NONLINEAR_STAGNATION)
+            test.assertEqual(stats.failure_reason, STAGNATION)
+            test.assertEqual(stats.nonlinear_iterations, 1)
+            # The fixture's policy publishes the stopped iterate.
+            test.assertEqual(stats.variational["stopped_candidate"]["original_failure"], STAGNATION)
+            _assert_record(test, run, published=True, phase="iterate")
+        strict = _basic(device, precision, publish_policy="strict")
+        failing_factor = lambda result: MonolithicLinearStatus.NON_POSITIVE_PIVOT  # noqa: E731
+        with test.subTest(precision=precision, case="factorization"):
+            other, other_control, other_state = strict
+            with _returning(other._linear, "factor_actor_preconditioner", failing_factor):
+                other.step(other_state, other_state, other_control, dt=mws.DT)
+            stats = other.last_stats
+            test.assertEqual((stats.status, stats.failure_reason), (other.Status.REGULARIZATION_EXHAUSTED, EXHAUSTED))
+            test.assertEqual(stats.regularization_retries, levels - 1)
+            test.assertNotIn("linear_direction_attempts", stats.variational)
+            test.assertEqual(stats.line_search_iterations, 0)
+            _assert_record(test, other, published=False, phase="iterate")
+        invalid = lambda result: SimpleNamespace(  # noqa: E731
+            **{n: getattr(result, n) for n in ("iterations", "scheduled_slots", "status", "graph_rebuilt")},
+            capture_seconds=result.capture_seconds,
+            output_valid=False,
+        )
+        with test.subTest(precision=precision, case="invalid PCG output"):
+            other, other_control, other_state = strict
+            with _returning(other._linear, "solve_pcg", invalid):
+                other.step(other_state, other_state, other_control, dt=mws.DT)
+            stats = other.last_stats
+            test.assertEqual((stats.status, stats.failure_reason), (other.Status.REGULARIZATION_EXHAUSTED, EXHAUSTED))
+            attempts = stats.variational["linear_direction_attempts"]
+            test.assertEqual(len(attempts), levels)
+            test.assertEqual({a["failure_reason"] for a in attempts}, {other.Status.NONFINITE.value})
+            test.assertEqual({a["status"] for a in attempts}, {"SUCCESS"})
+            _assert_record(test, other, published=False, phase="iterate")
+        failed_solve = lambda result: SimpleNamespace(  # noqa: E731
+            **{n: getattr(result, n) for n in ("iterations", "scheduled_slots", "graph_rebuilt", "output_valid")},
+            capture_seconds=result.capture_seconds,
+            status=MonolithicLinearStatus.MAX_ITERATIONS,
+        )
+        with test.subTest(precision=precision, case="PCG status"):
+            other, other_control, other_state = strict
+            with _returning(other._linear, "solve_pcg", failed_solve):
+                other.step(other_state, other_state, other_control, dt=mws.DT)
+            attempts = other.last_stats.variational["linear_direction_attempts"]
+            test.assertEqual({a["failure_reason"] for a in attempts}, {other.Status.LINEAR_MAX_ITERATIONS.value})
+            _assert_record(test, other, published=False, phase="iterate")
+        # A contract status is a programming error: it raises through the step and writes no record.
+        stale = lambda result: MonolithicLinearStatus.STALE_GENERATION  # noqa: E731
+        with test.subTest(precision=precision, case="contract status"):
+            other, other_control, other_state = strict
+            other.step(other_state, other_state, other_control, dt=mws.DT)
+            record = other._control.read().tobytes()
+            with _returning(other._linear, "factor_actor_preconditioner", stale):
+                with test.assertRaisesRegex(ValueError, "Invalid linear workspace contract: STALE_GENERATION"):
+                    other.step(other_state, other_state, other_control, dt=mws.DT)
+            test.assertTrue(other.last_stats.rolled_back)
+            test.assertIs(other.last_stats.status, other.Status.NONFINITE)
+            test.assertFalse(other._control.failed)
+            test.assertEqual(other._control.read().tobytes(), record)
+
+
+def test_exceptions_conclude_the_step(test, device):
+    """Failures that still arrive as exceptions conclude the step as before and reach the record."""
+    run, control, state = _basic(device)
+    injected = _StepFailure(run.Status.NONFINITE, "publication fixture")
+    with patch.object(run, "_finish_candidate", side_effect=injected):
+        run.step(state, state, control, dt=mws.DT)
+    test.assertEqual(
+        (run.last_stats.status, run.last_stats.failure_reason), (run.Status.NONFINITE, "publication fixture")
+    )
+    _assert_record(test, run, published=False, phase="publish")
+
+    original = iteration.iterate
+
+    def stopped(current, dt):
+        original(current, dt)
+        raise _StepFailure(current.Status.NONLINEAR_MAX_ITERATIONS, "stop fixture")
+
+    # The iteration converged, so the fixture's stop is the conclusion; the policy publishes it.
+    with patch("newton._src.solvers.monolithic.solver_monolithic.iterate", stopped):
+        run.step(state, state, control, dt=mws.DT)
+    stats = run.last_stats
+    test.assertEqual((stats.status, stats.failure_reason), (run.Status.NONLINEAR_MAX_ITERATIONS, "stop fixture"))
+    _assert_record(test, run, published=True, phase="exception")
+
+    # A fixture that ignores the iteration's result cannot turn a recorded hard failure into a published stop.
+    with patch("newton._src.solvers.monolithic.solver_monolithic.iterate", stopped):
+        with _poison(run, run._tet.parts, np.nan, calls={0}):
+            run.step(state, state, control, dt=mws.DT)
+    stats = run.last_stats
+    test.assertEqual((stats.status, stats.failure_reason), (run.Status.NONFINITE, "Nonfinite coupled E/r"))
+    _assert_record(test, run, published=False, phase="evaluate")
+
+    # Any other exception leaves the step: no record is written and nothing stays pending.
+    run.step(state, state, control, dt=mws.DT)
+    record = run._control.read().tobytes()
+    with patch.object(run, "_finish_candidate", side_effect=RuntimeError("generic fixture")):
+        with test.assertRaisesRegex(RuntimeError, "generic fixture"):
+            run.step(state, state, control, dt=mws.DT)
+    test.assertEqual((run.last_stats.status, run.last_stats.failure_reason), (run.Status.NONFINITE, "generic fixture"))
+    test.assertTrue(run.last_stats.rolled_back)
+    test.assertFalse(run._control.failed)
+    test.assertEqual(run._control.read().tobytes(), record)
 
 
 def test_failed_trial_is_rejected(test, device):
     """A trial whose evaluation fails is rejected and the line search goes on; an overflow concludes the step."""
-    run, control = _basic(device)
-    state = run.create_state(dt=mws.DT)
-    run.step(state, state, control, dt=mws.DT)
-    test.assertTrue(run.last_stats.converged, run.last_stats)
+    run, control, state = _basic(device)
     # Call 0 evaluates the accepted iterate, call 1 the first trial.
     with _poison(run, run._tet.flags, 1, calls={1}):
         run.step(state, state, control, dt=mws.DT)
@@ -247,50 +488,80 @@ def test_failed_trial_is_rejected(test, device):
     _assert_record(test, run, published=False, phase="evaluate")
 
 
-def test_entries_outside_the_loop_raise(test, device):
-    """Diagnostic entries keep raising and leave no failure pending."""
-    run, control = _basic(device)
-    state = run.create_state(dt=mws.DT)
-    run.step(state, state, control, dt=mws.DT)
-    with _poison(run, run._tet.parts, np.nan, calls={0, 1}):
+def test_entries_outside_the_loop(test, device):
+    """Evaluation and assembly raise for callers outside a step, also right after a failed step."""
+    run, control, state = _basic(device, publish_policy="strict")
+    with _reject_after(0):
+        run.step(state, state, control, dt=mws.DT)
+    test.assertTrue(run.last_stats.rolled_back)
+    test.assertEqual(run.last_stats.failure_reason, EXHAUSTED)
+    # The failed step leaves nothing pending: these entries report their own result.
+    run._take_trial(run._numpy_dtype(0.5), mws.DT)
+    test.assertIsNotNone(run._trial_evaluation(mws.DT, device_result=True))
+    with _poison(run, run._tet.parts, np.nan, calls={0, 1, 2, 3}):
         with test.assertRaisesRegex(_StepFailure, "Nonfinite coupled E/r") as raised:
             run._evaluate(run._accepted, mws.DT, build_tangent=False, device_result=True)
         test.assertIs(raised.exception.status, run.Status.NONFINITE)
+        with test.assertRaisesRegex(_StepFailure, "Nonfinite coupled E/r"):
+            run._problem.evaluate(run._accepted, mws.DT, build_tangent=False)
         test.assertFalse(run._control.failed)
-        # The problem entry reports the same failure without raising.
-        test.assertIsNone(run._problem.evaluate(run._accepted, mws.DT, build_tangent=False))
+        # A failed trial outside a step is rejected without leaving a failure behind.
+        trials = len(run._variational["trials"])
+        test.assertIsNone(run._trial_evaluation(mws.DT, device_result=True))
+        test.assertEqual(
+            run._variational["trials"][trials:], [{"accepted": False, "domain_failure": "Nonfinite coupled E/r"}]
+        )
+        test.assertFalse(run._control.failed)
+        # The method the loop calls reports the same failure through the control record instead.
+        test.assertIsNone(run._problem.evaluate_accepted(mws.DT))
+        test.assertEqual(run._control.phase, "evaluate")
         test.assertEqual(run._control.take(), (run.Status.NONFINITE, "Nonfinite coupled E/r"))
     energy, _, _ = run._evaluate(run._accepted, mws.DT, build_tangent=False, device_result=True)
     test.assertTrue(np.isfinite(energy))
+    # Assembly: raising for outside callers, recorded for the loop.
+    with _flag_tangent(run):
+        with test.assertRaisesRegex(_StepFailure, "Invalid tet tangent") as raised:
+            run._assemble(0, device_result=True)
+        test.assertIs(raised.exception.status, run.Status.TET_PROJECTION_FAILURE)
+        test.assertFalse(run._control.failed)
+        test.assertIsNone(run._problem.linearize(0))
+        test.assertEqual(run._control.phase, "assemble")
+        test.assertEqual(run._control.take(), (run.Status.TET_PROJECTION_FAILURE, "Invalid tet tangent"))
+    test.assertIsNotNone(run._assemble(0, device_result=True)[1])
+    # Linear statuses.
     status = MonolithicLinearStatus
     with test.assertRaisesRegex(_StepFailure, "NON_POSITIVE_PIVOT") as raised:
         run._require_linear(status.NON_POSITIVE_PIVOT)
     test.assertIs(raised.exception.status, run.Status.PRECONDITIONER_FACTORIZATION_FAILED)
     test.assertEqual(run._linear_failure(status.MAX_ITERATIONS), (run.Status.LINEAR_MAX_ITERATIONS, "MAX_ITERATIONS"))
+    test.assertEqual(run._linear_failure(status.INVALID_DIAGONAL), (run.Status.NONFINITE, "INVALID_DIAGONAL"))
     test.assertIsNone(run._linear_failure(status.SUCCESS))
-    for contract in (status.STALE_GENERATION, status.INVALID_ARGUMENT):
-        with test.assertRaisesRegex(ValueError, "Invalid linear workspace contract"):
-            run._linear_failure(contract)
+    run._require_linear(status.SUCCESS)
+    for contract in (status.STALE_GENERATION, status.INVALID_ARGUMENT, status.PRECONDITIONER_NOT_FACTORED):
+        for entry in (run._linear_failure, run._require_linear):
+            with test.assertRaisesRegex(ValueError, f"Invalid linear workspace contract: {contract.name}"):
+                entry(contract)
     test.assertFalse(run._control.failed)
     # The control itself.
-    control_record = run._control
+    record = run._control
     with test.assertRaisesRegex(ValueError, "Unknown failure phase"):
-        control_record.fail(run.Status.NONFINITE, "x", "elsewhere")
-    test.assertIsNone(control_record.fail(run.Status.NONFINITE, "first", "evaluate"))
-    control_record.fail(run.Status.TET_INVERSION, "second", "assemble")
-    test.assertEqual((control_record.status, control_record.message), (run.Status.NONFINITE, "first"))
+        record.fail(run.Status.NONFINITE, "x", "elsewhere")
+    test.assertIsNone(record.fail(run.Status.NONFINITE, "first", "evaluate"))
+    record.fail(run.Status.TET_INVERSION, "second", "assemble")
+    test.assertEqual((record.status, record.message, record.phase), (run.Status.NONFINITE, "first", "evaluate"))
     with test.assertRaisesRegex(_StepFailure, "first"):
-        control_record.raise_failure()
-    test.assertFalse(control_record.failed)
+        record.raise_failure()
+    test.assertFalse(record.failed)
+    record.fail(run.Status.NONFINITE, "third", "assess")
+    record.end_step()
+    test.assertEqual((record.failed, record.phase), (False, "none"))
 
 
 def test_packets_match_separate_reads(test, device):
     """The evaluation and trial packets carry exactly the values the separate reads return."""
-    for precision in ("fp32", "fp64"):
+    for precision in PRECISIONS:
         with test.subTest(precision=precision):
-            run, control = _basic(device, precision)
-            state = run.create_state(dt=mws.DT)
-            run.step(state, state, control, dt=mws.DT)
+            run, _, _ = _basic(device, precision)
             problem, native = run._problem, run._numpy_dtype
             eps = native(np.finfo(native).eps)
             direction = np.random.default_rng(5).uniform(-1e-5, 1e-5, run._delta.size).astype(native)
@@ -334,10 +605,8 @@ def test_packets_match_separate_reads(test, device):
 
 def test_reads_per_evaluation_and_trial(test, device):
     """One read per evaluation and one per trial summary; the loop makes no other trial read."""
-    run, control = _basic(device)
-    state = run.create_state(dt=mws.DT)
-    for _ in range(2):
-        run.step(state, state, control, dt=mws.DT)
+    run, control, state = _basic(device)
+    run.step(state, state, control, dt=mws.DT)
     native = run._numpy_dtype
     files = ("problem.py", "iteration_device.py", "cable_gauge.py", "tet_precision.py")
     with _Reads() as reads:
@@ -373,6 +642,11 @@ def test_reads_per_evaluation_and_trial(test, device):
         test.assertEqual(sites[site], 0, site)
     # The domain is read alone only at the step start and before publication.
     test.assertEqual(sites[("problem.py", "domain")], 2)
+    # The whole step of this scene: 110 reads before the packets were merged. The count follows the
+    # step's work, so it is pinned for the step this fixture takes.
+    work = (stats.nonlinear_iterations, stats.matrix_assembly_count, stats.line_search_iterations)
+    test.assertEqual(work, (2, 4, 2))
+    test.assertEqual(sum(sites.values()), 92, sorted(sites.items()))
 
 
 class TestSolverStepControl(unittest.TestCase):
@@ -382,8 +656,10 @@ class TestSolverStepControl(unittest.TestCase):
 for function in (
     test_control_record,
     test_loop_failures_are_recorded,
+    test_stagnation_and_linear_failures,
+    test_exceptions_conclude_the_step,
     test_failed_trial_is_rejected,
-    test_entries_outside_the_loop_raise,
+    test_entries_outside_the_loop,
     test_packets_match_separate_reads,
     test_reads_per_evaluation_and_trial,
 ):

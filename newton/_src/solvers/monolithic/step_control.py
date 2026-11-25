@@ -8,8 +8,10 @@ import warp as wp
 
 from .solver_types import _StepFailure
 
-#: Where a failure that concluded the step arose. ``exception`` is a failure raised by a leaf that
-#: is not laid out by world (interaction producers, publication) or injected from outside the loop.
+#: Where a failure that concluded the step arose: candidate refresh, an evaluation, the assembly and its
+#: linear statuses, the convergence assessment, the iteration's own conclusions (stagnation, exhausted
+#: ladder), the check before publication, publication, or an exception from anywhere else in the loop.
+#: A step that ends without a failure, published or not, has phase ``none``.
 PHASES = ("none", "refresh", "evaluate", "assemble", "assess", "iterate", "final", "publish", "exception")
 
 #: Counters and scalars copied from the step's Stats into the record.
@@ -44,10 +46,13 @@ class _ControlRecord:
 class _StepControl:
     """Carry a step's failure through the Newton loop without exceptions and publish its record.
 
-    The loop's own checks record a failure here and return; callers test
-    ``failed`` and conclude. The scalar decisions are taken on the host, so
-    the device record is written once, when the step ends. With one world the
-    single entry describes the step; the record has one entry per world.
+    The methods the loop calls record a failure here and return; the loop
+    tests ``failed`` and concludes. Evaluation and assembly themselves, which
+    tools observe and call outside a step, still raise; the loop-facing
+    methods catch that at once. The scalar decisions are taken on the host, so
+    the device record is written once, when the step ends, and is left
+    unchanged by a step that raises. With one world the single entry
+    describes the step; the record has one entry per world.
 
     Args:
         world_count: Number of worlds.
@@ -71,6 +76,11 @@ class _StepControl:
     def begin_step(self):
         self.status = self.message = None
         self.phase = self._concluded_phase = "none"
+
+    def end_step(self):
+        """Drop a pending failure once the step has concluded; the published record keeps it."""
+        self.status = self.message = None
+        self.phase = "none"
 
     def fail(self, status, message, phase):
         """Record a failure and return ``None``; a pending failure is kept."""

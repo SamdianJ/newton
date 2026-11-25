@@ -311,10 +311,9 @@ class _MonolithicProblem:
         flags = self._flagged(self.assembly_flags.numpy())
         for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
             if flags[index]:
-                return self._fail(
-                    statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message, "assemble"
+                raise _StepFailure(
+                    statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
                 )
-        return True
 
     def _fail(self, status, message, phase):
         """Record a failure of the step in the solver's control record and return ``None``."""
@@ -426,10 +425,10 @@ class _MonolithicProblem:
     def evaluate_accepted(self, dt):
         """Evaluate the accepted iterate with tangents; ``None`` when the evaluation failed."""
         solver = self.solver
-        evaluated = self.evaluate(solver._accepted, dt, build_tangent=True)
-        if evaluated is None:
-            return None
-        energy, residual, absolute = evaluated
+        try:
+            energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
+        except _StepFailure as error:
+            return self._fail(error.status, str(error), "evaluate")
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
@@ -446,8 +445,10 @@ class _MonolithicProblem:
 
     def linearize(self, iteration):
         """Assemble and scale the tangent; ``None`` when the assembly failed."""
-        assembled = self.solver._assemble(iteration, device_result=True)
-        return None if assembled is None else assembled[1]
+        try:
+            return self.solver._assemble(iteration, device_result=True)[1]
+        except _StepFailure as error:
+            return self._fail(error.status, str(error), "assemble")
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""
@@ -572,19 +573,17 @@ class _MonolithicProblem:
         """Evaluate the trial without tangents; ``None`` when it failed.
 
         A failed trial is rejected and the line search goes on, except for a
-        contact overflow, which stays pending in the control record and
+        contact overflow, which is recorded in the control record and
         concludes the step.
         """
         solver = self.solver
         try:
-            evaluated = self.evaluate(solver._trial, dt, build_tangent=False)
+            return self.evaluate(solver._trial, dt, build_tangent=False)
         except _StepFailure as error:
-            # A leaf that still raises fails this trial like a failure the evaluation recorded.
-            evaluated = self._fail(error.status, str(error), "evaluate")
-        if evaluated is None and solver._control.status != solver.Status.CONTACT_OVERFLOW:
-            _, message = solver._control.take()
-            solver._variational["trials"].append({"accepted": False, "domain_failure": message})
-        return evaluated
+            if error.status == solver.Status.CONTACT_OVERFLOW:
+                return self._fail(error.status, str(error), "evaluate")
+            solver._variational["trials"].append({"accepted": False, "domain_failure": str(error)})
+            return None
 
     def accept(self):
         """Copy the trial of every accepting world into the accepted iterate.
@@ -749,12 +748,8 @@ class _MonolithicProblem:
         reference = solver._contact_spatial and solver._contact._reference_mode
         parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
         solver._graphs.run("problem_owners", parameters, buffers, owners)
-        try:
-            for producer in self.interactions:
-                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
-        except _StepFailure as error:
-            # Interaction producers are not laid out by world: their failure concludes the evaluation.
-            return self._fail(error.status, str(error), "evaluate")
+        for producer in self.interactions:
+            producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
         # Rows carry their world; other registered values belong to the single world.
         row_world = self.worlds.world("row")
@@ -806,17 +801,14 @@ class _MonolithicProblem:
         flags = self._flagged(packet[:, 3:].astype(np.int32))
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
-                return self._fail(
+                raise _StepFailure(
                     statuses.get(int(flags[index]), solver.Status.NONFINITE),
                     f"{message}: {source.numpy().tolist()}",
-                    "evaluate",
                 )
         energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
-            return self._fail(solver.Status.NONFINITE, "Nonfinite coupled E/r", "evaluate")
+            raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
         solver._metrics["min_det_f"] = float(packet[:, 2].min())
         solver._current_state = state
-        failure = solver._gauges.qualify(solver)
-        if failure is not None:
-            return self._fail(*failure, "evaluate")
+        solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute

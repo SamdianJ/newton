@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -51,6 +52,48 @@ class TestSceneAudit(unittest.TestCase):
             data["original.history.link_v_com"] = data["original.history.link_v_com"] + 0.01
             changed = oracle.evaluate(data)
             self.assertGreater(np.linalg.norm(changed["residual"] - result["residual"]), 1)
+
+    def test_observed_failures(self):
+        """Keep the failure text of an observed evaluation and conclude an observed failed assembly normally."""
+        model = scene("cpu")
+        run = solver(model)
+        state = run.create_state(dt=0.001)
+        run.step(state, state, model.control(), dt=0.001)
+        self.assertTrue(run.last_stats.converged)
+        with tempfile.TemporaryDirectory() as directory:
+            observer = Observer(run, Path(directory))
+            # Poison the energy of the step's first evaluation, after the observer has wrapped it.
+            contact, calls = run._contact.evaluate, [0]
+
+            def poisoned(*args, **kwargs):
+                contact(*args, **kwargs)
+                calls[0] += 1
+                if calls[0] == 1:
+                    run._tet.parts.fill_(run._tet.parts.dtype(float("nan")))
+
+            rows = len(observer.rows)
+            with patch.object(run._contact, "evaluate", poisoned):
+                run.step(state, state, model.control(), dt=0.001)
+            self.assertTrue(run.last_stats.rolled_back)
+            self.assertEqual(run.last_stats.failure_reason, "Nonfinite coupled E/r")
+            self.assertIs(run.last_stats.status, run.Status.NONFINITE)
+            self.assertEqual([row["error"] for row in observer.rows[rows:]], ["Nonfinite coupled E/r"])
+
+            # A flagged tangent: the observed assembly fails, and the step records it instead of raising.
+            producer = run._problem.interactions[0]
+            assemble = producer.assemble
+
+            def flagged(solver, assembly, dt):
+                assemble(solver, assembly, dt)
+                run._tet_assembly.failure_flags.fill_(1)
+
+            with patch.object(producer, "assemble", flagged):
+                run.step(state, state, model.control(), dt=0.001)
+            self.assertTrue(run.last_stats.rolled_back)
+            self.assertIs(run.last_stats.status, run.Status.TET_PROJECTION_FAILURE)
+            self.assertEqual(run.last_stats.failure_reason, "Invalid tet tangent")
+            run.step(state, state, model.control(), dt=0.001)
+            self.assertTrue(run.last_stats.converged, run.last_stats)
 
     def test_audit_archive(self):
         """Audit a captured successful transaction end to end, including trial and B32 checks."""

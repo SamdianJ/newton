@@ -987,9 +987,11 @@ class SolverMonolithic(SolverBase):
         status = self.Status.NONFINITE
         published = False
         control = self._control
+        publishing = raised = False
         try:
             status = self._iterate_articulation(dt)
             if not control.failed and self._can_publish(status) and self._validate_final(dt, status):
+                publishing = True
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
                     k.validate_inertia()
@@ -1008,11 +1010,10 @@ class SolverMonolithic(SolverBase):
         except _StepFailure as error:
             # Publication and injected failures still arrive as exceptions.
             control.take()
-            control.fail(error.status, str(error), "exception")
+            control.fail(error.status, str(error), "publish" if publishing else "exception")
             status, failure = error.status, str(error)
         except Exception as error:
-            control.take()
-            control.fail(self.Status.NONFINITE, str(error), "exception")
+            raised = True
             status, failure = self.Status.NONFINITE, str(error)
             raise
         finally:
@@ -1046,7 +1047,11 @@ class SolverMonolithic(SolverBase):
                 variational=MappingProxyType(self._variational.copy()),
                 **self._metrics,
             )
-            control.publish(self._last_stats, published)
+            # The record is not written while an exception propagates: the write could replace it.
+            if not raised:
+                control.publish(self._last_stats, published)
+            # Nothing stays pending between steps, so entries called outside a step see only their own failure.
+            control.end_step()
         stats = self._last_stats
         stopped = not stats.converged and not stats.rolled_back
         detail = dict(stats.variational)
@@ -1108,7 +1113,8 @@ class SolverMonolithic(SolverBase):
         try:
             status = iterate(self, dt)
         except _StepFailure as error:
-            # A leaf that is not laid out by world, or an injected failure.
+            # A leaf that is not laid out by world, or an injected failure; a failure the loop
+            # recorded before it stands.
             control.fail(error.status, str(error), "exception")
         if control.failed:
             status = control.status
@@ -1132,18 +1138,11 @@ class SolverMonolithic(SolverBase):
         self._problem.predict(state_in)
 
     def _evaluate(self, state, dt, *, build_tangent=True, device_result=False):
-        """Evaluate outside the Newton loop; a failed evaluation raises."""
-        evaluated = self._problem.evaluate(state, dt, build_tangent=build_tangent)
-        if evaluated is None:
-            self._control.raise_failure()
-        energy, residual, absolute = evaluated
+        energy, residual, absolute = self._problem.evaluate(state, dt, build_tangent=build_tangent)
         return energy, residual if device_result else residual.numpy().copy(), absolute
 
     def _settle_cable_gauges(self):
-        """Qualify the cable gauges outside the Newton loop; an incompatible gauge raises."""
-        failure = self._gauges.qualify(self)
-        if failure is not None:
-            raise _StepFailure(*failure)
+        self._gauges.qualify(self)
 
     def _initial_reference(self, dt, *, device_result=False):
         if self._contact_spatial:
@@ -1188,8 +1187,10 @@ class SolverMonolithic(SolverBase):
 
     def _trial_evaluation(self, dt, *, device_result=False):
         """Evaluate the trial outside the Newton loop; a contact overflow raises."""
+        pending = self._control.failed
         result = self._problem.evaluate_trial(dt)
-        if self._control.failed:
+        if self._control.failed and not pending:
+            # Raise what this call recorded; a failure the loop had recorded stays with the loop.
             self._control.raise_failure()
         if result is None or device_result:
             return result
@@ -1276,7 +1277,6 @@ class SolverMonolithic(SolverBase):
         return displacement if device_result else displacement.numpy().copy()
 
     def _assemble(self, iteration, *, device_result=False):
-        """Assemble, finalize and scale the tangent; ``None`` when a stage failed (recorded in the control)."""
         k, linear, obj = self._kinematics, self._linear, self._objective
         self._assembly_sequence += 1
         self._generation = MonolithicLinearGeneration(
@@ -1287,11 +1287,8 @@ class SolverMonolithic(SolverBase):
             history_epoch=self._step_generation,
         )
         assembly = linear.begin_assembly(self._generation)
-        if not self._problem.assemble(assembly, self._dt):
-            return None
-        failure = self._linear_failure(linear.finalize_assembly(generation=self._generation).status)
-        if failure is not None:
-            return self._control.fail(*failure, "assemble")
+        self._problem.assemble(assembly, self._dt)
+        self._require_linear(linear.finalize_assembly(generation=self._generation).status)
         wp.launch(
             kernels.dynamic_diagonal,
             self._diagonal.size,
@@ -1326,9 +1323,7 @@ class SolverMonolithic(SolverBase):
             )
         else:
             status = linear.build_scaling(self._diagonal, epsilon_d=epsilon_d, generation=self._generation)
-        failure = self._linear_failure(status)
-        if failure is not None:
-            return self._control.fail(*failure, "assemble")
+        self._require_linear(status)
         self._gauges.commit(linear._cable_preconditioner)
         self._metrics["matrix_assembly_count"] += 1
         return None, linear.scale if device_result else linear.scale.numpy().astype(self._numpy_dtype)
