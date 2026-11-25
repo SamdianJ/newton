@@ -740,6 +740,21 @@ def test_trial_decisions_conclude_cleanly(test, device):
             for name, value in before.items():
                 np.testing.assert_array_equal(getattr(state, name).numpy(), value, err_msg=name)
             np.testing.assert_array_equal(mask.numpy(), 1)
+        with test.subTest(precision=precision, case="invalid trial"):
+            decide = iteration.decide_trial
+
+            def invalid(solver, residual, eps, decide=decide):
+                return decide(solver, residual, eps)._replace(status=iteration_device.TRIAL_INVALID)
+
+            before = _snapshot(state)
+            with patch.object(iteration, "decide_trial", invalid):
+                with test.assertRaisesRegex(ValueError, "^Invalid variational acceptance parameters$"):
+                    run.step(state, state, control, dt=mws.DT)
+            test.assertEqual(run._variational["trials"], [])
+            test.assertTrue(run.last_stats.rolled_back)
+            for name, value in before.items():
+                np.testing.assert_array_equal(getattr(state, name).numpy(), value, err_msg=name)
+            np.testing.assert_array_equal(mask.numpy(), 1)
         with test.subTest(precision=precision, case="every trial rejected"):
             with steer_trials(lambda index, trial: False):
                 run.step(state, state, control, dt=mws.DT)

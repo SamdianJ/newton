@@ -624,8 +624,11 @@ class _MonolithicProblem:
     def force_limits(self, limits):
         """Replace the limits the next posterior check holds each group's direction to.
 
-        For tests and tools that qualify a direction against their own limits;
-        the next assessment writes the device's limits again.
+        For tests and tools that qualify a direction against their own limits.
+        Only the posterior limits are replaced, not those the linear solve stops
+        at, and they stay until the next assessment writes the device's limits
+        again: inside a step that is after the remaining regularization retries
+        of the same iterate, whose posterior checks would use them too.
         """
         solver = self.solver
         names = [name for name, _ in self.blocks]
@@ -639,8 +642,12 @@ class _MonolithicProblem:
         A trial outside its chart stays rejected. ``unrepresentable`` also
         replaces whether no row moved by more than its rounding, which an
         accepted trial hands to the next assessment; a forced rejection leaves
-        that flag as it was, since only an acceptance is followed by an
-        assessment and writes it first. Returns the trial as decided.
+        that flag as it was. Within the Newton loop the next assessment follows
+        an acceptance, which writes the flag first. The final check of a step
+        that stopped without an acceptance assesses once more and may then read
+        a flag an earlier decision left; the flag only separates stagnation from
+        the other unconverged conclusions, and that check uses convergence alone.
+        Returns the trial as decided.
         """
         if not trial.inside:
             return trial

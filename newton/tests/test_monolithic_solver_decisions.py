@@ -561,6 +561,8 @@ def test_decisions_in_a_step(test, device):
                 patch.object(iteration, "measure", measured),
                 patch.object(iteration, "solve_direction", solved),
                 patch.object(iteration, "decide_trial", deciding),
+                # The loop holds its directions to the device's limits and writes none of its own.
+                patch.object(problem, "force_limits", side_effect=AssertionError("limits written in the loop")),
             ):
                 rows = []
                 for step in range(8):
@@ -617,6 +619,114 @@ def test_decisions_in_a_step(test, device):
                     test.assertEqual(plan_limits.tobytes(), host.astype(np.float32).tobytes())
                     test.assertEqual(plan_absolute.tobytes(), np.float32([host.max()]).tobytes())
                     test.assertTrue((host > 0).all())
+
+
+def test_trial_decision_inputs(test, device):
+    """A solver's trial decision reads each of its inputs from the array that holds it.
+
+    At the first trial of a step, the accepted energy, its absolute sum, the
+    accepted merit and the two running bests are set on the device to values
+    that each change the decision, and the trial is decided again for every
+    setting; the decision must be the host predicate's on the same values.
+    """
+    names = ("energy", "absolute", "merit", "best_energy", "best_merit")
+    for precision in ("fp32", "fp64"):
+        run, control, state = _scene(device, precision)
+        native = run._numpy_dtype
+        problem, decisions = run._problem, run._decisions
+        decide, evaluate_trial = iteration.decide_trial, problem.evaluate_trial
+        last, rows = {}, []
+
+        def trial_evaluated(dt, evaluate_trial=evaluate_trial, last=last):
+            last["trial"] = evaluate_trial(dt)
+            return last["trial"]
+
+        def deciding(solver, residual, eps, decide=decide, last=last, rows=rows, native=native, decisions=decisions):
+            trial = decide(solver, residual, eps)
+            if rows or not trial.inside:
+                return trial
+            te, _, ta = last["trial"]
+            tiny, allowance = native(1e-30), native(128) * native(np.finfo(native).eps)
+            alpha = native(solver._problem.alpha.numpy()[0])
+            trial_merit = solver._problem.merit()
+            slope = trial.slope_dot / alpha
+            kept = {name: getattr(decisions, name).numpy().copy() for name in (*names, "small")}
+            high = te + abs(alpha * slope) + abs(te) + native(1)
+            low = te - abs(te) - native(1)
+            scale = max(ta, native(1))
+            # The energy route alone (the merit is too small for the residual norm route), with the
+            # trial exactly at the best energy.
+            by_energy = {
+                "energy": high,
+                "absolute": native(4) * scale,
+                "merit": trial_merit / native(2),
+                "best_energy": te,
+                "best_merit": native(2) * trial_merit,
+            }
+            # The residual norm route alone, with the trial exactly at the accepted merit: no improvement.
+            by_merit = {**by_energy, "energy": low, "best_energy": high, "merit": trial_merit}
+            settings = {
+                "by energy": by_energy,
+                "energy": {**by_energy, "energy": low},
+                "best_energy": {**by_energy, "best_energy": low},
+                "absolute": {**by_energy, "absolute": native(64) * scale},
+                "by merit": by_merit,
+                "merit": {**by_merit, "merit": trial_merit / native(2)},
+                "best_merit": {**by_merit, "best_merit": trial_merit / native(2)},
+            }
+            for label, values in settings.items():
+                for name in names:
+                    getattr(decisions, name).fill_(values[name])
+                got = solver._problem.trial_packet(residual, eps)
+                noise = {
+                    "energy_noise": allowance * max(tiny, values["absolute"], ta),
+                    "residual_noise": allowance * max(tiny, values["merit"], trial_merit),
+                    "slope_noise": allowance * max(tiny, trial.weighted),
+                }
+                expected = acceptance(
+                    values["energy"],
+                    te,
+                    slope,
+                    alpha,
+                    values["merit"],
+                    trial_merit,
+                    **noise,
+                    best_energy=values["best_energy"],
+                    best_merit=values["best_merit"],
+                    dtype=native,
+                )
+                rows.append((label, got, expected, noise, slope))
+            # The loop goes on from the decision it had.
+            for name, values in kept.items():
+                getattr(decisions, name).assign(values)
+            again = decide(solver, residual, eps)
+            test.assertEqual(again._replace(moved=None), trial._replace(moved=None))
+            np.testing.assert_array_equal(again.moved, trial.moved)
+            return again
+
+        with (
+            patch.object(problem, "evaluate_trial", trial_evaluated),
+            patch.object(iteration, "decide_trial", deciding),
+        ):
+            mws.set_control(control, "basic", [0], 0)
+            run.step(state, state, control, dt=mws.DT)
+        test.assertTrue(run.last_stats.converged, run.last_stats)
+        test.assertEqual(len(rows), 7)
+        found = {}
+        for label, got, expected, noise, slope in rows:
+            with test.subTest(precision=precision, setting=label):
+                test.assertLess(slope, -noise["slope_noise"])
+                test.assertEqual((got.accepted, got.armijo, got.resnorm, got.improved), expected)
+                for name, value in noise.items():
+                    test.assertTrue(_same(getattr(got, name), native(value)), (name, getattr(got, name), value))
+            found[label] = got
+        with test.subTest(precision=precision, check="every input changes the decision"):
+            energy, merit = found["by energy"], found["by merit"]
+            test.assertEqual((energy.armijo, energy.resnorm, energy.improved), (True, False, True))
+            test.assertEqual((merit.armijo, merit.resnorm, merit.improved), (False, True, False))
+            for label in ("energy", "best_energy", "merit", "best_merit"):
+                test.assertFalse(found[label].accepted, label)
+            test.assertNotEqual(found["absolute"].energy_noise, energy.energy_noise)
 
 
 def test_host_copies_are_not_fed_back(test, device):
@@ -733,6 +843,7 @@ for function in (
     test_assessment_decision,
     test_direction_decision,
     test_decisions_in_a_step,
+    test_trial_decision_inputs,
     test_host_copies_are_not_fed_back,
     test_decision_state_contracts,
 ):
