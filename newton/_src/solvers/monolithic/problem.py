@@ -484,7 +484,7 @@ class _MonolithicProblem:
         limited = packet["limited"][: len(criterion.rows.names)]
         merit_square = native(packet["merit_square"][0])
         if not np.all(np.isfinite(worst)) or not np.isfinite(merit_square):
-            return self._fail(solver.Status.NONFINITE, "Nonfinite convergence summary", "assess")
+            raise _StepFailure(solver.Status.NONFINITE, "Nonfinite convergence summary")
         solver._rhs_norms_host = np.sqrt(linear["rhs_square"].astype(native, copy=False))
         raw_norms = np.sqrt(linear["raw_square"].astype(native, copy=False))
         caps = {}
@@ -569,21 +569,26 @@ class _MonolithicProblem:
         ]
         solver._graphs.run("problem_candidate", (), buffers, execute)
 
-    def evaluate_trial(self, dt):
-        """Evaluate the trial without tangents; ``None`` when it failed.
+    def trial_evaluation(self, dt):
+        """Evaluate the trial without tangents; ``None`` when it failed and is rejected.
 
-        A failed trial is rejected and the line search goes on, except for a
-        contact overflow, which is recorded in the control record and
-        concludes the step.
+        A contact overflow is not a rejection: it raises.
         """
         solver = self.solver
         try:
             return self.evaluate(solver._trial, dt, build_tangent=False)
         except _StepFailure as error:
             if error.status == solver.Status.CONTACT_OVERFLOW:
-                return self._fail(error.status, str(error), "evaluate")
+                raise
             solver._variational["trials"].append({"accepted": False, "domain_failure": str(error)})
             return None
+
+    def evaluate_trial(self, dt):
+        """Evaluate the trial for the loop: a contact overflow is recorded in the control record."""
+        try:
+            return self.trial_evaluation(dt)
+        except _StepFailure as error:
+            return self._fail(error.status, str(error), "evaluate")
 
     def accept(self):
         """Copy the trial of every accepting world into the accepted iterate.

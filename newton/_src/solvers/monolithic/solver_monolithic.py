@@ -987,7 +987,7 @@ class SolverMonolithic(SolverBase):
         status = self.Status.NONFINITE
         published = False
         control = self._control
-        publishing = raised = False
+        publishing = concluded = False
         try:
             status = self._iterate_articulation(dt)
             if not control.failed and self._can_publish(status) and self._validate_final(dt, status):
@@ -1007,51 +1007,56 @@ class SolverMonolithic(SolverBase):
             if control.failed:
                 # A failure the loop recorded concludes the step as the same failure raised did.
                 status, failure = control.status, control.message
+            concluded = True
         except _StepFailure as error:
-            # Publication and injected failures still arrive as exceptions.
-            control.take()
+            # Publication and injected failures still arrive as exceptions; a failure the loop
+            # recorded before stands.
             control.fail(error.status, str(error), "publish" if publishing else "exception")
-            status, failure = error.status, str(error)
+            status, failure = control.status, control.message
+            concluded = True
         except Exception as error:
-            raised = True
             status, failure = self.Status.NONFINITE, str(error)
             raise
         finally:
-            if not published:
-                self._restore(state_out)
-                for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
-                    self._variational.pop(key, None)
-            if isinstance(self._variational.get("residual"), wp.array):
-                self._variational["residual"] = _diagnostic_snapshot(self._variational["residual"])
-            if cable_preconditioner is not None:
-                # Largest preconditioner-only shift of any cable factor in this step (one read per step).
-                self._variational["cable_used_shift_max"] = float(cable_preconditioner.step_shift_max.numpy()[0])
-            self._variational["graphs"] = self._graphs.summary()
-            if self._contact_pool:
-                self._variational["contact_graphs"] = {
-                    "batch": self._contact._batch.graphs.summary(),
-                    "pool": self._contact.pool.graphs.summary(),
-                    "bsr": self._linear._fixed_bsr[0].graphs.summary(),
-                    "internal": self._linear._fixed_bsr[1].graphs.summary(),
-                }
-            if self._contact_spatial:
-                self._variational["contact_spatial"] = self._contact.spatial_diagnostics()
-            self._last_stats = self.Stats(
-                status=status,
-                failure_reason=failure,
-                converged=status == self.Status.SUCCESS and published,
-                rolled_back=not published,
-                step_generation=self._step_generation,
-                preconditioner_kind="actor_block",
-                q_block_count=k.tree_count,
-                variational=MappingProxyType(self._variational.copy()),
-                **self._metrics,
-            )
-            # The record is not written while an exception propagates: the write could replace it.
-            if not raised:
-                control.publish(self._last_stats, published)
-            # Nothing stays pending between steps, so entries called outside a step see only their own failure.
-            control.end_step()
+            try:
+                if not published:
+                    self._restore(state_out)
+                    for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
+                        self._variational.pop(key, None)
+                if isinstance(self._variational.get("residual"), wp.array):
+                    self._variational["residual"] = _diagnostic_snapshot(self._variational["residual"])
+                if cable_preconditioner is not None:
+                    # Largest preconditioner-only shift of any cable factor in this step (one read per step).
+                    self._variational["cable_used_shift_max"] = float(cable_preconditioner.step_shift_max.numpy()[0])
+                self._variational["graphs"] = self._graphs.summary()
+                if self._contact_pool:
+                    self._variational["contact_graphs"] = {
+                        "batch": self._contact._batch.graphs.summary(),
+                        "pool": self._contact.pool.graphs.summary(),
+                        "bsr": self._linear._fixed_bsr[0].graphs.summary(),
+                        "internal": self._linear._fixed_bsr[1].graphs.summary(),
+                    }
+                if self._contact_spatial:
+                    self._variational["contact_spatial"] = self._contact.spatial_diagnostics()
+                self._last_stats = self.Stats(
+                    status=status,
+                    failure_reason=failure,
+                    converged=status == self.Status.SUCCESS and published,
+                    rolled_back=not published,
+                    step_generation=self._step_generation,
+                    preconditioner_kind="actor_block",
+                    q_block_count=k.tree_count,
+                    variational=MappingProxyType(self._variational.copy()),
+                    **self._metrics,
+                )
+                # The record is written only for a step that concluded: while an exception propagates
+                # (any kind, an interrupt included) it keeps the previous step's entry and generation.
+                if concluded:
+                    control.publish(self._last_stats, published)
+            finally:
+                # Nothing stays pending between steps, so entries called outside a step see only
+                # their own failure.
+                control.end_step()
         stats = self._last_stats
         stopped = not stats.converged and not stats.rolled_back
         detail = dict(stats.variational)
@@ -1187,11 +1192,7 @@ class SolverMonolithic(SolverBase):
 
     def _trial_evaluation(self, dt, *, device_result=False):
         """Evaluate the trial outside the Newton loop; a contact overflow raises."""
-        pending = self._control.failed
-        result = self._problem.evaluate_trial(dt)
-        if self._control.failed and not pending:
-            # Raise what this call recorded; a failure the loop had recorded stays with the loop.
-            self._control.raise_failure()
+        result = self._problem.trial_evaluation(dt)
         if result is None or device_result:
             return result
         energy, residual, absolute = result
@@ -1386,8 +1387,10 @@ class SolverMonolithic(SolverBase):
         scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
         if scale is None:
             return False
-        assessment = measure(self, residual, self._reference_residual, scale)
-        if assessment is None:
+        try:
+            assessment = measure(self, residual, self._reference_residual, scale)
+        except _StepFailure as error:
+            control.fail(error.status, str(error), "assess")
             return False
         self._problem.record_residual(energy, residual)
         # Objective/scaling boundaries already check every residual/scale entry on device.

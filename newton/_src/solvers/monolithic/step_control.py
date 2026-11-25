@@ -28,6 +28,7 @@ SCALARS = ("accepted_alpha", "lambda_value", "min_det_f")
 
 @wp.struct
 class _ControlRecord:
+    step_generation: wp.int64  # the step the entry describes; a step that raised leaves the previous one
     status: int  # index into the solver's Status values
     phase: int  # index into PHASES; 0 unless a failure concluded the step
     published: int
@@ -110,6 +111,7 @@ class _StepControl:
     def publish(self, stats, published):
         """Write the step's conclusion and counters for every world to the device record."""
         host = self.host
+        host["step_generation"] = stats.step_generation
         host["status"] = self._codes[stats.status]
         host["phase"] = PHASES.index(self.phase if self.failed else self._concluded_phase)
         host["published"] = int(published)

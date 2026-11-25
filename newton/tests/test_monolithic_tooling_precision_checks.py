@@ -7,10 +7,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from newton._src.solvers.monolithic import iteration
+from newton._src.solvers.monolithic import iteration, iteration_device
 from newton.tests.test_monolithic_cable_benchmark import imported_reference_modules
 from scripts.monolithic_reference import run_precision_checks as runner
 from scripts.monolithic_reference.cable_benchmarks import CableBenchmark
@@ -125,6 +126,31 @@ class TestSolverTrace(unittest.TestCase):
         self.assertFalse(step.regularized)
         self.assertEqual(step.iterates[0]["residual"].shape, (3,))
         self.assertAlmostEqual(step.iterates[0]["residual"][1], -1e-6, delta=1e-12)
+
+    def test_traces_a_failed_assessment(self):
+        """A step whose assessment fails under a trace rolls back with its own reason, as without the trace."""
+        case = CableBenchmark("cantilever", segments=4)
+        force = np.zeros((5, 3), dtype=np.float32)
+        force[4, 1] = 1e-6
+        case.state.particle_f.assign(force)
+        assessment = iteration_device.assessment
+
+        def nonfinite(*args, **kwargs):
+            packet = assessment(*args, **kwargs)
+            packet["merit_square"].fill(np.nan)
+            return packet
+
+        with SolverTrace(case.solver) as trace, patch.object(iteration_device, "assessment", nonfinite):
+            step = trace.step(lambda: case.solver.step(case.state, case.state, case.control, dt=case.dt))
+        stats = case.solver.last_stats
+        self.assertIs(stats.status, case.solver.Status.NONFINITE)
+        self.assertEqual(stats.failure_reason, "Nonfinite convergence summary")
+        self.assertTrue(stats.rolled_back)
+        # The failed assessment produced no iterate to record.
+        self.assertEqual(step.iterates, [])
+        case.state.particle_f.assign(force)
+        case.solver.step(case.state, case.state, case.control, dt=case.dt)
+        self.assertTrue(case.solver.last_stats.converged, case.solver.last_stats)
 
     def test_restores_after_failure(self):
         """Restore the iteration module when the traced step raises."""

@@ -9,6 +9,7 @@ import numpy as np
 
 from .linear_types import MonolithicPcgWarmStart
 from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
+from .solver_types import _StepFailure
 
 
 def acceptance(
@@ -50,6 +51,14 @@ def blocks(solver):
 
 def measure(solver, residual, reference, scale):
     return solver._problem.assess(residual, reference)
+
+
+def _measured(solver, residual, reference, scale):
+    """Assess through ``measure``, the seam tools wrap; a failed assessment is recorded and ``None`` returned."""
+    try:
+        return measure(solver, residual, reference, scale)
+    except _StepFailure as error:
+        return solver._control.fail(error.status, str(error), "assess")
 
 
 def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, regularization):
@@ -170,7 +179,7 @@ def iterate(solver, dt):
         if scale is None:
             return control.status
         self._reference_residual = reference
-        assessment = measure(self, residual, reference, scale)
+        assessment = _measured(self, residual, reference, scale)
         if assessment is None:
             return control.status
         merit = assessment.merit
