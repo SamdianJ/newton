@@ -60,6 +60,11 @@ contact on every step); ``floating-grasp-box`` needs hand-object contact on at l
 step (its fixture is the hold phase of an analytic grasp state, selected without a
 per-step activity rule).
 
+Set X2' (plan PR3a): ``multi-e1-off``, ``multi-e2-off`` and ``multi-e3-off`` trace the E1-E3 recipes
+(several tet bodies) with tet contact off, on CPU FP64 eager and CUDA FP32 graph. A checkout without
+multi-tet support cannot build them, so they are traced only when named with ``--scenes`` (the default
+scene list is the single-tet and floating set of X2).
+
 Steps: 100 per configuration by default, the fixture window length (200) for the fixed
 windows. ``--steps`` sets every configuration, ``--scene-steps`` one scene. Only the inputs
 of the scenes a trace builds are hashed (same device predicate as the trace); a missing
@@ -104,6 +109,8 @@ CONFIGS = {
     "quick-windows": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
     "floating-windows": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
     "default": (("cpu", "fp64", False), ("cpu", "fp32", False), ("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    # Set X2': several tet bodies with tet contact off (plan PR3a).
+    "multi-off": (("cpu", "fp64", False), ("cuda:0", "fp32", True)),
 }
 
 
@@ -305,6 +312,23 @@ def _single(scene, obj):
     return build
 
 
+def _multi(scene, recipe_name):
+    """An E1-E3 recipe scene (several tet bodies) with tet contact off, from t = 0 (set X2')."""
+
+    def build(device, precision, graph):
+        from scripts.monolithic_reference.tet_contact_scenes import (  # noqa: PLC0415
+            FIXTURES,
+            TetContactScene,
+            load_recipe,
+        )
+
+        recipe = load_recipe(FIXTURES / recipe_name)
+        run = TetContactScene(recipe, scene, device=device, precision=precision, use_cuda_graph=graph)
+        return run.solver, run.state, run.step
+
+    return build
+
+
 def _floating_module():
     from scripts.monolithic_reference import floating_hand_scenes  # noqa: PLC0415
 
@@ -437,7 +461,14 @@ SCENES = {
     "floating-hand-e1a": (_floating_hand(FLOATING_RECIPE), "default"),
     # P9d fixed-state windows (CUDA): hand-object contact (grasp box hold) and same-tree self-collision (fist).
     **{name: (_floating_window(fixed), "floating-windows") for name, (fixed, *_) in FLOATING_WINDOWS.items()},
+    # Set X2' (several tet bodies, tet contact off); traced only when named.
+    "multi-e1-off": (_multi("E1", "tet_contact_e1_stack_frozen_v1.json"), "multi-off"),
+    "multi-e2-off": (_multi("E2", "tet_contact_e2_balls_frozen_v1.json"), "multi-off"),
+    "multi-e3-off": (_multi("E3", "tet_contact_e3_bin_frozen_v1.json"), "multi-off"),
 }
+#: Scenes traced only when named: checkouts without multi-tet support cannot build them.
+OPT_IN_SCENES = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
+DEFAULT_SCENES = tuple(sorted(name for name in SCENES if name not in OPT_IN_SCENES))
 # Inputs per scene, as (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes),
 # wherever that module resolves; "checkout" files are read by modules of the traced checkout. A trace hashes only
 # the inputs of the scenes it builds; a missing one fails the trace.
@@ -471,6 +502,18 @@ SCENE_INPUTS = {
         (_FIXTURES + "floating_hand_fixed_fist_self_v1.json", "checkout"),
         (_FIXTURES + "floating_hand_e3_fist_v1.json", "checkout"),
     ),
+    "multi-e1-off": (
+        (_FIXTURES + "tet_contact_e1_stack_frozen_v1.json", "helpers"),
+        (_FIXTURES + "soft_cube_40mm/cube_r2.npz", "helpers"),
+    ),
+    "multi-e2-off": (
+        (_FIXTURES + "tet_contact_e2_balls_frozen_v1.json", "helpers"),
+        (_FIXTURES + "soft_ball/ball_r3.npz", "helpers"),
+    ),
+    "multi-e3-off": (
+        (_FIXTURES + "tet_contact_e3_bin_frozen_v1.json", "helpers"),
+        (_FIXTURES + "soft_cube_40mm/cube_r1.npz", "helpers"),
+    ),
 }
 
 
@@ -491,6 +534,9 @@ SCENE_MODULES = {
     "floating-hand-e1a": _FLOATING_MODULES,
     "floating-grasp-box": _FLOATING_MODULES,
     "floating-fist-self": _FLOATING_MODULES,
+    "multi-e1-off": ("tet_contact_scenes",),
+    "multi-e2-off": ("tet_contact_scenes",),
+    "multi-e3-off": ("tet_contact_scenes",),
 }
 # Helpers of this tool, hashed for every trace.
 TOOL_MODULES = ("run_tet_contact", "cloth_contact_run")
@@ -862,7 +908,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     t = sub.add_parser("trace")
     t.add_argument("--output", type=Path, required=True)
-    t.add_argument("--scenes", nargs="+", choices=sorted(SCENES), default=sorted(SCENES))
+    t.add_argument("--scenes", nargs="+", choices=sorted(SCENES), default=list(DEFAULT_SCENES))
     t.add_argument("--steps", type=int, help="steps of every configuration (default: per scene, see default_steps)")
     t.add_argument("--scene-steps", nargs="+", default=[], metavar="SCENE=N", help="per-scene step overrides")
     t.add_argument("--devices", nargs="+", default=["cpu", "cuda:0"])

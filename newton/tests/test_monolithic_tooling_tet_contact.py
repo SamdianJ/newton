@@ -957,6 +957,32 @@ class TestBitwiseTrace(unittest.TestCase):
         quick = tet_bitwise_trace.trace(["quick-franka-grasp"], 1, ["cpu"])
         self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
 
+    def test_multi_tet_scenes_are_opt_in(self):
+        """Set X2' scenes (E1-E3 with tet contact off) are traced only when named, on CPU FP64 eager and CUDA FP32
+        graph, hash their recipe and asset; a repeated one-step E1 trace is identical."""
+        opt_in = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
+        self.assertEqual(tet_bitwise_trace.OPT_IN_SCENES, opt_in)
+        self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))
+        self.assertEqual(set(tet_bitwise_trace.DEFAULT_SCENES) | set(opt_in), set(tet_bitwise_trace.SCENES))
+        self.assertEqual(tet_bitwise_trace.CONFIGS["multi-off"], (("cpu", "fp64", False), ("cuda:0", "fp32", True)))
+        for name in opt_in:
+            self.assertEqual(tet_bitwise_trace.SCENES[name][1], "multi-off")
+            self.assertEqual(tet_bitwise_trace.SCENE_MODULES[name], ("tet_contact_scenes",))
+        inputs = tet_bitwise_trace.identity(None, ["multi-e1-off"], ["cpu"])["input_sha256"]
+        self.assertEqual(
+            set(inputs),
+            {
+                "scripts/monolithic_reference/fixtures/tet_contact_e1_stack_frozen_v1.json",
+                "scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r2.npz",
+            },
+        )
+        a = tet_bitwise_trace.trace(["multi-e1-off"], 1, ["cpu"])
+        b = tet_bitwise_trace.trace(["multi-e1-off"], 1, ["cpu"])
+        same = tet_bitwise_trace.compare(a, b)
+        self.assertEqual(same["multi-e1-off/cpu/fp64"]["verdict"], "IDENTICAL")
+        self.assertEqual(same["multi-e1-off/cuda:0/fp32"]["verdict"], "NOT_RUN")
+        self.assertNotIn("multi-e1-off/cpu/fp32", a["scenes"])
+
     def test_inputs_are_scoped_and_required(self):
         """A trace hashes only the inputs of the scenes it builds; a missing input fails it."""
         single = tet_bitwise_trace.identity(None, ["single-cube-r2"], ["cpu"])["input_sha256"]
