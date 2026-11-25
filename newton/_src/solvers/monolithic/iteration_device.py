@@ -141,6 +141,27 @@ def trial_rows(
     terms[4, i] = terms.dtype(0)
 
 
+@wp.kernel
+def _pack_trial(
+    sums: wp.array2d[Any],
+    square_sum: wp.array[Any],
+    unrepresentable: wp.array[int],
+    domain: wp.array[int],
+    packet: wp.array2d[wp.float64],
+):
+    # Rows: one per row group, then (merit square, unrepresentable row count), then one domain flag per world.
+    i = wp.tid()
+    groups = sums.shape[0]
+    if i < groups:
+        for metric in range(5):
+            packet[i, metric] = wp.float64(sums[i, metric])
+    elif i == groups:
+        packet[i, 0] = wp.float64(square_sum[0])
+        packet[i, 1] = wp.float64(unrepresentable[0])
+    else:
+        packet[i, 0] = wp.float64(domain[i - groups - 1])
+
+
 def initialize(solver):
     """Allocate overwrite-only scratch once, without changing physical owners."""
     self = solver
@@ -161,6 +182,8 @@ def initialize(solver):
         max(1, group_count, len(self._criterion.rows.names)), dtype=_AssessmentPacket, device=device
     )
     self._unrepresentable = wp.zeros(1, dtype=int, device=device)
+    # Transport both native precisions losslessly, as the assessment packet does.
+    self._trial_packet = wp.zeros((group_count + 1 + self._states.worlds.count, 5), dtype=wp.float64, device=device)
 
 
 def posterior(solver, error):
@@ -210,6 +233,36 @@ def trial(solver, residual, effective):
 
     self._graphs.run("nonlinear_trial", (), [*buffers, *reduction.buffers()], execute)
     return reduction.result.numpy()
+
+
+def trial_packet(solver, residual, effective, eps, domain_flags):
+    """Read slope, step norms, merit square, representability and domain flags of a trial together.
+
+    The caller has launched the domain checks into ``domain_flags`` and the criterion on the trial residual.
+    """
+    self = solver
+    reduction = self._group_reduction
+    buffers = [residual, self._linear.scale, self._delta, effective, self._row_terms]
+
+    def execute():
+        wp.launch(trial_rows, residual.size, buffers, device=self.model.device)
+        reduction.reduce(self._row_terms)
+
+    self._graphs.run("nonlinear_trial", (), [*buffers, *reduction.buffers()], execute)
+    self._unrepresentable.zero_()
+    wp.launch(
+        unrepresentable_rows,
+        effective.size,
+        [effective, self._coordinates, self._dtype(eps), self._unrepresentable],
+        device=self.model.device,
+    )
+    wp.launch(
+        _pack_trial,
+        self._trial_packet.shape[0],
+        [reduction.result, self._criterion.square_sum, self._unrepresentable, domain_flags, self._trial_packet],
+        device=self.model.device,
+    )
+    return self._trial_packet.numpy()
 
 
 def assessment(solver, residual, reference):

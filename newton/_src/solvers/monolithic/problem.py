@@ -43,6 +43,20 @@ def _copy_flag(source: wp.array[int], index: int, flags: wp.array2d[int]):
 
 
 @wp.kernel
+def _pack_evaluation(
+    sums: wp.array2d[Any], minimum: wp.array[Any], flags: wp.array2d[int], packet: wp.array2d[wp.float64]
+):
+    # Per world: energy, absolute energy, smallest det F, then the finite flag and one flag per check.
+    world, column = wp.tid()
+    if column < 2:
+        packet[world, column] = wp.float64(sums[world, column])
+    elif column == 2:
+        packet[world, column] = wp.float64(minimum[world])
+    else:
+        packet[world, column] = wp.float64(flags[world, column - 3])
+
+
+@wp.kernel
 def _finite(values: wp.array[Any], world: wp.array[int], flags: wp.array2d[int]):
     # ``values`` holds whole repeats of the elements ``world`` describes.
     i = wp.tid()
@@ -129,6 +143,10 @@ class _MonolithicProblem:
                 )
         self._group_energies(count, solver._dtype, solver.model.device)
         self.flags = wp.zeros((worlds.count, 1 + len(self.checks)), dtype=int, device=solver.model.device)
+        # One read per evaluation: energies, det F minimum and flags, transported losslessly as float64.
+        self.evaluation_packet = wp.zeros(
+            (worlds.count, 3 + self.flags.shape[1]), dtype=wp.float64, device=solver.model.device
+        )
         self.domain_flags = wp.zeros(worlds.count, dtype=int, device=solver.model.device)
         self.assembly_flags = wp.zeros(
             (worlds.count, len(self._assembly_bindings)), dtype=int, device=solver.model.device
@@ -293,9 +311,14 @@ class _MonolithicProblem:
         flags = self._flagged(self.assembly_flags.numpy())
         for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
             if flags[index]:
-                raise _StepFailure(
-                    statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
+                return self._fail(
+                    statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message, "assemble"
                 )
+        return True
+
+    def _fail(self, status, message, phase):
+        """Record a failure of the step in the solver's control record and return ``None``."""
+        return self.solver._control.fail(status, message, phase)
 
     def _world_flags(self, flags, name, single):
         """Check a producer's flag array: one entry per world, or entry 0 of a single-world producer."""
@@ -401,8 +424,12 @@ class _MonolithicProblem:
         )
 
     def evaluate_accepted(self, dt):
+        """Evaluate the accepted iterate with tangents; ``None`` when the evaluation failed."""
         solver = self.solver
-        energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
+        evaluated = self.evaluate(solver._accepted, dt, build_tangent=True)
+        if evaluated is None:
+            return None
+        energy, residual, absolute = evaluated
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
@@ -418,7 +445,9 @@ class _MonolithicProblem:
         solver._variational.update(objective_total=energy, residual=solver._stats_residual)
 
     def linearize(self, iteration):
-        return self.solver._assemble(iteration, device_result=True)[1]
+        """Assemble and scale the tangent; ``None`` when the assembly failed."""
+        assembled = self.solver._assemble(iteration, device_result=True)
+        return None if assembled is None else assembled[1]
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""
@@ -454,7 +483,7 @@ class _MonolithicProblem:
         limited = packet["limited"][: len(criterion.rows.names)]
         merit_square = native(packet["merit_square"][0])
         if not np.all(np.isfinite(worst)) or not np.isfinite(merit_square):
-            raise _StepFailure(solver.Status.NONFINITE, "Nonfinite convergence summary")
+            return self._fail(solver.Status.NONFINITE, "Nonfinite convergence summary", "assess")
         solver._rhs_norms_host = np.sqrt(linear["rhs_square"].astype(native, copy=False))
         raw_norms = np.sqrt(linear["raw_square"].astype(native, copy=False))
         caps = {}
@@ -497,6 +526,30 @@ class _MonolithicProblem:
     def unrepresentable(self, effective, eps):
         return iteration_device.representable(self.solver, effective, eps)
 
+    def trial_packet(self, residual, eps):
+        """Summarize the evaluated trial against the accepted iterate with one read.
+
+        Returns whether the trial stays in every local chart, its merit, the
+        slope product and its noise scale, the per-group step norms, and whether
+        no row moved by more than its coordinate rounding. ``residual`` is the
+        accepted residual; the trial residual is the last evaluation's.
+        """
+        solver, criterion = self.solver, self.solver._criterion
+        native = solver._numpy_dtype
+        self._launch_domain(solver._accepted, solver._trial)
+        criterion.assess(solver._complete_r)
+        effective = self.difference(solver._accepted, solver._trial)
+        packet = iteration_device.trial_packet(solver, residual, effective, eps, self.domain_flags)
+        groups = len(self.blocks)
+        values = packet[:groups].astype(native)
+        # Global statistics retain scaled motion; rigid groups report physical
+        # COM/rotation increments, as in the existing publication contract.
+        squares = np.where(self._step_physical, values[:, 3], values[:, 2])
+        moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
+        merit = native(np.sqrt(native(packet[groups, 0]) / native(max(1, criterion.tau.size))))
+        inside = not bool(packet[groups + 1 :, 0].any())
+        return inside, merit, values[0, 0], values[0, 1], moved, not bool(packet[groups, 1])
+
     def candidate(self, alpha, dt):
         solver = self.solver
         self._set_timestep(dt)
@@ -516,14 +569,22 @@ class _MonolithicProblem:
         solver._graphs.run("problem_candidate", (), buffers, execute)
 
     def evaluate_trial(self, dt):
+        """Evaluate the trial without tangents; ``None`` when it failed.
+
+        A failed trial is rejected and the line search goes on, except for a
+        contact overflow, which stays pending in the control record and
+        concludes the step.
+        """
         solver = self.solver
         try:
-            return self.evaluate(solver._trial, dt, build_tangent=False)
+            evaluated = self.evaluate(solver._trial, dt, build_tangent=False)
         except _StepFailure as error:
-            if error.status == solver.Status.CONTACT_OVERFLOW:
-                raise
-            solver._variational["trials"].append({"accepted": False, "domain_failure": str(error)})
-            return None
+            # A leaf that still raises fails this trial like a failure the evaluation recorded.
+            evaluated = self._fail(error.status, str(error), "evaluate")
+        if evaluated is None and solver._control.status != solver.Status.CONTACT_OVERFLOW:
+            _, message = solver._control.take()
+            solver._variational["trials"].append({"accepted": False, "domain_failure": message})
+        return evaluated
 
     def accept(self):
         """Copy the trial of every accepting world into the accepted iterate.
@@ -547,8 +608,15 @@ class _MonolithicProblem:
         )
 
     def refresh(self):
+        """Refresh contact candidates; ``False`` when the refresh failed."""
         if self.solver._contact_spatial:
-            self.solver._refresh_candidates()
+            try:
+                self.solver._refresh_candidates()
+            except _StepFailure as error:
+                # Candidate queries are not laid out by world: their failure concludes the step.
+                self._fail(error.status, str(error), "refresh")
+                return False
+        return True
 
     def conservative_energy(self):
         return self.solver._conservative_energy()
@@ -607,6 +675,11 @@ class _MonolithicProblem:
 
     def domain(self, accepted, candidate):
         """Check all local charts and trial paths with one status read."""
+        self._launch_domain(accepted, candidate)
+        return not bool(self.domain_flags.numpy().any())
+
+    def _launch_domain(self, accepted, candidate):
+        """Write the domain flag of every world without reading it."""
         solver = self.solver
 
         def execute():
@@ -621,7 +694,6 @@ class _MonolithicProblem:
             [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags, *self.worlds.buffers()],
             execute,
         )
-        return not bool(self.domain_flags.numpy().any())
 
     def _buffers(self, state):
         solver = self.solver
@@ -677,8 +749,12 @@ class _MonolithicProblem:
         reference = solver._contact_spatial and solver._contact._reference_mode
         parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
         solver._graphs.run("problem_owners", parameters, buffers, owners)
-        for producer in self.interactions:
-            producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
+        try:
+            for producer in self.interactions:
+                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
+        except _StepFailure as error:
+            # Interaction producers are not laid out by world: their failure concludes the evaluation.
+            return self._fail(error.status, str(error), "evaluate")
 
         # Rows carry their world; other registered values belong to the single world.
         row_world = self.worlds.world("row")
@@ -707,8 +783,16 @@ class _MonolithicProblem:
                 wp.launch(_finite, values.size, [values, world, self.flags], device=solver.model.device)
             for index, (flags, _, _) in enumerate(self.checks, 1):
                 wp.launch(_copy_flag, self.worlds.count, [flags, index, self.flags], device=solver.model.device)
+            wp.launch(
+                _pack_evaluation,
+                self.evaluation_packet.shape,
+                [self.energy_reduction.result, minimum, self.flags, self.evaluation_packet],
+                device=solver.model.device,
+            )
 
+        minimum = solver._tet.min_det_f
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        result_buffers.extend((minimum, self.evaluation_packet))
         result_buffers.extend((row_world, self._single_world, energy_world))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
@@ -716,17 +800,23 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        flags = self._flagged(self.flags.numpy())
+        # The only read of an evaluation; a failure message reads the flagged check's own array as well.
+        packet = self.evaluation_packet.numpy()
+        native = solver._numpy_dtype
+        flags = self._flagged(packet[:, 3:].astype(np.int32))
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
-                raise _StepFailure(
+                return self._fail(
                     statuses.get(int(flags[index]), solver.Status.NONFINITE),
                     f"{message}: {source.numpy().tolist()}",
+                    "evaluate",
                 )
-        energy, absolute = self.energy_reduction.result.numpy()[0]
+        energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
-            raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
-        solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy().min())
+            return self._fail(solver.Status.NONFINITE, "Nonfinite coupled E/r", "evaluate")
+        solver._metrics["min_det_f"] = float(packet[:, 2].min())
         solver._current_state = state
-        solver._settle_cable_gauges()
+        failure = solver._gauges.qualify(solver)
+        if failure is not None:
+            return self._fail(*failure, "evaluate")
         return energy, solver._complete_r, absolute

@@ -12,7 +12,6 @@ import warp as wp
 from newton._src.solvers.monolithic import iteration_device as kernels
 from newton._src.solvers.monolithic.iteration import blocks
 from newton._src.solvers.monolithic.reductions import SegmentedReduction
-from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.test_monolithic_solver_coupled import scene, solver
 from newton.tests.test_monolithic_solver_direction import identity_workspace, qualify
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -103,8 +102,11 @@ def test_nonfinite_assessment(test, device):
         residual = np.zeros(run._accepted_r.size, dtype=run._numpy_dtype)
         residual[0] = bad
         run._accepted_r.assign(residual)
-        with test.subTest(value=bad), test.assertRaises(_StepFailure):
-            run._problem.assess(run._accepted_r, run._reference_device)
+        with test.subTest(value=bad):
+            test.assertFalse(run._control.failed)
+            test.assertIsNone(run._problem.assess(run._accepted_r, run._reference_device))
+            test.assertEqual(run._control.phase, "assess")
+            test.assertEqual(run._control.take(), (run.Status.NONFINITE, "Nonfinite convergence summary"))
 
 
 def test_posterior_schema(test, device):

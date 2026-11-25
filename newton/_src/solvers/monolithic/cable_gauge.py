@@ -12,7 +12,6 @@ import warp as wp
 from .convergence import Unit
 from .material_batch import _DeviceRecords
 from .reductions import SegmentedReduction
-from .solver_types import _StepFailure
 
 wp.set_module_options({"fuse_fp": False})
 
@@ -181,7 +180,7 @@ class CableGauges:
     def qualify(self, solver):
         if not self.cables:
             solver._cable_raw_theta_norms = {}
-            return
+            return None
         records = solver._contact.pool.records
         reference = solver._contact_spatial and solver._contact._reference_mode
         factors = [
@@ -228,9 +227,8 @@ class CableGauges:
             for index, cable in enumerate(self.cables)
         }
         if np.any(summary[:, 1]):
-            raise _StepFailure(
-                solver.Status.LINEAR_NON_POSITIVE_CURVATURE, "Cable common-angle mode has incompatible net torque"
-            )
+            return solver.Status.LINEAR_NON_POSITIVE_CURVATURE, "Cable common-angle mode has incompatible net torque"
+        return None
 
     def commit(self, preconditioner):
         """Freeze pins for the operator that PCG is about to solve."""

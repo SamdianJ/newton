@@ -60,6 +60,7 @@ from .solver_types import (
     _SolverMonolithicInternalConfig,
     _StepFailure,
 )
+from .step_control import _StepControl
 from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
@@ -617,6 +618,7 @@ class SolverMonolithic(SolverBase):
         )
         iteration_device.initialize(self)
         self._gauges = CableGauges(self)
+        self._control = _StepControl(self._states.worlds.count, tuple(self.Status), device=device)
         self._problem = _MonolithicProblem(self)
 
     def create_control(self):
@@ -885,6 +887,7 @@ class SolverMonolithic(SolverBase):
             self._snapshot_material_control(control)
         self._validate_components()
         self._stopped_failure = None
+        self._control.begin_step()
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
@@ -983,10 +986,10 @@ class SolverMonolithic(SolverBase):
         failure = None
         status = self.Status.NONFINITE
         published = False
+        control = self._control
         try:
             status = self._iterate_articulation(dt)
-            if self._can_publish(status):
-                self._validate_final(dt, status)
+            if not control.failed and self._can_publish(status) and self._validate_final(dt, status):
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
                     k.validate_inertia()
@@ -999,9 +1002,17 @@ class SolverMonolithic(SolverBase):
                 self._metrics.update(self._joint_force_metrics(state_out))
                 self._publish_diagnostics()
                 published = True
+            if control.failed:
+                # A failure the loop recorded concludes the step as the same failure raised did.
+                status, failure = control.status, control.message
         except _StepFailure as error:
+            # Publication and injected failures still arrive as exceptions.
+            control.take()
+            control.fail(error.status, str(error), "exception")
             status, failure = error.status, str(error)
         except Exception as error:
+            control.take()
+            control.fail(self.Status.NONFINITE, str(error), "exception")
             status, failure = self.Status.NONFINITE, str(error)
             raise
         finally:
@@ -1035,6 +1046,7 @@ class SolverMonolithic(SolverBase):
                 variational=MappingProxyType(self._variational.copy()),
                 **self._metrics,
             )
+            control.publish(self._last_stats, published)
         stats = self._last_stats
         stopped = not stats.converged and not stats.rolled_back
         detail = dict(stats.variational)
@@ -1087,13 +1099,22 @@ class SolverMonolithic(SolverBase):
         )
 
     def _iterate_articulation(self, dt):
+        """Run the Newton loop and return its status.
+
+        A failure stays pending in the control record unless the publish policy
+        turns it into a stopped conclusion.
+        """
+        control = self._control
         try:
-            return iterate(self, dt)
+            status = iterate(self, dt)
         except _StepFailure as error:
-            if not self._can_publish(error.status):
-                raise
-            self._stopped_failure = str(error)
-            return error.status
+            # A leaf that is not laid out by world, or an injected failure.
+            control.fail(error.status, str(error), "exception")
+        if control.failed:
+            status = control.status
+            if self._can_publish(status):
+                self._stopped_failure = control.stop()
+        return status
 
     def _prepare_step(self, state_in, state_out, dt):
         self._dt = dt
@@ -1111,11 +1132,18 @@ class SolverMonolithic(SolverBase):
         self._problem.predict(state_in)
 
     def _evaluate(self, state, dt, *, build_tangent=True, device_result=False):
-        energy, residual, absolute = self._problem.evaluate(state, dt, build_tangent=build_tangent)
+        """Evaluate outside the Newton loop; a failed evaluation raises."""
+        evaluated = self._problem.evaluate(state, dt, build_tangent=build_tangent)
+        if evaluated is None:
+            self._control.raise_failure()
+        energy, residual, absolute = evaluated
         return energy, residual if device_result else residual.numpy().copy(), absolute
 
     def _settle_cable_gauges(self):
-        self._gauges.qualify(self)
+        """Qualify the cable gauges outside the Newton loop; an incompatible gauge raises."""
+        failure = self._gauges.qualify(self)
+        if failure is not None:
+            raise _StepFailure(*failure)
 
     def _initial_reference(self, dt, *, device_result=False):
         if self._contact_spatial:
@@ -1159,7 +1187,10 @@ class SolverMonolithic(SolverBase):
         )
 
     def _trial_evaluation(self, dt, *, device_result=False):
+        """Evaluate the trial outside the Newton loop; a contact overflow raises."""
         result = self._problem.evaluate_trial(dt)
+        if self._control.failed:
+            self._control.raise_failure()
         if result is None or device_result:
             return result
         energy, residual, absolute = result
@@ -1245,6 +1276,7 @@ class SolverMonolithic(SolverBase):
         return displacement if device_result else displacement.numpy().copy()
 
     def _assemble(self, iteration, *, device_result=False):
+        """Assemble, finalize and scale the tangent; ``None`` when a stage failed (recorded in the control)."""
         k, linear, obj = self._kinematics, self._linear, self._objective
         self._assembly_sequence += 1
         self._generation = MonolithicLinearGeneration(
@@ -1255,8 +1287,11 @@ class SolverMonolithic(SolverBase):
             history_epoch=self._step_generation,
         )
         assembly = linear.begin_assembly(self._generation)
-        self._problem.assemble(assembly, self._dt)
-        self._require_linear(linear.finalize_assembly(generation=self._generation).status)
+        if not self._problem.assemble(assembly, self._dt):
+            return None
+        failure = self._linear_failure(linear.finalize_assembly(generation=self._generation).status)
+        if failure is not None:
+            return self._control.fail(*failure, "assemble")
         wp.launch(
             kernels.dynamic_diagonal,
             self._diagonal.size,
@@ -1291,7 +1326,9 @@ class SolverMonolithic(SolverBase):
             )
         else:
             status = linear.build_scaling(self._diagonal, epsilon_d=epsilon_d, generation=self._generation)
-        self._require_linear(status)
+        failure = self._linear_failure(status)
+        if failure is not None:
+            return self._control.fail(*failure, "assemble")
         self._gauges.commit(linear._cable_preconditioner)
         self._metrics["matrix_assembly_count"] += 1
         return None, linear.scale if device_result else linear.scale.numpy().astype(self._numpy_dtype)
@@ -1345,17 +1382,31 @@ class SolverMonolithic(SolverBase):
         self._gauges.project(self)
 
     def _validate_final(self, dt, status):
-        energy, residual, _ = self._problem.evaluate_accepted(dt)
+        """Re-evaluate the candidate before publication; ``False`` when it must not be published."""
+        control = self._control
+        evaluated = self._problem.evaluate_accepted(dt)
+        if evaluated is None:
+            return False
+        energy, residual, _ = evaluated
         scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
+        if scale is None:
+            return False
         assessment = measure(self, residual, self._reference_residual, scale)
+        if assessment is None:
+            return False
         self._problem.record_residual(energy, residual)
         # Objective/scaling boundaries already check every residual/scale entry on device.
+        failure = None
         if not np.isfinite(energy):
-            raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
-        if not self._domain(self._accepted):
-            raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
-        if not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
-            raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
+            failure = (self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
+        elif not self._domain(self._accepted):
+            failure = (self.Status.NONFINITE, "Final coupled candidate left the local domain")
+        elif not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
+            failure = (self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
+        if failure is not None:
+            control.fail(*failure, "final")
+            return False
+        return True
 
     def _finish_candidate(self, state, dt):
         history = getattr(state, self._states.namespace)
@@ -1441,8 +1492,15 @@ class SolverMonolithic(SolverBase):
         return self._last_stats
 
     def _require_linear(self, status: MonolithicLinearStatus) -> None:
+        """Raise a failed linear status for callers outside the Newton loop."""
+        failure = self._linear_failure(status)
+        if failure is not None:
+            raise _StepFailure(*failure)
+
+    def _linear_failure(self, status: MonolithicLinearStatus):
+        """Map a linear status to ``(Status, reason)``, or ``None`` on success; contract errors raise."""
         if status == MonolithicLinearStatus.SUCCESS:
-            return
+            return None
         mapped = {
             "NON_POSITIVE_PIVOT": self.Status.PRECONDITIONER_FACTORIZATION_FAILED,
             "NON_POSITIVE_CURVATURE": self.Status.LINEAR_NON_POSITIVE_CURVATURE,
@@ -1454,7 +1512,7 @@ class SolverMonolithic(SolverBase):
         }
         if status.name in ("STALE_GENERATION", "INVALID_ARGUMENT", "PRECONDITIONER_NOT_FACTORED"):
             raise ValueError(f"Invalid linear workspace contract: {status.name}")
-        raise _StepFailure(mapped.get(status.name, self.Status.NONFINITE), status.name)
+        return mapped.get(status.name, self.Status.NONFINITE), status.name
 
     @property
     def use_cuda_graph(self) -> bool:
