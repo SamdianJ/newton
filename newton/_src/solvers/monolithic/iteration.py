@@ -136,10 +136,11 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
 def evaluate_first(solver, dt):
     """Refresh and evaluate the step's first iterate, the inertial prediction x_n + h v_n.
 
-    When the shape-contact geometry check rejects the prediction (codes 2 and
-    5), restart once from the step start x_n, whose geometry passed the
-    step-start checks, and evaluate there. Any other failure, a failure at x_n
-    and a failure after an earlier restart in the step end the step.
+    When only the shape-contact geometry check rejects the prediction (codes 2
+    and 5, a finite evaluation and no other failed check), restart once from
+    the step start x_n, whose geometry passed the step-start checks, and
+    evaluate there. Any other failure, a failure at the restart point and a
+    failure after an earlier restart in the step end the step.
     """
     problem = solver._problem
     try:

@@ -26,7 +26,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic.contact import ContactStatus
+from newton._src.solvers.monolithic.contact import ContactStatus, _failure
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -45,6 +45,12 @@ BOTTOM_Z = 4.678517e-4
 SPEED = 1.2753
 PRECISIONS = ("fp64", "fp32")
 CABLE_DT = 0.01
+
+
+@wp.kernel
+def _report_sample(flags: wp.array[int], key: int, status: int):
+    """Report one more contact sample of the current evaluation through the production failure path."""
+    _failure(flags, key, status)
 
 
 def impact_solver(device, precision, *, graph=False, **options):
@@ -351,10 +357,12 @@ def test_failed_restart_is_not_retried(test, device):
 
             def invalid_at_step_start(*args, evaluate=evaluate, calls=calls, batch=batch, **kwargs):
                 evaluate(*args, **kwargs)
-                calls.append(batch.flags.numpy().tolist())
-                if len(calls) >= 2:
+                if calls:
                     # The restarted evaluation at x_n reports the geometry guard as well.
-                    batch.flags.assign(np.array([int(ContactStatus.INVALID_GEOMETRY), 7], dtype=np.int32))
+                    wp.launch(
+                        _report_sample, 1, [batch.flags, 7, int(ContactStatus.INVALID_GEOMETRY)], device=batch.device
+                    )
+                calls.append(batch.flags.numpy().tolist())
 
             with patch.object(batch, "evaluate", side_effect=invalid_at_step_start):
                 run.step(state, state, control, dt=DT)
@@ -362,7 +370,8 @@ def test_failed_restart_is_not_retried(test, device):
             test.assertTrue(stats.rolled_back)
             test.assertEqual(stats.status, SolverMonolithic.Status.NONFINITE)
             test.assertEqual(len(calls), 2, "evaluate the predictor and the step start once each")
-            test.assertEqual(stats.failure_reason, "Invalid contact geometry: [2, 7]")
+            test.assertEqual(calls[1][:2], [int(ContactStatus.INVALID_GEOMETRY), 7])
+            test.assertEqual(stats.failure_reason, f"Invalid contact geometry: {calls[1]}")
             test.assertEqual(stats.predictor_fallbacks, 1)
             record = stats.variational["predictor_fallback"]
             test.assertEqual(record["trigger"], "contact_geometry")
@@ -437,6 +446,52 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
             test.assertEqual(stats.nonlinear_iterations, 0)
 
 
+def test_restart_refuses_concurrent_failures(test, device):
+    """The geometry restart does not absorb a nonfinite value reported by the same predictor evaluation.
+
+    The contact code is the largest sample code, so a rejected sample geometry (2) hides a nonfinite sample
+    (1) of the same evaluation; and the check loop reports the contact check before the residual finiteness
+    check. Either way the step must fail as it did before the restart existed, without a restart.
+    """
+    for precision, graph in impact_configurations(device):
+        for case in ("nonfinite_sample", "nonfinite_residual"):
+            with test.subTest(precision=precision, graph=graph, case=case):
+                model, run = impact_solver(device, precision, graph=graph)
+                state, control, _ = first_contact_step(test, model, run)
+                before = snapshot(state)
+                batch = run._contact._batch
+                evaluate, calls = batch.evaluate, []
+
+                def predictor_with_nonfinite(
+                    *args, evaluate=evaluate, calls=calls, batch=batch, run=run, case=case, **kwargs
+                ):
+                    evaluate(*args, **kwargs)
+                    calls.append(batch.flags.numpy().tolist())
+                    if len(calls) > 1:
+                        return
+                    if case == "nonfinite_sample":
+                        # One more sample of this evaluation reports a nonfinite value.
+                        wp.launch(
+                            _report_sample, 1, [batch.flags, 0, int(ContactStatus.NONFINITE)], device=batch.device
+                        )
+                    else:
+                        residual = run._complete_r.numpy()
+                        residual[0] = np.nan
+                        run._complete_r.assign(residual)
+
+                with patch.object(batch, "evaluate", side_effect=predictor_with_nonfinite):
+                    run.step(state, state, control, dt=DT)
+                stats = run.last_stats
+                test.assertEqual(calls[0][0], int(ContactStatus.INVALID_GEOMETRY))
+                test.assertTrue(stats.rolled_back, f"restarted: {stats.status}: {stats.failure_reason}")
+                test.assertEqual(stats.predictor_fallbacks, 0)
+                test.assertNotIn("predictor_fallback", stats.variational)
+                test.assertEqual(len(calls), 1, "the step evaluated a restart point")
+                test.assertEqual(stats.status, SolverMonolithic.Status.NONFINITE)
+                for name, value in before.items():
+                    np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+
+
 def test_restart_keeps_prescribed_cable_targets(test, device):
     """A restarted step keeps prescribed cable vertices and angles on their control targets.
 
@@ -475,11 +530,13 @@ def test_restart_keeps_prescribed_cable_targets(test, device):
                 ):
                     calls.append(dt)
                     if trigger == "contact_geometry" and len(calls) == 1:
+                        # The shape-contact check reports a rejected sample geometry and nothing else.
                         raise _StepFailure(
                             SolverMonolithic.Status.NONFINITE,
-                            "Invalid contact geometry: [2, 0]",
+                            "Invalid contact geometry: [2, 0, 4]",
                             check=problem._contact_geometry,
                             code=int(ContactStatus.INVALID_GEOMETRY),
+                            values=(2, 0, 4),
                         )
                     if not starts:
                         accepted = run._accepted
@@ -548,7 +605,10 @@ def test_restart_trigger_table(test, device):
                 seen.add((producer.name, index))
                 for code in range(1, 6):
                     status = binding[2].get(code, SolverMonolithic.Status.NONFINITE)
-                    error = _StepFailure(status, f"{binding[3]}: [{code}, 0]", check=binding, code=code)
+                    values = (code, 0, 1 << code)
+                    error = _StepFailure(
+                        status, f"{binding[3]}: {list(values)}", check=binding, code=code, values=values
+                    )
                     expected = producer.name == "contact" and index == 0 and code in restart
                     test.assertEqual(
                         problem.contact_geometry_failure(error), expected, f"{producer.name} check {index} code {code}"
@@ -557,9 +617,33 @@ def test_restart_trigger_table(test, device):
             _StepFailure(SolverMonolithic.Status.NONFINITE, "Nonfinite coupled E/r"),
             _StepFailure(SolverMonolithic.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation"),
             # A message alone does not identify the source.
-            _StepFailure(SolverMonolithic.Status.NONFINITE, "Invalid contact geometry: [2, 0]"),
+            _StepFailure(SolverMonolithic.Status.NONFINITE, "Invalid contact geometry: [2, 0, 4]"),
         ):
             test.assertFalse(problem.contact_geometry_failure(error), str(error))
+        # The shape-contact code is the largest code reported; the restart needs every reported code to be 2 or 5.
+        contact = problem._contact_geometry
+        for code, values, concurrent, expected in (
+            (2, (2, 0, 4), False, True),
+            (5, (5, 0, 32), False, True),
+            (5, (5, 0, 36), False, True),  # codes 2 and 5
+            (2, (2, 0, 6), False, False),  # a nonfinite sample hidden behind code 2
+            (5, (5, 0, 34), False, False),  # a nonfinite sample hidden behind code 5
+            (5, (5, 0, 40), False, False),  # code 3 (capacity) hidden behind code 5
+            (5, (5, 0, 48), False, False),  # code 4 (assembly) hidden behind code 5
+            (2, (2, -1, 68), False, False),  # a pool failure no sample reports
+            (2, (2, 0, 4), True, False),  # a nonfinite residual or another failed check in the same evaluation
+            (2, None, False, False),  # no reported codes
+            (2, (2, 0), False, False),
+        ):
+            error = _StepFailure(
+                SolverMonolithic.Status.NONFINITE,
+                f"Invalid contact geometry: {values}",
+                check=contact,
+                code=code,
+                values=values,
+                concurrent=concurrent,
+            )
+            test.assertEqual(problem.contact_geometry_failure(error), expected, f"{values}, concurrent={concurrent}")
     # The table covers tet inversion, the cable contact frame, cloth and cable contact and the material producers.
     required = {
         ("contact", 0),
@@ -588,6 +672,7 @@ for _test in (
     test_rigid_domain_restart_keeps_its_step,
     test_failed_restart_is_not_retried,
     test_restart_without_accepted_trial_rolls_back,
+    test_restart_refuses_concurrent_failures,
     test_restart_keeps_prescribed_cable_targets,
     test_restart_trigger_table,
 ):

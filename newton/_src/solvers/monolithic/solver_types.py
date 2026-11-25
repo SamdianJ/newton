@@ -301,11 +301,25 @@ class _StepFailure(RuntimeError):
 
     A failure raised by an evaluation check also names its source: ``check`` is
     the producer's check binding ``(owner, field, statuses, message)`` whose flag
-    was set and ``code`` that flag's nonzero code. Both are None otherwise.
+    was set, ``code`` that flag's nonzero code, ``values`` the check's flag
+    values and ``concurrent`` whether the same evaluation also failed its
+    finiteness check or another check. They are None (``concurrent`` False)
+    otherwise.
     """
 
-    def __init__(self, status: Status, reason: str, *, check: tuple | None = None, code: int | None = None):
+    def __init__(
+        self,
+        status: Status,
+        reason: str,
+        *,
+        check: tuple | None = None,
+        code: int | None = None,
+        values: tuple[int, ...] | None = None,
+        concurrent: bool = False,
+    ):
         self.status = status
         self.check = check
         self.code = code
+        self.values = values
+        self.concurrent = concurrent
         super().__init__(reason)

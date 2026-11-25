@@ -421,15 +421,23 @@ class _MonolithicProblem:
             return None
 
     def contact_geometry_failure(self, error):
-        """Return whether a failed evaluation is the shape-contact geometry check rejecting the sample geometry.
+        """Return whether a failed evaluation is only the shape-contact check rejecting sample geometry.
 
-        Only an invalid or uncertified sample geometry (codes 2 and 5) of that check qualifies; nonfinite
-        values, capacity and assembly codes, other checks and failures without a check source do not.
+        The check must report invalid or uncertified sample geometry (codes 2 and 5) and nothing else: no
+        other code among its reported codes (a nonfinite sample, a pool failure without a sample), no other
+        failed check and a finite evaluation. Failures without a check source never qualify.
         """
+        geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
+        values = error.values
         return (
             self._contact_geometry is not None
             and error.check is self._contact_geometry
             and error.code in (ContactStatus.INVALID_GEOMETRY, ContactStatus.UNCERTIFIED_BOUNDARY)
+            and not error.concurrent
+            and values is not None
+            and len(values) > 2
+            and values[2] != 0
+            and values[2] & ~geometry == 0
         )
 
     def accept(self):
@@ -602,11 +610,15 @@ class _MonolithicProblem:
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 code = int(flags[index])
+                values = tuple(int(value) for value in source.numpy())
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
-                    f"{message}: {source.numpy().tolist()}",
+                    f"{message}: {list(values)}",
                     check=self._check_bindings[index - 1],
                     code=code,
+                    values=values,
+                    # The first failing check is raised; the finiteness flag and later checks may hide behind it.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
                 )
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
