@@ -588,7 +588,7 @@ class _TetContact:
         self.vertex_count = len(tables.vertex_particle)
         self.sample_count = 3 * self.triangle_count + self.vertex_count
         capacity = _integer(
-            config.get("candidate_capacity", min(1 << 20, max(64, 16 * self.sample_count))),
+            config.get("candidate_capacity", min(1 << 20, max(64, 2 * self.sample_count))),
             "candidate_capacity",
             2**30 - 1,
         )

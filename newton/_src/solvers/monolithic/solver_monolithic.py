@@ -154,8 +154,9 @@ class SolverMonolithic(SolverBase):
     ``thickness`` (contact thickness eps [m]), and accepts
     ``candidate_padding`` [m] (default ``thickness``), ``normal_smoothing`` [m]
     (penalty smoothing width, default the solver's ``normal_smoothing``) and
-    bounded ``candidate_capacity`` (sample/target-tet contacts) and
-    ``support_capacity``. Samples are the P1Q3 points of every boundary
+    bounded ``candidate_capacity`` (sample/target-tet contacts, default
+    min(2^20, max(64, 2 x samples)); at most samples x (tets - 1) can occur)
+    and ``support_capacity`` (default 18 x candidate_capacity). Samples are the P1Q3 points of every boundary
     triangle and every boundary vertex; the sign of the sample distance comes
     from the target's generalized winding number. Detection is discrete at each
     Newton refresh: fast crossings are not prevented and deep penetration can be
