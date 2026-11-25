@@ -372,25 +372,45 @@ def test_failed_restart_is_not_retried(test, device):
                 np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
 
 
-def test_restart_rates_match_the_zero_step(test, device):
-    """A restarted step published without any accepted trial returns x_n with zero rates."""
+def test_restart_without_accepted_trial_rolls_back(test, device):
+    """A restarted step that accepts no trial is not published, under any publication policy.
+
+    Publishing the restart point unchanged would discard the step-start momentum without a contact impulse
+    (user decision 2026-11-25). The step rolls back as a failure, as the unrestarted step did on the trunk.
+    """
 
     def reject_every_trial(run):
         return patch.object(run._problem, "evaluate_trial", return_value=None)
 
+    def first_outside(run):
+        original, calls = run._domain, []
+
+        def domain(candidate):
+            calls.append(candidate)
+            return False if len(calls) == 1 else original(candidate)
+
+        return patch.object(run, "_domain", side_effect=domain)
+
+    def assert_refused(stats, before, state, trigger, status):
+        test.assertTrue(stats.rolled_back, f"published: {stats.status}: {stats.failure_reason}")
+        test.assertEqual(stats.status, status, stats.failure_reason)
+        test.assertEqual(stats.predictor_fallbacks, 1)
+        test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+        test.assertEqual(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
+        for name, value in before.items():
+            np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+
     for precision, graph in impact_configurations(device):
         with test.subTest(scene="impact", precision=precision, graph=graph):
+            # current_iterate would publish a stop without an accepted trial if the step had not restarted.
             model, run = impact_solver(device, precision, graph=graph)
             state, control, _ = first_contact_step(test, model, run)
-            xn = state.particle_q.numpy().copy()
+            before = snapshot(state)
             with reject_every_trial(run):
                 run.step(state, state, control, dt=DT)
-            stats = run.last_stats
-            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
-            test.assertTrue(stats.variational["zero_accepted_publication"])
-            test.assertEqual(stats.predictor_fallbacks, 1)
-            np.testing.assert_array_equal(state.particle_q.numpy(), xn)
-            np.testing.assert_array_equal(state.particle_qd.numpy(), 0)
+            assert_refused(
+                run.last_stats, before, state, "contact_geometry", SolverMonolithic.Status.REGULARIZATION_EXHAUSTED
+            )
     for precision in PRECISIONS:
         with test.subTest(scene="rigid", precision=precision):
             model = rigid_scene(device)
@@ -398,25 +418,23 @@ def test_restart_rates_match_the_zero_step(test, device):
             state, control = run.create_state(dt=DT), model.control()
             run.step(state, state, control, dt=DT)
             test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
-            qn, xn = state.joint_q.numpy().copy(), state.particle_q.numpy().copy()
             test.assertGreater(np.abs(state.joint_qd.numpy()).max(), 0)
-            original, calls = run._domain, []
-
-            def first_outside(candidate, original=original, calls=calls):
-                calls.append(candidate)
-                return False if len(calls) == 1 else original(candidate)
-
-            with reject_every_trial(run), patch.object(run, "_domain", side_effect=first_outside):
+            before = snapshot(state)
+            with reject_every_trial(run), first_outside(run):
                 run.step(state, state, control, dt=DT)
+            assert_refused(run.last_stats, before, state, "domain", SolverMonolithic.Status.REGULARIZATION_EXHAUSTED)
+        with test.subTest(scene="cable-at-rest", precision=precision):
+            # At rest the restart point already satisfies every row: it converges without a trial.
+            _, run = material_scene(
+                cloth=False, cables=1, device=device, precision=SolverMonolithic.Precision(precision)
+            )
+            state, control = run.create_state(dt=CABLE_DT), run.create_control()
+            before = snapshot(state)
+            with first_outside(run):
+                run.step(state, state, control, dt=CABLE_DT)
             stats = run.last_stats
-            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
-            test.assertTrue(stats.variational["zero_accepted_publication"])
-            np.testing.assert_array_equal(state.joint_q.numpy(), qn)
-            np.testing.assert_array_equal(state.joint_qd.numpy(), 0)
-            np.testing.assert_array_equal(state.body_qd.numpy(), 0)
-            np.testing.assert_array_equal(state.particle_q.numpy(), xn)
-            np.testing.assert_array_equal(state.particle_qd.numpy(), 0)
-            test.assertEqual(stats.predictor_fallbacks, 1)
+            assert_refused(stats, before, state, "domain", SolverMonolithic.Status.NONLINEAR_STAGNATION)
+            test.assertEqual(stats.nonlinear_iterations, 0)
 
 
 def test_restart_keeps_prescribed_cable_targets(test, device):
@@ -569,7 +587,7 @@ for _test in (
     test_domain_restart_resets_every_owner,
     test_rigid_domain_restart_keeps_its_step,
     test_failed_restart_is_not_retried,
-    test_restart_rates_match_the_zero_step,
+    test_restart_without_accepted_trial_rolls_back,
     test_restart_keeps_prescribed_cable_targets,
     test_restart_trigger_table,
 ):
