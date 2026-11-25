@@ -105,20 +105,27 @@ and does not provide continuous collision or continuous normals at sharp edges.
 
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable
-path, or when its first evaluation fails the shape-contact geometry checks (an
-invalid or uncertified sample geometry, such as a penetrating sample that
-``"guard"`` rejects during a fast impact), the step restarts once from its start
-``x_n``. The restart point is each actor's zero step: free coordinates return to
-their step-start values with zero increments and zero rates, and prescribed
-coordinates (fixed cable vertices and angles) stay on their control targets, as
-in every trial. The relative tolerances of that step then refer to the residual
-at the restart point, which still carries the momentum that the prediction
-cancels, so they are looser than at the prediction. ``Stats.predictor_fallbacks`` counts the
-restart (0 or 1) and ``Stats.variational["predictor_fallback"]`` records its
-trigger, ``"domain"`` or ``"contact_geometry"``, and the first failure. Other
-failures of the first evaluation (nonfinite values, capacity or assembly
-failures, tet inversion, cloth or cable contact geometry) and any failure at the
-restarted start end the step and roll it back.
+path, or when its first evaluation fails only the shape-contact geometry checks
+(an invalid or uncertified sample geometry, such as a penetrating sample that
+``"guard"`` rejects during a fast impact, with every other value of that
+evaluation finite), the step restarts once from its start ``x_n``. The restart
+point is each actor's zero step: free coordinates return to their step-start
+values with zero increments and zero rates, prescribed coordinates (fixed cable
+vertices and angles) stay on their control targets, as in every trial, and
+particles that no actor owns keep their step-start velocity. The relative
+tolerances of that step then refer to the residual at the restart point, which
+still carries the momentum that the prediction cancels, so they are looser than
+at the prediction. A restarted step must accept at least one trial: one that
+does not, including one that already satisfies every row at its restart point,
+rolls back as a failure under every publication policy, because publishing the
+restart point would discard the step-start momentum.
+``Stats.predictor_fallbacks`` counts the restart (0 or 1) and
+``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
+or ``"contact_geometry"``, and the first failure. Other failures of the first
+evaluation (nonfinite values, capacity or assembly failures, tet inversion,
+cloth or cable contact geometry, or a geometry failure reported together with
+any of these) and any failure at the restart point end the step and roll it
+back.
 
 Experimental ``alignment_policy="frozen"`` evaluates each sample's orientation
 weight once, at the physical step start, and keeps it through every Newton

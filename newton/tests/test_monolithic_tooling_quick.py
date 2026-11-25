@@ -121,6 +121,15 @@ class _FakeWindow:
         return {"step": self.steps, "publication": label, "penetration": 0.001, "min_det_f": 0.6, "ground_force_z": 0.0}
 
 
+class _RestartingWindow(_FakeWindow):
+    """Report a restart from the step start on steps 2 and 5."""
+
+    def advance(self):
+        row = super().advance()
+        row["predictor_fallbacks"] = int(self.steps in (2, 5))
+        return row
+
+
 class _BrokenWindow(_FakeWindow):
     def advance(self):
         raise RuntimeError("solver crashed")
@@ -157,6 +166,35 @@ class TestQuickRunner(unittest.TestCase):
         self.assertEqual(summary["status"], "FAIL")
         self.assertEqual(len(receipt["rows"]), 3)
         self.assertEqual(receipt["gates"]["stopped_steps"]["value"], 0)
+        # Windows whose rows carry no restart field count none; a broken case has no count.
+        self.assertEqual((receipt["predictor_fallbacks"], receipt["predictor_fallback_steps"]), (0, []))
+        entries = {(case["id"], case["precision"]): case for case in summary["cases"]}
+        self.assertEqual(entries[("good", "fp64")]["predictor_fallbacks"], 0)
+        self.assertIsNone(entries[("crash", "fp64")]["predictor_fallbacks"])
+
+    def test_predictor_fallback_diagnostics(self):
+        """Count each window's restarts from the step start and their steps; they are not a gate."""
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "assets/snapshots").mkdir(parents=True)
+            good = folder / "assets/snapshots/good.npz"
+            np.savez(good, particle_q=np.zeros(1), **{"model.particle_mass": np.ones(1)})
+            snapshot = {"path": "snapshots/good.npz", "sha256": run_quick_regression.sha256(good), "step": 0}
+            case = {**CASE, "id": "restarting", "snapshot": snapshot, "steps": 6}
+            summary = run_quick_regression.run(
+                _write(folder, {"version": 1, "cases": [case]}),
+                folder / "out",
+                precisions=("fp64",),
+                device="cpu",
+                asset_root=folder / "assets",
+                windows={"sharpa": _RestartingWindow},
+            )
+            receipt = json.loads((folder / "out/restarting/fp64/receipt.json").read_text())
+        entry = summary["cases"][0]
+        self.assertEqual(entry["status"], "PASS")
+        self.assertEqual((entry["predictor_fallbacks"], entry["predictor_fallback_steps"]), (2, [2, 5]))
+        self.assertEqual((receipt["predictor_fallbacks"], receipt["predictor_fallback_steps"]), (2, [2, 5]))
+        self.assertEqual([row["predictor_fallbacks"] for row in receipt["rows"]], [0, 1, 0, 0, 1, 0])
 
     def test_gate_failure(self):
         """A window over its Stopped limit fails with the measured value in the summary."""
@@ -196,6 +234,7 @@ class TestQuickScenesCUDA(unittest.TestCase):
         self.assertEqual([row["step"] for row in rows], [1, 2])
         self.assertIn(rows[-1]["publication"], ("CONVERGED", "STOPPED_ACCEPTED"))
         self.assertGreaterEqual(rows[-1]["penetration"], 0.0)
+        self.assertIn(rows[-1]["predictor_fallbacks"], (0, 1))
         self.assertGreater(window.weight, 0.0)
 
 
