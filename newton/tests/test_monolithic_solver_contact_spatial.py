@@ -20,6 +20,7 @@ from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, co
 from newton.tests.test_monolithic_solver_contact_pool import pooled_solver
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
 from newton.tests.test_monolithic_solver_rigid import assert_physical
+from newton.tests.test_monolithic_solver_step_control import steer_trials
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.workload_scene import build_scene
 
@@ -116,7 +117,6 @@ def test_spatial_retry_freeze(test, device):
     before = snapshot(state)
     calls, queries = [], []
     original_refresh, original_evaluate = run._refresh_candidates, run._problem.evaluate
-    original_acceptance = solver_monolithic.iterate.__globals__["acceptance"]
 
     def refresh():
         original_refresh()
@@ -132,19 +132,10 @@ def test_spatial_retry_freeze(test, device):
             calls.append((candidate is run._accepted, result[0]))
         return result
 
-    accepted_calls = 0
-
-    def reject_first_retry(*args, **options):
-        nonlocal accepted_calls
-        accepted_calls += 1
-        if accepted_calls <= 2:
-            return False, False, False, False
-        return original_acceptance(*args, **options)
-
     with (
         patch.object(run, "_refresh_candidates", refresh),
         patch.object(run._problem, "evaluate", evaluate),
-        patch.dict(solver_monolithic.iterate.__globals__, acceptance=reject_first_retry),
+        steer_trials(lambda index, trial: False if index < 2 else None),
     ):
         run.step(state, state, run.model.control(), dt=0.001)
     test.assertTrue(any(t.get("retry", 0) > 0 for t in run.last_stats.variational["trials"]))

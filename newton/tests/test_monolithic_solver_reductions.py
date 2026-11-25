@@ -12,6 +12,7 @@ import warp as wp
 
 from newton._src.solvers.monolithic import convergence
 from newton._src.solvers.monolithic import iteration_device as kernels
+from newton._src.solvers.monolithic.pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
 from newton._src.solvers.monolithic.producers import _articulation_domain
 from newton._src.solvers.monolithic.reductions import SegmentedReduction
 from newton.tests.test_monolithic_material_state import scene as material_scene
@@ -142,7 +143,14 @@ def test_layout_group_norms(test, device):
                 test.assertEqual(solver._graphs.summary()["segments"]["nonlinear_posterior_norms"]["captures"], 2)
         test.assertEqual(len(actual), len(expected))
         expected = np.array([[v, 2 * v, 3 * v, v, 0, 7] for v in expected])
-        np.testing.assert_allclose(actual, expected, rtol=32 * np.finfo(native).eps)
+        np.testing.assert_allclose(actual[:, :6], expected, rtol=32 * np.finfo(native).eps)
+        # The device's check of the direction follows the norms: with no limit set, each group is held
+        # to its rounding floor, which these residuals exceed.
+        floor = np.minimum(native(linear_rounding(dtype)) * actual[:, 2], native(LINEAR_ROUNDING_CAP) * actual[:, 1])
+        np.testing.assert_array_equal(actual[:, 7], floor)
+        np.testing.assert_array_equal(actual[:, 6], floor)
+        np.testing.assert_array_equal(actual[:, 8], kernels.DIRECTION_INACCURATE)
+        test.assertTrue((actual[:, 0] > floor).all())
 
 
 add_function_test(TestReductions, "test_layout_group_norms", test_layout_group_norms, devices=get_test_devices())

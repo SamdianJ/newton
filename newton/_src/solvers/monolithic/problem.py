@@ -4,7 +4,7 @@
 """Bound device computation for the composed monolithic nonlinear problem."""
 
 from dataclasses import dataclass, fields, is_dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import warp as wp
@@ -66,11 +66,51 @@ def _finite(values: wp.array[Any], world: wp.array[int], flags: wp.array2d[int])
 
 @dataclass(frozen=True)
 class Assessment:
-    """Physical row convergence, normalized merit and sufficient linear accuracy."""
+    """Physical row convergence, normalized merit and sufficient linear accuracy.
+
+    ``converged``, ``merit``, ``limits`` and ``conclusion`` are the device's
+    decision read back; ``caps`` are half of each group's smallest row tolerance,
+    formed on the host for reporting.
+    """
 
     converged: bool
     merit: float
     caps: dict
+    limits: dict | None = None
+    """Residual limit of each group's next linear solve."""
+    conclusion: int = iteration_device.NEED_DIRECTION
+    """One of the conclusions in ``iteration_device``."""
+
+
+class Trial(NamedTuple):
+    """The device's decision on one evaluated line-search trial and the summaries it was taken from."""
+
+    status: int
+    """One of the trial decisions in ``iteration_device``."""
+    merit: Any
+    slope: Any
+    """Directional derivative estimate, the slope product over the step length."""
+    energy_noise: Any
+    residual_noise: Any
+    slope_noise: Any
+    armijo: bool
+    resnorm: bool
+    improved: bool
+    moved: np.ndarray
+    """Per-group step norms."""
+    unrepresentable: bool
+    """Whether no row moved by more than its coordinate rounding."""
+    slope_dot: Any
+    weighted: Any
+
+    @property
+    def inside(self):
+        """Whether the trial stays in every local chart."""
+        return self.status != iteration_device.TRIAL_OUTSIDE
+
+    @property
+    def accepted(self):
+        return self.status == iteration_device.TRIAL_ACCEPTED
 
 
 class _MonolithicProblem:
@@ -504,8 +544,12 @@ class _MonolithicProblem:
             group: {"ratio": float(value), "rounding_limited": int(count)}
             for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
         }
-        merit = native(np.sqrt(merit_square / native(max(1, criterion.tau.size))))
-        return Assessment(bool(ratios[0] <= 1), merit, caps)
+        # The conclusion, the merit and the limits of the next linear solve are the device's; the values
+        # above are reported, not fed back.
+        conclusion = int(packet["conclusion"][0])
+        limits = {name: native(packet["limit"][index]) for index, (name, _) in enumerate(self.blocks)}
+        merit = native(packet["merit"][0])
+        return Assessment(conclusion == iteration_device.CONVERGED, merit, caps, limits, conclusion)
 
     def merit(self):
         solver, criterion = self.solver, self.solver._criterion
@@ -528,28 +572,62 @@ class _MonolithicProblem:
         return iteration_device.representable(self.solver, effective, eps)
 
     def trial_packet(self, residual, eps):
-        """Summarize the evaluated trial against the accepted iterate with one read.
+        """Decide the evaluated trial on the device and read the decision with one read.
 
-        Returns whether the trial stays in every local chart, its merit, the
-        slope product and its noise scale, the per-group step norms, and whether
-        no row moved by more than its coordinate rounding. ``residual`` is the
-        accepted residual; the trial residual is the last evaluation's.
+        ``residual`` is the accepted residual; the trial residual and energy are
+        the last evaluation's. The decision is also written to ``accept_mask``,
+        so that :meth:`accept` copies the worlds that accepted.
         """
         solver, criterion = self.solver, self.solver._criterion
         native = solver._numpy_dtype
         self._launch_domain(solver._accepted, solver._trial)
         criterion.assess(solver._complete_r)
         effective = self.difference(solver._accepted, solver._trial)
-        packet = iteration_device.trial_packet(solver, residual, effective, eps, self.domain_flags)
+        packet = iteration_device.trial_packet(
+            solver, residual, effective, eps, self.domain_flags, self.alpha, self.accept_mask
+        )
         groups = len(self.blocks)
-        values = packet[:groups].astype(native)
+        values = packet[:groups, :5].astype(native)
         # Global statistics retain scaled motion; rigid groups report physical
         # COM/rotation increments, as in the existing publication contract.
         squares = np.where(self._step_physical, values[:, 3], values[:, 2])
         moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
-        merit = native(np.sqrt(native(packet[groups, 0]) / native(max(1, criterion.tau.size))))
-        inside = not bool(packet[groups + 1 :, 0].any())
-        return inside, merit, values[0, 0], values[0, 1], moved, not bool(packet[groups, 1])
+        row = dict(zip(iteration_device.TRIAL_COLUMNS, packet[groups], strict=True))
+        return Trial(
+            status=int(row["status"]),
+            merit=native(row["merit"]),
+            slope=native(row["slope"]),
+            energy_noise=native(row["energy_noise"]),
+            residual_noise=native(row["residual_noise"]),
+            slope_noise=native(row["slope_noise"]),
+            armijo=bool(row["armijo"]),
+            resnorm=bool(row["resnorm"]),
+            improved=bool(row["improved"]),
+            moved=moved,
+            unrepresentable=not bool(row["unrepresentable"]),
+            slope_dot=values[0, 0],
+            weighted=values[0, 1],
+        )
+
+    def force_trial(self, trial, accepted, *, unrepresentable=None):
+        """Replace the device's decision on the last trial, for tests and tools that steer the line search.
+
+        A trial outside its chart stays rejected. ``unrepresentable`` also
+        replaces whether no row moved by more than its rounding, which an
+        accepted trial hands to the next assessment. Returns the trial as decided.
+        """
+        if not trial.inside:
+            return trial
+        accepted = bool(accepted)
+        if unrepresentable is not None:
+            trial = trial._replace(unrepresentable=bool(unrepresentable))
+        self.accept_mask.fill_(int(accepted))
+        if accepted:
+            self.solver._decisions.small.fill_(int(trial.unrepresentable))
+        if accepted == trial.accepted:
+            return trial
+        status = iteration_device.TRIAL_ACCEPTED if accepted else iteration_device.TRIAL_REJECTED
+        return trial._replace(status=status, armijo=accepted, resnorm=accepted, improved=accepted)
 
     def candidate(self, alpha, dt):
         solver = self.solver

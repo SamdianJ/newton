@@ -17,6 +17,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_contact_multitree import contact_trees, trees_solver
 from newton.tests.test_monolithic_material_state import scene, snapshot
 from newton.tests.test_monolithic_solver_producers import free_box_scene
+from newton.tests.test_monolithic_solver_step_control import steer_trials
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -395,11 +396,10 @@ def test_composed_continuation(test, device):
                     control.joint_f.fill_(0.01)
                     original, output = snapshot(state), run.create_state(dt=0.001)
                     previous = snapshot(output)
-                    with patch(
-                        "newton._src.solvers.monolithic.iteration.acceptance", return_value=(False,) * 4
-                    ) as reject:
+                    rejected = []
+                    with steer_trials(lambda index, trial, rejected=rejected: rejected.append(index) or False):
                         run.step(state, output, control, dt=0.001)
-                    test.assertGreater(reject.call_count, 0)
+                    test.assertGreater(len(rejected), 0)
                     test.assertTrue(run.last_stats.rolled_back)
                     for current, expected in ((state, original), (output, previous)):
                         for name, values in snapshot(current).items():

@@ -7,8 +7,8 @@ import math
 
 import numpy as np
 
+from . import iteration_device
 from .linear_types import MonolithicPcgWarmStart
-from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
 from .solver_types import _StepFailure
 
 
@@ -61,8 +61,20 @@ def _measured(solver, residual, reference, scale):
         return solver._control.fail(error.status, str(error), "assess")
 
 
+def decide_trial(solver, residual, eps):
+    """Read the device's decision on the evaluated trial; the seam tests and tools wrap.
+
+    A wrapper that changes the decision writes it back with ``problem.force_trial``.
+    """
+    return solver._problem.trial_packet(residual, eps)
+
+
 def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, regularization):
-    """Solve once, then qualify the direction by its true residual in the solver precision."""
+    """Solve once, then qualify the direction on the device by its true residual in the solver precision.
+
+    The solve takes its residual limits from the device; ``limits`` are the
+    same values read back and are not used here.
+    """
     self = solver
     native = self._numpy_dtype
     attempt = {
@@ -81,6 +93,7 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
         warm_start=MonolithicPcgWarmStart.ZERO,
         config=pcg,
         delta=self._delta,
+        limits=(self._decisions.pcg_absolute, self._decisions.pcg_limits),
     )
     self._metrics["linear_iterations"] += result.iterations
     self._metrics["linear_scheduled_slots"] += result.scheduled_slots
@@ -101,16 +114,14 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     direction = self._delta
     error = self._physical_linear_error(None, direction, residual, scale, device_result=True)
     norms = self._problem.posterior_norms(error)
-    # The stored direction resolves its residual only to the rounding of
-    # |A| |y|; in FP32 an ill-conditioned limit can lie below it.
-    rounding = linear_rounding(native)
     postchecks = {}
     for index, (name, _) in enumerate(blocks(self)):
-        error_norm, rhs_norm, magnitude, original, term, internal = norms[index]
-        floor = native(min(rounding * magnitude, LINEAR_ROUNDING_CAP * rhs_norm))
+        # The limit includes the rounding floor: the stored direction resolves its residual only to
+        # the rounding of |A| |y|; in FP32 an ill-conditioned limit can lie below it.
+        error_norm, _rhs_norm, _magnitude, original, term, internal, limit, floor, _ = norms[index]
         postchecks[name] = {
             "residual": error_norm,
-            "limit": max(limits[name], floor),
+            "limit": limit,
             "rounding_floor": floor,
             "original_residual": original,
             "regularization_term": term,
@@ -130,10 +141,11 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
             "blocks": postchecks,
         }
     )
-    if any(not np.isfinite(row["residual"]) for row in postchecks.values()):
+    decision = int(norms[0, 8])
+    if decision == iteration_device.DIRECTION_NONFINITE:
         attempt["failure_reason"] = "nonfinite_posterior"
         return False
-    if all(row["residual"] <= row["limit"] for row in postchecks.values()):
+    if decision == iteration_device.DIRECTION_ACCEPTED:
         return True
     # A direction whose true residual misses a limit is a linear failure; the
     # caller retries with the next regularization rather than correcting it.
@@ -146,29 +158,42 @@ def iterate(solver, dt):
 
     Returns the step's status. A failure is recorded in ``solver._control`` and its
     status returned; the conclusions SUCCESS and NONLINEAR_MAX_ITERATIONS record nothing.
-    """
-    self = solver
-    control = self._control
 
-    def concluded(status, message):
-        control.fail(status, message, "iterate")
+    The decisions are taken on the device, per world: whether an iterate has
+    converged, stagnated or used its budget, the limits of its linear solve,
+    whether a direction qualifies, and whether a trial is accepted. This loop
+    reads them back through its packets and reports them; it does not decide.
+    """
+    try:
+        return _iterate(solver, dt)
+    finally:
+        # Outside the loop ``accept`` takes the trial for every world.
+        solver._problem.accept_mask.fill_(1)
+
+
+def _iterate(solver, dt):
+    self = solver
+    control, decisions = self._control, self._decisions
+
+    def concluded(status, message, phase="iterate"):
+        control.fail(status, message, phase)
         return status
 
     native = getattr(self, "_numpy_dtype", np.float64)
     eps = native(np.finfo(native).eps)
-    tiny = native(1e-30)
     config = self._config
     problem = self._problem
     reference = None
-    small = False
+    # Host copies of the running bests, for the trial records; the device keeps the ones it decides with.
     best_energy = best_merit = math.inf
+    decisions.begin_step(self.newton_max_iterations, self._dtype(self.linear_tolerance))
     for iteration in range(self.newton_max_iterations + 1):
         if not problem.refresh():
             return control.status
         evaluated = problem.evaluate_accepted(dt)
         if evaluated is None:
             return control.status
-        e, residual, absolute = evaluated
+        e, residual, _ = evaluated
         if iteration == 0:
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
@@ -179,6 +204,7 @@ def iterate(solver, dt):
         if scale is None:
             return control.status
         self._reference_residual = reference
+        decisions.iteration.fill_(iteration)
         assessment = _measured(self, residual, reference, scale)
         if assessment is None:
             return control.status
@@ -188,20 +214,18 @@ def iterate(solver, dt):
         if iteration == 0:
             problem.record_initial_merit()
         problem.record_residual(e, residual)
-        if assessment.converged:
+        conclusion = assessment.conclusion
+        if conclusion == iteration_device.CONVERGED:
             return self.Status.SUCCESS
-        if small:
+        if conclusion == iteration_device.STAGNATED:
             return concluded(self.Status.NONLINEAR_STAGNATION, "Unrepresentable step with unresolved physical residual")
-        if iteration == self.newton_max_iterations:
+        if conclusion == iteration_device.BUDGET_EXHAUSTED:
             return self.Status.NONLINEAR_MAX_ITERATIONS
-        caps = assessment.caps
-        # Inexact Newton with one global forcing term: each direction reduces the
-        # whole scaled residual by the linear tolerance, or already lies within
-        # half of every row tolerance. A per-block forcing term would ask FP32 PCG
-        # for absolute accuracy that coupling to larger blocks cannot provide.
-        rhs_norm = self._rhs_norms_host[0]
-        forcing = native(self.linear_tolerance) * rhs_norm
-        limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
+        if conclusion != iteration_device.NEED_DIRECTION:
+            return concluded(self.Status.NONFINITE, "Nonfinite convergence summary", "assess")
+        # The limits were written to the linear solve on the device; the host copy checks that
+        # they are representable and names them in the records.
+        limits = assessment.limits
         pcg = problem.pcg_config(limits)
         accepted = False
         for retry, regularization in enumerate(config.regularization_values):
@@ -230,30 +254,14 @@ def iterate(solver, dt):
                     return control.status
                 if trial is None:
                     continue
-                te, _, ta = trial
-                inside, trial_value, slope_dot, weighted, moved, unrepresentable = problem.trial_packet(residual, eps)
-                if not inside:
+                te, _, _ = trial
+                decision = decide_trial(self, residual, eps)
+                if not decision.inside:
                     continue
-                slope = slope_dot / alpha
-                # Rounding allowances in the selected precision for energy, merit and slope.
-                allowance = native(128) * eps
-                en = allowance * max(tiny, absolute, ta)
-                rn = allowance * max(tiny, merit, trial_value)
-                sn = allowance * max(tiny, weighted)
-                passes, a, r, improved = acceptance(
-                    e,
-                    te,
-                    slope,
-                    alpha,
-                    merit,
-                    trial_value,
-                    energy_noise=en,
-                    residual_noise=rn,
-                    slope_noise=sn,
-                    best_energy=best_energy,
-                    best_merit=best_merit,
-                    dtype=native,
-                )
+                if decision.status == iteration_device.TRIAL_NONFINITE:
+                    raise ValueError("Nonfinite variational trial")
+                if decision.status == iteration_device.TRIAL_INVALID:
+                    raise ValueError("Invalid variational acceptance parameters")
                 conservative = problem.conservative_energy()
                 self._variational["trials"].append(
                     {
@@ -261,26 +269,24 @@ def iterate(solver, dt):
                         "retry": retry,
                         "alpha": alpha,
                         "energy": te,
-                        "merit": trial_value,
-                        "slope": slope if conservative else None,
-                        "Armijo": a if conservative else None,
-                        "acceptance_slope": slope,
-                        "energy_predicate": a,
+                        "merit": decision.merit,
+                        "slope": decision.slope if conservative else None,
+                        "Armijo": decision.armijo if conservative else None,
+                        "acceptance_slope": decision.slope,
+                        "energy_predicate": decision.armijo,
                         "energy_change": te - e,
-                        "energy_noise": en,
-                        "residual_noise": rn,
-                        "slope_noise": sn,
-                        "ResNorm": r,
-                        "accepted": passes,
-                        "improved": improved,
+                        "energy_noise": decision.energy_noise,
+                        "residual_noise": decision.residual_noise,
+                        "slope_noise": decision.slope_noise,
+                        "ResNorm": decision.resnorm,
+                        "accepted": decision.accepted,
+                        "improved": decision.improved,
                         "best_energy": best_energy,
                         "best_merit": best_merit,
                     }
                 )
-                if passes:
-                    problem.record_step(moved)
-                    # No coordinate changed by more than its rounding: further iterations cannot move.
-                    small = unrepresentable
+                if decision.accepted:
+                    problem.record_step(decision.moved)
                     problem.accept()
                     self._metrics["accepted_alpha"] = alpha
                     accepted = True

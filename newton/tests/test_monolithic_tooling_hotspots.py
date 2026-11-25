@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from newton._src.solvers.monolithic import iteration
+from newton.tests.test_monolithic_solver_step_control import steer_trials
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.record_workload import CallRecorder, main, record
 from scripts.monolithic_reference.replay_workload import acceptance_trace, replay
@@ -26,15 +26,13 @@ def test_hotspot_dependencies(test, device):
     for graph in (False, True) if device.is_cuda else (False,):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "bundle"
-            acceptance = iteration.acceptance
             decisions = []
 
-            def reject_first(*args, acceptance=acceptance, decisions=decisions, **kwargs):
-                result = acceptance(*args, **kwargs)
-                decisions.append(result)
-                return (False, False, False, False) if len(decisions) == 1 else result
+            def reject_first(index, trial, decisions=decisions):
+                decisions.append(trial.accepted)
+                return False if index == 0 else None
 
-            with patch.object(iteration, "acceptance", reject_first):
+            with steer_trials(reject_first):
                 manifest = record(
                     root,
                     device=device,

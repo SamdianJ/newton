@@ -19,6 +19,7 @@ from newton._src.solvers.monolithic import convergence
 from newton._src.solvers.monolithic.articulation import ArticulationKinematics
 from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic, _StepFailure
 from newton.tests.test_monolithic_contact_mesh import synthetic
+from newton.tests.test_monolithic_solver_step_control import steer_trials
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.articulation_oracle import Kinematics, joint_terms
 from scripts.monolithic_reference.contact_oracle import local
@@ -279,10 +280,7 @@ def test_failure_gates(test, device):
                 run, "_physical_linear_error", return_value=wp.full(14, np.nan, dtype=run._dtype, device=device)
             )
         elif failure == "trial":
-            context = patch(
-                "newton._src.solvers.monolithic.iteration.acceptance",
-                return_value=(False, False, False, False),
-            )
+            context = steer_trials(lambda index, trial: False)
         elif failure == "small":
             context = ExitStack()
             context.enter_context(
@@ -293,12 +291,7 @@ def test_failure_gates(test, device):
                     run._problem, "candidate", side_effect=lambda *args, run=run: run._trial.assign(run._accepted)
                 )
             )
-            context.enter_context(
-                patch(
-                    "newton._src.solvers.monolithic.iteration.acceptance",
-                    return_value=(True, True, True, True),
-                )
-            )
+            context.enter_context(steer_trials(lambda index, trial: True))
         elif failure == "geometry":
             evaluate = run._contact.evaluate
 

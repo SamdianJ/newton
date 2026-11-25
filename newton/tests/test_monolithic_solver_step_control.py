@@ -21,7 +21,6 @@ from scripts.monolithic_reference import multi_world_scenes as mws
 
 EXHAUSTED = "No direction/trial passed unchanged physical gates"
 STAGNATION = "Unrepresentable step with unresolved physical residual"
-ACCEPTANCE = iteration.acceptance
 PRECISIONS = ("fp32", "fp64")
 
 
@@ -153,15 +152,40 @@ def _in_final(run):
     return patch.object(run, "_validate_final", marked), lambda: inside[0]
 
 
-def _reject_after(count):
-    """An acceptance that passes its first ``count`` calls and rejects every later one."""
-    calls = [0]
+def steer_trials(decide):
+    """Steer the line search of every solver while the patch is active.
 
-    def acceptance(*args, **kwargs):
+    ``decide(index, trial)`` sees the device's decision on the ``index``-th
+    evaluated trial that stays in its chart and returns ``None`` to keep it or a
+    bool to force it. The forced decision is written back to the device.
+    """
+    original, calls = iteration.decide_trial, [0]
+
+    def decided(solver, residual, eps):
+        trial = original(solver, residual, eps)
+        if not trial.inside:
+            return trial
+        forced = decide(calls[0], trial)
         calls[0] += 1
-        return ACCEPTANCE(*args, **kwargs) if calls[0] <= count else (False, False, False, False)
+        return trial if forced is None else solver._problem.force_trial(trial, forced)
 
-    return patch.dict(iteration.iterate.__globals__, acceptance=acceptance)
+    return patch.object(iteration, "decide_trial", decided)
+
+
+def _reject_after(count):
+    """Keep the device's decision on the first ``count`` trials and reject every later one."""
+    return steer_trials(lambda index, trial: None if index < count else False)
+
+
+def _unrepresentable():
+    """Report every accepted step as unrepresentable: the next unconverged iterate stagnates."""
+    original = iteration.decide_trial
+
+    def decided(solver, residual, eps):
+        trial = original(solver, residual, eps)
+        return solver._problem.force_trial(trial, trial.accepted, unrepresentable=True)
+
+    return patch.object(iteration, "decide_trial", decided)
 
 
 def test_control_record(test, device):
@@ -358,8 +382,7 @@ def test_stagnation_and_linear_failures(test, device):
         run, control, state = _basic(device, precision)
         levels = len(run._config.regularization_values)
         # Every accepted step is reported as unrepresentable: the next unconverged iterate stagnates.
-        small = lambda result: (*result[:5], True)  # noqa: E731
-        with test.subTest(precision=precision, case="stagnation"), _returning(run._problem, "trial_packet", small):
+        with test.subTest(precision=precision, case="stagnation"), _unrepresentable():
             run.step(state, state, control, dt=mws.DT)
             stats = run.last_stats
             test.assertIs(stats.status, run.Status.NONLINEAR_STAGNATION)
@@ -371,7 +394,7 @@ def test_stagnation_and_linear_failures(test, device):
         strict = _basic(device, precision, publish_policy="strict")
         with test.subTest(precision=precision, case="stagnation, strict"):
             other, other_control, other_state = strict
-            with _returning(other._problem, "trial_packet", small):
+            with _unrepresentable():
                 other.step(other_state, other_state, other_control, dt=mws.DT)
             stats = other.last_stats
             test.assertEqual((stats.status, stats.failure_reason), (other.Status.NONLINEAR_STAGNATION, STAGNATION))
@@ -710,32 +733,55 @@ def test_packets_match_separate_reads(test, device):
             problem.assess(residual, run._reference_device)
             run._take_trial(native(0.5), mws.DT)
             test.assertIsNotNone(problem.evaluate_trial(mws.DT))
-            inside, merit, slope, weighted, moved, small = problem.trial_packet(residual, eps)
+            trial = problem.trial_packet(residual, eps)
             # The separate reads of the same device state.
-            test.assertEqual(inside, problem.domain(run._accepted, run._trial))
+            test.assertEqual(trial.inside, problem.domain(run._accepted, run._trial))
             expected_merit = problem.merit()
             effective = problem.difference(run._accepted, run._trial)
             expected_slope, expected_weighted, expected_moved = problem.trial_summary(residual, effective)
-            for value, expected in ((merit, expected_merit), (slope, expected_slope), (weighted, expected_weighted)):
+            for value, expected in (
+                (trial.merit, expected_merit),
+                (trial.slope_dot, expected_slope),
+                (trial.weighted, expected_weighted),
+                (trial.slope, expected_slope / native(0.5)),
+            ):
                 test.assertIs(type(value), native)
                 test.assertEqual(value.tobytes(), expected.tobytes())
-            test.assertEqual(moved.dtype, expected_moved.dtype)
-            test.assertEqual(moved.tobytes(), expected_moved.tobytes())
-            test.assertEqual(small, problem.unrepresentable(effective, eps))
-            test.assertTrue(inside)
-            test.assertFalse(small)
-            test.assertNotEqual(float(slope), 0.0)
+            test.assertEqual(trial.moved.dtype, expected_moved.dtype)
+            test.assertEqual(trial.moved.tobytes(), expected_moved.tobytes())
+            test.assertEqual(trial.unrepresentable, problem.unrepresentable(effective, eps))
+            test.assertTrue(trial.inside)
+            test.assertFalse(trial.unrepresentable)
+            test.assertNotEqual(float(trial.slope_dot), 0.0)
+            # The decision reached the mask that the acceptance copies by.
+            test.assertEqual(bool(problem.accept_mask.numpy()[0]), trial.accepted)
             # A trial outside a chart and a step below the coordinate rounding are seen through the packet.
             turned = np.zeros(run._delta.size, dtype=native)
             turned[run._linear.q_rows.numpy()] = 4.0  # two radians at alpha 0.5: beyond the joint chart
             run._delta.assign(turned)
             run._take_trial(native(0.5), mws.DT)
-            test.assertFalse(problem.trial_packet(residual, eps)[0])
+            outside = problem.trial_packet(residual, eps)
+            test.assertFalse(outside.inside or outside.accepted)
+            test.assertFalse(problem.accept_mask.numpy()[0])
             test.assertFalse(problem.domain(run._accepted, run._trial))
+            # A trial outside its chart cannot be forced.
+            test.assertIs(problem.force_trial(outside, True), outside)
+            test.assertFalse(problem.accept_mask.numpy()[0])
             run._delta.zero_()
             run._take_trial(native(0.5), mws.DT)
             problem.evaluate_trial(mws.DT)
-            test.assertTrue(problem.trial_packet(residual, eps)[5])
+            still = problem.trial_packet(residual, eps)
+            test.assertTrue(still.unrepresentable)
+            # Forcing a decision writes it, and what an accepted step hands on, back to the device.
+            forced = problem.force_trial(still, not still.accepted, unrepresentable=False)
+            test.assertEqual(forced.accepted, not still.accepted)
+            test.assertEqual(bool(problem.accept_mask.numpy()[0]), forced.accepted)
+            test.assertEqual((forced.armijo, forced.resnorm, forced.improved), (forced.accepted,) * 3)
+            test.assertIs(problem.force_trial(forced, forced.accepted), forced)
+            problem.force_trial(forced, True, unrepresentable=True)
+            test.assertEqual(int(run._decisions.small.numpy()[0]), 1)
+            problem.force_trial(forced, True, unrepresentable=False)
+            test.assertEqual(int(run._decisions.small.numpy()[0]), 0)
 
 
 def test_reads_per_evaluation_and_trial(test, device):
@@ -777,6 +823,11 @@ def test_reads_per_evaluation_and_trial(test, device):
         test.assertEqual(sites[site], 0, site)
     # The domain is read alone only at the step start and before publication.
     test.assertEqual(sites[("problem.py", "domain")], 2)
+    # The decisions are read with the packets that existed before: one per assessment (each follows an
+    # assembly) and one per direction that reached its posterior check.
+    test.assertEqual(sites[("iteration_device.py", "assessment")], stats.matrix_assembly_count)
+    attempts = stats.variational["linear_direction_attempts"]
+    test.assertEqual(sites[("iteration_device.py", "posterior")], sum(a["failure_reason"] is None for a in attempts))
     # The whole step of this scene: 110 reads on CPU before the packets were merged. The count follows
     # the step's work and the device (the CPU sparse build reads its status once per build), so it is
     # pinned per device for the step this fixture takes; a new blocking read anywhere in the step fails here.

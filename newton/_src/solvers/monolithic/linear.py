@@ -695,6 +695,7 @@ class MonolithicLinearWorkspace:
         warm_start: MonolithicPcgWarmStart,
         config: MonolithicPcgConfig,
         delta: wp.array | None = None,
+        limits: tuple | None = None,
     ) -> MonolithicLinearSolveResult:
         """Solve Khat*y=rhs_hat using the current operator and actor preconditioner.
 
@@ -703,6 +704,8 @@ class MonolithicLinearWorkspace:
         Every solve recomputes its initial true residual, including warm starts.
         Both PCG modes run the same masked kernels; the diagnostic mode only
         records every checkpoint's true-residual group norms.
+        ``limits`` supplies the absolute tolerance and the group residual limits
+        as single-precision device arrays, replacing those of ``config``.
         """
         return solve_pcg_production(
             self,
@@ -714,6 +717,7 @@ class MonolithicLinearWorkspace:
             delta=delta,
             use_graph=self.use_cuda_graph,
             observe=self.pcg_mode == "diagnostic",
+            limits=limits,
         )
 
     def densify_for_test(self, *, generation: MonolithicLinearGeneration) -> MonolithicDenseLinearOracle:

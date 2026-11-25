@@ -841,7 +841,7 @@ class MaskedPcgPlan:
 
 
 def solve_pcg_production(
-    workspace, rhs_hat, y, *, generation, warm_start, config, delta=None, use_graph=False, observe=False
+    workspace, rhs_hat, y, *, generation, warm_start, config, delta=None, use_graph=False, observe=False, limits=None
 ):
     """Synchronous compatibility adapter for existing solve_pcg callers.
 
@@ -850,6 +850,9 @@ def solve_pcg_production(
     a larger graph, bind a MaskedPcgPlan outside it and call plan.enqueue_solve() instead.
     ``observe`` records every checkpoint's true-residual group norms without
     changing the solve; it requires an uncaptured solve.
+    ``limits`` is a pair of single-precision device arrays, the absolute
+    tolerance and the residual limit of every group; when given they replace the
+    values of ``config``, which are then not uploaded.
     """
 
     def invalid(code):
@@ -901,8 +904,19 @@ def solve_pcg_production(
         # Per-Newton residual caps and the absolute tolerance change numerically
         # without changing graph bindings.
         plan.config = prod_config
-        plan.absolute_tolerance.fill_(float(prod_config.linear_absolute_tolerance))
-        plan.residual_norm_limits.assign(np.asarray(group_policy(workspace.layout, config)[1], dtype=np.float32))
+        if limits is None:
+            plan.absolute_tolerance.fill_(float(prod_config.linear_absolute_tolerance))
+            plan.residual_norm_limits.assign(np.asarray(group_policy(workspace.layout, config)[1], dtype=np.float32))
+        else:
+            absolute, groups = limits
+            for source, target in ((absolute, plan.absolute_tolerance), (groups, plan.residual_norm_limits)):
+                if not isinstance(source, wp.array) or (source.shape, source.dtype, source.device) != (
+                    target.shape,
+                    target.dtype,
+                    target.device,
+                ):
+                    raise ValueError("Device PCG limits do not match the plan's limit storage")
+                wp.copy(target, source)
         plan.set_solve_parameters(
             regularization=workspace._lambda, zero_initial_guess=warm_start == MonolithicPcgWarmStart.ZERO
         )

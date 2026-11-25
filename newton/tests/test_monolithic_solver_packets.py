@@ -186,8 +186,23 @@ def test_assessment_schema(test, device):
             limited = wp.array(counts, dtype=int, device=device)
             total = wp.array([native(1.0 / 3)], dtype=dtype, device=device)
             packet = wp.empty(max(1, linear_count, physical_count), dtype=kernels._AssessmentPacket, device=device)
-            wp.launch(kernels._pack_assessment, packet.size, [sums, worst, limited, total, packet], device=device)
+            # The device's decision travels in the same packet: a limit per linear group, then per world.
+            decided = np.arange(1, linear_count + 1, dtype=native) / native(7)
+            limits = wp.array(decided, dtype=dtype, device=device)
+            merit = wp.array([native(2.0 / 3)], dtype=dtype, device=device)
+            conclusion = wp.array([kernels.BUDGET_EXHAUSTED], dtype=int, device=device)
+            wp.launch(
+                kernels._pack_assessment,
+                packet.size,
+                [sums, worst, limited, total, limits, merit, conclusion, packet],
+                device=device,
+            )
             values = packet.numpy()
+            np.testing.assert_array_equal(values["limit"][:linear_count], decided)
+            np.testing.assert_array_equal(values["limit"][linear_count:], 0)
+            test.assertEqual(values["merit"][0], native(2.0 / 3))
+            test.assertEqual(values["conclusion"][0], kernels.BUDGET_EXHAUSTED)
+            np.testing.assert_array_equal(values["conclusion"][1:], 0)
             for index, name in enumerate(
                 ("rhs_square", "raw_square", "residual_square", "reference_square", "minimum")
             ):
