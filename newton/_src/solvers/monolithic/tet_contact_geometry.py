@@ -4,8 +4,10 @@
 """Sample-to-surface geometry for contact between different tet bodies (P9e, PRD decision 4, method A).
 
 Samples are the P1Q3 quadrature points of each boundary triangle (barycentric 2/3, 1/6, 1/6
-and its rotations) with weight ``0.5 * rest_area / 3``: both directions of every body pair
-are sampled and each carries half. A sample x and another tet body give one contact:
+and its rotations); both directions of every body pair are sampled and each carries half. The
+sample weights w are inputs here: the solver's rule (P1Q3 and vertex samples) is
+``tet_contact.sample_weights``, and the host tables carry no weight. A sample x and another tet
+body give one contact:
 
     c  = nearest point of x on the body's frozen candidate triangles (ties: smaller triangle),
     d  = s |x - c|,  s = +1 outside and -1 inside the body (the sign method),
@@ -137,7 +139,6 @@ class SurfaceTables:
     rest_area: np.ndarray
     sample_triangle: np.ndarray
     sample_bary: np.ndarray
-    sample_weight: np.ndarray
     sample_tet: np.ndarray
 
 
@@ -260,7 +261,6 @@ def build_tables(rest_positions, tet_indices, element_tet, tri_indices=None, fac
         rest_area=area,
         sample_triangle=np.repeat(np.arange(len(triangles), dtype=np.int32), 3),
         sample_bary=np.tile(P1Q3, (len(triangles), 1)),
-        sample_weight=np.repeat(DIRECTION_WEIGHT * area / 3.0, 3),
         sample_tet=np.repeat(triangle_tet, 3),
     )
 

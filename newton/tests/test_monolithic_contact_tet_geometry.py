@@ -333,6 +333,12 @@ def evaluate(
     return result
 
 
+def p1q3_weights(tables):
+    """The PR2 sample weights of the geometry tests, 0.5 rest_area / 3 per P1Q3 sample (the solver's rule, with
+    vertex samples, is ``tet_contact.sample_weights``; the host tables carry no weight)."""
+    return np.repeat(0.5 * tables.rest_area / 3.0, 3)
+
+
 def truth(scene, positions, points, target):
     """FP64 winding-number signed distance (the reference sign) of points to body ``target``."""
     return oracle.signed_distance(points, positions, scene.bodies[target], "winding_number")
@@ -535,7 +541,7 @@ def _all_pairs(device, precision, scene, method, *, eps=EPS, positions=None):
                 method,
                 positions=x,
                 eps=eps,
-                weight=tables.sample_weight[rows],
+                weight=p1q3_weights(tables)[rows],
                 samples=(triangles, tables.sample_bary[rows]),
             )
             r["source"], r["target"], r["rows"] = source, target, rows
@@ -605,7 +611,7 @@ def test_translation_changes_load_boundedly(test, device):
                 unchanged = ((chebyshev[0] < 0) & (chebyshev[1] < 0)) | ((chebyshev[0] >= EPS) & (chebyshev[1] >= EPS))
                 strip = top & ~unchanged
                 test.assertGreater(strip.sum(), 0)
-                bound = K * EPS * tables.sample_weight[rows][strip].sum()
+                bound = K * EPS * p1q3_weights(tables)[rows][strip].sum()
                 test.assertLessEqual(abs(loads[1][(0, 1)] - loads[0][(0, 1)]), bound)
 
 
@@ -855,7 +861,9 @@ def test_tables_from_model(test, device):
         np.linalg.norm(np.cross(*(rest[tables.triangles[:, i]] - rest[tables.triangles[:, 0]] for i in (1, 2))), axis=1)
         / 2
     )
-    np.testing.assert_allclose(tables.sample_weight, np.repeat(0.5 * area / 3, 3), rtol=1e-15)
+    np.testing.assert_allclose(tables.rest_area, area, rtol=1e-15)
+    # Weights are the solver's (tet_contact.sample_weights), not a table field.
+    test.assertFalse(hasattr(tables, "sample_weight"))
     np.testing.assert_allclose(tables.sample_bary, np.tile(P1Q3, (len(area), 1)), rtol=0)
     for t, edges in enumerate(tables.triangle_edges):
         for local, edge in enumerate(edges):
@@ -1381,7 +1389,7 @@ def test_initial_check_inside_is_the_winding_number(test, device):
         nested = Scene(lower, grid_body((1, 1, 1), 2.0e-3, origin=(4.0e-3, 4.0e-3, 4.0e-3)))
         found, _pre = find_initial_intersections(nested.positions, nested.tables, EPS)
         inside = [item for item in found if item["kind"] == "sample"]
-        test.assertEqual(len(inside), len(nested.tables.sample_weight) - 3 * int(nested.tables.tet_triangle_start[1]))
+        test.assertEqual(len(inside), len(nested.tables.sample_triangle) - 3 * int(nested.tables.tet_triangle_start[1]))
         touching = Scene(lower, grid_body((2, 2, 2), 5.0e-3, origin=(0.0, 0.0, 1.0e-2)))
         found, pre = find_initial_intersections(touching.positions, touching.tables, EPS)
         test.assertEqual(found, [])
