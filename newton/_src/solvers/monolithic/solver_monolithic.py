@@ -1069,9 +1069,9 @@ class SolverMonolithic(SolverBase):
         zero step from the step start: a candidate along a zero direction with alpha 0, accepted. Free
         coordinates return to x_n with zero increments (identity rotation increments) and zero rates;
         prescribed coordinates (fixed cable vertices and angles) stay on their control targets, as in every
-        trial and in the prediction, with the rates of that motion. The step is published only after an
-        accepted trial (``_can_publish``). At most once per step; the restart is counted and its trigger and
-        first failure are recorded.
+        trial and in the prediction, with the rates of that motion. A restarted step that stops without an
+        accepted trial is not published (``_can_publish``). At most once per step; the restart is counted and
+        its trigger and first failure are recorded.
         """
         if self._metrics["predictor_fallbacks"]:
             raise RuntimeError(f"Step {self._step_generation} already restarted from its start; {trigger}: {reason}")
@@ -1091,10 +1091,8 @@ class SolverMonolithic(SolverBase):
             t.get("accepted") for t in self._variational["trials"]
         )
 
-    def _can_publish(self, status):
-        # Publishing an unmoved restart point would discard the step-start momentum without a contact impulse.
-        if self._restart_unmoved():
-            return False
+    def _policy_publishes(self, status):
+        """Whether the publication policy alone publishes a step that ended with ``status``."""
         return status == self.Status.SUCCESS or (
             self._coupled_publish_policy in ("last_accepted", "current_iterate")
             and status
@@ -1109,19 +1107,36 @@ class SolverMonolithic(SolverBase):
             )
         )
 
+    def _can_publish(self, status):
+        # A restarted step that stops without moving from its restart point would publish x_n with the
+        # step-start momentum discarded and no force to account for it. A restart point that satisfies every
+        # row is a converged step and publishes.
+        if status != self.Status.SUCCESS and self._restart_unmoved():
+            return False
+        return self._policy_publishes(status)
+
+    def _unmoved_restart_failure(self, status, failure):
+        """The failure of a restarted step that stopped without an accepted trial: its own stop status,
+        and a reason naming the restart, its first failure and the stop."""
+        record = self._variational["predictor_fallback"]
+        return _StepFailure(
+            status, f"Restarted step ({record['trigger']}: {record['reason']}) accepted no trial; {failure}"
+        )
+
     def _iterate_articulation(self, dt):
         try:
             status = iterate(self, dt)
         except _StepFailure as error:
-            if not self._can_publish(error.status):
-                raise
-            self._stopped_failure = str(error)
-            return error.status
-        if self._restart_unmoved():
-            # It converged at its restart point; the step still fails instead of publishing that point.
-            raise _StepFailure(
-                self.Status.NONLINEAR_STAGNATION, "Restarted step accepted no trial from its restart point"
-            )
+            if self._can_publish(error.status):
+                self._stopped_failure = str(error)
+                return error.status
+            if self._restart_unmoved() and self._policy_publishes(error.status):
+                # Only the restart withholds this stop's publication.
+                raise self._unmoved_restart_failure(error.status, str(error)) from error
+            raise
+        if not self._can_publish(status) and self._policy_publishes(status):
+            # A stop returned at the iteration budget without an accepted trial since the restart.
+            raise self._unmoved_restart_failure(status, f"stopped with {status.value}")
         return status
 
     def _prepare_step(self, state_in, state_out, dt):

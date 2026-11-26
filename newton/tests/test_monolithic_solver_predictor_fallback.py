@@ -417,10 +417,12 @@ def test_failed_restart_is_not_retried(test, device):
 
 
 def test_restart_without_accepted_trial_rolls_back(test, device):
-    """A restarted step that accepts no trial is not published, under any publication policy.
+    """A restarted step that stops without accepting a trial is not published, under any publication policy.
 
-    Publishing the restart point unchanged would discard the step-start momentum without a contact impulse
-    (user decision 2026-11-25). The step rolls back as a failure, as the unrestarted step did on the trunk.
+    Publishing its unmoved restart point would discard the step-start momentum without the force that removes
+    it (user decision 2026-11-25): the step rolls back with its own stop status and a reason that names the
+    restart. A restart point that already satisfies every row is a converged step and is published (user
+    decision 2026-11-26).
     """
 
     def reject_every_trial(run):
@@ -439,7 +441,11 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
         test.assertTrue(stats.rolled_back, f"published: {stats.status}: {stats.failure_reason}")
         test.assertEqual(stats.status, status, stats.failure_reason)
         test.assertEqual(stats.predictor_fallbacks, 1)
-        test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+        record = stats.variational["predictor_fallback"]
+        test.assertEqual(record["trigger"], trigger)
+        # The reason names the restart, its first failure and the stop.
+        for part in (trigger, record["reason"], "No direction/trial passed unchanged physical gates"):
+            test.assertIn(part, stats.failure_reason)
         test.assertEqual(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
         for name, value in before.items():
             np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
@@ -468,17 +474,30 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
                 run.step(state, state, control, dt=DT)
             assert_refused(run.last_stats, before, state, "domain", SolverMonolithic.Status.REGULARIZATION_EXHAUSTED)
         with test.subTest(scene="cable-at-rest", precision=precision):
-            # At rest the restart point already satisfies every row: it converges without a trial.
+            # At rest the restart point already satisfies every row: a converged step without a trial, published.
             _, run = material_scene(
                 cloth=False, cables=1, device=device, precision=SolverMonolithic.Precision(precision)
             )
             state, control = run.create_state(dt=CABLE_DT), run.create_control()
-            before = snapshot(state)
+            xn = state.particle_q.numpy().copy()
+            theta_n = state._monolithic_coupled.cable_theta.numpy().copy()
             with first_outside(run):
                 run.step(state, state, control, dt=CABLE_DT)
             stats = run.last_stats
-            assert_refused(stats, before, state, "domain", SolverMonolithic.Status.NONLINEAR_STAGNATION)
+            test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+            test.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS)
+            test.assertTrue(stats.converged)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "domain")
             test.assertEqual(stats.nonlinear_iterations, 0)
+            test.assertEqual(sum(bool(t.get("accepted")) for t in stats.variational["trials"]), 0)
+            # Every row lies within its tolerance at the published restart point: x = x_n, v = 0.
+            test.assertLessEqual(stats.convergence_ratio, 1.0)
+            np.testing.assert_array_equal(state.particle_q.numpy(), xn)
+            np.testing.assert_array_equal(state._monolithic_coupled.cable_theta.numpy(), theta_n)
+            assert_zero_step_rates(
+                test, state.particle_q.numpy(), state.particle_qd.numpy(), xn, CABLE_DT, precision, "rates"
+            )
 
 
 def test_restart_refuses_concurrent_failures(test, device):
