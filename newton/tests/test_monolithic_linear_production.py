@@ -646,14 +646,21 @@ def _vectors(seed, shape, native):
     return a, rng.standard_normal(shape).astype(native)
 
 
-def _products(plan, a, b):
-    """The plan's dot product of ``a`` and ``b`` as its solve takes it: per world, and over all worlds."""
+def _products(plan, a, b, pair=("r", "z")):
+    """The plan's dot product of ``a`` and ``b`` as its solve takes it: per world, and over all worlds.
+
+    ``pair`` names the two plan vectors that hold them: the solve takes ``r . z`` and ``p . ap``.
+    """
     wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=plan.device)
     plan.segment_products.fill_(123)
     plan.products.fill_(123)
-    plan.r.assign(np.asarray(a).reshape(-1))
-    plan.z.assign(np.asarray(b).reshape(-1))
-    plan._emit_products(plan.r, plan.z)
+    # The other pair holds values whose product is far from the one asked for.
+    for name in ("r", "z", "p", "ap"):
+        getattr(plan, name).fill_(-7)
+    first, second = (getattr(plan, name) for name in pair)
+    first.assign(np.asarray(a).reshape(-1))
+    second.assign(np.asarray(b).reshape(-1))
+    plan._emit_products(first, second)
     return plan.segment_products.numpy().copy(), plan.products.numpy()[0]
 
 
@@ -677,12 +684,15 @@ def _fused_reference(tile_size, dtype):
 
 PRECISIONS = ((wp.float32, np.float32), (wp.float64, np.float64))
 TILE_ROWS = (14, 303, 1052, 2048)
+# Thread block size of the fused kernel the per-world tiles replaced. The bits of a tile sum depend
+# on it, so the reference states it here and does not follow the solver's constant.
+FUSED_BLOCK_DIM = 128
 
 
 def test_world_product_paths(test, device):
     """Worlds of one row count that fits a tile take tiled dots on CUDA, whatever their number."""
     for worlds in (1, 2, 5):
-        for rows, fits in ((1, True), (6, True), (2048, True), (2052, False)):
+        for rows, fits in ((1, True), (6, True), (2048, True), (2049, False), (2052, False)):
             plan = _row_worlds(device, worlds, rows)
             with test.subTest(worlds=worlds, rows=rows):
                 test.assertEqual(plan.layout.world_count, worlds)
@@ -720,7 +730,7 @@ def test_world_product_paths(test, device):
 
 
 def test_tiled_products_match_fused(test, device):
-    """One world's tiled dot is bitwise the fused dot it replaces."""
+    """One world's tiled dot is bitwise the fused dot it replaces, for both products of a solve."""
     for dtype, native in PRECISIONS:
         for rows in TILE_ROWS:
             plan = _row_worlds(device, 1, rows, dtype)
@@ -728,21 +738,24 @@ def test_tiled_products_match_fused(test, device):
             tile = 1 << (rows - 1).bit_length()
             for seed in range(4):
                 a, b = _vectors(100 * rows + seed, rows, native)
-                worlds, total = _products(plan, a, b)
                 expected = wp.zeros(1, dtype=dtype, device=device)
                 wp.launch_tiled(
                     _fused_reference(tile, dtype),
                     dim=1,
                     inputs=[wp.array(a, dtype=dtype, device=device), wp.array(b, dtype=dtype, device=device), expected],
-                    block_dim=impl.PRODUCT_BLOCK_DIM,
+                    block_dim=FUSED_BLOCK_DIM,
                     device=device,
                 )
-                with test.subTest(dtype=native.__name__, rows=rows, seed=seed):
-                    test.assertEqual(total.tobytes(), expected.numpy()[0].tobytes())
-                    test.assertEqual(worlds[0].tobytes(), total.tobytes())
-                    np.testing.assert_allclose(
-                        float(total), a.astype(np.longdouble) @ b.astype(np.longdouble), rtol=1e-3
-                    )
+                expected = expected.numpy()[0]
+                np.testing.assert_allclose(
+                    float(expected), a.astype(np.longdouble) @ b.astype(np.longdouble), rtol=1e-3
+                )
+                for pair in (("r", "z"), ("p", "ap")):
+                    worlds, total = _products(plan, a, b, pair)
+                    with test.subTest(dtype=native.__name__, rows=rows, seed=seed, pair=pair):
+                        # The scalar the guards read, then the world's own entry.
+                        test.assertEqual(total.tobytes(), expected.tobytes())
+                        test.assertEqual(worlds[0].tobytes(), expected.tobytes())
 
 
 def test_world_products(test, device):

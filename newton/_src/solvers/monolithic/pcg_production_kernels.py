@@ -317,6 +317,13 @@ def _sum_world_products(
 
 @functools.cache
 def _make_products_kernel(tile_size, dtype):
+    """Build the kernel that takes each world's dot product in one tile.
+
+    ``tile_size`` must be at least the row count of a world: a world loads a
+    single tile, so rows beyond it would be left out of its product. Elements
+    of the tile past the end of the row read as zero.
+    """
+
     @wp.kernel(module="unique", enable_backward=False)
     def products_kernel(
         a: wp.array2d[dtype],
