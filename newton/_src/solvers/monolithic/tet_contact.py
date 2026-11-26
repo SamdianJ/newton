@@ -35,14 +35,31 @@ neither the slots nor the lists depend on atomic order. The grid width is the la
 extent plus the growth, recomputed on the device at each refresh. The candidate count is read once per
 refresh and frozen with the set for the trials of that iterate.
 
-Response. ``tet_signed_distance`` over the frozen triangles gives d = s |x - c|, the sign s from the
-generalized winding number of the whole target tet (plan K9 (c)); g = d - eps enters the C-IE penalty
-with a non-negative Gauss-Newton tangent and no tangential term (PRD decisions 2, 5). A triangle
-sample acts on its three vertices and the nearest target triangle's (18 components), a vertex sample
-on its particle and the target triangle's (12). Every frozen contact writes one record of an own
-``_ContactPool`` (``max_support`` and ``force_terms`` 18), reduced in identity order. Positions are
-anchor-relative (the sample triangle's first vertex or the sample particle): step-start offset plus
-exact step increment.
+Response. ``tet_signed_distance`` over the frozen triangles gives the nearest distance d_min = |x - c|
+and the sign s from the generalized winding number of the whole target tet (plan K9 (c)). The contact
+distance is the soft minimum over the frozen triangles (PRD decision 4 as revised on 2026-11-26, plan
+K16-K19):
+
+    D = d_min - tau(d_min) kappa log sum_t exp(-(d_t - d_min) / kappa),   d = s D,
+
+over the triangles with d_t - d_min < ``DISTANCE_WINDOW`` kappa (kappa = ``DISTANCE_SMOOTHING``), at most
+``DISTANCE_TERMS`` of them (the smallest by (d_t, triangle); a larger window is truncated and counted),
+summed in triangle order. tau is the quintic smootherstep of d_min / (``DISTANCE_TAPER`` kappa), 1 beyond
+it, so D -> d_min as d_min -> 0 and s D stays C2 where s flips. Exact ties are not merged: 0 <= d_min - D
+<= kappa log m for m terms. With one term D = d_min and the response is the nearest-triangle response bit
+for bit; so it is at d_min = 0. The soft minimum removes the gradient jump of the nearest-triangle
+distance on the medial axis of a concave crease, where Newton otherwise alternates between the two
+triangles. g = d - eps enters the C-IE penalty with no tangential term (PRD decision 2). The Jacobian is
+J = s sum_t c_t J_t, c_t = tau p_t + [t nearest] (1 - tau - tau' kappa L), p the softmax weights, L the
+logarithm; columns of one particle are merged, so a contact acts on the sample's particles (three, or one
+for a vertex sample) and at most ``TARGET_VERTICES`` target particles (``SUPPORT_WIDTH`` 30 components; a
+loaded contact with more fails the evaluation as CONTACT_OVERFLOW). The tangent (PRD decision 5) is the
+non-negative Gauss-Newton term w phi'' J J^T (factor 0) plus, outside the target (s > 0), the positive
+semidefinite curvature of the soft minimum, (tau load / kappa) Cov_p(J_t) (plan K17): exact with factors
+1 and 2 for m <= 3, its two largest directions for m > 3 (a lost direction is counted); each d_t's own
+Hessian is dropped. Every frozen contact writes one record of an own ``_ContactPool`` (``max_support``
+and ``force_terms`` 30), reduced in identity order. Positions are anchor-relative (the sample triangle's
+first vertex or the sample particle): step-start offset plus exact step increment.
 
 Flags (any one fails the evaluation as ``NONFINITE``): 1 a nonfinite position or response, 3 a
 coordinate beyond 2^29 grid cells, 4 an internal query mismatch. No contact configuration of a finite
@@ -65,25 +82,44 @@ from .segment_graph import _SegmentGraphCache
 from .tet_contact_geometry import (
     DIRECTION_WEIGHT,
     P1Q3,
+    REGION_DEGENERATE,
+    REGION_FACE,
     SIGN_WINDING_NUMBER,
     STATUS_NO_CANDIDATE,
     STATUS_VALID,
-    SUPPORT_COMPONENTS,
     TetIntersectionError,
+    anchor_relative,
     device_surface,
+    feature_normal,
     find_initial_intersections,
     sample_position,
     tables_from_model,
     tet_pair_response,
     tet_signed_distance,
+    triangle_closest_point,
 )
 
 #: Fraction alpha of each boundary triangle's rest area carried by its corners' vertex samples.
 VERTEX_FRACTION = 1.0 / 7.0
 #: (sample, triangle) pair slots per candidate (sample, target tet) slot.
 TRIANGLES_PER_CANDIDATE = 16
-#: Support components of a vertex sample: its particle and the target triangle's three vertices.
-VERTEX_SUPPORT_COMPONENTS = 12
+#: Smoothing length kappa [m] of the soft-minimum distance (plan K16).
+DISTANCE_SMOOTHING = 1.0e-6
+#: Triangles with d_t - d_min < DISTANCE_WINDOW kappa enter the soft minimum (plan K18).
+DISTANCE_WINDOW = 40.0
+#: At most this many triangles (a vertex's full ring) enter; the nearest by (d_t, triangle) are kept (plan K18).
+DISTANCE_TERMS = 6
+#: The soft-minimum offset tapers to zero over 0 <= d_min <= DISTANCE_TAPER kappa (continuity where s flips).
+DISTANCE_TAPER = 100.0
+#: Distinct target vertices of one contact: a full ring of ``DISTANCE_TERMS`` triangles (plan K20).
+TARGET_VERTICES = 7
+#: Support components of one contact: a triangle sample's three vertices and the target vertices (plan K20).
+SUPPORT_WIDTH = 3 * (3 + TARGET_VERTICES)
+#: Support components of a vertex sample: its particle and the target vertices.
+VERTEX_SUPPORT_WIDTH = 3 * (1 + TARGET_VERTICES)
+#: A curvature direction beyond the two kept ones is counted as dropped when its eigenvalues exceed this fraction of
+#: the covariance trace (and the trace exceeds 1e-12); a reporting threshold only, the numerics do not depend on it.
+CURVATURE_DROP_FRACTION = 1.0e-6
 _ALLOWED = {
     "normal_stiffness",
     "thickness",
@@ -95,6 +131,53 @@ _ALLOWED = {
 _FLAG_NONFINITE = 1
 _FLAG_COORDINATE = 3
 _FLAG_QUERY = 4
+# Window statistics (cumulative over evaluations, loaded contacts): largest window size, truncated windows, windows
+# whose curvature lost a direction, contacts beyond the support width.
+_STAT_TERMS = 0
+_STAT_TRUNCATED = 1
+_STAT_CURVATURE_DROPPED = 2
+_STAT_SUPPORT = 3
+# Fixed-size local storage of the soft-minimum window.
+_TERMS = wp.constant(DISTANCE_TERMS)
+_TARGETS = wp.constant(TARGET_VERTICES)
+_term_ids = wp.types.vector(length=DISTANCE_TERMS, dtype=int)
+_target_ids = wp.types.vector(length=TARGET_VERTICES, dtype=int)
+_terms32 = wp.types.vector(length=DISTANCE_TERMS, dtype=wp.float32)
+_terms64 = wp.types.vector(length=DISTANCE_TERMS, dtype=wp.float64)
+_vectors32 = wp.types.matrix(shape=(DISTANCE_TERMS, 3), dtype=wp.float32)
+_vectors64 = wp.types.matrix(shape=(DISTANCE_TERMS, 3), dtype=wp.float64)
+_square32 = wp.types.matrix(shape=(DISTANCE_TERMS, DISTANCE_TERMS), dtype=wp.float32)
+_square64 = wp.types.matrix(shape=(DISTANCE_TERMS, DISTANCE_TERMS), dtype=wp.float64)
+
+
+@wp.func
+def _terms(x: wp.float32):
+    return _terms32()
+
+
+@wp.func
+def _terms(x: wp.float64):
+    return _terms64()
+
+
+@wp.func
+def _vectors(x: wp.float32):
+    return _vectors32()
+
+
+@wp.func
+def _vectors(x: wp.float64):
+    return _vectors64()
+
+
+@wp.func
+def _square(x: wp.float32):
+    return _square32()
+
+
+@wp.func
+def _square(x: wp.float64):
+    return _square64()
 
 
 @cache
@@ -440,6 +523,415 @@ def _write_vertex(
     return support + 3
 
 
+@wp.func
+def _write_column(
+    candidates: Any,
+    i: int,
+    slot: int,
+    support: int,
+    particle: int,
+    row: int,
+    j: Any,
+    first: Any,
+    second: Any,
+    load: Any,
+):
+    """Write particle ``slot`` of contact i from its Jacobian column j: force load j on ``particle``; residual
+    -load j, Gauss-Newton factor j and the curvature factors ``first`` and ``second`` on its row when the particle
+    is dynamic."""
+    for axis in range(3):
+        candidates.force_rows[i, 3 * slot + axis] = 3 * particle + axis
+        candidates.forces[i, 3 * slot + axis] = load * j[axis]
+    if row < 0:
+        return support
+    for axis in range(3):
+        candidates.columns[i, support + axis] = row + axis
+        candidates.residual[i, support + axis] = -load * j[axis]
+        candidates.magnitude[i, support + axis] = wp.abs(load * j[axis])
+        candidates.factors[i, 0, support + axis] = j[axis]
+        candidates.factors[i, 1, support + axis] = first[axis]
+        candidates.factors[i, 2, support + axis] = second[axis]
+    return support + 3
+
+
+@wp.func
+def _term_point(p: Any, start: wp.array[Any], steps: wp.array[Any], anchor: int, surface: Any, t: int):
+    tri = surface.triangles[t]
+    a = anchor_relative(start, steps, tri[0], anchor)
+    b = anchor_relative(start, steps, tri[1], anchor)
+    c = anchor_relative(start, steps, tri[2], anchor)
+    return triangle_closest_point(p, a, b, c)
+
+
+@wp.func
+def _window(
+    p: Any,
+    start: wp.array[Any],
+    steps: wp.array[Any],
+    anchor: int,
+    surface: Any,
+    pairs: wp.array[int],
+    begin: int,
+    end: int,
+    nearest: int,
+    distance: Any,
+    reach: Any,
+):
+    """Frozen triangles with d_t - d_min < reach: their count and the ``DISTANCE_TERMS`` smallest by (d_t, triangle),
+    whatever the order of the list (the nearest triangle, d_t = d_min, is always kept)."""
+    count = int(0)
+    kept = int(0)
+    ids = _term_ids()
+    lengths = _terms(distance)
+    for j in range(begin, end):
+        t = pairs[j]
+        length = distance
+        inside = t == nearest
+        if not inside:
+            q, _bary, region = _term_point(p, start, steps, anchor, surface, t)
+            if region != REGION_DEGENERATE:
+                length = wp.length(p - q)
+                inside = length - distance < reach
+        if inside:
+            count += 1
+            if kept < _TERMS:
+                ids[kept] = t
+                lengths[kept] = length
+                kept += 1
+            else:
+                worst = int(0)
+                for k in range(1, _TERMS):
+                    if lengths[k] > lengths[worst] or (lengths[k] == lengths[worst] and ids[k] > ids[worst]):
+                        worst = k
+                if length < lengths[worst] or (length == lengths[worst] and t < ids[worst]):
+                    ids[worst] = t
+                    lengths[worst] = length
+    # Canonical summation order: by triangle.
+    for _sweep in range(_TERMS - 1):
+        for k in range(_TERMS - 1):
+            if k + 1 < kept and ids[k] > ids[k + 1]:
+                swap_id = ids[k]
+                ids[k] = ids[k + 1]
+                ids[k + 1] = swap_id
+                swap_length = lengths[k]
+                lengths[k] = lengths[k + 1]
+                lengths[k + 1] = swap_length
+    return count, kept, ids, lengths
+
+
+@wp.func
+def _jacobi(k: Any, m: int):
+    """Eigenvalues (the diagonal of the result) and eigenvectors (columns of the second result) of the leading
+    m x m block of the symmetric matrix k, by cyclic Jacobi rotations (2 m sweeps)."""
+    zero = k[0, 0] * type(k[0, 0])(0.0)
+    one = type(zero)(1.0)
+    y = k * zero
+    for a in range(_TERMS):
+        y[a, a] = one
+    for _sweep in range(2 * m):
+        for p in range(m - 1):
+            for q in range(p + 1, m):
+                apq = k[p, q]
+                if apq != zero:
+                    theta = (k[q, q] - k[p, p]) / (type(zero)(2.0) * apq)
+                    t = type(zero)(0.5) / theta
+                    if wp.abs(theta) < type(zero)(1.0e8):
+                        t = one / (wp.abs(theta) + wp.sqrt(theta * theta + one))
+                        if theta < zero:
+                            t = -t
+                    c = one / wp.sqrt(t * t + one)
+                    s = t * c
+                    for r in range(_TERMS):
+                        kp = k[r, p]
+                        kq = k[r, q]
+                        k[r, p] = c * kp - s * kq
+                        k[r, q] = s * kp + c * kq
+                    for r in range(_TERMS):
+                        kp = k[p, r]
+                        kq = k[q, r]
+                        k[p, r] = c * kp - s * kq
+                        k[q, r] = s * kp + c * kq
+                    for r in range(_TERMS):
+                        yp = y[r, p]
+                        yq = y[r, q]
+                        y[r, p] = c * yp - s * yq
+                        y[r, q] = s * yp + c * yq
+    return k, y
+
+
+@wp.func
+def _column_sum(weights: Any, directions: Any, m: int):
+    """sum_t weights[t] directions[t] over the m window terms, in their (canonical) order."""
+    total = type(directions[0])(directions[0, 0] * type(directions[0, 0])(0.0))
+    for k in range(_TERMS):
+        if k < m:
+            total += weights[k] * directions[k]
+    return total
+
+
+@wp.func
+def _target_column(surface: Any, ids: Any, gammas: Any, weights: Any, directions: Any, m: int, particle: int):
+    """-sum_t weights[t] gamma_t(particle) directions[t] over the window terms that contain ``particle``."""
+    total = type(directions[0])(directions[0, 0] * type(directions[0, 0])(0.0))
+    for k in range(_TERMS):
+        if k < m:
+            tri = surface.triangles[ids[k]]
+            for v in range(3):
+                if tri[v] == particle:
+                    total -= (weights[k] * gammas[k, v]) * directions[k]
+    return total
+
+
+@wp.func
+def _gamma_of(surface: Any, ids: Any, gammas: Any, k: int, particle: int):
+    """Barycentric of ``particle`` in window term k's nearest point (0 when the triangle does not contain it)."""
+    tri = surface.triangles[ids[k]]
+    value = gammas[k, 0] * type(gammas[k, 0])(0.0)
+    for v in range(3):
+        if tri[v] == particle:
+            value = gammas[k, v]
+    return value
+
+
+@wp.func
+def _respond_softmin(
+    tables: Any,
+    surface: Any,
+    start: wp.array[Any],
+    steps: wp.array[Any],
+    rows: wp.array[int],
+    candidates: Any,
+    i: int,
+    triangle_sample: bool,
+    beta: Any,
+    vertices: wp.vec3i,
+    anchor: int,
+    weight: Any,
+    p: Any,
+    d: Any,
+    nearest: int,
+    count: int,
+    m: int,
+    ids: Any,
+    lengths: Any,
+    eps: Any,
+    stiffness: Any,
+    smoothing: Any,
+    kappa: Any,
+    taper: Any,
+    flags: wp.array[int],
+    stats: wp.array[int],
+    dropped: wp.array[Any],
+    excess: wp.array[int],
+):
+    """Response of a contact whose window holds m >= 2 triangles and d_min > 0 (module docstring, Response)."""
+    zero = eps * type(eps)(0.0)
+    one = type(eps)(1.0)
+    distance = wp.abs(d)
+    sign = wp.where(d > zero, one, -one)
+    # Softmax weights in canonical order; L = log sum_t exp(-(d_t - d_min) / kappa) in [0, log m].
+    weights = _terms(eps)
+    total = type(eps)(0.0)
+    for k in range(_TERMS):
+        if k < m:
+            weights[k] = wp.exp(-(lengths[k] - distance) / kappa)
+            total += weights[k]
+    logarithm = wp.log(total)
+    for k in range(_TERMS):
+        if k < m:
+            weights[k] = weights[k] / total
+    # Taper tau(d_min): quintic smootherstep from 0 at d_min = 0 to 1 at d_min = taper (C2 at both ends).
+    tau = one
+    slope = type(eps)(0.0)
+    r = distance / taper
+    if r < one:
+        tau = r * r * r * (type(eps)(10.0) - type(eps)(15.0) * r + type(eps)(6.0) * r * r)
+        slope = type(eps)(30.0) * r * r * (one - r) * (one - r) / taper
+    softmin = distance - tau * kappa * logarithm
+    response, energy, load, coefficient = tet_pair_response(sign * softmin, weight, eps, stiffness, smoothing)
+    if response != STATUS_VALID:
+        wp.atomic_max(flags, 0, _FLAG_NONFINITE)
+        return
+    if not (load > zero or coefficient > zero):
+        # Outside the penalty band: an inert contact (no record).
+        return
+    wp.atomic_max(stats, _STAT_TERMS, count)
+    if count > m:
+        wp.atomic_add(stats, _STAT_TRUNCATED, 1)
+    # Directions and nearest-point barycentrics of the window terms; J = s sum_t c_t J_t with
+    # c_t = tau p_t + [t = nearest] (1 - tau - tau' kappa L).
+    directions = _vectors(eps)
+    gammas = _vectors(eps)
+    c = _terms(eps)
+    for k in range(_TERMS):
+        if k < m:
+            t = ids[k]
+            q, bary, region = _term_point(p, start, steps, anchor, surface, t)
+            e = (p - q) / lengths[k]
+            if region == REGION_FACE:
+                # As tet_signed_distance: in the face region orient the face normal instead of normalizing.
+                normal = feature_normal(t, REGION_FACE, start, steps, anchor, surface)
+                e = wp.where(wp.dot(p - q, normal) >= zero, normal, -normal)
+            directions[k] = e
+            gammas[k] = bary
+            c[k] = tau * weights[k]
+            if t == nearest:
+                c[k] = c[k] + (one - tau - slope * kappa * logarithm)
+    if not (wp.isfinite(directions) and wp.isfinite(gammas) and wp.isfinite(c)):
+        wp.atomic_max(flags, 0, _FLAG_NONFINITE)
+        return
+    # Distinct target particles, in order of first appearance.
+    targets = _target_ids()
+    target_count = int(0)
+    over = False
+    for k in range(_TERMS):
+        if k < m:
+            tri = surface.triangles[ids[k]]
+            for v in range(3):
+                seen = False
+                for z in range(_TARGETS):
+                    if z < target_count and targets[z] == tri[v]:
+                        seen = True
+                if not seen:
+                    if target_count < _TARGETS:
+                        targets[target_count] = tri[v]
+                        target_count += 1
+                    else:
+                        over = True
+    if over:
+        # Beyond the support width: no record; the evaluation reports CONTACT_OVERFLOW.
+        wp.atomic_add(excess, 2, 1)
+        wp.atomic_add(stats, _STAT_SUPPORT, 1)
+        return
+    # Curvature (plan K17), outside only: (tau load / kappa) Cov_p(J_t) = sum_k w_k f_k f_k^T with f_k = sum_t g_kt J_t.
+    first = _terms(eps)
+    second = _terms(eps)
+    first_weight = type(eps)(0.0)
+    second_weight = type(eps)(0.0)
+    scale = tau * load / kappa
+    if sign > zero and scale > zero:
+        if m == 2:
+            first[0] = one
+            first[1] = -one
+            first_weight = scale * weights[0] * weights[1]
+        else:
+            # K_ab = sqrt(p_a p_b) w_a . w_b over the dynamic columns, w_t = J_t - Jbar formed column by column (not
+            # as a centred Gram matrix, which cancels in FP32): sample columns beta_j (e_t - ebar), target columns
+            # M(v) - gamma_t(v) e_t with M(v) = sum_t' p_t' gamma_t'(v) e_t'.
+            own = type(eps)(0.0)
+            if triangle_sample:
+                for j in range(3):
+                    if rows[vertices[j]] >= 0:
+                        own += beta[j] * beta[j]
+            elif rows[anchor] >= 0:
+                own = one
+            mean = _column_sum(weights, directions, m)
+            roots = _terms(eps)
+            for a in range(_TERMS):
+                if a < m:
+                    roots[a] = wp.sqrt(weights[a])
+            covariance = _square(eps)
+            for a in range(m):
+                for b in range(a, m):
+                    value = own * wp.dot(directions[a] - mean, directions[b] - mean)
+                    for z in range(target_count):
+                        particle = targets[z]
+                        if rows[particle] >= 0:
+                            shared = -_target_column(surface, ids, gammas, weights, directions, m, particle)
+                            column_a = shared - _gamma_of(surface, ids, gammas, a, particle) * directions[a]
+                            column_b = shared - _gamma_of(surface, ids, gammas, b, particle) * directions[b]
+                            value += wp.dot(column_a, column_b)
+                    covariance[a, b] = roots[a] * roots[b] * value
+                    covariance[b, a] = covariance[a, b]
+            values, vectors = _jacobi(covariance, m)
+            best = int(0)
+            for a in range(1, _TERMS):
+                if a < m and values[a, a] > values[best, best]:
+                    best = a
+            runner = int(-1)
+            for a in range(_TERMS):
+                if a < m and a != best:
+                    if runner < 0 or values[a, a] > values[runner, runner]:
+                        runner = a
+            trace = type(eps)(0.0)
+            for a in range(_TERMS):
+                if a < m:
+                    trace += wp.max(values[a, a], zero)
+            kept_trace = wp.max(values[best, best], zero) + wp.max(values[runner, runner], zero)
+            if m > 3 and trace > type(eps)(1.0e-12):
+                fraction = (trace - kept_trace) / trace
+                wp.atomic_max(dropped, 0, fraction)
+                if fraction > type(eps)(CURVATURE_DROP_FRACTION):
+                    wp.atomic_add(stats, _STAT_CURVATURE_DROPPED, 1)
+            first_mean = type(eps)(0.0)
+            second_mean = type(eps)(0.0)
+            for a in range(_TERMS):
+                if a < m:
+                    first_mean += roots[a] * vectors[a, best]
+                    second_mean += roots[a] * vectors[a, runner]
+            for a in range(_TERMS):
+                if a < m:
+                    first[a] = roots[a] * vectors[a, best] - first_mean * weights[a]
+                    second[a] = roots[a] * vectors[a, runner] - second_mean * weights[a]
+            if values[best, best] > zero:
+                first_weight = scale
+            if values[runner, runner] > zero:
+                second_weight = scale
+    # Columns: the sample's vertices (beta_j s sum_t c_t e_t), then the target particles (-s sum_t c_t gamma_t e_t).
+    direction = sign * _column_sum(c, directions, m)
+    first_direction = _column_sum(first, directions, m)
+    second_direction = _column_sum(second, directions, m)
+    support = int(0)
+    rounding = type(eps)(0.0)
+    slot = int(0)
+    if triangle_sample:
+        for j in range(3):
+            support = _write_column(
+                candidates,
+                i,
+                slot,
+                support,
+                vertices[j],
+                rows[vertices[j]],
+                beta[j] * direction,
+                beta[j] * first_direction,
+                beta[j] * second_direction,
+                load,
+            )
+            rounding = wp.max(rounding, _offset_size(start, steps, vertices[j], anchor))
+            slot += 1
+    else:
+        support = _write_column(
+            candidates, i, slot, support, anchor, rows[anchor], direction, first_direction, second_direction, load
+        )
+        slot += 1
+    for z in range(_TARGETS):
+        if z < target_count:
+            particle = targets[z]
+            support = _write_column(
+                candidates,
+                i,
+                slot,
+                support,
+                particle,
+                rows[particle],
+                sign * _target_column(surface, ids, gammas, c, directions, m, particle),
+                _target_column(surface, ids, gammas, first, directions, m, particle),
+                _target_column(surface, ids, gammas, second, directions, m, particle),
+                load,
+            )
+            rounding = wp.max(rounding, _offset_size(start, steps, particle, anchor))
+            slot += 1
+    candidates.support_counts[i] = support
+    candidates.force_counts[i] = 3 * slot
+    candidates.energy[i, 0] = energy
+    candidates.energy_magnitude[i, 0] = wp.abs(energy)
+    candidates.weights[i, 0] = coefficient
+    candidates.weights[i, 1] = first_weight
+    candidates.weights[i, 2] = second_weight
+    candidates.rounding[i] = rounding + eps
+
+
 @wp.kernel
 def _respond(
     tables: Any,
@@ -453,8 +945,15 @@ def _respond(
     eps: Any,
     stiffness: Any,
     smoothing: Any,
+    kappa: Any,
+    window: Any,
+    taper: Any,
     candidates: Any,
     flags: wp.array[int],
+    terms: wp.array[int],
+    stats: wp.array[int],
+    dropped: wp.array[Any],
+    excess: wp.array[int],
 ):
     i = wp.tid()
     if i >= candidates.count[0] or flags[0] != 0:
@@ -474,6 +973,7 @@ def _respond(
     candidates.weights[i, 1] = zero
     candidates.weights[i, 2] = zero
     candidates.rounding[i] = zero
+    terms[i] = 0
     vertices = wp.vec3i(0, 0, 0)
     anchor = int(0)
     weight = type(eps)(0.0)
@@ -495,6 +995,44 @@ def _respond(
     if status != STATUS_VALID:
         wp.atomic_max(flags, 0, _FLAG_NONFINITE)
         return
+    distance = wp.abs(d)
+    count, kept, ids, lengths = _window(
+        p, start, steps, anchor, surface, pairs, begin, end, triangle, distance, window * kappa
+    )
+    terms[i] = count
+    if kept > 1 and distance > zero:
+        _respond_softmin(
+            tables,
+            surface,
+            start,
+            steps,
+            rows,
+            candidates,
+            i,
+            s < triangle_samples,
+            tables.bary[s % 3],
+            vertices,
+            anchor,
+            weight,
+            p,
+            d,
+            triangle,
+            count,
+            kept,
+            ids,
+            lengths,
+            eps,
+            stiffness,
+            smoothing,
+            kappa,
+            taper,
+            flags,
+            stats,
+            dropped,
+            excess,
+        )
+        return
+    # One window term (or d_min = 0, where the taper gives D = d_min and J = J_min): the nearest-triangle response.
     response, energy, load, coefficient = tet_pair_response(d, weight, eps, stiffness, smoothing)
     if response != STATUS_VALID:
         wp.atomic_max(flags, 0, _FLAG_NONFINITE)
@@ -524,6 +1062,21 @@ def _respond(
     candidates.weights[i, 0] = coefficient
     # The gap reads anchor-relative offsets of at most this size, and the thickness.
     candidates.rounding[i] = rounding + eps
+    if load > zero or coefficient > zero:
+        wp.atomic_max(stats, _STAT_TERMS, count)
+
+
+@wp.kernel
+def _begin_response(excess: wp.array[int]):
+    excess[2] = 0
+
+
+@wp.kernel
+def _finish_response(excess: wp.array[int], overflow: wp.array[int]):
+    # Contacts beyond the slots, pairs beyond the pair buffer (both from the refresh) and contacts beyond the
+    # support width (this evaluation).
+    total = wp.int64(excess[0]) + wp.int64(excess[1]) + wp.int64(excess[2])
+    overflow[0] = int(wp.min(total, wp.int64(2147483647)))
 
 
 def _number(value, name, numpy_dtype, *, allow_zero=False):
@@ -597,7 +1150,7 @@ class _TetContact:
             2**30 - 1,
         )
         support_capacity = _integer(
-            config.get("support_capacity", SUPPORT_COMPONENTS * capacity), "support_capacity", 2**31 - 1
+            config.get("support_capacity", SUPPORT_WIDTH * capacity), "support_capacity", 2**31 - 1
         )
         self.pair_capacity = TRIANGLES_PER_CANDIDATE * capacity
         if self.pair_capacity >= 2**31:
@@ -642,19 +1195,25 @@ class _TetContact:
         self.group_offsets = wp.zeros(self.sample_count + 1, dtype=int, device=self.device)
         self.pairs = wp.zeros(max(1, self.pair_capacity), dtype=int, device=self.device)
         self.contacts = wp.zeros(max(1, capacity), dtype=wp.vec4i, device=self.device)
-        # Excess of the last refresh: contacts beyond the slots, pairs beyond the pair buffer (read on failure only).
-        self.excess = wp.zeros(2, dtype=int, device=self.device)
+        # Excess of the last refresh (contacts beyond the slots, pairs beyond the pair buffer) and of the last
+        # evaluation (contacts beyond the support width); read on failure only.
+        self.excess = wp.zeros(3, dtype=int, device=self.device)
+        # Soft-minimum window size of each frozen contact at the last evaluation, and the cumulative window
+        # statistics of loaded contacts (``window_statistics``); read on request only.
+        self.window_terms = wp.zeros(max(1, capacity), dtype=int, device=self.device)
+        self.window_stats = wp.zeros(4, dtype=int, device=self.device)
+        self.window_dropped = wp.zeros(1, dtype=self.dtype, device=self.device)
         self.pool = _ContactPool(
             solver._layout.scalar_dof_count,
             3 * self.model.particle_count,
             capacity,
             support_capacity,
-            SUPPORT_COMPONENTS,
+            SUPPORT_WIDTH,
             max(1, self.sample_count * self.tet_count),
             self.dtype,
             self.device,
             use_cuda_graph=use_cuda_graph,
-            force_terms=SUPPORT_COMPONENTS,
+            force_terms=SUPPORT_WIDTH,
         )
         self.flags = wp.zeros(1, dtype=int, device=self.device)
         self.query_flags = wp.zeros(1, dtype=int, device=self.device)
@@ -682,7 +1241,13 @@ class _TetContact:
             "vertex_fraction": VERTEX_FRACTION,
             "direction_weight": DIRECTION_WEIGHT,
             "sign": "winding_number",
-            "distance": "nearest frozen candidate triangle",
+            "distance": "soft minimum over the frozen candidate triangles",
+            "distance_smoothing": DISTANCE_SMOOTHING,
+            "distance_window": DISTANCE_WINDOW,
+            "distance_terms": DISTANCE_TERMS,
+            "distance_taper": DISTANCE_TAPER,
+            "curvature": "soft-minimum covariance outside the target, two largest directions",
+            "support_width": SUPPORT_WIDTH,
             "query": "triangle box grown by thickness + normal_smoothing + candidate_padding",
             "pairs": "different tets; pairs of two fully fixed tets skipped",
             "coverage": "newton-frozen-start-and-current-DCD",
@@ -829,7 +1394,7 @@ class _TetContact:
 
     def overflow_message(self, dropped):
         """Name the full buffers of an incomplete evaluation (one read, failure path only)."""
-        slots, pairs = (int(v) for v in self.excess.numpy())
+        slots, pairs, support = (int(v) for v in self.excess.numpy())
         parts = []
         if slots:
             # Samples whose pairs overflow the pair buffer emit no contact: then the slot excess is a lower bound.
@@ -840,9 +1405,29 @@ class _TetContact:
                 f"{pairs} sample-triangle pair(s) beyond the pair buffer {self.pair_capacity} "
                 f"({TRIANGLES_PER_CANDIDATE} x candidate_capacity)"
             )
+        if support:
+            parts.append(
+                f"{support} loaded contact(s) beyond the support width {SUPPORT_WIDTH}: more than {TARGET_VERTICES} "
+                f"distinct target vertices in the soft-minimum window"
+            )
         if dropped:
             parts.append(f"{dropped} contact(s) dropped beyond support_capacity {self.pool.capacity}")
         return "Incomplete tet contact evaluation: " + "; ".join(parts)
+
+    def window_statistics(self):
+        """Cumulative soft-minimum window statistics of loaded contacts over every evaluation since construction
+        (line-search trials included; one read): the largest window (triangles within ``DISTANCE_WINDOW`` kappa,
+        before truncation), windows truncated to ``DISTANCE_TERMS``, windows whose curvature dropped directions
+        beyond the two kept (more than ``CURVATURE_DROP_FRACTION`` of the covariance trace), the largest dropped
+        fraction of a window with more than three terms, and contacts beyond the support width."""
+        terms, truncated, dropped, support = (int(v) for v in self.window_stats.numpy())
+        return {
+            "max_terms": terms,
+            "truncated": truncated,
+            "curvature_dropped": dropped,
+            "curvature_dropped_fraction": float(self.window_dropped.numpy()[0]),
+            "support": support,
+        }
 
     def evaluate(self, steps, dt):
         """Write every frozen candidate's local response into the pool; ``dt`` is unused (no friction)."""
@@ -855,6 +1440,10 @@ class _TetContact:
             self.pairs,
             self.flags,
             self.query_flags,
+            self.excess,
+            self.window_terms,
+            self.window_stats,
+            self.window_dropped,
             *self.pool.buffers(),
         )
         count, capacity = self._candidate_count, self.pool.candidate_capacity
@@ -866,6 +1455,7 @@ class _TetContact:
 
     def _evaluate(self, steps, span):
         wp.copy(self.flags, self.query_flags)
+        wp.launch(_begin_response, 1, [self.excess], device=self.device)
         if span:
             wp.launch(
                 _respond,
@@ -882,11 +1472,19 @@ class _TetContact:
                     self.dtype(self.thickness),
                     self.dtype(self.stiffness),
                     self.dtype(self.smoothing),
+                    self.dtype(DISTANCE_SMOOTHING),
+                    self.dtype(DISTANCE_WINDOW),
+                    self.dtype(DISTANCE_TAPER * DISTANCE_SMOOTHING),
                     self.pool.candidates,
                     self.flags,
+                    self.window_terms,
+                    self.window_stats,
+                    self.window_dropped,
+                    self.excess,
                 ],
                 device=self.device,
             )
+        wp.launch(_finish_response, 1, [self.excess, self.pool.candidates.overflow], device=self.device)
 
     def assemble(self, assembly):
         if self._last_assembly == assembly.generation:

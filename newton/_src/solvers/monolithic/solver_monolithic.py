@@ -156,14 +156,22 @@ class SolverMonolithic(SolverBase):
     (penalty smoothing width, default the solver's ``normal_smoothing``) and
     bounded ``candidate_capacity`` (sample/target-tet contacts, default
     min(2^20, max(64, 2 x samples)); at most samples x (tets - 1) can occur)
-    and ``support_capacity`` (default 18 x candidate_capacity). The
+    and ``support_capacity`` (default 30 x candidate_capacity). The
     sample-triangle pair buffer of the candidate query is fixed at 16 x
     ``candidate_capacity`` (not a key): raise ``candidate_capacity`` to
     enlarge it, as a capacity at the structural maximum of contacts can still
     overflow it when samples see many triangles. Samples are
     the P1Q3 points of every boundary triangle and every boundary vertex; the
     sign of the sample distance comes from the target's generalized winding
-    number. Detection is discrete at each
+    number. The distance is a soft minimum over the candidate triangles,
+    d_min - kappa log sum_t exp(-(d_t - d_min) / kappa) with kappa = 1e-6 m
+    (a fixed constant), over the triangles within 40 kappa of the nearest
+    and at most 6 of them, tapered to d_min as d_min goes to 0: it is never
+    larger than the nearest distance and at most kappa log 6 (about 1.8 um)
+    smaller, and it equals it when one triangle is that near. It keeps the
+    gradient continuous where the nearest triangle changes (a sample above
+    a concave crease). A loaded contact touching more than 7 target vertices
+    fails the step as ``CONTACT_OVERFLOW``. Detection is discrete at each
     Newton refresh: fast crossings are not prevented and deep penetration can be
     pushed out on the wrong side. Bodies must start without intersection: the
     check at construction, ``create_state`` and ``reset_state`` (host FP64, zero

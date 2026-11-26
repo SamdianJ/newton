@@ -37,6 +37,12 @@ s (x - c) / |x - c| (the unit pseudo-normal when x lies on the surface); the 18 
 components are (beta_i n, -gamma_j n). The tangent is the non-negative Gauss-Newton term
 w phi'' J J^T.
 
+Soft minimum (P9e PR3s): ``soft_min`` and ``soft_min_response`` give the solver's contact distance
+D = d_min - tau(d_min) kappa log sum_t exp(-(d_t - d_min) / kappa) over the candidate triangles
+within a window of the nearest, its Jacobian sum_t c_t dd_t/dx, the energy and the positive
+semidefinite curvature (tau load / kappa) Cov_p(dd_t/dx) the solver keeps outside the target; the
+constants are arguments (the oracle does not import the solver).
+
 Initial intersections: strict triangle-triangle intersection between different bodies
 (FP64 edge-plane crossing points, not exact predicates) or a sample inside another body by
 the winding number (w > 0.5). A sample exactly on the plane of its nearest feature
@@ -457,6 +463,124 @@ def pair_response(beta, gamma, n, d, weight, eps, stiffness, smoothing):
     coefficients = np.concatenate([np.asarray(beta, dtype=float), -np.asarray(gamma, dtype=float)])
     jacobian = coefficients[:, None] * np.asarray(n, dtype=float)[None, :]
     return weight * phi[0], -weight * load[0] * jacobian, weight * curvature[0], jacobian
+
+
+def soft_min(point, x, triangles, *, kappa, window, terms, taper):
+    """Soft-minimum distance (P9e PR3s) from ``point`` to the candidate ``triangles`` (rows of particle indices
+    into ``x``, given in triangle order), FP64:
+
+        D = d_min - tau(d_min) kappa L,   L = log sum_t exp(-(d_t - d_min) / kappa),
+
+    over the rows with d_t - d_min < window kappa (at most ``terms``, the smallest by (d_t, row); rows with an
+    exactly zero normal are skipped), tau the quintic smootherstep r^3 (10 - 15 r + 6 r^2) of r = d_min / (taper
+    kappa), 1 for r >= 1. dD/dx = sum_t c_t dd_t/dx with c_t = tau p_t + [t nearest] (1 - tau - tau' kappa L), p the
+    softmax weights. Returns a dict: d_min, D, nearest (row), rows (the window, in row order), count (window size
+    before truncation), distance, closest, gamma, region, e (unit (x - c_t) / d_t; the face normal at d_t = 0),
+    p, c, tau, slope (dtau/dd_min), L.
+    """
+    p = np.asarray(point, dtype=float)
+    x = np.asarray(x, dtype=float)
+    tri = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    a, b, c = x[tri[:, 0]], x[tri[:, 1]], x[tri[:, 2]]
+    valid = np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0
+    if not valid.any():
+        raise ValueError("soft_min needs a candidate triangle with a nonzero normal")
+    rows = np.flatnonzero(valid)
+    closest, gamma, region = closest_point(np.broadcast_to(p, (len(rows), 3)), a[rows], b[rows], c[rows])
+    distance = np.linalg.norm(p - closest, axis=1)
+    d_min = distance.min()
+    nearest = int(rows[np.flatnonzero(distance == d_min)[0]])
+    inside = np.flatnonzero(distance - d_min < window * kappa)
+    keep = np.sort(sorted(inside, key=lambda k: (distance[k], rows[k]))[:terms])
+    x_t = np.exp(-(distance[keep] - d_min) / kappa)
+    total = x_t.sum()
+    weights = x_t / total
+    logarithm = np.log(total)
+    r = d_min / (taper * kappa)
+    tau, slope = 1.0, 0.0
+    if r < 1.0:
+        tau = r**3 * (10.0 - 15.0 * r + 6.0 * r * r)
+        slope = 30.0 * r * r * (1.0 - r) ** 2 / (taper * kappa)
+    coefficients = tau * weights
+    coefficients[rows[keep] == nearest] += 1.0 - tau - slope * kappa * logarithm
+    normal = face_normal(x, tri[rows[keep]])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        e = (p - closest[keep]) / distance[keep, None]
+    e = np.where((distance[keep] > 0)[:, None], e, normal)
+    return {
+        "d_min": d_min,
+        "D": d_min - tau * kappa * logarithm,
+        "nearest": nearest,
+        "rows": rows[keep],
+        "count": len(inside),
+        "distance": distance[keep],
+        "closest": closest[keep],
+        "gamma": gamma[keep],
+        "region": region[keep],
+        "e": e,
+        "p": weights,
+        "c": coefficients,
+        "tau": tau,
+        "slope": slope,
+        "L": logarithm,
+    }
+
+
+def soft_min_response(
+    particles, beta, x, triangles, sign, weight, eps, stiffness, smoothing, *, kappa, window, terms, taper
+):
+    """Response of one contact on the soft-minimum distance: the sample point sum_j beta_j x[particles_j] (one
+    particle with beta (1,) for a vertex sample), signed distance d = sign D (``soft_min``), E = w phi(d - eps).
+
+    Returns a dict: ``soft_min``'s fields, d, energy, load (w k P P', the force is load J), coefficient (w phi''),
+    support (particles: the ``own`` sample particles, then the target particles in order of first appearance in
+    the window),
+    jacobian (len(support), 3) of d, gradient (dE/dx = -load J), term_jacobians (m, len(support), 3) of the d_t
+    (unsigned), and curvature (3 n, 3 n): the positive semidefinite part of w phi' sign Hess(D) kept by the solver,
+    (tau load / kappa) Cov_p(dd_t/dx) for sign > 0, zero for sign < 0 (each d_t's own Hessian is dropped).
+    """
+    x = np.asarray(x, dtype=float)
+    particles = [int(v) for v in np.atleast_1d(particles)]
+    beta = np.atleast_1d(np.asarray(beta, dtype=float))
+    point = np.einsum("j,jk->k", beta, x[particles])
+    tri = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    result = soft_min(point, x, tri, kappa=kappa, window=window, terms=terms, taper=taper)
+    support = list(particles)
+    for row in result["rows"]:
+        for v in tri[row]:
+            if int(v) not in support:
+                support.append(int(v))
+    index = {v: k for k, v in enumerate(support)}
+    m = len(result["rows"])
+    term_jacobians = np.zeros((m, len(support), 3))
+    for k, row in enumerate(result["rows"]):
+        e = result["e"][k]
+        for j, v in enumerate(particles):
+            term_jacobians[k, index[v]] += beta[j] * e
+        for j, v in enumerate(tri[row]):
+            term_jacobians[k, index[int(v)]] -= result["gamma"][k, j] * e
+    jacobian = sign * np.einsum("t,tvk->vk", result["c"], term_jacobians)
+    d = sign * result["D"]
+    phi, load, curvature = penalty(np.atleast_1d(d - eps), stiffness, smoothing)
+    load = weight * load[0]
+    flat = term_jacobians.reshape(m, -1)
+    mean = result["p"] @ flat
+    centred = flat - mean
+    covariance = np.einsum("t,ti,tj->ij", result["p"], centred, centred)
+    scale = result["tau"] * load / kappa if sign > 0 else 0.0
+    return {
+        **result,
+        "d": d,
+        "own": len(particles),
+        "energy": weight * phi[0],
+        "load": load,
+        "coefficient": weight * curvature[0],
+        "support": support,
+        "jacobian": jacobian,
+        "gradient": -load * jacobian,
+        "term_jacobians": term_jacobians,
+        "curvature": scale * covariance,
+    }
 
 
 def _crosses(p, q, a, b, c):
