@@ -23,6 +23,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -38,6 +39,8 @@ from newton._src.solvers.monolithic.tet_contact import (
     SUPPORT_WIDTH,
     TARGET_VERTICES,
     VERTEX_FRACTION,
+    _term_point,
+    _window,
     sample_weights,
 )
 from newton._src.solvers.monolithic.tet_contact_geometry import P1Q3, TetIntersectionError
@@ -274,12 +277,13 @@ def slot_sample(contact, s):
 
 def contact_references(contact, bodies, ranges, x):
     """FP64 oracle response (``tet_contact_oracle.soft_min_response``) of every frozen contact at positions x, on
-    its frozen triangle list, the sign from the target body's winding number."""
+    its frozen triangle list, the sign from the target body's winding number, over the solver's dynamic particles."""
     count = contact._candidate_count
     entries = contact.contacts.numpy()[:count]
     pairs = contact.pairs.numpy()
     x = np.asarray(x, dtype=np.float64)
     targets = [oracle.Body(x[a:b], tets) for (a, b), (_vertices, tets) in zip(ranges, bodies, strict=True)]
+    dynamic = np.flatnonzero(contact.rows.numpy() >= 0)
     references = []
     for s, target, begin, end in entries:
         particles, beta, weight = slot_sample(contact, s)
@@ -298,6 +302,7 @@ def contact_references(contact, bodies, ranges, x):
                 contact.thickness,
                 contact.stiffness,
                 contact.smoothing,
+                dynamic=dynamic,
                 **SOFTMIN,
             )
         )
@@ -556,7 +561,7 @@ def test_capacity_overflow_rolls_back(test, device):
                 np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
 
 
-def test_far_coordinates_fail_as_nonfinite(test, device):
+def test_far_coordinates_fail_and_roll_back(test, device):
     """A body moved 1e7 m away along x puts its coordinates beyond 2^29 grid cells (its y and z extents keep the
     grid width at about 6.1 mm); the query flags it (3) in FP64 and FP32. In FP64 the step then fails as NONFINITE
     ("Invalid tet contact geometry: [3]") and rolls back. In FP32 the 1 m spacing of floats at 1e7 m collapses the
@@ -1536,6 +1541,59 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
                 test.assertGreater(int(terms[0]), int(terms[-1]))
 
 
+@wp.kernel
+def _window_probe(
+    surface: Any,
+    start: wp.array[Any],
+    steps: wp.array[Any],
+    pairs: wp.array[int],
+    begin: int,
+    end: int,
+    anchor: int,
+    nearest: int,
+    reach: Any,
+    kept: wp.array[int],
+    counts: wp.array[int],
+):
+    # A vertex sample: the anchor-relative sample point is zero.
+    p = start[anchor] - start[anchor]
+    q, _bary, _region = _term_point(p, start, steps, anchor, surface, nearest)
+    count, size, ids, _lengths = _window(
+        p, start, steps, anchor, surface, pairs, begin, end, nearest, wp.length(p - q), reach
+    )
+    counts[0] = count
+    counts[1] = size
+    for k in range(DISTANCE_TERMS):
+        kept[k] = ids[k]
+
+
+def window_of(contact, state, begin, end, particle, nearest):
+    """``_window`` of the vertex sample of ``particle`` over ``pairs[begin:end]`` at the refresh state, with
+    ``nearest`` given as its nearest triangle: (kept triangles, (window size, kept count))."""
+    kept = wp.zeros(DISTANCE_TERMS, dtype=int, device=contact.device)
+    counts = wp.zeros(2, dtype=int, device=contact.device)
+    wp.launch(
+        _window_probe,
+        1,
+        [
+            contact.surface,
+            contact.start,
+            wp.zeros_like(state.particle_q),
+            contact.pairs,
+            begin,
+            end,
+            int(particle),
+            int(nearest),
+            contact.dtype(DISTANCE_WINDOW * DISTANCE_SMOOTHING),
+            kept,
+            counts,
+        ],
+        device=contact.device,
+    )
+    size = int(counts.numpy()[1])
+    return [int(t) for t in kept.numpy()[:size]], (int(counts.numpy()[0]), size)
+
+
 def bipyramid(radius=5.0e-3, height=2.0e-3, ring=8):
     """An octagonal bipyramid: its top vertex has ``ring`` boundary triangles (more than a full ring of
     ``DISTANCE_TERMS``)."""
@@ -1556,7 +1614,9 @@ def test_support_width_and_truncation(test, device):
     is truncated to ``DISTANCE_TERMS`` (counted, plan K18), whose triangles touch more than ``TARGET_VERTICES``
     target particles. Loaded (gap < eps), the evaluation reports CONTACT_OVERFLOW naming the support width and the
     step rolls back (plan K20); unloaded (beyond the penalty band but within the candidate reach) the contact is
-    inert and nothing overflows."""
+    inert and nothing overflows. The truncated window always keeps the nearest triangle: ``_window`` is given each of
+    the eight tied triangles in turn as the nearest (rounding of the square root can make a triangle with a larger
+    squared distance compare equal to the nearest), and the kept six always contain it."""
     lower = bipyramid()
     top = lower[0][0]
     for precision in PRECISIONS:
@@ -1568,9 +1628,20 @@ def test_support_width_and_truncation(test, device):
                 tets = np.array([[0, 1, 2, 3]], dtype=np.int64)
                 if np.dot(upper[1] - upper[0], np.cross(upper[2] - upper[0], upper[3] - upper[0])) < 0:
                     tets = np.array([[0, 1, 3, 2]], dtype=np.int64)
-                solver, state, _ranges = contact_solver(device, [lower, (upper, tets)], precision=precision)
+                solver, state, ranges = contact_solver(device, [lower, (upper, tets)], precision=precision)
                 contact = evaluate_at(solver, state)
                 statistics = contact.window_statistics()
+                # The apex vertex sample's contact with the bipyramid: every tied triangle as the given nearest.
+                tables = contact.host_tables
+                sample = 3 * contact.triangle_count + int(np.flatnonzero(tables.vertex_particle == ranges[1][0])[0])
+                entries = contact.contacts.numpy()[: contact._candidate_count]
+                _s, _t, begin, end = entries[(entries[:, 0] == sample) & (entries[:, 1] == 0)][0]
+                tied = [int(t) for t in contact.pairs.numpy()[begin:end] if 0 in tables.triangles[t]]
+                test.assertEqual(len(tied), 8)
+                for nearest in tied:
+                    kept, counts = window_of(contact, state, int(begin), int(end), ranges[1][0], nearest)
+                    test.assertEqual(counts, (8, DISTANCE_TERMS))
+                    test.assertIn(nearest, kept, f"nearest triangle {nearest} dropped from the window {kept}")
                 overflow, dropped, flags = (int(v) for v in contact.pool.status.numpy())
                 test.assertEqual((dropped, flags), (0, 0))
                 test.assertEqual(int(contact.window_terms.numpy()[: contact._candidate_count].max()), 8)
@@ -1595,6 +1666,268 @@ def test_support_width_and_truncation(test, device):
                     np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 
 
+def flat_target(origin=(0.0, 0.0, 0.0)):
+    """A 10 x 10 x 5 mm plate (2 x 2 x 1 Kuhn cells): its top face is flat, with interior edges shared by coplanar
+    triangles and one interior vertex. Returns (vertices, tets, interior top edges, top-face valence per vertex)."""
+    vertices, tets = grid_body((2, 2, 1), 5.0e-3, origin=origin)
+    top = vertices[:, 2].max()
+    faces = tets[:, [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]].reshape(-1, 3)
+    _, inverse, counts = np.unique(np.sort(faces, axis=1), axis=0, return_inverse=True, return_counts=True)
+    boundary = faces[counts[inverse.ravel()] == 1]
+    faces = boundary[np.all(vertices[boundary][:, :, 2] == top, axis=1)]
+    shared = {}
+    for face in faces:
+        for i in range(3):
+            edge = tuple(sorted((int(face[i]), int(face[(i + 1) % 3]))))
+            shared[edge] = shared.get(edge, 0) + 1
+    edges = sorted(edge for edge, n in shared.items() if n == 2)
+    return vertices, tets, edges, np.bincount(faces.ravel(), minlength=len(vertices))
+
+
+def probe_tet(apex):
+    """A single tet pointing down: its lowest vertex (the first particle) at ``apex``, the rest 5 mm higher."""
+    ring = [np.array([3.0e-3 * np.cos(a), 3.0e-3 * np.sin(a), 5.0e-3]) for a in (0.3, 2.4, 4.5)]
+    vertices = np.array([apex, *[apex + corner for corner in ring]])
+    tets = np.array([[0, 1, 2, 3]], dtype=np.int64)
+    if np.dot(vertices[1] - vertices[0], np.cross(vertices[2] - vertices[0], vertices[3] - vertices[0])) < 0:
+        tets = np.array([[0, 1, 3, 2]], dtype=np.int64)
+    return vertices, tets
+
+
+def plate_tet(point, height):
+    """A single tet with a horizontal bottom triangle at ``height`` whose P1Q3 point (2/3, 1/6, 1/6) is ``point``."""
+    u1, u2 = np.array([np.cos(0.4), np.sin(0.4)]), np.array([np.cos(2.3), np.sin(2.3)])
+    corners = [point - 0.5e-3 * (u1 + u2), point + 2.0e-3 * u1, point + 2.0e-3 * u2]
+    vertices = np.array([*[[*c, height] for c in corners], [*point, height + 5.0e-3]])
+    tets = np.array([[0, 1, 2, 3]], dtype=np.int64)
+    if np.dot(vertices[1] - vertices[0], np.cross(vertices[2] - vertices[0], vertices[3] - vertices[0])) < 0:
+        tets = np.array([[0, 1, 3, 2]], dtype=np.int64)
+    return vertices, tets
+
+
+def sweep_ratio(device, precision, target, probe, sample_point, direction, offsets):
+    """|F_t| / F_n of the contact of the probe body's sample at ``sample_point`` on the flat target (normal +z), the
+    probe moved rigidly by each of ``offsets`` along ``direction`` (candidates frozen at the start), with its window
+    sizes. F is the force on the sample's own particles, load sum_t c_t e_t."""
+    solver, state, ranges = contact_solver(device, [target, probe], precision=precision)
+    contact = solver._tet_contact
+    contact.begin_step(state)
+    tables = contact.host_tables
+    triangles = contact.triangle_count
+    x = state.particle_q.numpy().astype(np.float64)
+    points = np.r_[np.einsum("qi,tij->tqj", P1Q3, x[tables.triangles]).reshape(-1, 3), x[tables.vertex_particle]]
+    probe_sample = (
+        np.r_[np.repeat(tables.triangle_tet, 3), tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]] == 1
+    )
+    sample = int(np.argmin(np.where(probe_sample, np.linalg.norm(points - sample_point, axis=1), np.inf)))
+    entries = contact.contacts.numpy()[: contact._candidate_count]
+    slot = int(np.flatnonzero((entries[:, 0] == sample) & (entries[:, 1] == 0))[0])
+    own = 3 if sample < 3 * triangles else 1
+    steps = np.zeros_like(x)
+    ratios, terms = [], []
+    for offset in offsets:
+        steps[ranges[1][0] : ranges[1][1], :2] = offset * np.asarray(direction)
+        contact.evaluate(wp.array(steps, dtype=state.particle_q.dtype, device=device), DT)
+        force = contact.pool.candidates.forces.numpy()[slot, : 3 * own].astype(np.float64).reshape(own, 3).sum(axis=0)
+        ratios.append(np.hypot(force[0], force[1]) / force[2])
+        terms.append(int(contact.window_terms.numpy()[slot]))
+    return np.asarray(ratios), np.asarray(terms)
+
+
+def edge_bound(h):
+    """B(h) = max over l of (l / h) / (1 + exp(Delta / kappa)), Delta = sqrt(h^2 + l^2) - h (fine grid)."""
+    width = np.sqrt(2.0 * h * DISTANCE_SMOOTHING)
+    l = np.linspace(width * 1e-6, 12.0 * width, 200001)
+    return float(np.max((l / h) / (1.0 + np.exp((np.hypot(h, l) - h) / DISTANCE_SMOOTHING))))
+
+
+def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
+    """Plan PR3s review round 1, MAJOR 1 (measurement): on a flat target the soft minimum also takes the coplanar
+    neighbour of the nearest triangle into the window, and the force tilts away from the shared edge.
+
+    Bound. A sample at height h over triangle a, at lateral distance l from its edge with b: d_a = h (face region,
+    direction n), d_b = sqrt(h^2 + l^2) (the edge), direction e_b tilted from n by theta, tan(theta) = l / h. The
+    softmax weights are p_a : p_b = 1 : x, x = exp(-Delta / kappa), Delta = d_b - h ~ l^2 / (2 h). The force is
+    load (p_a n + p_b e_b), so |F_t| / F_n = p_b sin(theta) / (p_a + p_b cos(theta)) <= x tan(theta) / (1 + x) =
+    (l / h) / (1 + exp(Delta / kappa)). With u = l^2 / (2 h kappa) this is sqrt(2 kappa / h) sqrt(u) / (1 + e^u),
+    largest at u = 0.738: B(h) ~ 0.278 sqrt(2 kappa / h) (3.9 % at h = 0.1 mm, 2.5 % at 0.25 mm, 2.0 % at 0.4 mm);
+    the test computes B(h) exactly over l. Near a vertex every other window triangle t adds at most
+    x_t tan(theta_t) / (1 + x_t) <= B(h) (the same steps with the other terms dropped from the denominator), so
+    |F_t| / F_n <= (m - 1) B(h) for m window terms.
+
+    Measured: a vertex sample and a P1Q3 sample swept across an interior top edge of a plate at h = 0.1, 0.25 and
+    0.4 mm (241 points over +-3 sqrt(2 h kappa)), FP64 and FP32: the largest ratio lies within 2 % below B(h) (the
+    sweep's resolution) and not above it. A vertex sample swept through the plate's valence-6 vertex along two
+    directions stays below 5 B(h). The measured ratios are written to stderr."""
+    vertices, tets, edges, valence = flat_target()
+    top = vertices[:, 2].max()
+    a, b = (vertices[i, :2] for i in edges[0])
+    middle = 0.5 * (a + b)
+    along = (b - a) / np.linalg.norm(b - a)
+    across = np.array([-along[1], along[0]])
+    centre = int(np.flatnonzero(valence == 6)[0])
+    lines = []
+    for precision in PRECISIONS:
+        for h in (1.0e-4, 2.5e-4, 4.0e-4):
+            bound = edge_bound(h)
+            width = np.sqrt(2.0 * h * DISTANCE_SMOOTHING)
+            sample = np.array([*middle, top + h])
+            for kind, probe in (("vertex", probe_tet(sample)), ("P1Q3", plate_tet(middle, top + h))):
+                with test.subTest(precision=precision, h=h, sample=kind, near="edge"):
+                    ratios, terms = sweep_ratio(
+                        device, precision, (vertices, tets), probe, sample, across, np.linspace(-3, 3, 241) * width
+                    )
+                    test.assertTrue((terms == 2).all())
+                    lines.append(f"{precision} h={h:g} {kind} edge: max {ratios.max():.6f}, B {bound:.6f}")
+                    test.assertLessEqual(ratios.max(), bound * (1.0 + 1e-4))
+                    test.assertGreaterEqual(ratios.max(), 0.98 * bound)
+            apex = np.array([*vertices[centre, :2], top + h])
+            for angle in (0.0, 2.356):
+                with test.subTest(precision=precision, h=h, near="vertex", angle=angle):
+                    direction = np.array([np.cos(angle), np.sin(angle)])
+                    ratios, terms = sweep_ratio(
+                        device,
+                        precision,
+                        (vertices, tets),
+                        probe_tet(apex),
+                        apex,
+                        direction,
+                        np.linspace(-3, 3, 121) * width,
+                    )
+                    test.assertEqual(int(terms.max()), 6)
+                    lines.append(
+                        f"{precision} h={h:g} vertex {angle}: max {ratios.max():.6f} = {ratios.max() / bound:.3f} B"
+                    )
+                    test.assertLessEqual(ratios.max(), (terms.max() - 1) * bound)
+    print("tet contact coplanar tilt (" + str(device) + "):\n  " + "\n  ".join(lines), file=sys.stderr)
+
+
+def funnel(radius=3.0e-3, depth=1.5e-4, height=3.0e-3, ring=6):
+    """A body whose top is a shallow concave hexagonal funnel around its top vertex (valence 6, depth / radius =
+    0.05), closed by a cone below."""
+    angles = 2.0 * np.pi * np.arange(ring) / ring
+    vertices = np.array(
+        [[0.0, 0.0, -depth], *[[radius * np.cos(a), radius * np.sin(a), 0.0] for a in angles], [0.0, 0.0, -height]]
+    )
+    tets = np.array([[0, 1 + i, 1 + (i + 1) % ring, ring + 1] for i in range(ring)], dtype=np.int64)
+    for tet in tets:
+        q = vertices[tet]
+        if np.dot(q[1] - q[0], np.cross(q[2] - q[0], q[3] - q[0])) < 0:
+            tet[2], tet[3] = tet[3], tet[2]
+    return vertices, tets
+
+
+def test_truncated_curvature_matches_reference(test, device):
+    """Plan PR3s review round 1, MAJOR 2: a tet vertex 0.3 mm above the bottom of a concave hexagonal funnel, 10.8
+    kappa off its axis, has six window terms at different distances whose directions and target barycentrics differ:
+    the soft minimum's covariance has rank >= 3 on the dynamic coordinates. The solver's curvature factors 1 and 2
+    equal the oracle's truncation (``numpy.linalg.eigh``, the two largest directions) and differ from the full
+    covariance by the dropped part; the window statistics count the drop and report the oracle's dropped share of
+    the trace and dropped stiffness relative to the Gauss-Newton term. FP64 and FP32 (looser by the FP32
+    rounding of the directions)."""
+    kappa = DISTANCE_SMOOTHING
+    lower = funnel()
+    apex = np.array([10.0 * kappa, 4.0 * kappa, lower[0][0, 2] + 3.0e-4])
+    bodies = [lower, probe_tet(apex)]
+    for precision, tolerance in (("fp64", 1e-12), ("fp32", 1e-4)):
+        with test.subTest(precision=precision):
+            solver, state, ranges = contact_solver(device, bodies, precision=precision)
+            contact = evaluate_at(solver, state)
+            count = contact._candidate_count
+            terms = contact.window_terms.numpy()[:count]
+            i = int(np.argmax(terms))
+            test.assertEqual(int(terms[i]), DISTANCE_TERMS)
+            test.assertEqual(int((terms > 3).sum()), 1)
+            x = state.particle_q.numpy().astype(np.float64)
+            r = contact_references(contact, bodies, ranges, x)[i]
+            test.assertGreater(r["d"], 0.0)
+            test.assertEqual(len(set(np.round(r["distance"] / kappa, 3))), DISTANCE_TERMS)
+            rows = np.asarray(solver._actors.maps["particle_to_global"])
+            dynamic = [3 * k + a for k, v in enumerate(r["support"]) if rows[v] >= 0 for a in range(3)]
+            eigenvalues = np.sort(np.linalg.eigvalsh(r["curvature"][np.ix_(dynamic, dynamic)]))[::-1]
+            test.assertGreater(eigenvalues[2], 1e-4 * eigenvalues[0])
+            candidates = contact.pool.candidates
+            k = int(candidates.support_counts.numpy()[i])
+            columns = candidates.columns.numpy()[i, :k]
+            factors = candidates.factors.numpy()[i, :, :k].astype(np.float64)
+            weights = candidates.weights.numpy()[i].astype(np.float64)
+            index = {v: n for n, v in enumerate(r["support"])}
+            particle = {int(rows[v]): v for v in r["support"] if rows[v] >= 0}
+            dofs = [3 * index[particle[int(c) - int(c) % 3]] + int(c) % 3 for c in columns]
+            device_curvature = sum(weights[c] * np.outer(factors[c], factors[c]) for c in (1, 2))
+            truncated = r["curvature_top2"][np.ix_(dofs, dofs)]
+            full = r["curvature"][np.ix_(dofs, dofs)]
+            scale = np.abs(full).max()
+            np.testing.assert_allclose(device_curvature, truncated, rtol=0.0, atol=tolerance * scale)
+            test.assertGreater(np.abs(full - truncated).max(), 5.0 * tolerance * scale)
+            statistics = contact.window_statistics()
+            test.assertEqual(statistics["curvature_dropped"], 1)
+            test.assertAlmostEqual(
+                statistics["curvature_dropped_fraction"] / r["dropped_fraction"], 1.0, delta=1e3 * tolerance
+            )
+            test.assertAlmostEqual(
+                statistics["curvature_dropped_stiffness"] / r["dropped_stiffness"], 1.0, delta=1e3 * tolerance
+            )
+
+
+def test_zero_distance_with_tied_triangles(test, device):
+    """Plan PR3s review round 1, MINOR 1: a tet vertex moved exactly onto the interior vertex of a flat top face (d_min
+    = 0, the six triangles around the vertex all at distance 0) takes the nearest-triangle response: no curvature,
+    support on the nearest triangle only, force load n with load = w k eps and n the vertex's pseudo-normal +z. Just
+    above and just below (d = +-1e-9 m, inside the taper band with tau ~ 1e-14) the soft-minimum response agrees with
+    it to the load's change k w 1e-9 and the taper's slope term (relative tau' kappa log 6 ~ 5e-11). Positions are
+    exact binary fractions, so the anchor-relative distance is 0."""
+    vertices, tets, _edges, valence = flat_target(origin=(-5.0e-3, -5.0e-3, -5.0e-3))
+    centre = int(np.flatnonzero(valence == 6)[0])
+    test.assertEqual(tuple(vertices[centre]), (0.0, 0.0, 0.0))
+    lift = 2.0**-12
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver, state, ranges = contact_solver(
+                device, [(vertices, tets), probe_tet(np.array([0.0, 0.0, lift]))], precision=precision
+            )
+            contact = solver._tet_contact
+            contact.begin_step(state)
+            tables = contact.host_tables
+            sample = 3 * contact.triangle_count + int(np.flatnonzero(tables.vertex_particle == ranges[1][0])[0])
+            entries = contact.contacts.numpy()[: contact._candidate_count]
+            slot = int(np.flatnonzero((entries[:, 0] == sample) & (entries[:, 1] == 0))[0])
+            weight = contact.weights["vertex"][sample - 3 * contact.triangle_count]
+            responses = {}
+            for name, gap in (("zero", 0.0), ("above", 1.0e-9), ("below", -1.0e-9)):
+                steps = np.zeros_like(state.particle_q.numpy())
+                steps[ranges[1][0] : ranges[1][1], 2] = gap - lift
+                contact.evaluate(wp.array(steps, dtype=state.particle_q.dtype, device=device), DT)
+                candidates = contact.pool.candidates
+                count = int(candidates.force_counts.numpy()[slot])
+                rows = candidates.force_rows.numpy()[slot, :count]
+                forces = candidates.forces.numpy()[slot, :count].astype(np.float64)
+                responses[name] = {
+                    "terms": int(contact.window_terms.numpy()[slot]),
+                    "own": forces[:3],
+                    "target": np.bincount(rows[3:] // 3, minlength=len(vertices)) > 0,
+                    "target_force": forces[3:].reshape(-1, 3).sum(axis=0),
+                    "weights": candidates.weights.numpy()[slot].astype(np.float64),
+                }
+            zero = responses["zero"]
+            test.assertEqual(zero["terms"], int(valence[centre]))
+            test.assertEqual(int(zero["target"].sum()), 3)
+            test.assertEqual(tuple(zero["weights"][1:]), (0.0, 0.0))
+            load = weight * K * EPS
+            tolerance = 1e-12 if precision == "fp64" else 1e-6
+            np.testing.assert_allclose(zero["own"], [0.0, 0.0, load], rtol=tolerance, atol=tolerance * load)
+            np.testing.assert_allclose(zero["target_force"], -zero["own"], rtol=0.0, atol=tolerance * load)
+            # The load changes by k w 1e-9; J also carries the taper's slope, a factor 1 - tau' kappa log 6 on the force.
+            taper = DISTANCE_TAPER * DISTANCE_SMOOTHING
+            r = 1.0e-9 / taper
+            slope = 30.0 * r * r * (1.0 - r) ** 2 / taper * DISTANCE_SMOOTHING * np.log(int(valence[centre]))
+            for name in ("above", "below"):
+                test.assertEqual(responses[name]["terms"], int(valence[centre]))
+                change = K * weight * 1.0e-9 + load * slope + tolerance * load
+                np.testing.assert_allclose(responses[name]["own"], zero["own"], rtol=0.0, atol=change)
+                np.testing.assert_allclose(responses[name]["target_force"], zero["target_force"], rtol=0.0, atol=change)
+
+
 class TestMonolithicContactTet(unittest.TestCase):
     pass
 
@@ -1605,7 +1938,7 @@ for _test in (
     test_planar_press_load,
     test_translation_changes_load_boundedly,
     test_capacity_overflow_rolls_back,
-    test_far_coordinates_fail_as_nonfinite,
+    test_far_coordinates_fail_and_roll_back,
     test_candidate_query_matches_brute_force,
     test_configuration_enters_the_checkpoint_identity,
     test_slot_order_does_not_change_results,
@@ -1622,6 +1955,9 @@ for _test in (
     test_soft_minimum_matches_oracle,
     test_soft_minimum_is_smooth_along_paths,
     test_support_width_and_truncation,
+    test_coplanar_neighbour_tilts_the_force_boundedly,
+    test_truncated_curvature_matches_reference,
+    test_zero_distance_with_tied_triangles,
 ):
     add_function_test(TestMonolithicContactTet, _test.__name__, _test, devices=devices)
 # The one-term digests were captured on the CPU.

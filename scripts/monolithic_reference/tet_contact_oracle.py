@@ -471,8 +471,8 @@ def soft_min(point, x, triangles, *, kappa, window, terms, taper):
 
         D = d_min - tau(d_min) kappa L,   L = log sum_t exp(-(d_t - d_min) / kappa),
 
-    over the rows with d_t - d_min < window kappa (at most ``terms``, the smallest by (d_t, row); rows with an
-    exactly zero normal are skipped), tau the quintic smootherstep r^3 (10 - 15 r + 6 r^2) of r = d_min / (taper
+    over the rows with d_t - d_min < window kappa (at most ``terms``: the nearest, then the others smallest by
+    (d_t, row); rows with an exactly zero normal are skipped), tau the quintic smootherstep r^3 (10 - 15 r + 6 r^2) of r = d_min / (taper
     kappa), 1 for r >= 1. dD/dx = sum_t c_t dd_t/dx with c_t = tau p_t + [t nearest] (1 - tau - tau' kappa L), p the
     softmax weights. Returns a dict: d_min, D, nearest (row), rows (the window, in row order), count (window size
     before truncation), distance, closest, gamma, region, e (unit (x - c_t) / d_t; the face normal at d_t = 0),
@@ -489,9 +489,11 @@ def soft_min(point, x, triangles, *, kappa, window, terms, taper):
     closest, gamma, region = closest_point(np.broadcast_to(p, (len(rows), 3)), a[rows], b[rows], c[rows])
     distance = np.linalg.norm(p - closest, axis=1)
     d_min = distance.min()
-    nearest = int(rows[np.flatnonzero(distance == d_min)[0]])
+    first = int(np.flatnonzero(distance == d_min)[0])
+    nearest = int(rows[first])
     inside = np.flatnonzero(distance - d_min < window * kappa)
-    keep = np.sort(sorted(inside, key=lambda k: (distance[k], rows[k]))[:terms])
+    others = sorted((k for k in inside if k != first), key=lambda k: (distance[k], rows[k]))
+    keep = np.sort([first, *others[: terms - 1]])
     x_t = np.exp(-(distance[keep] - d_min) / kappa)
     total = x_t.sum()
     weights = x_t / total
@@ -527,7 +529,7 @@ def soft_min(point, x, triangles, *, kappa, window, terms, taper):
 
 
 def soft_min_response(
-    particles, beta, x, triangles, sign, weight, eps, stiffness, smoothing, *, kappa, window, terms, taper
+    particles, beta, x, triangles, sign, weight, eps, stiffness, smoothing, *, kappa, window, terms, taper, dynamic=None
 ):
     """Response of one contact on the soft-minimum distance: the sample point sum_j beta_j x[particles_j] (one
     particle with beta (1,) for a vertex sample), signed distance d = sign D (``soft_min``), E = w phi(d - eps).
@@ -538,6 +540,12 @@ def soft_min_response(
     jacobian (len(support), 3) of d, gradient (dE/dx = -load J), term_jacobians (m, len(support), 3) of the d_t
     (unsigned), and curvature (3 n, 3 n): the positive semidefinite part of w phi' sign Hess(D) kept by the solver,
     (tau load / kappa) Cov_p(dd_t/dx) for sign > 0, zero for sign < 0 (each d_t's own Hessian is dropped).
+
+    The solver keeps the two largest directions of that curvature (plan K17). ``dynamic`` (particles; default all)
+    selects the coordinates it acts on; over them the covariance is decomposed (``numpy.linalg.eigh``) and
+    curvature_top2 (3 n, 3 n) holds the scaled two largest directions (zero elsewhere), dropped_fraction the share
+    of the trace in the other directions, dropped_eigenvalue the largest of them and dropped_stiffness that
+    eigenvalue times tau load / kappa over the Gauss-Newton stiffness coefficient |J|^2 (dynamic coordinates).
     """
     x = np.asarray(x, dtype=float)
     particles = [int(v) for v in np.atleast_1d(particles)]
@@ -568,6 +576,18 @@ def soft_min_response(
     centred = flat - mean
     covariance = np.einsum("t,ti,tj->ij", result["p"], centred, centred)
     scale = result["tau"] * load / kappa if sign > 0 else 0.0
+    moving = set(support) if dynamic is None else {int(v) for v in dynamic}
+    dofs = np.array([3 * k + a for k, v in enumerate(support) if v in moving for a in range(3)], dtype=np.int64)
+    values, vectors = np.linalg.eigh(covariance[np.ix_(dofs, dofs)])
+    values = np.clip(values, 0.0, None)
+    top = np.argsort(values)[::-1]
+    truncated = np.zeros_like(covariance)
+    block = sum(values[k] * np.outer(vectors[:, k], vectors[:, k]) for k in top[:2])
+    truncated[np.ix_(dofs, dofs)] = scale * block
+    trace = values.sum()
+    dropped = values[top[2:]].sum() if len(top) > 2 else 0.0
+    largest = values[top[2]] if len(top) > 2 else 0.0
+    gauss = weight * curvature[0] * float(np.sum(jacobian.ravel()[dofs] ** 2))
     return {
         **result,
         "d": d,
@@ -580,6 +600,10 @@ def soft_min_response(
         "gradient": -load * jacobian,
         "term_jacobians": term_jacobians,
         "curvature": scale * covariance,
+        "curvature_top2": truncated,
+        "dropped_fraction": dropped / trace if trace > 0 else 0.0,
+        "dropped_eigenvalue": largest,
+        "dropped_stiffness": scale * largest / gauss if gauss > 0 else 0.0,
     }
 
 

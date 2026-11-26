@@ -43,8 +43,8 @@ K16-K19):
     D = d_min - tau(d_min) kappa log sum_t exp(-(d_t - d_min) / kappa),   d = s D,
 
 over the triangles with d_t - d_min < ``DISTANCE_WINDOW`` kappa (kappa = ``DISTANCE_SMOOTHING``), at most
-``DISTANCE_TERMS`` of them (the smallest by (d_t, triangle); a larger window is truncated and counted),
-summed in triangle order. tau is the quintic smootherstep of d_min / (``DISTANCE_TAPER`` kappa), 1 beyond
+``DISTANCE_TERMS`` of them (the nearest, then the smallest by (d_t, triangle); a larger window is truncated
+and counted), summed in triangle order. tau is the quintic smootherstep of d_min / (``DISTANCE_TAPER`` kappa), 1 beyond
 it, so D -> d_min as d_min -> 0 and s D stays C2 where s flips. Exact ties are not merged: 0 <= d_min - D
 <= kappa log m for m terms. With one term D = d_min and the response is the nearest-triangle response bit
 for bit; so it is at d_min = 0. The soft minimum removes the gradient jump of the nearest-triangle
@@ -107,16 +107,15 @@ TRIANGLES_PER_CANDIDATE = 16
 DISTANCE_SMOOTHING = 1.0e-6
 #: Triangles with d_t - d_min < DISTANCE_WINDOW kappa enter the soft minimum (plan K18).
 DISTANCE_WINDOW = 40.0
-#: At most this many triangles (a vertex's full ring) enter; the nearest by (d_t, triangle) are kept (plan K18).
+#: At most this many triangles (a vertex's full ring) enter: the nearest, then the others by (d_t, triangle) (K18).
 DISTANCE_TERMS = 6
 #: The soft-minimum offset tapers to zero over 0 <= d_min <= DISTANCE_TAPER kappa (continuity where s flips).
 DISTANCE_TAPER = 100.0
 #: Distinct target vertices of one contact: a full ring of ``DISTANCE_TERMS`` triangles (plan K20).
 TARGET_VERTICES = 7
-#: Support components of one contact: a triangle sample's three vertices and the target vertices (plan K20).
+#: Support components of one contact: a triangle sample's three vertices and the target vertices (plan K20); a
+#: vertex sample uses at most 3 (1 + ``TARGET_VERTICES``) of them.
 SUPPORT_WIDTH = 3 * (3 + TARGET_VERTICES)
-#: Support components of a vertex sample: its particle and the target vertices.
-VERTEX_SUPPORT_WIDTH = 3 * (1 + TARGET_VERTICES)
 #: A curvature direction beyond the two kept ones is counted as dropped when its eigenvalues exceed this fraction of
 #: the covariance trace (and the trace exceeds 1e-12); a reporting threshold only, the numerics do not depend on it.
 CURVATURE_DROP_FRACTION = 1.0e-6
@@ -577,35 +576,36 @@ def _window(
     distance: Any,
     reach: Any,
 ):
-    """Frozen triangles with d_t - d_min < reach: their count and the ``DISTANCE_TERMS`` smallest by (d_t, triangle),
-    whatever the order of the list (the nearest triangle, d_t = d_min, is always kept)."""
-    count = int(0)
-    kept = int(0)
+    """Frozen triangles with d_t - d_min < reach: their count and at most ``DISTANCE_TERMS`` of them, the nearest
+    triangle (d_t = d_min) and the others smallest by (d_t, triangle), whatever the order of the list. The nearest is
+    placed first, so it is kept even when the square root makes a triangle with a larger squared distance (and a
+    smaller index) compare equal to it."""
+    count = int(1)
+    kept = int(1)
     ids = _term_ids()
     lengths = _terms(distance)
+    ids[0] = nearest
+    lengths[0] = distance
     for j in range(begin, end):
         t = pairs[j]
-        length = distance
-        inside = t == nearest
-        if not inside:
+        if t != nearest:
             q, _bary, region = _term_point(p, start, steps, anchor, surface, t)
             if region != REGION_DEGENERATE:
                 length = wp.length(p - q)
-                inside = length - distance < reach
-        if inside:
-            count += 1
-            if kept < _TERMS:
-                ids[kept] = t
-                lengths[kept] = length
-                kept += 1
-            else:
-                worst = int(0)
-                for k in range(1, _TERMS):
-                    if lengths[k] > lengths[worst] or (lengths[k] == lengths[worst] and ids[k] > ids[worst]):
-                        worst = k
-                if length < lengths[worst] or (length == lengths[worst] and t < ids[worst]):
-                    ids[worst] = t
-                    lengths[worst] = length
+                if length - distance < reach:
+                    count += 1
+                    if kept < _TERMS:
+                        ids[kept] = t
+                        lengths[kept] = length
+                        kept += 1
+                    else:
+                        worst = int(1)
+                        for k in range(2, _TERMS):
+                            if lengths[k] > lengths[worst] or (lengths[k] == lengths[worst] and ids[k] > ids[worst]):
+                                worst = k
+                        if length < lengths[worst] or (length == lengths[worst] and t < ids[worst]):
+                            ids[worst] = t
+                            lengths[worst] = length
     # Canonical summation order: by triangle.
     for _sweep in range(_TERMS - 1):
         for k in range(_TERMS - 1):
@@ -808,6 +808,8 @@ def _respond_softmin(
     second = _terms(eps)
     first_weight = type(eps)(0.0)
     second_weight = type(eps)(0.0)
+    # Largest eigenvalue of the curvature directions not kept (m > 3).
+    lost = type(eps)(0.0)
     scale = tau * load / kappa
     if sign > zero and scale > zero:
         if m == 2:
@@ -858,6 +860,9 @@ def _respond_softmin(
                 if a < m:
                     trace += wp.max(values[a, a], zero)
             kept_trace = wp.max(values[best, best], zero) + wp.max(values[runner, runner], zero)
+            for a in range(_TERMS):
+                if a < m and a != best and a != runner:
+                    lost = wp.max(lost, values[a, a])
             if m > 3 and trace > type(eps)(1.0e-12):
                 fraction = (trace - kept_trace) / trace
                 wp.atomic_max(dropped, 0, fraction)
@@ -884,8 +889,11 @@ def _respond_softmin(
     support = int(0)
     rounding = type(eps)(0.0)
     slot = int(0)
+    # |J|^2 over the dynamic columns: the Gauss-Newton stiffness along J is coefficient |J|^2.
+    norm = type(eps)(0.0)
     if triangle_sample:
         for j in range(3):
+            column = beta[j] * direction
             support = _write_column(
                 candidates,
                 i,
@@ -893,21 +901,26 @@ def _respond_softmin(
                 support,
                 vertices[j],
                 rows[vertices[j]],
-                beta[j] * direction,
+                column,
                 beta[j] * first_direction,
                 beta[j] * second_direction,
                 load,
             )
+            if rows[vertices[j]] >= 0:
+                norm += wp.dot(column, column)
             rounding = wp.max(rounding, _offset_size(start, steps, vertices[j], anchor))
             slot += 1
     else:
         support = _write_column(
             candidates, i, slot, support, anchor, rows[anchor], direction, first_direction, second_direction, load
         )
+        if rows[anchor] >= 0:
+            norm += wp.dot(direction, direction)
         slot += 1
     for z in range(_TARGETS):
         if z < target_count:
             particle = targets[z]
+            column = sign * _target_column(surface, ids, gammas, c, directions, m, particle)
             support = _write_column(
                 candidates,
                 i,
@@ -915,13 +928,18 @@ def _respond_softmin(
                 support,
                 particle,
                 rows[particle],
-                sign * _target_column(surface, ids, gammas, c, directions, m, particle),
+                column,
                 _target_column(surface, ids, gammas, first, directions, m, particle),
                 _target_column(surface, ids, gammas, second, directions, m, particle),
                 load,
             )
+            if rows[particle] >= 0:
+                norm += wp.dot(column, column)
             rounding = wp.max(rounding, _offset_size(start, steps, particle, anchor))
             slot += 1
+    if m > 3 and lost > zero and coefficient * norm > zero:
+        # The largest curvature stiffness not kept, relative to the Gauss-Newton stiffness along J.
+        wp.atomic_max(dropped, 1, scale * lost / (coefficient * norm))
     candidates.support_counts[i] = support
     candidates.force_counts[i] = 3 * slot
     candidates.energy[i, 0] = energy
@@ -1202,7 +1220,7 @@ class _TetContact:
         # statistics of loaded contacts (``window_statistics``); read on request only.
         self.window_terms = wp.zeros(max(1, capacity), dtype=int, device=self.device)
         self.window_stats = wp.zeros(4, dtype=int, device=self.device)
-        self.window_dropped = wp.zeros(1, dtype=self.dtype, device=self.device)
+        self.window_dropped = wp.zeros(2, dtype=self.dtype, device=self.device)
         self.pool = _ContactPool(
             solver._layout.scalar_dof_count,
             3 * self.model.particle_count,
@@ -1418,14 +1436,19 @@ class _TetContact:
         """Cumulative soft-minimum window statistics of loaded contacts over every evaluation since construction
         (line-search trials included; one read): the largest window (triangles within ``DISTANCE_WINDOW`` kappa,
         before truncation), windows truncated to ``DISTANCE_TERMS``, windows whose curvature dropped directions
-        beyond the two kept (more than ``CURVATURE_DROP_FRACTION`` of the covariance trace), the largest dropped
-        fraction of a window with more than three terms, and contacts beyond the support width."""
+        beyond the two kept (more than ``CURVATURE_DROP_FRACTION`` of the covariance trace), and contacts beyond the
+        support width. For windows of more than three terms also the largest dropped share of the covariance trace
+        and the largest dropped stiffness relative to the Gauss-Newton term: (tau load / kappa) lambda_3 /
+        (w phi'' |J|^2), lambda_3 the largest eigenvalue of the covariance not kept and |J| over the dynamic
+        columns."""
         terms, truncated, dropped, support = (int(v) for v in self.window_stats.numpy())
+        fraction, stiffness = (float(v) for v in self.window_dropped.numpy())
         return {
             "max_terms": terms,
             "truncated": truncated,
             "curvature_dropped": dropped,
-            "curvature_dropped_fraction": float(self.window_dropped.numpy()[0]),
+            "curvature_dropped_fraction": fraction,
+            "curvature_dropped_stiffness": stiffness,
             "support": support,
         }
 
