@@ -156,7 +156,11 @@ class SolverMonolithic(SolverBase):
     (penalty smoothing width, default the solver's ``normal_smoothing``) and
     bounded ``candidate_capacity`` (sample/target-tet contacts, default
     min(2^20, max(64, 2 x samples)); at most samples x (tets - 1) can occur)
-    and ``support_capacity`` (default 18 x candidate_capacity). Samples are
+    and ``support_capacity`` (default 18 x candidate_capacity). The
+    sample-triangle pair buffer of the candidate query is fixed at 16 x
+    ``candidate_capacity`` (not a key): raise ``candidate_capacity`` to
+    enlarge it, as a capacity at the structural maximum of contacts can still
+    overflow it when samples see many triangles. Samples are
     the P1Q3 points of every boundary triangle and every boundary vertex; the
     sign of the sample distance comes from the target's generalized winding
     number. Detection is discrete at each

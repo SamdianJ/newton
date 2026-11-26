@@ -13,6 +13,7 @@ inertial predictor.
 """
 
 import itertools
+import sys
 import tempfile
 import unittest
 import warnings
@@ -424,6 +425,11 @@ def test_capacity_overflow_rolls_back(test, device):
             test.assertEqual(flags, 0)
             test.assertGreater(overflow + dropped, 0)
             slots, pairs = (int(v) for v in contact.excess.numpy())
+            if slots and pairs:
+                # Samples whose pairs overflow emit no contact: the slot excess is then a lower bound.
+                test.assertIn(
+                    f"at least {slots} contact(s) beyond candidate_capacity", solver.last_stats.failure_reason
+                )
             if message == "beyond the pair buffer":
                 test.assertEqual(slots, 0)
                 test.assertGreater(pairs, 0)
@@ -433,26 +439,31 @@ def test_capacity_overflow_rolls_back(test, device):
 
 
 def test_far_coordinates_fail_as_nonfinite(test, device):
-    """FP64: a body moved 1e7 m away puts its coordinates beyond 2^29 grid cells; the query flags it (3) and the step
-    fails as NONFINITE ("Invalid tet contact geometry: [3]") and rolls back. In FP32 such coordinates round the far
-    body's vertices together, so its triangle boxes and the grid width grow with the rounding and the cell index
-    stays in range; the flag then does not fire and is not tested there. The query-mismatch flag (4) guards an
-    internal invariant (the counting and the filling pass enumerate the same grid with the same predicate) and is
-    not reachable from inputs."""
-    solver, state, ranges = contact_solver(device, cubes())
-    x = state.particle_q.numpy()
-    x[ranges[1][0] : ranges[1][1], 0] += 1.0e7
-    state.particle_q.assign(x)
-    solver.reset_state(state, dt=DT)
-    contact = evaluate_at(solver, state)
-    test.assertEqual(int(contact.flags.numpy()[0]), 3)
-    before = snapshot(state)
-    solver.step(state, state, solver.create_control(), dt=DT)
-    test.assertEqual(solver.last_stats.status, solver.Status.NONFINITE)
-    test.assertIn("Invalid tet contact geometry: [3]", solver.last_stats.failure_reason)
-    test.assertTrue(solver.last_stats.rolled_back)
-    for name, value in before.items():
-        np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+    """A body moved 1e7 m away along x puts its coordinates beyond 2^29 grid cells (its y and z extents keep the
+    grid width at about 6.1 mm); the query flags it (3) in FP64 and FP32. In FP64 the step then fails as NONFINITE
+    ("Invalid tet contact geometry: [3]") and rolls back. In FP32 the 1 m spacing of floats at 1e7 m collapses the
+    far body's x coordinates to one value, so its elements are flat and the tet check, which comes first, fails the
+    step as TET_INVERSION (also rolled back). The query-mismatch flag (4) guards an internal invariant (the counting
+    and the filling pass enumerate the same grid with the same predicate) and is not reachable from inputs."""
+    for precision, status, reason in (
+        ("fp64", "NONFINITE", "Invalid tet contact geometry: [3]"),
+        ("fp32", "TET_INVERSION", "Invalid tet candidate: [1]"),
+    ):
+        with test.subTest(precision=precision):
+            solver, state, ranges = contact_solver(device, cubes(), precision=precision)
+            x = state.particle_q.numpy()
+            x[ranges[1][0] : ranges[1][1], 0] += 1.0e7
+            state.particle_q.assign(x)
+            solver.reset_state(state, dt=DT)
+            contact = evaluate_at(solver, state)
+            test.assertEqual(int(contact.flags.numpy()[0]), 3)
+            before = snapshot(state)
+            solver.step(state, state, solver.create_control(), dt=DT)
+            test.assertEqual(solver.last_stats.status, getattr(solver.Status, status))
+            test.assertIn(reason, solver.last_stats.failure_reason)
+            test.assertTrue(solver.last_stats.rolled_back)
+            for name, value in before.items():
+                np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
 
 
 def device_pairs(contact):
@@ -464,10 +475,14 @@ def device_pairs(contact):
     found, keys = [], set()
     for s, target, begin, end in entries:
         triangles = pairs[begin:end]
-        assert end > begin, (s, target)
-        assert (np.diff(triangles) > 0).all(), (s, target, triangles)  # sorted, no duplicate
-        assert (triangle_tet[triangles] == target).all(), (s, target)
-        assert (int(s), int(target)) not in keys, (s, target)
+        if not end > begin:
+            raise AssertionError(f"contact (sample {s}, tet {target}) has an empty triangle list")
+        if not (np.diff(triangles) > 0).all():
+            raise AssertionError(f"contact (sample {s}, tet {target}) triangles not sorted or repeated: {triangles}")
+        if not (triangle_tet[triangles] == target).all():
+            raise AssertionError(f"contact (sample {s}, tet {target}) lists triangles of other tets: {triangles}")
+        if (int(s), int(target)) in keys:
+            raise AssertionError(f"contact (sample {s}, tet {target}) appears twice")
         keys.add((int(s), int(target)))
         found.extend((int(s), int(t)) for t in triangles)
     return found
@@ -543,7 +558,7 @@ def test_candidate_query_matches_brute_force(test, device):
         sample_tet = np.r_[
             np.repeat(tables.triangle_tet, 3), tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
         ]
-        offsets = set()
+        offsets, ambiguous_counts = set(), []
         for trial in range(9):
             # Trials 0-2: the step start has the 40 mm triangles; trials 3-8: every triangle is at most 5 mm in both
             # position sets (a grid width of 8 mm, so that pairs cross cell boundaries in all directions).
@@ -580,7 +595,8 @@ def test_candidate_query_matches_brute_force(test, device):
                 found = set(found)
                 test.assertEqual(definite - found, set())
                 test.assertEqual(found - definite - ambiguous, set())
-                test.assertLessEqual(len(ambiguous), 2)
+                ambiguous_counts.append(len(ambiguous))
+                test.assertLessEqual(len(ambiguous), 2, f"{len(ambiguous)} pairs within the rounding band")
                 # Step-start-only pairs, pairs within the smoothing part of the growth, and every tet pairing except
                 # the fixed-fixed one.
                 current_only = host_pairs(tables, contact.tet_fixed, (current,), growth, band)[0]
@@ -592,6 +608,10 @@ def test_candidate_query_matches_brute_force(test, device):
                 test.assertFalse({(2, 3), (3, 2)} & pairings)
         with test.subTest(precision=precision, neighbours=True):
             test.assertEqual(offsets, set(itertools.product((-1, 0, 1), repeat=3)))
+        # The measured count of pairs within the rounding band, per trial (stderr; asserted above).
+        sys.stderr.write(
+            f"tet query brute force {precision} ({device}): ambiguous pairs per trial {ambiguous_counts}\n"
+        )
     # Dyadic scene: exact boundaries.
     cell = 2.0**-8
     dyadic = {"normal_stiffness": K, "thickness": 2.0**-10, "candidate_padding": 2.0**-10, "normal_smoothing": 2.0**-11}

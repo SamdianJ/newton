@@ -832,7 +832,9 @@ class _TetContact:
         slots, pairs = (int(v) for v in self.excess.numpy())
         parts = []
         if slots:
-            parts.append(f"{slots} contact(s) beyond candidate_capacity {self.pool.candidate_capacity}")
+            # Samples whose pairs overflow the pair buffer emit no contact: then the slot excess is a lower bound.
+            bound = "at least " if pairs else ""
+            parts.append(f"{bound}{slots} contact(s) beyond candidate_capacity {self.pool.candidate_capacity}")
         if pairs:
             parts.append(
                 f"{pairs} sample-triangle pair(s) beyond the pair buffer {self.pair_capacity} "
