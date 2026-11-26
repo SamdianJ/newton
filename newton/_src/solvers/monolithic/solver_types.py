@@ -303,8 +303,8 @@ class _StepFailure(RuntimeError):
     the producer's check binding ``(owner, field, statuses, message)`` whose flag
     was set, ``code`` that flag's nonzero code, ``values`` the check's flag
     values and ``concurrent`` whether the same evaluation also failed its
-    finiteness check or another check. They are None (``concurrent`` False)
-    otherwise.
+    finiteness check (including the reduced energy) or another check. They
+    are None (``concurrent`` False) otherwise.
     """
 
     def __init__(

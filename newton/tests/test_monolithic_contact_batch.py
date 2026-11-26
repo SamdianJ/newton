@@ -12,7 +12,14 @@ import warp as wp
 from newton._src.geometry import GeoType
 from newton._src.geometry.sdf_texture import TextureSDFData, create_sparse_sdf_textures
 from newton._src.solvers.monolithic.contact import ContactStatus
-from newton._src.solvers.monolithic.contact_batch import _ContactBatch
+from newton._src.solvers.monolithic.contact_batch import (
+    _add_reference,
+    _contact_pool_failure,
+    _contact_pool_start_flags,
+    _ContactBatch,
+    _merge_contact_chunk_flags,
+    _reference_rows,
+)
 from newton.solvers.experimental.monolithic import build_smooth_sdf
 from newton.tests.test_monolithic_contact_actor_pairs import native_inputs, perturb, physical
 from newton.tests.test_monolithic_contact_components import batch_matrix, contact, fixture, state
@@ -375,6 +382,8 @@ def test_batch_failure_identity(test, device):
             test.assertEqual(flags[0], int(ContactStatus.INVALID_GEOMETRY))
             key = flags[1]
             test.assertGreaterEqual(key, 0, f"the failure names no sample: {flags}")
+            # The prediction reports rejected sample geometry and nothing else.
+            test.assertEqual(flags[2], 1 << int(ContactStatus.INVALID_GEOMETRY), f"reported codes: {flags}")
             samples, c = batch.all_samples, batch.contact
             test.assertLess(key, samples.faces.shape[0])
             # The named sample fails the guard: below the plane, with an outward normal pointing up.
@@ -391,6 +400,93 @@ def test_batch_failure_identity(test, device):
             )
             test.assertLess(gap, 0.0)
             test.assertGreater(normal[2], 0.0)
+
+
+UNSET = 2147483647
+
+
+def test_batch_reported_codes(test, device):
+    """Carry every reported code into slot 2 of the batch flags through the merge, pool and reference kernels.
+
+    The largest code alone hides a smaller one: a chunk whose rejected sample geometry (2) sits next to a
+    nonfinite sample (1) reports code 2. Slot 2 keeps both, the pool records mark the nonfinite sample
+    (bit 4) apart from other sample codes (bit 16), and a pool failure that no sample code reports adds
+    bit 64 while keeping a sample identity already merged.
+    """
+    model, _ = fixture(device, "plane")
+    batch = _ContactBatch(contact(model, fixed=True), batch_capacity=2, capacity=0, use_cuda_graph=False)
+    records, candidates = batch.pool.records, batch.pool.candidates
+    ids = wp.array(np.array([10, 20], dtype=np.uint64), dtype=wp.uint64, device=device)
+
+    def merge(chunk):
+        flags = wp.array([0, UNSET, 0], dtype=int, device=device)
+        records.flags.zero_()
+        wp.launch(
+            _merge_contact_chunk_flags,
+            1,
+            [flags, wp.array(chunk, dtype=int, device=device), ids, records],
+            device=device,
+        )
+        return flags.numpy().tolist(), int(records.flags.numpy()[0])
+
+    def pool_failure(record_bits, flags):
+        flags = wp.array(flags, dtype=int, device=device)
+        records.flags.assign([record_bits])
+        wp.launch(_contact_pool_failure, 1, [flags, records], device=device)
+        return flags.numpy().tolist(), record_bits
+
+    def start(flags):
+        records.flags.zero_()
+        wp.launch(_contact_pool_start_flags, 1, [records, wp.array(flags, dtype=int, device=device)], device=device)
+        return flags, int(records.flags.numpy()[0])
+
+    def add_reference(source, status):
+        flags = wp.array([0, UNSET, 0], dtype=int, device=device)
+        result = wp.zeros(1, dtype=wp.float64, device=device)
+        source = wp.array([source], dtype=wp.float64, device=device)
+        wp.launch(
+            _add_reference, 1, [source, result, wp.array([status], dtype=int, device=device), flags], device=device
+        )
+        return flags.numpy().tolist(), None
+
+    def reference_rows(energy):
+        flags = wp.array([0, UNSET, 0], dtype=int, device=device)
+        candidates.count.assign([1])
+        candidates.support_counts.zero_()
+        values = candidates.energy.numpy()
+        values[0] = [energy, 0.0]
+        candidates.energy.assign(values)
+        rows = wp.zeros(2, dtype=int, device=device)
+        identities = wp.zeros(2, dtype=wp.uint64, device=device)
+        local = wp.zeros(2, dtype=int, device=device)
+        output = wp.zeros(2, dtype=wp.float64, device=device)
+        count = wp.zeros(1, dtype=int, device=device)
+        wp.launch(
+            _reference_rows, (1, 1), [candidates, rows, identities, local, output, count, flags, 0], device=device
+        )
+        return flags.numpy().tolist(), None
+
+    nonfinite, geometry, uncertified = (1 << 1), (1 << 2), (1 << 5)
+    table = (
+        # (case, result, expected flags, expected record bits)
+        ("merge: geometry hides a nonfinite sample", merge([2, 1, nonfinite | geometry]), [2, 20, 6], 4 | 16),
+        ("merge: geometry and uncertified", merge([5, 0, geometry | uncertified]), [5, 10, 36], 16),
+        ("merge: nonfinite only", merge([1, 0, nonfinite]), [1, 10, 2], 4),
+        ("merge: clean chunk", merge([0, UNSET, 0]), [0, UNSET, 0], 0),
+        ("pool: structural record and sample geometry", pool_failure(2 | 16, [2, 20, 4]), [2, 20, 4 | 64], None),
+        ("pool: sample geometry only", pool_failure(16, [2, 20, 4]), [2, 20, 4], None),
+        ("pool: nonfinite and geometry samples", pool_failure(4 | 16, [2, 20, 6]), [2, 20, 6], None),
+        ("pool: overflow counter without a sample", pool_failure(1, [0, UNSET, 0]), [2, -1, 4 | 64], None),
+        ("start: geometry hides a nonfinite sample", start([2, 3, nonfinite | geometry]), [2, 3, 6], 4 | 16),
+        ("reference: nonfinite sum", add_reference(np.nan, 0), [2, UNSET, nonfinite], None),
+        ("reference: failed reduction", add_reference(1.0, 1), [2, UNSET, nonfinite], None),
+        ("reference: nonfinite candidate energy", reference_rows(np.inf), [2, UNSET, nonfinite], None),
+    )
+    for case, (flags, bits), expected, expected_bits in table:
+        with test.subTest(case=case):
+            test.assertEqual(flags, expected)
+            if expected_bits is not None:
+                test.assertEqual(bits, expected_bits)
 
 
 class TestContactBatch(unittest.TestCase):
@@ -410,6 +506,7 @@ for _device in get_test_devices():
         test_batch_storage_contract,
         test_batch_storage_rebinding,
         test_batch_failure_identity,
+        test_batch_reported_codes,
     ):
         add_function_test(TestContactBatch, _test.__name__, _test, devices=[_device])
 

@@ -611,14 +611,18 @@ class _MonolithicProblem:
             if flags[index]:
                 code = int(flags[index])
                 values = tuple(int(value) for value in source.numpy())
+                # The first failed check is raised; the finiteness flag, the reduced energy (whose finite
+                # terms can overflow in their sum) and later checks may hide behind it. Read on failure only.
+                reduced = self.energy_reduction.result.numpy()[0]
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
                     f"{message}: {list(values)}",
                     check=self._check_bindings[index - 1],
                     code=code,
                     values=values,
-                    # The first failing check is raised; the finiteness flag and later checks may hide behind it.
-                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
+                    concurrent=bool(flags[0])
+                    or not bool(np.all(np.isfinite(reduced)))
+                    or int(np.count_nonzero(flags[1:])) > 1,
                 )
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):

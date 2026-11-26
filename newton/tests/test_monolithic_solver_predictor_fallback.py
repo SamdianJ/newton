@@ -485,17 +485,26 @@ def test_restart_refuses_concurrent_failures(test, device):
     """The geometry restart does not absorb a nonfinite value reported by the same predictor evaluation.
 
     The contact code is the largest sample code, so a rejected sample geometry (2) hides a nonfinite sample
-    (1) of the same evaluation; and the check loop reports the contact check before the residual finiteness
-    check. Either way the step must fail as it did before the restart existed, without a restart.
+    (1) of the same evaluation; and the check loop reports the contact check before the residual and energy
+    finiteness checks. Either way the step must fail as it did before the restart existed, without a restart.
+    Cases: a nonfinite sample in the chunk that holds the rejected samples, before the chunk merge (the
+    kernel path into the reported codes); a nonfinite sample reported to the merged flags; a nonfinite
+    residual row; and an energy reduction that overflows although every term is finite.
     """
     for precision, graph in impact_configurations(device):
-        for case in ("nonfinite_sample", "nonfinite_residual"):
+        cases = ("nonfinite_sample", "nonfinite_residual")
+        if not graph:
+            # These two patch work inside the contact and summary segments; graph replay would repeat them.
+            cases += ("nonfinite_sample_in_chunk", "overflowing_energy")
+        for case in cases:
             with test.subTest(precision=precision, graph=graph, case=case):
                 model, run = impact_solver(device, precision, graph=graph)
                 state, control, _ = first_contact_step(test, model, run)
                 before = snapshot(state)
                 batch = run._contact._batch
-                evaluate, calls = batch.evaluate, []
+                evaluate, stage, calls, injected = batch.evaluate, batch._stage, [], []
+                reduction = run._problem.energy_reduction
+                reduce = reduction.reduce
 
                 def predictor_with_nonfinite(
                     *args, evaluate=evaluate, calls=calls, batch=batch, run=run, case=case, **kwargs
@@ -509,20 +518,51 @@ def test_restart_refuses_concurrent_failures(test, device):
                         wp.launch(
                             _report_sample, 1, [batch.flags, 0, int(ContactStatus.NONFINITE)], device=batch.device
                         )
-                    else:
+                    elif case == "nonfinite_residual":
                         residual = run._complete_r.numpy()
                         residual[0] = np.nan
                         run._complete_r.assign(residual)
 
-                with patch.object(batch, "evaluate", side_effect=predictor_with_nonfinite):
+                def chunk_with_nonfinite(*args, stage=stage, batch=batch, injected=injected, **kwargs):
+                    stage(*args, **kwargs)
+                    # The chunk that holds the rejected samples also holds a nonfinite one; the merge follows.
+                    chunk = batch._flags.numpy()
+                    if not kwargs["begin"] and not injected and chunk[0] == int(ContactStatus.INVALID_GEOMETRY):
+                        injected.append(chunk.tolist())
+                        wp.launch(
+                            _report_sample, 1, [batch._flags, 0, int(ContactStatus.NONFINITE)], device=batch.device
+                        )
+
+                def overflowing_reduction(*args, reduce=reduce, reduction=reduction, injected=injected, **kwargs):
+                    reduce(*args, **kwargs)
+                    if not injected:
+                        # Every energy term is finite; their sum overflows.
+                        result = reduction.result.numpy()
+                        injected.append(result.tolist())
+                        result[0] = np.inf
+                        reduction.result.assign(result)
+
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(batch, "evaluate", side_effect=predictor_with_nonfinite))
+                    if case == "nonfinite_sample_in_chunk":
+                        stack.enter_context(patch.object(batch, "_stage", side_effect=chunk_with_nonfinite))
+                    if case == "overflowing_energy":
+                        stack.enter_context(patch.object(reduction, "reduce", side_effect=overflowing_reduction))
                     run.step(state, state, control, dt=DT)
                 stats = run.last_stats
+                if case in ("nonfinite_sample_in_chunk", "overflowing_energy"):
+                    test.assertEqual(len(injected), 1)
                 test.assertEqual(calls[0][0], int(ContactStatus.INVALID_GEOMETRY))
                 test.assertTrue(stats.rolled_back, f"restarted: {stats.status}: {stats.failure_reason}")
                 test.assertEqual(stats.predictor_fallbacks, 0)
                 test.assertNotIn("predictor_fallback", stats.variational)
                 test.assertEqual(len(calls), 1, "the step evaluated a restart point")
                 test.assertEqual(stats.status, SolverMonolithic.Status.NONFINITE)
+                if case == "nonfinite_sample_in_chunk":
+                    # The merged flags report the hidden nonfinite code next to the geometry code.
+                    test.assertEqual(
+                        calls[0][2] & (1 << int(ContactStatus.NONFINITE)), 1 << int(ContactStatus.NONFINITE)
+                    )
                 for name, value in before.items():
                     np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
 
