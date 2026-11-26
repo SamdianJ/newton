@@ -276,17 +276,18 @@ def _extract_scalar_diagonal(
 
 @wp.func
 def _diagonal_scale(
-    raw: Any, dynamic: Any, epsilon_d: Any, i: int, diagonal: Any, scale: Any, floor_count: Any, status: Any
+    raw: Any, dynamic: Any, epsilon_d: Any, i: int, diagonal: Any, scale: Any, floor_count: Any, status: Any, w: int
 ):
+    # A row that cannot be scaled fails its own world ``w``.
     zero = type(raw)(0.0)
     floor = epsilon_d * dynamic
     if not wp.isfinite(raw) or not wp.isfinite(dynamic) or not wp.isfinite(floor) or raw <= zero or dynamic <= zero:
-        wp.atomic_max(status, 0, 10)
+        wp.atomic_max(status, w, 10)
         return
     d = wp.max(raw, floor)
     s = type(raw)(1.0) / wp.sqrt(d)
     if not wp.isfinite(s):
-        wp.atomic_max(status, 0, 10)
+        wp.atomic_max(status, w, 10)
         return
     diagonal[i] = d
     scale[i] = s
@@ -303,9 +304,11 @@ def _build_monolithic_symmetric_scaling(
     scale: wp.array[Any],
     floor_count: wp.array[int],
     status: wp.array[int],
+    row_world: wp.array[int],
 ):
     i = wp.tid()
-    _diagonal_scale(matrix_diagonal[i], dynamic_diagonal[i], epsilon_d, i, diagonal, scale, floor_count, status)
+    w = row_world[i]
+    _diagonal_scale(matrix_diagonal[i], dynamic_diagonal[i], epsilon_d, i, diagonal, scale, floor_count, status, w)
 
 
 @wp.kernel
@@ -320,22 +323,24 @@ def _build_mixed_scaling(
     scale: wp.array[Any],
     floor_count: wp.array[int],
     status: wp.array[int],
+    row_world: wp.array[int],
 ):
     i = wp.tid()
+    w = row_world[i]
     if coordinate_mask[i] != 0:
         # The same explicit change of units as build_coordinate_scaling.
         s = coordinate_scale[i]
         zero = type(s)(0.0)
         d = type(s)(1.0) / (s * s)
         if not wp.isfinite(s) or s <= zero or not wp.isfinite(d) or d <= zero:
-            wp.atomic_max(status, 0, 10)
+            wp.atomic_max(status, w, 10)
             return
         dynamic_diagonal[i] = d
         diagonal[i] = d
         scale[i] = s
         return
     dynamic_diagonal[i] = dynamic_input[i]
-    _diagonal_scale(matrix_diagonal[i], dynamic_input[i], epsilon_d, i, diagonal, scale, floor_count, status)
+    _diagonal_scale(matrix_diagonal[i], dynamic_input[i], epsilon_d, i, diagonal, scale, floor_count, status, w)
 
 
 @wp.kernel
@@ -431,6 +436,7 @@ def build_scaling(
                 dynamic_diagonal,
                 self.dynamic_diagonal,
                 self._status,
+                self.row_world,
                 self.floor_count,
                 matrix.offsets,
                 matrix.columns,
@@ -485,6 +491,7 @@ def build_mixed_scaling(
                 *inputs,
                 self.dynamic_diagonal,
                 self._status,
+                self.row_world,
                 self.floor_count,
                 matrix.offsets,
                 matrix.columns,
@@ -525,6 +532,7 @@ def _build_mixed_scaling_device(self, dynamic_diagonal, coordinate_scale, coordi
             self.scale,
             self.floor_count,
             self._status,
+            self.row_world,
         ],
         device=self.device,
     )
@@ -552,6 +560,7 @@ def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
             self.scale,
             self.floor_count,
             self._status,
+            self.row_world,
         ],
         device=self.device,
     )

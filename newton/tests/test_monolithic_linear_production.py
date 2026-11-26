@@ -55,7 +55,8 @@ def make_plan(device, matrix, rhs, *, nq=1, config=None, scale=None, lower_q=Non
     )
 
 
-def solve(plan, *, warm=False, regularization=0.0, graph=False):
+def solve(plan, *, warm=False, regularization=0.0, graph=False, worlds=False):
+    """Solve once; ``worlds`` returns the result of every world instead of a single-world plan's result."""
     plan.set_solve_parameters(regularization=regularization, zero_initial_guess=not warm)
     if graph:
         if plan.graph is None:
@@ -63,7 +64,7 @@ def solve(plan, *, warm=False, regularization=0.0, graph=False):
         plan.replay()
     else:
         plan.enqueue_solve()
-    return plan.collect_result()
+    return plan.collect_results() if worlds else plan.collect_result()
 
 
 def test_small_systems(test, device):
@@ -230,7 +231,7 @@ def test_all_heavy_kernels_masked(test, device):
         wp.launch(
             impl._masked_update,
             4,
-            [plan.y, plan.r, plan.p, plan.ap, plan.scalars, plan.state, plan.error],
+            [plan.y, plan.r, plan.p, plan.ap, plan.scalars, plan.state, plan.error, plan.row_world],
             device=device,
         )
         for name in names:
@@ -647,12 +648,11 @@ def _vectors(seed, shape, native):
 
 
 def _products(plan, a, b, pair=("r", "z")):
-    """The plan's dot product of ``a`` and ``b`` as its solve takes it: per world, and over all worlds.
+    """Every world's dot product of ``a`` and ``b`` as the plan's solve takes it.
 
     ``pair`` names the two plan vectors that hold them: the solve takes ``r . z`` and ``p . ap``.
     """
-    wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=plan.device)
-    plan.segment_products.fill_(123)
+    wp.launch(impl._initialize_state, plan.world_count, [plan.state, plan.error, plan.scalars, 200], device=plan.device)
     plan.products.fill_(123)
     # The other pair holds values whose product is far from the one asked for.
     for name in ("r", "z", "p", "ap"):
@@ -661,7 +661,7 @@ def _products(plan, a, b, pair=("r", "z")):
     first.assign(np.asarray(a).reshape(-1))
     second.assign(np.asarray(b).reshape(-1))
     plan._emit_products(first, second)
-    return plan.segment_products.numpy().copy(), plan.products.numpy()[0]
+    return plan.products.numpy().copy()
 
 
 @functools.cache
@@ -719,9 +719,8 @@ def test_world_product_paths(test, device):
     )
     test.assertIsNone(uneven._products_kernel)
     a, b = _vectors(3, 18, np.float32)
-    worlds, total = _products(uneven, a, b)
+    worlds = _products(uneven, a, b)
     np.testing.assert_allclose(worlds, [a[:6].astype(float) @ b[:6], a[6:].astype(float) @ b[6:]], rtol=1e-5)
-    test.assertEqual(total, np.float32(np.float32(0) + worlds[0] + worlds[1]))
     # A tiled plan takes products of its own vectors only.
     tiled = _row_worlds(device, 2, 6)
     if device.is_cuda:
@@ -751,10 +750,9 @@ def test_tiled_products_match_fused(test, device):
                     float(expected), a.astype(np.longdouble) @ b.astype(np.longdouble), rtol=1e-3
                 )
                 for pair in (("r", "z"), ("p", "ap")):
-                    worlds, total = _products(plan, a, b, pair)
+                    worlds = _products(plan, a, b, pair)
                     with test.subTest(dtype=native.__name__, rows=rows, seed=seed, pair=pair):
-                        # The scalar the guards read, then the world's own entry.
-                        test.assertEqual(total.tobytes(), expected.tobytes())
+                        test.assertEqual(worlds.shape, (1,))
                         test.assertEqual(worlds[0].tobytes(), expected.tobytes())
 
 
@@ -765,24 +763,19 @@ def test_world_products(test, device):
             for rows in (*TILE_ROWS, 300, 2052):
                 batch, alone = _row_worlds(device, worlds, rows, dtype), _row_worlds(device, 1, rows, dtype)
                 a, b = _vectors(7 * rows + worlds, (worlds, rows), native)
-                got, total = _products(batch, a, b)
+                got = _products(batch, a, b)
                 with test.subTest(dtype=native.__name__, worlds=worlds, rows=rows):
                     different = 0
                     for w in range(worlds):
-                        single, single_total = _products(alone, a[w], b[w])
-                        # The product the solve of the world alone uses, then that plan's own per-world entry.
-                        test.assertEqual(got[w].tobytes(), single_total.tobytes(), w)
-                        test.assertEqual(single[0].tobytes(), single_total.tobytes(), w)
+                        single = _products(alone, a[w], b[w])
+                        test.assertEqual(single.shape, (1,))
+                        test.assertEqual(got[w].tobytes(), single[0].tobytes(), w)
                         # The same world placed first: the result does not depend on the world's position.
-                        moved, _ = _products(batch, np.roll(a, -w, axis=0), np.roll(b, -w, axis=0))
+                        moved = _products(batch, np.roll(a, -w, axis=0), np.roll(b, -w, axis=0))
                         test.assertEqual(moved[0].tobytes(), got[w].tobytes(), w)
                         different += got[w] != got[0]
                     test.assertGreater(different, 0)
-                    expected = native(0)
-                    for value in got:
-                        expected = expected + value
-                    test.assertEqual(total.tobytes(), native(expected).tobytes())
-                    test.assertEqual(int(batch.error.numpy()[0]), 0)
+                    np.testing.assert_array_equal(batch.error.numpy(), 0)
                     # Both plans chose their path by themselves, and chose the same one.
                     test.assertEqual(batch._products_kernel is None, alone._products_kernel is None)
 
@@ -793,21 +786,22 @@ def test_world_products_isolated(test, device):
         for rows in (*TILE_ROWS, 2052):
             plan = _row_worlds(device, 3, rows, dtype)
             a, b = _vectors(11 * rows, (3, rows), native)
-            clean, _ = _products(plan, a, b)
+            clean = _products(plan, a, b)
             poisoned_a, poisoned_b = a.copy(), b.copy()
             # The rows next to both neighbours: the first and the last of the middle world.
             poisoned_a[1, 0], poisoned_b[1, -1] = np.nan, np.inf
-            got, total = _products(plan, poisoned_a, poisoned_b)
+            got = _products(plan, poisoned_a, poisoned_b)
             with test.subTest(dtype=native.__name__, rows=rows):
                 for w in (0, 2):
                     test.assertEqual(got[w].tobytes(), clean[w].tobytes(), w)
                     test.assertTrue(np.isfinite(got[w]))
                 if plan._products_kernel is not None:
-                    # Tiled products carry the nonfinite value to the guards of the solve.
+                    # Tiled products carry the nonfinite value to the guards of that world.
                     test.assertFalse(np.isfinite(got[1]))
-                    test.assertFalse(np.isfinite(total))
+                    np.testing.assert_array_equal(plan.error.numpy(), 0)
                 else:
-                    test.assertNotEqual(int(plan.error.numpy()[0]), 0)
+                    # The chunk reduction flags the world that holds the nonfinite rows, and only it.
+                    np.testing.assert_array_equal(plan.error.numpy() != 0, [False, True, False])
 
 
 def test_tiled_products_in_a_graph(test, device):
@@ -827,14 +821,17 @@ def test_tiled_products_in_a_graph(test, device):
                 rows_out = []
                 for rhs in right:
                     plan.rhs.assign(rhs)
-                    result = solve(plan, graph=graph)
-                    rows_out.append((result.status, result.iterations, plan.y.numpy().copy()))
+                    results = solve(plan, graph=graph, worlds=True)
+                    test.assertEqual(len(results), worlds)
+                    rows_out.append(
+                        ({r.status for r in results}, tuple(r.iterations for r in results), plan.y.numpy().copy())
+                    )
                 test.assertEqual(plan.graph is not None, graph)
                 runs[graph] = rows_out
             for index, (direct, replayed) in enumerate(zip(runs[False], runs[True], strict=True)):
                 with test.subTest(dtype=native.__name__, worlds=worlds, solve=index):
-                    test.assertEqual(direct[0], impl.ProductionStatus.SUCCESS)
-                    test.assertGreater(direct[1], 3)
+                    test.assertEqual(direct[0], {impl.ProductionStatus.SUCCESS})
+                    test.assertGreater(min(direct[1]), 3)
                     test.assertEqual(direct[:2], replayed[:2])
                     test.assertEqual(direct[2].tobytes(), replayed[2].tobytes())
                     solution = np.linalg.solve(matrix, right[index].reshape(worlds, rows).T.astype(float)).T

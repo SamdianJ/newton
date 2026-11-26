@@ -286,14 +286,13 @@ class MonolithicLinearLayout:
     def world_count(self) -> int:
         return len(self.world_segments) - 1
 
-    @property
-    def groups(self) -> tuple[tuple[str, int, int], ...]:
-        """Return the global group followed by each nonempty actor range."""
-        groups = [("global", 0, self.scalar_dof_count)]
+    def _actor_groups(self, actors, trees):
+        """Name the residual groups of ``actors``; ``trees`` is the number of articulations among them."""
+        groups = []
         rigid_ids = {start: source for source, start in self.rigid_ranges}
         material_ids = {(kind, start): (source, xyz, theta) for kind, source, start, xyz, theta in self.material_ranges}
         arm_ids = {start: source for source, start, _ in self.articulation_ranges}
-        for kind, start, count in self.actor_ranges:
+        for kind, start, count in actors:
             if kind == "rigid":
                 groups.extend(
                     ((f"rigid_{rigid_ids[start]}_t", start, 3), (f"rigid_{rigid_ids[start]}_r", start + 3, 3))
@@ -304,11 +303,35 @@ class MonolithicLinearLayout:
                     groups.append((f"{kind}_{source}_x", start, xyz))
                 if theta:
                     groups.append((f"{kind}_{source}_theta", start + xyz, theta))
-            elif kind == "articulation" and count and len(arm_ids) > 1:
+            elif kind == "articulation" and count and trees > 1:
                 groups.append((f"articulation_{arm_ids[start]}", start, count))
             elif count:
                 groups.append((kind, start, count))
-        return tuple(groups)
+        return groups
+
+    @property
+    def groups(self) -> tuple[tuple[str, int, int], ...]:
+        """Return the global group followed by each nonempty actor range."""
+        trees = len({start for _, start, _ in self.articulation_ranges})
+        return (("global", 0, self.scalar_dof_count), *self._actor_groups(self.actor_ranges, trees))
+
+    @property
+    def world_groups(self) -> tuple[tuple[int, str, int, int], ...]:
+        """Return the residual groups world by world, as ``(world, name, start, count)``.
+
+        Each world contributes the group of all its rows, named ``"global"``,
+        followed by its actor groups, named as in a layout of that world alone:
+        a world with one articulation calls it ``"articulation"``. A group has
+        the same position within its world in a batch and alone. For one world
+        this is :attr:`groups` with world 0.
+        """
+        table = []
+        for world, (first, last) in enumerate(itertools.pairwise(self.world_segments)):
+            actors = [actor for actor in self.actor_ranges if first <= actor[1] < last and actor[2]]
+            trees = len({start for _, start, _ in self.articulation_ranges if first <= start < last})
+            table.append((world, "global", first, last - first))
+            table.extend((world, *group) for group in self._actor_groups(actors, trees))
+        return tuple(table)
 
     def indices(self, kind, source_index=None):
         """Return local-to-global scalar rows for one supported actor type."""
@@ -425,6 +448,13 @@ class MonolithicLinearSolveResult:
     prepare_seconds: float = 0.0
     capture_seconds: float = 0.0
     graph_rebuilt: bool = False
+    world_results: tuple = ()
+    """The PCG result of every world of a layout of several worlds; empty for one world.
+
+    The other fields then summarize the batch: the status is that of the first
+    world that did not succeed, counts and slots are the largest over the
+    worlds, and the output is valid only if every world's is.
+    """
 
 
 @dataclass(frozen=True, slots=True)

@@ -33,19 +33,29 @@ def _assemble_rigid_preconditioner(
 
 
 @wp.kernel
-def _factor_rigid_cholesky(matrix: wp.array3d[Any], factor: wp.array3d[Any], tolerance: Any, status: wp.array[int]):
+def _factor_rigid_cholesky(
+    matrix: wp.array3d[Any],
+    factor: wp.array3d[Any],
+    tolerance: Any,
+    status: wp.array[int],
+    rows: wp.array2d[int],
+    row_world: wp.array[int],
+):
+    # A block that cannot be factored fails the world of its rows.
     body = wp.tid()
+    first = rows[body, 0]
+    w = row_world[first]
     for i in range(6):
         for j in range(i + 1):
             value = matrix[body, i, j]
             for k in range(j):
                 value -= factor[body, i, k] * factor[body, j, k]
             if not wp.isfinite(value):
-                wp.atomic_max(status, 0, 16)
+                wp.atomic_max(status, w, 16)
                 return
             if i == j:
                 if value <= tolerance:
-                    wp.atomic_max(status, 0, 12)
+                    wp.atomic_max(status, w, 12)
                     return
                 factor[body, i, j] = wp.sqrt(value)
             else:
@@ -121,20 +131,23 @@ def _factor_monolithic_q_cholesky(
     blocks: wp.array[wp.vec3i],
     tolerance: Any,
     status: wp.array[int],
+    row_world: wp.array[int],
 ):
     block = blocks[wp.tid()]
     n, offset = block[1], block[2]
+    first = block[0]
+    w = row_world[first]
     for i in range(n):
         for j in range(i + 1):
             value = matrix[offset + i * n + j]
             for k in range(j):
                 value -= factor[offset + i * n + k] * factor[offset + j * n + k]
             if not wp.isfinite(value):
-                wp.atomic_max(status, 0, 16)
+                wp.atomic_max(status, w, 16)
                 return
             if i == j:
                 if value <= tolerance:
-                    wp.atomic_max(status, 0, 12)
+                    wp.atomic_max(status, w, 12)
                     return
                 factor[offset + i * n + j] = wp.sqrt(value)
             else:
@@ -147,8 +160,12 @@ def _factor_monolithic_x_cholesky(
     factor: wp.array[Any],
     tolerance: Any,
     status: wp.array[int],
+    x_start: int,
+    row_world: wp.array[int],
 ):
     particle = wp.tid()
+    first = x_start + 3 * particle
+    w = row_world[first]
     a, lower = matrix[particle], factor.dtype()
     for i in range(3):
         for j in range(i + 1):
@@ -156,11 +173,11 @@ def _factor_monolithic_x_cholesky(
             for k in range(j):
                 value -= lower[i, k] * lower[j, k]
             if not wp.isfinite(value):
-                wp.atomic_max(status, 0, 16)
+                wp.atomic_max(status, w, 16)
                 return
             if i == j:
                 if value <= tolerance:
-                    wp.atomic_max(status, 0, 12)
+                    wp.atomic_max(status, w, 12)
                     return
                 lower[i, j] = wp.sqrt(value)
             else:
@@ -277,6 +294,7 @@ def factor_actor_preconditioner(
             ),
             (
                 self._status,
+                self.row_world,
                 self.aq_actor_dense,
                 self.scale,
                 self._q_preconditioner,
@@ -330,7 +348,7 @@ def _factor_actor_device(self, pivot_tolerance):
     wp.launch(
         _factor_rigid_cholesky,
         len(self.layout.rigid_ranges),
-        [self._rigid_preconditioner, self._rigid_cholesky, tolerance, self._status],
+        [self._rigid_preconditioner, self._rigid_cholesky, tolerance, self._status, self.rigid_rows, self.row_world],
         device=self.device,
     )
     wp.launch(
@@ -366,13 +384,27 @@ def _factor_actor_device(self, pivot_tolerance):
     wp.launch(
         _factor_monolithic_q_cholesky,
         self.q_blocks.size,
-        [self._q_preconditioner.flatten(), self._q_cholesky.flatten(), self.q_blocks, tolerance, self._status],
+        [
+            self._q_preconditioner.flatten(),
+            self._q_cholesky.flatten(),
+            self.q_blocks,
+            tolerance,
+            self._status,
+            self.row_world,
+        ],
         device=self.device,
     )
     if self.layout.dynamic_particle_count:
         wp.launch(
             _factor_monolithic_x_cholesky,
             self.layout.dynamic_particle_count,
-            [self._x_preconditioner, self._x_cholesky, tolerance, self._status],
+            [
+                self._x_preconditioner,
+                self._x_cholesky,
+                tolerance,
+                self._status,
+                self.layout.x_scalar_offset,
+                self.row_world,
+            ],
             device=self.device,
         )

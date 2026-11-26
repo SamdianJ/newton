@@ -35,25 +35,49 @@ def linear_rounding(dtype):
 
 
 def group_data(layout):
-    """Build row membership and compatibility views from the active layout."""
-    groups = layout.groups
+    """Build row membership and compatibility views from the active layout.
+
+    Groups are those of ``layout.world_groups``. Returns the actor group of
+    every row (the group of all its world's rows where no actor group covers
+    it) and, per world, the indices of that world's whole, articulation and tet
+    groups (-1 where absent), flattened to ``3 * world_count`` entries.
+    """
+    table = layout.world_groups
     membership = np.zeros(layout.scalar_dof_count, dtype=np.int32)
-    aliases = [0, -1, -1]
-    for index, (kind, start, count) in enumerate(groups[1:], 1):
+    aliases = np.full((layout.world_count, 3), -1, dtype=np.int32)
+    for index, (world, kind, start, count) in enumerate(table):
         membership[start : start + count] = index
-        if kind == "articulation":
-            aliases[1] = index
+        if kind == "global":
+            aliases[world, 0] = index
+        elif kind == "articulation":
+            aliases[world, 1] = index
         elif kind == "tet":
-            aliases[2] = index
-    return membership, np.asarray(aliases, dtype=np.int32)
+            aliases[world, 2] = index
+    return membership, aliases.reshape(-1)
+
+
+def world_group_data(layout):
+    """Return each group's world and each world's first group (one more entry closes the last world)."""
+    table = layout.world_groups
+    worlds = np.array([world for world, _, _, _ in table], dtype=np.int32)
+    starts = np.searchsorted(worlds, np.arange(layout.world_count + 1)).astype(np.int32)
+    if np.any(np.diff(worlds) < 0):
+        raise ValueError("World groups must be ordered by world")
+    return worlds, starts
+
+
+def row_worlds(layout):
+    """Return the world of every scalar row."""
+    segments = np.asarray(layout.world_segments, dtype=np.int64)
+    return np.repeat(np.arange(layout.world_count, dtype=np.int32), np.diff(segments))
 
 
 def group_policy(layout, config, *, require_limits=True):
-    """Preserve existing q/x floors and caps while ordering by layout groups."""
+    """Preserve existing q/x floors and caps while ordering by the layout's world groups."""
     names = {"global": 0, "articulation": 1, "tet": 2}
     floors = (config.residual_floor_global, config.residual_floor_q, config.residual_floor_x)
     limits = getattr(config, "residual_norm_limits", None) or (float("inf"),) * 3
-    keys = [names.get(kind, 2 if kind.endswith(("_t", "_x")) else 1) for kind, _, _ in layout.groups]
+    keys = [names.get(kind, 2 if kind.endswith(("_t", "_x")) else 1) for _, kind, _, _ in layout.world_groups]
     complete_limits = getattr(config, "group_norm_limits", None)
     complete_floors = getattr(config, "group_residual_floors", None)
     if layout.material_ranges and (complete_floors is None or (require_limits and complete_limits is None)):
@@ -78,9 +102,12 @@ def residual_converged(
     limits: wp.array[float],
     rounding_offset: int,
     rounding: float,
+    first: int,
+    last: int,
 ):
+    """Whether every group ``first <= k < last``, the groups of one world, meets its residual target."""
     accepted = bool(True)
-    for k in range(floors.shape[0]):
+    for k in range(first, last):
         target = wp.max(
             wp.float64(rtol) * wp.max(wp.float64(norms[rhs_offset + k]), wp.float64(floors[k])), wp.float64(atol)
         )
@@ -103,9 +130,10 @@ def block_drift(gap: Any, true_norm: Any, floor: float):
 
 
 @wp.func
-def max_block_drift(norms: wp.array[Any], gap_offset: int, floors: wp.array[float]):
+def max_block_drift(norms: wp.array[Any], gap_offset: int, floors: wp.array[float], first: int, last: int):
+    """Largest residual gap, relative to the true residual, over the groups ``first <= k < last`` of one world."""
     drift = wp.float64(0.0)
-    for k in range(floors.shape[0]):
+    for k in range(first, last):
         if not wp.isfinite(norms[gap_offset + k]) or not wp.isfinite(norms[k]):
             return wp.float64(wp.nan)
         drift = wp.max(drift, block_drift(norms[gap_offset + k], norms[k], floors[k]))

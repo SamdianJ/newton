@@ -35,7 +35,7 @@ from .linear_types import (
     MonolithicPcgConfig,
     MonolithicPcgWarmStart,
 )
-from .pcg_common import group_data, group_policy, linear_rounding
+from .pcg_common import group_data, group_policy, linear_rounding, row_worlds, world_group_data
 from .pcg_production_kernels import (
     _NONFINITE,
     REDUCTION_CHUNK,
@@ -71,7 +71,6 @@ from .pcg_production_kernels import (
     _replace_recursive,
     _residual_and_maxima,
     _sum_products,
-    _sum_world_products,
 )
 
 PCG_POLICY = "masked_smart_restart_v3"
@@ -221,16 +220,19 @@ class MaskedPcgPlan:
         self.device = wp.get_device(y.device)
         if self.device.is_capturing:
             raise RuntimeError("Construct/bind the plan outside graph capture")
+        # Every per-world array has one entry per world of the layout; a default layout has one world.
+        worlds = 1 if layout is None else layout.world_count
         self._cloth_preconditioner = cloth_preconditioner
         self._cloth_signature = None if cloth_preconditioner is None else cloth_preconditioner.signature()
-        self._cloth_active = None if cloth_preconditioner is None else wp.zeros(1, dtype=int, device=self.device)
+        self._cloth_active = None if cloth_preconditioner is None else wp.zeros(worlds, dtype=int, device=self.device)
         self._cable_preconditioner = cable_preconditioner
         self._cable_signature = None if cable_preconditioner is None else cable_preconditioner.signature()
-        self._cable_active = None if cable_preconditioner is None else wp.zeros(1, dtype=int, device=self.device)
+        self._cable_active = None if cable_preconditioner is None else wp.zeros(worlds, dtype=int, device=self.device)
         self._material_operator = material_operator
         self._material_signature = None if material_operator is None else material_operator.signature()
-        self._material_active = None if material_operator is None else wp.zeros(1, dtype=int, device=self.device)
+        self._material_active = None if material_operator is None else wp.zeros(worlds, dtype=int, device=self.device)
         self.n = y.size
+        self.world_count = worlds
         # Owned vectors use the solution's precision; stopping thresholds are FP32 and compared in FP64.
         self.dtype = y.dtype
         self.matrix_type = wp.mat33d if self.dtype == wp.float64 else wp.mat33
@@ -251,10 +253,16 @@ class MaskedPcgPlan:
         self.rigid_rows = wp.zeros((0, 6), dtype=int, device=self.device) if rigid_rows is None else rigid_rows
         if (self.layout.q_dof_count, self.layout.dynamic_particle_count) != (self.nq, self.nx):
             raise ValueError("PCG factors do not match the actor layout")
+        # Residual groups are those of the layout's worlds: each world's whole group, then its actor groups.
+        table = self.layout.world_groups
         membership, aliases = group_data(self.layout)
-        self.group_count = len(self.layout.groups)
+        group_world, group_start = world_group_data(self.layout)
+        self.group_count = len(table)
         self.row_groups = wp.array(membership, dtype=int, device=self.device)
         self.compat_groups = wp.array(aliases, dtype=int, device=self.device)
+        self.row_world = wp.array(row_worlds(self.layout), dtype=int, device=self.device)
+        self.group_world = wp.array(group_world, dtype=int, device=self.device)
+        self.group_start = wp.array(group_start, dtype=int, device=self.device)
         floors, _ = group_policy(self.layout, self.config, require_limits=False)
         self.group_floors = wp.array(floors, dtype=float, device=self.device)
         if self.n <= 0 or self.n != self.layout.scalar_dof_count:
@@ -312,7 +320,6 @@ class MaskedPcgPlan:
         self._binding_signature = tuple(map(_signature, (*arrays, self.delta)))
         for name in ("r", "z", "p", "ap", "magnitude", "true_r", "gap", "temporary", "delta_candidate"):
             setattr(self, name, wp.zeros(self.n, dtype=self.dtype, device=self.device))
-        self.products = wp.zeros(1, dtype=self.dtype, device=self.device)
         # Products reduce fixed chunks of each world segment, so a world's chunk
         # tree does not depend on how many worlds precede or follow it.
         segments = self.layout.world_segments
@@ -326,26 +333,38 @@ class MaskedPcgPlan:
         )
         self.segment_chunks = wp.array(np.asarray(segment_chunks, dtype=np.int32), dtype=int, device=self.device)
         self.product_partials = wp.zeros(len(product_chunks), dtype=self.dtype, device=self.device)
-        self.segment_products = wp.zeros(self.layout.world_count, dtype=self.dtype, device=self.device)
-        # Residual norms reduce fixed chunks of each contiguous convergence group.
-        chunks, group_chunks = [], [0]
-        for group, (_, start, count) in enumerate(self.layout.groups[1:], 1):
+        # One dot product per world; the guards of a world read its own.
+        self.products = wp.zeros(worlds, dtype=self.dtype, device=self.device)
+        # Residual norms reduce fixed chunks of each contiguous convergence group. Chunks are stored
+        # world by world, so a world's whole group combines the chunks of its own actor groups in order.
+        chunks = []
+        group_chunks = np.zeros((self.group_count, 2), dtype=np.int32)
+        whole = 0
+        for group, (_, name, start, count) in enumerate(table):
+            first = len(chunks)
+            if name == "global":
+                # A world's whole group comes first and spans the chunks of the groups that follow it.
+                whole = group
+                group_chunks[whole] = first, first
+                continue
             end = start + count
             chunks.extend((group, i, min(i + REDUCTION_CHUNK, end)) for i in range(start, end, REDUCTION_CHUNK))
-            group_chunks.append(len(chunks))
+            group_chunks[group] = first, len(chunks)
+            group_chunks[whole, 1] = len(chunks)
         chunks = np.asarray(chunks, dtype=np.int32).reshape(-1, 3)
         self.chunk_group, self.chunk_start, self.chunk_end = (
             wp.array(chunks[:, k], dtype=int, device=self.device) for k in range(3)
         )
-        self.group_chunks = wp.array(np.asarray(group_chunks, dtype=np.int32), dtype=int, device=self.device)
+        self.group_chunks = wp.array(group_chunks, dtype=int, device=self.device)
         self.norm_partials = wp.zeros((len(chunks), 8), dtype=self.dtype, device=self.device)
-        self.scalars = wp.zeros(3, dtype=self.dtype, device=self.device)
+        # Per world: gamma, alpha and beta.
+        self.scalars = wp.zeros(3 * worlds, dtype=self.dtype, device=self.device)
         # Per group: true residual, residual gap, rhs and |A| |y| norms.
         self.maxima = wp.zeros(4 * self.group_count, dtype=self.dtype, device=self.device)
         self.sums = wp.zeros(4 * self.group_count, dtype=self.dtype, device=self.device)
         self.norms = wp.zeros(4 * self.group_count, dtype=self.dtype, device=self.device)
-        self.error = wp.zeros(1, dtype=int, device=self.device)
-        self.state = wp.zeros(1, dtype=_DeviceResult, device=self.device)
+        self.error = wp.zeros(worlds, dtype=int, device=self.device)
+        self.state = wp.zeros(worlds, dtype=_DeviceResult, device=self.device)
         self.regularization = wp.zeros(1, dtype=self.dtype, device=self.device)
         self.zero_guess = wp.ones(1, dtype=int, device=self.device)
         self.condition = wp.zeros(1, dtype=int, device=self.device)
@@ -353,7 +372,7 @@ class MaskedPcgPlan:
         # The absolute tolerance follows each Newton iterate's limits, so it is a
         # bound value rather than part of the captured schedule.
         self.absolute_tolerance = wp.full(
-            1, float(self.config.linear_absolute_tolerance), dtype=float, device=self.device
+            worlds, float(self.config.linear_absolute_tolerance), dtype=float, device=self.device
         )
         self._conditional_graph_supported = self.device.is_cuda and wp.is_conditional_graph_supported()
         # Worlds of one row count that fits a tile take their dots in one tile each, whatever the
@@ -392,6 +411,7 @@ class MaskedPcgPlan:
         self.params.absolute_tolerance = self.absolute_tolerance
         self.params.floors = self.group_floors
         self.params.aliases = self.compat_groups
+        self.params.group_start = self.group_start
         self.params.replacement_threshold = float(c.residual_replacement_threshold)
         self.params.residual_norm_limits = self.residual_norm_limits
         self.params.rounding = linear_rounding(self.dtype)
@@ -546,6 +566,7 @@ class MaskedPcgPlan:
                 self.ap,
                 self.state,
                 self.error,
+                self.row_world,
                 checkpoint,
             ],
         )
@@ -562,12 +583,13 @@ class MaskedPcgPlan:
                     x,
                     self.magnitude,
                     self.state,
+                    self.row_world,
                 ],
             )
         if self._material_operator is not None:
             # Element tangents applied to element-relative displacements, in the
             # same scaled units, after the assembled rows have been written.
-            self._launch(_phase_mask, 1, [self.state, checkpoint, self._material_active])
+            self._launch(_phase_mask, self.world_count, [self.state, checkpoint, self._material_active])
             self._material_operator.add_product(
                 x,
                 self.scale,
@@ -585,56 +607,67 @@ class MaskedPcgPlan:
                 raise ValueError("Tiled products are taken of the plan's own r, z, p and ap")
             wp.launch_tiled(
                 self._products_kernel,
-                dim=self.layout.world_count,
-                inputs=[views[id(a)], views[id(b)], self.segment_products, self.state],
+                dim=self.world_count,
+                inputs=[views[id(a)], views[id(b)], self.products, self.state],
                 block_dim=PRODUCT_BLOCK_DIM,
                 device=self.device,
             )
-            self._launch(_sum_world_products, 1, [self.segment_products, self.products, self.state])
         else:
             partials = self.product_partials
             self._launch(
                 _chunk_products,
                 partials.size,
-                [a, b, self.product_start, self.product_end, partials, self.state, self.error],
+                [a, b, self.product_start, self.product_end, partials, self.state, self.error, self.row_world],
             )
-            self._launch(
-                _sum_products, 1, [partials, self.segment_chunks, self.segment_products, self.products, self.state]
-            )
+            self._launch(_sum_products, self.world_count, [partials, self.segment_chunks, self.products, self.state])
 
     def _emit_direction(self, slot):
         if self._cloth_preconditioner is not None:
-            self._launch(_active_mask, 1, [self.state, self._cloth_active])
+            self._launch(_active_mask, self.world_count, [self.state, self._cloth_active])
             self._cloth_preconditioner.apply(self.r, self.z, active=self._cloth_active)
         if self._cable_preconditioner is not None:
-            self._launch(_active_mask, 1, [self.state, self._cable_active])
+            self._launch(_active_mask, self.world_count, [self.state, self._cable_active])
             self._cable_preconditioner.apply(self.r, self.z, active=self._cable_active)
         if len(self.layout.rigid_ranges):
             self._launch(
                 _masked_rigid_solve,
                 len(self.layout.rigid_ranges),
-                [self.rigid_cholesky, self.rigid_rows, self.r, self.z, self.state, self.error],
+                [self.rigid_cholesky, self.rigid_rows, self.r, self.z, self.state, self.error, self.row_world],
             )
         if self.nq:  # Static layout test, not a device-dependent branch.
             self._launch(
                 _masked_q_solve,
                 self.q_blocks.size,
-                [self.q_cholesky.flatten(), self.q_blocks, self.r, self.temporary, self.z, self.state, self.error],
+                [
+                    self.q_cholesky.flatten(),
+                    self.q_blocks,
+                    self.r,
+                    self.temporary,
+                    self.z,
+                    self.state,
+                    self.error,
+                    self.row_world,
+                ],
             )
         if self.nx:
             self._launch(
                 _masked_x_solve,
                 self.nx,
-                [self.x_cholesky, self.layout.x_scalar_offset, self.r, self.z, self.state, self.error],
+                [self.x_cholesky, self.layout.x_scalar_offset, self.r, self.z, self.state, self.error, self.row_world],
             )
         self._emit_products(self.r, self.z)
-        self._launch(_gamma_and_beta_guard, 1, [self.products, self.scalars, self.state, self.error, self.params, slot])
-        self._launch(_masked_direction, self.n, [self.z, self.p, self.scalars, self.state, self.error])
-        self._launch(_finish_direction, 1, [self.state, self.error, slot])
+        worlds = self.world_count
+        self._launch(
+            _gamma_and_beta_guard, worlds, [self.products, self.scalars, self.state, self.error, self.params, slot]
+        )
+        self._launch(_masked_direction, self.n, [self.z, self.p, self.scalars, self.state, self.error, self.row_world])
+        self._launch(_finish_direction, worlds, [self.state, self.error, slot])
 
     def _emit_checkpoint(self, slot, *, initial=False, final=False):
         self._emit_matvec(self.y, checkpoint=True)
-        self._launch(_clear_norm_work, 4 * self.group_count, [self.maxima, self.sums, self.state, initial])
+        self._launch(
+            _clear_norm_work, 4 * self.group_count, [self.maxima, self.sums, self.state, self.group_world, initial]
+        )
         self._launch(
             _residual_and_maxima,
             self.n,
@@ -649,6 +682,8 @@ class MaskedPcgPlan:
                 self.state,
                 self.error,
                 self.row_groups,
+                self.row_world,
+                self.group_start,
                 initial,
             ],
         )
@@ -667,19 +702,36 @@ class MaskedPcgPlan:
                 self.norm_partials,
                 self.state,
                 self.error,
+                self.row_world,
+                self.group_start,
                 initial,
             ],
         )
         self._launch(
             _group_norm_sums,
             self.group_count,
-            [self.norm_partials, self.group_chunks, self.sums, self.state, self.error, initial],
+            [
+                self.norm_partials,
+                self.group_chunks,
+                self.sums,
+                self.state,
+                self.error,
+                self.group_world,
+                self.group_start,
+                initial,
+            ],
         )
         self._launch(
-            _finish_norms, 4 * self.group_count, [self.maxima, self.sums, self.norms, self.state, self.error, initial]
+            _finish_norms,
+            4 * self.group_count,
+            [self.maxima, self.sums, self.norms, self.state, self.error, self.group_world, initial],
         )
-        self._launch(_checkpoint_decision, 1, [self.norms, self.state, self.error, self.params, slot, initial, final])
-        self._launch(_replace_recursive, self.n, [self.true_r, self.r, self.state])
+        self._launch(
+            _checkpoint_decision,
+            self.world_count,
+            [self.norms, self.state, self.error, self.params, slot, initial, final],
+        )
+        self._launch(_replace_recursive, self.n, [self.true_r, self.r, self.state, self.row_world])
 
     def enqueue_solve(self, observer=None):
         """Emit bounded PCG with conditional checkpoint batches on supported CUDA graphs.
@@ -714,7 +766,8 @@ class MaskedPcgPlan:
     def _enqueue_solve(self, observer):
         nslots = self.config.maximum_iterations
         interval = self.config.true_residual_interval
-        self._launch(_initialize_state, 1, [self.state, self.error, self.scalars, nslots])
+        worlds = self.world_count
+        self._launch(_initialize_state, worlds, [self.state, self.error, self.scalars, nslots])
         self._launch(_initialize_vectors, self.n, [self.y, self.r, self.zero_guess])
         self._emit_checkpoint(0, initial=True)
         if observer is not None:
@@ -722,14 +775,16 @@ class MaskedPcgPlan:
         self._emit_direction(0)
 
         def iteration(slot, *, checkpoint, final=False):
-            self._launch(_begin_slot, 1, [self.state, self.error, slot])
+            self._launch(_begin_slot, worlds, [self.state, self.error, slot])
             self._emit_matvec(self.p, checkpoint=False)
             self._emit_products(self.p, self.ap)
-            self._launch(_alpha_guard, 1, [self.products, self.scalars, self.state, self.error, self.params, slot])
+            self._launch(_alpha_guard, worlds, [self.products, self.scalars, self.state, self.error, self.params, slot])
             self._launch(
-                _masked_update, self.n, [self.y, self.r, self.p, self.ap, self.scalars, self.state, self.error]
+                _masked_update,
+                self.n,
+                [self.y, self.r, self.p, self.ap, self.scalars, self.state, self.error, self.row_world],
             )
-            self._launch(_finish_update, 1, [self.state, self.error, slot])
+            self._launch(_finish_update, worlds, [self.state, self.error, slot])
             if checkpoint:
                 self._emit_checkpoint(slot, final=final)
                 if observer is not None:
@@ -758,9 +813,13 @@ class MaskedPcgPlan:
         else:
             for slot in range(1, nslots + 1):
                 iteration(slot, checkpoint=slot % interval == 0 or slot == nslots, final=slot == nslots)
-        self._launch(_recover_candidate, self.n, [self.scale, self.y, self.delta_candidate, self.state, self.error])
-        self._launch(_finalize_result, 1, [self.state, self.error])
-        self._launch(_publish_delta, self.n, [self.delta_candidate, self.delta, self.state])
+        self._launch(
+            _recover_candidate,
+            self.n,
+            [self.scale, self.y, self.delta_candidate, self.state, self.error, self.row_world],
+        )
+        self._launch(_finalize_result, worlds, [self.state, self.error])
+        self._launch(_publish_delta, self.n, [self.delta_candidate, self.delta, self.state, self.row_world])
         return self.state
 
     def capture(self):
@@ -817,40 +876,72 @@ class MaskedPcgPlan:
         self.graph = None
         self._in_flight = False
 
-    def collect_result(self):
-        """One packet readback at the PCG boundary. Never call during capture."""
+    def collect_results(self):
+        """One packet readback at the PCG boundary: the result of every world. Never call during capture."""
         if self.device.is_capturing:
-            raise RuntimeError("collect_result() is a host boundary, not capture-safe")
+            raise RuntimeError("collect_results() is a host boundary, not capture-safe")
         if self._failed:
             raise RuntimeError("Cannot collect a failed solve; prepare and solve again")
         try:
-            item = self.state.numpy()[0]
-            status = ProductionStatus(int(item["status"]))
-            if status == ProductionStatus.RUNNING or (
-                status == ProductionStatus.SUCCESS and not bool(item["output_valid"])
-            ):
-                raise RuntimeError("PCG has no terminal result")
-            result = MaskedPcgResult(
-                status=status,
-                enabled=bool(item["enabled"]),
-                pending_check=int(item["pending_check"]),
-                iteration_slots=int(item["slots"]),
-                iterations=int(item["effective_iterations"]),
-                true_residual_checks=int(item["true_residual_checks"]),
-                residual_replacements=int(item["residual_replacements"]),
-                last_true_slot=int(item["last_true_slot"]),
-                convergence_slot=int(item["convergence_slot"]),
-                failure_slot=int(item["failure_slot"]),
-                residual_matches_y=bool(item["residual_current"]),
-                output_valid=bool(item["output_valid"]),
-                ratios=tuple(map(float, item["ratios"])),
-                current_drifts=tuple(map(float, item["drifts"])),
-            )
+            results = []
+            for item in self.state.numpy():
+                status = ProductionStatus(int(item["status"]))
+                if status == ProductionStatus.RUNNING or (
+                    status == ProductionStatus.SUCCESS and not bool(item["output_valid"])
+                ):
+                    raise RuntimeError("PCG has no terminal result")
+                results.append(
+                    MaskedPcgResult(
+                        status=status,
+                        enabled=bool(item["enabled"]),
+                        pending_check=int(item["pending_check"]),
+                        iteration_slots=int(item["slots"]),
+                        iterations=int(item["effective_iterations"]),
+                        true_residual_checks=int(item["true_residual_checks"]),
+                        residual_replacements=int(item["residual_replacements"]),
+                        last_true_slot=int(item["last_true_slot"]),
+                        convergence_slot=int(item["convergence_slot"]),
+                        failure_slot=int(item["failure_slot"]),
+                        residual_matches_y=bool(item["residual_current"]),
+                        output_valid=bool(item["output_valid"]),
+                        ratios=tuple(map(float, item["ratios"])),
+                        current_drifts=tuple(map(float, item["drifts"])),
+                    )
+                )
         except Exception:
             self._abort_solve(submitted=True)
             raise
         self._in_flight = False
-        return result
+        return tuple(results)
+
+    def collect_result(self):
+        """The result of a plan of one world; a plan of several worlds reports through :meth:`collect_results`."""
+        if self.world_count != 1:
+            raise ValueError(f"A plan of {self.world_count} worlds has one result per world; use collect_results()")
+        return self.collect_results()[0]
+
+
+def _batch_result(results):
+    """Summarize the results of several worlds as one: any world that did not succeed decides the status."""
+    failed = next((r for r in results if r.status != ProductionStatus.SUCCESS), None)
+    lead = results[0] if failed is None else failed
+    return MaskedPcgResult(
+        status=lead.status,
+        enabled=any(r.enabled for r in results),
+        pending_check=lead.pending_check,
+        iteration_slots=max(r.iteration_slots for r in results),
+        iterations=max(r.iterations for r in results),
+        true_residual_checks=max(r.true_residual_checks for r in results),
+        residual_replacements=max(r.residual_replacements for r in results),
+        last_true_slot=max(r.last_true_slot for r in results),
+        convergence_slot=max(r.convergence_slot for r in results) if failed is None else -1,
+        failure_slot=lead.failure_slot,
+        residual_matches_y=all(r.residual_matches_y for r in results),
+        output_valid=all(r.output_valid for r in results),
+        # NaN if any world's is: a ratio that is not current must not be hidden by another world's.
+        ratios=tuple(float(np.max([r.ratios[k] for r in results])) for k in range(3)),
+        current_drifts=tuple(float(np.max([r.current_drifts[k] for r in results])) for k in range(3)),
+    )
 
 
 def _bind_device_limits(plan, limits):
@@ -969,14 +1060,16 @@ def solve_pcg_production(
 
         def observer():
             nonlocal checks
-            state = plan.state.numpy()[0]
-            if int(state["true_residual_checks"]) > checks:
-                checks = int(state["true_residual_checks"])
+            # Several worlds are observed as one batch: the latest checkpoint any world reached.
+            state = plan.state.numpy()
+            if int(state["true_residual_checks"].max()) > checks:
+                checks = int(state["true_residual_checks"].max())
                 norms = plan.norms.numpy()[: plan.group_count]
-                history.append((int(state["last_true_slot"]), tuple(map(float, norms))))
+                history.append((int(state["last_true_slot"].max()), tuple(map(float, norms))))
 
         plan.enqueue_solve(observer if observe else None)
-    result = plan.collect_result()
+    results = plan.collect_results()
+    result = results[0] if len(results) == 1 else _batch_result(results)
     workspace._last_masked_pcg_result = result
     if result.status == ProductionStatus.SUCCESS:
         workspace._warm_start_key = workspace._solve_binding(y)
@@ -1004,4 +1097,5 @@ def solve_pcg_production(
         prepare_seconds=prepare_seconds,
         capture_seconds=capture_seconds,
         graph_rebuilt=graph_rebuilt,
+        world_results=results if len(results) > 1 else (),
     )

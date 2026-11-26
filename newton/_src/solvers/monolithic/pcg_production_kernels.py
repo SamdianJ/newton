@@ -33,9 +33,10 @@ _MAX_ITERATIONS = wp.constant(17)
 @wp.struct
 class _Parameters:
     tolerance: float
-    absolute_tolerance: wp.array[float]
+    absolute_tolerance: wp.array[float]  # One per world.
     floors: wp.array[float]
-    aliases: wp.array[int]
+    aliases: wp.array[int]  # Per world: its whole, articulation and tet groups.
+    group_start: wp.array[int]  # First group of every world; one more entry closes the last world.
     replacement_threshold: wp.float64
     residual_norm_limits: wp.array[float]
     rounding: float
@@ -51,6 +52,7 @@ class _DeviceResult:
     slots: int
     cursor: int
     conditional: int
+    scheduled: int  # Whether this world's own loop condition held at the last conditional batch.
     effective_iterations: int
     true_residual_checks: int
     residual_replacements: int
@@ -65,7 +67,7 @@ class _DeviceResult:
 
 @wp.func
 def _failed(s: _DeviceResult, code: int, slot: int):
-    # Only controller kernels write state. Parallel kernels write error[0].
+    # Only controller kernels write state. Parallel kernels write their world's error.
     s.status = code
     s.enabled = 0
     s.pending_check = 0
@@ -82,23 +84,31 @@ def _phase_enabled(s: _DeviceResult, checkpoint: bool):
     return s.status == _RUNNING and s.enabled != 0
 
 
+# Every world solves its own system: one state, one error word, one set of
+# scalars and products per world. Row kernels act on a row by the state of the
+# row's world; controller kernels run once per world. A world that has stopped
+# is neither read nor written by the worlds still running.
+
+
 @wp.kernel
 def _initialize_state(state: wp.array[_DeviceResult], error: wp.array[int], scalars: wp.array[Any], slots: int):
+    w = wp.tid()
     s = _DeviceResult()
     s.status = _RUNNING
     s.enabled = 1
     s.slots = slots
+    s.scheduled = 1
     s.last_true_slot = -1
     s.convergence_slot = -1
     s.failure_slot = -1
     s.ratios = wp.vec3(wp.nan)
     s.drifts = wp.vec3(wp.nan)
-    state[0] = s
-    error[0] = 0
+    state[w] = s
+    error[w] = 0
     zero = scalars.dtype(0.0)
-    scalars[0] = zero  # gamma = r.T z
-    scalars[1] = zero  # alpha
-    scalars[2] = zero  # beta
+    scalars[3 * w] = zero  # gamma = r.T z
+    scalars[3 * w + 1] = zero  # alpha
+    scalars[3 * w + 2] = zero  # beta
 
 
 @wp.kernel
@@ -111,26 +121,36 @@ def _initialize_vectors(y: wp.array[Any], r: wp.array[Any], zero_guess: wp.array
 
 @wp.kernel
 def _begin_slot(state: wp.array[_DeviceResult], error: wp.array[int], slot: int):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
-        s.cursor += 1
+        # A conditional batch advances the cursor of the worlds whose own loop condition held when
+        # the batch was entered, as that world's loop alone would; the others keep theirs.
+        if s.scheduled != 0:
+            s.cursor += 1
         slot = s.cursor
-        state[0] = s
+        state[w] = s
     if s.status != _RUNNING:
         return
     s.restart = 0
     s.recovering = 0
-    if error[0] != 0:
-        s = _failed(s, error[0], slot)
-    state[0] = s
+    if error[w] != 0:
+        s = _failed(s, error[w], slot)
+    state[w] = s
 
 
 @wp.kernel
 def _loop_condition(state: wp.array[_DeviceResult], condition: wp.array[int], limit: int):
-    s = state[0]
-    s.conditional = 1
-    condition[0] = int(s.status == _RUNNING and s.cursor < limit)
-    state[0] = s
+    """Run the next conditional batch while any world is running below the slot limit."""
+    more = int(0)
+    for w in range(state.shape[0]):
+        s = state[w]
+        s.conditional = 1
+        s.scheduled = int(s.status == _RUNNING and s.cursor < limit)
+        if s.scheduled != 0:
+            more = 1
+        state[w] = s
+    condition[0] = more
 
 
 @wp.kernel
@@ -144,13 +164,15 @@ def _masked_scaled_csr_mv(
     out: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
     checkpoint: bool,
 ):
     # Scalar BSR(1x1) has the same row storage as CSR. Do not read matrix
     # entries at all when disabled; merely masking y updates would waste SpMV.
-    if not _phase_enabled(state[0], checkpoint):
-        return
     i = wp.tid()
+    w = row_world[i]
+    if not _phase_enabled(state[w], checkpoint):
+        return
     total = out.dtype(0.0)
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
@@ -158,7 +180,7 @@ def _masked_scaled_csr_mv(
     value = scale[i] * total + regularization[0] * x[i]
     out[i] = value
     if not wp.isfinite(value):
-        wp.atomic_max(error, 0, _NONFINITE)
+        wp.atomic_max(error, w, _NONFINITE)
 
 
 @wp.kernel
@@ -170,11 +192,13 @@ def _masked_q_solve(
     z: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].enabled == 0:
-        return
     block = blocks[wp.tid()]
     q_start, n, offset = block[0], block[1], block[2]
+    w = row_world[q_start]
+    if state[w].enabled == 0:
+        return
     for i in range(n):
         value = r[q_start + i]
         for j in range(i):
@@ -188,7 +212,7 @@ def _masked_q_solve(
         value = value / lower[offset + i * n + i]
         z[q_start + i] = value
         if not wp.isfinite(value):
-            wp.atomic_max(error, 0, _NONFINITE)
+            wp.atomic_max(error, w, _NONFINITE)
 
 
 @wp.kernel
@@ -199,10 +223,12 @@ def _masked_rigid_solve(
     z: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].enabled == 0:
-        return
     body = wp.tid()
+    w = row_world[rows[body, 0]]
+    if state[w].enabled == 0:
+        return
     for i in range(6):
         value = r[rows[body, i]]
         for j in range(i):
@@ -215,7 +241,7 @@ def _masked_rigid_solve(
             value -= factor[body, j, i] * z[rows[body, j]]
         z[rows[body, i]] = value / factor[body, i, i]
         if not wp.isfinite(z[rows[body, i]]):
-            wp.atomic_max(error, 0, 16)
+            wp.atomic_max(error, w, 16)
 
 
 @wp.kernel
@@ -226,12 +252,14 @@ def _masked_x_solve(
     z: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].enabled == 0:
-        return
     particle = wp.tid()
-    lower = lower_blocks[particle]
     base = x_start + 3 * particle
+    w = row_world[base]
+    if state[w].enabled == 0:
+        return
+    lower = lower_blocks[particle]
     v = wp.vector(r[base], r[base + 1], r[base + 2])
     for i in range(3):
         value = r[base + i]
@@ -247,7 +275,7 @@ def _masked_x_solve(
     for i in range(3):
         z[base + i] = v[i]
         if not wp.isfinite(v[i]):
-            wp.atomic_max(error, 0, _NONFINITE)
+            wp.atomic_max(error, w, _NONFINITE)
 
 
 # Fixed-order reductions: each chunk is summed sequentially by one thread, then
@@ -264,15 +292,17 @@ def _chunk_products(
     partials: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].enabled == 0:
-        return
     c = wp.tid()
+    w = row_world[chunk_start[c]]
+    if state[w].enabled == 0:
+        return
     total = partials.dtype(0.0)
     for i in range(chunk_start[c], chunk_end[c]):
         av, bv = a[i], b[i]
         if not wp.isfinite(av) or not wp.isfinite(bv):
-            wp.atomic_max(error, 0, _NONFINITE)
+            wp.atomic_max(error, w, _NONFINITE)
             return
         total += av * bv
     partials[c] = total
@@ -282,37 +312,17 @@ def _chunk_products(
 def _sum_products(
     partials: wp.array[Any],
     segment_chunks: wp.array[int],
-    segment_products: wp.array[Any],
     products: wp.array[Any],
     state: wp.array[_DeviceResult],
 ):
-    """Sum each world's chunks in index order, then the worlds in world order."""
-    if state[0].enabled == 0:
+    """Sum one world's chunks in index order."""
+    w = wp.tid()
+    if state[w].enabled == 0:
         return
-    for w in range(segment_products.shape[0]):
-        segment = products.dtype(0.0)
-        for c in range(segment_chunks[w], segment_chunks[w + 1]):
-            segment += partials[c]
-        segment_products[w] = segment
-    total = products.dtype(0.0)
-    for w in range(segment_products.shape[0]):
-        total += segment_products[w]
-    products[0] = total
-
-
-@wp.kernel
-def _sum_world_products(
-    segment_products: wp.array[Any],
-    products: wp.array[Any],
-    state: wp.array[_DeviceResult],
-):
-    """Sum the worlds' products in world order."""
-    if state[0].enabled == 0:
-        return
-    total = products.dtype(0.0)
-    for w in range(segment_products.shape[0]):
-        total += segment_products[w]
-    products[0] = total
+    segment = products.dtype(0.0)
+    for c in range(segment_chunks[w], segment_chunks[w + 1]):
+        segment += partials[c]
+    products[w] = segment
 
 
 @functools.cache
@@ -328,12 +338,12 @@ def _make_products_kernel(tile_size, dtype):
     def products_kernel(
         a: wp.array2d[dtype],
         b: wp.array2d[dtype],
-        segment_products: wp.array[dtype],
+        products: wp.array[dtype],
         state: wp.array[_DeviceResult],
     ):
-        if state[0].enabled == 0:
-            return
         world, lane = wp.tid()
+        if state[world].enabled == 0:
+            return
         # Each world loads its own row of the (worlds, rows) views, so the tile ends where the
         # world ends: no row of another world enters the product, finite or not.
         av = wp.tile_load(a[world], shape=tile_size)
@@ -343,7 +353,7 @@ def _make_products_kernel(tile_size, dtype):
         # One CTA per world overwrites that world's result: no clear launch or atomic add.
         # Nonfinite inputs propagate to the existing alpha/gamma guards.
         if lane == 0:
-            segment_products[world] = total
+            products[world] = total
 
     return products_kernel
 
@@ -357,14 +367,15 @@ def _alpha_guard(
     params: _Parameters,
     slot: int,
 ):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
         slot = s.cursor
     if s.enabled == 0:
         return
-    curvature = products[0]
-    if error[0] != 0:
-        s = _failed(s, error[0], slot)
+    curvature = products[w]
+    if error[w] != 0:
+        s = _failed(s, error[w], slot)
     elif not wp.isfinite(curvature):
         s = _failed(s, _NONFINITE, slot)
     elif curvature < products.dtype(0.0):
@@ -372,12 +383,12 @@ def _alpha_guard(
     elif curvature == products.dtype(0.0):
         s = _failed(s, _NON_POSITIVE_CURVATURE, slot)
     else:
-        alpha = scalars[0] / curvature  # gamma has already been validated.
+        alpha = scalars[3 * w] / curvature  # gamma has already been validated.
         if not wp.isfinite(alpha):
             s = _failed(s, _NONFINITE, slot)
         else:
-            scalars[1] = alpha
-    state[0] = s
+            scalars[3 * w + 1] = alpha
+    state[w] = s
 
 
 @wp.kernel
@@ -389,14 +400,17 @@ def _masked_update(
     scalars: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].enabled == 0:
-        return  # Do not use alpha=0 masking: 0*NaN is still NaN.
     i = wp.tid()
-    yi = y[i] + scalars[1] * p[i]
-    ri = r[i] - scalars[1] * ap[i]
+    w = row_world[i]
+    if state[w].enabled == 0:
+        return  # Do not use alpha=0 masking: 0*NaN is still NaN.
+    alpha = scalars[3 * w + 1]
+    yi = y[i] + alpha * p[i]
+    ri = r[i] - alpha * ap[i]
     if not wp.isfinite(yi) or not wp.isfinite(ri):
-        wp.atomic_max(error, 0, _NONFINITE)
+        wp.atomic_max(error, w, _NONFINITE)
         return
     y[i] = yi
     r[i] = ri
@@ -404,7 +418,8 @@ def _masked_update(
 
 @wp.kernel
 def _finish_update(state: wp.array[_DeviceResult], error: wp.array[int], slot: int):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
         slot = s.cursor
     if s.enabled == 0:
@@ -412,11 +427,11 @@ def _finish_update(state: wp.array[_DeviceResult], error: wp.array[int], slot: i
     # A parallel update may be partially written on error; this y is invalid
     # and will never be published to delta. No transactional promise for y.
     s.residual_current = 0
-    if error[0] != 0:
-        s = _failed(s, error[0], slot)
+    if error[w] != 0:
+        s = _failed(s, error[w], slot)
     else:
         s.effective_iterations += 1
-    state[0] = s
+    state[w] = s
 
 
 @wp.kernel
@@ -428,14 +443,15 @@ def _gamma_and_beta_guard(
     params: _Parameters,
     slot: int,
 ):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
         slot = s.cursor
     if s.enabled == 0:
         return
-    value = products[0]
-    if error[0] != 0:
-        s = _failed(s, error[0], slot)
+    value = products[w]
+    if error[w] != 0:
+        s = _failed(s, error[w], slot)
     elif not wp.isfinite(value):
         s = _failed(s, _NONFINITE, slot)
     elif value < products.dtype(0.0):
@@ -451,13 +467,13 @@ def _gamma_and_beta_guard(
     else:
         beta = scalars.dtype(0.0)
         if s.restart == 0:
-            beta = value / scalars[0]  # Old gamma is positive and finite by invariant.
+            beta = value / scalars[3 * w]  # Old gamma is positive and finite by invariant.
         if not wp.isfinite(beta):
             s = _failed(s, _NONFINITE, slot)
         else:
-            scalars[0] = value
-            scalars[2] = beta
-    state[0] = s
+            scalars[3 * w] = value
+            scalars[3 * w + 2] = beta
+    state[w] = s
 
 
 @wp.kernel
@@ -467,26 +483,29 @@ def _masked_direction(
     scalars: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    s = state[0]
+    i = wp.tid()
+    w = row_world[i]
+    s = state[w]
     if s.enabled == 0:
         return
-    i = wp.tid()
     value = z[i]
     if s.restart == 0:
-        value += scalars[2] * p[i]
+        value += scalars[3 * w + 2] * p[i]
     p[i] = value
     if not wp.isfinite(value):
-        wp.atomic_max(error, 0, _NONFINITE)
+        wp.atomic_max(error, w, _NONFINITE)
 
 
 @wp.kernel
 def _finish_direction(state: wp.array[_DeviceResult], error: wp.array[int], slot: int):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
         slot = s.cursor
-    if s.enabled != 0 and error[0] != 0:
-        state[0] = _failed(s, error[0], slot)
+    if s.enabled != 0 and error[w] != 0:
+        state[w] = _failed(s, error[w], slot)
 
 
 @wp.kernel
@@ -499,12 +518,14 @@ def _masked_scaled_abs_mv(
     x: wp.array[Any],
     out: wp.array[Any],
     state: wp.array[_DeviceResult],
+    row_world: wp.array[int],
 ):
     # |A| |y| at a checkpoint, whose rounding bounds the attainable residual. A
     # separate pass keeps the residual product's arithmetic unchanged.
-    if not _phase_enabled(state[0], True):
-        return
     i = wp.tid()
+    w = row_world[i]
+    if not _phase_enabled(state[w], True):
+        return
     total = out.dtype(0.0)
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
@@ -517,13 +538,15 @@ def _clear_norm_work(
     maxima: wp.array[Any],
     sums: wp.array[Any],
     state: wp.array[_DeviceResult],
+    group_world: wp.array[int],
     initial: bool,
 ):
-    if state[0].status != _RUNNING:
-        return
     i = wp.tid()
     # Layout: true, gap, rhs and |A| |y| per group. RHS norms are cached.
     group_count = maxima.shape[0] / 4
+    w = group_world[i % group_count]
+    if state[w].status != _RUNNING:
+        return
     if i < 2 * group_count or i >= 3 * group_count or initial:
         maxima[i] = maxima.dtype(0.0)
         sums[i] = sums.dtype(0.0)
@@ -541,30 +564,34 @@ def _residual_and_maxima(
     state: wp.array[_DeviceResult],
     error: wp.array[int],
     groups: wp.array[int],
+    row_world: wp.array[int],
+    group_start: wp.array[int],
     initial: bool,
 ):
-    if state[0].status != _RUNNING:
-        return  # A pending checkpoint must still run even though enabled=0.
     i = wp.tid()
+    w = row_world[i]
+    if state[w].status != _RUNNING:
+        return  # A pending checkpoint must still run even though enabled=0.
     block = groups[i]
+    whole = group_start[w]  # The group of all rows of this world.
     group_count = maxima.shape[0] / 4
     value = rhs[i] - ay[i]
     difference = rhs.dtype(0.0)
     if not initial:
         difference = recursive[i] - value
     if not wp.isfinite(value) or not wp.isfinite(difference) or not wp.isfinite(rhs[i]):
-        wp.atomic_max(error, 0, _NONFINITE)
+        wp.atomic_max(error, w, _NONFINITE)
         return
     true_r[i] = value
     gap[i] = difference
-    wp.atomic_max(maxima, 0, wp.abs(value))
+    wp.atomic_max(maxima, whole, wp.abs(value))
     wp.atomic_max(maxima, block, wp.abs(value))
-    wp.atomic_max(maxima, group_count, wp.abs(difference))
+    wp.atomic_max(maxima, group_count + whole, wp.abs(difference))
     wp.atomic_max(maxima, group_count + block, wp.abs(difference))
     if initial:
-        wp.atomic_max(maxima, 2 * group_count, wp.abs(rhs[i]))
+        wp.atomic_max(maxima, 2 * group_count + whole, wp.abs(rhs[i]))
         wp.atomic_max(maxima, 2 * group_count + block, wp.abs(rhs[i]))
-    wp.atomic_max(maxima, 3 * group_count, magnitude[i])
+    wp.atomic_max(maxima, 3 * group_count + whole, magnitude[i])
     wp.atomic_max(maxima, 3 * group_count + block, magnitude[i])
 
 
@@ -581,16 +608,19 @@ def _chunk_norm_sums(
     partials: wp.array2d[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
+    group_start: wp.array[int],
     initial: bool,
 ):
-    """Sum maxima-scaled squares of one group chunk, for the global and its own group."""
-    if state[0].status != _RUNNING or error[0] != 0:
-        return
+    """Sum maxima-scaled squares of one group chunk, for its world's whole group and its own group."""
     c = wp.tid()
+    w = row_world[chunk_start[c]]
+    if state[w].status != _RUNNING or error[w] != 0:
+        return
     group_count = maxima.shape[0] / 4
     zero = maxima.dtype(0.0)
     for k in range(2):
-        part = int(0)
+        part = group_start[w]
         if k == 1:
             part = chunk_group[c]
         # Fresh values: Warp loops would mutate an aliased zero in place.
@@ -617,23 +647,26 @@ def _chunk_norm_sums(
 @wp.kernel
 def _group_norm_sums(
     partials: wp.array2d[Any],
-    group_chunks: wp.array[int],
+    group_chunks: wp.array2d[int],
     sums: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    group_world: wp.array[int],
+    group_start: wp.array[int],
     initial: bool,
 ):
-    """Combine chunk sums in index order; group 0 is global and spans every chunk."""
-    if state[0].status != _RUNNING or error[0] != 0:
-        return
+    """Combine chunk sums in index order; a world's whole group spans every chunk of that world."""
     g = wp.tid()
+    w = group_world[g]
+    if state[w].status != _RUNNING or error[w] != 0:
+        return
     group_count = sums.shape[0] / 4
-    # group_chunks[g - 1] .. group_chunks[g] are the chunks of actor group g >= 1.
-    column, start, end = int(0), int(0), int(partials.shape[0])
-    if g > 0:
-        column, start, end = int(4), int(group_chunks[g - 1]), int(group_chunks[g])
+    # group_chunks[g] is the chunk range of group g; a whole group reads the first four columns.
+    column = int(4)
+    if g == group_start[w]:
+        column = int(0)
     t, d, r, a = sums.dtype(0.0), sums.dtype(0.0), sums.dtype(0.0), sums.dtype(0.0)
-    for c in range(start, end):
+    for c in range(group_chunks[g, 0], group_chunks[g, 1]):
         t += partials[c, column]
         d += partials[c, column + 1]
         r += partials[c, column + 2]
@@ -652,17 +685,19 @@ def _finish_norms(
     norms: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    group_world: wp.array[int],
     initial: bool,
 ):
-    if state[0].status != _RUNNING or error[0] != 0:
-        return
     i = wp.tid()
     group_count = norms.shape[0] / 4
+    w = group_world[i % group_count]
+    if state[w].status != _RUNNING or error[w] != 0:
+        return
     if i < 2 * group_count or i >= 3 * group_count or initial:
         value = maxima[i] * wp.sqrt(sums[i])
         norms[i] = value
         if not wp.isfinite(value):
-            wp.atomic_max(error, 0, _NONFINITE)
+            wp.atomic_max(error, w, _NONFINITE)
 
 
 @wp.kernel
@@ -675,32 +710,34 @@ def _checkpoint_decision(
     initial: bool,
     final: bool,
 ):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if slot < 0:
         slot = s.cursor
         final = slot == s.slots
     if s.status != _RUNNING:
         return
     s.true_residual_checks += 1
-    if error[0] != 0:
-        state[0] = _failed(s, error[0], slot)
+    if error[w] != 0:
+        state[w] = _failed(s, error[w], slot)
         return
     ratios = wp.vec3(0.0)
     drifts = wp.vec3(0.0)
     valid = bool(True)
     group_count = params.floors.shape[0]
-    max_drift64 = max_block_drift(norms, group_count, params.floors)
-    for k in range(group_count):
+    first, last = params.group_start[w], params.group_start[w + 1]
+    max_drift64 = max_block_drift(norms, group_count, params.floors, first, last)
+    for k in range(first, last):
         if not wp.isfinite(norms[k] / wp.max(norms[2 * group_count + k], norms.dtype(params.floors[k]))):
             valid = False
     for k in range(3):
-        group = params.aliases[k]
+        group = params.aliases[3 * w + k]
         if group >= 0:
             ratios[k] = float(norms[group] / wp.max(norms[2 * group_count + group], norms.dtype(params.floors[group])))
             drift64 = block_drift(norms[group_count + group], norms[group], params.floors[group])
             drifts[k] = float(wp.min(drift64, wp.float64(3.4028234663852886e38)))
     if not valid or not wp.isfinite(max_drift64):
-        state[0] = _failed(s, _NONFINITE, slot)
+        state[w] = _failed(s, _NONFINITE, slot)
         return
     s.ratios = ratios
     s.drifts = drifts
@@ -711,10 +748,12 @@ def _checkpoint_decision(
         2 * group_count,
         params.floors,
         params.tolerance,
-        params.absolute_tolerance[0],
+        params.absolute_tolerance[w],
         params.residual_norm_limits,
         3 * group_count,
         params.rounding,
+        first,
+        last,
     ):
         s.status = _SUCCESS
         s.enabled = 0
@@ -737,7 +776,7 @@ def _checkpoint_decision(
             s.restart = 1
             s.recovering = int(recovering)
             s.residual_replacements += 1
-    state[0] = s
+    state[w] = s
 
 
 @wp.kernel
@@ -745,11 +784,13 @@ def _replace_recursive(
     true_r: wp.array[Any],
     r: wp.array[Any],
     state: wp.array[_DeviceResult],
+    row_world: wp.array[int],
 ):
-    s = state[0]
+    i = wp.tid()
+    w = row_world[i]
+    s = state[w]
     if s.enabled == 0 or s.restart == 0:
         return
-    i = wp.tid()
     r[i] = true_r[i]
 
 
@@ -760,22 +801,25 @@ def _recover_candidate(
     candidate: wp.array[Any],
     state: wp.array[_DeviceResult],
     error: wp.array[int],
+    row_world: wp.array[int],
 ):
-    if state[0].status != _SUCCESS:
-        return
     i = wp.tid()
+    w = row_world[i]
+    if state[w].status != _SUCCESS:
+        return
     value = scale[i] * y[i]
     candidate[i] = value
     if not wp.isfinite(value):
-        wp.atomic_max(error, 0, _NONFINITE)
+        wp.atomic_max(error, w, _NONFINITE)
 
 
 @wp.kernel
 def _finalize_result(state: wp.array[_DeviceResult], error: wp.array[int]):
-    s = state[0]
+    w = wp.tid()
+    s = state[w]
     if s.status == _SUCCESS:
-        if error[0] != 0:
-            s = _failed(s, error[0], s.slots)
+        if error[w] != 0:
+            s = _failed(s, error[w], s.slots)
         else:
             s.output_valid = 1
     elif s.status == _RUNNING:
@@ -784,22 +828,27 @@ def _finalize_result(state: wp.array[_DeviceResult], error: wp.array[int]):
         s.enabled = 0
     if s.conditional != 0:
         s.slots = s.cursor
-    state[0] = s
+    state[w] = s
 
 
 @wp.kernel
-def _publish_delta(candidate: wp.array[Any], delta: wp.array[Any], state: wp.array[_DeviceResult]):
-    if state[0].output_valid == 0:
-        return
+def _publish_delta(
+    candidate: wp.array[Any], delta: wp.array[Any], state: wp.array[_DeviceResult], row_world: wp.array[int]
+):
     i = wp.tid()
+    w = row_world[i]
+    if state[w].output_valid == 0:
+        return
     delta[i] = candidate[i]
 
 
 @wp.kernel
 def _active_mask(state: wp.array[_DeviceResult], active: wp.array[int]):
-    active[0] = state[0].enabled
+    w = wp.tid()
+    active[w] = state[w].enabled
 
 
 @wp.kernel
 def _phase_mask(state: wp.array[_DeviceResult], checkpoint: bool, active: wp.array[int]):
-    active[0] = int(_phase_enabled(state[0], checkpoint))
+    w = wp.tid()
+    active[w] = int(_phase_enabled(state[w], checkpoint))

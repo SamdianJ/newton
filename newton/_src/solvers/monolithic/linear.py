@@ -41,7 +41,7 @@ from .linear_types import (
     MonolithicPcgConfig,
     MonolithicPcgWarmStart,
 )
-from .pcg_common import group_data
+from .pcg_common import group_data, row_worlds
 from .pcg_production import solve_pcg_production
 from .preconditioner import _monolithic_preconditioner_matvec
 
@@ -95,8 +95,9 @@ class MonolithicLinearWorkspace:
         self.layout = layout
         self._layout_identity = layout
         membership, aliases = group_data(layout)
-        self.group_count = len(layout.groups)
+        self.group_count = len(layout.world_groups)
         self.row_groups = wp.array(membership, dtype=int, device=device)
+        self.row_world = wp.array(row_worlds(layout), dtype=int, device=device)
         self.compat_groups = wp.array(aliases, dtype=int, device=device)
         self.group_floors = wp.ones(self.group_count, dtype=float, device=device)
         self.group_limits = wp.full(self.group_count, float("inf"), dtype=float, device=device)
@@ -234,7 +235,9 @@ class MonolithicLinearWorkspace:
         self.factor_setup_count = 0
         self.factor_failure_count = 0
         self.factor_last_status = None
-        self._status = wp.zeros(1, dtype=int, device=device)
+        # One status word per world: scaling and factorization fail the world of the offending row or block.
+        self._status = wp.zeros(layout.world_count, dtype=int, device=device)
+        self.world_statuses = (MonolithicLinearStatus.SUCCESS,) * layout.world_count
         self.floor_count = wp.zeros(1, dtype=int, device=device)
         self._q_preconditioner = wp.zeros_like(self.aq_actor_dense)
         self._q_cholesky = wp.zeros_like(self.aq_actor_dense)
@@ -618,7 +621,15 @@ class MonolithicLinearWorkspace:
             raise ValueError(f"Linear operator vectors must be {self.dtype.__name__}")
 
     def _read_status(self) -> MonolithicLinearStatus:
-        return MonolithicLinearStatus(int(self._status.numpy()[0]))
+        """Read every world's status in one read; return that of the first world that did not succeed.
+
+        The statuses of all worlds stay in :attr:`world_statuses`.
+        """
+        self.world_statuses = tuple(MonolithicLinearStatus(int(value)) for value in self._status.numpy())
+        return next(
+            (status for status in self.world_statuses if status != MonolithicLinearStatus.SUCCESS),
+            MonolithicLinearStatus.SUCCESS,
+        )
 
     def build_scaling(
         self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration
