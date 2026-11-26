@@ -16,11 +16,16 @@ prismatic joint along the recipe axis, driven by implicit joint PD toward a smoo
 position/velocity target (``JointTerms(implicit_pd=True)``, ``POSITION_VELOCITY``), as in
 ``actor_coupling_v1.json``. The plates are therefore stiff servo-driven bodies, not
 exactly kinematic; the recipe records the PD gains, effort and velocity limits.
+
+A body may carry an optional ``yaw_deg``: the asset is turned by that angle about the vertical
+axis through its placement point (the diagnostic recipe ``tet_contact_e1_stack_yaw_v1.json``,
+P9e PR3s, not frozen). The frozen recipes have none.
 """
 
 import inspect
 import itertools
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -73,6 +78,7 @@ SOLVER_FIELDS = (
 )
 PHASE_FIELDS = ("name", "steps", "driven")
 BODY_FIELDS = ("asset", "position_m")
+BODY_OPTIONAL = ("yaw_deg",)
 KIND_FIELDS = {
     "stack": {"bodies": None, "roles": ("bottom", "supported", "hold_phase")},
     "plates": {
@@ -89,7 +95,7 @@ KIND_FIELDS = {
 PD_FIELDS = ("ke", "kd", "effort_limit", "velocity_limit")
 
 
-def _require_fields(block, required, where):
+def _require_fields(block, required, where, optional=()):
     """Reject a missing or an unknown field, naming it."""
     if not isinstance(block, dict):
         raise ValueError(f"Recipe field {where or 'recipe'} must be an object")
@@ -97,7 +103,7 @@ def _require_fields(block, required, where):
     for name in required:
         if name not in block:
             raise ValueError(f"Recipe lacks field {prefix}{name}")
-    extra = sorted(set(block) - set(required))
+    extra = sorted(set(block) - set(required) - set(optional))
     if extra:
         raise ValueError(f"Recipe has unknown field {prefix}{extra[0]}")
 
@@ -129,10 +135,14 @@ def _vector(value, name, size=3):
 
 
 def _body(spec, where):
-    _require_fields(spec, BODY_FIELDS, where)
+    _require_fields(spec, BODY_FIELDS, where, BODY_OPTIONAL)
     if spec["asset"] not in ASSETS:
         raise ValueError(f"Recipe field {where}.asset must be one of {sorted(ASSETS)}")
     _vector(spec["position_m"], f"{where}.position_m")
+    if "yaw_deg" in spec:
+        value = spec["yaw_deg"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+            raise ValueError(f"Recipe field {where}.yaw_deg must be a finite number")
 
 
 def validate_recipe(recipe):
@@ -292,19 +302,19 @@ def plate_inward(recipe, t):
 
 
 def scene_bodies(recipe, scene, obj=None):
-    """Return the (asset, position) list a scene places; single scenes select one object."""
+    """Return the (asset, position, yaw_deg or None) list a scene places; single scenes select one object."""
     if recipe["kind"] != "single":
         if obj is not None:
             raise ValueError("Only single scenes select an object")
         if recipe["scene"] != scene:
             raise ValueError(f"Scene argument {scene!r} differs from the recipe scene {recipe['scene']!r}")
-        return [(b["asset"], np.asarray(b["position_m"], dtype=float)) for b in recipe["bodies"]]
+        return [(b["asset"], np.asarray(b["position_m"], dtype=float), b.get("yaw_deg")) for b in recipe["bodies"]]
     if scene not in ("single-cube", "single-ball"):
         raise ValueError(f"Recipe kind single serves single-cube and single-ball, not {scene!r}")
     obj = obj or recipe["default_object"][scene]
     if obj not in recipe["objects"] or ASSETS[obj][1] != scene.split("-")[1]:
         raise ValueError(f"Object {obj!r} is not a {scene.split('-')[1]} object of this recipe")
-    return [(obj, np.asarray(recipe["objects"][obj]["position_m"], dtype=float))]
+    return [(obj, np.asarray(recipe["objects"][obj]["position_m"], dtype=float), None)]
 
 
 def _aabb_gap(lo_a, hi_a, lo_b, hi_b):
@@ -398,14 +408,17 @@ def build_model(recipe, scene, *, device="cpu", obj=None):
             obstacles.append(("wall", np.asarray(center) - half, np.asarray(center) + half))
     bodies = scene_bodies(recipe, scene, obj)
     ranges, tet_ranges, assets = [], [], []
-    for asset, position in bodies:
+    for asset, position, yaw in bodies:
         relative, shape = ASSETS[asset]
         path = FIXTURES / relative
         mesh = load_cube(path) if shape == "cube" else load_ball(path)
         first, first_tet = len(builder.particle_q), len(builder.tet_indices)
+        rotation = wp.quat_identity()
+        if yaw is not None:
+            rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.radians(float(yaw)))
         builder.add_soft_mesh(
             pos=wp.vec3(*position),
-            rot=wp.quat_identity(),
+            rot=rotation,
             scale=1.0,
             vel=wp.vec3(0.0),
             mesh=mesh,
@@ -417,6 +430,8 @@ def build_model(recipe, scene, *, device="cpu", obj=None):
         assets.append(
             {"asset": asset, "path": str(path.relative_to(FIXTURES.parents[2])), "position_m": position.tolist()}
         )
+        if yaw is not None:
+            assets[-1]["yaw_deg"] = float(yaw)
     model = builder.finalize(device=device)
     x = model.particle_q.numpy().astype(float)
     # Initial clearances (decision 3: assets start apart): bounding-box lower bounds, exact for the axis-aligned

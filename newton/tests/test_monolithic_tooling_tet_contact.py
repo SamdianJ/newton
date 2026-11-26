@@ -808,6 +808,35 @@ class TestRecipes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     validate_recipe(recipe)
 
+    def test_yaw_recipe_turns_blocks(self):
+        """The diagnostic yaw recipe (P9e PR3s, not frozen) is the frozen E1 recipe with the middle block turned
+        +10 degrees and the top block -7 degrees about the vertical axis through its placement point."""
+        frozen = load_recipe(RECIPES["E1"])
+        recipe = load_recipe(FIXTURES / "tet_contact_e1_stack_yaw_v1.json")
+        self.assertEqual(recipe["status"], "draft")
+        self.assertEqual([b.get("yaw_deg") for b in recipe["bodies"]], [None, 10.0, -7.0])
+        stripped = copy.deepcopy(recipe)
+        for body in stripped["bodies"]:
+            body.pop("yaw_deg", None)
+        for key in ("status", "description"):
+            stripped[key] = frozen[key]
+        self.assertEqual(stripped, frozen)
+        model, info = build_model(recipe, "E1")
+        reference, _info = build_model(frozen, "E1")
+        x, x0 = model.particle_q.numpy().astype(float), reference.particle_q.numpy().astype(float)
+        self.assertEqual([b.get("yaw_deg") for b in info["bodies"]], [None, 10.0, -7.0])
+        for (a, b), body in zip(info["particle_ranges"], recipe["bodies"], strict=True):
+            angle = np.radians(body.get("yaw_deg", 0.0))
+            turn = np.array([[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0, 0, 1.0]])
+            centre = np.asarray(body["position_m"])
+            np.testing.assert_allclose(x[a:b], (x0[a:b] - centre) @ turn.T + centre, rtol=0.0, atol=1e-7)
+        for value in ("10", True, float("nan")):
+            with self.subTest(yaw_deg=value):
+                bad = copy.deepcopy(recipe)
+                bad["bodies"][1]["yaw_deg"] = value
+                with self.assertRaisesRegex(ValueError, r"bodies\[1\].yaw_deg must be a finite number"):
+                    validate_recipe(bad)
+
     def test_overlapping_start_is_rejected(self):
         recipe = load_recipe(RECIPES["E1"])
         recipe["bodies"][1]["position_m"][2] = recipe["bodies"][0]["position_m"][2] + 0.0402

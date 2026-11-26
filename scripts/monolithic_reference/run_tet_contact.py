@@ -412,6 +412,10 @@ def execute(args):
             "rollout_seconds": rollout_seconds,
             "memory": _memory(None if scene is None else scene.model.device),
             "chunks": chunks,
+            # Soft-minimum window statistics of the tet contact (P9e PR3s): one read after the run.
+            "tet_contact_window": None
+            if scene is None or getattr(scene.solver, "_tet_contact", None) is None
+            else scene.solver._tet_contact.window_statistics(),
         }
         manifest["source_files_changed_during_run"] = [
             name
