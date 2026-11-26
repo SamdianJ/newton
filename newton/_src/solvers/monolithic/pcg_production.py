@@ -222,6 +222,11 @@ class MaskedPcgPlan:
             raise RuntimeError("Construct/bind the plan outside graph capture")
         # Every per-world array has one entry per world of the layout; a default layout has one world.
         worlds = 1 if layout is None else layout.world_count
+        materials = (cable_preconditioner, cloth_preconditioner, material_operator)
+        if worlds > 1 and (layout.material_ranges or any(part is not None for part in materials)):
+            # The material preconditioners and the element operator take one enable flag and report to
+            # one error word; in several worlds they would follow and blame the first world.
+            raise ValueError(f"A PCG plan of {worlds} worlds does not support cloth or cable actors")
         self._cloth_preconditioner = cloth_preconditioner
         self._cloth_signature = None if cloth_preconditioner is None else cloth_preconditioner.signature()
         self._cloth_active = None if cloth_preconditioner is None else wp.zeros(worlds, dtype=int, device=self.device)

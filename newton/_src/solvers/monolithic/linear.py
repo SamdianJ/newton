@@ -71,6 +71,11 @@ class MonolithicLinearWorkspace:
     ):
         if dtype not in ASSEMBLY_STRUCTS:
             raise ValueError("The linear workspace stores float32 or float64 values")
+        if layout.world_count > 1 and (layout.material_ranges or material_operator is not None):
+            # Their preconditioners, element operator and status act on one world.
+            raise ValueError(
+                f"A linear workspace of {layout.world_count} worlds does not support cloth or cable actors"
+            )
         if any(k == "cable" for k, *_ in layout.material_ranges) and cable_row_order is None:
             raise ValueError("Material layouts require an explicit cable preconditioner ordering")
         if pcg_mode not in ("diagnostic", "production"):

@@ -5,12 +5,14 @@
 
 import dataclasses
 import unittest
+from typing import Any, NamedTuple
 
 import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import bsr, preconditioner
 from newton._src.solvers.monolithic import pcg_production as impl
+from newton._src.solvers.monolithic import pcg_production_kernels as kernels
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
 from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearCapacities,
@@ -117,10 +119,22 @@ def plan_of(device, systems, dtype, config, *, factors=None):
     return plan
 
 
-def solve(plan, graph, *, tolerances=None):
-    """Solve once and return every world's result with its solution and published output."""
+class Solved(NamedTuple):
+    """What one solve leaves, world by world."""
+
+    results: tuple
+    y: Any
+    delta: Any
+    norms: Any
+    """Per world: the true-residual, gap, right-hand-side and ``|A| |y|`` norms of its groups."""
+
+
+def solve(plan, graph, *, tolerances=None, corrupt=None):
+    """Solve once and return every world's result, solution, published output and group norms."""
     if tolerances is not None:
         plan.absolute_tolerance.assign(np.asarray(tolerances, dtype=np.float32))
+    if corrupt is not None:
+        corrupt(plan)
     plan.set_solve_parameters(regularization=0.0, zero_initial_guess=True)
     if graph:
         if plan.graph is None:
@@ -129,8 +143,12 @@ def solve(plan, graph, *, tolerances=None):
     else:
         plan.enqueue_solve()
     results = plan.collect_results()
-    rows = plan.n // plan.world_count
-    return results, plan.y.numpy().reshape(-1, rows).copy(), plan.delta.numpy().reshape(-1, rows).copy()
+    worlds = plan.world_count
+    # Worlds of one layout have the same groups, so the four norm blocks split evenly.
+    norms = plan.norms.numpy().reshape(4, worlds, -1).transpose(1, 0, 2).copy()
+    return Solved(
+        results, plan.y.numpy().reshape(worlds, -1).copy(), plan.delta.numpy().reshape(worlds, -1).copy(), norms
+    )
 
 
 def same_result(a, b):
@@ -144,11 +162,11 @@ def same_result(a, b):
 
 def assert_world(test, batch, world, alone, label):
     """World ``world`` of a batch solve is, bit for bit, the solve of that world alone."""
-    results, y, delta = batch
-    (single,), single_y, single_delta = alone
-    test.assertIsNone(same_result(results[world], single), label)
-    test.assertEqual(y[world].tobytes(), single_y[0].tobytes(), label)
-    test.assertEqual(delta[world].tobytes(), single_delta[0].tobytes(), label)
+    test.assertIsNone(same_result(batch.results[world], alone.results[0]), label)
+    test.assertEqual(batch.y[world].tobytes(), alone.y[0].tobytes(), label)
+    test.assertEqual(batch.delta[world].tobytes(), alone.delta[0].tobytes(), label)
+    # The norms the direction's posterior check reads, including those of groups outside the ratios.
+    test.assertEqual(batch.norms[world].tobytes(), alone.norms[0].tobytes(), label)
 
 
 def modes(device):
@@ -159,6 +177,9 @@ def modes(device):
 CONFIG = impl.MaskedPcgConfig(maximum_iterations=60, true_residual_interval=5, linear_tolerance=1e-6)
 # A loose relative tolerance checked at every slot, so that a tighter limit shows in the iteration count.
 LOOSE = dataclasses.replace(CONFIG, linear_tolerance=1e-2, true_residual_interval=1)
+# A budget that is not a multiple of the checkpoint interval: the last three slots are the remainder
+# batch of a captured graph.
+REMAINDER = dataclasses.replace(CONFIG, maximum_iterations=18)
 
 
 def mixed_systems(rows):
@@ -175,71 +196,122 @@ def mixed_systems(rows):
 def test_worlds_solve_as_alone(test, device):
     """Every world of a batch gets the solution, counts and conclusion of its own plan, wherever it stands."""
     for dtype, native in PRECISIONS:
-        for rows in (14, 303):
+        # 2052 rows per world do not fit a tile: on CUDA those worlds take the chunk reduction.
+        for rows, config in ((14, CONFIG), (303, CONFIG), (303, REMAINDER), (2052, CONFIG)):
             systems = mixed_systems(rows)
+            if config is REMAINDER:
+                # A world that is not converged at slot 15, the last checkpoint before the remainder.
+                systems[1] = system(24, rows, margin=1e-5, scale=50.0)
             for graph in modes(device):
-                alone = [solve(plan_of(device, [each], dtype, CONFIG), graph) for each in systems]
-                label = {"dtype": native.__name__, "rows": rows, "graph": graph}
+                alone = [solve(plan_of(device, [each], dtype, config), graph) for each in systems]
+                label = {"dtype": native.__name__, "rows": rows, "graph": graph, "budget": config.maximum_iterations}
                 with test.subTest(**label, check="fixture"):
                     # The worlds stop at different checkpoints, so later slots run with worlds frozen.
-                    slots = {result.iteration_slots if graph else result.last_true_slot for (result,), _, _ in alone}
-                    test.assertGreater(len(slots), 1 if rows == 14 else 2, slots)
-                    test.assertEqual({result.status for (result,), _, _ in alone}, {STATUS.SUCCESS})
-                    test.assertEqual(alone[2][0][0].iterations, 0)
-                    for (matrix, rhs), (_, y, delta) in zip(systems, alone, strict=True):
-                        np.testing.assert_allclose(y[0], np.linalg.solve(matrix, rhs), rtol=2e-3, atol=1e-4)
-                        test.assertEqual(delta[0].tobytes(), y[0].tobytes())
+                    last = [each.results[0].last_true_slot for each in alone]
+                    test.assertGreater(len(set(last)), 1 if rows == 14 else 2, last)
+                    test.assertEqual(alone[2].results[0].iterations, 0)
+                    if config is REMAINDER:
+                        # One world stops in the remainder batch, the others before it.
+                        test.assertEqual(max(last), 18, last)
+                        test.assertEqual(sorted(last)[-2], 15, last)
+                    else:
+                        test.assertEqual({each.results[0].status for each in alone}, {STATUS.SUCCESS})
+                    for (matrix, rhs), each in zip(systems, alone, strict=True):
+                        if each.results[0].status == STATUS.SUCCESS:
+                            np.testing.assert_allclose(each.y[0], np.linalg.solve(matrix, rhs), rtol=2e-3, atol=1e-4)
+                            test.assertEqual(each.delta[0].tobytes(), each.y[0].tobytes())
                 # Batches of two and five worlds, in two orders each: a world's position and its
                 # neighbours do not enter its result.
-                for order in ((0, 1), (1, 0), (3, 4), (0, 1, 2, 3, 4), (4, 2, 0, 3, 1)):
-                    batch = solve(plan_of(device, [systems[k] for k in order], dtype, CONFIG), graph)
+                orders = ((0, 1), (1, 0), (3, 4), (0, 1, 2, 3, 4), (4, 2, 0, 3, 1))
+                for order in orders if rows < 2052 else orders[1::3]:
+                    batch = solve(plan_of(device, [systems[k] for k in order], dtype, config), graph)
                     for world, k in enumerate(order):
                         with test.subTest(**label, order=order, world=world):
                             assert_world(test, batch, world, alone[k], (order, world))
+                if rows == 2052:
+                    test.assertEqual(plan_of(device, systems[:2], dtype, config)._products_kernel, None)
+                    continue
                 # A second solve on the same plan and graph resets every world.
-                plan = plan_of(device, systems, dtype, CONFIG)
+                plan = plan_of(device, systems, dtype, config)
                 first = solve(plan, graph)
                 plan.delta.fill_(SENTINEL)
                 second = solve(plan, graph)
                 with test.subTest(**label, check="repeat"):
                     for world in range(len(systems)):
                         assert_world(test, second, world, alone[world], world)
-                        test.assertIsNone(same_result(first[0][world], second[0][world]))
+                        test.assertIsNone(same_result(first.results[world], second.results[world]))
+
+
+def _nan_rigid_factor(world):
+    """Make one rigid factor of ``world`` nonfinite: its solve fails after the first checkpoint."""
+
+    def corrupt(plan):
+        factors = plan.rigid_cholesky.numpy()
+        per_world = factors.shape[0] // plan.world_count
+        factors[world * per_world + per_world // 2] = np.nan
+        plan.rigid_cholesky.assign(factors)
+
+    return corrupt
+
+
+def _nan_tree_factor(world):
+    """Make the tree factor of ``world`` nonfinite."""
+
+    def corrupt(plan):
+        factors = plan.q_cholesky.numpy()
+        factors.reshape(plan.world_count, -1)[world] = np.nan
+        plan.q_cholesky.assign(factors)
+
+    return corrupt
 
 
 def test_world_failures_stay_in_their_world(test, device):
-    """A world that fails, by curvature, a nonfinite value or its budget, leaves the other worlds as they are alone."""
+    """A world that fails, at any point of its solve, leaves the other worlds as they are alone."""
     rows = 303
     for dtype, native in PRECISIONS:
-        # The first and the last are easy enough for the short budget of the last case.
+        # The first and the last are easy enough for the short budget of the budget case.
         clean = [system(21, rows, margin=2.0), system(22, rows, margin=0.05), system(23, rows, margin=4.0)]
-        positive = clean[1][0]
+        positive, rhs = clean[1]
         poisoned = positive.copy()
         poisoned[150, 151] = np.nan
+        # A solution too large for the precision while every product stays finite: with identity
+        # factors the first update overflows.
+        large, small = (1e17, 1e-24) if native is np.float32 else (1e150, 1e-161)
+        overflowing = (small * positive, large * rhs)
+        # name: (system, config, status, slot of the failure, matrix of the actor factors, corruption)
         cases = {
             # The matrix is negative definite; the actor factors stay those of its positive part.
-            "curvature": ((-positive, clean[1][1]), CONFIG, STATUS.NON_POSITIVE_CURVATURE),
-            "nonfinite": ((poisoned, clean[1][1]), CONFIG, STATUS.NONFINITE_ITERATION),
+            "curvature": ((-positive, rhs), CONFIG, STATUS.NON_POSITIVE_CURVATURE, 1, positive, None),
+            # A nonfinite matrix entry: the matrix-vector product of the first checkpoint.
+            "matrix": ((poisoned, rhs), CONFIG, STATUS.NONFINITE_ITERATION, 0, positive, None),
+            "rigid factor": (clean[1], CONFIG, STATUS.NONFINITE_ITERATION, 0, None, _nan_rigid_factor),
+            "tree factor": (clean[1], CONFIG, STATUS.NONFINITE_ITERATION, 0, None, _nan_tree_factor),
+            "update": (overflowing, CONFIG, STATUS.NONFINITE_ITERATION, 1, np.eye(rows), None),
             # A budget the hard world cannot meet and the easy worlds can.
             "budget": (
                 system(24, rows, margin=1e-5, scale=50.0),
                 dataclasses.replace(CONFIG, maximum_iterations=15),
                 STATUS.MAX_ITERATIONS,
+                -1,
+                None,
+                None,
             ),
         }
-        for name, (bad, config, status) in cases.items():
-            factors = None if name == "budget" else positive
+        for name, (bad, config, status, slot, factors, corruption) in cases.items():
             for graph in modes(device):
                 label = {"dtype": native.__name__, "case": name, "graph": graph}
                 alone_bad = solve(
-                    plan_of(device, [bad], dtype, config, factors=None if factors is None else [factors]), graph
+                    plan_of(device, [bad], dtype, config, factors=None if factors is None else [factors]),
+                    graph,
+                    corrupt=None if corruption is None else corruption(0),
                 )
                 alone = [solve(plan_of(device, [each], dtype, config), graph) for each in clean]
                 with test.subTest(**label, check="fixture"):
-                    test.assertIs(alone_bad[0][0].status, status)
-                    test.assertFalse(alone_bad[0][0].output_valid)
-                    np.testing.assert_array_equal(alone_bad[2], SENTINEL)
-                    test.assertEqual({result.status for (result,), _, _ in alone}, {STATUS.SUCCESS})
+                    test.assertIs(alone_bad.results[0].status, status)
+                    test.assertEqual(alone_bad.results[0].failure_slot, slot)
+                    test.assertFalse(alone_bad.results[0].output_valid)
+                    np.testing.assert_array_equal(alone_bad.delta, SENTINEL)
+                    test.assertEqual({each.results[0].status for each in alone}, {STATUS.SUCCESS})
                 # The failing world first, in the middle and last.
                 for place in range(3):
                     order = [clean[0], clean[2]]
@@ -248,16 +320,21 @@ def test_world_failures_stay_in_their_world(test, device):
                     if factors is not None:
                         sources = [each[0] for each in order]
                         sources[place] = factors
-                    batch = solve(plan_of(device, order, dtype, config, factors=sources), graph)
+                    batch = solve(
+                        plan_of(device, order, dtype, config, factors=sources),
+                        graph,
+                        corrupt=None if corruption is None else corruption(place),
+                    )
                     others = iter((alone[0], alone[2]))
                     for world in range(3):
                         with test.subTest(**label, place=place, world=world):
                             assert_world(test, batch, world, alone_bad if world == place else next(others), world)
                     with test.subTest(**label, place=place, check="output"):
-                        results, _, delta = batch
-                        test.assertEqual([result.output_valid for result in results], [w != place for w in range(3)])
-                        np.testing.assert_array_equal(delta[place], SENTINEL)
-                        test.assertFalse((np.delete(delta, place, axis=0) == SENTINEL).any())
+                        test.assertEqual(
+                            [result.output_valid for result in batch.results], [w != place for w in range(3)]
+                        )
+                        np.testing.assert_array_equal(batch.delta[place], SENTINEL)
+                        test.assertFalse((np.delete(batch.delta, place, axis=0) == SENTINEL).any())
 
 
 def test_world_tolerances(test, device):
@@ -270,8 +347,8 @@ def test_world_tolerances(test, device):
             loose = solve(plan_of(device, [systems[1]], dtype, CONFIG), graph, tolerances=[1e30])
             label = {"dtype": native.__name__, "graph": graph}
             with test.subTest(**label, check="fixture"):
-                test.assertGreater(strict[1][0][0].iterations, 0)
-                test.assertEqual(loose[0][0].iterations, 0)
+                test.assertGreater(strict[1].results[0].iterations, 0)
+                test.assertEqual(loose.results[0].iterations, 0)
             # A tolerance the first residual meets, for the middle world only.
             batch = solve(plan_of(device, systems, dtype, CONFIG), graph, tolerances=[1e-6, 1e30, 1e-6])
             for world, alone in enumerate((strict[0], loose, strict[2])):
@@ -293,8 +370,8 @@ def test_world_tolerances(test, device):
             single.residual_norm_limits.assign(limits)
             limited = solve(single, graph)
             with test.subTest(**label, by="group limit"):
-                test.assertIs(limited[0][0].status, STATUS.SUCCESS)
-                test.assertGreater(limited[0][0].iterations, relaxed[2][0][0].iterations)
+                test.assertIs(limited.results[0].status, STATUS.SUCCESS)
+                test.assertGreater(limited.results[0].iterations, relaxed[2].results[0].iterations)
                 for world, alone in enumerate((relaxed[0], relaxed[1], limited)):
                     assert_world(test, batch, world, alone, world)
 
@@ -332,8 +409,7 @@ def test_world_groups(test, device):
     plan = plan_of(device, [system(41, 14), system(42, 14)], wp.float64, CONFIG)
     test.assertEqual((plan.world_count, plan.state.shape, plan.error.shape), (2, (2,), (2,)))
     test.assertEqual((plan.products.shape, plan.scalars.shape, plan.absolute_tolerance.shape), ((2,), (6,), (2,)))
-    solve_results, _, _ = solve(plan, False)
-    test.assertEqual(len(solve_results), 2)
+    test.assertEqual(len(solve(plan, False).results), 2)
     plan.set_solve_parameters(regularization=0.0)
     plan.enqueue_solve()
     with test.assertRaisesRegex(ValueError, "A plan of 2 worlds has one result per world"):
@@ -344,7 +420,7 @@ def test_world_groups(test, device):
 def test_batch_summary(test, device):
     """The one result a batch reports to single-result callers is decided by any world that did not succeed."""
     plan = plan_of(device, [system(51, 14), system(52, 14, zero_rhs=True)], wp.float64, CONFIG)
-    (first, second), _, _ = solve(plan, False)
+    first, second = solve(plan, False).results
     summary = impl._batch_result((first, second))
     test.assertIs(summary.status, STATUS.SUCCESS)
     test.assertTrue(summary.output_valid)
@@ -363,25 +439,26 @@ def test_batch_summary(test, device):
 
 
 GENERATION = MonolithicLinearGeneration(1, 0, 1, 1)
-WORKSPACE_ROWS = 12  # Two rigid actors per world.
+WORKSPACE_ROWS = 14  # A tree of two rows and two rigid actors per world.
 WORKSPACE_CONFIG = MonolithicPcgConfig(60, 5, 1e-6, 1e-12, 1e-12, 1e-12, linear_absolute_tolerance=0.0)
+SUCCESS = MonolithicLinearStatus.SUCCESS
 
 
-def workspace_of(device, systems, dtype):
+def workspace_of(device, systems, dtype, *, layout=None, particles=0):
     """Assemble the block-diagonal system of the given worlds in a linear workspace."""
     native = np.float32 if dtype == wp.float32 else np.float64
-    worlds, rows = len(systems), len(systems[0][1])
+    starts = np.cumsum([0] + [len(rhs) for _, rhs in systems])
     entries = [
-        (world * rows + i, world * rows + j, matrix[i, j])
-        for world, (matrix, _) in enumerate(systems)
-        for i in range(rows)
-        for j in range(rows)
+        (start + i, start + j, matrix[i, j])
+        for start, (matrix, _) in zip(starts, systems, strict=False)
+        for i in range(len(matrix))
+        for j in range(len(matrix))
         if matrix[i, j] != 0.0
     ]
     workspace = MonolithicLinearWorkspace(
-        layout_of(worlds, rows),
+        layout_of(len(systems), len(systems[0][1])) if layout is None else layout,
         MonolithicLinearCapacities(len(entries) + 8, 1, 0, 80, 82),
-        wp.zeros(0, dtype=int, device=device),
+        wp.array(np.arange(particles, dtype=np.int32), dtype=int, device=device),
         device=device,
         dtype=dtype,
         pcg_mode="production",
@@ -397,7 +474,7 @@ def workspace_of(device, systems, dtype):
         array.assign(values)
     triplets.count.fill_(len(entries))
     status = workspace.finalize_assembly(generation=GENERATION).status
-    if status != MonolithicLinearStatus.SUCCESS:
+    if status != SUCCESS:
         raise AssertionError(f"The fixture did not assemble: {status}")
     return workspace
 
@@ -408,18 +485,36 @@ def prepare(workspace):
     dynamic = wp.ones(n, dtype=workspace.dtype, device=workspace.device)
     scaling = workspace.build_scaling(dynamic, epsilon_d=1e-8, generation=GENERATION)
     scaled = workspace.world_statuses
-    if scaling != MonolithicLinearStatus.SUCCESS:
+    if scaling != SUCCESS:
         return (scaling, None), (scaled, None)
     factor = workspace.factor_actor_preconditioner(generation=GENERATION, pivot_tolerance=0.0)
     return (scaling, factor), (scaled, workspace.world_statuses)
 
 
 def world_arrays(workspace):
-    """Per world: the row scaling and the rigid factors."""
+    """Per world of a layout of identical worlds: the row scaling, the rigid factors and the tree factor."""
     worlds = workspace.layout.world_count
-    scale = workspace.scale.numpy().reshape(worlds, -1)
-    factors = workspace._rigid_cholesky.numpy().reshape(worlds, -1)
-    return scale, factors
+    return tuple(
+        array.numpy().reshape(worlds, -1)
+        for array in (workspace.scale, workspace._rigid_cholesky, workspace._q_cholesky)
+    )
+
+
+def solve_workspace(workspace, systems, native):
+    """Solve the assembled worlds; return the result, the solution and the published output of all rows."""
+    n = workspace.layout.scalar_dof_count
+    rhs = np.concatenate([rhs for _, rhs in systems]).astype(native) * workspace.scale.numpy()
+    y = wp.zeros(n, dtype=workspace.dtype, device=workspace.device)
+    delta = wp.full(n, SENTINEL, dtype=workspace.dtype, device=workspace.device)
+    result = workspace.solve_pcg(
+        wp.array(rhs.astype(native), dtype=workspace.dtype, device=workspace.device),
+        y,
+        generation=GENERATION,
+        warm_start=MonolithicPcgWarmStart.ZERO,
+        config=WORKSPACE_CONFIG,
+        delta=delta,
+    )
+    return result, y.numpy().copy(), delta.numpy().copy()
 
 
 def test_workspace_worlds(test, device):
@@ -435,54 +530,47 @@ def test_workspace_worlds(test, device):
         alone = []
         for each in systems:
             workspace = workspace_of(device, [each], dtype)
-            test.assertEqual(prepare(workspace)[0], (MonolithicLinearStatus.SUCCESS,) * 2)
-            alone.append((workspace, *world_arrays(workspace), *solve_workspace(workspace, [each], native)))
+            test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+            arrays = world_arrays(workspace)
+            test.assertTrue(all(array.size for array in arrays))
+            alone.append((workspace, arrays, *solve_workspace(workspace, [each], native)))
         for order in ((0, 1), (1, 0), (0, 1, 2, 3), (3, 1, 2, 0)):
             batch = workspace_of(device, [systems[k] for k in order], dtype)
             statuses, worlds = prepare(batch)
             label = {"dtype": native.__name__, "order": order}
             with test.subTest(**label, check="statuses"):
-                test.assertEqual(statuses, (MonolithicLinearStatus.SUCCESS,) * 2)
-                test.assertEqual(worlds, ((MonolithicLinearStatus.SUCCESS,) * len(order),) * 2)
-            scale, factors = world_arrays(batch)
+                test.assertEqual(statuses, (SUCCESS,) * 2)
+                test.assertEqual(worlds, ((SUCCESS,) * len(order),) * 2)
+            arrays = world_arrays(batch)
             result, y, delta = solve_workspace(batch, [systems[k] for k in order], native)
             test.assertEqual(len(result.world_results), len(order))
             for world, k in enumerate(order):
-                _, single_scale, single_factors, single, single_y, single_delta = alone[k]
+                single_workspace, single_arrays, single, single_y, single_delta = alone[k]
+                part = slice(world * rows, (world + 1) * rows)
                 with test.subTest(**label, world=world):
-                    test.assertEqual(scale[world].tobytes(), single_scale[0].tobytes())
-                    test.assertEqual(factors[world].tobytes(), single_factors[0].tobytes())
-                    test.assertIsNone(same_result(result.world_results[world], alone[k][0]._last_masked_pcg_result))
-                    test.assertEqual(y[world].tobytes(), single_y[0].tobytes())
-                    test.assertEqual(delta[world].tobytes(), single_delta[0].tobytes())
+                    for found, expected in zip(arrays, single_arrays, strict=True):
+                        test.assertEqual(found[world].tobytes(), expected[0].tobytes())
+                    test.assertIsNone(
+                        same_result(result.world_results[world], single_workspace._last_masked_pcg_result)
+                    )
+                    test.assertEqual(y[part].tobytes(), single_y.tobytes())
+                    test.assertEqual(delta[part].tobytes(), single_delta.tobytes())
                     test.assertEqual(single.world_results, ())
             with test.subTest(**label, check="summary"):
                 # The single result of the batch: every world succeeded; counts are the largest.
-                test.assertIs(result.status, MonolithicLinearStatus.SUCCESS)
+                test.assertIs(result.status, SUCCESS)
                 test.assertTrue(result.output_valid)
-                test.assertEqual(result.iterations, max(alone[k][3].iterations for k in order))
+                test.assertEqual(result.iterations, max(alone[k][2].iterations for k in order))
                 if 2 in order:
                     # The world with a zero right-hand side stops at once; the others iterate.
-                    test.assertGreater(len({alone[k][3].iterations for k in order}), 1)
+                    test.assertGreater(len({alone[k][2].iterations for k in order}), 1)
 
 
-def solve_workspace(workspace, systems, native):
-    """Solve the assembled worlds; return the result with every world's solution and published output."""
-    n = workspace.layout.scalar_dof_count
-    scale = workspace.scale.numpy()
-    rhs = np.concatenate([rhs for _, rhs in systems]).astype(native) * scale
-    y = wp.zeros(n, dtype=workspace.dtype, device=workspace.device)
-    delta = wp.full(n, SENTINEL, dtype=workspace.dtype, device=workspace.device)
-    result = workspace.solve_pcg(
-        wp.array(rhs.astype(native), dtype=workspace.dtype, device=workspace.device),
-        y,
-        generation=GENERATION,
-        warm_start=MonolithicPcgWarmStart.ZERO,
-        config=WORKSPACE_CONFIG,
-        delta=delta,
-    )
-    worlds = workspace.layout.world_count
-    return result, y.numpy().reshape(worlds, -1).copy(), delta.numpy().reshape(worlds, -1).copy()
+def _without_factor(matrix, i, j):
+    """Couple rows ``i`` and ``j`` so strongly that their block has no Cholesky factor; the diagonal stays positive."""
+    matrix = matrix.copy()
+    matrix[i, j] = matrix[j, i] = 10.0 * np.sqrt(matrix[i, i] * matrix[j, j])
+    return matrix
 
 
 def test_workspace_world_statuses(test, device):
@@ -492,12 +580,12 @@ def test_workspace_world_statuses(test, device):
         clean = [system(71, rows, margin=0.3), system(72, rows, margin=0.1), system(73, rows, margin=0.2)]
         negative = clean[1][0].copy()
         negative[4, 4] = -1.0
-        indefinite = clean[1][0].copy()
-        # A positive diagonal whose second rigid block has no Cholesky factor.
-        indefinite[6, 7] = indefinite[7, 6] = 10.0 * np.sqrt(indefinite[6, 6] * indefinite[7, 7])
+        pivot = MonolithicLinearStatus.NON_POSITIVE_PIVOT
+        # name: (matrix, stage that fails: 0 scaling or 1 factorization, status)
         cases = {
             "diagonal": (negative, 0, MonolithicLinearStatus.INVALID_DIAGONAL),
-            "pivot": (indefinite, 1, MonolithicLinearStatus.NON_POSITIVE_PIVOT),
+            "tree pivot": (_without_factor(clean[1][0], 0, 1), 1, pivot),
+            "rigid pivot": (_without_factor(clean[1][0], 8, 9), 1, pivot),
         }
         references = []
         for each in clean:
@@ -517,96 +605,313 @@ def test_workspace_world_statuses(test, device):
                 order.insert(place, bad)
                 batch = workspace_of(device, order, dtype)
                 statuses, worlds = prepare(batch)
-                expected = [MonolithicLinearStatus.SUCCESS] * 3
+                expected = [SUCCESS] * 3
                 expected[place] = code
                 with test.subTest(**label, place=place):
                     # The summary is the failing world's code wherever it stands; the others succeed.
                     test.assertIs(statuses[stage], code)
                     test.assertEqual(worlds[stage], tuple(expected))
                     if stage:
-                        test.assertEqual(worlds[0], (MonolithicLinearStatus.SUCCESS,) * 3)
-                    scale, factors = world_arrays(batch)
+                        test.assertEqual(worlds[0], (SUCCESS,) * 3)
+                    arrays = world_arrays(batch)
                     others = iter((references[0], references[2]))
                     for world in range(3):
                         if world == place:
                             continue
-                        single_scale, single_factors = next(others)
-                        test.assertEqual(scale[world].tobytes(), single_scale[0].tobytes(), world)
-                        if stage:
-                            test.assertEqual(factors[world].tobytes(), single_factors[0].tobytes(), world)
+                        # The other worlds' scaling, and their factors if factorization ran, are as alone.
+                        for found, reference in list(zip(arrays, next(others), strict=True))[: 3 if stage else 1]:
+                            test.assertEqual(found[world].tobytes(), reference[0].tobytes(), world)
+
+
+def _mixed_layout(tet_first):
+    """Two worlds of six rows: one rigid actor in one, two particles of a tet in the other."""
+    tet, rigid = (0, 6) if tet_first else (6, 0)
+    actors = (("tet", tet, 6), ("rigid", rigid, 6))
+    return MonolithicLinearLayout(
+        0,
+        2,
+        tet_scalar_offset=tet,
+        actor_ranges=tuple(sorted(actors, key=lambda actor: actor[1])),
+        rigid_ranges=((0, rigid),),
+        world_segments=(0, 6, 12),
+    )
+
+
+def test_workspace_particle_world(test, device):
+    """The world that holds the particles factors, fails and solves as its own workspace does."""
+    for dtype, native in PRECISIONS:
+        rigid, tet = system(81, 6, margin=0.2), system(82, 6, margin=0.1)
+        bad = (_without_factor(tet[0], 0, 1), tet[1])
+        alone = {}
+        for name, each, layout, particles in (
+            ("rigid", rigid, layout_of(1, 6), 0),
+            ("tet", tet, MonolithicLinearLayout(0, 2), 2),
+        ):
+            workspace = workspace_of(device, [each], dtype, layout=layout, particles=particles)
+            test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+            alone[name] = (workspace, workspace.scale.numpy().copy(), *solve_workspace(workspace, [each], native))
+        test.assertEqual([name for _, name, _, _ in alone["tet"][0].layout.world_groups], ["global", "tet"])
+        for tet_first in (False, True):
+            order = ("tet", "rigid") if tet_first else ("rigid", "tet")
+            label = {"dtype": native.__name__, "order": order}
+            systems = [tet, rigid] if tet_first else [rigid, tet]
+            batch = workspace_of(device, systems, dtype, layout=_mixed_layout(tet_first), particles=2)
+            statuses, worlds = prepare(batch)
+            with test.subTest(**label, check="statuses"):
+                test.assertEqual(statuses, (SUCCESS,) * 2)
+                test.assertEqual(worlds, ((SUCCESS,) * 2,) * 2)
+            scale = batch.scale.numpy()
+            result, y, delta = solve_workspace(batch, systems, native)
+            for world, name in enumerate(order):
+                workspace, single_scale, single, single_y, single_delta = alone[name]
+                part = slice(6 * world, 6 * world + 6)
+                with test.subTest(**label, world=name):
+                    test.assertEqual(scale[part].tobytes(), single_scale.tobytes())
+                    test.assertIsNone(same_result(result.world_results[world], workspace._last_masked_pcg_result))
+                    test.assertGreater(single.iterations, 0)
+                    test.assertEqual(y[part].tobytes(), single_y.tobytes())
+                    test.assertEqual(delta[part].tobytes(), single_delta.tobytes())
+            # A particle block without a factor fails the world of the particles, wherever it stands.
+            failing = workspace_of(
+                device, [bad, rigid] if tet_first else [rigid, bad], dtype, layout=_mixed_layout(tet_first), particles=2
+            )
+            statuses, worlds = prepare(failing)
+            expected = [SUCCESS, SUCCESS]
+            expected[order.index("tet")] = MonolithicLinearStatus.NON_POSITIVE_PIVOT
+            with test.subTest(**label, check="particle pivot"):
+                test.assertIs(statuses[1], MonolithicLinearStatus.NON_POSITIVE_PIVOT)
+                test.assertEqual(worlds[1], tuple(expected))
+
+
+def test_materials_need_one_world(test, device):
+    """A layout of several worlds with cloth or cable actors is rejected: their preconditioners act on one world."""
+    layout = MonolithicLinearLayout(
+        0,
+        0,
+        actor_ranges=(("cloth", 0, 9), ("rigid", 9, 6)),
+        rigid_ranges=((0, 9),),
+        material_ranges=(("cloth", 0, 0, 9, 0),),
+        world_segments=(0, 9, 15),
+    )
+    test.assertEqual(layout.world_count, 2)
+    with test.assertRaisesRegex(ValueError, "linear workspace of 2 worlds does not support cloth or cable"):
+        MonolithicLinearWorkspace(
+            layout,
+            MonolithicLinearCapacities(32, 1, 0, 80, 82),
+            wp.zeros(0, dtype=int, device=device),
+            device=device,
+        )
+    vector = wp.zeros(15, dtype=float, device=device)
+    empty = wp.zeros(0, dtype=float, device=device)
+    with test.assertRaisesRegex(ValueError, "PCG plan of 2 worlds does not support cloth or cable"):
+        impl.MaskedPcgPlan(
+            offsets=wp.zeros(16, dtype=int, device=device),
+            columns=wp.zeros(1, dtype=int, device=device),
+            values=wp.zeros(1, dtype=float, device=device),
+            scale=vector,
+            q_cholesky=empty.reshape((0, 0)),
+            x_cholesky=wp.zeros(0, dtype=wp.mat33, device=device),
+            rhs_hat=vector,
+            y=wp.zeros(15, dtype=float, device=device),
+            layout=layout,
+        )
+
+
+def _kernel_state(device, worlds, dtype):
+    """Running, enabled worlds with clean error words."""
+    state = wp.zeros(worlds, dtype=kernels._DeviceResult, device=device)
+    error = wp.zeros(worlds, dtype=int, device=device)
+    scalars = wp.zeros(3 * worlds, dtype=dtype, device=device)
+    wp.launch(kernels._initialize_state, worlds, [state, error, scalars, 10], device=device)
+    return state, error, scalars
+
+
+def test_error_words_by_world(test, device):
+    """Every row kernel of the solve reports a nonfinite value to the world of the row that produced it."""
+    # Three worlds of six rows whose order is not that of the rows: rows 0-5 are world 1, 6-11 world 2, 12-17 world 0.
+    n, order = 18, (1, 2, 0)
+    code = int(kernels._NONFINITE)
+    for dtype, native in PRECISIONS:
+        row_world = wp.array(np.repeat(order, 6).astype(np.int32), device=device)
+
+        def array(values, kind=None, dtype=dtype, native=native):
+            return wp.array(np.asarray(values, dtype=native), dtype=dtype if kind is None else kind, device=device)
+
+        def check(name, error, world, native=native):
+            expected = [0, 0, 0]
+            expected[world] = code
+            with test.subTest(dtype=native.__name__, kernel=name):
+                np.testing.assert_array_equal(error.numpy(), expected)
+
+        ones, zeros = np.ones(n), np.zeros(n)
+        # Tree solve: three trees of two rows; the factor of the first (rows 0 and 1, world 1) is nonfinite.
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        lower = np.tile(np.eye(2).reshape(-1), 3)
+        lower[:4] = np.nan
+        blocks = wp.array(np.array([[0, 2, 0], [6, 2, 4], [12, 2, 8]], dtype=np.int32), dtype=wp.vec3i, device=device)
+        z = array(zeros)
+        inputs = [array(lower), blocks, array(ones), array(zeros), z, state, error, row_world]
+        wp.launch(kernels._masked_q_solve, 3, inputs, device=device)
+        check("tree solve", error, 1)
+        np.testing.assert_array_equal(z.numpy()[[6, 7, 12, 13]], 1)
+        # Rigid solve: the factor of the second body (rows 6-11, world 2).
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        factor = np.tile(np.eye(6), (3, 1, 1))
+        factor[1] = np.nan
+        rows = wp.array(np.arange(n, dtype=np.int32).reshape(3, 6), device=device)
+        z = array(zeros)
+        wp.launch(
+            kernels._masked_rigid_solve,
+            3,
+            [array(factor), rows, array(ones), z, state, error, row_world],
+            device=device,
+        )
+        check("rigid solve", error, 2)
+        np.testing.assert_array_equal(z.numpy()[[0, 5, 12, 17]], 1)
+        # Particle solve: six particles from row 0; the block of the third (rows 6-8, world 2).
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        blocks3 = np.tile(np.eye(3), (6, 1, 1))
+        blocks3[2] = np.nan
+        matrix_type = wp.mat33 if dtype == wp.float32 else wp.mat33d
+        z = array(zeros)
+        inputs = [array(blocks3, matrix_type), 0, array(ones), z, state, error, row_world]
+        wp.launch(kernels._masked_x_solve, 6, inputs, device=device)
+        check("particle solve", error, 2)
+        np.testing.assert_array_equal(z.numpy()[[0, 5, 9, 17]], 1)
+        # Chunk products: one chunk per world; a nonfinite entry in row 7 (world 2).
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        values = ones.copy()
+        values[7] = np.nan
+        starts = wp.array(np.array([0, 6, 12], dtype=np.int32), device=device)
+        ends = wp.array(np.array([6, 12, 18], dtype=np.int32), device=device)
+        partials = array(np.zeros(3))
+        wp.launch(
+            kernels._chunk_products,
+            3,
+            [array(values), array(ones), starts, ends, partials, state, error, row_world],
+            device=device,
+        )
+        check("chunk products", error, 2)
+        np.testing.assert_array_equal(partials.numpy()[[0, 2]], 6)
+        # Update: every world steps by its own alpha; row 1 (world 1) overflows.
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        packed = np.zeros(9)
+        packed[1::3] = (2.0, 3.0, 5.0)  # alpha of worlds 0, 1 and 2
+        scalars.assign(packed.astype(native))
+        direction = ones.copy()
+        direction[1] = np.inf
+        y = array(zeros)
+        inputs = [y, array(zeros), array(direction), array(zeros), scalars, state, error, row_world]
+        wp.launch(kernels._masked_update, n, inputs, device=device)
+        check("update", error, 1)
+        np.testing.assert_array_equal(y.numpy(), np.r_[3, 0, [3] * 4, [5] * 6, [2] * 6])
+        # Direction: every world combines by its own beta; row 7 (world 2) is nonfinite.
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        packed = np.zeros(9)
+        packed[2::3] = (2.0, 3.0, 5.0)  # beta of worlds 0, 1 and 2
+        scalars.assign(packed.astype(native))
+        residual = ones.copy()
+        residual[7] = np.nan
+        p = array(ones)
+        wp.launch(kernels._masked_direction, n, [array(residual), p, scalars, state, error, row_world], device=device)
+        check("direction", error, 2)
+        np.testing.assert_array_equal(np.delete(p.numpy(), 7), np.r_[[4] * 6, [6] * 5, [3] * 6])
+        # Residual and maxima: a nonfinite right-hand side in row 6 (world 2). Two groups per world;
+        # world 1 owns groups 0 and 1, world 2 groups 2 and 3, world 0 groups 4 and 5.
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        group_world = wp.array(np.array([1, 1, 2, 2, 0, 0], dtype=np.int32), device=device)
+        group_start = wp.array(np.array([4, 0, 2, 6], dtype=np.int32), device=device)
+        row_group = wp.array(np.repeat([1, 3, 5], 6).astype(np.int32), device=device)
+        rhs = ones.copy()
+        rhs[6] = np.nan
+        maxima = array(np.zeros(24))
+        inputs = [array(rhs), array(zeros), array(zeros), array(zeros), array(zeros), array(zeros), maxima]
+        inputs += [state, error, row_group, row_world, group_start, True]
+        wp.launch(kernels._residual_and_maxima, n, inputs, device=device)
+        check("residual", error, 2)
+        # The whole groups of the clean worlds (groups 0 and 4) hold their own rows' maxima.
+        np.testing.assert_array_equal(maxima.numpy()[[0, 1, 4, 5]], 1)
+        # Norms: a nonfinite maximum in group 2 (world 2).
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        scales = np.ones(24)
+        scales[2] = np.inf
+        norms = array(np.zeros(24))
+        inputs = [array(scales), array(np.ones(24)), norms, state, error, group_world, True]
+        wp.launch(kernels._finish_norms, 24, inputs, device=device)
+        check("norms", error, 2)
+        # Recovery: every world has succeeded; the scaled solution of row 0 (world 1) overflows.
+        state, error, scalars = _kernel_state(device, 3, dtype)
+        packed = state.numpy()
+        packed["status"] = int(kernels._SUCCESS)
+        state.assign(packed)
+        solution = ones.copy()
+        solution[0] = np.inf
+        candidate = array(zeros)
+        wp.launch(
+            kernels._recover_candidate,
+            n,
+            [array(ones), array(solution), candidate, state, error, row_world],
+            device=device,
+        )
+        check("recovery", error, 1)
+        np.testing.assert_array_equal(candidate.numpy()[1:], 1)
 
 
 def test_factor_kernels_by_world(test, device):
-    """The tree, particle and mixed-scaling kernels report a failure to the world of the failing block or row."""
+    """The factorization and mixed-scaling kernels report a failure to the world of the failing block or row."""
     for dtype, native in PRECISIONS:
+
+        def array(values, kind=None, dtype=dtype, native=native):
+            return wp.array(np.asarray(values, dtype=native), dtype=dtype if kind is None else kind, device=device)
+
         good, bad = np.array([[4.0, 1.0], [1.0, 3.0]]), np.array([[1.0, 2.0], [2.0, 1.0]])
+        # Three trees of two rows each, in worlds 2, 0 and 1; the last tree fails.
         row_world = wp.array(np.repeat([2, 0, 1], 2).astype(np.int32), device=device)
+        blocks = wp.array(np.array([[0, 2, 0], [2, 2, 4], [4, 2, 8]], dtype=np.int32), dtype=wp.vec3i, device=device)
         for failing, code in ((bad, 12), (np.full((2, 2), np.nan), 16)):
-            # Three trees of two rows each, in worlds 2, 0 and 1; the last tree fails.
-            blocks = wp.array(
-                np.array([[0, 2, 0], [2, 2, 4], [4, 2, 8]], dtype=np.int32), dtype=wp.vec3i, device=device
-            )
-            matrix = wp.array(
-                np.concatenate([good, good, failing]).reshape(-1).astype(native), dtype=dtype, device=device
-            )
+            matrix = array(np.concatenate([good, good, failing]).reshape(-1))
             status = wp.zeros(3, dtype=int, device=device)
-            wp.launch(
-                preconditioner._factor_monolithic_q_cholesky,
-                3,
-                [matrix, wp.zeros_like(matrix), blocks, dtype(0.0), status, row_world],
-                device=device,
-            )
+            inputs = [matrix, wp.zeros_like(matrix), blocks, dtype(0.0), status, row_world]
+            wp.launch(preconditioner._factor_monolithic_q_cholesky, 3, inputs, device=device)
             with test.subTest(dtype=native.__name__, kernel="tree", code=code):
                 np.testing.assert_array_equal(status.numpy(), [0, code, 0])
+        # Three rigid bodies in worlds 1, 2 and 0; the first fails.
+        spd6 = np.diag(np.arange(2.0, 8.0))
+        rows = wp.array(np.arange(18, dtype=np.int32).reshape(3, 6), device=device)
+        body_world = wp.array(np.repeat([1, 2, 0], 6).astype(np.int32), device=device)
+        for failing, code in ((-spd6, 12), (np.full((6, 6), np.nan), 16)):
+            matrix = array(np.array([failing, spd6, spd6]))
+            factor = wp.zeros_like(matrix)
+            status = wp.zeros(3, dtype=int, device=device)
+            inputs = [matrix, factor, dtype(0.0), status, rows, body_world]
+            wp.launch(preconditioner._factor_rigid_cholesky, 3, inputs, device=device)
+            with test.subTest(dtype=native.__name__, kernel="rigid", code=code):
+                np.testing.assert_array_equal(status.numpy(), [0, code, 0])
+                np.testing.assert_allclose(factor.numpy()[1], np.sqrt(spd6), rtol=1e-6)
+        # Four particles from row 3, in worlds 1, 2, 2 and 0; the second fails.
         matrix_type = wp.mat33 if dtype == wp.float32 else wp.mat33d
         spd = np.diag([2.0, 3.0, 4.0])
-        particles = np.array([spd, -spd, spd, spd]).astype(native)
-        status = wp.zeros(3, dtype=int, device=device)
-        # Rows 3 to 14 hold four particles; worlds 1, 2, 2 and 0.
         particle_world = wp.array(np.r_[[0, 0, 0], np.repeat([1, 2, 2, 0], 3)].astype(np.int32), device=device)
-        wp.launch(
-            preconditioner._factor_monolithic_x_cholesky,
-            4,
-            [
-                wp.array(particles, dtype=matrix_type, device=device),
-                wp.zeros(4, dtype=matrix_type, device=device),
-                dtype(0.0),
-                status,
-                3,
-                particle_world,
-            ],
-            device=device,
-        )
-        with test.subTest(dtype=native.__name__, kernel="particle"):
-            np.testing.assert_array_equal(status.numpy(), [0, 0, 12])
-        # Mixed scaling: one coordinate-scaled row with a zero scale in world 0, one bad diagonal in world 2.
-        n = 6
-        arrays = {
-            "matrix": np.array([1.0, 2.0, 3.0, 4.0, -5.0, 6.0]),
-            "dynamic": np.ones(n),
-            "coordinate": np.array([1.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
-        }
-        device_arrays = {k: wp.array(v.astype(native), dtype=dtype, device=device) for k, v in arrays.items()}
-        outputs = [wp.zeros(n, dtype=dtype, device=device) for _ in range(3)]
+        for failing, code in ((-spd, 12), (np.full((3, 3), np.nan), 16)):
+            status = wp.zeros(3, dtype=int, device=device)
+            inputs = [array(np.array([spd, failing, spd, spd]), matrix_type)]
+            inputs += [wp.zeros(4, dtype=matrix_type, device=device), dtype(0.0), status, 3, particle_world]
+            wp.launch(preconditioner._factor_monolithic_x_cholesky, 4, inputs, device=device)
+            with test.subTest(dtype=native.__name__, kernel="particle", code=code):
+                np.testing.assert_array_equal(status.numpy(), [0, 0, code])
+        # Mixed scaling, two rows per world: a coordinate-scaled row with a zero scale in world 1 and a
+        # negative diagonal in world 2.
+        outputs = [wp.zeros(6, dtype=dtype, device=device) for _ in range(3)]
         status = wp.zeros(3, dtype=int, device=device)
-        wp.launch(
-            bsr._build_mixed_scaling,
-            n,
-            [
-                device_arrays["matrix"],
-                device_arrays["dynamic"],
-                device_arrays["coordinate"],
-                wp.array(np.array([0, 1, 0, 0, 0, 0], dtype=np.int32), device=device),
-                dtype(1e-8),
-                *outputs,
-                wp.zeros(1, dtype=int, device=device),
-                status,
-                wp.array(np.repeat([0, 1, 2], 2).astype(np.int32), device=device),
-            ],
-            device=device,
-        )
+        inputs = [array([1.0, 2.0, 3.0, 4.0, -5.0, 6.0]), array(np.ones(6)), array([1.0, 1.0, 0.0, 1.0, 1.0, 1.0])]
+        inputs += [wp.array(np.array([0, 0, 1, 0, 0, 0], dtype=np.int32), device=device), dtype(1e-8), *outputs]
+        inputs += [wp.zeros(1, dtype=int, device=device), status]
+        inputs += [wp.array(np.repeat([0, 1, 2], 2).astype(np.int32), device=device)]
+        wp.launch(bsr._build_mixed_scaling, 6, inputs, device=device)
         with test.subTest(dtype=native.__name__, kernel="mixed scaling"):
-            np.testing.assert_array_equal(status.numpy(), [10, 0, 10])
+            np.testing.assert_array_equal(status.numpy(), [0, 10, 10])
+            # The rows of world 0 and the good rows of the others are scaled.
+            np.testing.assert_allclose(outputs[2].numpy()[[0, 1, 3, 5]], 1 / np.sqrt([1.0, 2.0, 4.0, 6.0]), rtol=1e-6)
 
 
 class TestMonolithicLinearMultiWorld(unittest.TestCase):
@@ -621,7 +926,10 @@ for function in (
     test_batch_summary,
     test_workspace_worlds,
     test_workspace_world_statuses,
+    test_workspace_particle_world,
+    test_materials_need_one_world,
     test_factor_kernels_by_world,
+    test_error_words_by_world,
 ):
     add_function_test(TestMonolithicLinearMultiWorld, function.__name__, function, devices=get_test_devices())
 
