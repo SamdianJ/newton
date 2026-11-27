@@ -117,9 +117,12 @@ tolerances of that step then refer to the residual at the restart point, which
 still carries the momentum that the prediction cancels, so they are looser than
 at the prediction. A restart point that already satisfies every row is a
 converged step and is published. A restarted step that stops without accepting
-a trial rolls back under every publication policy, with its own stop status and
-a reason that names the restart: publishing its unmoved restart point would
-discard the step-start momentum without the force that removes it.
+a trial rolls back with its own stop status under every publication policy:
+publishing its unmoved restart point would discard the step-start momentum
+without the force that removes it. Only where the policy would otherwise have
+published that stop (``"current_iterate"``) does the failure reason name the
+restart and its first failure; under ``"strict"`` and ``"last_accepted"`` the
+step fails exactly as without a restart.
 ``Stats.predictor_fallbacks`` counts the restart (0 or 1) and
 ``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
 or ``"contact_geometry"``, and the first failure. Other failures of the first

@@ -420,9 +420,11 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
     """A restarted step that stops without accepting a trial is not published, under any publication policy.
 
     Publishing its unmoved restart point would discard the step-start momentum without the force that removes
-    it (user decision 2026-11-25): the step rolls back with its own stop status and a reason that names the
-    restart. A restart point that already satisfies every row is a converged step and is published (user
-    decision 2026-11-26).
+    it (user decision 2026-11-25): the step rolls back with its own stop status. Where the policy would have
+    published the stop (``current_iterate``, used here), the reason also names the restart and its first
+    failure, both for a stop raised by the iteration and for one returned at the iteration budget; under
+    ``strict`` and ``last_accepted`` the failure is the one the step has without a restart. A restart point
+    that already satisfies every row is a converged step and is published (user decision 2026-11-26).
     """
 
     def reject_every_trial(run):
@@ -462,6 +464,25 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
                 run.last_stats, before, state, "contact_geometry", SolverMonolithic.Status.REGULARIZATION_EXHAUSTED
             )
     for precision in PRECISIONS:
+        with test.subTest(scene="impact-budget", precision=precision):
+            # The iteration budget ends at the restart point: NONLINEAR_MAX_ITERATIONS is returned, not raised.
+            model, run = impact_solver(device, precision)
+            state, control, _ = first_contact_step(test, model, run)
+            before = snapshot(state)
+            with patch.object(run, "newton_max_iterations", 0):
+                run.step(state, state, control, dt=DT)
+            stats = run.last_stats
+            test.assertTrue(stats.rolled_back, f"published: {stats.status}: {stats.failure_reason}")
+            test.assertEqual(stats.status, SolverMonolithic.Status.NONLINEAR_MAX_ITERATIONS)
+            test.assertEqual(stats.nonlinear_iterations, 0)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            record = stats.variational["predictor_fallback"]
+            test.assertEqual(record["trigger"], "contact_geometry")
+            test.assertIsNotNone(stats.failure_reason)
+            for part in ("contact_geometry", record["reason"], "stopped with"):
+                test.assertIn(part, stats.failure_reason)
+            for name, value in before.items():
+                np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
         with test.subTest(scene="rigid", precision=precision):
             model = rigid_scene(device)
             run = rigid_solver(model, precision=precision, publish_policy="current_iterate")
