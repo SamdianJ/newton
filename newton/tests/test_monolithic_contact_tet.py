@@ -18,6 +18,8 @@ import gc
 import hashlib
 import itertools
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +32,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import tet_contact as tet_contact_module
 from newton._src.solvers.monolithic.contact_pool import _ContactPool
 from newton._src.solvers.monolithic.tet_contact import (
     DISTANCE_SMOOTHING,
@@ -68,18 +71,15 @@ DISABLED_DIGEST = {
 }
 #: Soft-minimum constants for the oracle (``tet_contact_oracle.soft_min``).
 SOFTMIN = {"kappa": DISTANCE_SMOOTHING, "window": DISTANCE_WINDOW, "terms": DISTANCE_TERMS, "taper": DISTANCE_TAPER}
-#: Pool records of the 29 one-term contacts of ``tilted_pair`` (TILTED; ``one_term_digest``), captured at PR3a HEAD
-#: 0c76d2f2 (``PYTHONPATH`` at an export of that commit) for the contacts the PR3s code finds with one window term, on
-#: the CPU and on CUDA (eager, RTX 5070 Ti, sm_120): one-term windows must keep the nearest-triangle response bit for
-#: bit on each device.
-ONE_TERM_DIGEST = {
-    "cpu": {
+#: Pool records of the one-term contacts of ``tilted_pair`` (TILTED; ``one_term_digest``) captured at PR3a HEAD
+#: 0c76d2f2 on the CPU (``PYTHONPATH`` at an export of that commit) for the 29 contacts the PR3s code finds with one
+#: window term, keyed by the Warp version whose CPU code generator compiled the kernels: a digest pins the compiled
+#: arithmetic, so another Warp version (or a GPU, whose ptxas may contract differently per architecture) is not
+#: compared with it.
+ONE_TERM_DIGEST_CPU = {
+    "1.17.0": {
         "fp64": "9ba37d6a2c27e6f8c5935b67a852b9dcf953de68f5c8e8d3d50a39a7d0d8c6b2",
         "fp32": "7723b887e056316fe22f7abe1a02c1b8fadb321a34a52a354b88edbec383ee43",
-    },
-    "cuda": {
-        "fp64": "993540025889f8960cc510a8c5e121be6fcc5c07a6747802b44b53145ff1e56c",
-        "fp32": "2a418dfec0ea95c4230461e2d0409c7ad718b1557ba6f866c8297dec6220b79d",
     },
 }
 
@@ -1302,7 +1302,7 @@ def test_vertex_sample_on_concave_crease_converges(test, device):
 def one_term_digest(contact, identities):
     """SHA-256 over the pool records of the contacts with the given identities, in identity order: support and
     force counts, columns, residual, magnitude, the three factors, weights, energy, energy magnitude, force rows,
-    forces and rounding (the capture of ``ONE_TERM_DIGEST``)."""
+    forces and rounding (the capture of ``ONE_TERM_DIGEST_CPU``)."""
     candidates = contact.pool.candidates
     count = contact._candidate_count
     ids = candidates.identities.numpy()[:count]
@@ -1346,11 +1346,14 @@ def one_term_digest(contact, identities):
 
 
 def test_one_term_windows_match_pr3a(test, device):
-    """A contact whose soft-minimum window holds one triangle keeps PR3a's nearest-triangle response bit for bit:
-    the pool records of the 29 one-term contacts of the tilted-cube pair (face, edge and vertex contacts, loaded and
-    inert) equal the capture at PR3a HEAD 0c76d2f2, FP64 and FP32, CPU and CUDA (``ONE_TERM_DIGEST``). The same
-    scene also holds contacts of up to six terms (plan PR3s test 3)."""
-    captured = ONE_TERM_DIGEST["cpu" if wp.get_device(device).is_cpu else "cuda"]
+    """A contact whose soft-minimum window holds one triangle keeps PR3a's nearest-triangle response bit for bit
+    (plan PR3s test 3). On the same device and in the same run, the pool records of the one-term contacts of the
+    tilted-cube pair (face, edge and vertex contacts, loaded and inert) equal those computed with the window closed
+    (``DISTANCE_WINDOW`` 0: every window one term, every contact the nearest-triangle response), FP64 and FP32; the
+    closed window does change the multi-term contacts, so the comparison is not vacuous. On the CPU the same records
+    also equal the capture at PR3a HEAD 0c76d2f2 when Warp is the version the capture was made with
+    (``ONE_TERM_DIGEST_CPU``); otherwise that subtest is skipped with the reason. Single-tet and contact-off scenes
+    are checked against 0c76d2f2 by the X2 and X2' traces."""
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             solver, state, _ranges = contact_solver(device, tilted_pair(), precision=precision, config=TILTED)
@@ -1360,10 +1363,26 @@ def test_one_term_windows_match_pr3a(test, device):
             ids = contact.pool.candidates.identities.numpy()[:count]
             energy = contact.pool.candidates.energy.numpy()[:count, 0]
             one = terms == 1
-            test.assertEqual(int(one.sum()), 29)
+            test.assertGreater(int(one.sum()), 20)
             test.assertGreater(int((one & (energy > 0)).sum()), 0)
             test.assertEqual(contact.window_statistics()["max_terms"], DISTANCE_TERMS)
-            test.assertEqual(one_term_digest(contact, {int(v) for v in ids[one]}), captured[precision])
+            single = {int(v) for v in ids[one]}
+            several = {int(v) for v in ids[~one]}
+            reference, multi = one_term_digest(contact, single), one_term_digest(contact, several)
+            with mock.patch.object(tet_contact_module, "DISTANCE_WINDOW", 0.0):
+                contact.evaluate(wp.zeros_like(state.particle_q), DT)
+            test.assertTrue((contact.window_terms.numpy()[:count] == 1).all())
+            test.assertEqual(one_term_digest(contact, single), reference)
+            test.assertNotEqual(one_term_digest(contact, several), multi)
+        if wp.get_device(device).is_cpu:
+            with test.subTest(precision=precision, against="0c76d2f2 capture"):
+                captured = ONE_TERM_DIGEST_CPU.get(wp.config.version)
+                if captured is None:
+                    test.skipTest(
+                        f"the 0c76d2f2 CPU capture was compiled by Warp 1.17.0, this is Warp {wp.config.version}"
+                    )
+                test.assertEqual(int(one.sum()), 29)
+                test.assertEqual(reference, captured[precision])
 
 
 def test_soft_minimum_matches_oracle(test, device):
@@ -1674,6 +1693,11 @@ def test_support_width_and_truncation(test, device):
                     np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 
 
+#: FP32 bound on the sample Jacobian against the FP64 oracle in the coplanar sweeps: FP32 directions and softmax
+#: weights carry the rounding of anchor-relative positions (~1e-9 m) relative to kappa; measured at most 2.2e-6.
+JACOBIAN_TOLERANCE_FP32 = 1.0e-5
+
+
 def flat_target(origin=(0.0, 0.0, 0.0)):
     """A 10 x 10 x 5 mm plate (2 x 2 x 1 Kuhn cells): its top face is flat, with interior edges shared by coplanar
     triangles and one interior vertex. Returns (vertices, tets, interior top edges, top-face valence per vertex)."""
@@ -1715,8 +1739,9 @@ def plate_tet(point, height):
 
 def sweep_ratio(device, precision, target, probe, sample_point, direction, offsets):
     """|F_t| / F_n of the contact of the probe body's sample at ``sample_point`` on the flat target (normal +z), the
-    probe moved rigidly by each of ``offsets`` along ``direction`` (candidates frozen at the start), with its window
-    sizes. F is the force on the sample's own particles, load sum_t c_t e_t."""
+    probe moved rigidly by each of ``offsets`` along ``direction`` (candidates frozen at the start), its window sizes,
+    and the largest difference of the sample's Jacobian columns from the oracle's (every 5th point). F is the force on
+    the sample's own particles, load sum_t c_t e_t."""
     solver, state, ranges = contact_solver(device, [target, probe], precision=precision)
     contact = solver._tet_contact
     contact.begin_step(state)
@@ -1731,15 +1756,34 @@ def sweep_ratio(device, precision, target, probe, sample_point, direction, offse
     entries = contact.contacts.numpy()[: contact._candidate_count]
     slot = int(np.flatnonzero((entries[:, 0] == sample) & (entries[:, 1] == 0))[0])
     own = 3 if sample < 3 * triangles else 1
+    particles, beta, weight = slot_sample(contact, sample)
+    _s, _t, begin, end = entries[slot]
+    candidates = tables.triangles[contact.pairs.numpy()[begin:end]]
     steps = np.zeros_like(x)
-    ratios, terms = [], []
-    for offset in offsets:
+    ratios, terms, error = [], [], 0.0
+    for k, offset in enumerate(offsets):
         steps[ranges[1][0] : ranges[1][1], :2] = offset * np.asarray(direction)
         contact.evaluate(wp.array(steps, dtype=state.particle_q.dtype, device=device), DT)
         force = contact.pool.candidates.forces.numpy()[slot, : 3 * own].astype(np.float64).reshape(own, 3).sum(axis=0)
         ratios.append(np.hypot(force[0], force[1]) / force[2])
         terms.append(int(contact.window_terms.numpy()[slot]))
-    return np.asarray(ratios), np.asarray(terms)
+        if k % 5 == 0:
+            # The sample's Jacobian columns (factor 0, the probe is dynamic) against the oracle at these positions.
+            reference = oracle.soft_min_response(
+                particles,
+                beta,
+                x + steps,
+                candidates,
+                1.0,
+                weight,
+                contact.thickness,
+                contact.stiffness,
+                contact.smoothing,
+                **SOFTMIN,
+            )
+            jacobian = contact.pool.candidates.factors.numpy()[slot, 0, : 3 * own].astype(np.float64)
+            error = max(error, float(np.abs(jacobian - reference["jacobian"][:own].ravel()).max()))
+    return np.asarray(ratios), np.asarray(terms), error
 
 
 def edge_bound(h):
@@ -1761,12 +1805,15 @@ def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
     largest at u = 0.738: B(h) ~ 0.278 sqrt(2 kappa / h) (3.9 % at h = 0.1 mm, 2.5 % at 0.25 mm, 2.0 % at 0.4 mm);
     the test computes B(h) exactly over l. Near a vertex every other window triangle t adds at most
     x_t tan(theta_t) / (1 + x_t) <= B(h) (the same steps with the other terms dropped from the denominator), so
-    |F_t| / F_n <= (m - 1) B(h) for m window terms.
+    |F_t| / F_n <= (m - 1) B(h) for m window terms. Through the plate's valence-6 vertex the sweeps reach 1.92 B (a
+    probe over 24 directions found no larger value), so the test bounds them by 2 B.
 
     Measured: a vertex sample and a P1Q3 sample swept across an interior top edge of a plate at h = 0.1, 0.25 and
     0.4 mm (241 points over +-3 sqrt(2 h kappa)), FP64 and FP32: the largest ratio lies within 2 % below B(h) (the
     sweep's resolution) and not above it. A vertex sample swept through the plate's valence-6 vertex along two
-    directions stays below 5 B(h). The measured ratios are written to stderr."""
+    directions stays below 2 B(h). At every 5th point the sample's Jacobian columns equal the oracle's
+    (``soft_min_response``; 1e-12 in FP64, ``JACOBIAN_TOLERANCE_FP32`` in FP32). The measured ratios are written to
+    stderr."""
     vertices, tets, edges, valence = flat_target()
     top = vertices[:, 2].max()
     a, b = (vertices[i, :2] for i in edges[0])
@@ -1775,6 +1822,7 @@ def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
     across = np.array([-along[1], along[0]])
     centre = int(np.flatnonzero(valence == 6)[0])
     lines = []
+    jacobian_tolerance = {"fp64": 1e-12, "fp32": JACOBIAN_TOLERANCE_FP32}
     for precision in PRECISIONS:
         for h in (1.0e-4, 2.5e-4, 4.0e-4):
             bound = edge_bound(h)
@@ -1782,18 +1830,21 @@ def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
             sample = np.array([*middle, top + h])
             for kind, probe in (("vertex", probe_tet(sample)), ("P1Q3", plate_tet(middle, top + h))):
                 with test.subTest(precision=precision, h=h, sample=kind, near="edge"):
-                    ratios, terms = sweep_ratio(
+                    ratios, terms, error = sweep_ratio(
                         device, precision, (vertices, tets), probe, sample, across, np.linspace(-3, 3, 241) * width
                     )
                     test.assertTrue((terms == 2).all())
-                    lines.append(f"{precision} h={h:g} {kind} edge: max {ratios.max():.6f}, B {bound:.6f}")
+                    test.assertLessEqual(error, jacobian_tolerance[precision])
+                    lines.append(
+                        f"{precision} h={h:g} {kind} edge: max {ratios.max():.6f}, B {bound:.6f}, J error {error:.2e}"
+                    )
                     test.assertLessEqual(ratios.max(), bound * (1.0 + 1e-4))
                     test.assertGreaterEqual(ratios.max(), 0.98 * bound)
             apex = np.array([*vertices[centre, :2], top + h])
             for angle in (0.0, 2.356):
                 with test.subTest(precision=precision, h=h, near="vertex", angle=angle):
                     direction = np.array([np.cos(angle), np.sin(angle)])
-                    ratios, terms = sweep_ratio(
+                    ratios, terms, error = sweep_ratio(
                         device,
                         precision,
                         (vertices, tets),
@@ -1803,10 +1854,12 @@ def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
                         np.linspace(-3, 3, 121) * width,
                     )
                     test.assertEqual(int(terms.max()), 6)
+                    test.assertLessEqual(error, jacobian_tolerance[precision])
                     lines.append(
-                        f"{precision} h={h:g} vertex {angle}: max {ratios.max():.6f} = {ratios.max() / bound:.3f} B"
+                        f"{precision} h={h:g} vertex {angle}: max {ratios.max():.6f} = {ratios.max() / bound:.3f} B, "
+                        f"J error {error:.2e}"
                     )
-                    test.assertLessEqual(ratios.max(), (terms.max() - 1) * bound)
+                    test.assertLessEqual(ratios.max(), 2.0 * bound)
     print("tet contact coplanar tilt (" + str(device) + "):\n  " + "\n  ".join(lines), file=sys.stderr)
 
 
@@ -1831,15 +1884,20 @@ def test_truncated_curvature_matches_reference(test, device):
     the soft minimum's covariance has rank >= 3 on the dynamic coordinates. The solver's curvature factors 1 and 2
     equal the oracle's truncation (``numpy.linalg.eigh``, the two largest directions) and differ from the full
     covariance by the dropped part; the window statistics count the drop and report the oracle's dropped share of
-    the trace and dropped stiffness relative to the Gauss-Newton term. FP64 and FP32 (looser by the FP32
-    rounding of the directions)."""
+    the trace and dropped stiffness relative to the Gauss-Newton term (to 1e-9 in FP64, 1e-3 in FP32). FP64 and FP32
+    (the curvature looser by the FP32 rounding of the directions). A second variant fixes the funnel's bottom vertex
+    and every other rim vertex, so the covariance, its truncation and |J|^2 are restricted to the dynamic columns,
+    compared with the oracle's ``dynamic=`` path."""
     kappa = DISTANCE_SMOOTHING
     lower = funnel()
     apex = np.array([10.0 * kappa, 4.0 * kappa, lower[0][0, 2] + 3.0e-4])
     bodies = [lower, probe_tet(apex)]
-    for precision, tolerance in (("fp64", 1e-12), ("fp32", 1e-4)):
-        with test.subTest(precision=precision):
-            solver, state, ranges = contact_solver(device, bodies, precision=precision)
+    cases = itertools.product(
+        (("fp64", 1e-12, 1e-9), ("fp32", 1e-4, 1e-3)), (("all dynamic", ()), ("fixed", (1, 3, 5, 7)))
+    )
+    for (precision, tolerance, statistics_tolerance), (name, fixed) in cases:
+        with test.subTest(precision=precision, target=name):
+            solver, state, ranges = contact_solver(device, bodies, precision=precision, fixed_particles=fixed)
             contact = evaluate_at(solver, state)
             count = contact._candidate_count
             terms = contact.window_terms.numpy()[:count]
@@ -1851,6 +1909,9 @@ def test_truncated_curvature_matches_reference(test, device):
             test.assertGreater(r["d"], 0.0)
             test.assertEqual(len(set(np.round(r["distance"] / kappa, 3))), DISTANCE_TERMS)
             rows = np.asarray(solver._actors.maps["particle_to_global"])
+            held = [v for v in fixed if v in r["support"]]
+            test.assertEqual(len(held), 3 if fixed else 0)
+            test.assertTrue(all(rows[v] < 0 for v in held))
             dynamic = [3 * k + a for k, v in enumerate(r["support"]) if rows[v] >= 0 for a in range(3)]
             eigenvalues = np.sort(np.linalg.eigvalsh(r["curvature"][np.ix_(dynamic, dynamic)]))[::-1]
             test.assertGreater(eigenvalues[2], 1e-4 * eigenvalues[0])
@@ -1871,10 +1932,10 @@ def test_truncated_curvature_matches_reference(test, device):
             statistics = contact.window_statistics()
             test.assertEqual(statistics["curvature_dropped"], 1)
             test.assertAlmostEqual(
-                statistics["curvature_dropped_fraction"] / r["dropped_fraction"], 1.0, delta=1e3 * tolerance
+                statistics["curvature_dropped_fraction"] / r["dropped_fraction"], 1.0, delta=statistics_tolerance
             )
             test.assertAlmostEqual(
-                statistics["curvature_dropped_stiffness"] / r["dropped_stiffness"], 1.0, delta=1e3 * tolerance
+                statistics["curvature_dropped_stiffness"] / r["dropped_stiffness"], 1.0, delta=statistics_tolerance
             )
 
 
@@ -1936,6 +1997,52 @@ def test_zero_distance_with_tied_triangles(test, device):
                 np.testing.assert_allclose(responses[name]["target_force"], zero["target_force"], rtol=0.0, atol=change)
 
 
+#: Run in a fresh interpreter: the generic tet contact kernels' overloads at import and after an FP64 and an FP32 solver
+#: are built and evaluated on the CPU.
+_OVERLOAD_PROBE = """
+import json
+import warp as wp
+from newton._src.solvers.monolithic import tet_contact
+
+
+def overloads():
+    kernels = wp.get_module(tet_contact.__name__).kernels.items()
+    return {name: sorted(kernel.overloads) for name, kernel in kernels if kernel.is_generic}
+
+
+before = overloads()
+from newton.tests.test_monolithic_contact_tet import contact_solver, cubes, evaluate_at
+
+for precision in ("fp64", "fp32"):
+    solver, state, _ranges = contact_solver("cpu", cubes(), precision=precision)
+    evaluate_at(solver, state)
+print("OVERLOADS " + json.dumps({"before": before, "after": overloads()}))
+"""
+
+
+def test_kernel_overloads_are_declared_at_import(test, device):
+    """A generic kernel overload first created at launch changes the tet contact module, which is then rebuilt with
+    all earlier overloads (16 builds, 2.2 h of CUDA compile from a cold cache before b76926c1). The FP32 and FP64
+    overloads of every generic kernel of the module are declared at import, so building and evaluating an FP64 and an
+    FP32 solver in a fresh interpreter adds none: one module build covers both precisions. Host-side bookkeeping, the
+    same on every device, so the probe runs on the CPU."""
+    result = subprocess.run(
+        [sys.executable, "-c", _OVERLOAD_PROBE],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        timeout=3600,
+        check=False,
+    )
+    lines = [line for line in result.stdout.splitlines() if line.startswith("OVERLOADS ")]
+    test.assertEqual(result.returncode, 0, result.stderr[-2000:])
+    test.assertEqual(len(lines), 1, result.stdout[-2000:])
+    report = json.loads(lines[0][len("OVERLOADS ") :])
+    test.assertGreater(len(report["before"]), 0)
+    test.assertTrue(all(len(keys) == 2 for keys in report["before"].values()), report["before"])
+    test.assertEqual(report["after"], report["before"])
+
+
 class TestMonolithicContactTet(unittest.TestCase):
     pass
 
@@ -1971,6 +2078,12 @@ for _test in (
     add_function_test(TestMonolithicContactTet, _test.__name__, _test, devices=devices)
 add_function_test(
     TestMonolithicContactTet, "test_graph_matches_eager", test_graph_matches_eager, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestMonolithicContactTet,
+    "test_kernel_overloads_are_declared_at_import",
+    test_kernel_overloads_are_declared_at_import,
+    devices=[d for d in devices if d.is_cpu],
 )
 
 
