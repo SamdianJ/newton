@@ -981,7 +981,10 @@ def test_reads_per_evaluation_and_trial(test, device):
     # Finishing an assembly reads twice: the counts that size its launches, then the result. The
     # builders do not wait for the triplet validation, whose outcome comes with the result.
     test.assertEqual(sites[("linear.py", "finalize_assembly")], 2 * stats.matrix_assembly_count)
-    test.assertEqual(sum(sites.values()), 84 + builds, sorted(sites.items()))
+    # The inertia check runs on the device: each of its three calls in a step (the state validation at
+    # the step start, the candidate before publication, the published state) reads its flags once.
+    test.assertEqual(sites[("articulation.py", "validate_inertia")], 3)
+    test.assertEqual(sum(sites.values()), 78 + builds, sorted(sites.items()))
 
 
 class TestSolverStepControl(unittest.TestCase):

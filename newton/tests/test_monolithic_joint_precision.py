@@ -5,7 +5,6 @@
 
 import unittest
 from dataclasses import asdict
-from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -112,11 +111,11 @@ def test_components(test, device):
                     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
                 np.testing.assert_allclose(obj.tangent.numpy(), obj.tangent.numpy().T, atol=atol, rtol=rtol)
                 test.assertGreater(np.linalg.eigvalsh(obj.tangent.numpy()).min(), 0)
-                # Check host positivity arithmetic is selected too, not silently promoted.
-                eigen = np.linalg.eigvalsh
-                with patch("numpy.linalg.eigvalsh", wraps=eigen) as checked:
-                    k.validate_inertia()
-                    test.assertEqual(checked.call_args.args[0].dtype, host)
+                # The positivity check factors the inertia on the device, in the solver precision; the
+                # host reference it is tested against forms the same matrices in that precision too.
+                k.validate_inertia()
+                test.assertEqual(k.inertia_matrix.dtype, dtype)
+                test.assertEqual({matrix.dtype for matrix in k.effective_inertia()}, {np.dtype(host)})
                 wp.launch(
                     _recover_step,
                     k.bodies,

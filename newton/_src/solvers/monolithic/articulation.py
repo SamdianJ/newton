@@ -21,6 +21,68 @@ from .numeric_parameters import scalar_value
 
 
 @wp.kernel
+def _tree_inertia(
+    jt: wp.array[Any],
+    jw: wp.array[Any],
+    rotations: wp.array[Any],
+    inertia: wp.array[Any],
+    mass: wp.array[Any],
+    armature: wp.array[Any],
+    tree_bodies: wp.array[int],
+    tree_dofs: wp.array[int],
+    jac_offsets: wp.array[int],
+    matrix: wp.array3d[Any],
+):
+    """Lower triangle of one tree's joint-space inertia at the evaluated FK, entry by entry.
+
+    ``J_t^T m J_t + J_w^T (R I R^T) J_w`` over the tree's bodies, plus the joint
+    armature on the diagonal.
+    """
+    tree, i, j = wp.tid()
+    count = tree_dofs[tree + 1] - tree_dofs[tree]
+    if i >= count or j > i:
+        return
+    total = matrix.dtype(0.0)
+    for body in range(tree_bodies[tree], tree_bodies[tree + 1]):
+        base = jac_offsets[body]
+        rotation = rotations[body]
+        world = rotation * inertia[body] * wp.transpose(rotation)
+        total += mass[body] * wp.dot(jt[base + i], jt[base + j]) + wp.dot(jw[base + i], world * jw[base + j])
+    if i == j:
+        total += armature[tree_dofs[tree] + i]
+    matrix[tree, i, j] = total
+
+
+@wp.kernel
+def _tree_inertia_positive(
+    matrix: wp.array3d[Any], tree_dofs: wp.array[int], tree_world: wp.array[int], flags: wp.array[int]
+):
+    """Flag the world of a tree whose inertia has no Cholesky factor or a nonfinite entry.
+
+    Factors the lower triangle in place. A symmetric matrix is positive definite
+    exactly when every pivot is positive.
+    """
+    tree = wp.tid()
+    count = tree_dofs[tree + 1] - tree_dofs[tree]
+    world = tree_world[tree]
+    for i in range(count):
+        for j in range(i + 1):
+            value = matrix[tree, i, j]
+            for k in range(j):
+                value -= matrix[tree, i, k] * matrix[tree, j, k]
+            if not wp.isfinite(value):
+                wp.atomic_max(flags, world, 1)
+                return
+            if i == j:
+                if value <= matrix.dtype(0.0):
+                    wp.atomic_max(flags, world, 1)
+                    return
+                matrix[tree, i, j] = wp.sqrt(value)
+            else:
+                matrix[tree, i, j] = value / matrix[tree, j, j]
+
+
+@wp.kernel
 def _forward(
     tree_joints: wp.array[int],
     types: wp.array[int],
@@ -548,6 +610,17 @@ class _TreeKinematics:
         self.local_com = array(v["body_com"].astype(self.numpy_dtype), self.vector)
         self.mass = array(v["body_mass"].astype(self.numpy_dtype), self.dtype)
         self.second = array(second, self.matrix)
+        # The physical inertia check: every tree's joint-space inertia is factored on the device and
+        # a failure is flagged in the tree's world. One world owns every tree until worlds are admitted.
+        self.body_inertia = array(inertia, self.matrix)
+        self.inertia_armature = array(v["joint_armature"].astype(self.numpy_dtype), self.dtype)
+        self.inertia_tree_bodies = array(tree_bodies, int)
+        self.inertia_tree_dofs = array(tree_dofs, int)
+        self.tree_world = wp.zeros(self.tree_count, dtype=int, device=self.device)
+        self.inertia_matrix = wp.zeros(
+            (self.tree_count, self.max_dofs, self.max_dofs), dtype=self.dtype, device=self.device
+        )
+        self.inertia_flags = wp.zeros(1, dtype=int, device=self.device)
         self.poses = wp.zeros(self.bodies, dtype=self.transform, device=self.device)
         self.rotations = wp.zeros(self.bodies, dtype=self.matrix, device=self.device)
         self.com = wp.zeros(self.bodies, dtype=self.vector, device=self.device)
@@ -669,13 +742,16 @@ class _TreeKinematics:
             raise ValueError("Articulation requires a representable finite positive dt")
         return value
 
-    def validate_inertia(self):
-        """Require physical positive inertia at the currently evaluated private FK."""
-        if not self.count:
-            return
+    def effective_inertia(self):
+        """Return every tree's joint-space inertia at the evaluated FK, formed on the host.
+
+        The reference of the device check in :meth:`validate_inertia`; reads the
+        Jacobians and rotations back.
+        """
         v = self.values
         jt, jw, rotation = self.jt.numpy().reshape(-1, 3), self.jw.numpy().reshape(-1, 3), self.rotations.numpy()
         world_inertia = rotation @ v["body_inertia"].astype(self.numpy_dtype) @ rotation.transpose(0, 2, 1)
+        matrices = []
         body, dof, offset = 0, 0, 0
         for bodies, _, count in self._tree_sizes:
             t = jt[offset : offset + bodies * count].reshape(bodies, count, 3)
@@ -683,9 +759,49 @@ class _TreeKinematics:
             effective_inertia = np.einsum("bni,bmi,b->nm", t, t, v["body_mass"][body : body + bodies])
             effective_inertia += np.einsum("bni,bij,bmj->nm", w, world_inertia[body : body + bodies], w)
             effective_inertia += np.diag(v["joint_armature"][dof : dof + count].astype(self.numpy_dtype))
-            if not np.isfinite(effective_inertia).all() or np.linalg.eigvalsh(effective_inertia).min() <= 0:
-                raise ValueError("Articulation inertia must be positive definite on every free DOF")
+            matrices.append(effective_inertia)
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        return matrices
+
+    def check_inertia(self):
+        """Factor every tree's joint-space inertia at the evaluated FK; flag failures in ``inertia_flags``."""
+        self.inertia_flags.zero_()
+        if not self.count:
+            return
+        wp.launch(
+            _tree_inertia,
+            self.inertia_matrix.shape,
+            [
+                self.jt.flatten(),
+                self.jw.flatten(),
+                self.rotations,
+                self.body_inertia,
+                self.mass,
+                self.inertia_armature,
+                self.inertia_tree_bodies,
+                self.inertia_tree_dofs,
+                self.jac_offsets,
+                self.inertia_matrix,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _tree_inertia_positive,
+            self.tree_count,
+            [self.inertia_matrix, self.inertia_tree_dofs, self.tree_world, self.inertia_flags],
+            device=self.device,
+        )
+
+    def validate_inertia(self):
+        """Require physical positive inertia at the currently evaluated private FK.
+
+        The check runs on the device and one read brings every world's outcome.
+        """
+        if not self.count:
+            return
+        self.check_inertia()
+        if self.inertia_flags.numpy().any():
+            raise ValueError("Articulation inertia must be positive definite on every free DOF")
 
     def validate_identity(self):
         """Reject storage replacement and in-place configuration edits."""
