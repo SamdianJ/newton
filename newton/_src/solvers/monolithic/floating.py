@@ -148,6 +148,8 @@ def _snapshot_controls(
     torque: wp.array[Any],
     joint_force: wp.array[Any],
     status: wp.array[int],
+    root_world: wp.array[int],
+    flags: wp.array2d[int],
 ):
     f = wp.tid()
     t, d = target_starts[f], dof_starts[f]
@@ -181,6 +183,11 @@ def _snapshot_controls(
     force[f] = f3
     torque[f] = t3
     status[f] = bits
+    # Per world: whether a root's controls are invalid, and whether a root carries a torque.
+    if (bits & (_NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET)) != 0:
+        wp.atomic_max(flags, root_world[f], 0, 1)
+    if (bits & _ROOT_TORQUE) != 0:
+        wp.atomic_max(flags, root_world[f], 1, 1)
     # The wrench enters the root term; the scalar joint rows of the root carry no force.
     for k in range(6):
         joint_force[local_starts[f] + k] = type(params[0, 0])(0.0)
@@ -281,6 +288,88 @@ def _drive_terms(
                 tangent[entries[f, 6 * (i + 3) + j + 3]] = tangent[entries[f, 6 * (i + 3) + j + 3]] + hr[i, j]
 
 
+ROOT_STATE_MESSAGES = (
+    "Invalid native floating-root quaternion",
+    "Floating root pose changed; explicitly reset history",
+    "Floating-root joint_q mirror disagrees with native root pose",
+)
+"""Failures of the floating-root state validation, in the order they are checked and reported."""
+
+
+@wp.kernel
+def _validate_roots(
+    rotation: wp.array[Any],
+    com: wp.array[Any],
+    bound_rotation: wp.array[Any],
+    bound_com: wp.array[Any],
+    mirror_q: wp.array2d[Any],
+    joint_q: wp.array[Any],
+    qs: wp.array[int],
+    tolerance: Any,
+    root_world: wp.array[int],
+    flags: wp.array2d[int],
+):
+    """Check one floating root's native state; flag each failed check in the root's world.
+
+    The checks are those of :meth:`FloatingRoots.validate_host`, in its order
+    and arithmetic: every comparison is written so that a NaN fails where the
+    host comparison fails.
+    """
+    i = wp.tid()
+    w = root_world[i]
+    # 0: unit quaternion.
+    q = rotation[i]
+    if wp.abs(wp.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) - type(tolerance)(1.0)) > tolerance:
+        wp.atomic_max(flags, w, 0, 1)
+    # 1: the native pose is the one the history was bound to, exactly.
+    for a in range(3):
+        if com[i][a] != bound_com[i][a]:
+            wp.atomic_max(flags, w, 1, 1)
+    for a in range(4):
+        if rotation[i][a] != bound_rotation[i][a]:
+            wp.atomic_max(flags, w, 1, 1)
+    # 2: the root's coordinates mirror the native pose. Quaternion signs encode the same rotation.
+    dot = type(tolerance)(0.0)
+    for a in range(3, 7):
+        dot += joint_q[qs[i] + a] * mirror_q[i, a]
+    sign = type(tolerance)(1.0)
+    if dot < type(tolerance)(0.0):
+        sign = type(tolerance)(-1.0)
+    for a in range(7):
+        expected = mirror_q[i, a]
+        if a >= 3:
+            expected = sign * expected
+        if not (wp.abs(joint_q[qs[i] + a] - expected) <= tolerance + tolerance * wp.abs(expected)):
+            wp.atomic_max(flags, w, 2, 1)
+
+
+@wp.kernel
+def _validate_coordinates(
+    joint_q: wp.array[Any],
+    joint_qd: wp.array[Any],
+    qs: wp.array[int],
+    vs: wp.array[int],
+    root_world: wp.array[int],
+    flags: wp.array2d[int],
+):
+    """Check one root's public coordinates and rates; flag each failed check in the root's world."""
+    i = wp.tid()
+    w = root_world[i]
+    # 0: finite coordinates and rates.
+    for a in range(7):
+        if not wp.isfinite(joint_q[qs[i] + a]):
+            wp.atomic_max(flags, w, 0, 1)
+    for a in range(6):
+        if not wp.isfinite(joint_qd[vs[i] + a]):
+            wp.atomic_max(flags, w, 0, 1)
+    # 1: unit quaternion.
+    norm = type(joint_q[0])(0.0)
+    for a in range(3, 7):
+        norm += joint_q[qs[i] + a] * joint_q[qs[i] + a]
+    if wp.abs(wp.sqrt(norm) - type(joint_q[0])(1.0)) > type(joint_q[0])(1.0e-5):
+        wp.atomic_max(flags, w, 1, 1)
+
+
 class FloatingRoots:
     """Own the maps, step-start snapshot and mirrors of every floating root of the trees."""
 
@@ -322,6 +411,14 @@ class FloatingRoots:
         self.mirror_q = wp.zeros((self.count, 7), dtype=self.dtype, device=self.device)
         self.mirror_v = wp.zeros((self.count, 6), dtype=self.dtype, device=self.device)
         self.poses = wp.zeros(self.count, dtype=self.transform, device=self.device)
+        # World of every floating root and the outcome of the state validation per world and check.
+        # One world owns every root until worlds are admitted.
+        self.world = wp.zeros(self.count, dtype=int, device=self.device)
+        self.state_flags = wp.zeros((1, len(ROOT_STATE_MESSAGES)), dtype=int, device=self.device)
+        # Per world: [invalid coordinates, nonunit quaternion] of ``initialize`` and
+        # [invalid controls, a root torque] of the step-start snapshot.
+        self.coordinate_flags = wp.zeros((1, 2), dtype=int, device=self.device)
+        self.control_flags = wp.zeros((1, 2), dtype=int, device=self.device)
         self.params = array(self._drive_parameters(model, implicit_pd), self.dtype)
         # Local tree rows and flat tangent entries of each root's 6 x 6 block.
         local = k.root_rows.numpy().reshape(-1, 6)
@@ -400,7 +497,18 @@ class FloatingRoots:
         return params
 
     def snapshot(self, control, objective):
-        """Freeze root targets and the root wrench; zero the root's scalar joint forces."""
+        """Freeze root targets and the root wrench; zero the root's scalar joint forces.
+
+        Raises for invalid controls (one read). The step launches
+        :meth:`check_controls` and reports its flags with its other inputs.
+        """
+        self.check_controls(control, objective)
+        if self.count:
+            self.report_controls(self.control_flags.numpy())
+
+    def check_controls(self, control, objective):
+        """Launch the snapshot; the outcome per world is left in ``control_flags``."""
+        self.control_flags.zero_()
         if not self.count:
             return
         wp.launch(
@@ -420,26 +528,35 @@ class FloatingRoots:
                 self.torque,
                 objective.joint_force,
                 self.status,
+                self.world,
+                self.control_flags,
             ],
             device=self.device,
         )
-        # One blocking read per step (floating scenes only): the per-root status bits.
-        status = self.status.numpy()
-        bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
-        for f in np.flatnonzero(status & bad):
-            bits, name = int(status[f]), self._root_name(int(f))
-            for bit, field in (
-                (_NONFINITE_TARGET_Q, "joint_target_q"),
-                (_NONFINITE_TARGET_QD, "joint_target_qd"),
-                (_NONFINITE_JOINT_F, "joint_f"),
-            ):
-                if bits & bit:
-                    raise ValueError(f"Floating root joint {name}: nonfinite {field}")
-            if bits & _NONUNIT_TARGET:
-                raise ValueError(
-                    f"Floating root joint {name}: a driven root's target quaternion must be unit (within 1e-5)"
-                )
-        self.has_torque = bool(np.any(status & _ROOT_TORQUE))
+
+    def report_controls(self, flags):
+        """Raise for the control flags of :meth:`check_controls`, read back; record the root torque.
+
+        A failure reads the per-root status once more to name the root and the field.
+        """
+        if flags[:, 0].any():
+            status = self.status.numpy()
+            bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
+            for f in np.flatnonzero(status & bad):
+                bits, name = int(status[f]), self._root_name(int(f))
+                for bit, field in (
+                    (_NONFINITE_TARGET_Q, "joint_target_q"),
+                    (_NONFINITE_TARGET_QD, "joint_target_qd"),
+                    (_NONFINITE_JOINT_F, "joint_f"),
+                ):
+                    if bits & bit:
+                        raise ValueError(f"Floating root joint {name}: nonfinite {field}")
+                if bits & _NONUNIT_TARGET:
+                    raise ValueError(
+                        f"Floating root joint {name}: a driven root's target quaternion must be unit (within 1e-5)"
+                    )
+            raise RuntimeError("Floating root control flags disagree with the per-root status")
+        self.has_torque = bool(flags[:, 1].any())
 
     def begin_drive(self):
         """Fix the drive's start errors and world target rates at the step start."""
@@ -493,11 +610,15 @@ class FloatingRoots:
             device=self.device,
         )
 
-    def saturation_report(self):
-        """Per root: whether the drive's force and torque limits clip it at the last evaluation (one read)."""
+    def saturation_report(self, bits=None):
+        """Per root: whether the drive's force and torque limits clip it at the last evaluation.
+
+        ``bits`` is the ``saturation`` array already read back; without it the array is read (one read).
+        """
         if not self.count:
             return ()
-        bits = self.saturation.numpy()
+        if bits is None:
+            bits = self.saturation.numpy()
         labels = getattr(self.model, "joint_label", None) or ()
         names = [labels[j] if j < len(labels) and labels[j] else str(j) for j in (int(x) for x in self.joint_indices)]
         return tuple(
@@ -518,12 +639,9 @@ class FloatingRoots:
         """Set native root poses from ``joint_q``; rates stay in the articulation history."""
         if not self.count:
             return
-        q = state.joint_q.numpy()[self.coord_indices]
-        qd = state.joint_qd.numpy()[self.dof_indices]
-        if not np.isfinite(q).all() or not np.isfinite(qd).all():
-            raise ValueError("Floating root coordinates and rates must be finite")
-        if np.any(abs(np.linalg.norm(q[:, 3:], axis=1) - 1) > 1e-5):
-            raise ValueError("Floating root coordinates require unit quaternions")
+        # Checked on the device before any native pose is written; one read.
+        self.check_coordinates(state)
+        self.report_coordinates(self.coordinate_flags.numpy())
         history = state._monolithic_coupled
         wp.launch(
             _initialize,
@@ -544,6 +662,35 @@ class FloatingRoots:
             device=self.device,
         )
         self.publish(state, rates=False)
+
+    def check_coordinates(self, state):
+        """Check the roots' public coordinates and rates on the device; the outcome is in ``coordinate_flags``."""
+        self.coordinate_flags.zero_()
+        if not self.count:
+            return
+        wp.launch(
+            _validate_coordinates,
+            self.count,
+            [state.joint_q, state.joint_qd, self.qs, self.vs, self.world, self.coordinate_flags],
+            device=self.device,
+        )
+
+    @staticmethod
+    def report_coordinates(flags):
+        """Raise for the flags of :meth:`check_coordinates`, read back, in the order of the checks."""
+        if flags[:, 0].any():
+            raise ValueError("Floating root coordinates and rates must be finite")
+        if flags[:, 1].any():
+            raise ValueError("Floating root coordinates require unit quaternions")
+
+    def coordinates_host(self, state):
+        """Host form of :meth:`check_coordinates`: the reference of the device check; reads both arrays."""
+        q = state.joint_q.numpy()[self.coord_indices]
+        qd = state.joint_qd.numpy()[self.dof_indices]
+        if not np.isfinite(q).all() or not np.isfinite(qd).all():
+            raise ValueError("Floating root coordinates and rates must be finite")
+        if np.any(abs(np.linalg.norm(q[:, 3:], axis=1) - 1) > 1e-5):
+            raise ValueError("Floating root coordinates require unit quaternions")
 
     def publish(self, state, *, rates=True):
         """Write the ``joint_q`` (and, after a step, ``joint_qd``) mirrors of the native roots."""
@@ -581,8 +728,72 @@ class FloatingRoots:
             device=self.device,
         )
 
+    def _launch_mirrors(self, history):
+        wp.launch(
+            _mirrors,
+            self.count,
+            [
+                history.floating_com,
+                history.floating_rotation,
+                self.v,
+                self.w,
+                self.xp,
+                self.xc,
+                self.local_com,
+                self.mirror_q,
+                self.mirror_v,
+                self.poses,
+            ],
+            device=self.device,
+        )
+
+    def check_state(self, state):
+        """Check every root's native state on the device; the outcome is left in ``state_flags``."""
+        history = state._monolithic_coupled
+        self._launch_mirrors(history)
+        self.state_flags.zero_()
+        wp.launch(
+            _validate_roots,
+            self.count,
+            [
+                history.floating_rotation,
+                history.floating_com,
+                history.floating_bound_rotation,
+                history.floating_bound_com,
+                self.mirror_q,
+                state.joint_q,
+                self.qs,
+                self.dtype(1e-10 if self.dtype == wp.float64 else 1e-6),
+                self.world,
+                self.state_flags,
+            ],
+            device=self.device,
+        )
+
     def validate(self, state):
-        """Require unit native rotations, unchanged bound poses and agreeing ``joint_q`` mirrors."""
+        """Require unit native rotations, unchanged bound poses and agreeing ``joint_q`` mirrors.
+
+        The checks run on the device and one read brings every world's outcome;
+        the first failed check, in the order of ``ROOT_STATE_MESSAGES``, is raised.
+        """
+        if not self.count:
+            return
+        self.check_state(state)
+        self.report_state(self.state_flags.numpy())
+
+    @staticmethod
+    def report_state(flags):
+        """Raise the first failure, in the order of the checks, for the flags of :meth:`check_state`."""
+        failed = flags.any(axis=0)
+        for index, message in enumerate(ROOT_STATE_MESSAGES):
+            if failed[index]:
+                raise ValueError(message)
+
+    def validate_host(self, state):
+        """Validate the roots on the host, reading their arrays back.
+
+        The reference of the device check in :meth:`validate`.
+        """
         if not self.count:
             return
         history = state._monolithic_coupled

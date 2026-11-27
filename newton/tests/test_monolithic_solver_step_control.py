@@ -981,10 +981,39 @@ def test_reads_per_evaluation_and_trial(test, device):
     # Finishing an assembly reads twice: the counts that size its launches, then the result. The
     # builders do not wait for the triplet validation, whose outcome comes with the result.
     test.assertEqual(sites[("linear.py", "finalize_assembly")], 2 * stats.matrix_assembly_count)
-    # The inertia check runs on the device: each of its three calls in a step (the state validation at
-    # the step start, the candidate before publication, the published state) reads its flags once.
-    test.assertEqual(sites[("articulation.py", "validate_inertia")], 3)
-    test.assertEqual(sum(sites.values()), 78 + builds, sorted(sites.items()))
+    # The state and input checks run on the device. A step reads their outcome three times: the
+    # validation of the incoming state, the step's inputs, the validation of the published state. The
+    # candidate's inertia is checked once more before publication (one read). No check reads a payload.
+    test.assertEqual(sites[("state_checks.py", "read")], 3)
+    test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
+    for site in sites:
+        test.assertNotIn(site[0], ("rigid.py", "floating.py", "articulation_state.py", "coupled_state.py"), site)
+    test.assertEqual(sum(sites.values()), 72 + builds, sorted(sites.items()))
+
+
+def test_validation_reads_with_native_actors(test, device):
+    """With floating roots and rigid bodies a step still reads its checks three times and the inertia once."""
+    model = mws.build_model("floating", [0], device=device)
+    run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=device.is_cuda)
+    control, state = run.create_control(), run.create_state(dt=mws.DT)
+    test.assertTrue(run._floating.count and run._rigid.count)
+    for step in range(3):
+        mws.set_control(control, "floating", [0], step)
+        with _Reads() as reads:
+            run.step(state, state, control, dt=mws.DT)
+        test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+        if not step:
+            continue  # The first step of a state builds its caches.
+        sites = reads.sites
+        with test.subTest(step=step):
+            test.assertEqual(sites[("state_checks.py", "read")], 3, sorted(sites.items()))
+            test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
+            # The roots' validation, snapshot and saturation bits and the rigid bodies' validation and
+            # torque flag are in those packets: 43 reads of these two files in a step before.
+            for site in sites:
+                test.assertNotIn(site[0], ("rigid.py", "floating.py"), site)
+        # The published saturation is the one the drive left on the device.
+        test.assertEqual(run.last_stats.variational["floating_root_saturation"], run._floating.saturation_report())
 
 
 class TestSolverStepControl(unittest.TestCase):
@@ -1002,6 +1031,7 @@ for function in (
     test_trial_decision_outside_a_step,
     test_packets_match_separate_reads,
     test_reads_per_evaluation_and_trial,
+    test_validation_reads_with_native_actors,
 ):
     add_function_test(TestSolverStepControl, function.__name__, function, devices=get_test_devices())
 

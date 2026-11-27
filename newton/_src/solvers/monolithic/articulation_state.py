@@ -69,6 +69,45 @@ def _initial_link_rates(
 
 
 @wp.kernel
+def _check_link_rates(
+    jw: wp.array2d[Any],
+    jac_offsets: wp.array[int],
+    body_dof_starts: wp.array[int],
+    body_dof_counts: wp.array[int],
+    qd: wp.array[Any],
+    h: Any,
+    link_world: wp.array[int],
+    flags: wp.array[int],
+):
+    """Flag the world of a link whose initial angular velocity is nonfinite or has ``h * |omega| >= 1``.
+
+    The angular velocity is summed as :func:`_initial_link_rates` sums it.
+    """
+    b = wp.tid()
+    angular = type(jw[0, 0])()
+    for local in range(body_dof_counts[b]):
+        angular += _packed_column(jw, jac_offsets[b] + local) * qd[body_dof_starts[b] + local]
+    # Written so that a NaN fails.
+    if not (h * wp.length(angular) < type(h)(1.0)):
+        wp.atomic_max(flags, link_world[b], 1)
+
+
+@wp.kernel
+def _check_revolute_rates(
+    types: wp.array[int],
+    dof_joint: wp.array[int],
+    qd: wp.array[Any],
+    h: Any,
+    dof_world: wp.array[int],
+    flags: wp.array[int],
+):
+    """Flag the world of a revolute coordinate whose initial rate has ``h * |qd| >= 1``."""
+    i = wp.tid()
+    if types[dof_joint[i]] == JointType.REVOLUTE and h * wp.abs(qd[i]) >= type(h)(1.0):
+        wp.atomic_max(flags, dof_world[i], 1)
+
+
+@wp.kernel
 def _initial_joint_rates(
     types: wp.array[int],
     starts: wp.array[int],
@@ -156,6 +195,9 @@ class ArticulationState:
         self.model, self.device = kinematics.model, kinematics.device
         j, b = kinematics.joints, kinematics.bodies
         self._validation_status = None
+        self._flag_packet = None
+        # One flag per world for the initial-rate check of ``reset``.
+        self._rate_flags = wp.zeros(1, dtype=int, device=self.device)
         self._validation_digest = wp.array(
             np.frombuffer(kinematics.digest, dtype=np.uint8), dtype=wp.uint8, device=self.device
         )
@@ -274,7 +316,30 @@ class ArticulationState:
         state.assign(scratch)
 
     def validate(self, state, *, bound=True):
-        """Reject incomplete, incompatible, nonfinite or externally edited states."""
+        """Reject incomplete, incompatible, nonfinite or externally edited states.
+
+        The structure of the state is checked on the host. Its values are checked
+        on the device, and one read brings the outcome of every check; the first
+        failure, in the order the checks are made, is raised.
+        """
+        history, checks = self._check(state, bound=bound)
+        self._report(checks)
+        return history
+
+    def _report(self, checks):
+        """Read the flags of ``checks`` with one read and raise the first failure in their order."""
+        if self._flag_packet is None:
+            self._flag_packet = state_checks.FlagPacket(self.device)
+        values = self._flag_packet.read([flags for flags, _ in checks])
+        for (_, report), value in zip(checks, values, strict=True):
+            report(value)
+
+    def _check(self, state, *, bound):
+        """Check the structure on the host and launch the value checks.
+
+        Returns the history and the ``(flags, report)`` pair of every value
+        check in the order of their reports; ``report`` raises for flags read back.
+        """
         k = self.kinematics
         history = getattr(state, self.namespace, None)
         if not isinstance(history, Model.AttributeNamespace):
@@ -346,22 +411,27 @@ class ArticulationState:
         else:
             buffers = [status, self._validation_digest, *(item[0] for item in fields.values()), *(v for _, v in checks)]
             self._graphs.run("state_validate", (bound, self.version), buffers, validate_device)
-        result = status.numpy()
-        for index, name in enumerate(fields):
-            if result[index]:
-                raise ValueError(f"Nonfinite articulation state: {name}")
-        for index, message in enumerate(
-            (
-                "Invalid articulation state version/validity",
-                "Incompatible articulation state configuration",
-                "Coordinates/rates changed; explicitly reset articulation history",
-            )
-        ):
-            if result[size + index]:
-                raise ValueError(message)
+        names = tuple(fields)
+
+        def report(result):
+            for index, name in enumerate(names):
+                if result[index]:
+                    raise ValueError(f"Nonfinite articulation state: {name}")
+            for index, message in enumerate(
+                (
+                    "Invalid articulation state version/validity",
+                    "Incompatible articulation state configuration",
+                    "Coordinates/rates changed; explicitly reset articulation history",
+                )
+            ):
+                if result[size + index]:
+                    raise ValueError(message)
+
+        # The kinematics are evaluated and their inertia checked before the flags above are read: a
+        # state that fails them is still reported by its first failed check.
         k.evaluate_state(state)
-        k.validate_inertia()
-        return history
+        k.check_inertia()
+        return history, [(status, report), (k.inertia_flags, k.report_inertia)]
 
     def reset(self, state, *, dt):
         """Explicitly initialize discrete velocities from physical q/qd and dt."""
@@ -371,24 +441,8 @@ class ArticulationState:
         history = self.validate(state, bound=False)
         # Validate before modifying any published state, including on reset failure.
         local_qd = k.gather_qd(state)
-        jac, velocity = k.jw.numpy().reshape(-1, 3), local_qd.numpy()
-        omega = np.zeros((k.bodies, 3), dtype=k.numpy_dtype)
-        body, dof, offset = 0, 0, 0
-        for bodies, _, count in k._tree_sizes:
-            omega[body : body + bodies] = np.einsum(
-                "bni,n->bi",
-                jac[offset : offset + bodies * count].reshape(bodies, count, 3),
-                velocity[dof : dof + count],
-            )
-            body, dof, offset = body + bodies, dof + count, offset + bodies * count
-        if (
-            not np.isfinite(omega).all()
-            or np.any(dt * np.linalg.norm(omega, axis=1) >= 1)
-            or np.any(
-                dt * abs(local_qd.numpy()[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1
-            )
-        ):
-            raise ValueError("Initial angular velocity requires dt * |omega| < 1")
+        self.check_rates(local_qd, dt)
+        self.report_rates(self._rate_flags.numpy())
         wp.launch(
             _initial_link_rates,
             k.bodies,
@@ -419,6 +473,51 @@ class ArticulationState:
             )
         k.evaluate_state(state, publish=True)
         self.bind(state, dt=dt)
+
+    def check_rates(self, qd, dt):
+        """Check ``dt * |omega| < 1`` for every link and revolute rate on the device; the outcome is in ``_rate_flags``."""
+        k = self.kinematics
+        self._rate_flags.zero_()
+        h = self.dtype(dt)
+        if k.bodies:
+            wp.launch(
+                _check_link_rates,
+                k.bodies,
+                [k.jw, k.jac_offsets, k.body_dof_starts, k.body_dof_counts, qd, h, k.link_world, self._rate_flags],
+                device=self.device,
+            )
+        if k.count:
+            wp.launch(
+                _check_revolute_rates,
+                k.count,
+                [k.types, k.dof_joint, qd, h, k.dof_world, self._rate_flags],
+                device=self.device,
+            )
+
+    @staticmethod
+    def report_rates(flags):
+        """Raise for the rate flags of :meth:`check_rates`, read back."""
+        if flags.any():
+            raise ValueError("Initial angular velocity requires dt * |omega| < 1")
+
+    def rates_valid_host(self, qd, dt):
+        """Host form of :meth:`check_rates`: the reference of the device check; reads the Jacobian."""
+        k = self.kinematics
+        jac, velocity = k.jw.numpy().reshape(-1, 3), qd.numpy()
+        omega = np.zeros((k.bodies, 3), dtype=k.numpy_dtype)
+        body, dof, offset = 0, 0, 0
+        for bodies, _, count in k._tree_sizes:
+            omega[body : body + bodies] = np.einsum(
+                "bni,n->bi",
+                jac[offset : offset + bodies * count].reshape(bodies, count, 3),
+                velocity[dof : dof + count],
+            )
+            body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        return not (
+            not np.isfinite(omega).all()
+            or np.any(dt * np.linalg.norm(omega, axis=1) >= 1)
+            or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
+        )
 
     def _initialize_roots(self, state):
         """Initialize native floating-root poses from coordinates before validation reads them."""

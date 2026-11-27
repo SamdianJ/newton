@@ -243,11 +243,28 @@ class CoupledState(ArticulationState):
         n = self.model.particle_count
         return {"particle_q": ((n,), self.vector), "particle_qd": ((n,), self.vector), "particle_f": ((n,), wp.vec3)}
 
-    def validate(self, state, *, bound=True):
+    def validate(self, state, *, bound=True, extra=()):
+        """Reject a coupled state that is incomplete, incompatible, nonfinite or externally edited.
+
+        Every check of values runs on the device and one read brings all their
+        outcomes; the first failure, in the order of the checks, is raised. The
+        material history is then checked on the host.
+
+        ``extra`` holds ``(int32 array, handler)`` pairs: the arrays are read
+        with the flags and, once every check has passed, each handler receives
+        its array's values.
+        """
+        history, checks = self._check(state, bound=bound)
+        self._report([*checks, *extra])
+        if self.materials is not None:
+            self._validate_material_history(state, history, bound=bound)
+        return history
+
+    def _check(self, state, *, bound):
         for name in self._particle_schema():
             if getattr(state, name, None) is None:
                 raise ValueError(f"Missing coupled state array: {name}")
-        history = super().validate(state, bound=bound)
+        history, checks = super()._check(state, bound=bound)
         bits = self.precision_bits if "precision" in self.schema else 0
         precision = history.precision if bits else history.force_valid
         buffers = [
@@ -276,22 +293,27 @@ class CoupledState(ArticulationState):
             validate_device()
         else:
             self._graphs.run("particle_state_validate", (bound, bits), buffers, validate_device)
-        result = self._particle_status.numpy()
-        for index, message in enumerate(
-            (
-                "Fixed particles must retain their position and zero velocity",
-                "Incompatible state precision",
-                "Particle coordinates/rates changed; explicitly reset coupled history",
-                "Invalid coupled force generation",
-            )
-        ):
-            if result[index]:
-                raise ValueError(message)
+
+        def report_particles(result):
+            for index, message in enumerate(
+                (
+                    "Fixed particles must retain their position and zero velocity",
+                    "Incompatible state precision",
+                    "Particle coordinates/rates changed; explicitly reset coupled history",
+                    "Invalid coupled force generation",
+                )
+            ):
+                if result[index]:
+                    raise ValueError(message)
+
+        checks.append((self._particle_status, report_particles))
         if bound:
             if self.rigid is not None and self.rigid.count:
-                self.rigid.validate(state)
+                self.rigid.check_state(state)
+                checks.append((self.rigid.state_flags, self.rigid.report_state))
             if self.floating is not None and self.floating.count:
-                self.floating.validate(state)
+                self.floating.check_state(state)
+                checks.append((self.floating.state_flags, self.floating.report_state))
             self._layout_status.zero_()
             for index, (name, expected) in enumerate(self._layout_expected.items()):
                 if name in self.schema:
@@ -301,12 +323,15 @@ class CoupledState(ArticulationState):
                         [getattr(history, name), expected, self._layout_status, index],
                         device=self.device,
                     )
-            for index, failed in enumerate(self._layout_status.numpy()):
-                if failed:
-                    raise ValueError(f"Incompatible actor layout: {tuple(self.layout_metadata)[index]}")
-        if self.materials is not None:
-            self._validate_material_history(state, history, bound=bound)
-        return history
+            names = tuple(self.layout_metadata)
+
+            def report_layout(result):
+                for index, failed in enumerate(result):
+                    if failed:
+                        raise ValueError(f"Incompatible actor layout: {names[index]}")
+
+            checks.append((self._layout_status, report_layout))
+        return history, checks
 
     def _validate_material_history(self, state, history, *, bound):
         positions = state.particle_q.numpy()

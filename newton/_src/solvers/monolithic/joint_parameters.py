@@ -221,6 +221,12 @@ class JointParameters:
         """Validate before copying inputs; no public/candidate state is mutated."""
         if not self.implicit_pd:
             return
+        if not self.check_targets(control):
+            self._require_control_arrays(control)
+        self.report_targets(self.status.numpy())
+        self.gather_targets(control)
+
+    def _invalid_control_array(self, control) -> str | None:
         for name, count in (
             ("joint_target_q", self.model.joint_target_q.size),
             ("joint_target_qd", self.model.joint_dof_count),
@@ -228,8 +234,24 @@ class JointParameters:
         ):
             array = getattr(control, name)
             if array is None or (array.shape, array.dtype, array.device) != ((count,), wp.float32, self.device):
-                raise ValueError(f"Invalid joint control array: {name}")
+                return name
+        return None
+
+    def _require_control_arrays(self, control) -> None:
+        name = self._invalid_control_array(control)
+        if name is not None:
+            raise ValueError(f"Invalid joint control array: {name}")
+
+    def check_targets(self, control) -> bool:
+        """Launch the check of the joint controls; its outcome is left in ``status``.
+
+        Returns ``False`` without launching when the terms take no controls or
+        an array has the wrong shape, type or device: :meth:`snapshot_targets`
+        then returns or raises for the array.
+        """
         self.status.zero_()
+        if not self.implicit_pd or self._invalid_control_array(control) is not None:
+            return False
         wp.launch(
             _validate_joint_term_inputs,
             self.count,
@@ -244,9 +266,17 @@ class JointParameters:
             ],
             device=self.device,
         )
-        code = int(self.status.numpy()[0])
+        return True
+
+    @staticmethod
+    def report_targets(status) -> None:
+        """Raise for the status of :meth:`check_targets`, read back."""
+        code = int(status[0])
         if code:
             raise ValueError("Duplicate driven joint_f" if code == 2 else "Nonfinite joint control")
+
+    def gather_targets(self, control) -> None:
+        """Copy the checked targets into the terms."""
         wp.launch(
             _gather_joint_targets,
             self.count,

@@ -617,6 +617,8 @@ class _TreeKinematics:
         self.inertia_tree_bodies = array(tree_bodies, int)
         self.inertia_tree_dofs = array(tree_dofs, int)
         self.tree_world = wp.zeros(self.tree_count, dtype=int, device=self.device)
+        self.link_world = wp.zeros(self.bodies, dtype=int, device=self.device)
+        self.dof_world = wp.zeros(self.count, dtype=int, device=self.device)
         self.inertia_matrix = wp.zeros(
             (self.tree_count, self.max_dofs, self.max_dofs), dtype=self.dtype, device=self.device
         )
@@ -800,7 +802,12 @@ class _TreeKinematics:
         if not self.count:
             return
         self.check_inertia()
-        if self.inertia_flags.numpy().any():
+        self.report_inertia(self.inertia_flags.numpy())
+
+    @staticmethod
+    def report_inertia(flags):
+        """Raise for the inertia flags of :meth:`check_inertia`, read back."""
+        if flags.any():
             raise ValueError("Articulation inertia must be positive definite on every free DOF")
 
     def validate_identity(self):

@@ -495,6 +495,7 @@ class SolverMonolithic(SolverBase):
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
         self._input_status = wp.zeros(4, dtype=int, device=device)
+        self._input_packet = state_checks.FlagPacket(device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
             regularization_values=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0),
@@ -932,15 +933,30 @@ class SolverMonolithic(SolverBase):
             ],
             device=self.model.device,
         )
-        input_status = self._input_status.numpy()
+        # The controls of the joint terms, the floating roots and the rigid bodies are checked (and
+        # the latter two frozen) on the device with the articulation's: one read brings the four
+        # outcomes, which are reported in the order the checks were made before.
+        terms = self._joint_terms
+        terms_checked = terms.check_targets(control)
+        self._floating.check_controls(control, obj)
+        self._rigid.freeze_forces(state_in, control)
+        input_status, term_status, root_flags, rigid_torque = self._input_packet.read(
+            [self._input_status, terms.status, self._floating.control_flags, self._rigid._torque_flag]
+        )
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
             if input_status[index]:
                 raise ValueError(f"Invalid articulation control: {name}")
-        self._joint_terms.snapshot_targets(control)
-        self._floating.snapshot(control, obj)
+        if terms_checked:
+            terms.report_targets(term_status)
+            terms.gather_targets(control)
+        else:
+            # Without joint controls this returns; with an invalid array it raises for the array.
+            terms.snapshot_targets(control)
+        if self._floating.count:
+            self._floating.report_controls(root_flags)
         if input_status[3]:
             raise ValueError("Articulation requires finite forces and zero spatial torque")
-        self._rigid.prepare(state_in, control, dt)
+        self._rigid.prepare(state_in, control, dt, torque=rigid_torque)
         if self._original is None:
             self._original = self._states.copy(state_in)
             self._accepted = self._states.copy(state_in)
@@ -1005,10 +1021,15 @@ class SolverMonolithic(SolverBase):
                     raise _StepFailure(self.Status.NONFINITE, str(error)) from error
                 self._finish_candidate(self._accepted, dt)
                 self._states.bind(self._accepted, dt=dt)
-                self._states.validate(self._accepted)
+                # The roots' saturation bits of the final evaluation come with the validation's read.
+                saturation = []
+                self._states.validate(
+                    self._accepted,
+                    extra=[(self._floating.saturation, saturation.append)] if self._floating.count else (),
+                )
                 state_out.assign(self._accepted)
                 self._metrics.update(self._joint_force_metrics(state_out))
-                self._publish_diagnostics()
+                self._publish_diagnostics(saturation[0] if saturation else None)
                 published = True
             if record.failed:
                 # A failure the loop recorded concludes the step as the same failure raised did.
@@ -1450,15 +1471,16 @@ class SolverMonolithic(SolverBase):
     def _domain(self, state):
         return self._problem.domain(self._accepted, state)
 
-    def _publish_diagnostics(self):
+    def _publish_diagnostics(self, saturation=None):
         """Step diagnostics of the published state, from the final evaluation (no per-iteration reads).
 
         ``floating_root_saturation``: per floating root, whether the drive's force and torque limits
-        clip it (one read, only with floating roots). ``self_collision``: the resolved self pairs and
-        the A-self pairs carrying force, from ``actor_contact_pairs`` (no device read).
+        clip it, from ``saturation`` (the bits read back with the published state's validation; read
+        here when not given). ``self_collision``: the resolved self pairs and the A-self pairs
+        carrying force, from ``actor_contact_pairs`` (no device read).
         """
         if self._floating.count:
-            self._variational["floating_root_saturation"] = self._floating.saturation_report()
+            self._variational["floating_root_saturation"] = self._floating.saturation_report(saturation)
         if self._self_collision.enabled:
             pairs = self._variational.get("actor_contact_pairs") or ()
             active = sum(

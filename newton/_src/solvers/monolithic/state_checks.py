@@ -8,6 +8,41 @@ from typing import Any
 import warp as wp
 
 
+class FlagPacket:
+    """Read several small integer flag arrays of one device with one blocking read.
+
+    The arrays are copied on the device into one packet, which is read once;
+    ``read`` returns each array's values in its own shape.
+    """
+
+    def __init__(self, device):
+        self.device = device
+        self._packets = {}
+
+    def read(self, arrays):
+        flat = []
+        for array in arrays:
+            if array.dtype != wp.int32 or array.device != self.device:
+                raise ValueError("Flag arrays must be int32 arrays on the packet's device")
+            flat.append(array if array.ndim == 1 else array.flatten())
+        sizes = tuple(array.size for array in flat)
+        packet = self._packets.get(sizes)
+        if packet is None:
+            # Allocated once per combination of checks, not per validation.
+            packet = self._packets[sizes] = wp.zeros(max(1, sum(sizes)), dtype=int, device=self.device)
+        offset = 0
+        for array in flat:
+            if array.size:
+                wp.copy(packet, array, dest_offset=offset, count=array.size)
+            offset += array.size
+        values = packet.numpy()
+        result, offset = [], 0
+        for array, source in zip(flat, arrays, strict=True):
+            result.append(values[offset : offset + array.size].reshape(source.shape))
+            offset += array.size
+        return result
+
+
 def scalar_view(array):
     """Retain strided input support while exposing scalar components for checks."""
     if array.ndim == 1 and array.dtype in (wp.float32, wp.float64):

@@ -209,6 +209,103 @@ def _scatter_tangent(
         out_diagonal[rows[i, j]] = diagonal[i, j]
 
 
+RIGID_STATE_MESSAGES = (
+    "Invalid native rigid quaternion",
+    "Invalid rigid discrete integration history",
+    "Rigid pose changed; explicitly reset history",
+    "FREE mirror disagrees with native rigid authority",
+)
+"""Failures of the rigid state validation, in the order they are checked and reported."""
+
+
+@wp.kernel
+def _validate_state(
+    rotation: wp.array[Any],
+    com: wp.array[Any],
+    bound_rotation: wp.array[Any],
+    bound_com: wp.array[Any],
+    vsym: wp.array2d[Any],
+    omega: wp.array[Any],
+    last_dt: wp.array[Any],
+    force_valid: wp.array[int],
+    mirror_q: wp.array2d[Any],
+    mirror_v: wp.array2d[Any],
+    joint_q: wp.array[Any],
+    joint_qd: wp.array[Any],
+    qs: wp.array[int],
+    vs: wp.array[int],
+    tolerance: Any,
+    tolerance64: wp.float64,
+    body_world: wp.array[int],
+    flags: wp.array2d[int],
+):
+    """Check one rigid body's native state; flag each failed check in the body's world.
+
+    The checks are those of :meth:`RigidObjective.validate_host`, in its order
+    and arithmetic: every comparison is written so that a NaN fails where the
+    host comparison fails.
+    """
+    i = wp.tid()
+    w = body_world[i]
+    one = type(tolerance)(1.0)
+    # 0: unit quaternion.
+    q = rotation[i]
+    if wp.abs(wp.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) - one) > tolerance:
+        wp.atomic_max(flags, w, 0, 1)
+    # 1: a recovered discrete rate reconstructs an orthogonal relative rotation. Reset's forward
+    # predictor uses the opposite sign. The products are taken in the state precision and the
+    # orthogonality in double precision, as on the host.
+    step = last_dt[0]
+    if force_valid[0] != 0:
+        step = -step
+    wx, wy, wz = omega[i][0], omega[i][1], omega[i][2]
+    relative = wp.mat33d(
+        wp.float64(step * vsym[i, 0]),
+        wp.float64(step * (vsym[i, 3] - wz)),
+        wp.float64(step * (vsym[i, 4] + wy)),
+        wp.float64(step * (vsym[i, 3] + wz)),
+        wp.float64(step * vsym[i, 1]),
+        wp.float64(step * (vsym[i, 5] - wx)),
+        wp.float64(step * (vsym[i, 4] - wy)),
+        wp.float64(step * (vsym[i, 5] + wx)),
+        wp.float64(step * vsym[i, 2]),
+    ) + wp.identity(n=3, dtype=wp.float64)
+    product = relative * wp.transpose(relative)
+    bound = tolerance64
+    for a in range(3):
+        for b in range(3):
+            expected = wp.float64(0.0)
+            if a == b:
+                expected = wp.float64(1.0)
+            if not (wp.abs(product[a, b] - expected) <= bound + bound * wp.abs(expected)):
+                wp.atomic_max(flags, w, 1, 1)
+    # 2: the native pose is the one the history was bound to, exactly.
+    for a in range(3):
+        if com[i][a] != bound_com[i][a]:
+            wp.atomic_max(flags, w, 2, 1)
+    for a in range(4):
+        if rotation[i][a] != bound_rotation[i][a]:
+            wp.atomic_max(flags, w, 2, 1)
+    # 3: the FREE joint coordinates mirror the native pose. Quaternion signs encode the same
+    # rotation; other native values remain bound exactly.
+    dot = type(tolerance)(0.0)
+    for a in range(3, 7):
+        dot += joint_q[qs[i] + a] * mirror_q[i, a]
+    sign = type(tolerance)(1.0)
+    if dot < type(tolerance)(0.0):
+        sign = type(tolerance)(-1.0)
+    for a in range(7):
+        expected_q = mirror_q[i, a]
+        if a >= 3:
+            expected_q = sign * expected_q
+        if not (wp.abs(joint_q[qs[i] + a] - expected_q) <= tolerance + tolerance * wp.abs(expected_q)):
+            wp.atomic_max(flags, w, 3, 1)
+    for a in range(6):
+        expected_v = mirror_v[i, a]
+        if not (wp.abs(joint_qd[vs[i] + a] - expected_v) <= tolerance + tolerance * wp.abs(expected_v)):
+            wp.atomic_max(flags, w, 3, 1)
+
+
 class RigidObjective:
     """Own fixed rigid maps, native objective scratch and publication conversion."""
 
@@ -285,6 +382,10 @@ class RigidObjective:
         self.mirror_q = wp.zeros((self.count, 7), dtype=dtype, device=self.device)
         self.mirror_v = wp.zeros((self.count, 6), dtype=dtype, device=self.device)
         self.poses = wp.zeros(self.count, dtype=self.transform, device=self.device)
+        # World of every rigid body and the outcome of the state validation per world and check.
+        # One world owns every body until worlds are admitted.
+        self.world = wp.zeros(self.count, dtype=int, device=self.device)
+        self.state_flags = wp.zeros((1, len(RIGID_STATE_MESSAGES)), dtype=int, device=self.device)
         self._maps = {name: getattr(self, name) for name in ("rows", "qs", "vs", "bodies")}
         self._map_values = {name: value.numpy().copy() for name, value in self._maps.items()}
         self.has_torque = False
@@ -370,7 +471,60 @@ class RigidObjective:
             device=self.device,
         )
 
+    def check_state(self, state):
+        """Check every rigid body's native state on the device; the outcome is left in ``state_flags``."""
+        history = state._monolithic_coupled
+        tolerance = 1e-10 if self.dtype == wp.float64 else 1e-6
+        self.mirrors(history)
+        self.state_flags.zero_()
+        wp.launch(
+            _validate_state,
+            self.count,
+            [
+                history.rigid_rotation,
+                history.rigid_com,
+                history.rigid_bound_rotation,
+                history.rigid_bound_com,
+                history.rigid_vsym,
+                history.rigid_omega,
+                history.last_dt,
+                history.force_valid,
+                self.mirror_q,
+                self.mirror_v,
+                state.joint_q,
+                state.joint_qd,
+                self.qs,
+                self.vs,
+                self.dtype(tolerance),
+                wp.float64(tolerance),
+                self.world,
+                self.state_flags,
+            ],
+            device=self.device,
+        )
+
     def validate(self, state):
+        """Reject a rigid state that is not a bound, consistent native state.
+
+        The checks run on the device and one read brings every world's outcome;
+        the first failed check, in the order of ``RIGID_STATE_MESSAGES``, is raised.
+        """
+        self.check_state(state)
+        self.report_state(self.state_flags.numpy())
+
+    @staticmethod
+    def report_state(flags):
+        """Raise the first failure, in the order of the checks, for the flags of :meth:`check_state`."""
+        failed = flags.any(axis=0)
+        for index, message in enumerate(RIGID_STATE_MESSAGES):
+            if failed[index]:
+                raise ValueError(message)
+
+    def validate_host(self, state):
+        """Validate the rigid state on the host, reading its arrays back.
+
+        The reference of the device check in :meth:`validate`.
+        """
         history = state._monolithic_coupled
         tolerance = 1e-10 if self.dtype == wp.float64 else 1e-6
         if np.any(abs(np.linalg.norm(history.rigid_rotation.numpy(), axis=1) - 1) > tolerance):
@@ -404,11 +558,11 @@ class RigidObjective:
         ):
             raise ValueError("FREE mirror disagrees with native rigid authority")
 
-    def prepare(self, state, control, dt):
+    def freeze_forces(self, state, control):
+        """Freeze the step's body wrenches; whether one carries a torque is left in ``_torque_flag``."""
+        self._torque_flag.zero_()
         if not self.count:
             return
-        history = state._monolithic_coupled
-        self._torque_flag.zero_()
         wp.launch(
             _freeze_forces,
             self.count,
@@ -426,7 +580,21 @@ class RigidObjective:
             ],
             device=self.device,
         )
-        self.has_torque = bool(self._torque_flag.numpy()[0])
+
+    def prepare(self, state, control, dt, *, torque=None):
+        """Freeze the step's wrenches and predict the step from the bound history.
+
+        ``torque`` is ``_torque_flag`` already read back after :meth:`freeze_forces`
+        (the step reads it with its other inputs); without it the wrenches are
+        frozen here and the flag is read (one read).
+        """
+        if not self.count:
+            return
+        if torque is None:
+            self.freeze_forces(state, control)
+            torque = self._torque_flag.numpy()
+        self.has_torque = bool(torque[0])
+        history = state._monolithic_coupled
         wp.copy(self.tn, history.rigid_com)
         wp.copy(self.quat_n, history.rigid_rotation)
         wp.launch(_matrices, self.count, [history.rigid_rotation, self.rn], device=self.device)
