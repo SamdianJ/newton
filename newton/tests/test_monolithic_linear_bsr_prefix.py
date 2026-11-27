@@ -230,6 +230,26 @@ def test_fixed_finalize_reads(test, device):
             lambda: ws._internal.values[0:1].fill_(wp.mat33(float("inf"))),
             status.NONFINITE_CONTRIBUTION,
         ),
+        # Two failures at once report what the validation found, as when the builders waited for it.
+        # An invalid index and a nonfinite value: the larger code of the validation.
+        "global row and value": (
+            lambda: (ws._global.rows[3:4].fill_(11), ws._global.values[2:3].fill_(float("nan"))),
+            status.NONFINITE_CONTRIBUTION,
+        ),
+        # An invalid particle index, and two valid global entries of one coordinate whose sum overflows in
+        # the builder: the validation's code, although the builder's is the larger one.
+        "internal row and overflowing sum": (
+            lambda: (
+                ws._internal.rows[0:1].fill_(7),
+                ws._global.columns[2:3].fill_(2),
+                ws._global.values[1:3].fill_(3.0e38),
+            ),
+            status.TRIPLET_INDEX_OUT_OF_RANGE,
+        ),
+        "overflowing sum": (
+            lambda: (ws._global.columns[2:3].fill_(2), ws._global.values[1:3].fill_(3.0e38)),
+            status.NONFINITE_CONTRIBUTION,
+        ),
         "again valid": (None, status.SUCCESS),
     }
     for sequence, (name, (corrupt, expected)) in enumerate(cases.items(), 1):
@@ -265,9 +285,28 @@ def test_fixed_finalize_reads(test, device):
                 np.testing.assert_array_equal(np.diag(_dense_bsr(ws.k_global_scalar_bsr))[[0, 2, 3, 4]], [2, 4, 4, 4])
             else:
                 test.assertEqual((result.global_nnz, result.internal_nnz), (0, 0))
-                if not name.startswith("internal"):
-                    # A failed fixed build leaves an empty matrix behind the failed status.
+                if name not in ("internal row", "internal value"):
+                    # A failed fixed scalar build leaves an empty matrix behind the failed status.
                     np.testing.assert_array_equal(ws.k_global_scalar_bsr.offsets.numpy(), 0)
+    # A builder that raises reports a failed build, unless the entries had failed validation already.
+    for sequence, (corrupt, expected) in enumerate(
+        ((None, status.BSR_BUILD_FAILURE), (cases["global row"][0], status.TRIPLET_INDEX_OUT_OF_RANGE)), 20
+    ):
+        generation = MonolithicLinearGeneration(1, 0, 1, sequence)
+        assembly = ws.begin_assembly(generation)
+        wp.launch(
+            _fixed_owners,
+            1,
+            [assembly.aq_actor_dense, ws._internal.values, ws._global.values],
+            device=device,
+        )
+        if corrupt is not None:
+            corrupt()
+        with patch.object(ws._fixed_bsr[0], "build", side_effect=RuntimeError("builder fixture")):
+            result = ws.finalize_assembly(generation=generation)
+        with test.subTest(case="raising builder", corrupted=corrupt is not None):
+            test.assertIs(result.status, expected)
+            test.assertFalse(ws._valid)
 
 
 class TestMonolithicBsrPrefix(unittest.TestCase):

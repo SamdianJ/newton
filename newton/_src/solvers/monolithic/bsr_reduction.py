@@ -398,6 +398,7 @@ def _fixed_bsr_entries(
     values: wp.array[Any],
     count: wp.array[int],
     workers: int,
+    status: wp.array[int],
 ):
     i = wp.tid()
     n = count[0]
@@ -406,8 +407,13 @@ def _fixed_bsr_entries(
     while i < n:
         if starts[i] == i and live[i] != 0:
             entry = prefix[i]
-            columns[entry] = int(keys[i] % wp.uint64(size))
-            values[entry] = work[i]
+            if entry < 0 or entry >= columns.shape[0]:
+                # More coordinates than the output holds, which the world map rules out while it
+                # matches the segments. Fail the build; never write past the storage.
+                wp.atomic_max(status, 0, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
+            else:
+                columns[entry] = int(keys[i] % wp.uint64(size))
+                values[entry] = work[i]
         i += workers
 
 
@@ -652,6 +658,7 @@ class _FixedScalarBsrReduction:
                     matrix.values,
                     triplets.count,
                     workers,
+                    self.status,
                 ],
                 device=self.device,
             )

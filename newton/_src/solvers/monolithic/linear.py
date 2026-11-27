@@ -102,7 +102,11 @@ class MonolithicLinearWorkspace:
         membership, aliases = group_data(layout)
         self.group_count = len(layout.world_groups)
         self.row_groups = wp.array(membership, dtype=int, device=device)
-        self.row_world = wp.array(row_worlds(layout), dtype=int, device=device)
+        worlds = row_worlds(layout)
+        self.row_world = wp.array(worlds, dtype=int, device=device)
+        # World of every dynamic particle, for the particle block triplets.
+        particle_rows = layout.x_scalar_offset + 3 * np.arange(layout.dynamic_particle_count)
+        self._particle_world = wp.array(worlds[particle_rows], dtype=int, device=device)
         self.compat_groups = wp.array(aliases, dtype=int, device=device)
         self.group_floors = wp.ones(self.group_count, dtype=float, device=device)
         self.group_limits = wp.full(self.group_count, float("inf"), dtype=float, device=device)
@@ -295,6 +299,16 @@ class MonolithicLinearWorkspace:
                 or np.any(columns >= buffer.column_count)
             ):
                 raise ValueError("Fixed triplet pattern must contain in-range integer pairs within capacity")
+            # Worlds are not coupled: a pattern entry lies in one world's block.
+            worlds = (self.row_world if buffer is self._global else self._particle_world).numpy()
+            coupled = np.flatnonzero(worlds[rows] != worlds[columns])
+            if coupled.size:
+                slot = int(coupled[0])
+                kind = "global" if buffer is self._global else "internal"
+                raise ValueError(
+                    f"Fixed {kind} triplet pattern entry {slot} at ({int(rows[slot])}, {int(columns[slot])}) "
+                    f"couples worlds {int(worlds[rows[slot]])} and {int(worlds[columns[slot]])}"
+                )
             patterns.append((rows.astype(np.int32, copy=True), columns.astype(np.int32, copy=True)))
         self._fixed_patterns = tuple(
             tuple(wp.array(indices, dtype=int, device=self.device) for indices in pattern) for pattern in patterns
@@ -486,12 +500,14 @@ class MonolithicLinearWorkspace:
             validation = self._validation if deferred else self._global.status
             self._validation.zero_()
             # Fixed-slot kernels write raw arrays, bypassing append-time validation.
-            for buffer, count in zip((self._global, self._internal), counts[:2], strict=True):
+            for buffer, count, worlds in zip(
+                (self._global, self._internal), counts[:2], (self.row_world, self._particle_world), strict=True
+            ):
                 if count:
                     wp.launch(
                         _validate_triplets,
                         count,
-                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, validation],
+                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, worlds, validation],
                         device=self.device,
                     )
             if not deferred:

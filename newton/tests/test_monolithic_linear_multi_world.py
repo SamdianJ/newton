@@ -446,8 +446,13 @@ WORKSPACE_CONFIG = MonolithicPcgConfig(60, 5, 1e-6, 1e-12, 1e-12, 1e-12, linear_
 SUCCESS = MonolithicLinearStatus.SUCCESS
 
 
-def workspace_of(device, systems, dtype, *, layout=None, particles=0):
-    """Assemble the block-diagonal system of the given worlds in a linear workspace."""
+def workspace_of(device, systems, dtype, *, layout=None, particles=0, extra=(), require=True):
+    """Assemble the block-diagonal system of the given worlds in a linear workspace.
+
+    ``extra`` appends ``(row, column, value)`` entries; the status of the
+    assembly is kept in ``assembly_status`` and must be a success unless
+    ``require`` is cleared.
+    """
     native = np.float32 if dtype == wp.float32 else np.float64
     starts = np.cumsum([0] + [len(rhs) for _, rhs in systems])
     entries = [
@@ -457,6 +462,7 @@ def workspace_of(device, systems, dtype, *, layout=None, particles=0):
         for j in range(len(matrix))
         if matrix[i, j] != 0.0
     ]
+    entries.extend(extra)
     workspace = MonolithicLinearWorkspace(
         layout_of(len(systems), len(systems[0][1])) if layout is None else layout,
         MonolithicLinearCapacities(len(entries) + 8, 1, 0, 80, 82),
@@ -475,9 +481,9 @@ def workspace_of(device, systems, dtype, *, layout=None, particles=0):
     for array, values in zip((triplets.rows, triplets.columns, triplets.values), packed, strict=True):
         array.assign(values)
     triplets.count.fill_(len(entries))
-    status = workspace.finalize_assembly(generation=GENERATION).status
-    if status != SUCCESS:
-        raise AssertionError(f"The fixture did not assemble: {status}")
+    workspace.assembly_status = workspace.finalize_assembly(generation=GENERATION).status
+    if require and workspace.assembly_status != SUCCESS:
+        raise AssertionError(f"The fixture did not assemble: {workspace.assembly_status}")
     return workspace
 
 
@@ -1048,8 +1054,10 @@ def test_fixed_bsr_worlds(test, device):
             )
         segments = tuple(range(0, worlds * size + 1, size))
         rng = np.random.default_rng(7)
-        for order in ("by world", "interleaved"):
-            # The same entries of every world, world after world or mixed with the other worlds'.
+        for order in ("by world", "interleaved", "permuted"):
+            # The same entries of every world: world after world, mixed with the other worlds' while each
+            # world keeps its own order, or in any order at all. The reduction sorts by value and then
+            # stably by coordinate, so a coordinate's sum depends only on the values it is given.
             packed = [
                 np.concatenate([part[k] + (world * size if k < 2 else 0) for world, part in enumerate(entries)])
                 for k in range(3)
@@ -1062,6 +1070,9 @@ def test_fixed_bsr_worlds(test, device):
                 for world in range(worlds):
                     target[world_of == world] = np.sort(slots[world_of == world])
                 packed = [np.asarray(part)[np.argsort(target)] for part in packed]
+            elif order == "permuted":
+                shuffled = rng.permutation(len(world_of))
+                packed = [np.asarray(part)[shuffled] for part in packed]
             owner = _FixedScalarBsrReduction(
                 worlds * size, capacity, device, use_cuda_graph=device.is_cuda, dtype=dtype, world_segments=segments
             )
@@ -1098,28 +1109,95 @@ def test_fixed_bsr_worlds(test, device):
             for bad in ((0, 4), (1, 7), (0, 5, 3, 7), (0, 3, 3, 7), (7,)):
                 with test.assertRaisesRegex(ValueError, "do not partition the 7 rows"):
                     _FixedScalarBsrReduction(7, big, device, use_cuda_graph=False, dtype=dtype, world_segments=bad)
-        # An entry that couples two worlds is refused: a full first world leaves it no storage.
+        # Entries that couple two worlds are refused. Both worlds' blocks are full, so the output has no
+        # room for one coordinate more.
         with test.subTest(dtype=native.__name__, check="coupling"):
             block = np.arange(size * size)
-            rows, columns = np.r_[block // size, 1, 6], np.r_[block % size, size + 2, 2]
+            rows = np.r_[block // size, size + block // size, 1, 6]
+            columns = np.r_[block % size, size + block % size, size + 2, 2]
+            count, capacity = 2 * size * size, 64
             owner = _FixedScalarBsrReduction(
-                2 * size, 64, device, use_cuda_graph=device.is_cuda, dtype=dtype, world_segments=(0, size, 2 * size)
+                2 * size,
+                capacity,
+                device,
+                use_cuda_graph=device.is_cuda,
+                dtype=dtype,
+                world_segments=(0, size, 2 * size),
             )
-            owner.build(_triplets(device, 64, rows, columns, np.ones(len(rows), dtype=native), native, dtype))
-            test.assertEqual(int(owner.status.numpy()[0]), int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
-            # The refused entries have no coordinate of their own: only the first world's block is counted
-            # toward the output, whose storage they would otherwise overrun.
+            test.assertEqual(owner.output_capacity, count)
+
+            def build(length, owner=owner, rows=rows, columns=columns, capacity=capacity, native=native, dtype=dtype):
+                values = np.ones(length, dtype=native)
+                owner.build(_triplets(device, capacity, rows[:length], columns[:length], values, native, dtype))
+                return int(owner.status.numpy()[0])
+
+            test.assertEqual(build(count + 2), int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+            # The refused entries get no coordinate: the coordinates still fit the output.
             padding = np.uint64(np.iinfo(np.uint64).max)
-            test.assertEqual(int((owner.keys.numpy()[: len(rows)] != padding).sum()), size * size)
+            test.assertEqual(int((owner.keys.numpy()[: count + 2] != padding).sum()), count)
             # A failed build leaves an empty matrix.
             np.testing.assert_array_equal(owner.matrix.offsets.numpy(), 0)
             np.testing.assert_array_equal(owner.matrix.values.numpy(), 0)
             # The same entries without the two that couple the worlds build.
-            owner.build(
-                _triplets(device, 64, rows[:-2], columns[:-2], np.ones(size * size, dtype=native), native, dtype)
+            test.assertEqual(build(count), 0)
+            test.assertEqual(owner.matrix.nnz_sync(), count)
+            # A world map that does not match the segments lets the coupling entries through, with two
+            # coordinates more than the output holds: the build fails and writes nothing past its storage.
+            owner.row_world.zero_()
+            test.assertEqual(build(count + 2), int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
+            np.testing.assert_array_equal(owner.matrix.offsets.numpy(), 0)
+            np.testing.assert_array_equal(owner.matrix.values.numpy(), 0)
+            owner.row_world.assign(np.repeat([0, 1], size).astype(np.int32))
+            test.assertEqual(build(count), 0)
+            test.assertEqual(owner.matrix.nnz_sync(), count)
+
+
+def test_coupling_entries_are_refused(test, device):
+    """An assembled entry that couples two worlds fails the assembly, with or without fixed storage."""
+    rows = WORKSPACE_ROWS
+    status = MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE
+    for dtype, native in PRECISIONS:
+        systems = [system(98, rows, margin=0.3), system(99, rows, margin=0.2)]
+        # The legacy builders sort whatever they get: the validation they wait for refuses the entry.
+        for extra in ((1, rows + 2, 0.5), (rows + 3, 4, -0.25)):
+            workspace = workspace_of(device, systems, dtype, extra=[extra], require=False)
+            with test.subTest(dtype=native.__name__, storage="legacy", entry=extra[:2]):
+                test.assertIs(workspace.assembly_status, status)
+                test.assertFalse(workspace._valid)
+        test.assertIs(workspace_of(device, systems, dtype, extra=[(1, 2, 0.5)], require=False).assembly_status, SUCCESS)
+        # The same check on its own: an index map that is not the identity of the rows.
+        triplets = _triplets(device, 8, [0, 1, 2, 3], [1, 0, 3, 2], np.ones(4), native, dtype)
+        for worlds, expected in (([0, 0, 1, 1], 0), ([0, 1, 1, 0], 3), ([2, 2, 2, 2], 0)):
+            word = wp.zeros(1, dtype=int, device=device)
+            inputs = [triplets.rows, triplets.columns, triplets.values, 4]
+            inputs += [wp.array(np.array(worlds, dtype=np.int32), device=device), word]
+            wp.launch(bsr._validate_triplets, 4, inputs, device=device)
+            with test.subTest(dtype=native.__name__, storage="kernel", worlds=worlds):
+                test.assertEqual(int(word.numpy()[0]), expected)
+        # Fixed storage names the entry when its pattern is set, before anything is assembled.
+        workspace = MonolithicLinearWorkspace(
+            layout_of(2, rows),
+            MonolithicLinearCapacities(16, 0, 0, 80, 82),
+            wp.zeros(0, dtype=int, device=device),
+            device=device,
+            dtype=dtype,
+        )
+        empty = np.zeros(0, dtype=np.int32)
+        message = rf"global triplet pattern entry 2 at \({rows + 1}, 3\) couples worlds 1 and 0"
+        with test.assertRaisesRegex(ValueError, message):
+            workspace._set_fixed_triplet_pattern(
+                global_rows=np.array([0, rows + 1, rows + 1]),
+                global_columns=np.array([1, rows + 2, 3]),
+                internal_rows=empty,
+                internal_columns=empty,
             )
-            test.assertEqual(int(owner.status.numpy()[0]), 0)
-            test.assertEqual(owner.matrix.nnz_sync(), size * size)
+        test.assertIsNone(workspace._fixed_patterns)
+        workspace._set_fixed_triplet_pattern(
+            global_rows=np.array([0, rows + 1]),
+            global_columns=np.array([1, rows + 2]),
+            internal_rows=empty,
+            internal_columns=empty,
+        )
 
 
 class TestMonolithicLinearMultiWorld(unittest.TestCase):
@@ -1140,6 +1218,7 @@ for function in (
     test_error_words_by_world,
     test_fixed_bsr_worlds,
     test_fixed_workspace_worlds,
+    test_coupling_entries_are_refused,
 ):
     add_function_test(TestMonolithicLinearMultiWorld, function.__name__, function, devices=get_test_devices())
 

@@ -244,10 +244,19 @@ def _create_triplets(struct_type, capacity, size, dtype, device, active_token, t
 
 @wp.kernel
 def _validate_triplets(
-    rows: wp.array[int], columns: wp.array[int], values: wp.array[Any], size: int, status: wp.array[int]
+    rows: wp.array[int],
+    columns: wp.array[int],
+    values: wp.array[Any],
+    size: int,
+    index_world: wp.array[int],
+    status: wp.array[int],
 ):
     index = wp.tid()
     if rows[index] < 0 or rows[index] >= size or columns[index] < 0 or columns[index] >= size:
+        wp.atomic_max(status, 0, 3)
+    elif index_world[rows[index]] != index_world[columns[index]]:
+        # Worlds are not coupled. The entry is reported as an index outside its world's block, with
+        # the status of an index outside the matrix.
         wp.atomic_max(status, 0, 3)
     if not wp.isfinite(values[index]):
         wp.atomic_max(status, 0, 7)
