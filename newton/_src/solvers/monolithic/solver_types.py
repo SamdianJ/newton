@@ -303,9 +303,8 @@ class _StepFailure(RuntimeError):
     the producer's check binding ``(owner, field, statuses, message)`` whose flag
     was set, ``code`` that flag's nonzero code, ``values`` the check's flag
     values and ``concurrent`` whether the same evaluation also failed its
-    finiteness check or another check (for the shape-contact geometry check,
-    also whether the reduced energy is finite). They are None (``concurrent``
-    False) otherwise.
+    finiteness check or another check. They are None (``concurrent`` False)
+    otherwise.
     """
 
     def __init__(

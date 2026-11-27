@@ -147,7 +147,7 @@ def evaluate_first(solver, dt):
         problem.refresh()
         return problem.evaluate_accepted(dt)
     except _StepFailure as error:
-        if not problem.contact_geometry_failure(error) or solver._metrics["predictor_fallbacks"]:
+        if solver._metrics["predictor_fallbacks"] or not problem.contact_geometry_failure(error):
             raise
         solver._restart_from_step_start("contact_geometry", str(error))
     problem.refresh()

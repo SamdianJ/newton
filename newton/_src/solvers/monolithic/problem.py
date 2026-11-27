@@ -425,11 +425,14 @@ class _MonolithicProblem:
 
         The check must report invalid or uncertified sample geometry (codes 2 and 5) and nothing else: no
         other code among its reported codes (a nonfinite sample, a pool failure without a sample), no other
-        failed check and a finite evaluation. Failures without a check source never qualify.
+        failed check and a finite evaluation, including its reduced energy, whose finite terms can still
+        overflow in their sum. Failures without a check source never qualify. Call it right after the
+        failed evaluation: only then does the reduction hold that evaluation's result. It reads the
+        reduction back only when every other condition holds; failed trials never call it.
         """
         geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
         values = error.values
-        return (
+        return bool(
             self._contact_geometry is not None
             and error.check is self._contact_geometry
             and error.code in (ContactStatus.INVALID_GEOMETRY, ContactStatus.UNCERTIFIED_BOUNDARY)
@@ -438,6 +441,7 @@ class _MonolithicProblem:
             and len(values) > 2
             and values[2] != 0
             and values[2] & ~geometry == 0
+            and np.all(np.isfinite(self.energy_reduction.result.numpy()[0]))
         )
 
     def accept(self):
@@ -611,20 +615,14 @@ class _MonolithicProblem:
             if flags[index]:
                 code = int(flags[index])
                 values = tuple(int(value) for value in source.numpy())
-                check = self._check_bindings[index - 1]
-                # The first failed check is raised; the finiteness flag and later checks may hide behind it.
-                concurrent = bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1
-                if check is self._contact_geometry and not concurrent:
-                    # Finite energy terms can still overflow in their sum. Only the geometry restart uses
-                    # this, so other failed checks (failed trials included) read nothing more.
-                    concurrent = not bool(np.all(np.isfinite(self.energy_reduction.result.numpy()[0])))
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
                     f"{message}: {list(values)}",
-                    check=check,
+                    check=self._check_bindings[index - 1],
                     code=code,
                     values=values,
-                    concurrent=concurrent,
+                    # The first failed check is raised; the finiteness flag and later checks may hide behind it.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
                 )
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
