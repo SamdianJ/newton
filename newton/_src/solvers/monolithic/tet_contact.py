@@ -77,7 +77,7 @@ import warp as wp
 
 from .cloth_contact_point_cloud import _bucket, _cell
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool
+from .contact_pool import _ContactPool, _pool_types
 from .segment_graph import _SegmentGraphCache
 from .tet_contact_geometry import (
     DIRECTION_WEIGHT,
@@ -87,6 +87,7 @@ from .tet_contact_geometry import (
     SIGN_WINDING_NUMBER,
     STATUS_NO_CANDIDATE,
     STATUS_VALID,
+    Surface,
     TetIntersectionError,
     anchor_relative,
     device_surface,
@@ -98,6 +99,9 @@ from .tet_contact_geometry import (
     tet_signed_distance,
     triangle_closest_point,
 )
+
+# No adjoints: tet contact is not differentiated, and the response kernel's adjoint would double the module.
+wp.set_module_options({"enable_backward": False})
 
 #: Fraction alpha of each boundary triangle's rest area carried by its corners' vertex samples.
 VERTEX_FRACTION = 1.0 / 7.0
@@ -600,16 +604,16 @@ def _window(
                         kept += 1
                     else:
                         worst = int(1)
-                        for k in range(2, _TERMS):
+                        for k in range(2, kept):
                             if lengths[k] > lengths[worst] or (lengths[k] == lengths[worst] and ids[k] > ids[worst]):
                                 worst = k
                         if length < lengths[worst] or (length == lengths[worst] and t < ids[worst]):
                             ids[worst] = t
                             lengths[worst] = length
     # Canonical summation order: by triangle.
-    for _sweep in range(_TERMS - 1):
-        for k in range(_TERMS - 1):
-            if k + 1 < kept and ids[k] > ids[k + 1]:
+    for sweep in range(kept - 1):
+        for k in range(kept - 1 - sweep):
+            if ids[k] > ids[k + 1]:
                 swap_id = ids[k]
                 ids[k] = ids[k + 1]
                 ids[k + 1] = swap_id
@@ -641,17 +645,17 @@ def _jacobi(k: Any, m: int):
                             t = -t
                     c = one / wp.sqrt(t * t + one)
                     s = t * c
-                    for r in range(_TERMS):
+                    for r in range(m):
                         kp = k[r, p]
                         kq = k[r, q]
                         k[r, p] = c * kp - s * kq
                         k[r, q] = s * kp + c * kq
-                    for r in range(_TERMS):
+                    for r in range(m):
                         kp = k[p, r]
                         kq = k[q, r]
                         k[p, r] = c * kp - s * kq
                         k[q, r] = s * kp + c * kq
-                    for r in range(_TERMS):
+                    for r in range(m):
                         yp = y[r, p]
                         yq = y[r, q]
                         y[r, p] = c * yp - s * yq
@@ -663,9 +667,8 @@ def _jacobi(k: Any, m: int):
 def _column_sum(weights: Any, directions: Any, m: int):
     """sum_t weights[t] directions[t] over the m window terms, in their (canonical) order."""
     total = type(directions[0])(directions[0, 0] * type(directions[0, 0])(0.0))
-    for k in range(_TERMS):
-        if k < m:
-            total += weights[k] * directions[k]
+    for k in range(m):
+        total += weights[k] * directions[k]
     return total
 
 
@@ -673,12 +676,11 @@ def _column_sum(weights: Any, directions: Any, m: int):
 def _target_column(surface: Any, ids: Any, gammas: Any, weights: Any, directions: Any, m: int, particle: int):
     """-sum_t weights[t] gamma_t(particle) directions[t] over the window terms that contain ``particle``."""
     total = type(directions[0])(directions[0, 0] * type(directions[0, 0])(0.0))
-    for k in range(_TERMS):
-        if k < m:
-            tri = surface.triangles[ids[k]]
-            for v in range(3):
-                if tri[v] == particle:
-                    total -= (weights[k] * gammas[k, v]) * directions[k]
+    for k in range(m):
+        tri = surface.triangles[ids[k]]
+        for v in range(3):
+            if tri[v] == particle:
+                total -= (weights[k] * gammas[k, v]) * directions[k]
     return total
 
 
@@ -732,14 +734,12 @@ def _respond_softmin(
     # Softmax weights in canonical order; L = log sum_t exp(-(d_t - d_min) / kappa) in [0, log m].
     weights = _terms(eps)
     total = type(eps)(0.0)
-    for k in range(_TERMS):
-        if k < m:
-            weights[k] = wp.exp(-(lengths[k] - distance) / kappa)
-            total += weights[k]
+    for k in range(m):
+        weights[k] = wp.exp(-(lengths[k] - distance) / kappa)
+        total += weights[k]
     logarithm = wp.log(total)
-    for k in range(_TERMS):
-        if k < m:
-            weights[k] = weights[k] / total
+    for k in range(m):
+        weights[k] = weights[k] / total
     # Taper tau(d_min): quintic smootherstep from 0 at d_min = 0 to 1 at d_min = taper (C2 at both ends).
     tau = one
     slope = type(eps)(0.0)
@@ -763,41 +763,39 @@ def _respond_softmin(
     directions = _vectors(eps)
     gammas = _vectors(eps)
     c = _terms(eps)
-    for k in range(_TERMS):
-        if k < m:
-            t = ids[k]
-            q, bary, region = _term_point(p, start, steps, anchor, surface, t)
-            e = (p - q) / lengths[k]
-            if region == REGION_FACE:
-                # As tet_signed_distance: in the face region orient the face normal instead of normalizing.
-                normal = feature_normal(t, REGION_FACE, start, steps, anchor, surface)
-                e = wp.where(wp.dot(p - q, normal) >= zero, normal, -normal)
-            directions[k] = e
-            gammas[k] = bary
-            c[k] = tau * weights[k]
-            if t == nearest:
-                c[k] = c[k] + (one - tau - slope * kappa * logarithm)
+    for k in range(m):
+        t = ids[k]
+        q, bary, region = _term_point(p, start, steps, anchor, surface, t)
+        e = (p - q) / lengths[k]
+        if region == REGION_FACE:
+            # As tet_signed_distance: in the face region orient the face normal instead of normalizing.
+            normal = feature_normal(t, REGION_FACE, start, steps, anchor, surface)
+            e = wp.where(wp.dot(p - q, normal) >= zero, normal, -normal)
+        directions[k] = e
+        gammas[k] = bary
+        c[k] = tau * weights[k]
+        if t == nearest:
+            c[k] = c[k] + (one - tau - slope * kappa * logarithm)
     if not (wp.isfinite(directions) and wp.isfinite(gammas) and wp.isfinite(c)):
         wp.atomic_max(flags, 0, _FLAG_NONFINITE)
         return
     # Distinct target particles, in order of first appearance.
     targets = _target_ids()
     target_count = int(0)
-    over = False
-    for k in range(_TERMS):
-        if k < m:
-            tri = surface.triangles[ids[k]]
-            for v in range(3):
-                seen = False
-                for z in range(_TARGETS):
-                    if z < target_count and targets[z] == tri[v]:
-                        seen = True
-                if not seen:
-                    if target_count < _TARGETS:
-                        targets[target_count] = tri[v]
-                        target_count += 1
-                    else:
-                        over = True
+    over = bool(False)
+    for k in range(m):
+        tri = surface.triangles[ids[k]]
+        for v in range(3):
+            seen = bool(False)
+            for z in range(target_count):
+                if targets[z] == tri[v]:
+                    seen = True
+            if not seen:
+                if target_count < _TARGETS:
+                    targets[target_count] = tri[v]
+                    target_count += 1
+                else:
+                    over = True
     if over:
         # Beyond the support width: no record; the evaluation reports CONTACT_OVERFLOW.
         wp.atomic_add(excess, 2, 1)
@@ -829,9 +827,8 @@ def _respond_softmin(
                 own = one
             mean = _column_sum(weights, directions, m)
             roots = _terms(eps)
-            for a in range(_TERMS):
-                if a < m:
-                    roots[a] = wp.sqrt(weights[a])
+            for a in range(m):
+                roots[a] = wp.sqrt(weights[a])
             covariance = _square(eps)
             for a in range(m):
                 for b in range(a, m):
@@ -847,21 +844,20 @@ def _respond_softmin(
                     covariance[b, a] = covariance[a, b]
             values, vectors = _jacobi(covariance, m)
             best = int(0)
-            for a in range(1, _TERMS):
-                if a < m and values[a, a] > values[best, best]:
+            for a in range(1, m):
+                if values[a, a] > values[best, best]:
                     best = a
             runner = int(-1)
-            for a in range(_TERMS):
-                if a < m and a != best:
+            for a in range(m):
+                if a != best:
                     if runner < 0 or values[a, a] > values[runner, runner]:
                         runner = a
             trace = type(eps)(0.0)
-            for a in range(_TERMS):
-                if a < m:
-                    trace += wp.max(values[a, a], zero)
+            for a in range(m):
+                trace += wp.max(values[a, a], zero)
             kept_trace = wp.max(values[best, best], zero) + wp.max(values[runner, runner], zero)
-            for a in range(_TERMS):
-                if a < m and a != best and a != runner:
+            for a in range(m):
+                if a != best and a != runner:
                     lost = wp.max(lost, values[a, a])
             if m > 3 and trace > type(eps)(1.0e-12):
                 fraction = (trace - kept_trace) / trace
@@ -870,14 +866,12 @@ def _respond_softmin(
                     wp.atomic_add(stats, _STAT_CURVATURE_DROPPED, 1)
             first_mean = type(eps)(0.0)
             second_mean = type(eps)(0.0)
-            for a in range(_TERMS):
-                if a < m:
-                    first_mean += roots[a] * vectors[a, best]
-                    second_mean += roots[a] * vectors[a, runner]
-            for a in range(_TERMS):
-                if a < m:
-                    first[a] = roots[a] * vectors[a, best] - first_mean * weights[a]
-                    second[a] = roots[a] * vectors[a, runner] - second_mean * weights[a]
+            for a in range(m):
+                first_mean += roots[a] * vectors[a, best]
+                second_mean += roots[a] * vectors[a, runner]
+            for a in range(m):
+                first[a] = roots[a] * vectors[a, best] - first_mean * weights[a]
+                second[a] = roots[a] * vectors[a, runner] - second_mean * weights[a]
             if values[best, best] > zero:
                 first_weight = scale
             if values[runner, runner] > zero:
@@ -917,26 +911,25 @@ def _respond_softmin(
         if rows[anchor] >= 0:
             norm += wp.dot(direction, direction)
         slot += 1
-    for z in range(_TARGETS):
-        if z < target_count:
-            particle = targets[z]
-            column = sign * _target_column(surface, ids, gammas, c, directions, m, particle)
-            support = _write_column(
-                candidates,
-                i,
-                slot,
-                support,
-                particle,
-                rows[particle],
-                column,
-                _target_column(surface, ids, gammas, first, directions, m, particle),
-                _target_column(surface, ids, gammas, second, directions, m, particle),
-                load,
-            )
-            if rows[particle] >= 0:
-                norm += wp.dot(column, column)
-            rounding = wp.max(rounding, _offset_size(start, steps, particle, anchor))
-            slot += 1
+    for z in range(target_count):
+        particle = targets[z]
+        column = sign * _target_column(surface, ids, gammas, c, directions, m, particle)
+        support = _write_column(
+            candidates,
+            i,
+            slot,
+            support,
+            particle,
+            rows[particle],
+            column,
+            _target_column(surface, ids, gammas, first, directions, m, particle),
+            _target_column(surface, ids, gammas, second, directions, m, particle),
+            load,
+        )
+        if rows[particle] >= 0:
+            norm += wp.dot(column, column)
+        rounding = wp.max(rounding, _offset_size(start, steps, particle, anchor))
+        slot += 1
     if m > 3 and lost > zero and coefficient * norm > zero:
         # The largest curvature stiffness not kept, relative to the Gauss-Newton stiffness along J.
         wp.atomic_max(dropped, 1, scale * lost / (coefficient * norm))
@@ -1095,6 +1088,45 @@ def _finish_response(excess: wp.array[int], overflow: wp.array[int]):
     # support width (this evaluation).
     total = wp.int64(excess[0]) + wp.int64(excess[1]) + wp.int64(excess[2])
     overflow[0] = int(wp.min(total, wp.int64(2147483647)))
+
+
+def _declare_overloads():
+    """Instantiate every generic kernel of this module for FP32 and FP64 at import. A kernel overload first created
+    at launch changes the module and rebuilds it with all earlier overloads, so a cold cache would otherwise build
+    the module once per new overload; declared up front, one build covers both precisions."""
+    for dtype, vector in ((wp.float32, wp.vec3), (wp.float64, wp.vec3d)):
+        tables = _table_type(dtype)
+        candidates = _pool_types(dtype)[0]
+        positions = wp.array[vector]
+        scalars = wp.array[dtype]
+        wp.overload(_extent, {"x": positions, "extent": scalars})
+        wp.overload(_finish_width, {"extent": scalars, "growth": dtype, "width": scalars})
+        wp.overload(_check_coordinates, {"x": positions, "width": scalars})
+        wp.overload(_build_grid, {"x": positions, "width": scalars})
+        common = {"tables": tables, "x": positions, "start": positions, "width": scalars, "growth": dtype}
+        wp.overload(_count_pairs, common)
+        wp.overload(_fill_pairs, common)
+        wp.overload(_emit_contacts, {"tables": tables})
+        wp.overload(
+            _respond,
+            {
+                "tables": tables,
+                "surface": Surface,
+                "start": positions,
+                "steps": positions,
+                "eps": dtype,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "kappa": dtype,
+                "window": dtype,
+                "taper": dtype,
+                "candidates": candidates,
+                "dropped": scalars,
+            },
+        )
+
+
+_declare_overloads()
 
 
 def _number(value, name, numpy_dtype, *, allow_zero=False):
