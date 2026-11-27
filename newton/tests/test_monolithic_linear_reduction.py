@@ -118,7 +118,7 @@ def test_zero_topology_and_active_prefix(test, device):
     with patch.object(wp.array, "numpy", new=numpy):
         result = workspace.finalize_assembly(generation=generation)
     test.assertEqual(result.status, MonolithicLinearStatus.SUCCESS)
-    test.assertEqual(reads, [(6,), (1,), (3,)])  # Packed counts/status, reduction flag, final status/nnz.
+    test.assertEqual(reads, [(6,), (1,), (4,)])  # Packed counts/status, validation, final status/nnz.
     matrix = workspace.k_global_scalar_bsr
     np.testing.assert_array_equal(matrix.offsets.numpy()[:4], [0, 0, 1, 2])
     np.testing.assert_array_equal(_dense_bsr(matrix), _reference(rows, rows, values, 11))

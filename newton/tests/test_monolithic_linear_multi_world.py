@@ -5,6 +5,7 @@
 
 import dataclasses
 import unittest
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -13,6 +14,7 @@ import warp as wp
 from newton._src.solvers.monolithic import bsr, preconditioner
 from newton._src.solvers.monolithic import pcg_production as impl
 from newton._src.solvers.monolithic import pcg_production_kernels as kernels
+from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReduction
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
 from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearCapacities,
@@ -914,6 +916,212 @@ def test_factor_kernels_by_world(test, device):
             np.testing.assert_allclose(outputs[2].numpy()[[0, 1, 3, 5]], 1 / np.sqrt([1.0, 2.0, 4.0, 6.0]), rtol=1e-6)
 
 
+def fixed_workspace_of(device, systems, dtype):
+    """Assemble the given worlds through the fixed-pattern storage the solver uses: every entry has its own slot."""
+    native = np.float32 if dtype == wp.float32 else np.float64
+    rows = len(systems[0][1])
+    entries = [
+        (world * rows + i, world * rows + j, matrix[i, j])
+        for world, (matrix, _) in enumerate(systems)
+        for i in range(rows)
+        for j in range(rows)
+        if matrix[i, j] != 0.0
+    ]
+    workspace = MonolithicLinearWorkspace(
+        layout_of(len(systems), rows),
+        MonolithicLinearCapacities(len(entries) + 8, 0, 0, 80, 82),
+        wp.zeros(0, dtype=int, device=device),
+        device=device,
+        dtype=dtype,
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+    )
+    slot_rows, slot_columns, values = (np.array(part) for part in zip(*entries, strict=True))
+    empty = np.zeros(0, dtype=np.int32)
+    workspace._set_fixed_triplet_pattern(
+        global_rows=slot_rows, global_columns=slot_columns, internal_rows=empty, internal_columns=empty
+    )
+    workspace._enable_fixed_bsr_storage()
+    workspace.begin_assembly(GENERATION)
+    workspace._global.values[: len(entries)].assign(values.astype(native))
+    status = workspace.finalize_assembly(generation=GENERATION).status
+    if status != SUCCESS:
+        raise AssertionError(f"The fixed fixture did not assemble: {status}")
+    return workspace
+
+
+def test_fixed_workspace_worlds(test, device):
+    """A fixed-storage workspace reduces, scales, factors and solves every world as its own workspace does."""
+    rows = WORKSPACE_ROWS
+    for dtype, native in PRECISIONS:
+        systems = [
+            system(95, rows, margin=0.3),
+            system(96, rows, margin=0.05, scale=20.0),
+            system(97, rows, margin=0.1),
+        ]
+        alone = []
+        for each in systems:
+            workspace = fixed_workspace_of(device, [each], dtype)
+            test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+            matrix = workspace.k_global_scalar_bsr
+            count = int(matrix.offsets.numpy()[-1])
+            sparse_part = (
+                matrix.offsets.numpy().copy(),
+                matrix.columns.numpy()[:count].copy(),
+                matrix.values.numpy()[:count].copy(),
+            )
+            alone.append((workspace, sparse_part, world_arrays(workspace), *solve_workspace(workspace, [each], native)))
+        for order in ((0, 1, 2), (2, 0, 1)):
+            batch = fixed_workspace_of(device, [systems[k] for k in order], dtype)
+            reduction = batch._fixed_bsr[0]
+            label = {"dtype": native.__name__, "order": order}
+            with test.subTest(**label, check="storage"):
+                # The reduction knows the worlds: its output holds each world's block and no more.
+                test.assertEqual(reduction.world_count, 3)
+                test.assertEqual(reduction.output_capacity, min(reduction.capacity, 3 * rows * rows))
+                test.assertEqual(prepare(batch), ((SUCCESS,) * 2, ((SUCCESS,) * 3,) * 2))
+            matrix = batch.k_global_scalar_bsr
+            offsets, columns, values = matrix.offsets.numpy(), matrix.columns.numpy(), matrix.values.numpy()
+            arrays = world_arrays(batch)
+            result, y, delta = solve_workspace(batch, [systems[k] for k in order], native)
+            for world, k in enumerate(order):
+                _, (single_offsets, single_columns, single_values), single_arrays, single, single_y, single_delta = (
+                    alone[k]
+                )
+                first, last = offsets[world * rows], offsets[(world + 1) * rows]
+                part = slice(world * rows, (world + 1) * rows)
+                with test.subTest(**label, world=world):
+                    np.testing.assert_array_equal(
+                        offsets[world * rows : (world + 1) * rows + 1] - first, single_offsets
+                    )
+                    np.testing.assert_array_equal(columns[first:last] - world * rows, single_columns)
+                    test.assertEqual(values[first:last].tobytes(), single_values.tobytes())
+                    for found, expected in zip(arrays, single_arrays, strict=True):
+                        test.assertEqual(found[world].tobytes(), expected[0].tobytes())
+                    test.assertIsNone(same_result(result.world_results[world], alone[k][0]._last_masked_pcg_result))
+                    test.assertGreater(single.iterations, 0)
+                    test.assertEqual(y[part].tobytes(), single_y.tobytes())
+                    test.assertEqual(delta[part].tobytes(), single_delta.tobytes())
+
+
+def _triplets(device, capacity, rows, columns, values, native, dtype):
+    """Scalar triplet storage holding the given entries."""
+    packed = [np.zeros(capacity, dtype=kind) for kind in (np.int32, np.int32, native)]
+    for target, source in zip(packed, (rows, columns, values), strict=True):
+        target[: len(source)] = source
+    return SimpleNamespace(
+        rows=wp.array(packed[0], dtype=int, device=device),
+        columns=wp.array(packed[1], dtype=int, device=device),
+        values=wp.array(packed[2], dtype=dtype, device=device),
+        count=wp.array(np.array([len(rows)], dtype=np.int32), dtype=int, device=device),
+        status=wp.zeros(1, dtype=int, device=device),
+    )
+
+
+def _world_entries(seed, size):
+    """Entries of one world with many duplicates per coordinate, whose sums depend on their order."""
+    rng = np.random.default_rng(seed)
+    count = 40 * size
+    rows, columns = rng.integers(0, size, count), rng.integers(0, size, count)
+    values = rng.standard_normal(count) * np.exp(rng.uniform(-8, 8, count))
+    return rows.astype(np.int32), columns.astype(np.int32), values
+
+
+def test_fixed_bsr_worlds(test, device):
+    """The fixed scalar reduction sums a coordinate from its own entries, and stores each world's block only."""
+    size, worlds = 5, 3
+    for dtype, native in PRECISIONS:
+        entries = [_world_entries(91 + world, size) for world in range(worlds)]
+        capacity = sum(len(rows) for rows, _, _ in entries) + 3
+        alone = []
+        for rows, columns, values in entries:
+            owner = _FixedScalarBsrReduction(size, capacity, device, use_cuda_graph=device.is_cuda, dtype=dtype)
+            owner.build(_triplets(device, capacity, rows, columns, values.astype(native), native, dtype))
+            test.assertEqual(int(owner.status.numpy()[0]), 0)
+            count = owner.matrix.nnz_sync()
+            alone.append(
+                (
+                    owner.matrix.offsets.numpy().copy(),
+                    owner.matrix.columns.numpy()[:count].copy(),
+                    owner.matrix.values.numpy()[:count].copy(),
+                )
+            )
+        segments = tuple(range(0, worlds * size + 1, size))
+        rng = np.random.default_rng(7)
+        for order in ("by world", "interleaved"):
+            # The same entries of every world, world after world or mixed with the other worlds'.
+            packed = [
+                np.concatenate([part[k] + (world * size if k < 2 else 0) for world, part in enumerate(entries)])
+                for k in range(3)
+            ]
+            world_of = np.repeat(np.arange(worlds), [len(rows) for rows, _, _ in entries])
+            if order == "interleaved":
+                # A stable shuffle across worlds: each world's entries keep their own order.
+                slots = np.argsort(rng.permutation(len(world_of)))
+                target = np.empty(len(world_of), dtype=np.int64)
+                for world in range(worlds):
+                    target[world_of == world] = np.sort(slots[world_of == world])
+                packed = [np.asarray(part)[np.argsort(target)] for part in packed]
+            owner = _FixedScalarBsrReduction(
+                worlds * size, capacity, device, use_cuda_graph=device.is_cuda, dtype=dtype, world_segments=segments
+            )
+            owner.build(_triplets(device, capacity, packed[0], packed[1], packed[2].astype(native), native, dtype))
+            with test.subTest(dtype=native.__name__, order=order):
+                test.assertEqual(int(owner.status.numpy()[0]), 0)
+                offsets, columns, values = (
+                    a.numpy() for a in (owner.matrix.offsets, owner.matrix.columns, owner.matrix.values)
+                )
+                for world, (single_offsets, single_columns, single_values) in enumerate(alone):
+                    first, last = offsets[world * size], offsets[(world + 1) * size]
+                    np.testing.assert_array_equal(
+                        offsets[world * size : (world + 1) * size + 1] - first, single_offsets
+                    )
+                    np.testing.assert_array_equal(columns[first:last] - world * size, single_columns)
+                    test.assertEqual(values[first:last].tobytes(), single_values.tobytes(), world)
+        # The output holds each world's full block and no more.
+        with test.subTest(dtype=native.__name__, check="capacity"):
+            big = 10_000
+            for count in (1, 3, 8):
+                segments = tuple(range(0, count * size + 1, size))
+                owner = _FixedScalarBsrReduction(
+                    count * size, big, device, use_cuda_graph=False, dtype=dtype, world_segments=segments
+                )
+                test.assertEqual(owner.output_capacity, count * size * size)
+                test.assertEqual(owner.world_count, count)
+                test.assertEqual(owner.payload_bytes, sum(a.capacity for a in owner.buffers() if a.device == device))
+            whole = _FixedScalarBsrReduction(8 * size, big, device, use_cuda_graph=False, dtype=dtype)
+            test.assertEqual((whole.output_capacity, whole.world_count), ((8 * size) ** 2, 1))
+            uneven = _FixedScalarBsrReduction(
+                7, big, device, use_cuda_graph=False, dtype=dtype, world_segments=(0, 2, 7)
+            )
+            test.assertEqual(uneven.output_capacity, 4 + 25)
+            for bad in ((0, 4), (1, 7), (0, 5, 3, 7), (0, 3, 3, 7), (7,)):
+                with test.assertRaisesRegex(ValueError, "do not partition the 7 rows"):
+                    _FixedScalarBsrReduction(7, big, device, use_cuda_graph=False, dtype=dtype, world_segments=bad)
+        # An entry that couples two worlds is refused: a full first world leaves it no storage.
+        with test.subTest(dtype=native.__name__, check="coupling"):
+            block = np.arange(size * size)
+            rows, columns = np.r_[block // size, 1, 6], np.r_[block % size, size + 2, 2]
+            owner = _FixedScalarBsrReduction(
+                2 * size, 64, device, use_cuda_graph=device.is_cuda, dtype=dtype, world_segments=(0, size, 2 * size)
+            )
+            owner.build(_triplets(device, 64, rows, columns, np.ones(len(rows), dtype=native), native, dtype))
+            test.assertEqual(int(owner.status.numpy()[0]), int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+            # The refused entries have no coordinate of their own: only the first world's block is counted
+            # toward the output, whose storage they would otherwise overrun.
+            padding = np.uint64(np.iinfo(np.uint64).max)
+            test.assertEqual(int((owner.keys.numpy()[: len(rows)] != padding).sum()), size * size)
+            # A failed build leaves an empty matrix.
+            np.testing.assert_array_equal(owner.matrix.offsets.numpy(), 0)
+            np.testing.assert_array_equal(owner.matrix.values.numpy(), 0)
+            # The same entries without the two that couple the worlds build.
+            owner.build(
+                _triplets(device, 64, rows[:-2], columns[:-2], np.ones(size * size, dtype=native), native, dtype)
+            )
+            test.assertEqual(int(owner.status.numpy()[0]), 0)
+            test.assertEqual(owner.matrix.nnz_sync(), size * size)
+
+
 class TestMonolithicLinearMultiWorld(unittest.TestCase):
     pass
 
@@ -930,6 +1138,8 @@ for function in (
     test_materials_need_one_world,
     test_factor_kernels_by_world,
     test_error_words_by_world,
+    test_fixed_bsr_worlds,
+    test_fixed_workspace_worlds,
 ):
     add_function_test(TestMonolithicLinearMultiWorld, function.__name__, function, devices=get_test_devices())
 

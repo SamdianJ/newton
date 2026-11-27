@@ -212,6 +212,7 @@ def _fixed_bsr_value_keys(
     live: wp.array[int],
     workers: int,
     status: wp.array[int],
+    row_world: wp.array[int],
 ):
     i = wp.tid()
     n = count[0]
@@ -222,6 +223,9 @@ def _fixed_bsr_value_keys(
         key = wp.uint64(0) - wp.uint64(1)
         if i < n:
             if rows[i] < 0 or rows[i] >= size or columns[i] < 0 or columns[i] >= size:
+                wp.atomic_max(status, 0, int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+            elif row_world[rows[i]] != row_world[columns[i]]:
+                # Worlds are not coupled: the matrix has no storage for such an entry.
                 wp.atomic_max(status, 0, int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
             if not wp.isfinite(values[i]):
                 wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
@@ -241,6 +245,7 @@ def _fixed_bsr_position_keys(
     indices: wp.array[int],
     keys: wp.array[wp.uint64],
     workers: int,
+    row_world: wp.array[int],
 ):
     i = wp.tid()
     n = count[0]
@@ -252,7 +257,9 @@ def _fixed_bsr_position_keys(
         source = indices[i]
         if i < n and source >= 0 and source < n:
             if rows[source] >= 0 and rows[source] < size and columns[source] >= 0 and columns[source] < size:
-                key = wp.uint64(rows[source]) * wp.uint64(size) + wp.uint64(columns[source])
+                # An entry that couples two worlds stays padding: the output holds each world's block only.
+                if row_world[rows[source]] == row_world[columns[source]]:
+                    key = wp.uint64(rows[source]) * wp.uint64(size) + wp.uint64(columns[source])
         keys[i] = key
         i += workers
 
@@ -428,7 +435,7 @@ class _FixedScalarBsrReduction:
 
     MAX_WORKERS = _CONTACT_WORKERS
 
-    def __init__(self, size, capacity, device, *, use_cuda_graph, dtype=wp.float32):
+    def __init__(self, size, capacity, device, *, use_cuda_graph, dtype=wp.float32, world_segments=None):
         for name, value, maximum in (("size", size, 2**31 - 2), ("capacity", capacity, 2**30 - 1)):
             if (
                 isinstance(value, (bool, np.bool_))
@@ -437,10 +444,28 @@ class _FixedScalarBsrReduction:
             ):
                 raise ValueError(f"Invalid fixed scalar BSR {name}")
         size, capacity = int(size), int(capacity)
-        output_capacity = min(capacity, size * size)
+        # World w owns rows [world_segments[w], world_segments[w + 1]); one world owns every row. Worlds
+        # are not coupled, so the matrix is block diagonal and holds at most each world's full block.
+        segments = (0, size) if world_segments is None else tuple(int(value) for value in world_segments)
+        if (
+            len(segments) < 2
+            or segments[0] != 0
+            or segments[-1] != size
+            or any(end < start or (end == start and size) for start, end in pairwise(segments))
+        ):
+            raise ValueError(f"World segments {segments} do not partition the {size} rows of the fixed scalar BSR")
+        self.world_count = len(segments) - 1
+        output_capacity = min(capacity, sum((end - start) ** 2 for start, end in pairwise(segments)))
         p = 1 << capacity.bit_length()  # Always has a terminal prefix[capacity].
         scalar_bytes = wp.types.type_size_in_bytes(dtype)
-        byte_count = (32 + scalar_bytes) * capacity + 4 * p + 8 + 4 * (size + 1) + (4 + scalar_bytes) * output_capacity
+        byte_count = (
+            (32 + scalar_bytes) * capacity
+            + 4 * p
+            + 8
+            + 4 * size
+            + 4 * (size + 1)
+            + (4 + scalar_bytes) * output_capacity
+        )
         if byte_count >= 2**63:
             raise ValueError("Fixed scalar BSR byte capacity exceeds int64")
         self.size, self.capacity, self.output_capacity = size, capacity, output_capacity
@@ -449,8 +474,12 @@ class _FixedScalarBsrReduction:
         self._spec = {"keys": (2 * capacity, wp.uint64), "indices": (2 * capacity, wp.int32)}
         self._spec.update(dict.fromkeys(("starts", "live"), (capacity, wp.int32)))
         self._spec.update(work=(capacity, dtype), prefix=(p, wp.int32), scan_size=(1, wp.int32), status=(1, wp.int32))
+        self._spec.update(row_world=(size, wp.int32))
         for name, (length, scalar) in self._spec.items():
             setattr(self, name, wp.zeros(length, dtype=scalar, device=self.device))
+        if size:
+            worlds = np.repeat(np.arange(self.world_count, dtype=np.int32), np.diff(segments))
+            self.row_world.assign(worlds)
         self.matrix = sparse.bsr_zeros(size, size, dtype, device=self.device, nnz_capacity=output_capacity)
         # Construction also establishes Warp's fixed pinned nnz readback/event.
         self.matrix.notify_nnz_changed(nnz=output_capacity, nnz_capacity=output_capacity)
@@ -543,6 +572,7 @@ class _FixedScalarBsrReduction:
                     self.live,
                     workers,
                     self.status,
+                    self.row_world,
                 ],
                 device=self.device,
             )
@@ -553,7 +583,7 @@ class _FixedScalarBsrReduction:
             wp.launch(
                 _fixed_bsr_position_keys,
                 workers,
-                [rows, triplets.columns, triplets.count, self.size, indices, keys, workers],
+                [rows, triplets.columns, triplets.count, self.size, indices, keys, workers, self.row_world],
                 device=self.device,
             )
             radix_sort_pairs(keys, indices, n, end_bit=max(1, (self.size * self.size).bit_length()))

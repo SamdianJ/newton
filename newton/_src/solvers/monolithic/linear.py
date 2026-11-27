@@ -225,7 +225,9 @@ class MonolithicLinearWorkspace:
         factors.token = 0
         self._factors = factors
         self._assembly_counts = wp.zeros(6, dtype=int, device=device)
-        self._assembly_result = wp.zeros(3, dtype=int, device=device)
+        self._assembly_result = wp.zeros(4, dtype=int, device=device)
+        # Outcome of the triplet validation when the fixed builders run without waiting for it.
+        self._validation = wp.zeros(1, dtype=int, device=device)
         n = layout.scalar_dof_count
         for name in (
             "dynamic_diagonal",
@@ -313,6 +315,7 @@ class MonolithicLinearWorkspace:
             self.device,
             use_cuda_graph=self.use_cuda_graph,
             dtype=self.dtype,
+            world_segments=self.layout.world_segments,
         )
         internal = _FixedInternalBsrReduction(
             self.layout.dynamic_particle_count,
@@ -475,17 +478,24 @@ class MonolithicLinearWorkspace:
             if counts[index] > buffer.capacity:
                 status = overflow
                 break
+        # The fixed builders check every entry themselves and leave an empty matrix on failure, so
+        # they run without waiting for the validation: its outcome is read with the result below.
+        # The legacy builders sort whatever they are given and need it first.
+        deferred = self._fixed_bsr is not None
         if status == MonolithicLinearStatus.SUCCESS:
+            validation = self._validation if deferred else self._global.status
+            self._validation.zero_()
             # Fixed-slot kernels write raw arrays, bypassing append-time validation.
             for buffer, count in zip((self._global, self._internal), counts[:2], strict=True):
                 if count:
                     wp.launch(
                         _validate_triplets,
                         count,
-                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, self._global.status],
+                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, validation],
                         device=self.device,
                     )
-            status = MonolithicLinearStatus(int(self._global.status.numpy()[0]))
+            if not deferred:
+                status = MonolithicLinearStatus(int(self._global.status.numpy()[0]))
         if status == MonolithicLinearStatus.SUCCESS:
             try:
                 for (matrix, triplets), count in zip(
@@ -521,6 +531,9 @@ class MonolithicLinearWorkspace:
                     sparse.bsr_set_from_triplets(matrix, *arrays, count=triplets.count)
             except RuntimeError:
                 status = MonolithicLinearStatus.BSR_BUILD_FAILURE
+                if deferred:
+                    # Entries that failed validation are reported as such, as when it was awaited.
+                    status = MonolithicLinearStatus(int(self._validation.numpy()[0]) or int(status))
         if status == MonolithicLinearStatus.SUCCESS:
             # Finite local terms can overflow during owner or duplicate reductions.
             for matrix in (self.k_global_scalar_bsr, self.ax_internal_bsr3):
@@ -542,6 +555,7 @@ class MonolithicLinearWorkspace:
                 1,
                 [
                     self._global.status,
+                    self._validation,
                     self.k_global_scalar_bsr.offsets,
                     self.ax_internal_bsr3.offsets,
                     self._assembly_result,
@@ -549,7 +563,8 @@ class MonolithicLinearWorkspace:
                 device=self.device,
             )
             result = self._assembly_result.numpy()
-            status = MonolithicLinearStatus(int(result[0]))
+            # A failed validation is the status, as when the builders waited for it.
+            status = MonolithicLinearStatus(int(result[3]) or int(result[0]))
             if status == MonolithicLinearStatus.SUCCESS:
                 nnz = (int(result[1]), int(result[2]))
         self._valid = status == MonolithicLinearStatus.SUCCESS

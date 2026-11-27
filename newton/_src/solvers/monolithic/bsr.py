@@ -95,11 +95,17 @@ def _pack_assembly_counts(
 
 @wp.kernel
 def _pack_assembly_result(
-    status: wp.array[int], global_offsets: wp.array[int], internal_offsets: wp.array[int], packet: wp.array[int]
+    status: wp.array[int],
+    validation: wp.array[int],
+    global_offsets: wp.array[int],
+    internal_offsets: wp.array[int],
+    packet: wp.array[int],
 ):
     packet[0] = status[0]
     packet[1] = global_offsets[global_offsets.shape[0] - 1]
     packet[2] = internal_offsets[internal_offsets.shape[0] - 1]
+    # The outcome of the triplet validation, where the builders did not wait for it.
+    packet[3] = validation[0]
 
 
 @wp.func

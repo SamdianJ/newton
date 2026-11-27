@@ -978,7 +978,10 @@ def test_reads_per_evaluation_and_trial(test, device):
     test.assertEqual(work, (2, 4, 2))
     builds = sites[("bsr_reduction.py", "_build")]
     test.assertEqual(builds, 0 if device.is_cuda else stats.matrix_assembly_count)
-    test.assertEqual(sum(sites.values()), 88 + builds, sorted(sites.items()))
+    # Finishing an assembly reads twice: the counts that size its launches, then the result. The
+    # builders do not wait for the triplet validation, whose outcome comes with the result.
+    test.assertEqual(sites[("linear.py", "finalize_assembly")], 2 * stats.matrix_assembly_count)
+    test.assertEqual(sum(sites.values()), 84 + builds, sorted(sites.items()))
 
 
 class TestSolverStepControl(unittest.TestCase):

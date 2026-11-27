@@ -11,7 +11,14 @@ import warp as wp
 from warp import sparse
 
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
-from newton.tests.test_monolithic_linear_assembly import _contact, _dense_bsr, _fixed_pattern, _owners, _workspace
+from newton.tests.test_monolithic_linear_assembly import (
+    _contact,
+    _dense_bsr,
+    _fixed_owners,
+    _fixed_pattern,
+    _owners,
+    _workspace,
+)
 from newton.tests.test_monolithic_linear_reduction import _reference
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -79,7 +86,7 @@ def test_prefix_views_and_parity(test, device):
         test.assertEqual(result.status, MonolithicLinearStatus.SUCCESS)
         test.assertEqual(calls, [199, 8])
         # Counts/statuses and final status/nnz cross each boundary together.
-        test.assertEqual(reads, [(6,), (1,), (3,)])
+        test.assertEqual(reads, [(6,), (1,), (4,)])
         test.assertEqual(result.global_nnz, int(ws.k_global_scalar_bsr.offsets.numpy()[-1]))
         test.assertEqual(result.internal_nnz, int(ws.ax_internal_bsr3.offsets.numpy()[-1]))
         for (matrix, _, _), oracle in zip(expected, oracles, strict=True):
@@ -200,6 +207,69 @@ def test_fixed_active_sort_span(test, device):
         np.testing.assert_allclose(_dense_bsr(ws.k_global_scalar_bsr), expected, atol=8e-7)
 
 
+def test_fixed_finalize_reads(test, device):
+    """Fixed storage finishes an assembly in two reads, and reports invalid entries as when it read three.
+
+    The fixed builders check every entry themselves and leave an empty matrix
+    on failure, so they do not wait for the triplet validation; its outcome is
+    read with the final packet.
+    """
+    ws = _workspace(device, global_capacity=64, internal_capacity=1)
+    ws._set_fixed_triplet_pattern(**_fixed_pattern())
+    ws._enable_fixed_bsr_storage()
+    original = wp.array.numpy
+    status = MonolithicLinearStatus
+    # name: (corruption of the raw fixed slots, status)
+    cases = {
+        "valid": (None, status.SUCCESS),
+        "global row": (lambda: ws._global.rows[3:4].fill_(11), status.TRIPLET_INDEX_OUT_OF_RANGE),
+        "global column": (lambda: ws._global.columns[5:6].fill_(-1), status.TRIPLET_INDEX_OUT_OF_RANGE),
+        "global value": (lambda: ws._global.values[2:3].fill_(float("nan")), status.NONFINITE_CONTRIBUTION),
+        "internal row": (lambda: ws._internal.rows[0:1].fill_(7), status.TRIPLET_INDEX_OUT_OF_RANGE),
+        "internal value": (
+            lambda: ws._internal.values[0:1].fill_(wp.mat33(float("inf"))),
+            status.NONFINITE_CONTRIBUTION,
+        ),
+        "again valid": (None, status.SUCCESS),
+    }
+    for sequence, (name, (corrupt, expected)) in enumerate(cases.items(), 1):
+        generation = MonolithicLinearGeneration(1, 0, 1, sequence)
+        assembly = ws.begin_assembly(generation)
+        wp.launch(
+            _fixed_owners,
+            1,
+            [assembly.aq_actor_dense, ws._internal.values, ws._global.values],
+            device=device,
+        )
+        if corrupt is not None:
+            corrupt()
+        reads = []
+
+        def read(array, *args, reads=reads, **kwargs):
+            reads.append(array)
+            return original(array, *args, **kwargs)
+
+        with patch.object(wp.array, "numpy", new=read):
+            result = ws.finalize_assembly(generation=generation)
+        with test.subTest(case=name):
+            test.assertIs(result.status, expected)
+            test.assertEqual(ws._valid, expected == status.SUCCESS)
+            # The counts that size the launches, then the result; the validation outcome is not read alone.
+            packets = [array for array in reads if array is ws._assembly_counts or array is ws._assembly_result]
+            test.assertEqual([array.shape for array in packets], [(6,), (4,)])
+            test.assertFalse(any(array is ws._global.status or array is ws._validation for array in reads))
+            # Nothing else is read on CUDA; the CPU builder of the particle blocks reads its own status once.
+            test.assertEqual(len(reads), 2 if device.is_cuda else 3)
+            if expected == status.SUCCESS:
+                test.assertEqual((result.global_nnz, result.internal_nnz), (4, 1))
+                np.testing.assert_array_equal(np.diag(_dense_bsr(ws.k_global_scalar_bsr))[[0, 2, 3, 4]], [2, 4, 4, 4])
+            else:
+                test.assertEqual((result.global_nnz, result.internal_nnz), (0, 0))
+                if not name.startswith("internal"):
+                    # A failed fixed build leaves an empty matrix behind the failed status.
+                    np.testing.assert_array_equal(ws.k_global_scalar_bsr.offsets.numpy(), 0)
+
+
 class TestMonolithicBsrPrefix(unittest.TestCase):
     pass
 
@@ -207,6 +277,7 @@ class TestMonolithicBsrPrefix(unittest.TestCase):
 for device in get_test_devices():
     for function in (
         test_fixed_active_sort_span,
+        test_fixed_finalize_reads,
         test_prefix_views_and_parity,
         test_empty_and_full_prefix,
         test_count_guards_before_builder,
