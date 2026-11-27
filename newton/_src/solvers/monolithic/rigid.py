@@ -26,6 +26,7 @@ def _freeze_forces(
     mass: wp.array[Any],
     force: wp.array[Any],
     torque: wp.array[Any],
+    rigid_world: wp.array[int],
     has_torque: wp.array[int],
 ):
     i = wp.tid()
@@ -36,7 +37,7 @@ def _freeze_forces(
         f[axis] += mass[i] * type(mass[0])(gravity[worlds[body]][axis])
         t[axis] = type(mass[0])(body_force[body][axis + 3]) + type(mass[0])(joint_force[dof + axis + 3])
         if t[axis] != type(mass[0])(0):
-            wp.atomic_max(has_torque, 0, 1)
+            wp.atomic_max(has_torque, rigid_world[i], 1)
     force[i] = f
     torque[i] = t
 
@@ -218,6 +219,17 @@ RIGID_STATE_MESSAGES = (
 """Failures of the rigid state validation, in the order they are checked and reported."""
 
 
+@wp.func
+def _close(value: Any, expected: Any, tolerance: Any):
+    """``numpy.isclose(value, expected, rtol=tolerance, atol=tolerance)``.
+
+    A NaN is close to nothing and an infinite ``expected`` only to itself.
+    """
+    if wp.isfinite(expected):
+        return wp.abs(value - expected) <= tolerance + tolerance * wp.abs(expected)
+    return value == expected
+
+
 @wp.kernel
 def _validate_state(
     rotation: wp.array[Any],
@@ -298,11 +310,10 @@ def _validate_state(
         expected_q = mirror_q[i, a]
         if a >= 3:
             expected_q = sign * expected_q
-        if not (wp.abs(joint_q[qs[i] + a] - expected_q) <= tolerance + tolerance * wp.abs(expected_q)):
+        if not _close(joint_q[qs[i] + a], expected_q, tolerance):
             wp.atomic_max(flags, w, 3, 1)
     for a in range(6):
-        expected_v = mirror_v[i, a]
-        if not (wp.abs(joint_qd[vs[i] + a] - expected_v) <= tolerance + tolerance * wp.abs(expected_v)):
+        if not _close(joint_qd[vs[i] + a], mirror_v[i, a], tolerance):
             wp.atomic_max(flags, w, 3, 1)
 
 
@@ -382,14 +393,27 @@ class RigidObjective:
         self.mirror_q = wp.zeros((self.count, 7), dtype=dtype, device=self.device)
         self.mirror_v = wp.zeros((self.count, 6), dtype=dtype, device=self.device)
         self.poses = wp.zeros(self.count, dtype=self.transform, device=self.device)
-        # World of every rigid body and the outcome of the state validation per world and check.
-        # One world owns every body until worlds are admitted.
-        self.world = wp.zeros(self.count, dtype=int, device=self.device)
-        self.state_flags = wp.zeros((1, len(RIGID_STATE_MESSAGES)), dtype=int, device=self.device)
         self._maps = {name: getattr(self, name) for name in ("rows", "qs", "vs", "bodies")}
         self._map_values = {name: value.numpy().copy() for name, value in self._maps.items()}
         self.has_torque = False
-        self._torque_flag = wp.zeros(1, dtype=int, device=self.device)
+        self.bind_worlds()
+
+    def bind_worlds(self, partition=None):
+        """Take the world of every rigid body from the state's partition.
+
+        The owner of the states binds its partition. Rigid bodies used without
+        states stand alone in one world.
+        """
+        if partition is None:
+            self.world_count = 1
+            self.world = wp.zeros(self.count, dtype=int, device=self.device)
+        else:
+            if partition.sizes.get("rigid") != self.count:
+                raise ValueError(f"World partition does not hold the {self.count} rigid bodies")
+            self.world_count, self.world = partition.count, partition.world("rigid")
+        # Per world: the outcome of every check of the state validation, and whether a body carries a torque.
+        self.state_flags = wp.zeros((self.world_count, len(RIGID_STATE_MESSAGES)), dtype=int, device=self.device)
+        self._torque_flag = wp.zeros(self.world_count, dtype=int, device=self.device)
 
     def validate_identity(self):
         for name, source in self._maps.items():
@@ -576,6 +600,7 @@ class RigidObjective:
                 self.mass,
                 self.force,
                 self.torque,
+                self.world,
                 self._torque_flag,
             ],
             device=self.device,
@@ -593,7 +618,7 @@ class RigidObjective:
         if torque is None:
             self.freeze_forces(state, control)
             torque = self._torque_flag.numpy()
-        self.has_torque = bool(torque[0])
+        self.has_torque = bool(torque.any())
         history = state._monolithic_coupled
         wp.copy(self.tn, history.rigid_com)
         wp.copy(self.quat_n, history.rigid_rotation)

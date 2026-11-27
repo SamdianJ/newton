@@ -611,18 +611,15 @@ class _TreeKinematics:
         self.mass = array(v["body_mass"].astype(self.numpy_dtype), self.dtype)
         self.second = array(second, self.matrix)
         # The physical inertia check: every tree's joint-space inertia is factored on the device and
-        # a failure is flagged in the tree's world. One world owns every tree until worlds are admitted.
+        # a failure is flagged in the tree's world.
         self.body_inertia = array(inertia, self.matrix)
         self.inertia_armature = array(v["joint_armature"].astype(self.numpy_dtype), self.dtype)
         self.inertia_tree_bodies = array(tree_bodies, int)
         self.inertia_tree_dofs = array(tree_dofs, int)
-        self.tree_world = wp.zeros(self.tree_count, dtype=int, device=self.device)
-        self.link_world = wp.zeros(self.bodies, dtype=int, device=self.device)
-        self.dof_world = wp.zeros(self.count, dtype=int, device=self.device)
         self.inertia_matrix = wp.zeros(
             (self.tree_count, self.max_dofs, self.max_dofs), dtype=self.dtype, device=self.device
         )
-        self.inertia_flags = wp.zeros(1, dtype=int, device=self.device)
+        self.bind_worlds()
         self.poses = wp.zeros(self.bodies, dtype=self.transform, device=self.device)
         self.rotations = wp.zeros(self.bodies, dtype=self.matrix, device=self.device)
         self.com = wp.zeros(self.bodies, dtype=self.vector, device=self.device)
@@ -764,6 +761,28 @@ class _TreeKinematics:
             matrices.append(effective_inertia)
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
         return matrices
+
+    def bind_worlds(self, partition=None):
+        """Take the world of every tree, link and tree DOF from the state's partition.
+
+        The owner of the states binds its partition. Kinematics used without
+        states stand alone in one world.
+        """
+        if partition is None:
+            self.world_count = 1
+            self.tree_world = wp.zeros(self.tree_count, dtype=int, device=self.device)
+            self.link_world = wp.zeros(self.bodies, dtype=int, device=self.device)
+            self.dof_world = wp.zeros(self.count, dtype=int, device=self.device)
+        else:
+            for element_class, size in (("tree", self.tree_count), ("link", self.bodies), ("tree_dof", self.count)):
+                if partition.sizes.get(element_class) != size:
+                    raise ValueError(f"World partition does not hold the {size} {element_class} elements of the trees")
+            self.world_count = partition.count
+            self.tree_world = partition.world("tree")
+            self.link_world = partition.world("link")
+            self.dof_world = partition.world("tree_dof")
+        # One flag per world: a tree of the world has no positive definite inertia.
+        self.inertia_flags = wp.zeros(self.world_count, dtype=int, device=self.device)
 
     def check_inertia(self):
         """Factor every tree's joint-space inertia at the evaluated FK; flag failures in ``inertia_flags``."""

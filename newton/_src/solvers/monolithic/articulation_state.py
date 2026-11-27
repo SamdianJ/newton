@@ -12,7 +12,7 @@ from ...sim import JointType, Model
 from . import state_checks
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
-from .world_fields import STANDARD
+from .world_fields import STANDARD, WorldPartition
 
 
 @wp.func
@@ -195,9 +195,7 @@ class ArticulationState:
         self.model, self.device = kinematics.model, kinematics.device
         j, b = kinematics.joints, kinematics.bodies
         self._validation_status = None
-        self._flag_packet = None
-        # One flag per world for the initial-rate check of ``reset``.
-        self._rate_flags = wp.zeros(1, dtype=int, device=self.device)
+        self._flag_packet = state_checks.FlagPacket(self.device)
         self._validation_digest = wp.array(
             np.frombuffer(kinematics.digest, dtype=np.uint8), dtype=wp.uint8, device=self.device
         )
@@ -232,6 +230,27 @@ class ArticulationState:
             "valid": "world",
             "config_digest": "batch",
         }
+        # The world of every element, by class. One world until batches are admitted: every element
+        # is in world 0. A subclass declares the classes of its own fields.
+        self.worlds = WorldPartition(1, device=self.device)
+        for element_class, size in (
+            ("particle", self.model.particle_count),
+            ("body", self.model.body_count),
+            ("joint_coord", self.model.joint_coord_count),
+            ("joint_dof", self.model.joint_dof_count),
+            ("tree_joint", j),
+            ("tree_dof", kinematics.count),
+            ("link", b),
+            ("tree", kinematics.tree_count),
+        ):
+            self.worlds.declare(element_class, size)
+        self._bind_worlds()
+
+    def _bind_worlds(self):
+        """Give the checks the partition's worlds and one row of flags per world."""
+        self.kinematics.bind_worlds(self.worlds)
+        # One flag per world for the initial-rate check of ``reset``.
+        self._rate_flags = wp.zeros(self.worlds.count, dtype=int, device=self.device)
 
     def create(self, *, dt, source=None):
         """Initialize from coordinates/rates, never silently inherit old history."""
@@ -315,24 +334,47 @@ class ArticulationState:
         self.validate(scratch)
         state.assign(scratch)
 
-    def validate(self, state, *, bound=True):
+    def validate(self, state, *, bound=True, extra=()):
         """Reject incomplete, incompatible, nonfinite or externally edited states.
 
         The structure of the state is checked on the host. Its values are checked
         on the device, and one read brings the outcome of every check; the first
         failure, in the order the checks are made, is raised.
+
+        ``extra`` holds ``(int32 array, handler)`` pairs: the arrays are read
+        with the flags and, once every check has passed, each handler receives
+        its array's values.
         """
-        history, checks = self._check(state, bound=bound)
-        self._report(checks)
+        packet = self._flag_packet
+        packet.begin()
+        report = self.stage(state, packet, bound=bound)
+        group = packet.stage([array for array, _ in extra])
+        values = packet.read()
+        history = report(values)
+        for (_, handler), value in zip(extra, values[group], strict=True):
+            handler(value)
         return history
 
-    def _report(self, checks):
-        """Read the flags of ``checks`` with one read and raise the first failure in their order."""
-        if self._flag_packet is None:
-            self._flag_packet = state_checks.FlagPacket(self.device)
-        values = self._flag_packet.read([flags for flags, _ in checks])
-        for (_, report), value in zip(checks, values, strict=True):
-            report(value)
+    def stage(self, state, packet, *, bound=True):
+        """Launch the checks of ``state`` and stage their flags in ``packet``.
+
+        Returns the function that, given the values :meth:`FlagPacket.read`
+        returned, raises the first failure and otherwise returns the history.
+        The caller may stage other checks in the same packet before reading it.
+        """
+        history, checks = self._check(state, bound=bound)
+        group = packet.stage([flags for flags, _ in checks])
+
+        def report(values):
+            for (_, raise_failure), value in zip(checks, values[group], strict=True):
+                raise_failure(value)
+            self._check_host(state, history, bound=bound)
+            return history
+
+        return report
+
+    def _check_host(self, state, history, *, bound):
+        """Checks made on the host after every device check has passed."""
 
     def _check(self, state, *, bound):
         """Check the structure on the host and launch the value checks.
@@ -371,24 +413,41 @@ class ArticulationState:
             ):
                 raise ValueError(f"Invalid articulation state array: {name}")
         size = len(fields)
-        if self._validation_status is None or self._validation_status.size != size + 3:
-            self._validation_status = wp.zeros(size + 3, dtype=int, device=self.device)
+        worlds = self.worlds
+        if self._validation_status is None or self._validation_status.shape != (worlds.count, size + 3):
+            self._validation_status = wp.zeros((worlds.count, size + 3), dtype=int, device=self.device)
         status = self._validation_status
-        checks = [
-            (index, state_checks.scalar_view(array))
-            for index, (array, _, _) in enumerate(fields.values())
-            if getattr(array.dtype, "_wp_scalar_type_", array.dtype) in (wp.float32, wp.float64)
-        ]
+        # (slot, scalar values, values per element, world of every element); a field of the whole
+        # batch has no world map.
+        checks = []
+        for index, (name, (array, _, _)) in enumerate(fields.items()):
+            if getattr(array.dtype, "_wp_scalar_type_", array.dtype) not in (wp.float32, wp.float64):
+                continue
+            values = state_checks.scalar_view(array)
+            element_class = self.classes.get(name) or STANDARD[name]
+            if element_class == "batch" or not values.size:
+                checks.append((index, values, 0, None))
+            else:
+                checks.append((index, values, values.size // worlds.sizes[element_class], worlds.world(element_class)))
 
         def validate_device():
             status.zero_()
-            for index, values in checks:
-                if values.size:
-                    wp.launch(state_checks.finite, values.size, [values, status, index], device=self.device)
+            for index, values, width, world in checks:
+                if not values.size:
+                    continue
+                if world is None:
+                    wp.launch(state_checks.finite_in_batch, values.size, [values, status, index], device=self.device)
+                else:
+                    wp.launch(
+                        state_checks.finite_in_world,
+                        values.size,
+                        [values, width, world, status, index],
+                        device=self.device,
+                    )
             if bound:
                 wp.launch(
                     state_checks.history_check,
-                    max(32, state.joint_q.size, state.joint_qd.size),
+                    max(32, worlds.count, state.joint_q.size, state.joint_qd.size),
                     [
                         history.schema_version,
                         history.valid,
@@ -400,6 +459,8 @@ class ArticulationState:
                         state.joint_qd,
                         history.bound_q,
                         history.bound_qd,
+                        worlds.world("joint_coord"),
+                        worlds.world("joint_dof"),
                         status,
                         size,
                     ],
@@ -409,11 +470,19 @@ class ArticulationState:
         if self._graphs is None:
             validate_device()
         else:
-            buffers = [status, self._validation_digest, *(item[0] for item in fields.values()), *(v for _, v in checks)]
+            buffers = [
+                status,
+                self._validation_digest,
+                *(item[0] for item in fields.values()),
+                *(check[1] for check in checks),
+                *worlds.buffers(),
+            ]
             self._graphs.run("state_validate", (bound, self.version), buffers, validate_device)
         names = tuple(fields)
 
-        def report(result):
+        def report(flags):
+            # A failure in any world fails the state; the worlds stay apart in the flags.
+            result = flags.any(axis=0)
             for index, name in enumerate(names):
                 if result[index]:
                     raise ValueError(f"Nonfinite articulation state: {name}")

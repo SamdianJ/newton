@@ -24,28 +24,36 @@ def freeze_step_forces(
     target_qd: wp.array[float],
     force: wp.array[Any],
     joint_force: wp.array[Any],
-    status: wp.array[int],
+    dof_world: wp.array[int],
+    target_world: wp.array[int],
+    body_world: wp.array[int],
+    status: wp.array2d[int],
 ):
+    """Freeze the step's joint and body forces; flag an invalid input in the world of its element.
+
+    Status columns: nonfinite ``joint_f``, ``joint_target_q``, ``joint_target_qd``; nonfinite
+    gravity or body force, or a body torque. ``gravity`` holds one element per world.
+    """
     i = wp.tid()
     if i < joint_f.shape[0]:
         if not wp.isfinite(joint_f[i]):
-            wp.atomic_max(status, 0, 1)
+            wp.atomic_max(status, dof_world[i], 0, 1)
     if i < target_q.shape[0]:
         if not wp.isfinite(target_q[i]):
-            wp.atomic_max(status, 1, 1)
+            wp.atomic_max(status, target_world[i], 1, 1)
     if i < target_qd.shape[0]:
         if not wp.isfinite(target_qd[i]):
-            wp.atomic_max(status, 2, 1)
+            wp.atomic_max(status, dof_world[i], 2, 1)
     if i < dofs.shape[0]:
         joint_force[i] = type(joint_force[0])(joint_f[dofs[i]])
     if i < gravity.shape[0]:
         if not wp.isfinite(gravity[i]):
-            wp.atomic_max(status, 3, 1)
+            wp.atomic_max(status, wp.min(i, status.shape[0] - 1), 3, 1)
     if i < bodies.shape[0]:
         body = bodies[i]
         f = body_f[body]
         if not wp.isfinite(f) or f[3] != 0.0 or f[4] != 0.0 or f[5] != 0.0:
-            wp.atomic_max(status, 3, 1)
+            wp.atomic_max(status, body_world[body], 3, 1)
         g = gravity[worlds[body]]
         external = type(force[0])(type(mass[0])(f[0]), type(mass[0])(f[1]), type(mass[0])(f[2]))
         acceleration = type(force[0])(type(mass[0])(g[0]), type(mass[0])(g[1]), type(mass[0])(g[2]))

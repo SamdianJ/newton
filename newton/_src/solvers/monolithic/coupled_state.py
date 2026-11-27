@@ -10,7 +10,6 @@ from ...sim import Model
 from . import state_checks
 from .articulation_state import ArticulationState
 from .material_inputs import _cable_geometry, _rounding_tilt, _shell_geometry
-from .world_fields import WorldPartition
 
 
 class CoupledState(ArticulationState):
@@ -134,22 +133,19 @@ class CoupledState(ArticulationState):
         undeclared = sorted(set(self.schema) - set(self.classes))
         if undeclared:
             raise ValueError(f"State fields without an element class: {undeclared}")
-        # One world until batches are admitted: every element is in world 0.
-        self.worlds = WorldPartition(1, device=self.device)
+        # The classes of this state's own fields, added to the partition of the articulation state.
         for element_class, size in (
-            ("particle", n),
-            ("body", b),
-            ("joint_coord", self.model.joint_coord_count),
-            ("joint_dof", q),
-            ("tree_joint", kinematics.joints),
-            ("tree_dof", kinematics.count),
-            ("link", kinematics.bodies),
             ("rigid", count),
             ("floating_root", 0 if floating is None else floating.count),
             ("cable_theta", edges),
             ("cable_twist", twists),
         ):
             self.worlds.declare(element_class, size)
+        # The checks of the native actors flag failures in the partition's worlds.
+        if rigid is not None:
+            rigid.bind_worlds(self.worlds)
+        if floating is not None:
+            floating.bind_worlds(self.worlds)
         for name, (shape, _) in self.schema.items():
             element_class = self.classes[name]
             if element_class != "batch" and shape[0] != self.worlds.sizes[element_class]:
@@ -161,7 +157,7 @@ class CoupledState(ArticulationState):
             name: wp.array(value, dtype=self.schema[name][1], device=self.device)
             for name, value in self.layout_metadata.items()
         }
-        self._layout_status = wp.zeros(len(self.layout_metadata), dtype=int, device=self.device)
+        self._layout_status = wp.zeros((self.worlds.count, len(self.layout_metadata)), dtype=int, device=self.device)
         self.fixed = self.model.particle_inv_mass.numpy() == 0
         if materials is not None:
             for obj in (*materials.cloth, *materials.cable):
@@ -174,7 +170,7 @@ class CoupledState(ArticulationState):
         self.fixed_positions = self.model.particle_q.numpy().astype(kinematics.numpy_dtype)[self.fixed].copy()
         self._fixed_ids = wp.array(np.flatnonzero(self.fixed), dtype=int, device=self.device)
         self._fixed_positions = wp.array(self.fixed_positions, dtype=self.vector, device=self.device)
-        self._particle_status = wp.zeros(4, dtype=int, device=self.device)
+        self._particle_status = wp.zeros((self.worlds.count, 4), dtype=int, device=self.device)
 
     def create(self, *, dt, source=None):
         if source is not None:
@@ -243,22 +239,10 @@ class CoupledState(ArticulationState):
         n = self.model.particle_count
         return {"particle_q": ((n,), self.vector), "particle_qd": ((n,), self.vector), "particle_f": ((n,), wp.vec3)}
 
-    def validate(self, state, *, bound=True, extra=()):
-        """Reject a coupled state that is incomplete, incompatible, nonfinite or externally edited.
-
-        Every check of values runs on the device and one read brings all their
-        outcomes; the first failure, in the order of the checks, is raised. The
-        material history is then checked on the host.
-
-        ``extra`` holds ``(int32 array, handler)`` pairs: the arrays are read
-        with the flags and, once every check has passed, each handler receives
-        its array's values.
-        """
-        history, checks = self._check(state, bound=bound)
-        self._report([*checks, *extra])
+    def _check_host(self, state, history, *, bound):
+        # The material history is checked on the host, after the device checks.
         if self.materials is not None:
             self._validate_material_history(state, history, bound=bound)
-        return history
 
     def _check(self, state, *, bound):
         for name in self._particle_schema():
@@ -278,14 +262,15 @@ class CoupledState(ArticulationState):
             history.force_valid,
             history.force_generation,
             self._particle_status,
+            self.worlds.world("particle"),
         ]
 
         def validate_device():
             self._particle_status.zero_()
             wp.launch(
                 state_checks.particle_check,
-                max(1, self.model.particle_count),
-                [*buffers[:7], bits, *buffers[7:9], bound, self._particle_status],
+                max(self.worlds.count, self.model.particle_count),
+                [*buffers[:7], bits, *buffers[7:9], bound, buffers[10], self._particle_status],
                 device=self.device,
             )
 
@@ -294,7 +279,8 @@ class CoupledState(ArticulationState):
         else:
             self._graphs.run("particle_state_validate", (bound, bits), buffers, validate_device)
 
-        def report_particles(result):
+        def report_particles(flags):
+            result = flags.any(axis=0)
             for index, message in enumerate(
                 (
                     "Fixed particles must retain their position and zero velocity",
@@ -318,15 +304,15 @@ class CoupledState(ArticulationState):
             for index, (name, expected) in enumerate(self._layout_expected.items()):
                 if name in self.schema:
                     wp.launch(
-                        state_checks.equal,
+                        state_checks.equal_in_batch,
                         expected.size,
                         [getattr(history, name), expected, self._layout_status, index],
                         device=self.device,
                     )
             names = tuple(self.layout_metadata)
 
-            def report_layout(result):
-                for index, failed in enumerate(result):
+            def report_layout(flags):
+                for index, failed in enumerate(flags.any(axis=0)):
                     if failed:
                         raise ValueError(f"Incompatible actor layout: {names[index]}")
 

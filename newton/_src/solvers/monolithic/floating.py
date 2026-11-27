@@ -25,7 +25,7 @@ from ...sim import JointTargetMode
 from .articulation import _rotation_step
 from .convergence import abs3
 from .numeric_parameters import scalar_value
-from .rigid import _initialize, _mirrors
+from .rigid import _close, _initialize, _mirrors
 from .rigid_pose import _derive_steps, _pose_coordinates, _pose_difference, _predict_pose, _trial
 
 
@@ -339,7 +339,7 @@ def _validate_roots(
         expected = mirror_q[i, a]
         if a >= 3:
             expected = sign * expected
-        if not (wp.abs(joint_q[qs[i] + a] - expected) <= tolerance + tolerance * wp.abs(expected)):
+        if not _close(joint_q[qs[i] + a], expected, tolerance):
             wp.atomic_max(flags, w, 2, 1)
 
 
@@ -411,14 +411,7 @@ class FloatingRoots:
         self.mirror_q = wp.zeros((self.count, 7), dtype=self.dtype, device=self.device)
         self.mirror_v = wp.zeros((self.count, 6), dtype=self.dtype, device=self.device)
         self.poses = wp.zeros(self.count, dtype=self.transform, device=self.device)
-        # World of every floating root and the outcome of the state validation per world and check.
-        # One world owns every root until worlds are admitted.
-        self.world = wp.zeros(self.count, dtype=int, device=self.device)
-        self.state_flags = wp.zeros((1, len(ROOT_STATE_MESSAGES)), dtype=int, device=self.device)
-        # Per world: [invalid coordinates, nonunit quaternion] of ``initialize`` and
-        # [invalid controls, a root torque] of the step-start snapshot.
-        self.coordinate_flags = wp.zeros((1, 2), dtype=int, device=self.device)
-        self.control_flags = wp.zeros((1, 2), dtype=int, device=self.device)
+        self.bind_worlds()
         self.params = array(self._drive_parameters(model, implicit_pd), self.dtype)
         # Local tree rows and flat tangent entries of each root's 6 x 6 block.
         local = k.root_rows.numpy().reshape(-1, 6)
@@ -448,6 +441,27 @@ class FloatingRoots:
         self.saturation = wp.zeros(self.count, dtype=int, device=self.device)
         self.status = wp.zeros(self.count, dtype=int, device=self.device)
         self.has_torque = False
+
+    def bind_worlds(self, partition=None):
+        """Take the world of every floating root from the state's partition.
+
+        The owner of the states binds its partition. Roots used without states
+        stand alone in one world.
+        """
+        if partition is None:
+            self.world_count = 1
+            self.world = wp.zeros(self.count, dtype=int, device=self.device)
+        else:
+            if partition.sizes.get("floating_root") != self.count:
+                raise ValueError(f"World partition does not hold the {self.count} floating roots")
+            self.world_count, self.world = partition.count, partition.world("floating_root")
+        worlds = self.world_count
+        # Per world: the outcome of every check of the state validation;
+        # [invalid coordinates, nonunit quaternion] of ``initialize``;
+        # [invalid controls, a root torque] of the step-start snapshot.
+        self.state_flags = wp.zeros((worlds, len(ROOT_STATE_MESSAGES)), dtype=int, device=self.device)
+        self.coordinate_flags = wp.zeros((worlds, 2), dtype=int, device=self.device)
+        self.control_flags = wp.zeros((worlds, 2), dtype=int, device=self.device)
 
     def _root_name(self, f):
         joint = int(self.joint_indices[f])

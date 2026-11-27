@@ -5,6 +5,7 @@
 
 import itertools
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -12,12 +13,19 @@ import warp as wp
 
 from newton._src.solvers.monolithic import articulation, state_checks
 from newton._src.solvers.monolithic.floating import ROOT_STATE_MESSAGES
-from newton._src.solvers.monolithic.rigid import RIGID_STATE_MESSAGES
+from newton._src.solvers.monolithic.rigid import RIGID_STATE_MESSAGES, _close
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.test_monolithic_rigid_dynamics import apply_wrench, rigid_scene, rigid_solver
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, scene, snapshot, solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
+
+
+@wp.kernel
+def _close_values(values: wp.array[Any], expected: wp.array[Any], tolerance: Any, close: wp.array[int]):
+    i = wp.tid()
+    if _close(values[i], expected[i], tolerance):
+        close[i] = 1
 
 
 def test_device_validation(test, device):
@@ -424,6 +432,7 @@ def test_rigid_state_validation(test, device):
             "rotation": history.rigid_rotation,
             "bound_rotation": history.rigid_bound_rotation,
             "com": history.rigid_com,
+            "bound_com": history.rigid_bound_com,
             "vsym": history.rigid_vsym,
             "omega": history.rigid_omega,
             "last_dt": history.last_dt,
@@ -473,6 +482,11 @@ def test_rigid_state_validation(test, device):
             "mirror quaternion sign": (flipped_joint_quaternion(), None),
             "mirror rate": (changed("joint_qd", v0 + 4, delta=1e-2), mirror),
             "nonfinite mirror": (changed("joint_q", q0, nan), mirror),
+            # An infinite native position equals its bound copy; its mirror is nonfinite and nothing mirrors it.
+            "infinite center of mass": (
+                {name: changed("com", (body, 2), float("inf"))["com"] for name in ("com", "bound_com")},
+                mirror,
+            ),
             # Two failures at once: the first check in order is reported.
             "quaternion and mirror": (
                 {**scaled_rotation(1 + 4 * tolerance), **changed("joint_qd", v0, delta=1.0)},
@@ -495,6 +509,19 @@ def test_rigid_state_validation(test, device):
             for key in overwrite:
                 arrays[key].assign(saved[key])
         rigid.validate(state)
+        # The mirror check through the coupled validation the step calls: the FREE coordinate and its
+        # bound copy move together, so the checks before it pass.
+        bound_q = history.bound_q.numpy().copy()
+        moved_q, moved_bound = saved["joint_q"].copy(), bound_q.copy()
+        moved_q[q0 + 1] += 1e-3
+        moved_bound[q0 + 1] = moved_q[q0 + 1]
+        state.joint_q.assign(moved_q)
+        history.bound_q.assign(moved_bound)
+        with test.subTest(precision=precision, case="mirror, coupled validation"):
+            test.assertEqual(_message(run._states.validate, state), mirror)
+        state.joint_q.assign(saved["joint_q"])
+        history.bound_q.assign(bound_q)
+        run._states.validate(state)
         # The predictor's sign: whatever the host concludes for the other sign, the device concludes.
         arrays["force_valid"].assign(1 - saved["force_valid"])
         with test.subTest(precision=precision, case="predictor sign"):
@@ -546,6 +573,7 @@ def test_floating_root_validation(test, device):
             "rotation": history.floating_rotation,
             "bound_rotation": history.floating_bound_rotation,
             "com": history.floating_com,
+            "bound_com": history.floating_bound_com,
             "joint_q": state.joint_q,
         }
         saved = {name: array.numpy().copy() for name, array in arrays.items()}
@@ -584,6 +612,11 @@ def test_floating_root_validation(test, device):
             "mirror quaternion": (changed("joint_q", q0 + 4, delta=1e-2), mirror),
             "mirror quaternion sign": (flipped_joint_quaternion(), None),
             "nonfinite mirror": (changed("joint_q", q0, nan), mirror),
+            # An infinite native position equals its bound copy; its mirror is nonfinite and nothing mirrors it.
+            "infinite center of mass": (
+                {name: changed("com", (root, 2), float("inf"))["com"] for name in ("com", "bound_com")},
+                mirror,
+            ),
             "quaternion and mirror": (
                 {**scaled_rotation(1 + 4 * tolerance), **changed("joint_q", q0, delta=1.0)},
                 unit,
@@ -599,6 +632,19 @@ def test_floating_root_validation(test, device):
             for key in overwrite:
                 arrays[key].assign(saved[key])
         roots.validate(state)
+        # The mirror check through the coupled validation the step calls: the root's coordinate and its
+        # bound copy move together, so the checks before it pass.
+        bound_q = history.bound_q.numpy().copy()
+        moved_q, moved_bound = saved["joint_q"].copy(), bound_q.copy()
+        moved_q[q0 + 1] += 1e-3
+        moved_bound[q0 + 1] = moved_q[q0 + 1]
+        state.joint_q.assign(moved_q)
+        history.bound_q.assign(moved_bound)
+        with test.subTest(precision=precision, case="mirror, coupled validation"):
+            test.assertEqual(_message(run._states.validate, state), mirror)
+        state.joint_q.assign(saved["joint_q"])
+        history.bound_q.assign(bound_q)
+        run._states.validate(state)
         # A failure is flagged in the world of the failing root, and only there.
         flags, world = roots.state_flags, roots.world
         roots.state_flags = wp.zeros((3, len(ROOT_STATE_MESSAGES)), dtype=int, device=device)
@@ -674,19 +720,65 @@ def test_state_validation_reads_once(test, device):
                 array.assign(old)
                 states.validate(state)
             # Two checks fail at once: the earlier one in the order of the checks is reported.
+            k = run._kinematics
+            layout = "Incompatible actor layout: layout_version"
+            hinge = np.full(state.joint_q.shape, np.nan)
+            pairs = {
+                # A nonfinite hinge coordinate also leaves a nonfinite inertia; the coordinate is named.
+                "finite before inertia": ([(state.joint_q, hinge)], "Nonfinite articulation state: joint_q"),
+                "layout alone": ([(history.layout_version, 99)], layout),
+            }
+            if model.particle_count:
+                pairs["history before particles"] = (
+                    [(history.bound_q, 0.25), (history.bound_x, 7.0)],
+                    "Coordinates/rates changed; explicitly reset articulation history",
+                )
+                pairs["particles before layout"] = (
+                    [(history.bound_x, 7.0), (history.layout_version, 99)],
+                    "Particle coordinates/rates changed; explicitly reset coupled history",
+                )
             if floating:
-                olds = [(a, a.numpy().copy()) for a in (history.floating_bound_com, history.rigid_bound_com)]
-                for array, _ in olds:
-                    array.fill_(array.dtype(3.0))
-                with test.subTest(precision=precision, kind=kind, failed="rigid before floating"):
-                    test.assertEqual(_message(states.validate, state), "Rigid pose changed; explicitly reset history")
+                pairs["rigid before floating"] = (
+                    [(history.floating_bound_com, 3.0), (history.rigid_bound_com, 3.0)],
+                    "Rigid pose changed; explicitly reset history",
+                )
+                pairs["floating before layout"] = (
+                    [(history.floating_bound_com, 3.0), (history.layout_version, 99)],
+                    "Floating root pose changed; explicitly reset history",
+                )
+            for name, (edits, message) in pairs.items():
+                olds = [(array, array.numpy().copy()) for array, _ in edits]
+                for array, value in edits:
+                    if isinstance(value, np.ndarray):
+                        array.assign(value.astype(array.numpy().dtype))
+                    else:
+                        array.fill_(array.dtype(value))
+                with test.subTest(precision=precision, kind=kind, failed=name):
+                    test.assertEqual(_message(states.validate, state), message)
+                    if name == "finite before inertia":
+                        test.assertTrue(k.inertia_flags.numpy().any())
                 for array, old in olds:
                     array.assign(old)
                 states.validate(state)
+            # The inertia comes before the checks of the coupled state: a link without inertia and
+            # particles (or a rigid pose) that changed.
+            olds = [(a, a.numpy().copy()) for a in (k.mass, k.body_inertia, k.inertia_armature)]
+            later = history.bound_x if model.particle_count else history.rigid_bound_com
+            olds.append((later, later.numpy().copy()))
+            for array, old in olds[:3]:
+                values = old.copy()
+                values[-1] = 0
+                array.assign(values)
+            later.fill_(later.dtype(7.0))
+            with test.subTest(precision=precision, kind=kind, failed="inertia before the coupled checks"):
+                test.assertEqual(_message(states.validate, state), INERTIA_MESSAGE)
+            for array, old in olds:
+                array.assign(old)
+            states.validate(state)
 
 
 def test_flag_packet(test, device):
-    """A flag packet returns every array's values in its shape from one read, and rejects other arrays."""
+    """A flag packet returns every staged array's values in its shape from one read, and rejects other arrays."""
     packet = state_checks.FlagPacket(wp.get_device(device))
     arrays = [
         wp.array(np.array([1, 0, 3], dtype=np.int32), device=device),
@@ -707,12 +799,33 @@ def test_flag_packet(test, device):
         for value, array in zip(values, arrays, strict=True):
             np.testing.assert_array_equal(value, numpy(array))
     test.assertEqual(len(reads), 2)
-    # The packet of one combination of checks is allocated once.
-    test.assertEqual(len(packet._packets), 1)
+    # The values are copies: a later read does not change them.
+    first = packet.read(arrays)[0]
     arrays[0].fill_(5)
     np.testing.assert_array_equal(packet.read(arrays)[0], 5)
-    test.assertEqual([value.shape for value in packet.read(arrays[:1])], [(3,)])
-    test.assertEqual(len(packet._packets), 2)
+    np.testing.assert_array_equal(first, [1, 0, 3])
+    # Groups are staged one after another, each copied when it is staged: the array may be written
+    # again before the read. One read brings every group.
+    flags = wp.zeros((2, 3), dtype=int, device=device)
+    packet.begin()
+    groups = []
+    for step in range(40):  # More than the first buffer holds: staged values survive its growth.
+        flags.fill_(step)
+        groups.append(packet.stage([flags, arrays[3]]))
+    flags.fill_(-1)
+    reads.clear()
+    with patch.object(wp.array, "numpy", read):
+        values = packet.read()
+    test.assertEqual(len(reads), 1)
+    test.assertEqual(groups, list(range(40)))
+    for step, group in enumerate(groups):
+        np.testing.assert_array_equal(values[group][0], np.full((2, 3), step))
+        np.testing.assert_array_equal(values[group][1], [9])
+    # A read discards what was staged; an empty packet reads nothing.
+    reads.clear()
+    with patch.object(wp.array, "numpy", read):
+        test.assertEqual(packet.read(), [])
+    test.assertEqual(len(reads), 0)
     with test.assertRaisesRegex(ValueError, "int32 arrays on the packet's device"):
         packet.read([wp.zeros(2, dtype=wp.float32, device=device)])
 
@@ -981,33 +1094,40 @@ def test_step_input_checks(test, device):
                 ):
                     test.assertFalse(any(read is array for read in reads))
                 # ... one packet holds the four: input status, joint terms, root flags, rigid torque.
-                packet = run._input_packet._packets[(4, 1, 2, 1)]
-                test.assertEqual(sum(read is packet for read in reads), 1)
+                test.assertEqual(sum(read is run._input_packet._buffer for read in reads), 1)
                 if expected is None:
                     test.assertEqual((roots.has_torque, rigid.has_torque), torques)
                     test.assertEqual(run._conservative_energy(), not any(torques) and run._contact.conservative_energy)
             state.body_f.assign(body_f)
             for key, values in saved.items():
                 getattr(control, key).assign(values)
-        # Control flags per world: [invalid controls, a root torque], in the world of the root.
+    # Control flags per world: [invalid controls, a root torque], in the world of the root. Two roots,
+    # and the edited one is the second.
+    for precision in ("fp64", "fp32"):
+        _model, run, control, _state, _dt = _two_roots(device, precision, steps=1)
+        roots = run._floating
+        test.assertEqual(roots.count, 2)
+        starts = roots.vs.numpy()
+        saved = control.joint_f.numpy().copy()
         flags, world = roots.control_flags, roots.world
         roots.control_flags = wp.zeros((3, 2), dtype=int, device=device)
-        roots.world = wp.array(np.r_[np.zeros(roots.count - 1), 2].astype(np.int32), device=device)
+        roots.world = wp.array(np.array([1, 2], dtype=np.int32), device=device)
         try:
-            values = saved["joint_f"].copy()
-            values[d + 4] = 1e-6
-            control.joint_f.assign(values)
-            roots.check_controls(control, run._objective)
-            with test.subTest(precision=precision, case="worlds, torque"):
-                np.testing.assert_array_equal(roots.control_flags.numpy(), [[0, 0], [0, 0], [0, 1]])
-            values[d + 4], values[d + 1] = 0.0, nan
-            control.joint_f.assign(values)
-            roots.check_controls(control, run._objective)
-            with test.subTest(precision=precision, case="worlds, nonfinite"):
-                np.testing.assert_array_equal(roots.control_flags.numpy(), [[0, 0], [0, 0], [1, 0]])
+            for name, root, offset, value, expected in (
+                ("torque, second root", 1, 4, 1e-6, [[0, 0], [0, 0], [0, 1]]),
+                ("nonfinite, second root", 1, 1, float("nan"), [[0, 0], [0, 0], [1, 0]]),
+                ("torque, first root", 0, 3, -1e-6, [[0, 0], [0, 1], [0, 0]]),
+                ("nonfinite, first root", 0, 5, float("inf"), [[0, 0], [1, 1], [0, 0]]),
+            ):
+                values = saved.copy()
+                values[int(starts[root]) + offset] = value
+                control.joint_f.assign(values)
+                roots.check_controls(control, run._objective)
+                with test.subTest(precision=precision, case="worlds", edit=name):
+                    np.testing.assert_array_equal(roots.control_flags.numpy(), expected)
         finally:
             roots.control_flags, roots.world = flags, world
-            control.joint_f.assign(saved["joint_f"])
+            control.joint_f.assign(saved)
 
 
 def test_driven_root_input_checks(test, device):
@@ -1069,6 +1189,560 @@ def test_driven_root_input_checks(test, device):
             getattr(control, key).assign(values)
     run.step(state, state, control, dt=H)
     test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+    # The joint terms are reported before the roots: a driven hinge with joint_f, and a root target
+    # that is not a unit quaternion.
+    import newton  # noqa: PLC0415
+
+    model = driven_chain(device)
+    for name, value in (("joint_target_ke", 5.0), ("joint_effort_limit", 10.0)):
+        values = getattr(model, name).numpy()
+        values[6] = value
+        getattr(model, name).assign(values)
+    modes = model.joint_target_mode.numpy()
+    modes[6] = int(newton.JointTargetMode.POSITION_VELOCITY)
+    model.joint_target_mode.assign(modes)
+    run = make_solver(model, **_drive_terms_options())
+    t = root_offsets(model)[3]
+    state, control = run.create_state(dt=H), run.create_control()
+    efforts, targets = control.joint_f.numpy(), control.joint_target_q.numpy()
+    targets[t + 6] = 2.0
+    control.joint_target_q.assign(targets)
+    with test.subTest(case="root target alone"):
+        test.assertEqual(_message(run.step, state, state, control, dt=H), unit)
+    efforts[6] = 0.5
+    control.joint_f.assign(efforts)
+    with test.subTest(case="joint terms before the roots"):
+        test.assertEqual(_message(run.step, state, state, control, dt=H), "Duplicate driven joint_f")
+
+
+def test_checks_take_worlds_from_the_partition(test, device):
+    """Every check flags into the worlds of the state's partition; there is no second map to keep in step."""
+    from newton._src.solvers.monolithic.world_fields import WorldPartition  # noqa: PLC0415
+
+    _model, run, _control, _state, _dt = _checked_run(device, "fp32", "floating", steps=1)
+    worlds, k, rigid, roots, terms = run._states.worlds, run._kinematics, run._rigid, run._floating, run._joint_terms
+    test.assertIs(k.tree_world, worlds.world("tree"))
+    test.assertIs(k.link_world, worlds.world("link"))
+    test.assertIs(k.dof_world, worlds.world("tree_dof"))
+    test.assertIs(rigid.world, worlds.world("rigid"))
+    test.assertIs(roots.world, worlds.world("floating_root"))
+    test.assertIs(terms.dof_world, worlds.world("joint_dof"))
+    for flags in (
+        k.inertia_flags,
+        run._states._rate_flags,
+        run._states._particle_status,
+        run._states._layout_status,
+        run._states._validation_status,
+        rigid.state_flags,
+        rigid._torque_flag,
+        roots.state_flags,
+        roots.coordinate_flags,
+        roots.control_flags,
+        terms.status,
+        run._input_status,
+    ):
+        test.assertEqual(flags.shape[0], worlds.count)
+    # A partition of three worlds gives every check three rows of flags and its own maps.
+    sizes = {
+        "tree": k.tree_count,
+        "link": k.bodies,
+        "tree_dof": k.count,
+        "rigid": rigid.count,
+        "floating_root": roots.count,
+        "joint_dof": run.model.joint_dof_count,
+    }
+    partition = WorldPartition(3, device=device)
+    for element_class, size in sizes.items():
+        partition.declare(element_class, size, np.arange(size) % 3)
+    bound = [(k, ("inertia_flags",)), (rigid, ("state_flags", "_torque_flag")), (terms, ("status",))]
+    bound.append((roots, ("state_flags", "coordinate_flags", "control_flags")))
+    try:
+        for owner, names in bound:
+            owner.bind_worlds(partition)
+            test.assertEqual(owner.world_count, 3)
+            for name in names:
+                test.assertEqual(getattr(owner, name).shape[0], 3, name)
+        test.assertIs(k.tree_world, partition.world("tree"))
+        test.assertIs(rigid.world, partition.world("rigid"))
+        test.assertIs(roots.world, partition.world("floating_root"))
+        test.assertIs(terms.dof_world, partition.world("joint_dof"))
+        # A partition that does not hold the checked elements is refused.
+        other = WorldPartition(3, device=device)
+        for element_class, size in sizes.items():
+            other.declare(element_class, size + 1, np.arange(size + 1) % 3)
+        for owner, _ in bound:
+            with test.assertRaisesRegex(ValueError, "World partition does not hold"):
+                owner.bind_worlds(other)
+        for owner, _ in bound:
+            with test.assertRaisesRegex(ValueError, "World partition does not hold"):
+                owner.bind_worlds(WorldPartition(3, device=device))
+    finally:
+        for owner, _ in bound:
+            owner.bind_worlds(worlds)
+    test.assertIs(k.tree_world, worlds.world("tree"))
+
+
+def test_state_checks_flag_their_world(test, device):
+    """Each state and input check kernel flags a failure in the world of its element, on three worlds."""
+    from newton._src.solvers.monolithic import coupled_kernels, joint_parameters, rigid  # noqa: PLC0415
+
+    def ints(values):
+        return wp.array(np.asarray(values, dtype=np.int32), dtype=int, device=device)
+
+    def flags_of(kernel, dim, inputs, shape):
+        flags = wp.zeros(shape, dtype=int, device=device)
+        wp.launch(kernel, dim, [*inputs, flags], device=device)
+        return flags.numpy()
+
+    def rows(shape, entries):
+        expected = np.zeros(shape, dtype=np.int32)
+        for index, value in entries.items():
+            expected[index] = value
+        return expected
+
+    nan = float("nan")
+    for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
+        vector = wp.vec3d if dtype == wp.float64 else wp.vec3
+
+        def reals(values, dtype=dtype, native=native):
+            return wp.array(np.asarray(values, dtype=native), dtype=dtype, device=device)
+
+        def vectors(values, vector=vector, native=native):
+            return wp.array(np.asarray(values, dtype=native).reshape(-1, 3), dtype=vector, device=device)
+
+        with test.subTest(dtype=native.__name__, kernel="finite"):
+            # Four elements of three values; the element with the NaN is the last, in world 1.
+            values = np.arange(12.0)
+            values[10] = nan
+            world = ints([2, 0, 0, 1])
+            for slot in (0, 4):
+                result = wp.zeros((3, 5), dtype=int, device=device)
+                wp.launch(state_checks.finite_in_world, 12, [reals(values), 3, world, result, slot], device=device)
+                np.testing.assert_array_equal(result.numpy(), rows((3, 5), {(1, slot): 1}))
+            # The world is the element's, not the value's: value 4 is in the second element, of world 0.
+            second = np.arange(12.0)
+            second[4] = float("inf")
+            result = wp.zeros((3, 5), dtype=int, device=device)
+            wp.launch(state_checks.finite_in_world, 12, [reals(second), 3, world, result, 1], device=device)
+            np.testing.assert_array_equal(result.numpy(), rows((3, 5), {(0, 1): 1}))
+            result = wp.zeros((3, 5), dtype=int, device=device)
+            wp.launch(state_checks.finite_in_batch, 12, [reals(values), result, 2], device=device)
+            np.testing.assert_array_equal(result.numpy(), rows((3, 5), {(slice(None), 2): 1}))
+            wp.launch(state_checks.finite_in_world, 12, [reals(np.arange(12.0)), 3, world, result, 2], device=device)
+            np.testing.assert_array_equal(result.numpy(), rows((3, 5), {(slice(None), 2): 1}))
+
+        with test.subTest(dtype=native.__name__, kernel="history"):
+            digest = np.arange(32, dtype=np.uint8)
+            q, qd = np.arange(7.0), np.arange(5.0) + 10.0
+            coord_world, dof_world = ints([0, 0, 1, 1, 1, 2, 2]), ints([0, 1, 1, 2, 2])
+            valid = {
+                "version": [3],
+                "valid": [1, 1, 1],
+                "dt": [1e-3, 1e-3, 1e-3],
+                "digest": digest,
+                "bound_q": q,
+                "bound_qd": qd,
+            }
+            base = 2
+            for name, edit, expected in (
+                ("valid", {}, {}),
+                ("version", {"version": [4]}, {(slice(None), base): 1}),
+                ("valid flag of world 2", {"valid": [1, 1, 0]}, {(2, base): 1}),
+                ("time step of world 1", {"dt": [1e-3, 0.0, 1e-3]}, {(1, base + 1): 1}),
+                ("digest", {"digest": digest[::-1]}, {(slice(None), base + 1): 1}),
+                ("coordinate of world 1", {"bound_q": np.where(np.arange(7) == 4, -1.0, q)}, {(1, base + 2): 1}),
+                ("rate of world 2", {"bound_qd": np.where(np.arange(5) == 3, -1.0, qd)}, {(2, base + 2): 1}),
+                ("nan coordinate of world 2", {"bound_q": np.where(np.arange(7) == 6, nan, q)}, {(2, base + 2): 1}),
+            ):
+                v = {**valid, **edit}
+                result = wp.zeros((3, base + 3), dtype=int, device=device)
+                wp.launch(
+                    state_checks.history_check,
+                    32,
+                    [
+                        ints(v["version"]),
+                        ints(v["valid"]),
+                        reals(v["dt"]),
+                        wp.array(np.ascontiguousarray(v["digest"]), dtype=wp.uint8, device=device),
+                        wp.array(digest, dtype=wp.uint8, device=device),
+                        3,
+                        reals(q),
+                        reals(qd),
+                        reals(v["bound_q"]),
+                        reals(v["bound_qd"]),
+                        coord_world,
+                        dof_world,
+                        result,
+                        base,
+                    ],
+                    device=device,
+                )
+                np.testing.assert_array_equal(result.numpy(), rows((3, base + 3), expected), err_msg=name)
+
+        with test.subTest(dtype=native.__name__, kernel="particles"):
+            x = np.arange(18.0).reshape(6, 3)
+            v = np.zeros((6, 3))
+            v[1] = (0.5, 0.0, 0.0)
+            particle_world = ints([0, 0, 1, 1, 2, 2])
+            ids, fixed = [3, 4], x[[3, 4]]
+            valid = {
+                "x": x,
+                "v": v,
+                "fixed": fixed,
+                "bound_x": x,
+                "bound_v": v,
+                "precision": [64],
+                "valid": [1, 0, 1],
+                "generation": [5, 0, 2],
+            }
+            moved = x.copy()
+            moved[4, 1] += 1.0
+            fast = v.copy()
+            fast[3, 2] = 0.25
+            for name, edit, expected in (
+                ("valid", {}, {}),
+                # A fixed particle that moved has also left its bound position.
+                ("fixed particle of world 2 moved", {"x": moved}, {(2, 0): 1, (2, 2): 1}),
+                ("fixed particle of world 1 has a velocity", {"v": fast}, {(1, 0): 1, (1, 2): 1}),
+                ("precision", {"precision": [32]}, {(slice(None), 1): 1}),
+                ("bound position of world 0", {"bound_x": np.where(np.arange(6)[:, None] == 1, -1.0, x)}, {(0, 2): 1}),
+                ("bound velocity of world 2", {"bound_v": np.where(np.arange(6)[:, None] == 5, 9.0, v)}, {(2, 2): 1}),
+                ("force record of world 1", {"valid": [1, 2, 1], "generation": [5, 3, 2]}, {(1, 3): 1}),
+                ("generation of world 2", {"generation": [5, 0, 0]}, {(2, 3): 1}),
+                ("negative generation of world 1", {"generation": [5, -1, 2]}, {(1, 3): 1}),
+            ):
+                a = {**valid, **edit}
+                result = wp.zeros((3, 4), dtype=int, device=device)
+                wp.launch(
+                    state_checks.particle_check,
+                    6,
+                    [
+                        vectors(a["x"]),
+                        vectors(a["v"]),
+                        ints(ids),
+                        vectors(a["fixed"]),
+                        vectors(a["bound_x"]),
+                        vectors(a["bound_v"]),
+                        ints(a["precision"]),
+                        64,
+                        ints(a["valid"]),
+                        wp.array(np.asarray(a["generation"], dtype=np.int64), dtype=wp.int64, device=device),
+                        True,
+                        particle_world,
+                        result,
+                    ],
+                    device=device,
+                )
+                np.testing.assert_array_equal(result.numpy(), rows((3, 4), expected), err_msg=name)
+
+        with test.subTest(dtype=native.__name__, kernel="equal"):
+            result = wp.zeros((3, 2), dtype=int, device=device)
+            wp.launch(
+                state_checks.equal_in_batch, 4, [ints([1, 2, 3, 4]), ints([1, 2, 3, 4]), result, 1], device=device
+            )
+            np.testing.assert_array_equal(result.numpy(), 0)
+            wp.launch(
+                state_checks.equal_in_batch, 4, [ints([1, 2, 0, 4]), ints([1, 2, 3, 4]), result, 1], device=device
+            )
+            np.testing.assert_array_equal(result.numpy(), rows((3, 2), {(slice(None), 1): 1}))
+
+        with test.subTest(dtype=native.__name__, kernel="step inputs"):
+            # Three worlds of one body and two DOFs; targets follow the DOFs here. The trees list the
+            # Model's bodies in another order: the world is the Model body's.
+            dof_world, body_world = ints([0, 0, 1, 1, 2, 2]), ints([0, 1, 2])
+            target_world = ints([2, 2, 1, 1, 0, 0])
+            valid = {
+                "body_f": np.zeros((3, 6), dtype=np.float32),
+                "gravity": np.tile((0.0, 0.0, -9.81), (3, 1)).astype(np.float32),
+                "joint_f": np.zeros(6, dtype=np.float32),
+                "target_q": np.zeros(6, dtype=np.float32),
+                "target_qd": np.zeros(6, dtype=np.float32),
+            }
+
+            def edited(name, index, value, valid=valid):
+                values = valid[name].copy()
+                values[index] = value
+                return {name: values}
+
+            for name, edit, expected in (
+                ("valid", {}, {}),
+                ("joint_f of world 1", edited("joint_f", 3, nan), {(1, 0): 1}),
+                ("target of world 2", edited("target_q", 1, nan), {(2, 1): 1}),
+                ("target rate of world 2", edited("target_qd", 5, float("inf")), {(2, 2): 1}),
+                ("gravity of world 1", edited("gravity", (1, 2), nan), {(1, 3): 1}),
+                ("body force of world 2", edited("body_f", (2, 0), nan), {(2, 3): 1}),
+                ("body torque of world 1", edited("body_f", (1, 4), 0.5), {(1, 3): 1}),
+            ):
+                a = {**valid, **edit}
+                force = wp.zeros(3, dtype=vector, device=device)
+                joint_force = wp.zeros(6, dtype=dtype, device=device)
+                result = wp.zeros((3, 4), dtype=int, device=device)
+                wp.launch(
+                    coupled_kernels.freeze_step_forces,
+                    6,
+                    [
+                        wp.array(a["body_f"], dtype=wp.spatial_vector, device=device),
+                        wp.array(a["gravity"], dtype=wp.vec3, device=device),
+                        reals([1.0, 2.0, 3.0]),
+                        ints([0, 1, 2]),
+                        ints([2, 0, 1]),
+                        ints(np.arange(6)),
+                        wp.array(a["joint_f"], dtype=float, device=device),
+                        wp.array(a["target_q"], dtype=float, device=device),
+                        wp.array(a["target_qd"], dtype=float, device=device),
+                        force,
+                        joint_force,
+                        dof_world,
+                        target_world,
+                        body_world,
+                        result,
+                    ],
+                    device=device,
+                )
+                np.testing.assert_array_equal(result.numpy(), rows((3, 4), expected), err_msg=name)
+
+        with test.subTest(dtype=native.__name__, kernel="joint terms"):
+            # Four terms on DOFs 1, 2, 4, 5 of six; the DOFs of world 0 carry no term.
+            dof_map, target_map, driven = ints([1, 2, 4, 5]), ints([1, 2, 4, 5]), ints([0, 1, 0, 1])
+            dof_world = ints([0, 0, 1, 1, 2, 2])
+            for name, edit, expected in (
+                ("valid", {}, [0, 0, 0]),
+                ("target of world 2", {"q": (4, nan)}, [0, 0, 1]),
+                ("target rate of world 1", {"v": (2, nan)}, [0, 1, 0]),
+                ("joint_f of world 0, not a term", {"f": (0, nan)}, [0, 0, 0]),
+                ("joint_f on a driven DOF of world 2", {"f": (5, 0.5)}, [0, 0, 2]),
+                ("joint_f on a free DOF of world 2", {"f": (4, 0.5)}, [0, 0, 0]),
+                ("nonfinite in world 1, duplicate in world 2", {"v": (2, nan), "f": (5, 0.5)}, [0, 1, 2]),
+            ):
+                arrays = {key: np.zeros(6, dtype=np.float32) for key in ("q", "v", "f")}
+                for key, (index, value) in edit.items():
+                    arrays[key][index] = value
+                result = flags_of(
+                    joint_parameters._validate_joint_term_inputs,
+                    4,
+                    [
+                        *(wp.array(arrays[key], dtype=float, device=device) for key in ("q", "v", "f")),
+                        target_map,
+                        dof_map,
+                        driven,
+                        dof_world,
+                    ],
+                    3,
+                )
+                np.testing.assert_array_equal(result, expected, err_msg=name)
+
+        with test.subTest(dtype=native.__name__, kernel="rigid forces"):
+            # Three rigid bodies on Model bodies 2, 0, 1, each with six DOFs.
+            bodies, dofs, rigid_world = ints([2, 0, 1]), ints([12, 0, 6]), ints([1, 2, 0])
+            for name, body_f, joint_f, expected in (
+                ("valid", None, None, [0, 0, 0]),
+                ("force only", (0, 1, 2.0), (12, 3.0), [0, 0, 0]),
+                ("body torque on the second body", (0, 4, 0.5), None, [0, 0, 1]),
+                ("joint torque on the third body", None, (6 + 5, -0.5), [1, 0, 0]),
+                ("joint torque on the first body", None, (12 + 3, 1e-6), [0, 1, 0]),
+            ):
+                wrench, efforts = np.zeros((3, 6), dtype=np.float32), np.zeros(18, dtype=np.float32)
+                if body_f is not None:
+                    wrench[body_f[0], body_f[1]] = body_f[2]
+                if joint_f is not None:
+                    efforts[joint_f[0]] = joint_f[1]
+                result = flags_of(
+                    rigid._freeze_forces,
+                    3,
+                    [
+                        wp.array(wrench, dtype=wp.spatial_vector, device=device),
+                        wp.array(efforts, dtype=float, device=device),
+                        wp.array(np.zeros((1, 3), dtype=np.float32), dtype=wp.vec3, device=device),
+                        ints([0, 0, 0]),
+                        bodies,
+                        dofs,
+                        reals([1.0, 2.0, 3.0]),
+                        wp.zeros(3, dtype=vector, device=device),
+                        wp.zeros(3, dtype=vector, device=device),
+                        rigid_world,
+                    ],
+                    3,
+                )
+                np.testing.assert_array_equal(result, expected, err_msg=name)
+
+
+def test_step_start_checks(test, device):
+    """A step reads the checks of its states and inputs once and raises them in the order they are made."""
+    state_nan = "Nonfinite articulation state: body_f"
+    output_nan = "Nonfinite articulation state: joint_qd"
+    control_nan = "Invalid articulation control: joint_f"
+    for precision, kind in itertools.product(("fp64", "fp32"), ("basic", "floating")):
+        _model, run, control, state, dt = _checked_run(device, precision, kind)
+        saved = control.joint_f.numpy().copy()
+
+        def poisoned(array, index=0):
+            values = array.numpy()
+            values.reshape(-1)[index] = np.nan
+            array.assign(values)
+
+        # name: (incoming state, output state, control), each None, "nan" or "structure"; the message
+        cases = {
+            "valid": ((None, None, None), None),
+            "incoming state": (("nan", None, None), state_nan),
+            "output state": ((None, "nan", None), output_nan),
+            "control": ((None, None, "nan"), control_nan),
+            "incoming before output": (("nan", "nan", None), state_nan),
+            "incoming before control": (("nan", None, "nan"), state_nan),
+            "output before control": ((None, "nan", "nan"), output_nan),
+            "incoming before the output's structure": (("nan", "structure", None), state_nan),
+            "the output's structure": ((None, "structure", "nan"), "Invalid articulation state array: body_qd"),
+            "incoming before the control's shape": (("nan", None, "structure"), state_nan),
+            "output before the control's shape": ((None, "nan", "structure"), output_nan),
+            "the control's shape": ((None, None, "structure"), control_nan),
+        }
+        for name, ((bad_in, bad_out, bad_control), expected) in cases.items():
+            source, target = run.create_state(dt=dt), run.create_state(dt=dt)
+            source.assign(state)
+            target.assign(state)
+            if bad_in:
+                poisoned(source.body_f)
+            if bad_out == "nan":
+                poisoned(target.joint_qd, 1)
+            elif bad_out:
+                target.body_qd = wp.zeros(1, dtype=wp.spatial_vector, device=device)
+            given = control
+            if bad_control == "nan":
+                poisoned(control.joint_f, 1)
+            elif bad_control:
+                given = run.create_control()
+                given.joint_f = wp.zeros(control.joint_f.size + 1, dtype=float, device=device)
+            before = snapshot(target)
+            reads, counted = _counted_reads()
+            with test.subTest(precision=precision, kind=kind, case=name):
+                with counted:
+                    raised = _message(run.step, source, target, given, dt=dt)
+                test.assertEqual(raised, expected)
+                # One read before the step starts, whatever is checked: two states and the inputs.
+                test.assertEqual(sum(read is run._input_packet._buffer for read in reads), 1)
+                if expected is not None:
+                    # Nothing but the packet is read, and the output state is not touched.
+                    test.assertEqual(len(reads), 1)
+                    if bad_out != "structure":
+                        assert_snapshot(test, target, before)
+            control.joint_f.assign(saved)
+        # After the rejections a step of the untouched state still succeeds.
+        run.step(state, state, control, dt=dt)
+        test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+
+
+def test_material_history_after_device_checks(test, device):
+    """The host check of the material history is made after the device checks have passed."""
+    from newton.tests.test_monolithic_material_state import scene as material_scene  # noqa: PLC0415
+
+    _, run = material_scene(
+        mechanical=True,
+        rigid=True,
+        tet=True,
+        precision="fp32",
+        device=device,
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+    )
+    state, control = run.create_state(dt=0.001), run.create_control()
+    run.step(state, state, control, dt=0.001)
+    states, history = run._states, state._monolithic_coupled
+    states.validate(state)
+    cable = "Cable coordinates/frames changed; explicitly reset coupled history"
+    particles = "Particle coordinates/rates changed; explicitly reset coupled history"
+    theta, bound_x = history.cable_bound_theta.numpy().copy(), history.bound_x.numpy().copy()
+    history.cable_bound_theta.assign(theta + 1.0)
+    test.assertEqual(_message(states.validate, state), cable)
+    history.bound_x.fill_(history.bound_x.dtype(7.0))
+    test.assertEqual(_message(states.validate, state), particles)
+    # The step makes the same checks in the same order, before it starts.
+    test.assertEqual(_message(run.step, state, state, control, dt=0.001), particles)
+    history.bound_x.assign(bound_x)
+    test.assertEqual(_message(run.step, state, state, control, dt=0.001), cable)
+    history.cable_bound_theta.assign(theta)
+    run.step(state, state, control, dt=0.001)
+    test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+
+
+def test_close_is_isclose(test, device):
+    """The mirror comparison of the device checks is ``numpy.isclose``, nonfinite values included."""
+    for dtype, native, tolerance in ((wp.float64, np.float64, 1e-10), (wp.float32, np.float32, 1e-6)):
+        inf, nan = float("inf"), float("nan")
+        scale = 1.0 + tolerance
+        points = [0.0, 0.5 * tolerance, 3 * tolerance, 1.0, 1.0 + 0.5 * tolerance, 1.0 + 6 * tolerance, -1.0]
+        points += [1e8, 1e8 * scale, 1e8 * (1.0 + 8 * tolerance), inf, -inf, nan]
+        values, expected = (grid.ravel().astype(native) for grid in np.meshgrid(points, points, indexing="ij"))
+        close = wp.zeros(values.size, dtype=int, device=device)
+        wp.launch(
+            _close_values,
+            values.size,
+            [
+                wp.array(values, dtype=dtype, device=device),
+                wp.array(expected, dtype=dtype, device=device),
+                dtype(tolerance),
+                close,
+            ],
+            device=device,
+        )
+        with np.errstate(invalid="ignore"):
+            reference = np.isclose(values, expected, rtol=native(tolerance), atol=native(tolerance))
+        with test.subTest(dtype=native.__name__):
+            np.testing.assert_array_equal(close.numpy().astype(bool), reference)
+            # The table holds both outcomes for finite and for infinite expected values.
+            infinite = np.isinf(expected)
+            for subset in (infinite, ~infinite & np.isfinite(values)):
+                test.assertTrue(reference[subset].any() and not reference[subset].all())
+            test.assertFalse(reference[np.isnan(values) | np.isnan(expected)].any())
+            # An infinite expected value is close to itself only: not to a finite value.
+            test.assertFalse(reference[infinite & np.isfinite(values)].any())
+
+
+def test_reports_read_every_world(test, device):
+    """A failure flagged in any world is raised: the reports do not look at the first world only."""
+    _model, run, control, state, _dt = _checked_run(device, "fp32", "floating", steps=2)
+    states, k, rigid, roots, terms = run._states, run._kinematics, run._rigid, run._floating, run._joint_terms
+
+    def third_world(flags, column=None):
+        """Flags of three worlds with a failure in the last one only."""
+        values = np.zeros((3, *flags.shape[1:]), dtype=np.int32)
+        values[(2, *([] if column is None else [column]))] = 1
+        return values
+
+    _history, checks = states._check(state, bound=True)
+    test.assertEqual(len(checks), 6)
+    for (flags, report), message in zip(
+        checks,
+        (
+            "Nonfinite articulation state",
+            INERTIA_MESSAGE,
+            "Fixed particles must retain their position and zero velocity",
+            RIGID_STATE_MESSAGES[0],
+            ROOT_STATE_MESSAGES[0],
+            "Incompatible actor layout: layout_version",
+        ),
+        strict=True,
+    ):
+        with test.subTest(report=message):
+            report(np.zeros((3, *flags.shape[1:]), dtype=np.int32))
+            test.assertIn(message, _message(report, third_world(flags, None if flags.ndim == 1 else 0)))
+    for column, message in enumerate(RIGID_STATE_MESSAGES):
+        test.assertEqual(_message(rigid.report_state, third_world(rigid.state_flags, column)), message)
+    for column, message in enumerate(ROOT_STATE_MESSAGES):
+        test.assertEqual(_message(roots.report_state, third_world(roots.state_flags, column)), message)
+    test.assertIn("must be finite", _message(roots.report_coordinates, third_world(roots.coordinate_flags, 0)))
+    test.assertIn("unit quaternions", _message(roots.report_coordinates, third_world(roots.coordinate_flags, 1)))
+    test.assertIn("dt * |omega| < 1", _message(states.report_rates, np.array([0, 0, 1])))
+    test.assertEqual(_message(k.report_inertia, np.array([0, 0, 1])), INERTIA_MESSAGE)
+    test.assertEqual(_message(terms.report_targets, np.array([0, 0, 1])), "Nonfinite joint control")
+    test.assertEqual(_message(terms.report_targets, np.array([0, 1, 2])), "Duplicate driven joint_f")
+    test.assertIsNone(_message(terms.report_targets, np.array([0, 0, 0])))
+    # A torque in any world makes the step's energy nonconservative.
+    for owner, torque in ((roots, third_world(roots.control_flags, 1)), (rigid, np.array([0, 0, 1]))):
+        owner.has_torque = False
+        if owner is roots:
+            roots.report_controls(torque)
+        else:
+            rigid.prepare(state, control, 1e-3, torque=torque)
+        test.assertTrue(owner.has_torque)
 
 
 class TestDeviceChecks(unittest.TestCase):
@@ -1103,6 +1777,12 @@ for _function in (
     test_initial_rate_validation,
     test_step_input_checks,
     test_driven_root_input_checks,
+    test_checks_take_worlds_from_the_partition,
+    test_state_checks_flag_their_world,
+    test_step_start_checks,
+    test_material_history_after_device_checks,
+    test_close_is_isclose,
+    test_reports_read_every_world,
 ):
     add_function_test(TestDeviceChecks, _function.__name__, _function, devices=get_test_devices())
 

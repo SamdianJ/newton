@@ -494,7 +494,18 @@ class SolverMonolithic(SolverBase):
         self._states.worlds.declare("row", layout.scalar_dof_count)
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
-        self._input_status = wp.zeros(4, dtype=int, device=device)
+        worlds = self._states.worlds
+        self._joint_terms.bind_worlds(worlds)
+        # Per world: nonfinite joint_f, joint_target_q, joint_target_qd; invalid forces.
+        self._input_status = wp.zeros((worlds.count, 4), dtype=int, device=device)
+        # The world of every joint target: targets follow the coordinates, or the DOFs in the legacy layout.
+        targets = model.joint_target_q.size if model.joint_count else model.joint_dof_count
+        if targets not in (model.joint_coord_count, model.joint_dof_count):
+            raise ValueError(
+                f"Joint targets ({targets}) follow neither the joint coordinates ({model.joint_coord_count}) "
+                f"nor the joint DOFs ({model.joint_dof_count})"
+            )
+        self._target_world = worlds.world("joint_coord" if targets == model.joint_coord_count else "joint_dof")
         self._input_packet = state_checks.FlagPacket(device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
@@ -897,54 +908,79 @@ class SolverMonolithic(SolverBase):
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
-        self._states.validate(state_in)
+        # One read brings the outcome of every check made before the step starts: the incoming
+        # state, a distinct output state and the inputs. Every check is launched first; failures
+        # are then raised in the order the checks were made one after another.
+        packet = self._input_packet
+        packet.begin()
+        report_in = self._states.stage(state_in, packet)
+        report_out = deferred = invalid = inputs = None
         if state_out is not state_in:
-            self._states.validate(state_out)
-        for name in ("joint_f", "joint_target_q", "joint_target_qd"):
-            array = getattr(control, name, None)
-            if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
-                (
-                    self.model.joint_target_q.size
-                    if name == "joint_target_q" and self.model.joint_count
-                    else self.model.joint_dof_count,
-                ),
-                wp.float32,
-                self.model.device,
-            ):
-                raise ValueError(f"Invalid articulation control: {name}")
-        k, obj = self._kinematics, self._objective
-        self._input_status.zero_()
-        wp.launch(
-            kernels.freeze_step_forces,
-            max(self.model.joint_dof_count, control.joint_target_q.size, k.bodies, self.model.gravity.size),
-            [
-                state_in.body_f,
-                self.model.gravity,
-                k.mass,
-                self.model.body_world,
-                k.body_map,
-                k.dof_map,
-                control.joint_f,
-                control.joint_target_q,
-                control.joint_target_qd,
-                obj.force,
-                obj.joint_force,
-                self._input_status,
-            ],
-            device=self.model.device,
-        )
-        # The controls of the joint terms, the floating roots and the rigid bodies are checked (and
-        # the latter two frozen) on the device with the articulation's: one read brings the four
-        # outcomes, which are reported in the order the checks were made before.
-        terms = self._joint_terms
-        terms_checked = terms.check_targets(control)
-        self._floating.check_controls(control, obj)
-        self._rigid.freeze_forces(state_in, control)
-        input_status, term_status, root_flags, rigid_torque = self._input_packet.read(
-            [self._input_status, terms.status, self._floating.control_flags, self._rigid._torque_flag]
-        )
+            try:
+                report_out = self._states.stage(state_out, packet)
+            except ValueError as error:
+                # The structure of the output state; the values of the incoming state come first.
+                deferred = error
+        if deferred is None:
+            for name in ("joint_f", "joint_target_q", "joint_target_qd"):
+                array = getattr(control, name, None)
+                if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
+                    (
+                        self.model.joint_target_q.size
+                        if name == "joint_target_q" and self.model.joint_count
+                        else self.model.joint_dof_count,
+                    ),
+                    wp.float32,
+                    self.model.device,
+                ):
+                    invalid = name
+                    break
+        k, obj, terms = self._kinematics, self._objective, self._joint_terms
+        if deferred is None and invalid is None:
+            worlds = self._states.worlds
+            self._input_status.zero_()
+            wp.launch(
+                kernels.freeze_step_forces,
+                max(self.model.joint_dof_count, control.joint_target_q.size, k.bodies, self.model.gravity.size),
+                [
+                    state_in.body_f,
+                    self.model.gravity,
+                    k.mass,
+                    self.model.body_world,
+                    k.body_map,
+                    k.dof_map,
+                    control.joint_f,
+                    control.joint_target_q,
+                    control.joint_target_qd,
+                    obj.force,
+                    obj.joint_force,
+                    worlds.world("joint_dof"),
+                    self._target_world,
+                    worlds.world("body"),
+                    self._input_status,
+                ],
+                device=self.model.device,
+            )
+            # The controls of the joint terms, the floating roots and the rigid bodies are checked
+            # (and the latter two frozen) with the articulation's.
+            terms_checked = terms.check_targets(control)
+            self._floating.check_controls(control, obj)
+            self._rigid.freeze_forces(state_in, control)
+            inputs = packet.stage(
+                [self._input_status, terms.status, self._floating.control_flags, self._rigid._torque_flag]
+            )
+        values = packet.read()
+        report_in(values)
+        if deferred is not None:
+            raise deferred
+        if report_out is not None:
+            report_out(values)
+        if invalid is not None:
+            raise ValueError(f"Invalid articulation control: {invalid}")
+        input_status, term_status, root_flags, rigid_torque = values[inputs]
+        input_failed = input_status.any(axis=0)
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
-            if input_status[index]:
+            if input_failed[index]:
                 raise ValueError(f"Invalid articulation control: {name}")
         if terms_checked:
             terms.report_targets(term_status)
@@ -954,7 +990,7 @@ class SolverMonolithic(SolverBase):
             terms.snapshot_targets(control)
         if self._floating.count:
             self._floating.report_controls(root_flags)
-        if input_status[3]:
+        if input_failed[3]:
             raise ValueError("Articulation requires finite forces and zero spatial torque")
         self._rigid.prepare(state_in, control, dt, torque=rigid_torque)
         if self._original is None:

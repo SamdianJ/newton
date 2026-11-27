@@ -981,18 +981,18 @@ def test_reads_per_evaluation_and_trial(test, device):
     # Finishing an assembly reads twice: the counts that size its launches, then the result. The
     # builders do not wait for the triplet validation, whose outcome comes with the result.
     test.assertEqual(sites[("linear.py", "finalize_assembly")], 2 * stats.matrix_assembly_count)
-    # The state and input checks run on the device. A step reads their outcome three times: the
-    # validation of the incoming state, the step's inputs, the validation of the published state. The
+    # The state and input checks run on the device. A step reads their outcome twice: once before it
+    # starts (the incoming state and the inputs, in one packet) and once for the published state. The
     # candidate's inertia is checked once more before publication (one read). No check reads a payload.
-    test.assertEqual(sites[("state_checks.py", "read")], 3)
+    test.assertEqual(sites[("state_checks.py", "read")], 2)
     test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
     for site in sites:
         test.assertNotIn(site[0], ("rigid.py", "floating.py", "articulation_state.py", "coupled_state.py"), site)
-    test.assertEqual(sum(sites.values()), 72 + builds, sorted(sites.items()))
+    test.assertEqual(sum(sites.values()), 71 + builds, sorted(sites.items()))
 
 
 def test_validation_reads_with_native_actors(test, device):
-    """With floating roots and rigid bodies a step still reads its checks three times and the inertia once."""
+    """With floating roots and rigid bodies a step still reads its checks twice and the inertia once."""
     model = mws.build_model("floating", [0], device=device)
     run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=device.is_cuda)
     control, state = run.create_control(), run.create_state(dt=mws.DT)
@@ -1006,7 +1006,7 @@ def test_validation_reads_with_native_actors(test, device):
             continue  # The first step of a state builds its caches.
         sites = reads.sites
         with test.subTest(step=step):
-            test.assertEqual(sites[("state_checks.py", "read")], 3, sorted(sites.items()))
+            test.assertEqual(sites[("state_checks.py", "read")], 2, sorted(sites.items()))
             test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
             # The roots' validation, snapshot and saturation bits and the rigid bodies' validation and
             # torque flag are in those packets: 43 reads of these two files in a step before.

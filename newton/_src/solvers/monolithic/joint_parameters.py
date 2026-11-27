@@ -48,14 +48,16 @@ def _validate_joint_term_inputs(
     target_map: wp.array[int],
     dof_map: wp.array[int],
     driven: wp.array[int],
+    dof_world: wp.array[int],
     status: wp.array[int],
 ):
+    """Flag, in the world of a term's DOF, a nonfinite control (1) or ``joint_f`` on a driven DOF (2)."""
     i = wp.tid()
     dof = dof_map[i]
     if not wp.isfinite(q_target[target_map[i]]) or not wp.isfinite(v_target[dof]) or not wp.isfinite(joint_f[dof]):
-        wp.atomic_max(status, 0, 1)
+        wp.atomic_max(status, dof_world[dof], 1)
     if driven[i] != 0 and joint_f[dof] != 0.0:
-        wp.atomic_max(status, 0, 2)
+        wp.atomic_max(status, dof_world[dof], 2)
 
 
 @wp.kernel(enable_backward=False)
@@ -215,7 +217,23 @@ class JointParameters:
         self.driven = wp.array(driven, dtype=int, device=model.device)
         self.target_q = wp.zeros(nq, dtype=float, device=model.device)
         self.target_qd = wp.zeros(nq, dtype=float, device=model.device)
-        self.status = wp.zeros(1, dtype=int, device=model.device)
+        self.bind_worlds()
+
+    def bind_worlds(self, partition=None):
+        """Take the world of every Model DOF from the state's partition.
+
+        The owner of the states binds its partition. Joint terms used without
+        states stand alone in one world.
+        """
+        count = self.model.joint_dof_count
+        if partition is None:
+            self.world_count, self.dof_world = 1, wp.zeros(count, dtype=int, device=self.device)
+        else:
+            if partition.sizes.get("joint_dof") != count:
+                raise ValueError(f"World partition does not hold the {count} joint DOFs")
+            self.world_count, self.dof_world = partition.count, partition.world("joint_dof")
+        # Per world: the outcome of the control check (0 valid, 1 nonfinite, 2 a duplicate drive).
+        self.status = wp.zeros(self.world_count, dtype=int, device=self.device)
 
     def snapshot_targets(self, control) -> None:
         """Validate before copying inputs; no public/candidate state is mutated."""
@@ -262,6 +280,7 @@ class JointParameters:
                 self.target_map,
                 self.dof_map,
                 self.driven,
+                self.dof_world,
                 self.status,
             ],
             device=self.device,
@@ -271,7 +290,8 @@ class JointParameters:
     @staticmethod
     def report_targets(status) -> None:
         """Raise for the status of :meth:`check_targets`, read back."""
-        code = int(status[0])
+        # The worst outcome of any world, as one status word held it.
+        code = int(status.max())
         if code:
             raise ValueError("Duplicate driven joint_f" if code == 2 else "Nonfinite joint control")
 
