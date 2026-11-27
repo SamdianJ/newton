@@ -421,10 +421,11 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
 
     Publishing its unmoved restart point would discard the step-start momentum without the force that removes
     it (user decision 2026-11-25): the step rolls back with its own stop status. Where the policy would have
-    published the stop (``current_iterate``, used here), the reason also names the restart and its first
-    failure, both for a stop raised by the iteration and for one returned at the iteration budget; under
-    ``strict`` and ``last_accepted`` the failure is the one the step has without a restart. A restart point
-    that already satisfies every row is a converged step and is published (user decision 2026-11-26).
+    published the stop (``current_iterate``), the reason also names the restart and its first failure, both
+    for a stop raised by the iteration and for one returned at the iteration budget. Under ``strict`` and
+    ``last_accepted`` the step fails with that stop's own status and reason, which do not mention the restart
+    (a stop returned at the iteration budget has no reason, as on the trunk). A restart point that already
+    satisfies every row is a converged step and is published (user decision 2026-11-26).
     """
 
     def reject_every_trial(run):
@@ -483,6 +484,37 @@ def test_restart_without_accepted_trial_rolls_back(test, device):
                 test.assertIn(part, stats.failure_reason)
             for name, value in before.items():
                 np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
+        for policy in ("strict", "last_accepted"):
+            for stop in ("budget", "rejected-trials"):
+                with test.subTest(scene="impact", policy=policy, stop=stop, precision=precision):
+                    # These policies would not publish the stop anyway: it fails with its own status and
+                    # reason, which do not mention the restart.
+                    model, run = impact_solver(device, precision, publish_policy=policy)
+                    state, control, _ = first_contact_step(test, model, run)
+                    before = snapshot(state)
+                    with ExitStack() as stack:
+                        if stop == "budget":
+                            stack.enter_context(patch.object(run, "newton_max_iterations", 0))
+                        else:
+                            stack.enter_context(reject_every_trial(run))
+                        run.step(state, state, control, dt=DT)
+                    stats = run.last_stats
+                    test.assertTrue(stats.rolled_back, f"published: {stats.status}: {stats.failure_reason}")
+                    expected = (
+                        SolverMonolithic.Status.NONLINEAR_MAX_ITERATIONS
+                        if stop == "budget"
+                        else SolverMonolithic.Status.REGULARIZATION_EXHAUSTED
+                    )
+                    test.assertEqual(stats.status, expected, stats.failure_reason)
+                    test.assertEqual(stats.predictor_fallbacks, 1)
+                    test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "contact_geometry")
+                    test.assertNotIn("Restarted step", stats.failure_reason or "")
+                    if stop == "budget":
+                        test.assertIsNone(stats.failure_reason)
+                    else:
+                        test.assertEqual(stats.failure_reason, "No direction/trial passed unchanged physical gates")
+                    for name, value in before.items():
+                        np.testing.assert_array_equal(snapshot(state)[name], value, err_msg=name)
         with test.subTest(scene="rigid", precision=precision):
             model = rigid_scene(device)
             run = rigid_solver(model, precision=precision, publish_policy="current_iterate")

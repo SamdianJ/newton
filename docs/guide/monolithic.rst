@@ -122,7 +122,9 @@ publishing its unmoved restart point would discard the step-start momentum
 without the force that removes it. Only where the policy would otherwise have
 published that stop (``"current_iterate"``) does the failure reason name the
 restart and its first failure; under ``"strict"`` and ``"last_accepted"`` the
-step fails exactly as without a restart.
+step fails with that stop's own status and reason, which do not mention the
+restart (a stop returned at the iteration budget has no reason, as on the
+trunk).
 ``Stats.predictor_fallbacks`` counts the restart (0 or 1) and
 ``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
 or ``"contact_geometry"``, and the first failure. Other failures of the first
