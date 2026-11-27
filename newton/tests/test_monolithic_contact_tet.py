@@ -19,6 +19,7 @@ import hashlib
 import itertools
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -73,11 +74,11 @@ DISABLED_DIGEST = {
 SOFTMIN = {"kappa": DISTANCE_SMOOTHING, "window": DISTANCE_WINDOW, "terms": DISTANCE_TERMS, "taper": DISTANCE_TAPER}
 #: Pool records of the one-term contacts of ``tilted_pair`` (TILTED; ``one_term_digest``) captured at PR3a HEAD
 #: 0c76d2f2 on the CPU (``PYTHONPATH`` at an export of that commit) for the 29 contacts the PR3s code finds with one
-#: window term, keyed by the Warp version whose CPU code generator compiled the kernels: a digest pins the compiled
-#: arithmetic, so another Warp version (or a GPU, whose ptxas may contract differently per architecture) is not
-#: compared with it.
+#: window term, keyed by the Warp version whose CPU code generator compiled the kernels and the machine architecture:
+#: a digest pins the compiled arithmetic, so another Warp version, architecture (or a GPU, whose ptxas may contract
+#: differently per architecture) is not compared with it.
 ONE_TERM_DIGEST_CPU = {
-    "1.17.0": {
+    ("1.17.0", "x86_64"): {
         "fp64": "9ba37d6a2c27e6f8c5935b67a852b9dcf953de68f5c8e8d3d50a39a7d0d8c6b2",
         "fp32": "7723b887e056316fe22f7abe1a02c1b8fadb321a34a52a354b88edbec383ee43",
     },
@@ -1346,14 +1347,17 @@ def one_term_digest(contact, identities):
 
 
 def test_one_term_windows_match_pr3a(test, device):
-    """A contact whose soft-minimum window holds one triangle keeps PR3a's nearest-triangle response bit for bit
-    (plan PR3s test 3). On the same device and in the same run, the pool records of the one-term contacts of the
-    tilted-cube pair (face, edge and vertex contacts, loaded and inert) equal those computed with the window closed
-    (``DISTANCE_WINDOW`` 0: every window one term, every contact the nearest-triangle response), FP64 and FP32; the
-    closed window does change the multi-term contacts, so the comparison is not vacuous. On the CPU the same records
-    also equal the capture at PR3a HEAD 0c76d2f2 when Warp is the version the capture was made with
-    (``ONE_TERM_DIGEST_CPU``); otherwise that subtest is skipped with the reason. Single-tet and contact-off scenes
-    are checked against 0c76d2f2 by the X2 and X2' traces."""
+    """One-term soft-minimum windows (plan PR3s test 3), on the tilted-cube pair (face, edge and vertex contacts,
+    loaded and inert), FP64 and FP32.
+
+    On every device: the one-term contacts' pool records equal, bit for bit, those of the same run with the window
+    closed (``DISTANCE_WINDOW`` 0: every window one term), and the closed window changes the multi-term contacts. A
+    one-term window takes the nearest-triangle branch, which never reads the window, so this holds by construction:
+    it shows that the response of a one-term contact does not depend on the window (and is deterministic), not that
+    it equals PR3a's. That equality is checked against the capture at PR3a HEAD 0c76d2f2 on the CPU when Warp and the
+    machine architecture are those of the capture (``ONE_TERM_DIGEST_CPU``; otherwise that subtest is skipped with
+    the reason), and on a GPU by the diagnostic capture of ``gpu-pr3s.sh`` (export-0c76d2f2 against this checkout on
+    the same machine). Single-tet and contact-off scenes are checked against 0c76d2f2 by the X2 and X2' traces."""
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             solver, state, _ranges = contact_solver(device, tilted_pair(), precision=precision, config=TILTED)
@@ -1376,11 +1380,10 @@ def test_one_term_windows_match_pr3a(test, device):
             test.assertNotEqual(one_term_digest(contact, several), multi)
         if wp.get_device(device).is_cpu:
             with test.subTest(precision=precision, against="0c76d2f2 capture"):
-                captured = ONE_TERM_DIGEST_CPU.get(wp.config.version)
+                key = (wp.config.version, platform.machine())
+                captured = ONE_TERM_DIGEST_CPU.get(key)
                 if captured is None:
-                    test.skipTest(
-                        f"the 0c76d2f2 CPU capture was compiled by Warp 1.17.0, this is Warp {wp.config.version}"
-                    )
+                    test.skipTest(f"the 0c76d2f2 CPU captures are for {sorted(ONE_TERM_DIGEST_CPU)}, this is {key}")
                 test.assertEqual(int(one.sum()), 29)
                 test.assertEqual(reference, captured[precision])
 
@@ -1885,9 +1888,11 @@ def test_truncated_curvature_matches_reference(test, device):
     equal the oracle's truncation (``numpy.linalg.eigh``, the two largest directions) and differ from the full
     covariance by the dropped part; the window statistics count the drop and report the oracle's dropped share of
     the trace and dropped stiffness relative to the Gauss-Newton term (to 1e-9 in FP64, 1e-3 in FP32). FP64 and FP32
-    (the curvature looser by the FP32 rounding of the directions). A second variant fixes the funnel's bottom vertex
-    and every other rim vertex, so the covariance, its truncation and |J|^2 are restricted to the dynamic columns,
-    compared with the oracle's ``dynamic=`` path."""
+    (the curvature looser by the FP32 rounding of the directions). A second variant fixes particle 7 (the apex of the
+    cone that closes the funnel below) and every other rim vertex, so the covariance, its truncation and |J|^2 are
+    restricted to the dynamic columns, compared with the oracle's ``dynamic=`` path; the oracle's dropped stiffness
+    with all particles dynamic differs from the restricted one by far more than the tolerance, so the restriction is
+    tested. The measured relative deviations of the statistics are written to stderr."""
     kappa = DISTANCE_SMOOTHING
     lower = funnel()
     apex = np.array([10.0 * kappa, 4.0 * kappa, lower[0][0, 2] + 3.0e-4])
@@ -1895,6 +1900,7 @@ def test_truncated_curvature_matches_reference(test, device):
     cases = itertools.product(
         (("fp64", 1e-12, 1e-9), ("fp32", 1e-4, 1e-3)), (("all dynamic", ()), ("fixed", (1, 3, 5, 7)))
     )
+    deviations = []
     for (precision, tolerance, statistics_tolerance), (name, fixed) in cases:
         with test.subTest(precision=precision, target=name):
             solver, state, ranges = contact_solver(device, bodies, precision=precision, fixed_particles=fixed)
@@ -1937,6 +1943,30 @@ def test_truncated_curvature_matches_reference(test, device):
             test.assertAlmostEqual(
                 statistics["curvature_dropped_stiffness"] / r["dropped_stiffness"], 1.0, delta=statistics_tolerance
             )
+            deviations.append(
+                f"{precision} {name}: dropped fraction {statistics['curvature_dropped_fraction'] / r['dropped_fraction'] - 1:+.2e}, "
+                f"dropped stiffness {statistics['curvature_dropped_stiffness'] / r['dropped_stiffness'] - 1:+.2e} "
+                f"(tolerance {statistics_tolerance:g})"
+            )
+            if fixed:
+                s, _target, begin, end = contact.contacts.numpy()[i]
+                particles, beta, weight = slot_sample(contact, s)
+                everything = oracle.soft_min_response(
+                    particles,
+                    beta,
+                    x,
+                    contact.host_tables.triangles[contact.pairs.numpy()[begin:end]],
+                    1.0,
+                    weight,
+                    contact.thickness,
+                    contact.stiffness,
+                    contact.smoothing,
+                    **SOFTMIN,
+                )
+                test.assertGreater(
+                    abs(r["dropped_stiffness"] / everything["dropped_stiffness"] - 1.0), 100.0 * statistics_tolerance
+                )
+    print("tet contact truncated curvature (" + str(device) + "):\n  " + "\n  ".join(deviations), file=sys.stderr)
 
 
 def test_zero_distance_with_tied_triangles(test, device):
@@ -1997,35 +2027,52 @@ def test_zero_distance_with_tied_triangles(test, device):
                 np.testing.assert_allclose(responses[name]["target_force"], zero["target_force"], rtol=0.0, atol=change)
 
 
-#: Run in a fresh interpreter: the generic tet contact kernels' overloads at import and after an FP64 and an FP32 solver
-#: are built and evaluated on the CPU.
+#: Run in a fresh interpreter: the generic tet contact kernels' overloads at import, and after the tilted-cube pair
+#: (with contacts) is built and evaluated by an FP64 and an FP32 solver on the CPU; every tet contact kernel launched
+#: per precision (``wp.launch`` wrapped), and the frozen contact count.
 _OVERLOAD_PROBE = """
 import json
 import warp as wp
 from newton._src.solvers.monolithic import tet_contact
 
+module = wp.get_module(tet_contact.__name__)
+
 
 def overloads():
-    kernels = wp.get_module(tet_contact.__name__).kernels.items()
-    return {name: sorted(kernel.overloads) for name, kernel in kernels if kernel.is_generic}
+    return {name: sorted(kernel.overloads) for name, kernel in module.kernels.items() if kernel.is_generic}
 
 
 before = overloads()
-from newton.tests.test_monolithic_contact_tet import contact_solver, cubes, evaluate_at
+launched = set()
+launch = wp.launch
 
+
+def recording(kernel, *args, **kwargs):
+    if getattr(kernel, "module", None) is module:
+        launched.add(kernel.key)
+    return launch(kernel, *args, **kwargs)
+
+
+wp.launch = recording
+from newton.tests.test_monolithic_contact_tet import TILTED, contact_solver, evaluate_at, tilted_pair
+
+runs = {}
 for precision in ("fp64", "fp32"):
-    solver, state, _ranges = contact_solver("cpu", cubes(), precision=precision)
-    evaluate_at(solver, state)
-print("OVERLOADS " + json.dumps({"before": before, "after": overloads()}))
+    launched.clear()
+    solver, state, _ranges = contact_solver("cpu", tilted_pair(), precision=precision, config=TILTED)
+    contact = evaluate_at(solver, state)
+    runs[precision] = {"contacts": int(contact._candidate_count), "launched": sorted(launched)}
+print("OVERLOADS " + json.dumps({"before": before, "after": overloads(), "runs": runs}))
 """
 
 
 def test_kernel_overloads_are_declared_at_import(test, device):
     """A generic kernel overload first created at launch changes the tet contact module, which is then rebuilt with
     all earlier overloads (16 builds, 2.2 h of CUDA compile from a cold cache before b76926c1). The FP32 and FP64
-    overloads of every generic kernel of the module are declared at import, so building and evaluating an FP64 and an
-    FP32 solver in a fresh interpreter adds none: one module build covers both precisions. Host-side bookkeeping, the
-    same on every device, so the probe runs on the CPU."""
+    overloads of every generic kernel of the module are declared at import, so building and evaluating the tilted-cube
+    pair (111 frozen contacts) with an FP64 and an FP32 solver in a fresh interpreter launches every generic kernel of
+    the module, the response kernel included, and adds no overload: one module build covers both precisions. Host-side
+    bookkeeping, the same on every device, so the probe runs on the CPU."""
     result = subprocess.run(
         [sys.executable, "-c", _OVERLOAD_PROBE],
         capture_output=True,
@@ -2038,9 +2085,14 @@ def test_kernel_overloads_are_declared_at_import(test, device):
     test.assertEqual(result.returncode, 0, result.stderr[-2000:])
     test.assertEqual(len(lines), 1, result.stdout[-2000:])
     report = json.loads(lines[0][len("OVERLOADS ") :])
-    test.assertGreater(len(report["before"]), 0)
-    test.assertTrue(all(len(keys) == 2 for keys in report["before"].values()), report["before"])
+    generic = sorted(report["before"])
+    test.assertIn("_respond", generic)
+    for precision, run in report["runs"].items():
+        with test.subTest(precision=precision):
+            test.assertGreater(run["contacts"], 0)
+            test.assertTrue(set(generic) <= set(run["launched"]), run["launched"])
     test.assertEqual(report["after"], report["before"])
+    test.assertTrue(all(len(keys) == 2 for keys in report["before"].values()), report["before"])
 
 
 class TestMonolithicContactTet(unittest.TestCase):
