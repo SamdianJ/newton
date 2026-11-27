@@ -899,6 +899,11 @@ class SolverMonolithic(SolverBase):
             if getattr(self._rigid, name) is not source:
                 raise ValueError(f"Rigid mapping changed: {name}")
 
+    @staticmethod
+    def _failed_inputs(status):
+        """Per input check, whether it failed in any world of the status read back."""
+        return status.any(axis=0)
+
     def step(self, state_in, state_out, control, contacts=None, dt=0.0):
         if self._materials is not None:
             self._snapshot_material_control(control)
@@ -978,7 +983,7 @@ class SolverMonolithic(SolverBase):
         if invalid is not None:
             raise ValueError(f"Invalid articulation control: {invalid}")
         input_status, term_status, root_flags, rigid_torque = values[inputs]
-        input_failed = input_status.any(axis=0)
+        input_failed = self._failed_inputs(input_status)
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
             if input_failed[index]:
                 raise ValueError(f"Invalid articulation control: {name}")

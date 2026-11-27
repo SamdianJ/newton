@@ -267,8 +267,9 @@ def _validate_state(
     # 1: a recovered discrete rate reconstructs an orthogonal relative rotation. Reset's forward
     # predictor uses the opposite sign. The products are taken in the state precision and the
     # orthogonality in double precision, as on the host.
-    step = last_dt[0]
-    if force_valid[0] != 0:
+    # The time step and the predictor's sign are those of the body's world.
+    step = last_dt[w]
+    if force_valid[w] != 0:
         step = -step
     wx, wy, wz = omega[i][0], omega[i][1], omega[i][2]
     relative = wp.mat33d(

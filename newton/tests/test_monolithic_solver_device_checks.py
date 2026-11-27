@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic import articulation, state_checks
+from newton._src.solvers.monolithic import articulation, articulation_state, state_checks
 from newton._src.solvers.monolithic.floating import ROOT_STATE_MESSAGES
 from newton._src.solvers.monolithic.rigid import RIGID_STATE_MESSAGES, _close
 from newton._src.solvers.monolithic.solver_types import _StepFailure
@@ -532,7 +532,21 @@ def test_rigid_state_validation(test, device):
         flags, world = rigid.state_flags, rigid.world
         rigid.state_flags = wp.zeros((3, len(RIGID_STATE_MESSAGES)), dtype=int, device=device)
         rigid.world = wp.array(np.r_[np.full(rigid.count - 1, 2), 1].astype(np.int32), device=device)
+        # The time step and the predictor's sign are held per world: three worlds have three of each.
+        # World 0 holds no body; its values are wrong and must not be read.
+        per_world = {"last_dt": history.last_dt, "force_valid": history.force_valid}
+        history.last_dt = wp.array(
+            np.r_[0.5, np.tile(saved["last_dt"], 2)].astype(saved["last_dt"].dtype),
+            dtype=history.last_dt.dtype,
+            device=device,
+        )
+        history.force_valid = wp.array(
+            np.r_[1 - saved["force_valid"], np.tile(saved["force_valid"], 2)].astype(np.int32), dtype=int, device=device
+        )
         try:
+            rigid.check_state(state)
+            with test.subTest(precision=precision, case="worlds", failed=None):
+                np.testing.assert_array_equal(rigid.state_flags.numpy(), 0)
             for message in RIGID_STATE_MESSAGES:
                 name = next(n for n, (_, expected) in cases.items() if expected == message)
                 overwrite = cases[name][0]
@@ -548,6 +562,7 @@ def test_rigid_state_validation(test, device):
                     arrays[key].assign(saved[key])
         finally:
             rigid.state_flags, rigid.world = flags, world
+            history.last_dt, history.force_valid = per_world["last_dt"], per_world["force_valid"]
         rigid.validate(state)
 
 
@@ -1282,6 +1297,99 @@ def test_checks_take_worlds_from_the_partition(test, device):
     test.assertIs(k.tree_world, worlds.world("tree"))
 
 
+def test_check_launches_use_class_worlds(test, device):
+    """Every check is launched with the world map of its elements' class and the element's width."""
+    from newton._src.solvers.monolithic import coupled_kernels, floating, joint_parameters, rigid  # noqa: PLC0415
+    from newton._src.solvers.monolithic.world_fields import STANDARD  # noqa: PLC0415
+    from newton.tests.test_monolithic_joint_floating_base import make_solver  # noqa: PLC0415
+    from newton.tests.test_monolithic_joint_floating_drive import H, _drive_terms_options, driven_chain  # noqa: PLC0415
+
+    launch = wp.launch
+
+    def recorded(call):
+        """The (kernel, inputs) of every launch ``call`` makes."""
+        launches = []
+
+        def record(kernel, dim, inputs=(), *args, **kwargs):
+            launches.append((kernel, list(inputs)))
+            return launch(kernel, dim, inputs, *args, **kwargs)
+
+        with patch.object(wp, "launch", record):
+            call()
+        return launches
+
+    def of(launches, kernel):
+        found = [inputs for launched, inputs in launches if launched is kernel]
+        test.assertTrue(found, kernel.key)
+        return found
+
+    # Without graphs every validation launches its kernels (a captured graph replays them).
+    model = mws.build_model("floating", [0], device=device)
+    run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=False)
+    control, state = run.create_control(), run.create_state(dt=mws.DT)
+    mws.set_control(control, "floating", [0], 0)
+    run.step(state, state, control, dt=mws.DT)
+    states, worlds, history = run._states, run._states.worlds, state._monolithic_coupled
+    launches = recorded(lambda: states.validate(state))
+    arrays = {name: value for name, value in vars(history).items() if isinstance(value, wp.array)}
+    arrays.update({name: getattr(state, name) for name in STANDARD if getattr(state, name, None) is not None})
+    fields = {array.ptr: (name, array) for name, array in arrays.items() if array.size}
+    seen = set()
+    for values, width, world, _flags, _slot in of(launches, state_checks.finite_in_world):
+        name, array = fields[values.ptr]
+        element_class = states.classes.get(name) or STANDARD[name]
+        with test.subTest(field=name):
+            test.assertIs(world, worlds.world(element_class))
+            # The values of one element: the scalars of its type, times the columns of a 2-D field.
+            test.assertEqual(width * array.shape[0], values.size)
+            test.assertEqual(world.shape[0], array.shape[0])
+        seen.add(element_class)
+    test.assertLessEqual(
+        {"joint_coord", "joint_dof", "body", "tree_joint", "link", "rigid", "floating_root", "world"}, seen
+    )
+    (inputs,) = of(launches, state_checks.history_check)
+    test.assertIs(inputs[6], state.joint_q)
+    test.assertIs(inputs[7], state.joint_qd)
+    test.assertIs(inputs[10], worlds.world("joint_coord"))
+    test.assertIs(inputs[11], worlds.world("joint_dof"))
+    (inputs,) = of(launches, state_checks.particle_check)
+    test.assertIs(inputs[11], worlds.world("particle"))
+    (inputs,) = of(launches, articulation._tree_inertia_positive)
+    test.assertIs(inputs[2], worlds.world("tree"))
+    (inputs,) = of(launches, rigid._validate_state)
+    test.assertIs(inputs[16], worlds.world("rigid"))
+    (inputs,) = of(launches, floating._validate_roots)
+    test.assertIs(inputs[8], worlds.world("floating_root"))
+    # The checks before a step starts.
+    launches = recorded(lambda: run.step(state, state, control, dt=mws.DT))
+    (inputs,) = of(launches, coupled_kernels.freeze_step_forces)
+    test.assertIs(inputs[6], control.joint_f)
+    test.assertIs(inputs[7], control.joint_target_q)
+    test.assertIs(inputs[11], worlds.world("joint_dof"))
+    test.assertEqual(control.joint_target_q.size, model.joint_coord_count)
+    test.assertNotEqual(model.joint_coord_count, model.joint_dof_count)
+    test.assertIs(inputs[12], worlds.world("joint_coord"))
+    test.assertIs(inputs[13], worlds.world("body"))
+    (inputs,) = of(launches, floating._snapshot_controls)
+    test.assertIs(inputs[13], worlds.world("floating_root"))
+    (inputs,) = of(launches, rigid._freeze_forces)
+    test.assertIs(inputs[9], worlds.world("rigid"))
+    # Joint terms, on a chain with driven joints; and the checks of a reset.
+    driven = make_solver(driven_chain(device), precision="fp32", use_cuda_graph=False, **_drive_terms_options())
+    control, state = driven.create_control(), driven.create_state(dt=H)
+    worlds = driven._states.worlds
+    launches = recorded(lambda: driven.step(state, state, control, dt=H))
+    (inputs,) = of(launches, joint_parameters._validate_joint_term_inputs)
+    test.assertIs(inputs[6], worlds.world("joint_dof"))
+    launches = recorded(lambda: driven.reset_state(state, dt=H))
+    (inputs,) = of(launches, articulation_state._check_link_rates)
+    test.assertIs(inputs[6], worlds.world("link"))
+    (inputs,) = of(launches, articulation_state._check_revolute_rates)
+    test.assertIs(inputs[4], worlds.world("tree_dof"))
+    (inputs,) = of(launches, floating._validate_coordinates)
+    test.assertIs(inputs[4], worlds.world("floating_root"))
+
+
 def test_state_checks_flag_their_world(test, device):
     """Each state and input check kernel flags a failure in the world of its element, on three worlds."""
     from newton._src.solvers.monolithic import coupled_kernels, joint_parameters, rigid  # noqa: PLC0415
@@ -1531,6 +1639,105 @@ def test_state_checks_flag_their_world(test, device):
                 )
                 np.testing.assert_array_equal(result, expected, err_msg=name)
 
+        with test.subTest(dtype=native.__name__, kernel="step inputs, more gravity entries than worlds"):
+            # A Model of three Newton worlds whose actors the solver holds as one world.
+            gravity = np.tile((0.0, 0.0, -9.81), (3, 1)).astype(np.float32)
+            gravity[2, 1] = nan
+            result = wp.zeros((1, 4), dtype=int, device=device)
+            wp.launch(
+                coupled_kernels.freeze_step_forces,
+                6,
+                [
+                    wp.array(np.zeros((3, 6), dtype=np.float32), dtype=wp.spatial_vector, device=device),
+                    wp.array(gravity, dtype=wp.vec3, device=device),
+                    reals([1.0, 2.0, 3.0]),
+                    ints([0, 1, 2]),
+                    ints([2, 0, 1]),
+                    ints(np.arange(6)),
+                    *(wp.zeros(6, dtype=float, device=device) for _ in range(3)),
+                    wp.zeros(3, dtype=vector, device=device),
+                    wp.zeros(6, dtype=dtype, device=device),
+                    ints(np.zeros(6)),
+                    ints(np.zeros(6)),
+                    ints(np.zeros(3)),
+                    result,
+                ],
+                device=device,
+            )
+            np.testing.assert_array_equal(result.numpy(), [[0, 0, 0, 1]])
+
+        with test.subTest(dtype=native.__name__, kernel="rigid history"):
+            # Three bodies in worlds 1, 2, 0. Every world has its own time step and predictor sign,
+            # and each body's symmetric rate makes its relative rotation orthogonal for its world's.
+            body_world = [1, 2, 0]
+            steps, published = np.array([1e-3, 0.2, 0.05]), np.array([0, 1, 1])
+            axes = np.array([[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, 1.0, 0.0]])
+            omega, vsym = np.zeros((3, 3)), np.zeros((3, 6))
+            for body, world in enumerate(body_world):
+                h, sign = steps[world], -1.0 if published[world] else 1.0
+                rate = 0.1 / h * axes[body]
+                cross = np.array([[0, -rate[2], rate[1]], [rate[2], 0, -rate[0]], [-rate[1], rate[0], 0]])
+                symmetric = sign * h * (cross @ cross) / (1 + np.sqrt(1 - h * h * rate @ rate))
+                relative = np.eye(3) + sign * h * (cross + symmetric)
+                np.testing.assert_allclose(relative @ relative.T, np.eye(3), atol=1e-13)
+                # The other sign, or twice the step, is far from orthogonal.
+                for other in (
+                    np.eye(3) - sign * h * (cross + symmetric),
+                    np.eye(3) + sign * 2 * h * (cross + symmetric),
+                ):
+                    test.assertGreater(abs(other @ other.T - np.eye(3)).max(), 1e-3)
+                omega[body] = rate
+                vsym[body] = [symmetric[i, j] for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))]
+            quaternion = wp.quatd if dtype == wp.float64 else wp.quat
+            identity = np.tile((0.0, 0.0, 0.0, 1.0), (3, 1))
+            centers = np.arange(9.0).reshape(3, 3)
+            mirror = np.hstack([centers, identity])
+
+            def history_flags(
+                step_of_world,
+                published_of_world,
+                dtype=dtype,
+                state=(identity, centers, mirror, vsym, omega, body_world, quaternion, native),
+            ):
+                identity, centers, mirror, vsym, omega, body_world, quaternion, native = state
+                rotations = wp.array(identity.astype(native), dtype=quaternion, device=device)
+                com = vectors(centers)
+                tolerance = 1e-10 if dtype == wp.float64 else 1e-6
+                flags = wp.zeros((3, 4), dtype=int, device=device)
+                wp.launch(
+                    rigid._validate_state,
+                    3,
+                    [
+                        rotations,
+                        com,
+                        rotations,
+                        com,
+                        wp.array(vsym.astype(native), dtype=dtype, device=device),
+                        vectors(omega),
+                        reals(step_of_world),
+                        ints(published_of_world),
+                        wp.array(mirror.astype(native), dtype=dtype, device=device),
+                        wp.zeros((3, 6), dtype=dtype, device=device),
+                        reals(mirror.ravel()),
+                        reals(np.zeros(18)),
+                        ints([0, 7, 14]),
+                        ints([0, 6, 12]),
+                        dtype(tolerance),
+                        wp.float64(tolerance),
+                        ints(body_world),
+                        flags,
+                    ],
+                    device=device,
+                )
+                return flags.numpy()
+
+            np.testing.assert_array_equal(history_flags(steps, published), 0)
+            # The step of world 2 doubled: only its body, the second, fails.
+            np.testing.assert_array_equal(history_flags(steps * [1, 1, 2], published), rows((3, 4), {(2, 1): 1}))
+            # The predictor sign of world 1 flipped: only its body, the first, fails.
+            np.testing.assert_array_equal(history_flags(steps, [0, 0, 1]), rows((3, 4), {(1, 1): 1}))
+            np.testing.assert_array_equal(history_flags(steps, [1, 1, 1]), rows((3, 4), {(0, 1): 1}))
+
         with test.subTest(dtype=native.__name__, kernel="rigid forces"):
             # Three rigid bodies on Model bodies 2, 0, 1, each with six DOFs.
             bodies, dofs, rigid_world = ints([2, 0, 1]), ints([12, 0, 6]), ints([1, 2, 0])
@@ -1659,6 +1866,31 @@ def test_material_history_after_device_checks(test, device):
     history.bound_x.assign(bound_x)
     test.assertEqual(_message(run.step, state, state, control, dt=0.001), cable)
     history.cable_bound_theta.assign(theta)
+    # With a distinct output state: the incoming state's material history comes before anything of
+    # the output state, and the output state's before the shape of a control array.
+    wrong_shape = run.create_control()
+    wrong_shape.joint_f = wp.zeros(control.joint_f.size + 1, dtype=float, device=device)
+    for name, edit_source, edit_target, given, expected in (
+        ("incoming history, output values", "cable", "nan", control, cable),
+        ("incoming history, output structure", "cable", "structure", control, cable),
+        ("output history, control shape", None, "cable", wrong_shape, cable),
+        ("output values, control shape", None, "nan", wrong_shape, "Nonfinite articulation state: body_f"),
+        ("control shape alone", None, None, wrong_shape, "Invalid articulation control: joint_f"),
+    ):
+        source, target = run.create_state(dt=0.001), run.create_state(dt=0.001)
+        source.assign(state)
+        target.assign(state)
+        for edited, kind in ((source, edit_source), (target, edit_target)):
+            if kind == "cable":
+                edited._monolithic_coupled.cable_bound_theta.assign(theta + 1.0)
+            elif kind == "nan":
+                values = edited.body_f.numpy()
+                values.reshape(-1)[0] = np.nan
+                edited.body_f.assign(values)
+            elif kind == "structure":
+                edited.body_qd = wp.zeros(1, dtype=wp.spatial_vector, device=device)
+        with test.subTest(case=name):
+            test.assertEqual(_message(run.step, source, target, given, dt=0.001), expected)
     run.step(state, state, control, dt=0.001)
     test.assertFalse(run.last_stats.rolled_back, run.last_stats)
 
@@ -1732,6 +1964,10 @@ def test_reports_read_every_world(test, device):
     test.assertIn("unit quaternions", _message(roots.report_coordinates, third_world(roots.coordinate_flags, 1)))
     test.assertIn("dt * |omega| < 1", _message(states.report_rates, np.array([0, 0, 1])))
     test.assertEqual(_message(k.report_inertia, np.array([0, 0, 1])), INERTIA_MESSAGE)
+    # The step's input status: a check failed when it failed in any world.
+    status = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 1]])
+    np.testing.assert_array_equal(run._failed_inputs(status), [False, True, False, True])
+    np.testing.assert_array_equal(run._failed_inputs(np.zeros((3, 4), dtype=int)), False)
     test.assertEqual(_message(terms.report_targets, np.array([0, 0, 1])), "Nonfinite joint control")
     test.assertEqual(_message(terms.report_targets, np.array([0, 1, 2])), "Duplicate driven joint_f")
     test.assertIsNone(_message(terms.report_targets, np.array([0, 0, 0])))
@@ -1778,6 +2014,7 @@ for _function in (
     test_step_input_checks,
     test_driven_root_input_checks,
     test_checks_take_worlds_from_the_partition,
+    test_check_launches_use_class_worlds,
     test_state_checks_flag_their_world,
     test_step_start_checks,
     test_material_history_after_device_checks,
