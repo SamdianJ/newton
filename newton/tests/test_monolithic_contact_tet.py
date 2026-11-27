@@ -68,12 +68,19 @@ DISABLED_DIGEST = {
 }
 #: Soft-minimum constants for the oracle (``tet_contact_oracle.soft_min``).
 SOFTMIN = {"kappa": DISTANCE_SMOOTHING, "window": DISTANCE_WINDOW, "terms": DISTANCE_TERMS, "taper": DISTANCE_TAPER}
-#: Pool records of the 29 one-term contacts of ``tilted_pair`` (TILTED, CPU; ``one_term_digest``), captured at PR3a
-#: HEAD 0c76d2f2 (``PYTHONPATH`` at an export of that commit) for the contacts the PR3s code finds with one window
-#: term: one-term windows must keep the nearest-triangle response bit for bit.
+#: Pool records of the 29 one-term contacts of ``tilted_pair`` (TILTED; ``one_term_digest``), captured at PR3a HEAD
+#: 0c76d2f2 (``PYTHONPATH`` at an export of that commit) for the contacts the PR3s code finds with one window term, on
+#: the CPU and on CUDA (eager, RTX 5070 Ti, sm_120): one-term windows must keep the nearest-triangle response bit for
+#: bit on each device.
 ONE_TERM_DIGEST = {
-    "fp64": "9ba37d6a2c27e6f8c5935b67a852b9dcf953de68f5c8e8d3d50a39a7d0d8c6b2",
-    "fp32": "7723b887e056316fe22f7abe1a02c1b8fadb321a34a52a354b88edbec383ee43",
+    "cpu": {
+        "fp64": "9ba37d6a2c27e6f8c5935b67a852b9dcf953de68f5c8e8d3d50a39a7d0d8c6b2",
+        "fp32": "7723b887e056316fe22f7abe1a02c1b8fadb321a34a52a354b88edbec383ee43",
+    },
+    "cuda": {
+        "fp64": "993540025889f8960cc510a8c5e121be6fcc5c07a6747802b44b53145ff1e56c",
+        "fp32": "2a418dfec0ea95c4230461e2d0409c7ad718b1557ba6f866c8297dec6220b79d",
+    },
 }
 
 
@@ -1341,8 +1348,9 @@ def one_term_digest(contact, identities):
 def test_one_term_windows_match_pr3a(test, device):
     """A contact whose soft-minimum window holds one triangle keeps PR3a's nearest-triangle response bit for bit:
     the pool records of the 29 one-term contacts of the tilted-cube pair (face, edge and vertex contacts, loaded and
-    inert) equal the capture at PR3a HEAD 0c76d2f2, FP64 and FP32 (CPU captures, ``ONE_TERM_DIGEST``). The same
+    inert) equal the capture at PR3a HEAD 0c76d2f2, FP64 and FP32, CPU and CUDA (``ONE_TERM_DIGEST``). The same
     scene also holds contacts of up to six terms (plan PR3s test 3)."""
+    captured = ONE_TERM_DIGEST["cpu" if wp.get_device(device).is_cpu else "cuda"]
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             solver, state, _ranges = contact_solver(device, tilted_pair(), precision=precision, config=TILTED)
@@ -1355,7 +1363,7 @@ def test_one_term_windows_match_pr3a(test, device):
             test.assertEqual(int(one.sum()), 29)
             test.assertGreater(int((one & (energy > 0)).sum()), 0)
             test.assertEqual(contact.window_statistics()["max_terms"], DISTANCE_TERMS)
-            test.assertEqual(one_term_digest(contact, {int(v) for v in ids[one]}), ONE_TERM_DIGEST[precision])
+            test.assertEqual(one_term_digest(contact, {int(v) for v in ids[one]}), captured[precision])
 
 
 def test_soft_minimum_matches_oracle(test, device):
@@ -1958,15 +1966,9 @@ for _test in (
     test_coplanar_neighbour_tilts_the_force_boundedly,
     test_truncated_curvature_matches_reference,
     test_zero_distance_with_tied_triangles,
+    test_one_term_windows_match_pr3a,
 ):
     add_function_test(TestMonolithicContactTet, _test.__name__, _test, devices=devices)
-# The one-term digests were captured on the CPU.
-add_function_test(
-    TestMonolithicContactTet,
-    "test_one_term_windows_match_pr3a",
-    test_one_term_windows_match_pr3a,
-    devices=[d for d in devices if d.is_cpu],
-)
 add_function_test(
     TestMonolithicContactTet, "test_graph_matches_eager", test_graph_matches_eager, devices=get_cuda_test_devices()
 )
