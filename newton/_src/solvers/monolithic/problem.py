@@ -611,18 +611,20 @@ class _MonolithicProblem:
             if flags[index]:
                 code = int(flags[index])
                 values = tuple(int(value) for value in source.numpy())
-                # The first failed check is raised; the finiteness flag, the reduced energy (whose finite
-                # terms can overflow in their sum) and later checks may hide behind it. Read on failure only.
-                reduced = self.energy_reduction.result.numpy()[0]
+                check = self._check_bindings[index - 1]
+                # The first failed check is raised; the finiteness flag and later checks may hide behind it.
+                concurrent = bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1
+                if check is self._contact_geometry and not concurrent:
+                    # Finite energy terms can still overflow in their sum. Only the geometry restart uses
+                    # this, so other failed checks (failed trials included) read nothing more.
+                    concurrent = not bool(np.all(np.isfinite(self.energy_reduction.result.numpy()[0])))
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
                     f"{message}: {list(values)}",
-                    check=self._check_bindings[index - 1],
+                    check=check,
                     code=code,
                     values=values,
-                    concurrent=bool(flags[0])
-                    or not bool(np.all(np.isfinite(reduced)))
-                    or int(np.count_nonzero(flags[1:])) > 1,
+                    concurrent=concurrent,
                 )
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
