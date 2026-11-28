@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Capture the complete fixed chain and audit its actual hot-path API calls."""
 
+import gc
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -96,6 +97,30 @@ def test_graph_replay(test, device):
     with wp.ScopedStream(wp.Stream(device)):
         with test.assertRaisesRegex(ValueError, "Stream"):
             graph_plan.replay()
+
+
+def test_capture_pauses_the_collector(test, device):
+    """The collector is off while the solve is captured and back on after, also when the capture fails."""
+    plan = make_plan(device, np.eye(4), [1, 2, 3, 4])
+    plan.set_solve_parameters(regularization=0)
+    wp.load_module(module=impl._initialize_state.module, device=device)
+    enqueue, seen = plan.enqueue_solve, []
+
+    def recorded():
+        seen.append(gc.isenabled())
+        return enqueue()
+
+    test.assertTrue(gc.isenabled())
+    with patch.object(plan, "enqueue_solve", recorded):
+        plan.capture()
+    test.assertEqual(seen, [False])
+    test.assertTrue(gc.isenabled())
+    failing = make_plan(device, np.eye(4), [1, 2, 3, 4])
+    failing.set_solve_parameters(regularization=0)
+    with patch.object(failing, "enqueue_solve", side_effect=RuntimeError("no capture")):
+        with test.assertRaisesRegex(RuntimeError, "no capture"):
+            failing.capture()
+    test.assertTrue(gc.isenabled())
 
 
 def test_graph_terminal_boundaries(test, device):
@@ -280,6 +305,12 @@ def test_fused_products(test, device):
 
 
 add_function_test(TestMonolithicPcgProductionGraph, "test_hot_path", test_hot_path, devices=get_test_devices())
+add_function_test(
+    TestMonolithicPcgProductionGraph,
+    "test_capture_pauses_the_collector",
+    test_capture_pauses_the_collector,
+    devices=[d for d in get_test_devices() if d.is_cuda],
+)
 add_function_test(
     TestMonolithicPcgProductionGraph,
     "test_workspace_graph_reuse",

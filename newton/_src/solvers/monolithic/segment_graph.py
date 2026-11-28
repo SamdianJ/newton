@@ -3,10 +3,31 @@
 
 """Bounded device graphs; host contracts and execution policy stay with callers."""
 
+import gc
 import time
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 
 import warp as wp
+
+
+@contextmanager
+def collector_paused():
+    """Keep the cyclic garbage collector from running while a CUDA graph is captured.
+
+    A collection frees whatever garbage has accumulated, on the capturing
+    stream. Freeing a device texture there (the SDF textures of a Model that
+    is no longer used, for example) is an operation CUDA forbids during
+    capture: the capture fails and later launches crash. The garbage is
+    collected after the capture instead. The collector's state is restored.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 class _SegmentGraphCache:
@@ -42,7 +63,7 @@ class _SegmentGraphCache:
             # Pending writes can survive a first-launch memset (reproduced with
             # Warp 1.17, CUDA driver 12.8 / toolkit 12.9). Replay stays async.
             wp.synchronize_stream(stream)
-            with wp.ScopedCapture(stream=stream) as capture:
+            with collector_paused(), wp.ScopedCapture(stream=stream) as capture:
                 execute()
             graph = capture.graph
             wp.capture_launch(graph, stream=stream)

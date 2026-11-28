@@ -3,7 +3,9 @@
 
 """Check retained graph-cache and linear segments with complete public states."""
 
+import gc
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -77,6 +79,62 @@ def test_segment_additive_capture(test, device):
     cache.enabled = False
     cache.run("increment", (), (result,), execute, warmup=False)
     np.testing.assert_array_equal(result.numpy(), 4)
+
+
+def test_capture_pauses_the_collector(test, device):
+    """Garbage is not collected while a segment is captured; the collector's state is restored after."""
+
+    class Node:
+        pass
+
+    def garbage():
+        """An unreachable cycle, as an unused Model and its device objects are; freed only by the collector."""
+        node = Node()
+        node.cycle = node
+        return weakref.ref(node)
+
+    cache = _SegmentGraphCache(device, enabled=True)
+    result = wp.zeros(4, dtype=int, device=device)
+    seen = []
+
+    def execute(reference=None):
+        # Enough new containers for several automatic collections of the youngest generation.
+        junk = [[] for _ in range(50_000)]
+        seen.append((reference() is not None, gc.isenabled(), len(junk)))
+        wp.launch(_increment, 4, [result], device=device)
+
+    test.assertTrue(gc.isenabled())
+    # Outside a capture the same work collects the cycle: the test's garbage is collectable.
+    gc.collect()
+    reference = garbage()
+    execute(reference)
+    test.assertEqual(seen.pop()[:2], (False, True))
+    for name, enabled_before in (("first", True), ("second", False)):
+        gc.collect()
+        reference = garbage()
+        if not enabled_before:
+            gc.disable()
+        try:
+            cache.run(name, (), (result,), lambda reference=reference: execute(reference), warmup=False)
+            with test.subTest(collector_enabled_before=enabled_before):
+                # During the capture the cycle is alive and the collector is off ...
+                test.assertEqual(seen.pop()[:2], (True, False))
+                # ... and after it the collector is as the caller left it.
+                test.assertEqual(gc.isenabled(), enabled_before)
+        finally:
+            gc.enable()
+        gc.collect()
+        test.assertIsNone(reference())
+    test.assertEqual(cache.captures["first"], 1)
+
+    # A capture that fails restores the collector too.
+    def failing():
+        raise RuntimeError("no capture")
+
+    with test.assertRaisesRegex(RuntimeError, "no capture"):
+        cache.run("failing", (), (result,), failing, warmup=False)
+    test.assertTrue(gc.isenabled())
+    np.testing.assert_array_equal(result.numpy(), 3)
 
 
 def test_segments_continuous(test, device):
@@ -289,6 +347,7 @@ class TestMonolithicSegmentGraphs(unittest.TestCase):
 for function in (
     test_segment_reset_after_pending_work,
     test_segment_additive_capture,
+    test_capture_pauses_the_collector,
     test_segments_continuous,
     test_segment_warm_replay,
     test_objective_contact_rebinding,

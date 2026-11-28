@@ -72,6 +72,7 @@ from .pcg_production_kernels import (
     _residual_and_maxima,
     _sum_products,
 )
+from .segment_graph import collector_paused
 
 PCG_POLICY = "masked_smart_restart_v3"
 # A world of at most this many rows takes each dot product in one tile; the result depends on the
@@ -841,7 +842,7 @@ class MaskedPcgPlan:
         if self._products_kernel is not None:
             wp.load_module(module=self._products_kernel.module, device=self.device, block_dim=PRODUCT_BLOCK_DIM)
         try:
-            with wp.ScopedCapture(device=self.device) as capture:
+            with collector_paused(), wp.ScopedCapture(device=self.device) as capture:
                 self.enqueue_solve()
         except Exception:
             self._abort_solve(submitted=False)
