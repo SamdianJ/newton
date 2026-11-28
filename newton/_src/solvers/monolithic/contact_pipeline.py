@@ -127,11 +127,12 @@ class _PooledContactObjective(ContactObjective):
         )
         # Numeric shape pairs use the same canonical endpoint order as the published dictionary.
         samples = self.actor_samples
-        sources, targets = samples.source_shapes, samples.targets
-        self._wrench_flip = sources > targets
-        width = self.model.shape_count
-        self._wrench_keys = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
-        self._wrench_labels = np.asarray([int(a) * width + int(b) for a, b in samples.pair_kinds], dtype=np.int64)
+        if samples.pair_kinds:
+            sources, targets = samples.source_shapes, samples.targets
+            self._wrench_flip = sources > targets
+            width = self.model.shape_count
+            self._wrench_keys = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
+            self._wrench_labels = np.asarray([int(a) * width + int(b) for a, b in samples.pair_kinds], dtype=np.int64)
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
