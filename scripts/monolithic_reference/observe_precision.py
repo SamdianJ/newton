@@ -90,8 +90,8 @@ class Observer:
         np.savez_compressed(path, **data)
         return {"file": path.name, "sha256": runner.sha(path)}
 
-    def _assemble(self, iteration, *, device_result=False):
-        result = self._assemble_native(iteration, device_result=device_result)
+    def _assemble(self, iteration, *, device_result=False, project_contact=False):
+        result = self._assemble_native(iteration, device_result=device_result, project_contact=project_contact)
         self.scale = result[1].numpy().astype(self.run._numpy_dtype) if device_result else result[1].copy()
         self.rows[-1]["scale"] = self.snapshot(
             f"scale-{len(self.rows):04d}",
@@ -126,12 +126,14 @@ class Observer:
         self.base = state_arrays(self.run._accepted)
         return self._take_trial_native(alpha, dt)
 
-    def _evaluate(self, state, dt, *, build_tangent=True):
+    def _evaluate(self, state, dt, *, build_tangent=True, check_physical_bound=False):
         run = self.run
         role = "original" if state is run._original else "trial" if state is run._trial else "accepted"
         error, result = None, None
         try:
-            result = self._evaluate_native(state, dt, build_tangent=build_tangent)
+            result = self._evaluate_native(
+                state, dt, build_tangent=build_tangent, check_physical_bound=check_physical_bound
+            )
             return result
         except Exception as exc:
             error = str(exc)
