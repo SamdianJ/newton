@@ -170,7 +170,8 @@ class SolverMonolithic(SolverBase):
     larger than the nearest distance and at most kappa log 6 (about 1.8 um)
     smaller, and it equals it when one triangle is that near. It keeps the
     gradient continuous where the nearest triangle changes (a sample above
-    a concave crease). A loaded contact touching more than 7 target vertices
+    a concave crease), except within 30 um of the target surface, where the
+    offset tapers off and part of that jump remains. A loaded contact touching more than 7 target vertices
     fails the step as ``CONTACT_OVERFLOW``. Detection is discrete at each
     Newton refresh: fast crossings are not prevented and deep penetration can be
     pushed out on the wrong side. Bodies must start without intersection: the

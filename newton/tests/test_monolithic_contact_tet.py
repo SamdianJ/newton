@@ -1301,13 +1301,16 @@ def test_vertex_sample_on_concave_crease_converges(test, device):
 
 
 def test_vertex_sample_on_concave_crease_near_the_surface_converges(test, device):
-    """A loaded vertex sample on the medial plane of a concave crease, 5e-5 m above the target surface, converges in
-    FP64 and FP32 with normal_stiffness 1e5 and 1e6 N/m^3 (softer than CREASE, so the apex stays this close during
-    the step). Inside the d ~ 0 taper band the gradient keeps the nearest triangle's own gradient at the weight
-    1 - tau - tau' kappa L, and its jump on the medial plane returns at that fraction: with the band 100 kappa
-    (1e-4 m) the nearest triangle alternated at every iterate and these cases ended HARD_FAILURE, as the pole vertex
-    samples of E2 did at d_min 5.5e-5 to 7.3e-5 m (PR3s windows). The convex ridge and the concave crease at 2e-4 m
-    are controls."""
+    """A loaded vertex sample on the medial plane of a concave crease, starting 5e-5 m above the target surface,
+    converges in FP64 and FP32 with normal_stiffness 1e5 and 1e6 N/m^3 (softer than CREASE). Inside the d ~ 0 taper
+    band the gradient keeps the nearest triangle's own gradient at the weight 1 - tau - tau' kappa L, and its jump on
+    the medial plane returns at that fraction: with the band 100 kappa (1e-4 m) the nearest triangle alternated at
+    every iterate and these cases ended HARD_FAILURE, as the pole vertex samples of E2 did at d_min 5.5e-5 to 7.3e-5 m
+    (PR3s windows). The apex must end between the band and 1e-4 m (it ends near 5.3e-5 and 8.1e-5 m), so the case
+    stays where the former band failed. Inside the band (within DISTANCE_TAPER kappa of the surface) part of the jump
+    remains; that region is not covered here. The convex ridge and the concave crease at 2e-4 m are controls."""
+    band = DISTANCE_TAPER * DISTANCE_SMOOTHING
+    tilt = np.cos(np.arctan(np.sqrt(2.0) * 0.05))
     for precision in PRECISIONS:
         for stiffness in (1.0e5, 1.0e6):
             for name, slope, gap in (("concave", 0.05, 5.0e-5), ("convex", -0.05, 5.0e-5), ("concave", 0.05, 2.0e-4)):
@@ -1330,6 +1333,11 @@ def test_vertex_sample_on_concave_crease_near_the_surface_converges(test, device
                         f"{status} ({stats.status}, {stats.failure_reason}) after {stats.nonlinear_iterations} "
                         "iterations",
                     )
+                    if name == "concave" and gap < 1.0e-4:
+                        # On the medial plane the distance to either crease face is the height times cos(theta).
+                        end = (float(state.particle_q.numpy()[apex, 2]) - 1.0e-2) * tilt
+                        test.assertGreater(end, band)
+                        test.assertLess(end, 1.0e-4)
 
 
 def one_term_digest(contact, identities):
@@ -1549,10 +1557,12 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
     """FP64, crease fixture, the apex moved along four paths (plan PR3s test 4): across the medial plane of the
     concave crease (where the nearest-triangle gradient jumps by load |n_a - n_b|), across the window boundary
     (the second crease triangle leaves the window at d_t - d_min = 40 kappa), across the face/edge region boundaries
-    of the convex ridge, and down through the taper band into the target (d_min from 1.5e-4 m, 15 times the 10 kappa
+    of the convex ridge, and down through the taper band into the target (d_min from 1.5e-4 m, 5 times the 30 kappa
     band, to -20 kappa: the sign flips). Along each path the energy agrees with the trapezoid rule on the residual, the
     residual changes by at most 5 % of its largest value between neighbouring points (no jump), and the apex contact's
-    energy equals the oracle to 1e-12."""
+    energy equals the oracle to 1e-12. On the taper path the normal force stays outward and falls by at most 3 % as the
+    apex goes deeper: D'' = -tau'' kappa L grows as 1 / band^2 and makes the normal energy non-convex inside a narrow
+    band (two terms at eps = 500 kappa: about 1.8 % at 30 kappa, 12 % at 10 kappa; measured 2.0 % and 11.5 %)."""
     kappa = DISTANCE_SMOOTHING
     across = np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0)
     down = np.array([0.0, 0.0, -1.0])
@@ -1601,6 +1611,11 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
                 test.assertTrue((terms >= 2).all())
             if name == "window":
                 test.assertGreater(int(terms[0]), int(terms[-1]))
+            if name == "taper":
+                # Going down is going deeper: the outward force is the energy gradient along the path.
+                test.assertGreater(along.min(), 0.0)
+                peak = np.maximum.accumulate(along)
+                test.assertLessEqual(((peak - along) / peak).max(), 0.03)
 
 
 @wp.kernel
@@ -2005,8 +2020,8 @@ def test_zero_distance_with_tied_triangles(test, device):
     """Plan PR3s review round 1, MINOR 1: a tet vertex moved exactly onto the interior vertex of a flat top face (d_min
     = 0, the six triangles around the vertex all at distance 0) takes the nearest-triangle response: no curvature,
     support on the nearest triangle only, force load n with load = w k eps and n the vertex's pseudo-normal +z. Just
-    above and just below (d = +-1e-9 m, inside the taper band with tau ~ 1e-11) the soft-minimum response agrees with
-    it to the load's change k w 1e-9 and the taper's slope term (relative tau' kappa log 6 ~ 5e-8). Positions are
+    above and just below (d = +-1e-9 m, inside the taper band with tau ~ 4e-13) the soft-minimum response agrees with
+    it to the load's change k w 1e-9 and the taper's slope term (relative tau' kappa log 6 ~ 2e-9). Positions are
     exact binary fractions, so the anchor-relative distance is 0."""
     vertices, tets, _edges, valence = flat_target(origin=(-5.0e-3, -5.0e-3, -5.0e-3))
     centre = int(np.flatnonzero(valence == 6)[0])

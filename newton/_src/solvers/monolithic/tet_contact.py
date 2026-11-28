@@ -114,10 +114,12 @@ DISTANCE_WINDOW = 40.0
 #: At most this many triangles (a vertex's full ring) enter: the nearest, then the others by (d_t, triangle) (K18).
 DISTANCE_TERMS = 6
 #: The soft-minimum offset tapers to zero over 0 <= d_min <= DISTANCE_TAPER kappa (continuity where s flips). Inside
-#: the band the nearest triangle's own gradient keeps the weight 1 - tau - tau' kappa L, so its jump on a concave
-#: crease returns at that fraction: a narrow band (10 kappa = 10 um, |tau' kappa L| <= 0.34) confines it to samples
-#: already within 10 um of the target surface (P9e PR3s; with 100 kappa E2's pole vertex samples stopped at 55-73 um).
-DISTANCE_TAPER = 10.0
+#: the band the nearest triangle's own gradient keeps the weight 1 - tau - tau' kappa L, so its jump on a concave crease
+#: returns at that fraction, while D'' = -tau'' kappa L (growing as 1 / band^2) can make the normal energy non-convex
+#: for deep samples with near-tied triangles. 30 kappa balances the two (P9e PR3s): |tau' kappa L| <= 0.11, the normal
+#: curvature w k (D'^2 + g D'') stays >= -4.6 w k at eps = 500 kappa; 100 kappa stopped E2's pole vertex samples at
+#: d_min 55-73 um, 10 kappa stopped E2 steps 554-557.
+DISTANCE_TAPER = 30.0
 #: Distinct target vertices of one contact: a full ring of ``DISTANCE_TERMS`` triangles (plan K20).
 TARGET_VERTICES = 7
 #: Support components of one contact: a triangle sample's three vertices and the target vertices (plan K20); a
