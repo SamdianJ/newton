@@ -80,6 +80,34 @@ def test_owner_evaluation_stays_on_device(test, device):
         run._evaluate(run._accepted, 0.001, build_tangent=False, device_result=True)
 
 
+def test_candidate_graph_bindings(test, device):
+    """Retain every input from both states, including new arrays on either owner."""
+    _, solver = scene(
+        mechanical=True,
+        rigid=True,
+        tet=True,
+        precision="fp32",
+        device=device,
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+    )
+    state = solver.create_state(dt=0.001)
+    solver.step(state, state, solver.create_control(), dt=0.001)
+    problem = solver._problem
+    accepted, trial = solver._accepted, solver._trial
+    for _ in range(2):
+        first, second = problem._buffers(accepted), problem._buffers(trial)
+        joined = problem._buffers(accepted, trial)
+        test.assertEqual({id(a) for a in joined}, {id(a) for a in (*first, *second)})
+        test.assertLess(len(joined), len(first) + len(second))
+        test.assertEqual(sum(a is problem.alpha for a in joined), 1)
+        accepted.particle_q = wp.clone(accepted.particle_q)
+        trial.joint_q = wp.clone(trial.joint_q)
+    owner, name, _ = problem._owner_bindings[0]
+    with patch.object(owner, name, None), test.assertRaisesRegex(ValueError, "Invalid graph buffer binding"):
+        problem._buffers(accepted, trial)
+
+
 def test_state_geometry(test, device):
     """Use owner maps and the left rotation logarithm for actual mixed-state motion."""
     for precision in ("fp32", "fp64"):
@@ -295,6 +323,53 @@ def test_step_inputs(test, device):
             run._snapshot_material_control(control)
 
 
+def test_trial_metrics_packet(test, device):
+    """Compare every trial metric and displacement with separate native reductions across state swaps."""
+    _, run = scene(
+        mechanical=True,
+        rigid=True,
+        tet=True,
+        precision="fp32",
+        device=device,
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+    )
+    state = run.create_state(dt=0.001)
+    control = run.create_control()
+    force = control.joint_f.numpy().copy()
+    force[0] = 1e-3
+    control.joint_f.assign(force)
+    problem = run._problem
+    collect = problem.trial_metrics
+    samples = []
+
+    def check(residual):
+        expected_merit = problem.merit()
+        expected_state = problem.difference(run._accepted, run._trial)
+        expected_step = expected_state.numpy().copy()
+        expected_dot, expected_noise, expected_moved = problem.trial_summary(residual, expected_state)
+        merit, step, dot, noise, moved = collect(residual)
+        for actual, expected in (
+            (merit, expected_merit),
+            (step.numpy(), expected_step),
+            (dot, expected_dot),
+            (noise, expected_noise),
+            (moved, expected_moved),
+        ):
+            test.assertEqual(np.asarray(actual).dtype, np.asarray(expected).dtype)
+            test.assertEqual(np.asarray(actual).tobytes(), np.asarray(expected).tobytes())
+        samples.append(float(merit))
+        return merit, step, dot, noise, moved
+
+    with patch.object(problem, "trial_metrics", check):
+        for _ in range(2):
+            run.step(state, state, control, dt=0.001)
+            test.assertTrue(run.last_stats.converged, run.last_stats)
+    test.assertGreaterEqual(len(samples), 2)
+    if device.is_cuda:
+        test.assertEqual(run._graphs.replays["nonlinear_trial_metrics"], len(samples))
+
+
 def test_step_group_units(test, device):
     """Keep global scaled RMS and rigid physical RMS distinct in the same reduction."""
     for precision in ("fp32", "fp64"):
@@ -422,11 +497,13 @@ for name, function in (
     ("test_complete_energy", test_complete_energy),
     ("test_owner_evaluation_stays_on_device", test_owner_evaluation_stays_on_device),
     ("test_state_geometry", test_state_geometry),
+    ("test_candidate_graph_bindings", test_candidate_graph_bindings),
     ("test_required_contributions", test_required_contributions),
     ("test_invalid_contributions", test_invalid_contributions),
     ("test_mixed_iteration_payloads", test_mixed_iteration_payloads),
     ("test_step_inputs", test_step_inputs),
     ("test_step_group_units", test_step_group_units),
+    ("test_trial_metrics_packet", test_trial_metrics_packet),
     ("test_composed_continuation", test_composed_continuation),
 ):
     add_function_test(TestProblem, name, function, devices=get_test_devices())

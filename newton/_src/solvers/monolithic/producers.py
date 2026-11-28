@@ -935,7 +935,7 @@ class ContactProducer(_Producer):
         surface = contact._batch.material_surface
         if surface is not None:
             try:
-                surface.update(state, solver._displacement(state), check=False)
+                surface.evaluate(state, solver._displacement(state))
             except ValueError as error:
                 raise _StepFailure(solver.Status.NONFINITE, str(error)) from error
         evaluate = contact.evaluate

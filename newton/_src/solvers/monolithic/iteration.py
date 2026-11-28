@@ -211,9 +211,7 @@ def iterate(solver, dt):
                 if trial is None or not problem.domain(self._accepted, self._trial):
                     continue
                 te, _, ta = trial
-                trial_value = problem.merit()
-                effective = problem.difference(self._accepted, self._trial)
-                slope_dot, weighted, moved = problem.trial_summary(residual, effective)
+                trial_value, effective, slope_dot, weighted, moved = problem.trial_metrics(residual)
                 slope = slope_dot / alpha
                 # Rounding allowances in the selected precision for energy, merit and slope.
                 allowance = native(128) * eps

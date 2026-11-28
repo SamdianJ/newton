@@ -118,6 +118,11 @@ class _MonolithicProblem:
         self.energy_reduction = SegmentedReduction(
             count, [np.arange(count)], 2, dtype=solver._dtype, device=solver.model.device
         )
+        self._trial_packet = (
+            wp.empty_like(solver._group_reduction.result)
+            if solver.model.device.is_cuda and solver._graphs.enabled and solver._dtype == wp.float32
+            else None
+        )
         self._physical_bound = solver._dtype == wp.float32
         self.meets_physical_bound = False
         self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
@@ -201,7 +206,7 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_predict",
             (),
-            [*self._buffers(state_in), *self._buffers(solver._accepted), solver._delta],
+            [*self._buffers(state_in, solver._accepted), solver._delta],
             execute,
         )
 
@@ -402,25 +407,66 @@ class _MonolithicProblem:
             group: {"ratio": float(value), "rounding_limited": int(count)}
             for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
         }
-        merit = native(np.sqrt(merit_square / native(max(1, criterion.tau.size))))
+        merit = self._merit_from_square_sum(merit_square)
         return Assessment(bool(ratios[0] <= 1), merit, caps)
 
     def merit(self):
         solver, criterion = self.solver, self.solver._criterion
         criterion.assess(solver._complete_r)
-        native = solver._numpy_dtype
-        return native(np.sqrt(criterion.square_sum.numpy()[0] / native(max(1, criterion.tau.size))))
+        return self._merit_from_square_sum(criterion.square_sum.numpy()[0])
+
+    def _merit_from_square_sum(self, square_sum):
+        native = self.solver._numpy_dtype
+        return native(np.sqrt(square_sum / native(max(1, self.solver._criterion.tau.size))))
 
     def posterior_norms(self, error):
         return iteration_device.posterior(self.solver, error)
 
     def trial_summary(self, residual, effective):
-        values = iteration_device.trial(self.solver, residual, effective)
+        return self._step_summary(iteration_device.trial(self.solver, residual, effective))
+
+    def _step_summary(self, values):
         # Global statistics retain scaled motion; rigid groups report physical
         # COM/rotation increments, as in the existing publication contract.
         squares = np.where(self._step_physical, values[:, 3], values[:, 2])
         moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
         return values[0, 0], values[0, 1], moved
+
+    def trial_metrics(self, residual):
+        """Collect merit, slope, rounding scale and group motion after the trial domain check."""
+        solver = self.solver
+        if self._trial_packet is None:
+            merit = self.merit()
+            effective = self.difference(solver._accepted, solver._trial)
+            return merit, effective, *self.trial_summary(residual, effective)
+
+        criterion = solver._criterion
+        reduction = solver._group_reduction
+        effective = solver._effective_device
+        packet = self._trial_packet
+
+        def execute():
+            criterion.assess(solver._complete_r)
+            self._write_difference(solver._accepted, solver._trial)
+            iteration_device.reduce_trial(solver, residual, effective)
+            wp.copy(packet, reduction.result)
+            # Trial reductions use four of five columns. Carry the native merit sum in the spare column.
+            wp.copy(packet.flatten(), criterion.square_sum, dest_offset=4, count=1)
+
+        buffers = [
+            *self._buffers(solver._accepted, solver._trial),
+            *criterion.buffers(),
+            *reduction.buffers(),
+            residual,
+            solver._linear.scale,
+            solver._delta,
+            effective,
+            solver._row_terms,
+            packet,
+        ]
+        solver._graphs.run("nonlinear_trial_metrics", (), buffers, execute)
+        values = packet.numpy()
+        return self._merit_from_square_sum(values[0, 4]), effective, *self._step_summary(values)
 
     def unrepresentable(self, effective, eps):
         return iteration_device.representable(self.solver, effective, eps)
@@ -435,8 +481,7 @@ class _MonolithicProblem:
                 producer.candidate(solver, solver._accepted, solver._trial, solver._delta, alpha, dt)
 
         buffers = [
-            *self._buffers(solver._accepted),
-            *self._buffers(solver._trial),
+            *self._buffers(solver._accepted, solver._trial),
             solver._delta,
             solver._cable_target_x,
             solver._cable_target_theta,
@@ -503,17 +548,18 @@ class _MonolithicProblem:
         """Write actual tangent displacement through each owner's state geometry."""
         solver = self.solver
 
-        def execute():
-            for producer in self.owners:
-                producer.difference(solver, accepted, trial, solver._effective_device)
-
         solver._graphs.run(
             "problem_difference",
             (),
-            [*self._buffers(accepted), *self._buffers(trial), solver._effective_device],
-            execute,
+            [*self._buffers(accepted, trial), solver._effective_device],
+            lambda: self._write_difference(accepted, trial),
         )
         return solver._effective_device
+
+    def _write_difference(self, accepted, trial):
+        solver = self.solver
+        for producer in self.owners:
+            producer.difference(solver, accepted, trial, solver._effective_device)
 
     def domain(self, accepted, candidate):
         """Check all local charts and trial paths with one status read."""
@@ -527,12 +573,13 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_domain",
             (),
-            [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags],
+            [*self._buffers(accepted, candidate), self.domain_flags],
             execute,
         )
         return not bool(self.domain_flags.numpy()[0])
 
-    def _buffers(self, state):
+    def _buffers(self, *states):
+        """Bind shared owner and step-start storage once per graph segment."""
         solver = self.solver
         buffers = [
             self.dt,
@@ -546,17 +593,22 @@ class _MonolithicProblem:
             solver._cable_torque,
             solver._cable_target_x,
             solver._cable_target_theta,
-            solver._displacement(state),
-            solver._theta_step(state),
-            solver._joint_step(state),
-            *solver._rigid_steps(state),
-            *solver._root_steps(state),
         ]
+        for state in states:
+            buffers.extend(
+                (
+                    solver._displacement(state),
+                    solver._theta_step(state),
+                    solver._joint_step(state),
+                    *solver._rigid_steps(state),
+                    *solver._root_steps(state),
+                )
+            )
         if self._state_fields is None:
             self._state_fields = tuple(
                 name for name, value in vars(solver._accepted).items() if isinstance(value, wp.array)
             )
-        for source in (state, solver._original):
+        for source in (*states, solver._original):
             buffers.extend(getattr(source, name) for name in self._state_fields)
             history = getattr(source, solver._states.namespace)
             buffers.extend(getattr(history, name) for name in solver._states.schema)

@@ -1013,7 +1013,8 @@ class SolverMonolithic(SolverBase):
             raise
         finally:
             if not published:
-                self._restore(state_out)
+                # The original state already snapshots every input field for in-place steps.
+                state_out.assign(self._original if state_out is state_in else self._out_backup)
                 for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                     self._variational.pop(key, None)
             if isinstance(self._variational.get("residual"), wp.array):
@@ -1104,15 +1105,14 @@ class SolverMonolithic(SolverBase):
 
     def _prepare_step(self, state_in, state_out, dt):
         self._dt = dt
-        self._step_generation = max(
-            self._step_generation,
-            int(state_in._monolithic_coupled.force_generation.numpy()[0]),
-            int(state_out._monolithic_coupled.force_generation.numpy()[0]),
-        )
-        if self._out_backup is None:
-            self._out_backup = self._states.copy(state_out)
-        else:
-            self._out_backup.assign(state_out)
+        generation = int(state_in._monolithic_coupled.force_generation.numpy()[0])
+        if state_out is not state_in:
+            generation = max(generation, int(state_out._monolithic_coupled.force_generation.numpy()[0]))
+            if self._out_backup is None:
+                self._out_backup = self._states.copy(state_out)
+            else:
+                self._out_backup.assign(state_out)
+        self._step_generation = max(self._step_generation, generation)
         wp.copy(self._frozen_force, state_in.particle_f)
         wp.copy(self._frozen_gravity, self.model.gravity)
         self._problem.predict(state_in)
@@ -1395,9 +1395,6 @@ class SolverMonolithic(SolverBase):
         self._variational["contact_model"] = self._contact.contact_model
         self._variational["contact_force_generation"] = self._step_generation
         self._variational["contact_keys"] = self._contact.count
-
-    def _restore(self, state):
-        state.assign(self._out_backup)
 
     def _domain(self, state):
         return self._problem.domain(self._accepted, state)
