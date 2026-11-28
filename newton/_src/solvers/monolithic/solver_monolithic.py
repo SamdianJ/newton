@@ -1050,8 +1050,7 @@ class SolverMonolithic(SolverBase):
             raise
         finally:
             if not published:
-                # The original state already snapshots every input field for in-place steps.
-                state_out.assign(self._original if state_out is state_in else self._out_backup)
+                self._restore(state_out, in_place=state_out is state_in)
                 for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                     self._variational.pop(key, None)
             if isinstance(self._variational.get("residual"), wp.array):
@@ -1433,6 +1432,10 @@ class SolverMonolithic(SolverBase):
         self._variational["contact_model"] = self._contact.contact_model
         self._variational["contact_force_generation"] = self._step_generation
         self._variational["contact_keys"] = self._contact.count
+
+    def _restore(self, state, *, in_place=False):
+        # The original state already snapshots every input field for in-place steps.
+        state.assign(self._original if in_place else self._out_backup)
 
     def _domain(self, state):
         return self._problem.domain(self._accepted, state)
