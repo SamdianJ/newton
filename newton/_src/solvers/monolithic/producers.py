@@ -331,7 +331,7 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
-        if solver._options.joint_initial_guess == "implicit_drive":
+        if solver._options.joint_initial_guess in ("implicit_drive", "contact_balanced_drive"):
             wp.launch(
                 kernels._drive_predictor,
                 k.count,
@@ -360,6 +360,9 @@ class ArticulationProducer(_Producer):
                     k.body_dof_starts,
                     k.dof_body_starts,
                     k.dof_body_ends,
+                    history.contact_joint_force,
+                    history.force_valid,
+                    int(solver._options.joint_initial_guess == "contact_balanced_drive"),
                 ],
                 device=device,
             )

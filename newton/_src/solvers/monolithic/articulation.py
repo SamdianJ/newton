@@ -432,6 +432,7 @@ class _TreeKinematics:
         body_dof_starts = np.repeat(tree_dofs[:-1], [s[0] for s in sizes]).astype(np.int32)
         body_dof_counts = np.repeat([s[2] for s in sizes], [s[0] for s in sizes]).astype(np.int32)
         self._tree_sizes = sizes
+        self._validated_inertia_inputs = None
         self.max_dofs = max((s[2] for s in sizes), default=0)
         jac_offsets = np.r_[0, np.cumsum(body_dof_counts)].astype(np.int32)
         seen, roots = set(), 0
@@ -669,12 +670,19 @@ class _TreeKinematics:
             raise ValueError("Articulation requires a representable finite positive dt")
         return value
 
-    def validate_inertia(self):
+    def validate_inertia(self, *, reuse=False):
         """Require physical positive inertia at the currently evaluated private FK."""
         if not self.count:
             return
         v = self.values
         jt, jw, rotation = self.jt.numpy().reshape(-1, 3), self.jw.numpy().reshape(-1, 3), self.rotations.numpy()
+        if reuse:
+            # State validation also runs after accepting a step and before the
+            # next one. A byte snapshot handles mutable host and device arrays.
+            arrays = (jt, jw, rotation, v["body_inertia"], v["body_mass"], v["joint_armature"])
+            inputs = tuple((a.dtype, a.shape, a.tobytes()) for a in arrays)
+            if inputs == self._validated_inertia_inputs:
+                return
         world_inertia = rotation @ v["body_inertia"].astype(self.numpy_dtype) @ rotation.transpose(0, 2, 1)
         body, dof, offset = 0, 0, 0
         for bodies, _, count in self._tree_sizes:
@@ -686,6 +694,8 @@ class _TreeKinematics:
             if not np.isfinite(effective_inertia).all() or np.linalg.eigvalsh(effective_inertia).min() <= 0:
                 raise ValueError("Articulation inertia must be positive definite on every free DOF")
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        if reuse:
+            self._validated_inertia_inputs = inputs
 
     def validate_identity(self):
         """Reject storage replacement and in-place configuration edits."""

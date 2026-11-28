@@ -945,6 +945,33 @@ def packed_status(pool):
     )
 
 
+def test_native_ordered_stream(test, device):
+    """Check cross-batch uniqueness and keep general streams order-independent."""
+    pool = _ContactPool(4, 2, 10, 30, 3, 64, wp.float32, device, batch_capacity=5, use_cuda_graph=device.is_cuda)
+
+    def evaluate(first, second, ordered):
+        pool.begin()
+        for identities in (first, second):
+            data = contact_payload(np.float32)
+            data["identities"] = identities
+            assign_contacts(pool, data)
+            pool.append()
+        pool.finish(_ordered_identities=ordered)
+        return int(pool.records.flags.numpy()[0])
+
+    left, right = list(range(5)), list(range(5, 10))
+    test.assertEqual(evaluate(left, right, False), 0)
+    expected = [owner.result.numpy().copy() for owner in (pool.energy, pool.residual, pool.force)]
+    test.assertEqual(evaluate(left, right, True), 0)
+    for owner, reference in zip((pool.energy, pool.residual, pool.force), expected, strict=True):
+        np.testing.assert_array_equal(owner.result.numpy(), reference)
+    test.assertTrue(evaluate(left, [4, 6, 7, 8, 9], True) & 8)
+    test.assertFalse(pool.records.accepted.numpy().any())
+    test.assertTrue(evaluate(left, [7, 6, 5, 8, 9], True) & 2)
+    test.assertEqual(evaluate(left, [7, 6, 5, 8, 9], False), 0)
+    test.assertTrue(evaluate(left, [5, 6, 7, 8, 64], True) & 2)
+
+
 def test_pool_packed_status(test, device):
     """The packed status is (candidate overflow, dropped, record flags) after complete, dropping and failed runs."""
     for capacity in (15, 1, 0):
@@ -1000,6 +1027,7 @@ for _device in get_test_devices():
         test_pool_native_energy_bits,
         test_pool_invalid_scratch,
         test_pool_zero_weight_b_policy,
+        test_native_ordered_stream,
         test_pool_packed_status,
     ):
         add_function_test(TestContactPool, _test.__name__, _test, devices=[_device])

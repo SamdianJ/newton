@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.monolithic import preconditioner
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
 from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearCapacities,
@@ -167,11 +168,57 @@ def test_dense_solve_matches_oracle(test, device):
             test.assertLess(error, accuracy)
 
 
+def test_warp_articulation_factor(test, device):
+    """Match the row-ordered factor and the first failing pivot for mixed block sizes."""
+    rng = np.random.default_rng(3041)
+    sizes = (1, 15, 16, 31, 32, 33, 52, 69)
+    offsets = np.cumsum([0, *(n * n for n in sizes)])
+    blocks = wp.array(
+        [(0, n, int(off)) for n, off in zip(sizes, offsets[:-1], strict=True)], dtype=wp.vec3i, device=device
+    )
+    for dtype, host_type in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        systems = []
+        for n in sizes:
+            a = rng.standard_normal((n, n))
+            systems.append((a @ a.T + np.eye(n)).astype(host_type))
+        for fault in ("none", "nonfinite", "indefinite", "competing"):
+            values = [m.copy() for m in systems]
+            if fault in ("indefinite", "competing"):
+                values[-1][1, 1] = -1
+            if fault in ("nonfinite", "competing"):
+                values[-1][-1, 0] = np.nan
+            matrix = wp.array(np.concatenate([m.ravel() for m in values]), dtype=dtype, device=device)
+            results = []
+            for parallel in (False, True):
+                factor = wp.zeros_like(matrix)
+                status = wp.zeros(1, dtype=int, device=device)
+                args = [matrix, factor, blocks, dtype(1e-8), status]
+                if parallel:
+                    wp.launch(preconditioner._factor_q_columns, (len(sizes), 32), args, block_dim=32, device=device)
+                else:
+                    wp.launch(preconditioner._factor_monolithic_q_cholesky, len(sizes), args, device=device)
+                results.append((int(status.numpy()[0]), factor.numpy()))
+            (reference_status, reference), (result_status, result) = results
+            test.assertEqual(result_status, reference_status)
+            if fault == "none":
+                test.assertEqual(result_status, 0)
+                np.testing.assert_array_equal(result, reference)
+            else:
+                test.assertNotEqual(result_status, 0)
+
+
 class TestMonolithicLinearPrecision(unittest.TestCase):
     pass
 
 
 for device in get_test_devices():
+    if device.is_cuda:
+        add_function_test(
+            TestMonolithicLinearPrecision,
+            "test_warp_articulation_factor",
+            test_warp_articulation_factor,
+            devices=[device],
+        )
     for function in (test_storage_follows_precision, test_fixed_order_tree, test_dense_solve_matches_oracle):
         add_function_test(TestMonolithicLinearPrecision, function.__name__, function, devices=[device])
 

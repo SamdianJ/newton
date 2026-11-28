@@ -328,7 +328,7 @@ class ArticulationState:
             if result[size + index]:
                 raise ValueError(message)
         k.evaluate_state(state)
-        k.validate_inertia()
+        k.validate_inertia(reuse=k.count >= 16)
         return history
 
     def reset(self, state, *, dt):

@@ -1205,7 +1205,7 @@ class _ContactBatch:
             partial(self._evaluate_batches, state, dt, selection),
         )
         self.pool._stream_started = True
-        self.pool.finish()
+        self.pool.finish(_ordered_identities=True)
         wp.launch(_contact_pool_failure, 1, [self.flags, self.pool.records], device=self.device)
 
     def _evaluate_batches(self, state, dt, selection):

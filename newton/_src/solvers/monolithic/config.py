@@ -63,7 +63,7 @@ class MonolithicConfig:
     def __post_init__(self):
         if self.contact_search_tangent not in ("signed", "positive_semidefinite"):
             raise ValueError("Unknown contact search tangent")
-        if self.joint_initial_guess not in ("velocity", "implicit_drive"):
+        if self.joint_initial_guess not in ("velocity", "implicit_drive", "contact_balanced_drive"):
             raise ValueError("Invalid articulation Newton initial guess")
         if self.tet_initial_guess not in ("velocity", "feasible_velocity", "previous_position"):
             raise ValueError("Invalid tetrahedral Newton initial guess")

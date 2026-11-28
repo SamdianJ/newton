@@ -232,6 +232,7 @@ class SolverMonolithic(SolverBase):
         tet_initial_guess="velocity",
         joint_initial_guess="velocity",
         contact_search_tangent="signed",
+        floating_drive_joints=(),
         contact_factor_capacity=None,
         contact_candidate_capacity=None,
         publish_policy="strict",
@@ -298,7 +299,9 @@ class SolverMonolithic(SolverBase):
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
         cloth_inputs, cable_inputs = tuple(cloth_inputs), tuple(cable_inputs)
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
-        self._actors = ActorTable.from_model(model, materials=self._materials)
+        self._actors = ActorTable.from_model(
+            model, materials=self._materials, floating_drive_joints=floating_drive_joints
+        )
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
@@ -915,7 +918,7 @@ class SolverMonolithic(SolverBase):
             if getattr(self._rigid, name) is not source:
                 raise ValueError(f"Rigid mapping changed: {name}")
 
-    def step(self, state_in, state_out, control, contacts=None, dt=0.0):
+    def step(self, state_in, state_out, control, contacts=None, dt=0.0, *, root_drive_limits=None):
         if self._materials is not None:
             self._snapshot_material_control(control)
         self._validate_components()
@@ -964,6 +967,7 @@ class SolverMonolithic(SolverBase):
             if input_status[index]:
                 raise ValueError(f"Invalid articulation control: {name}")
         self._joint_terms.snapshot_targets(control)
+        self._floating.set_step_limits(root_drive_limits)
         self._floating.snapshot(control, obj)
         if input_status[3]:
             raise ValueError("Articulation requires finite forces and zero spatial torque")
@@ -1024,7 +1028,7 @@ class SolverMonolithic(SolverBase):
                 self._validate_final(dt, status)
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
-                    k.validate_inertia()
+                    k.validate_inertia(reuse=k.count >= 16)
                 except ValueError as error:
                     raise _StepFailure(self.Status.NONFINITE, str(error)) from error
                 self._finish_candidate(self._accepted, dt)

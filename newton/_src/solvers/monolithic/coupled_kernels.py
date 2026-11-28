@@ -253,6 +253,9 @@ def _drive_predictor(
     starts: wp.array[int],
     lo: wp.array[int],
     hi: wp.array[int],
+    contact_force: wp.array[Any],
+    force_valid: wp.array[int],
+    balance_contact: int,
 ):
     """Seed the driven scalar coordinates with a diagonal backward-Euler motor solve."""
     i = wp.tid()
@@ -279,6 +282,16 @@ def _drive_predictor(
         motor = drive - slope * delta
         if wp.abs(motor) > effort:
             delta = (rhs + wp.clamp(motor, -effort, effort)) / diagonal
+        if balance_contact != 0 and force_valid[0] == 1:
+            # A reaction on the previous contact manifold may oppose the new
+            # free prediction. Limit its correction to arresting that motion.
+            reaction = contact_force[dofs[i]]
+            if wp.isfinite(reaction) and reaction * delta < type(h)(0.0):
+                tangent = diagonal + slope
+                if wp.abs(motor) > effort:
+                    tangent = diagonal
+                correction = wp.clamp(reaction / tangent, -wp.abs(delta), wp.abs(delta))
+                delta += correction
         if wp.isfinite(delta):
             step[i] = delta
             out[coords[i]] = q[i] + delta
