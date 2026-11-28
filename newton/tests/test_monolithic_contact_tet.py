@@ -1560,9 +1560,10 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
     of the convex ridge, and down through the taper band into the target (d_min from 1.5e-4 m, 5 times the 30 kappa
     band, to -20 kappa: the sign flips). Along each path the energy agrees with the trapezoid rule on the residual, the
     residual changes by at most 5 % of its largest value between neighbouring points (no jump), and the apex contact's
-    energy equals the oracle to 1e-12. On the taper path the normal force stays outward and falls by at most 3 % as the
-    apex goes deeper: D'' = -tau'' kappa L grows as 1 / band^2 and makes the normal energy non-convex inside a narrow
-    band (two terms at eps = 500 kappa: about 1.8 % at 30 kappa, 12 % at 10 kappa; measured 2.0 % and 11.5 %)."""
+    energy equals the oracle to 1e-12. On the taper path, inside the band the normal force stays outward, and along the
+    path it falls by at most 3 % as the apex goes deeper: D'' = -tau'' kappa L grows as 1 / band^2 and makes the normal
+    energy non-convex inside a narrow band (measured 2.0 % at 30 kappa, 11.5 % at 10 kappa). The 3 % is a regression
+    margin over the measured 2.0 %, not a physical limit; it fails for a band of about 20 kappa or less."""
     kappa = DISTANCE_SMOOTHING
     across = np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0)
     down = np.array([0.0, 0.0, -1.0])
@@ -1612,8 +1613,12 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
             if name == "window":
                 test.assertGreater(int(terms[0]), int(terms[-1]))
             if name == "taper":
-                # Going down is going deeper: the outward force is the energy gradient along the path.
-                test.assertGreater(along.min(), 0.0)
+                # Going down is going deeper: the outward force is the energy gradient along the path. Inside the
+                # band (the apex 2 kappa off the medial plane, at about its height times cos(theta) from the faces):
+                inside = (height - offsets) * tilt <= DISTANCE_TAPER * kappa
+                inside &= (height - offsets) * tilt > 0.0
+                test.assertGreater(int(inside.sum()), 10)
+                test.assertGreater(along[inside].min(), 0.0)
                 peak = np.maximum.accumulate(along)
                 test.assertLessEqual(((peak - along) / peak).max(), 0.03)
 

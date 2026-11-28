@@ -171,8 +171,11 @@ class SolverMonolithic(SolverBase):
     smaller, and it equals it when one triangle is that near. It keeps the
     gradient continuous where the nearest triangle changes (a sample above
     a concave crease), except within 30 um of the target surface, where the
-    offset tapers off and part of that jump remains. A loaded contact touching more than 7 target vertices
-    fails the step as ``CONTACT_OVERFLOW``. Detection is discrete at each
+    offset tapers off: there part of that jump remains, and with near-tied
+    triangles the normal energy is not convex (more so for a larger
+    thickness, the curvature scaling with thickness / 30 um^2). A loaded
+    contact touching more than 7 target vertices fails the step as
+    ``CONTACT_OVERFLOW``. Detection is discrete at each
     Newton refresh: fast crossings are not prevented and deep penetration can be
     pushed out on the wrong side. Bodies must start without intersection: the
     check at construction, ``create_state`` and ``reset_state`` (host FP64, zero

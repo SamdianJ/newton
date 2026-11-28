@@ -117,8 +117,8 @@ DISTANCE_TERMS = 6
 #: the band the nearest triangle's own gradient keeps the weight 1 - tau - tau' kappa L, so its jump on a concave crease
 #: returns at that fraction, while D'' = -tau'' kappa L (growing as 1 / band^2) can make the normal energy non-convex
 #: for deep samples with near-tied triangles. 30 kappa balances the two (P9e PR3s): |tau' kappa L| <= 0.11, the normal
-#: curvature w k (D'^2 + g D'') stays >= -4.6 w k at eps = 500 kappa; 100 kappa stopped E2's pole vertex samples at
-#: d_min 55-73 um, 10 kappa stopped E2 steps 554-557.
+#: curvature w k (D'^2 + g D'') about -4.6 w k at eps = 500 kappa for six tied triangles (L constant); 100 kappa
+#: stopped E2's pole vertex samples at d_min 55-73 um, 10 kappa stopped E2 steps 554-557.
 DISTANCE_TAPER = 30.0
 #: Distinct target vertices of one contact: a full ring of ``DISTANCE_TERMS`` triangles (plan K20).
 TARGET_VERTICES = 7
