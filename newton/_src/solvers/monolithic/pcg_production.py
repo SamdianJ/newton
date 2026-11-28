@@ -75,6 +75,7 @@ from .pcg_production_kernels import (
     _residual_and_maxima,
     _sum_products,
 )
+from .pcg_sparse_seed import SparseSeed
 
 PCG_POLICY = "masked_smart_restart_v3"
 
@@ -896,6 +897,7 @@ def solve_pcg_production(
         MonolithicPcgWarmStart.ZERO,
         MonolithicPcgWarmStart.SAME_GENERATION,
         MonolithicPcgWarmStart.REFINED_BANDED,
+        MonolithicPcgWarmStart.SPARSE_CHOLESKY,
     ):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
     if not workspace._vector_valid(rhs_hat) or not workspace._vector_valid(y):
@@ -926,6 +928,15 @@ def solve_pcg_production(
         plan.set_solve_parameters(
             regularization=workspace._lambda, zero_initial_guess=warm_start != MonolithicPcgWarmStart.SAME_GENERATION
         )
+        if (
+            warm_start == MonolithicPcgWarmStart.SPARSE_CHOLESKY
+            and plan.device.is_cuda
+            and plan.dtype == wp.float32
+            and plan._material_operator is None
+        ):
+            if not hasattr(workspace, "_sparse_seed"):
+                workspace._sparse_seed = SparseSeed()
+            workspace._sparse_seed.prepare(plan, workspace._lambda)
         if (
             warm_start == MonolithicPcgWarmStart.REFINED_BANDED
             and plan.device.is_cuda

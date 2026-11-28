@@ -71,11 +71,7 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
             self._rhs,
             self._y,
             generation=self._generation,
-            warm_start=(
-                MonolithicPcgWarmStart.REFINED_BANDED
-                if self._options.pcg_initial_guess == "refined_banded"
-                else MonolithicPcgWarmStart.ZERO
-            ),
+            warm_start=(MonolithicPcgWarmStart[self._options.pcg_initial_guess.upper()]),
             config=pcg,
             delta=self._delta,
         )

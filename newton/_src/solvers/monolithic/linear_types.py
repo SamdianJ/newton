@@ -35,6 +35,7 @@ class MonolithicPcgWarmStart(enum.IntEnum):
     ZERO = 0
     SAME_GENERATION = 1
     REFINED_BANDED = 2
+    SPARSE_CHOLESKY = 3
 
 
 class MonolithicContactFactorKind(enum.IntEnum):

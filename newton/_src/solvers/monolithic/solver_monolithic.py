@@ -113,6 +113,11 @@ class SolverMonolithic(SolverBase):
     or failed factorizations use the zero initial guess. All candidates pass
     through the normal PCG true-residual checks and direction qualification.
 
+    With pcg_initial_guess="sparse_cholesky", CUDA FP32 assembled systems can
+    use an optional cuDSS 0.6 Cholesky seed. A retained factor must satisfy a
+    residual test against the current unsymmetrized matrix. Without the library
+    or on an unsuccessful factorization, PCG starts from zero.
+
     Spatial contact candidates refresh at Newton boundaries and remain frozen
     through trials, with zero additional law margin. Unbounded trials can miss
     contacts. The convergence reference is the residual at the step's first

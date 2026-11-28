@@ -110,8 +110,8 @@ class MonolithicConfig:
                 raise ValueError("Iteration budgets must be positive integers")
         if not _number(self.linear_tolerance) or not math.isfinite(self.linear_tolerance) or self.linear_tolerance < 0:
             raise ValueError("Invalid linear tolerance")
-        if self.pcg_initial_guess not in ("zero", "refined_banded"):
-            raise ValueError("pcg_initial_guess must be zero or refined_banded")
+        if self.pcg_initial_guess not in ("zero", "refined_banded", "sparse_cholesky"):
+            raise ValueError("pcg_initial_guess must be zero, refined_banded or sparse_cholesky")
         if type(self.use_cuda_graph) is not bool or (self.use_cuda_graph and self.pcg_mode != PCGMode.PRODUCTION):
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
 
