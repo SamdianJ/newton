@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 from .cudss import CudssError, SparseCholesky, load_cudss
+from .reductions import SegmentedReduction
 
 
 @wp.kernel(enable_backward=False)
@@ -35,7 +36,7 @@ def _pack_upper(
 
 
 @wp.kernel(enable_backward=False)
-def _residual_norms(
+def _residual_terms(
     columns: wp.array[int],
     offsets: wp.array[int],
     values: wp.array[wp.float32],
@@ -43,8 +44,7 @@ def _residual_norms(
     x: wp.array[wp.float32],
     rhs: wp.array[wp.float32],
     shift: wp.float32,
-    sums: wp.array[wp.float32],
-    invalid: wp.array[int],
+    terms: wp.array2d[wp.float32],
 ):
     row = wp.tid()
     product = wp.float32(0.0)
@@ -52,11 +52,10 @@ def _residual_norms(
         col = columns[k]
         product += values[k] * scale[col] * x[col]
     residual = scale[row] * product + shift * x[row] - rhs[row]
-    if wp.isfinite(residual) and wp.isfinite(x[row]):
-        wp.atomic_add(sums, 0, residual * residual)
-        wp.atomic_add(sums, 1, rhs[row] * rhs[row])
-    else:
-        wp.atomic_or(invalid, 0, 1)
+    if not wp.isfinite(x[row]):
+        residual = wp.float32(wp.nan)
+    terms[0, row] = residual * residual
+    terms[1, row] = rhs[row] * rhs[row]
 
 
 @wp.kernel(enable_backward=False)
@@ -113,7 +112,10 @@ class SparseSeed:
             self.packed = wp.empty(upper.size, dtype=wp.float32, device=plan.device)
             self.solution = wp.empty_like(plan.y)
             self.invalid = wp.zeros(1, dtype=int, device=plan.device)
-            self.norms = wp.zeros(2, dtype=wp.float32, device=plan.device)
+            self.norm_terms = wp.empty((2, plan.n), dtype=wp.float32, device=plan.device)
+            self.norm_reduction = SegmentedReduction(
+                plan.n, [np.arange(plan.n)], 2, dtype=wp.float32, device=plan.device
+            )
             ptr = device_int(np.r_[0, np.cumsum(np.bincount(row, minlength=plan.n))])
             self.factor = SparseCholesky(self.library, ptr, self.columns, self.packed, plan.rhs, self.solution)
             self.binding = binding
@@ -133,16 +135,14 @@ class SparseSeed:
         if self.shift == shift:
             self.factor.execute(SparseCholesky.SOLVE)
             if self.factor.valid():
-                self.norms.zero_()
-                self.invalid.zero_()
                 wp.launch(
-                    _residual_norms,
+                    _residual_terms,
                     p.n,
-                    [p.columns, p.offsets, p.values, p.scale, self.solution, p.rhs, shift, self.norms, self.invalid],
+                    [p.columns, p.offsets, p.values, p.scale, self.solution, p.rhs, shift, self.norm_terms],
                     device=p.device,
                 )
-                rr, bb = self.norms.numpy()
-                if not self.invalid.numpy()[0] and np.isfinite(rr) and np.isfinite(bb) and bb > 0 and rr <= 1.0e-4 * bb:
+                rr, bb = self.norm_reduction.reduce(self.norm_terms).numpy()[0]
+                if np.isfinite(rr) and np.isfinite(bb) and bb > 0 and rr <= 1.0e-4 * bb:
                     return True
             else:
                 self.shift = None
