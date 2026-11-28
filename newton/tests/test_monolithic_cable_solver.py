@@ -6,6 +6,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -382,6 +383,29 @@ class TestMonolithicCableSolverProduction(TestMonolithicCableSolver):
 class TestMonolithicCableSolverCUDA(TestMonolithicCableSolverProduction):
     device = "cuda:0"
     use_cuda_graph = True
+
+    def test_fp32_summary_readback(self):
+        """Read current graph results and rebind a replaced diagnostic buffer."""
+        _, solver = self.scene(cloth=False, cables=1, precision=SolverMonolithic.Precision.FP32)
+        state = solver.create_state(dt=0.01)
+        solver.step(state, state, solver.create_control(), dt=0.01)
+        problem = solver._problem
+        original_numpy = wp.array.numpy
+        for replace in (False, True):
+            if replace:
+                solver._tet.min_det_f = wp.clone(solver._tet.min_det_f)
+            solver._tet.min_det_f.fill_(0.625 if replace else 0.875)
+            sources = (problem.flags, problem.energy_reduction.result, solver._tet.min_det_f)
+
+            def checked_numpy(array):
+                if any(array is source for source in sources):
+                    raise AssertionError("separate blocking read of objective output")
+                return original_numpy(array)
+
+            with patch.object(wp.array, "numpy", checked_numpy):
+                energy, _, absolute = problem.evaluate(solver._accepted, 0.01, build_tangent=True)
+            np.testing.assert_array_equal((energy, absolute), problem.energy_reduction.result.numpy()[0])
+            self.assertEqual(solver._metrics["min_det_f"], float(solver._tet.min_det_f.numpy()[0]))
 
 
 if __name__ == "__main__":

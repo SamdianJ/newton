@@ -103,6 +103,19 @@ class _MonolithicProblem:
             count, [np.arange(count)], 2, dtype=solver._dtype, device=solver.model.device
         )
         self.flags = wp.zeros(1 + len(self.checks), dtype=int, device=solver.model.device)
+        self._summary_host = ()
+        if (
+            solver.model.device.is_cuda
+            and solver._graphs.enabled
+            and solver._dtype == wp.float32
+            and solver._materials is not None
+            and solver._materials.cable
+            and not solver._materials.cloth
+            and not solver._has_tet
+        ):
+            outputs = (self.flags, self.energy_reduction.result, solver._tet.min_det_f)
+            self._summary_host = tuple(wp.empty(a.shape, dtype=a.dtype, device="cpu", pinned=True) for a in outputs)
+        self._summary_views = tuple(a.numpy() for a in self._summary_host)
         self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
         self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
@@ -553,6 +566,8 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
+        summary_sources = (self.flags, self.energy_reduction.result, solver._tet.min_det_f)
+
         def summarize():
             solver._complete_a.zero_()
             for producer in self.producers:
@@ -576,24 +591,37 @@ class _MonolithicProblem:
             for index, (flags, _, _) in enumerate(self.checks, 1):
                 wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
 
+            if self._summary_host:
+                for target, source in zip(self._summary_host, summary_sources, strict=True):
+                    wp.copy(target, source)
+
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        if self._summary_host:
+            result_buffers.extend((solver._tet.min_det_f, *self._summary_host))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        flags = self.flags.numpy()
+        if self._summary_host:
+            # The graph has enqueued all three D2H transfers on this stream.
+            wp.synchronize_stream(wp.get_stream(solver.model.device))
+            flags = self._summary_views[0]
+        else:
+            flags = self.flags.numpy()
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 raise _StepFailure(
                     statuses.get(int(flags[index]), solver.Status.NONFINITE),
                     f"{message}: {source.numpy().tolist()}",
                 )
-        energy, absolute = self.energy_reduction.result.numpy()[0]
+        energies = self._summary_views[1] if self._summary_host else self.energy_reduction.result.numpy()
+        energy, absolute = energies[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
-        solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
+        min_det = self._summary_views[2] if self._summary_host else solver._tet.min_det_f.numpy()
+        solver._metrics["min_det_f"] = float(min_det[0])
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute

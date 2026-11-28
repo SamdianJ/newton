@@ -29,6 +29,23 @@ def spatial_solver(model, *, capacity=4096, **options):
     return contact_solver(model, contact_candidate_capacity=capacity, **options)
 
 
+def test_trial_contact_inputs(test, device):
+    """Only byte-identical contact geometry and ordered candidate IDs may reuse a trial's records."""
+    cache = contact_pipeline._TrialContactBuffers(device)
+    point = wp.array([wp.vec3(1.0, -0.0, 2.0)], dtype=wp.vec3, device=device)
+    ids = wp.array([4, 9], dtype=wp.uint64, device=device)
+    cache.save((point,), ids)
+    test.assertTrue(cache.matches((point,), ids))
+    point.assign([wp.vec3(1.0, 0.0, 2.0)])
+    test.assertFalse(cache.matches((point,), ids))
+    point.assign([wp.vec3(1.0, -0.0, 2.0)])
+    ids.assign([4, 10])
+    test.assertFalse(cache.matches((point,), ids))
+    test.assertFalse(cache.matches((point,), ids[:1]))
+    cache.save((point,), ids[:1])
+    test.assertTrue(cache.matches((point,), ids[:1]))
+
+
 def test_spatial_default(test, device):
     """Match ordinary construction to an explicit spatial recipe and restore its checkpoint."""
     model = contact_scene(device, "chain")
@@ -402,6 +419,7 @@ class TestSolverContactSpatial(unittest.TestCase):
 
 for _device in get_test_devices():
     for _test in (
+        test_trial_contact_inputs,
         test_spatial_default,
         test_spatial_capacity_option,
         test_spatial_rounds,

@@ -25,6 +25,7 @@ class CoupledState(ArticulationState):
         self.rigid = rigid
         self.floating = floating
         self.materials = materials
+        self._material_host = {}
         self._cloth_neighbors = []
         if materials is not None:
             for obj in materials.cloth:
@@ -262,14 +263,47 @@ class CoupledState(ArticulationState):
             self._validate_material_history(state, history, bound=bound)
         return history
 
+    def _read_material_history(self, state, history, bound):
+        sources = {"positions": state.particle_q}
+        if self.materials.cable:
+            for name in ("theta", "ref_director", "ref_twist"):
+                sources[name] = getattr(history, "cable_" + name)
+                if bound:
+                    sources["bound_" + name] = getattr(history, "cable_bound_" + name)
+        if not self.device.is_cuda or not all(array.is_contiguous for array in sources.values()):
+            return {name: array.numpy() for name, array in sources.items()}
+
+        # Host geometry checks consume one snapshot. Submit all D2H transfers on the
+        # same stream and wait once before exposing the reusable pinned views.
+        for name, array in sources.items():
+            if name not in self._material_host:
+                self._material_host[name] = wp.empty(array.shape, dtype=array.dtype, device="cpu", pinned=True)
+        destinations = tuple(self._material_host[name] for name in sources)
+
+        def readback():
+            for destination, source in zip(destinations, sources.values(), strict=True):
+                wp.copy(destination, source)
+
+        if self._graphs is None:
+            readback()
+        else:
+            self._graphs.run(
+                "material_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False
+            )
+        wp.synchronize_stream(wp.get_stream(self.device))
+        return {name: self._material_host[name].numpy() for name in sources}
+
     def _validate_material_history(self, state, history, *, bound):
-        positions = state.particle_q.numpy()
+        snapshot = self._read_material_history(state, history, bound)
+        positions = snapshot["positions"]
         for obj, neighbors in zip(self.materials.cloth, self._cloth_neighbors, strict=True):
             areas = _shell_geometry(obj["triangles"], positions, neighbors)
             if np.any(areas / obj["areas"] <= 1e-8):
                 raise ValueError("Cloth state has collapsed triangles")
-        theta = history.cable_theta.numpy()
-        directors, twists = history.cable_ref_director.numpy(), history.cable_ref_twist.numpy()
+        if not self.materials.cable:
+            return
+        theta = snapshot["theta"]
+        directors, twists = snapshot["ref_director"], snapshot["ref_twist"]
         cursor = 0
         tolerance = 2e-6 if self.dtype == wp.float32 else 1e-6
         # Frames follow the exact increment-form edges, not the rounded stored positions.
@@ -291,9 +325,7 @@ class CoupledState(ArticulationState):
             cursor += len(principal)
         if bound:
             for name in ("theta", "ref_director", "ref_twist"):
-                if not np.array_equal(
-                    getattr(history, "cable_" + name).numpy(), getattr(history, "cable_bound_" + name).numpy()
-                ):
+                if not np.array_equal(snapshot[name], snapshot["bound_" + name]):
                     raise ValueError("Cable coordinates/frames changed; explicitly reset coupled history")
 
     def reset(self, state, *, dt):

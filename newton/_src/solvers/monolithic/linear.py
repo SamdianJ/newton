@@ -700,6 +700,7 @@ class MonolithicLinearWorkspace:
 
         SAME_GENERATION reuses only the last successful solution array for this
         unchanged K/D/S. Lambda may change, but requires refactorization first.
+        REFINED_BANDED tries a small FP32 shell factorization before PCG.
         Every solve recomputes its initial true residual, including warm starts.
         Both PCG modes run the same masked kernels; the diagnostic mode only
         records every checkpoint's true-residual group norms.

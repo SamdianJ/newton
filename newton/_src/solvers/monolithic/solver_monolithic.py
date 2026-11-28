@@ -101,6 +101,12 @@ class SolverMonolithic(SolverBase):
     Control targets/forces, state external forces, gravity and dt are step inputs.
     Edit coordinates through reset_state or load_checkpoint to keep history valid.
 
+    Set ``pcg_initial_guess="refined_banded"`` to seed small explicitly
+    assembled CUDA FP32 cloth operators with a SciPy banded Cholesky solve
+    and FP32 residual refinement. Unsupported operators, unavailable SciPy
+    or failed factorizations use the zero initial guess. All candidates pass
+    through the normal PCG true-residual checks and direction qualification.
+
     Spatial contact candidates refresh at Newton boundaries and remain frozen
     through trials, with zero additional law margin. Unbounded trials can miss
     contacts. The convergence reference is the residual at the step's first
@@ -225,6 +231,7 @@ class SolverMonolithic(SolverBase):
         linear_max_iterations=200,
         linear_tolerance=1e-4,
         pcg_mode=PCGMode.DIAGNOSTIC,
+        pcg_initial_guess="zero",
         use_cuda_graph=False,
         precision=Precision.FP64,
         cloth_inputs=(),
@@ -253,6 +260,7 @@ class SolverMonolithic(SolverBase):
             linear_max_iterations=linear_max_iterations,
             linear_tolerance=linear_tolerance,
             pcg_mode=pcg_mode,
+            pcg_initial_guess=pcg_initial_guess,
             use_cuda_graph=use_cuda_graph,
             precision=precision,
         )

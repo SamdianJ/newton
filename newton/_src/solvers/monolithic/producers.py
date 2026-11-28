@@ -3,7 +3,7 @@
 
 """Step contract shared by every monolithic physical producer."""
 
-from functools import cache
+from functools import cache, partial
 from typing import Any, Protocol
 
 import numpy as np
@@ -938,7 +938,10 @@ class ContactProducer(_Producer):
                 surface.update(state, solver._displacement(state), check=False)
             except ValueError as error:
                 raise _StepFailure(solver.Status.NONFINITE, str(error)) from error
-        contact.evaluate(
+        evaluate = contact.evaluate
+        if solver._contact_spatial and contact._trial_buffers is not None and not reference_mode:
+            evaluate = partial(contact.evaluate_newton, state, not build_tangent)
+        evaluate(
             state.particle_q,
             k.poses,
             k.com,

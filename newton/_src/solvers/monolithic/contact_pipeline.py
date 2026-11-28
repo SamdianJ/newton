@@ -102,6 +102,13 @@ class _PooledContactObjective(ContactObjective):
             contact_factor_capacity=factor_capacity,
             use_cuda_graph=use_cuda_graph,
         )
+        # Numeric shape pairs use the same canonical endpoint order as the published dictionary.
+        samples = self.actor_samples
+        sources, targets = samples.source_shapes, samples.targets
+        self._wrench_flip = sources > targets
+        width = self.model.shape_count
+        self._wrench_keys = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
+        self._wrench_labels = np.asarray([int(a) * width + int(b) for a, b in samples.pair_kinds], dtype=np.int64)
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
@@ -232,37 +239,86 @@ class _PooledContactObjective(ContactObjective):
             return []
         records = self.pool.records
         count = int(records.count.numpy()[0])
-        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.int64)
-        values = records.pairs[:count].numpy() if count else np.empty((0, 2, 6), dtype=self.numpy_dtype)
-        samples = self._batch.all_samples
-        sources, targets = samples.sources.numpy(), samples.targets.numpy()
-        grouped = {pair: [] for pair in self.actor_samples.pair_kinds}
-        for i in np.argsort(identities, kind="stable"):
-            key = int(identities[i])
-            if key < self.legacy_count:
-                continue
-            source, target = int(sources[key]), int(targets[key])
-            label = (source, target) if source < 0 else tuple(sorted((source, target)))
-            grouped.setdefault(label, []).append(values[i, ::-1] if source >= 0 and source != label[0] else values[i])
+        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.uint64)
+        active = np.flatnonzero(identities >= self.legacy_count)
+        sample_ids = identities[active] - self.legacy_count
+        keys = self._wrench_keys[sample_ids]
+        # Stable directed-sample order within each named pair defines the summation tree.
+        order = np.lexsort((identities[active], keys))
+        keys = keys[order]
+        starts = np.searchsorted(keys, self._wrench_labels)
+        ends = np.searchsorted(keys, self._wrench_labels, side="right")
+        values = np.empty((0, 2, 6), dtype=self.numpy_dtype)
+        if active.size:
+            values = records.pairs[:count].numpy()[active[order]]
+            flip = self._wrench_flip[sample_ids[order]]
+            values[flip] = values[flip, ::-1]
+        zero = np.zeros((2, 6), dtype=self.numpy_dtype)
         result = []
-        for (source, target), entries in grouped.items():
-            tree = np.zeros((1 << max(0, len(entries) - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
-            if entries:
-                tree[: len(entries)] = entries
-            step = 1
-            while step < len(tree):
-                tree[:: 2 * step] += tree[step :: 2 * step]
-                step *= 2
+        for ((source, target), kind), start, end in zip(
+            self.actor_samples.pair_kinds.items(), starts, ends, strict=True
+        ):
+            size = int(end - start)
+            wrench = zero
+            if size:
+                tree = np.zeros((1 << (size - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
+                tree[:size] = values[start:end]
+                step = 1
+                while step < len(tree):
+                    tree[:: 2 * step] += tree[step :: 2 * step]
+                    step *= 2
+                wrench = tree[0]
             result.append(
                 {
                     "source": source,
                     "target": target,
-                    "kind": self.actor_samples.pair_kinds[source, target],
-                    "world_wrench": tree[0].tolist(),
+                    "kind": kind,
+                    "world_wrench": wrench.tolist(),
                     "bounds": {},
                 }
             )
         return result
+
+
+class _TrialContactBuffers:
+    """Confirm that native geometry and sorted candidate IDs match a completed trial exactly."""
+
+    def __init__(self, device):
+        self.device = device
+        self.changed = wp.zeros(1, dtype=int, device=device)
+        self.saved = ()
+        self.key = None
+
+    @staticmethod
+    def _views(inputs, ids):
+        arrays = []
+        for array in inputs:
+            if array.size:
+                scalars = state_checks.scalar_view(array)
+                bits = wp.uint32 if scalars.dtype == wp.float32 else wp.uint64
+                arrays.append(scalars.view(bits))
+        arrays.append(ids)
+        return arrays
+
+    def save(self, inputs, ids):
+        values = self._views(inputs, ids)
+        if len(values) != len(self.saved) or any(
+            (a.shape, a.dtype) != (b.shape, b.dtype) for a, b in zip(values, self.saved, strict=False)
+        ):
+            self.saved = tuple(wp.empty_like(a) for a in values)
+        for target, source in zip(self.saved, values, strict=True):
+            wp.copy(target, source)
+
+    def matches(self, inputs, ids):
+        values = self._views(inputs, ids)
+        if len(values) != len(self.saved) or any(
+            (a.shape, a.dtype) != (b.shape, b.dtype) for a, b in zip(values, self.saved, strict=False)
+        ):
+            return False
+        self.changed.zero_()
+        for current, prior in zip(values, self.saved, strict=True):
+            wp.launch(state_checks.equal, current.size, [current, prior, self.changed, 0], device=self.device)
+        return not bool(self.changed.numpy()[0])
 
 
 class _SpatialContactObjective(_PooledContactObjective):
@@ -285,6 +341,18 @@ class _SpatialContactObjective(_PooledContactObjective):
     def initialize_pool(self, factor_capacity, *, use_cuda_graph):
         super().initialize_pool(factor_capacity, use_cuda_graph=use_cuda_graph)
         self._batch.initialize_reference()
+        self._trial_buffers = None
+        # Many batches of fixed rigid-shape samples make a fresh query expensive.
+        # Material-surface geometry has additional dynamic inputs.
+        if (
+            self.model.device.is_cuda
+            and self.dtype == wp.float32
+            and self.model.particle_count == 0
+            and self._batch.material_surface is None
+            and self.count > self._batch.batch_capacity
+        ):
+            self._trial_buffers = _TrialContactBuffers(self.model.device)
+
         # The pool scratch is cleared by the base; clear the reference rows too.
         for array in self._batch.reference_rows.buffers():
             array.zero_()
@@ -310,6 +378,8 @@ class _SpatialContactObjective(_PooledContactObjective):
         return super().buffers() + (() if self._spatial is None else self._spatial.buffers())
 
     def begin_step(self, *state, kinematics, q0, roots0=None, **options):
+        if self._trial_buffers is not None:
+            self._trial_buffers.key = None
         self._selection_ready = False
         self._refreshes = self._query_dropped = 0
         self._query_warned = False
@@ -364,7 +434,38 @@ class _SpatialContactObjective(_PooledContactObjective):
         self._evaluated = False
         self._assembled_generation = -1
 
+    def evaluate_newton(self, token, trial, *state, dt, rigid_com, rigid_rotation, steps):
+        """Consume a trial once, after accepting its state and refreshing the spatial query."""
+        cache = self._trial_buffers
+        selection = self._spatial
+        counts = selection.mode_counts
+        options = {"dt": dt, "rigid_com": rigid_com, "rigid_rotation": rigid_rotation, "steps": steps}
+        if not self._selection_ready or self._reference_mode or not counts or not sum(counts) or self._query_dropped:
+            return self.evaluate(*state, **options)
+
+        inputs = self._batch._state(*state, rigid_com, rigid_rotation, steps)
+        ids = selection.identities[: sum(counts)]
+        # Rebinding model, pool, or spatial storage retires the recorded result.
+        bindings = tuple((a.ptr, a.shape, a.strides, a.dtype) for a in self.buffers() if a is not None)
+        key = (id(token), dt, counts, bindings)
+        if not trial and cache.key == (key, self.evaluation_generation, self.candidate_generation - 1):
+            cache.key = None
+            selection.validate_storage()
+            self.pool._validate_storage()
+            if cache.matches(inputs, ids):
+                self.evaluation_generation += 1
+                self._assembled_generation = -1
+                self._evaluated = True
+                return
+
+        self.evaluate(*state, **options)
+        if trial and not self._tainted:
+            cache.save(inputs, ids)
+            cache.key = (key, self.evaluation_generation, self.candidate_generation)
+
     def evaluate(self, *state, **options):
+        if self._trial_buffers is not None:
+            self._trial_buffers.key = None
         if self._reference_mode:
             self._batch.evaluate_reference(*state, **options)
             return
