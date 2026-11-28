@@ -31,6 +31,8 @@ wp.set_module_options({"enable_backward": False})
 
 #: Rows per block; the band half-width, so only neighbouring blocks couple.
 BLOCK = wp.constant(10)
+APPLY_THREADS = wp.constant(128)
+FACTOR_THREADS = wp.constant(256)
 
 # Per-cable factor codes (integer ``atomic_max``): only a pivot failure is retried with the next shift.
 _PIVOT = wp.constant(1)
@@ -128,43 +130,58 @@ def _block_cholesky(m: wp.array3d[Any], g: int, tolerance: Any) -> int:
 
 
 @wp.func
+def _solve_coupling_row(
+    lower: wp.array3d[Any], g: int, coupling: wp.array3d[Any], gc: int, transposed: int, w: wp.array3d[Any], row: int
+):
+    for col in range(w.shape[1]):
+        value = coupling[gc, row, col]
+        if transposed != 0:
+            value = coupling[gc, col, row]
+        for k in range(col):
+            value -= lower[g, col, k] * w[g, row, k]
+        w[g, row, col] = value / lower[g, col, col]
+
+
+@wp.func
 def _block_solve_rows(
     lower: wp.array3d[Any], g: int, coupling: wp.array3d[Any], gc: int, transposed: int, w: wp.array3d[Any]
 ):
-    # w[g] = C L_g^{-T}, with C = coupling[gc] or its transpose: row r solves L w_r = c_r.
-    n = w.shape[1]
-    for r in range(n):
-        for c in range(n):
-            value = coupling[gc, r, c]
-            if transposed != 0:
-                value = coupling[gc, c, r]
-            for k in range(c):
-                value -= lower[g, c, k] * w[g, r, k]
-            w[g, r, c] = value / lower[g, c, c]
+    # w[g] = C L_g^{-T}, with C = coupling[gc] or its transpose.
+    for row in range(w.shape[1]):
+        _solve_coupling_row(lower, g, coupling, gc, transposed, w, row)
+
+
+@wp.func
+def _subtract_gram_entry(d: wp.array3d[Any], g: int, w: wp.array3d[Any], gw: int, p: int, q: int):
+    value = d[g, p, q]
+    for k in range(d.shape[1]):
+        value -= w[gw, p, k] * w[gw, q, k]
+    d[g, p, q] = value
 
 
 @wp.func
 def _block_subtract_gram(d: wp.array3d[Any], g: int, w: wp.array3d[Any], gw: int):
-    # Lower part of d[g] -= w[gw] w[gw]^T.
-    n = d.shape[1]
-    for p in range(n):
+    for p in range(d.shape[1]):
         for q in range(p + 1):
-            value = d[g, p, q]
-            for k in range(n):
-                value -= w[gw, p, k] * w[gw, q, k]
-            d[g, p, q] = value
+            _subtract_gram_entry(d, g, w, gw, p, q)
+
+
+@wp.func
+def _coupling_entry(
+    coupling: wp.array3d[Any], g: int, right: wp.array3d[Any], left: wp.array3d[Any], go: int, p: int, q: int
+):
+    value = coupling.dtype(0.0)
+    for k in range(coupling.shape[1]):
+        value += right[go, p, k] * left[go, q, k]
+    coupling[g, p, q] = -value
 
 
 @wp.func
 def _block_couple(coupling: wp.array3d[Any], g: int, right: wp.array3d[Any], left: wp.array3d[Any], go: int):
     # coupling[g] = -W_R[go] W_L[go]^T: block g couples to the left neighbour of go.
-    n = coupling.shape[1]
-    for p in range(n):
-        for q in range(n):
-            value = coupling.dtype(0.0)
-            for k in range(n):
-                value += right[go, p, k] * left[go, q, k]
-            coupling[g, p, q] = -value
+    for p in range(coupling.shape[1]):
+        for q in range(coupling.shape[1]):
+            _coupling_entry(coupling, g, right, left, go, p, q)
 
 
 @wp.func
@@ -458,23 +475,31 @@ def _backward(lower: wp.array3d[Any], g: int, r: wp.array2d[Any]):
 
 
 @wp.func
+def _subtract_row(r: wp.array2d[Any], g: int, w: wp.array3d[Any], neighbor: int, row: int):
+    value = r[g, row]
+    for k in range(BLOCK):
+        value -= w[neighbor, row, k] * r[neighbor, k]
+    r[g, row] = value
+
+
+@wp.func
 def _subtract_product(r: wp.array2d[Any], g: int, w: wp.array3d[Any], go: int):
-    # r[g] -= w[go] r[go]
-    for p in range(BLOCK):
-        value = r[g, p]
-        for k in range(BLOCK):
-            value -= w[go, p, k] * r[go, k]
-        r[g, p] = value
+    for row in range(BLOCK):
+        _subtract_row(r, g, w, go, row)
+
+
+@wp.func
+def _subtract_transposed_row(r: wp.array2d[Any], g: int, w: wp.array3d[Any], neighbor: int, row: int):
+    value = r[g, row]
+    for k in range(BLOCK):
+        value -= w[g, k, row] * r[neighbor, k]
+    r[g, row] = value
 
 
 @wp.func
 def _subtract_transposed(r: wp.array2d[Any], g: int, w: wp.array3d[Any], gx: int):
-    # r[g] -= w[g]^T r[gx]
-    for k in range(BLOCK):
-        value = r[g, k]
-        for p in range(BLOCK):
-            value -= w[g, p, k] * r[gx, p]
-        r[g, k] = value
+    for row in range(BLOCK):
+        _subtract_transposed_row(r, g, w, gx, row)
 
 
 @wp.kernel
@@ -553,6 +578,195 @@ def _scatter(
     result[rows[i]] = r[s // BLOCK, s % BLOCK]
 
 
+@wp.func_native("""
+#ifdef __CUDA_ARCH__
+    __syncthreads();
+#endif
+""")
+def _block_barrier(): ...
+
+
+@wp.func_native("""
+#ifdef __CUDA_ARCH__
+    // Make the lower triangle written by lane zero visible before solving its coupling rows.
+    __syncwarp();
+    return __shfl_sync(0xffffffffu, code, 0);
+#else
+    return code;
+#endif
+""")
+def _broadcast_pivot(code: int) -> int: ...
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _factor_short_cables(
+    spans: wp.array2d[int],
+    block_spans: wp.array2d[int],
+    rows: wp.array[int],
+    gauge_rows: wp.array[int],
+    assembled: wp.array2d[float],
+    shifts: wp.array[float],
+    first: int,
+    regularization: float,
+    tolerance: float,
+    invalid: wp.array[int],
+    first_pending: wp.array2d[int],
+    code: wp.array2d[int],
+    pending: wp.array2d[int],
+    factor: wp.array3d[float],
+    coupling: wp.array3d[float],
+    left: wp.array3d[float],
+    right: wp.array3d[float],
+):
+    # One CUDA block owns an entire cable for one shift. Cables and retry slots have disjoint storage.
+    tid = wp.tid()
+    lane = tid % FACTOR_THREADS
+    cable = (tid // FACTOR_THREADS) % spans.shape[0]
+    attempt = (tid // FACTOR_THREADS) // spans.shape[0]
+    initial = int(0)
+    if first == 0:
+        if invalid[cable] != 0:
+            initial = _INVALID
+    elif first_pending[0, cable] != _PIVOT:
+        initial = _SKIPPED
+    if lane == 0:
+        code[attempt, cable] = initial
+        pending[attempt, cable] = initial
+    if initial != 0:
+        return
+
+    base = attempt * (factor.shape[0] // code.shape[0]) + block_spans[cable, 0]
+    count = block_spans[cable, 1]
+    if lane < count:
+        _load_block(
+            base + lane,
+            lane,
+            spans[cable, 0],
+            spans[cable, 1],
+            gauge_rows[cable],
+            rows,
+            assembled,
+            shifts[first + attempt],
+            regularization,
+            factor,
+            coupling,
+        )
+    _block_barrier()
+
+    stride = int(1)
+    while stride < count:
+        # A warp handles each odd block. Factor its pivots in their original order,
+        # then solve the independent rows of the two coupling matrices.
+        for block in range((lane // 32) * 2 * stride + stride, count, (FACTOR_THREADS // 32) * 2 * stride):
+            g = base + block
+            pivot = int(0)
+            if lane % 32 == 0:
+                pivot = _block_cholesky(factor, g, tolerance)
+            pivot = _broadcast_pivot(pivot)
+            if pivot != 0:
+                if lane % 32 == 0:
+                    wp.atomic_max(pending, attempt, cable, pivot)
+            elif lane % 32 < BLOCK:
+                _solve_coupling_row(factor, g, coupling, g, 1, left, lane % 32)
+            elif lane % 32 < 2 * BLOCK and block + stride < count:
+                _solve_coupling_row(factor, g, coupling, g + stride, 0, right, lane % 32 - BLOCK)
+        _block_barrier()
+        if pending[attempt, cable] != 0:
+            if lane == 0:
+                code[attempt, cable] = pending[attempt, cable]
+            return
+
+        # Independent Schur complement entries retain the left-then-right subtraction order.
+        even_blocks = (count + 2 * stride - 1) // (2 * stride)
+        for entry in range(lane, even_blocks * BLOCK * BLOCK, FACTOR_THREADS):
+            block = (entry // (BLOCK * BLOCK)) * 2 * stride
+            p, q = (entry // BLOCK) % BLOCK, entry % BLOCK
+            g = base + block
+            if q <= p:
+                if block >= stride:
+                    _subtract_gram_entry(factor, g, right, g - stride, p, q)
+                if block + stride < count:
+                    _subtract_gram_entry(factor, g, left, g + stride, p, q)
+            if block >= stride:
+                _coupling_entry(coupling, g, right, left, g - stride, p, q)
+        _block_barrier()
+        stride *= 2
+
+    if lane == 0 and count > 0:
+        pivot = _block_cholesky(factor, base, tolerance)
+        if pivot != 0:
+            wp.atomic_max(pending, attempt, cable, pivot)
+
+
+@wp.kernel(enable_backward=False)
+def _apply_short_cables(
+    spans: wp.array2d[int],
+    slot_rows: wp.array[int],
+    rows: wp.array[int],
+    rhs: wp.array[float],
+    lower: wp.array3d[float],
+    left: wp.array3d[float],
+    right: wp.array3d[float],
+    work: wp.array2d[float],
+    result: wp.array[float],
+    active: wp.array[int],
+):
+    # Launch one complete CUDA block per cable so every lane reaches each barrier.
+    tid = wp.tid()
+    cable, lane = tid // APPLY_THREADS, tid % APPLY_THREADS
+    if active[0] == 0:
+        return
+    first, count = spans[cable, 0], spans[cable, 1]
+    for j in range(lane, count * BLOCK, APPLY_THREADS):
+        slot = first * BLOCK + j
+        i = slot_rows[slot]
+        value = float(0.0)
+        if i >= 0:
+            value = rhs[rows[i]]
+        work[slot // BLOCK, slot % BLOCK] = value
+    _block_barrier()
+
+    stride = int(1)
+    while stride < count:
+        if lane < count and lane % (2 * stride) == stride:
+            _forward(lower, first + lane, work)
+        _block_barrier()
+        for j in range(lane, count * BLOCK, APPLY_THREADS):
+            block, row = j // BLOCK, j % BLOCK
+            g = first + block
+            if block % (2 * stride) == 0:
+                if block >= stride:
+                    _subtract_row(work, g, right, g - stride, row)
+                if block + stride < count:
+                    _subtract_row(work, g, left, g + stride, row)
+        _block_barrier()
+        stride *= 2
+
+    if lane == 0 and count:
+        _forward(lower, first, work)
+        _backward(lower, first, work)
+    _block_barrier()
+    while stride > 1:
+        stride //= 2
+        for j in range(lane, count * BLOCK, APPLY_THREADS):
+            block, row = j // BLOCK, j % BLOCK
+            g = first + block
+            if block % (2 * stride) == stride:
+                _subtract_transposed_row(work, g, left, g - stride, row)
+                if block + stride < count:
+                    _subtract_transposed_row(work, g, right, g + stride, row)
+        _block_barrier()
+        if lane < count and lane % (2 * stride) == stride:
+            _backward(lower, first + lane, work)
+        _block_barrier()
+
+    for j in range(lane, count * BLOCK, APPLY_THREADS):
+        slot = first * BLOCK + j
+        i = slot_rows[slot]
+        if i >= 0:
+            result[rows[i]] = work[slot // BLOCK, slot % BLOCK]
+
+
 def _reduction_tables(spans):
     """Blocks, level jobs ``(cable, block, left, right)`` and row/slot maps of the band spans."""
     blocks, block_spans, roots, odd, even = [], [], [], [], []
@@ -620,6 +834,12 @@ class CablePreconditioner:
         inverse = np.full(layout.scalar_dof_count, -1, dtype=np.int32)
         inverse[order] = np.arange(count)
         self.device = wp.get_device(device)
+        self._single_block_cables = (
+            self.device.is_cuda
+            and dtype == wp.float32
+            and count > 0
+            and all(end - start <= 32 * BLOCK for start, end in spans)
+        )
         self.rows = wp.array(order, dtype=int, device=device)
         self.inverse = wp.array(inverse, dtype=int, device=device)
         self.spans = wp.array(np.asarray(spans, dtype=np.int32).reshape(-1, 2), dtype=int, device=device)
@@ -886,6 +1106,33 @@ class CablePreconditioner:
 
     def _attempts(self, regularization, tolerance, first, factor, coupling, left, right, code, pending):
         """One round of attempts (shift ``first`` onward, one storage slot per attempt) through the levels."""
+        if self._single_block_cables:
+            wp.launch(
+                _factor_short_cables,
+                code.shape[0] * self.block_spans.shape[0] * FACTOR_THREADS,
+                [
+                    self.spans,
+                    self.block_spans,
+                    self.rows,
+                    self.gauge_rows,
+                    self.assembled,
+                    self.shifts,
+                    first,
+                    regularization,
+                    tolerance,
+                    self.invalid,
+                    self.first_pending,
+                    code,
+                    pending,
+                    factor,
+                    coupling,
+                    left,
+                    right,
+                ],
+                device=self.device,
+                block_dim=FACTOR_THREADS,
+            )
+            return
         device, attempts, blocks = self.device, code.shape[0], self.blocks.shape[0]
         wp.launch(
             _begin_attempts,
@@ -933,8 +1180,31 @@ class CablePreconditioner:
 
     def apply(self, rhs, result, *, active=None):
         """Apply the cable factors to disjoint rows of an existing preconditioned vector."""
-        device = self.device
         active = self.active if active is None else active
+        if self._single_block_cables:
+            wp.launch(
+                _apply_short_cables,
+                self.block_spans.shape[0] * APPLY_THREADS,
+                [
+                    self.block_spans,
+                    self.slot_rows,
+                    self.rows,
+                    rhs,
+                    self.block_factor,
+                    self.block_left,
+                    self.block_right,
+                    self.block_rhs,
+                    result,
+                    active,
+                ],
+                block_dim=APPLY_THREADS,
+                device=self.device,
+            )
+            return
+        self._apply_levels(rhs, result, active)
+
+    def _apply_levels(self, rhs, result, active):
+        device = self.device
         r = self.block_rhs
         wp.launch(_gather, self.slot_rows.shape[0], [self.slot_rows, self.rows, rhs, r, active], device=device)
         for odd, even in zip(self.odd_jobs, self.even_jobs, strict=True):

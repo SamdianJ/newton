@@ -397,7 +397,7 @@ class TestMonolithicCableSolverCUDA(TestMonolithicCableSolverProduction):
             solver._tet.min_det_f.fill_(0.625 if replace else 0.875)
             sources = (problem.flags, problem.energy_reduction.result, solver._tet.min_det_f)
 
-            def checked_numpy(array):
+            def checked_numpy(array, sources=sources):
                 if any(array is source for source in sources):
                     raise AssertionError("separate blocking read of objective output")
                 return original_numpy(array)

@@ -36,6 +36,22 @@ def _copy_flag(source: wp.array[int], index: int, flags: wp.array[int]):
     flags[index] = source[0]
 
 
+@wp.kernel
+def _outside_physical_bound(
+    residual: wp.array[Any],
+    magnitude: wp.array[Any],
+    physical: wp.array[Any],
+    noise: wp.array[Any],
+    flags: wp.array[int],
+    slot: int,
+):
+    i = wp.tid()
+    # Assembly only adds nonnegative |K_ij| |x_j| terms to this rounding allowance.
+    bound = wp.max(physical[i], noise[i] * magnitude[i])
+    if not wp.isfinite(bound) or wp.abs(residual[i]) > bound:
+        wp.atomic_max(flags, slot, 1)
+
+
 @dataclass(frozen=True)
 class Assessment:
     """Physical row convergence, normalized merit and sufficient linear accuracy."""
@@ -102,7 +118,9 @@ class _MonolithicProblem:
         self.energy_reduction = SegmentedReduction(
             count, [np.arange(count)], 2, dtype=solver._dtype, device=solver.model.device
         )
-        self.flags = wp.zeros(1 + len(self.checks), dtype=int, device=solver.model.device)
+        self._physical_bound = solver._dtype == wp.float32
+        self.meets_physical_bound = False
+        self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
         self._summary_host = ()
         if (
             solver.model.device.is_cuda
@@ -116,6 +134,9 @@ class _MonolithicProblem:
             outputs = (self.flags, self.energy_reduction.result, solver._tet.min_det_f)
             self._summary_host = tuple(wp.empty(a.shape, dtype=a.dtype, device="cpu", pinned=True) for a in outputs)
         self._summary_views = tuple(a.numpy() for a in self._summary_host)
+        self._bound_work = ()
+        if self._summary_host and solver._linear._material_operator is not None:
+            self._bound_work = (wp.empty_like(solver._complete_a), wp.empty_like(solver._complete_a))
         self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
         self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
@@ -305,9 +326,11 @@ class _MonolithicProblem:
             residual_floor_x=solver._config.residual_floor_x,
         )
 
-    def evaluate_accepted(self, dt):
+    def evaluate_accepted(self, dt, *, check_physical_bound=False):
         solver = self.solver
-        energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
+        energy, residual, absolute = self.evaluate(
+            solver._accepted, dt, build_tangent=True, check_physical_bound=check_physical_bound
+        )
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
@@ -549,7 +572,7 @@ class _MonolithicProblem:
             buffers.append(value)
         return buffers
 
-    def evaluate(self, state, dt, *, build_tangent):
+    def evaluate(self, state, dt, *, build_tangent, check_physical_bound=False):
         solver = self.solver
         self._set_timestep(dt)
         self._bind_evaluation()
@@ -566,6 +589,8 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
+        check_physical_bound = self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
+        operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
         summary_sources = (self.flags, self.energy_reduction.result, solver._tet.min_det_f)
 
         def summarize():
@@ -591,18 +616,49 @@ class _MonolithicProblem:
             for index, (flags, _, _) in enumerate(self.checks, 1):
                 wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
 
+            if check_physical_bound:
+                criterion = solver._criterion
+                magnitude = solver._complete_a
+                if operator is not None:
+                    # The full check also adds the nonnegative assembled CSR terms.
+                    coordinates, magnitude = self._bound_work
+                    for producer in self.producers:
+                        producer.coordinates(solver, state, coordinates)
+                    wp.copy(magnitude, solver._complete_a)
+                    operator.add_abs_coordinates(coordinates, magnitude)
+                wp.launch(
+                    _outside_physical_bound,
+                    solver._complete_r.size,
+                    [
+                        solver._complete_r,
+                        magnitude,
+                        criterion.physical,
+                        criterion.noise,
+                        self.flags,
+                        len(self.checks) + 1,
+                    ],
+                    device=solver.model.device,
+                )
+
             if self._summary_host:
                 for target, source in zip(self._summary_host, summary_sources, strict=True):
                     wp.copy(target, source)
 
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        if operator is not None:
+            result_buffers.extend((*self._bound_work, *operator.buffers()))
+        if check_physical_bound:
+            result_buffers.extend((solver._criterion.physical, solver._criterion.noise))
         if self._summary_host:
             result_buffers.extend((solver._tet.min_det_f, *self._summary_host))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)
         solver._graphs.run(
-            "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
+            "problem_summary",
+            (*parameters, check_physical_bound),
+            [*buffers, *result_buffers, *self._interaction_buffers()],
+            summarize,
         )
         if self._summary_host:
             # The graph has enqueued all three D2H transfers on this stream.
@@ -616,6 +672,7 @@ class _MonolithicProblem:
                     statuses.get(int(flags[index]), solver.Status.NONFINITE),
                     f"{message}: {source.numpy().tolist()}",
                 )
+        self.meets_physical_bound = check_physical_bound and not flags[-1]
         energies = self._summary_views[1] if self._summary_host else self.energy_reduction.result.numpy()
         energy, absolute = energies[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
