@@ -1300,6 +1300,38 @@ def test_vertex_sample_on_concave_crease_converges(test, device):
                 )
 
 
+def test_vertex_sample_on_concave_crease_near_the_surface_converges(test, device):
+    """A loaded vertex sample on the medial plane of a concave crease, 5e-5 m above the target surface, converges in
+    FP64 and FP32 with normal_stiffness 1e5 and 1e6 N/m^3 (softer than CREASE, so the apex stays this close during
+    the step). Inside the d ~ 0 taper band the gradient keeps the nearest triangle's own gradient at the weight
+    1 - tau - tau' kappa L, and its jump on the medial plane returns at that fraction: with the band 100 kappa
+    (1e-4 m) the nearest triangle alternated at every iterate and these cases ended HARD_FAILURE, as the pole vertex
+    samples of E2 did at d_min 5.5e-5 to 7.3e-5 m (PR3s windows). The convex ridge and the concave crease at 2e-4 m
+    are controls."""
+    for precision in PRECISIONS:
+        for stiffness in (1.0e5, 1.0e6):
+            for name, slope, gap in (("concave", 0.05, 5.0e-5), ("convex", -0.05, 5.0e-5), ("concave", 0.05, 2.0e-4)):
+                with test.subTest(precision=precision, stiffness=stiffness, crease=name, gap=gap):
+                    bodies = crease_scene(slope, 0.0, gap=gap)
+                    lower = len(bodies[0][0])
+                    base = range(lower + 1, lower + len(bodies[1][0]))
+                    config = dict(CREASE, normal_stiffness=stiffness)
+                    solver, state, ranges = contact_solver(
+                        device, bodies, precision=precision, config=config, fixed=(0,), fixed_particles=base
+                    )
+                    apex = ranges[1][0]
+                    test.assertAlmostEqual(float(state.particle_q.numpy()[apex, 2]) - 1.0e-2, gap, delta=1.0e-6)
+                    solver.step(state, state, solver.create_control(), dt=DT)
+                    stats = solver.last_stats
+                    status = stats.variational.get("publication_status")
+                    test.assertEqual(
+                        status,
+                        "CONVERGED",
+                        f"{status} ({stats.status}, {stats.failure_reason}) after {stats.nonlinear_iterations} "
+                        "iterations",
+                    )
+
+
 def one_term_digest(contact, identities):
     """SHA-256 over the pool records of the contacts with the given identities, in identity order: support and
     force counts, columns, residual, magnitude, the three factors, weights, energy, energy magnitude, force rows,
@@ -1517,10 +1549,10 @@ def test_soft_minimum_is_smooth_along_paths(test, device):
     """FP64, crease fixture, the apex moved along four paths (plan PR3s test 4): across the medial plane of the
     concave crease (where the nearest-triangle gradient jumps by load |n_a - n_b|), across the window boundary
     (the second crease triangle leaves the window at d_t - d_min = 40 kappa), across the face/edge region boundaries
-    of the convex ridge, and down through the taper band into the target (d_min from 1.5 x 100 kappa to -20 kappa:
-    the sign flips). Along each path the energy agrees with the trapezoid rule on the residual, the residual changes
-    by at most 5 % of its largest value between neighbouring points (no jump), and the apex contact's energy equals
-    the oracle to 1e-12."""
+    of the convex ridge, and down through the taper band into the target (d_min from 1.5e-4 m, 15 times the 10 kappa
+    band, to -20 kappa: the sign flips). Along each path the energy agrees with the trapezoid rule on the residual, the
+    residual changes by at most 5 % of its largest value between neighbouring points (no jump), and the apex contact's
+    energy equals the oracle to 1e-12."""
     kappa = DISTANCE_SMOOTHING
     across = np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0)
     down = np.array([0.0, 0.0, -1.0])
@@ -1973,8 +2005,8 @@ def test_zero_distance_with_tied_triangles(test, device):
     """Plan PR3s review round 1, MINOR 1: a tet vertex moved exactly onto the interior vertex of a flat top face (d_min
     = 0, the six triangles around the vertex all at distance 0) takes the nearest-triangle response: no curvature,
     support on the nearest triangle only, force load n with load = w k eps and n the vertex's pseudo-normal +z. Just
-    above and just below (d = +-1e-9 m, inside the taper band with tau ~ 1e-14) the soft-minimum response agrees with
-    it to the load's change k w 1e-9 and the taper's slope term (relative tau' kappa log 6 ~ 5e-11). Positions are
+    above and just below (d = +-1e-9 m, inside the taper band with tau ~ 1e-11) the soft-minimum response agrees with
+    it to the load's change k w 1e-9 and the taper's slope term (relative tau' kappa log 6 ~ 5e-8). Positions are
     exact binary fractions, so the anchor-relative distance is 0."""
     vertices, tets, _edges, valence = flat_target(origin=(-5.0e-3, -5.0e-3, -5.0e-3))
     centre = int(np.flatnonzero(valence == 6)[0])
@@ -2119,6 +2151,7 @@ for _test in (
     test_fixed_tet_is_an_obstacle,
     test_deep_predictor_sets_no_flag,
     test_vertex_sample_on_concave_crease_converges,
+    test_vertex_sample_on_concave_crease_near_the_surface_converges,
     test_soft_minimum_matches_oracle,
     test_soft_minimum_is_smooth_along_paths,
     test_support_width_and_truncation,
