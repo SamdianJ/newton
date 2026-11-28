@@ -350,8 +350,9 @@ class _MonolithicProblem:
         wp.copy(solver._stats_residual, residual)
         solver._variational.update(objective_total=energy, residual=solver._stats_residual)
 
-    def linearize(self, iteration):
-        return self.solver._assemble(iteration, device_result=True)[1]
+    def linearize(self, iteration, *, search=False):
+        project = search and self.solver._options.contact_search_tangent == "positive_semidefinite"
+        return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""

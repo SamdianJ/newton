@@ -101,6 +101,12 @@ class SolverMonolithic(SolverBase):
     Control targets/forces, state external forces, gravity and dt are step inputs.
     Edit coordinates through reset_state or load_checkpoint to keep history valid.
 
+    The optional experimental ``residual_tolerances`` accepts a
+    ``SolverMonolithic.ResidualTolerances`` with one dimensionless relative
+    target and absolute force [N] and torque [N m] targets for each row.
+    The chosen values enter the checkpoint identity. Omit the option to use
+    the precision-specific production targets.
+
     Set ``pcg_initial_guess="refined_banded"`` to seed small explicitly
     assembled CUDA FP32 cloth operators with a SciPy banded Cholesky solve
     and FP32 residual refinement. Unsupported operators, unavailable SciPy
@@ -153,6 +159,10 @@ class SolverMonolithic(SolverBase):
     publication-bound counts, loads and overlaps; enabled checkpoints use schema
     9 (10 together with ``cloth_contact``).
 
+    With ``contact_search_tangent="positive_semidefinite"``, Newton directions discard
+    negative local contact curvature. Physical forces, trial evaluations and the
+    final signed tangent check use the scene's contact law.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -199,6 +209,7 @@ class SolverMonolithic(SolverBase):
     supports_collision_pipeline = False
     Status = Status
     Stats = Stats
+    ResidualTolerances = convergence.ResidualTolerances
     JointTerms = JointTerms
     PCGMode = PCGMode
     MaterialModel = MaterialModel
@@ -218,6 +229,9 @@ class SolverMonolithic(SolverBase):
         mass_mode="consistent",
         tet_rest_density=None,
         min_det_f_guard=0.2,
+        tet_initial_guess="velocity",
+        joint_initial_guess="velocity",
+        contact_search_tangent="signed",
         contact_factor_capacity=None,
         contact_candidate_capacity=None,
         publish_policy="strict",
@@ -230,6 +244,7 @@ class SolverMonolithic(SolverBase):
         line_search_max_iterations=8,
         linear_max_iterations=200,
         linear_tolerance=1e-4,
+        residual_tolerances: convergence.ResidualTolerances | None = None,
         pcg_mode=PCGMode.DIAGNOSTIC,
         pcg_initial_guess="zero",
         use_cuda_graph=False,
@@ -249,6 +264,9 @@ class SolverMonolithic(SolverBase):
             material_model=material_model,
             mass_mode=mass_mode,
             min_det_f_guard=min_det_f_guard,
+            tet_initial_guess=tet_initial_guess,
+            joint_initial_guess=joint_initial_guess,
+            contact_search_tangent=contact_search_tangent,
             contact_factor_capacity=contact_factor_capacity,
             contact_candidate_capacity=contact_candidate_capacity,
             publish_policy=publish_policy,
@@ -264,6 +282,17 @@ class SolverMonolithic(SolverBase):
             use_cuda_graph=use_cuda_graph,
             precision=precision,
         )
+        policy = convergence.ConvergencePolicy()
+        if residual_tolerances is not None:
+            if not isinstance(residual_tolerances, convergence.ResidualTolerances):
+                raise ValueError("residual_tolerances must be SolverMonolithic.ResidualTolerances")
+            relative = (residual_tolerances.relative,) * 2
+            policy = replace(
+                policy,
+                absolute=(residual_tolerances.force, residual_tolerances.torque),
+                relative=relative if options.precision == Precision.FP64 else policy.relative,
+                relative_fp32=relative if options.precision == Precision.FP32 else policy.relative_fp32,
+            )
         self._options = options
         if use_cuda_graph and not model.device.is_cuda:
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
@@ -448,7 +477,6 @@ class SolverMonolithic(SolverBase):
         self._physics_values = {name: value.numpy().copy() for name, value in physics_sources.items()}
         self._sdf_fields = self._freeze_sdf(model)
         # Options plus the values resolved from the Model and contact resources.
-        policy = convergence.ConvergencePolicy()
         self._coupled_config = {
             **self._options.identity_fields(),
             "convergence_policy": np.array(
@@ -1251,7 +1279,7 @@ class SolverMonolithic(SolverBase):
         displacement = self._problem.difference(self._accepted, self._trial)
         return displacement if device_result else displacement.numpy().copy()
 
-    def _assemble(self, iteration, *, device_result=False):
+    def _assemble(self, iteration, *, device_result=False, project_contact=False):
         k, linear, obj = self._kinematics, self._linear, self._objective
         self._assembly_sequence += 1
         self._generation = MonolithicLinearGeneration(
@@ -1260,6 +1288,7 @@ class SolverMonolithic(SolverBase):
             self._contact.evaluation_generation,
             self._assembly_sequence,
             history_epoch=self._step_generation,
+            project_contact=project_contact,
         )
         assembly = linear.begin_assembly(self._generation)
         self._problem.assemble(assembly, self._dt)

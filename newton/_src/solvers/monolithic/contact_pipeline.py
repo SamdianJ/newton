@@ -55,6 +55,29 @@ def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], worker
 
 
 @wp.kernel
+def _remove_negative_factors(
+    records: Any, values: wp.array[Any], status: wp.array[int], base: wp.array[int], groups: int
+):
+    thread = wp.tid()
+    lane = thread % 32
+    contact = thread // 32
+    if base[0] < 0 or status[0] != 0:
+        return
+    while contact < records.count[0]:
+        width = records.support_offsets[contact + 1] - records.support_offsets[contact]
+        count = width * width
+        first = base[0] + records.triplet_offsets[contact]
+        for axis in range(3):
+            weight = records.factor_weights[3 * contact + axis]
+            if weight < records.factor_weights.dtype(0):
+                for j in range(lane, count, 32):
+                    values[first + j] = values.dtype(0)
+            if weight != records.factor_weights.dtype(0):
+                first += count
+        contact += groups
+
+
+@wp.kernel
 def _pool_counts(records: Any, packet: wp.array[int]):
     packet[0] = records.count[0]
     packet[1] = records.used[0]
@@ -209,6 +232,16 @@ class _PooledContactObjective(ContactObjective):
                 [self.pool.records, triplets, self._append_base, workers],
                 device=self.model.device,
             )
+            if assembly.generation.project_contact:
+                # Each signed factor occupies a contiguous COO outer product. Keep
+                # the original records available for forces and final validation.
+                groups = min(self.pool.records.identities.size, 256)
+                wp.launch(
+                    _remove_negative_factors,
+                    groups * 32,
+                    [self.pool.records, triplets.values, triplets.status, self._append_base, groups],
+                    device=self.model.device,
+                )
         self._assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
 

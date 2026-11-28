@@ -283,6 +283,8 @@ class ContactSamples:
         if not rigids and _materials is None and not arms:
             # A contact-free scene still reports its (empty) target set.
             self.rigid_shapes, self.targets_used = (), ()
+            self.source_shapes = np.empty(0, dtype=np.int32)
+            self.targets = np.empty(0, dtype=np.int32)
             return
         tree_support = articulation_support(model, arms)
         for body, (local, _) in tree_support.items():

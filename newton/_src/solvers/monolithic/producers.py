@@ -19,6 +19,7 @@ from .rigid_pose import _pose_coordinates, _pose_difference
 from .solver_types import _StepFailure
 from .state_checks import scalar_view
 from .tet_assembly import TetScatterBuffers, assemble_tet_residual_tangent
+from .tet_precision import _limit_tet_seed, _reject_tet_seeds
 
 
 class Producer(Protocol):
@@ -330,6 +331,38 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
+        if solver._options.joint_initial_guess == "implicit_drive":
+            wp.launch(
+                kernels._drive_predictor,
+                k.count,
+                [
+                    obj.qn,
+                    obj.vn,
+                    dt,
+                    k.coord_map,
+                    k.dof_map,
+                    accepted.joint_q,
+                    accepted.joint_qd,
+                    solver._joint_step(accepted),
+                    obj.params,
+                    obj.qt,
+                    obj.vt,
+                    obj.damping,
+                    obj.armature,
+                    obj.joint_force,
+                    obj.force,
+                    k.mass,
+                    k.second,
+                    k.rotations,
+                    k.jt,
+                    k.jw,
+                    k.jac_offsets,
+                    k.body_dof_starts,
+                    k.dof_body_starts,
+                    k.dof_body_ends,
+                ],
+                device=device,
+            )
         solver._floating.begin_step(state_in, accepted, solver._root_steps(accepted), obj, dt)
         solver._floating.begin_drive()
 
@@ -558,6 +591,10 @@ class TetProducer(_Producer):
 
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
+        self.seed_policy = solver._options.tet_initial_guess
+        self.rejected_seeds = (
+            wp.zeros(1, dtype=int, device=solver.model.device) if self.seed_policy == "feasible_velocity" else None
+        )
         self.energies = ((solver._tet, "parts", None),)
         self.checks = ((solver._tet, "flags", {1: solver.Status.TET_INVERSION}, "Invalid tet candidate"),)
         self.assembly_checks = (
@@ -572,6 +609,11 @@ class TetProducer(_Producer):
 
     def begin_step(self, solver, state_in):
         accepted = solver._accepted
+        if self.seed_policy == "previous_position":
+            wp.copy(accepted.particle_q, state_in.particle_q)
+            accepted.particle_qd.zero_()
+            solver._displacement(accepted).zero_()
+            return
         wp.launch(
             kernels.particle_predict,
             solver.model.particle_count,
@@ -586,6 +628,30 @@ class TetProducer(_Producer):
             ],
             device=solver.model.device,
         )
+
+        if self.rejected_seeds is not None:
+            self.rejected_seeds.zero_()
+            dx = solver._displacement(accepted)
+            model = solver.model
+            wp.launch(
+                _reject_tet_seeds,
+                model.tet_count,
+                [
+                    state_in.particle_q,
+                    dx,
+                    model.tet_indices,
+                    model.tet_poses,
+                    solver._dtype(solver._guard),
+                    self.rejected_seeds,
+                ],
+                device=model.device,
+            )
+            wp.launch(
+                _limit_tet_seed,
+                model.particle_count,
+                [state_in.particle_q, dx, accepted.particle_q, accepted.particle_qd, self.rejected_seeds],
+                device=model.device,
+            )
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         wp.launch(

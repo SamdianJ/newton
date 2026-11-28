@@ -56,8 +56,17 @@ class MonolithicConfig:
     use_cuda_graph: bool = False
     precision: Precision = Precision.FP64
     pcg_initial_guess: str = "zero"
+    tet_initial_guess: str = "velocity"
+    joint_initial_guess: str = "velocity"
+    contact_search_tangent: str = "signed"
 
     def __post_init__(self):
+        if self.contact_search_tangent not in ("signed", "positive_semidefinite"):
+            raise ValueError("Unknown contact search tangent")
+        if self.joint_initial_guess not in ("velocity", "implicit_drive"):
+            raise ValueError("Invalid articulation Newton initial guess")
+        if self.tet_initial_guess not in ("velocity", "feasible_velocity", "previous_position"):
+            raise ValueError("Invalid tetrahedral Newton initial guess")
         for name, kind in (
             ("material_model", MaterialModel),
             ("mass_mode", MassMode),
@@ -143,6 +152,12 @@ class MonolithicConfig:
             ),
             "precision": _text(self.precision.value),
         }
+        if self.contact_search_tangent != "signed":
+            fields["contact_search_tangent"] = _text(self.contact_search_tangent)
+        if self.joint_initial_guess != "velocity":
+            fields["joint_initial_guess"] = _text(self.joint_initial_guess)
+        if self.tet_initial_guess != "velocity":
+            fields["tet_initial_guess"] = _text(self.tet_initial_guess)
         if self.box_smoothing or self.alignment_smoothing:
             fields["contact_smoothing"] = np.array([self.box_smoothing, self.alignment_smoothing], dtype=np.float64)
         if self.alignment_policy == "frozen":

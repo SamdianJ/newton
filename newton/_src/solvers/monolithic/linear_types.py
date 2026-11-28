@@ -399,6 +399,7 @@ class MonolithicLinearGeneration:
     assembly_sequence: int
     config_generation: int = 0
     history_epoch: int = 0
+    project_contact: bool = False
 
 
 @dataclass(frozen=True, slots=True)

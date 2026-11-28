@@ -162,7 +162,7 @@ def iterate(solver, dt):
             # assembles this candidate and checks every physical row and finite tangent.
             self._metrics["nonlinear_iterations"] = iteration
             return self.Status.SUCCESS
-        scale = problem.linearize(iteration)
+        scale = problem.linearize(iteration, search=True)
         self._reference_residual = reference
         assessment = measure(self, residual, reference, scale)
         merit = assessment.merit

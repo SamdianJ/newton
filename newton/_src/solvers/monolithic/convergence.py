@@ -17,6 +17,7 @@ load cannot be diluted by the size of the model.
 
 import enum
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,24 @@ class Unit(enum.IntEnum):
     """Force [N]."""
     TORQUE = 1
     """Torque [N m]."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResidualTolerances:
+    """Experimental per-scene targets for the monolithic nonlinear force balance."""
+
+    relative: float
+    """Dimensionless fraction of the initial block residual."""
+    force: float
+    """Absolute tolerance for each force row [N]."""
+    torque: float
+    """Absolute tolerance for each torque row [N m]."""
+
+    def __post_init__(self):
+        for name in ("relative", "force", "torque"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value) or value <= 0:
+                raise ValueError(f"Residual tolerance {name} must be a positive finite number")
 
 
 @dataclass(frozen=True)

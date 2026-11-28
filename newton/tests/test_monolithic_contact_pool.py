@@ -19,6 +19,7 @@ from newton._src.solvers.monolithic.bsr import (
     _create_triplets,
 )
 from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReduction, _ScalarBsrReduction
+from newton._src.solvers.monolithic.contact_pipeline import _remove_negative_factors
 from newton._src.solvers.monolithic.contact_pool import _ContactPool, _ContactRows
 from newton.tests.test_monolithic_linear_assembly import _dense_bsr
 from newton.tests.test_monolithic_linear_reduction import _reference
@@ -440,6 +441,43 @@ def test_whole_contact_admission(test, device):
                     np.testing.assert_array_equal(mask, [True, True, True, False, True])
                 if capacity == 0:
                     test.assertFalse(mask.any())
+
+
+def test_project_contact_search(test, device):
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        data = contact_payload(native)
+        data["weights"][0, 1:] = [-1.0, -2.0]
+        pool = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device)
+        assign_contacts(pool, data)
+        pool.evaluate()
+        records = pool.records
+        size = int(records.triplet_count.numpy()[0])
+        original = records.triplet_values.numpy()[:size]
+        base = wp.array([2], dtype=int, device=device)
+        status = wp.zeros(1, dtype=int, device=device)
+        packed = np.r_[native(-5), native(-7), original, native(-11)]
+        values = wp.array(packed, dtype=dtype, device=device)
+        # One group must traverse multiple contacts, including zero-DoF and zero-weight factors.
+        wp.launch(_remove_negative_factors, 32, [records, values, status, base, 1], device=device)
+        projected = values.numpy()
+        np.testing.assert_array_equal(projected[[0, 1, -1]], packed[[0, 1, -1]])
+        np.testing.assert_array_equal(records.triplet_values.numpy()[:size], original)
+        matrix = np.zeros((4, 4), dtype=native)
+        rows = records.triplet_rows.numpy()[:size]
+        cols = records.triplet_columns.numpy()[:size]
+        np.add.at(matrix, (rows, cols), projected[2:-1])
+        reference = np.zeros_like(matrix)
+        for i, k in enumerate(data["support_counts"]):
+            for w, f in zip(data["weights"][i], data["factors"][i], strict=True):
+                axis = np.zeros(4, dtype=native)
+                np.add.at(axis, data["columns"][i, :k], f[:k])
+                reference += max(0.0, w) * np.outer(axis, axis)
+        np.testing.assert_array_equal(matrix, reference)
+        test.assertGreaterEqual(np.linalg.eigvalsh(matrix)[0], 0.0)
+        status.fill_(2)
+        values.assign(packed)
+        wp.launch(_remove_negative_factors, 32, [records, values, status, base, 1], device=device)
+        np.testing.assert_array_equal(values.numpy(), packed)
 
 
 def test_admission_order(test, device):
@@ -951,6 +989,7 @@ for _device in get_test_devices():
         test_key_and_storage_contracts,
         test_explicit_scratch,
         test_whole_contact_admission,
+        test_project_contact_search,
         test_admission_order,
         test_invalid_contact_payload,
         test_force_and_dense_operator,
