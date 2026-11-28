@@ -278,6 +278,58 @@ def _chunk_products(
     partials[c] = total
 
 
+@wp.func_native(f"""
+#ifdef __CUDA_ARCH__
+    __shared__ float left[{REDUCTION_CHUNK}];
+    __shared__ float right[{REDUCTION_CHUNK}];
+    const int lane = threadIdx.x;
+    const int start = wp::index(starts, chunk);
+    const int count = wp::index(ends, chunk) - start;
+    if (lane < count) {{
+        left[lane] = wp::index(a, start + lane);
+        right[lane] = wp::index(b, start + lane);
+    }}
+    const bool invalid = lane < count && !(wp::isfinite(left[lane]) && wp::isfinite(right[lane]));
+    if (__syncthreads_or(invalid)) {{
+        if (lane == 0) atomicMax(&wp::index(error, 0), nonfinite);
+        return;
+    }}
+    if (lane == 0) {{
+        float total = 0.0f;
+        #pragma unroll 1
+        for (int i = 0; i < count; ++i) total += left[i] * right[i];
+        wp::index(partials, chunk) = total;
+    }}
+#endif
+""")
+def _ordered_chunk_dot(
+    chunk: int,
+    a: wp.array[float],
+    b: wp.array[float],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    partials: wp.array[float],
+    error: wp.array[int],
+    nonfinite: int,
+): ...
+
+
+@wp.kernel(enable_backward=False)
+def _coalesced_chunk_products(
+    a: wp.array[float],
+    b: wp.array[float],
+    chunk_start: wp.array[int],
+    chunk_end: wp.array[int],
+    partials: wp.array[float],
+    state: wp.array[_DeviceResult],
+    error: wp.array[int],
+):
+    # One CUDA block loads a chunk contiguously. Its first lane preserves
+    # the serial multiply-add order, including for the shorter final chunk.
+    if state[0].enabled != 0:
+        _ordered_chunk_dot(wp.tid() // REDUCTION_CHUNK, a, b, chunk_start, chunk_end, partials, error, _NONFINITE)
+
+
 @wp.kernel
 def _sum_products(
     partials: wp.array[Any],

@@ -228,6 +228,77 @@ def _coordinate_trial(
 
 
 @wp.kernel
+def _drive_predictor(
+    q: wp.array[Any],
+    v: wp.array[Any],
+    dt_arg: Any,
+    coords: wp.array[int],
+    dofs: wp.array[int],
+    out: wp.array[Any],
+    vout: wp.array[Any],
+    step: wp.array[Any],
+    params: wp.array2d[Any],
+    qt: wp.array[Any],
+    vt: wp.array[Any],
+    damping: wp.array[Any],
+    armature: wp.array[Any],
+    joint_force: wp.array[Any],
+    force: wp.array[Any],
+    mass: wp.array[Any],
+    second: wp.array[Any],
+    rotations: wp.array[Any],
+    jt: wp.array2d[Any],
+    jw: wp.array2d[Any],
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    lo: wp.array[int],
+    hi: wp.array[int],
+    contact_force: wp.array[Any],
+    force_valid: wp.array[int],
+    balance_contact: int,
+):
+    """Seed the driven scalar coordinates with a diagonal backward-Euler motor solve."""
+    i = wp.tid()
+    if coords[i] < 0:
+        return
+    h = scalar_value(dt_arg)
+    kp, kd, effort = params[i, 0], params[i, 1], params[i, 2]
+    slope = kp + kd / h
+    if slope <= type(h)(0.0) or effort <= type(h)(0.0):
+        return
+    inertia, load = armature[i] + type(h)(0.0), joint_force[i] + type(h)(0.0)
+    for body in range(lo[i], hi[i]):
+        entry = offsets[body] + i - starts[body]
+        t, w = _packed_column(jt, entry), _packed_column(jw, entry)
+        omega = wp.transpose(rotations[body]) * w
+        moment = wp.trace(second[body]) * omega - second[body] * omega
+        inertia += mass[body] * wp.dot(t, t) + wp.dot(omega, moment)
+        load += wp.dot(t, force[body])
+    diagonal = inertia / (h * h) + damping[i] / h
+    rhs = inertia * v[i] / h + load
+    drive = kp * (qt[i] - q[i]) + kd * vt[i]
+    if diagonal > type(h)(0.0):
+        delta = (rhs + drive) / (diagonal + slope)
+        motor = drive - slope * delta
+        if wp.abs(motor) > effort:
+            delta = (rhs + wp.clamp(motor, -effort, effort)) / diagonal
+        if balance_contact != 0 and force_valid[0] == 1:
+            # A reaction on the previous contact manifold may oppose the new
+            # free prediction. Limit its correction to arresting that motion.
+            reaction = contact_force[dofs[i]]
+            if wp.isfinite(reaction) and reaction * delta < type(h)(0.0):
+                tangent = diagonal + slope
+                if wp.abs(motor) > effort:
+                    tangent = diagonal
+                correction = wp.clamp(reaction / tangent, -wp.abs(delta), wp.abs(delta))
+                delta += correction
+        if wp.isfinite(delta):
+            step[i] = delta
+            out[coords[i]] = q[i] + delta
+            vout[dofs[i]] = delta / h
+
+
+@wp.kernel
 def _coordinate_predictor(
     q: wp.array[Any],
     v: wp.array[Any],

@@ -23,7 +23,8 @@ import hashlib
 import itertools
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from operator import attrgetter
 
 import numpy as np
 import warp as wp
@@ -35,6 +36,7 @@ from .linear_types import (
     MonolithicPcgConfig,
     MonolithicPcgWarmStart,
 )
+from .pcg_banded_seed import BandedSeed
 from .pcg_common import group_data, group_policy, linear_rounding
 from .pcg_production_kernels import (
     _NONFINITE,
@@ -46,6 +48,7 @@ from .pcg_production_kernels import (
     _chunk_norm_sums,
     _chunk_products,
     _clear_norm_work,
+    _coalesced_chunk_products,
     _DeviceResult,
     _finalize_result,
     _finish_direction,
@@ -72,6 +75,7 @@ from .pcg_production_kernels import (
     _residual_and_maxima,
     _sum_products,
 )
+from .pcg_sparse_seed import SparseSeed
 
 PCG_POLICY = "masked_smart_restart_v3"
 
@@ -157,8 +161,15 @@ class MaskedPcgResult:
     current_drifts: tuple[float, float, float]
 
 
+# The absolute tolerance is uploaded at each solve. Every other field specializes the schedule.
+_schedule_fields = attrgetter(*(f.name for f in fields(MaskedPcgConfig) if f.name != "linear_absolute_tolerance"))
+
+
 def _plan_identity(config):
     """Return the configuration fields that the captured PCG schedule depends on."""
+    if type(config) is MaskedPcgConfig:
+        return _schedule_fields(config)
+    # Preserve dataclass type and extended fields for custom configurations.
     return replace(config, linear_absolute_tolerance=0.0)
 
 
@@ -580,11 +591,17 @@ class MaskedPcgPlan:
             )
         else:
             partials = self.product_partials
-            self._launch(
-                _chunk_products,
-                partials.size,
-                [a, b, self.product_start, self.product_end, partials, self.state, self.error],
-            )
+            args = [a, b, self.product_start, self.product_end, partials, self.state, self.error]
+            if self.device.is_cuda and self.dtype == wp.float32 and self.n > 2048 and self.layout.world_count == 1:
+                wp.launch(
+                    _coalesced_chunk_products,
+                    dim=partials.size * REDUCTION_CHUNK,
+                    inputs=args,
+                    block_dim=REDUCTION_CHUNK,
+                    device=self.device,
+                )
+            else:
+                self._launch(_chunk_products, partials.size, args)
             self._launch(
                 _sum_products, 1, [partials, self.segment_chunks, self.segment_products, self.products, self.state]
             )
@@ -876,7 +893,12 @@ def solve_pcg_production(
         return invalid(MonolithicLinearStatus.STALE_GENERATION)
     if not workspace._factor_is_current():
         return invalid(MonolithicLinearStatus.PRECONDITIONER_NOT_FACTORED)
-    if warm_start not in (MonolithicPcgWarmStart.ZERO, MonolithicPcgWarmStart.SAME_GENERATION):
+    if warm_start not in (
+        MonolithicPcgWarmStart.ZERO,
+        MonolithicPcgWarmStart.SAME_GENERATION,
+        MonolithicPcgWarmStart.REFINED_BANDED,
+        MonolithicPcgWarmStart.SPARSE_CHOLESKY,
+    ):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
     if not workspace._vector_valid(rhs_hat) or not workspace._vector_valid(y):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
@@ -904,8 +926,34 @@ def solve_pcg_production(
         plan.absolute_tolerance.fill_(float(prod_config.linear_absolute_tolerance))
         plan.residual_norm_limits.assign(np.asarray(group_policy(workspace.layout, config)[1], dtype=np.float32))
         plan.set_solve_parameters(
-            regularization=workspace._lambda, zero_initial_guess=warm_start == MonolithicPcgWarmStart.ZERO
+            regularization=workspace._lambda, zero_initial_guess=warm_start != MonolithicPcgWarmStart.SAME_GENERATION
         )
+        if (
+            warm_start == MonolithicPcgWarmStart.SPARSE_CHOLESKY
+            and plan.device.is_cuda
+            and plan.dtype == wp.float32
+            and plan._material_operator is None
+        ):
+            if not hasattr(workspace, "_sparse_seed"):
+                workspace._sparse_seed = SparseSeed()
+            workspace._sparse_seed.prepare(plan, workspace._lambda)
+        if (
+            warm_start == MonolithicPcgWarmStart.REFINED_BANDED
+            and plan.device.is_cuda
+            and plan.dtype == wp.float32
+            and plan.n <= 2048
+            and plan._cloth_preconditioner is not None
+            and plan._material_operator is None
+        ):
+            if not hasattr(plan, "_banded_seed"):
+                try:
+                    plan._banded_seed = BandedSeed()
+                except ModuleNotFoundError as exc:
+                    if not exc.name or exc.name.split(".")[0] != "scipy":
+                        raise
+                    plan._banded_seed = None
+            if plan._banded_seed is not None:
+                plan._banded_seed.prepare(plan, workspace._lambda)
     except (TypeError, ValueError, AttributeError):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
     prepare_seconds = time.perf_counter() - prepare_start
