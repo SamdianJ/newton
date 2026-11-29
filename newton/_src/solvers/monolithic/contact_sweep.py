@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType
+from . import ball
 from .articulation import _forward
 
 
@@ -47,6 +48,7 @@ def _ancestor_displacement(
     parents: wp.array[int],
     types: wp.array[int],
     starts: wp.array[int],
+    ball_w: wp.array[int],
     parent_length: wp.array[wp.float64],
     child_length: wp.array[wp.float64],
     axis_length: wp.array[wp.float64],
@@ -154,6 +156,22 @@ def _ancestor_displacement(
             else:
                 distance = _sum_upper(distance, _product_upper(delta, axis))
                 tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
+        elif kind == JointType.BALL:
+            # Bound every point on the quaternion short arc about the parent anchor.
+            q_start = wp.quatd(ball.packed_rotation(q0, starts[joint], ball_w[joint]))
+            q_end = wp.quatd(ball.packed_rotation(q1, starts[joint], ball_w[joint]))
+            if (
+                not wp.isfinite(q_start)
+                or not wp.isfinite(q_end)
+                or wp.length(q_start) == 0.0
+                or wp.length(q_end) == 0.0
+            ):
+                valid = False
+                break
+            relative = q_end * wp.quat_inverse(q_start)
+            theta = _sum_upper(wp.length(ball.log_rotation(relative)), wp.float64(64.0) * unit_roundoff)
+            distance = _sum_upper(distance, _product_upper(wp.min(theta, wp.float64(2.0)), radius))
+            angle = _sum_upper(angle, wp.float64(3.141592653589794))
         elif kind != JointType.FIXED:
             valid = False
             break
@@ -212,7 +230,7 @@ class _ArticulationSweep:
 
     Radii are about body-frame origins, including all local offsets. This scalar
     component does not select contacts, assert law support, perform CCD, or cover
-    an arbitrary trial outside the defined linear joint path.
+    an arbitrary trial outside the scalar interpolation or shortest quaternion arc.
     """
 
     def __init__(self, kinematics, radii):
@@ -266,7 +284,7 @@ class _ArticulationSweep:
                 "status",
             )
         }
-        self._borrowed = {name: getattr(kinematics, name) for name in ("parents", "types", "starts")}
+        self._borrowed = {name: getattr(kinematics, name) for name in ("parents", "types", "starts", "ball_w")}
         self.payload_bytes = 28 * kinematics.bodies + 36 * kinematics.joints + 4
 
     def buffers(self):
@@ -293,7 +311,8 @@ class _ArticulationSweep:
         if roots0 is None:
             roots0 = roots1 = k._empty_roots
         if any(
-            (q.shape, q.dtype, q.device) != ((k.count,), k.dtype, self.device) or not q.is_contiguous for q in (q0, q1)
+            (q.shape, q.dtype, q.device) != ((k.position_count,), k.dtype, self.device) or not q.is_contiguous
+            for q in (q0, q1)
         ):
             raise ValueError("Articulation sweep requires native coordinates on its device")
         if any(
@@ -311,6 +330,7 @@ class _ArticulationSweep:
                 k.parents,
                 k.types,
                 k.starts,
+                k.ball_w,
                 self.parent_length,
                 self.child_length,
                 self.axis_length,
