@@ -717,6 +717,9 @@ def capture(solver, state, fields=None):
                 "rolled_back": stats.rolled_back,
                 "objective_total": stats.variational.get("objective_total") if evaluated else None,
                 "min_det_f": stats.min_det_f if evaluated and solver._has_tet else None,
+                # 1 when the step restarted from its start x_n (S-003); the trigger and the first failure are in
+                # Stats.variational["predictor_fallback"] (not exported).
+                "predictor_fallbacks": int(stats.predictor_fallbacks) if role != "none" else None,
             },
             "scalars",
             nonfinite,

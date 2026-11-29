@@ -1305,6 +1305,52 @@ class TestRunnerReceipt(unittest.TestCase):
             ):
                 self.assertIn(str((ROOT / name).resolve()), hashes)
 
+    def test_receipt_records_predictor_fallbacks(self):
+        """Each step row records the S-003 restart from the step start (count, trigger, reason) and the summary
+        lists the restarted steps; the judge reports them. The restart is forced at the second step's prediction
+        through the domain check."""
+        from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic  # noqa: PLC0415
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+
+        domain, forced = SolverMonolithic._domain, []
+
+        def outside_at_step_two(solver, state):
+            if solver._step_generation == 2 and not forced:
+                forced.append(state)
+                return False
+            return domain(solver, state)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(SolverMonolithic, "_domain", outside_at_step_two),
+        ):
+            output = Path(directory) / "run"
+            code = run_main(
+                [
+                    "single-cube",
+                    "--recipe",
+                    str(RECIPES["single"]),
+                    "--precision",
+                    "fp64",
+                    "--max-steps",
+                    "3",
+                    "--output",
+                    str(output),
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(forced), 1)
+            rows = [json.loads(line) for line in (output / "steps.jsonl").read_text().splitlines()]
+            self.assertEqual([r["predictor_fallbacks"] for r in rows], [0, 1, 0])
+            self.assertEqual(rows[1]["predictor_fallback"]["trigger"], "domain")
+            self.assertNotIn("predictor_fallback", rows[0])
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual(summary["predictor_fallbacks"], 1)
+            self.assertEqual(summary["predictor_fallback_steps"], [2])
+            criteria, _ = evaluate(load_run(output), GATES)
+            self.assertEqual(criteria["diagnostics"]["predictor_fallbacks"], 1)
+            self.assertEqual(criteria["diagnostics"]["predictor_fallback_steps"], [2])
+
     def test_receipt_records_the_tet_contact_configuration(self):
         """With tet contact on, the manifest records the solver's resolved configuration, and it binds to the
         constants at the run's commit (the judge's tet-tet law)."""

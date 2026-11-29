@@ -129,9 +129,9 @@ trunk).
 ``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
 or ``"contact_geometry"``, and the first failure. Other failures of the first
 evaluation (nonfinite values, capacity or assembly failures, tet inversion,
-cloth or cable contact geometry, or a geometry failure reported together with
-any of these) and any failure at the restart point end the step and roll it
-back.
+cloth, cable or tet-tet contact geometry and diagnostics, or a geometry failure
+reported together with any of these) and any failure at the restart point end
+the step and roll it back.
 
 Experimental ``alignment_policy="frozen"`` evaluates each sample's orientation
 weight once, at the physical step start, and keeps it through every Newton

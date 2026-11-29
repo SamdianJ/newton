@@ -1246,6 +1246,9 @@ def evaluate(run, gates):
         "non_positive_curvature_count": int(sum(r.get("non_positive_curvature", 0) for r in rows)),
         "near_zero_curvature_count": int(sum(r.get("near_zero_curvature", 0) for r in rows)),
         "regularization_retries_total": int(sum(r["regularization_retries"] for r in rows)),
+        # S-003 restarts from the step start (relative tolerances of those steps refer to r(x_n)).
+        "predictor_fallbacks": int(sum(r.get("predictor_fallbacks") or 0 for r in rows)),
+        "predictor_fallback_steps": [r.get("step") for r in rows if r.get("predictor_fallbacks")][:200],
         "contact_keys_max": max((r.get("contact_keys") or 0 for r in rows), default=None),
         "triplet_count_max": max((r["triplet_count"] for r in rows), default=None),
         "graph_captures_final": rows[-1]["graph_captures"] if rows else None,

@@ -61,6 +61,8 @@ STAT_FIELDS = (
     "active_sample_count",
     "min_det_f",
     "max_penetration",
+    # S-003: 1 when the step restarted from its start x_n (domain or shape-contact geometry at the prediction).
+    "predictor_fallbacks",
 )
 
 
@@ -121,6 +123,9 @@ def step_row(stats):
     stopped = v.get("stopped_candidate")
     if stopped is not None:
         row["stopped_final_ratios"] = stopped.get("final_ratios")
+    fallback = v.get("predictor_fallback")
+    if fallback is not None:
+        row["predictor_fallback"] = {"trigger": fallback.get("trigger"), "reason": fallback.get("reason")}
     return row
 
 
@@ -239,6 +244,7 @@ def execute(args):
     scene, error, stage, not_applicable = None, None, "construction", None
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     frames, chunks, stopped, published, attempted = [], [], [], 0, 0
+    fallback_steps = []
     peaks = dict.fromkeys(
         (
             "non_positive_curvature_total",
@@ -335,6 +341,8 @@ def execute(args):
                 }
                 if stats.step_generation > previous:
                     row.update(step_row(stats))
+                    if row.get("predictor_fallbacks"):
+                        fallback_steps.append(before + 1)
                     peaks["non_positive_curvature_total"] += row["non_positive_curvature"]
                     peaks["near_zero_curvature_total"] += row["near_zero_curvature"]
                     peaks["regularization_retries_total"] += row["regularization_retries"]
@@ -427,6 +435,9 @@ def execute(args):
             "planned_steps": planned,
             "publication_counts": counts,
             "stopped_steps": stopped,
+            # Steps that restarted from x_n (published or not); their relative tolerances refer to r(x_n).
+            "predictor_fallbacks": len(fallback_steps),
+            "predictor_fallback_steps": fallback_steps,
             "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(1, published),
             "counters": peaks,
             "step_seconds": None

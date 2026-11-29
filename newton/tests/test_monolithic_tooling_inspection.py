@@ -603,6 +603,29 @@ def check_guards(test, device, precision):
     test.assertTrue(run.last_stats.converged)
 
 
+def test_predictor_fallback_scalar(test, device):
+    """The capture's scalars record the S-003 restart from the step start: 0 for an ordinary step, 1 for a step
+    whose prediction was forced out of the local domain."""
+    from unittest import mock  # noqa: PLC0415
+
+    run, state, control = chain(device, "fp64")
+    step_chain(run, state, control, 0)
+    test.assertEqual(inspection.capture(run, state)["schema"]["scalars"]["predictor_fallbacks"], 0)
+    domain, forced = type(run)._domain, []
+
+    def outside_once(solver, accepted):
+        if not forced:
+            forced.append(accepted)
+            return False
+        return domain(solver, accepted)
+
+    with mock.patch.object(type(run), "_domain", outside_once):
+        step_chain(run, state, control, 1)
+    test.assertEqual(len(forced), 1)
+    test.assertEqual(run.last_stats.predictor_fallbacks, 1, run.last_stats.failure_reason)
+    test.assertEqual(inspection.capture(run, state)["schema"]["scalars"]["predictor_fallbacks"], 1)
+
+
 def test_tet_contact_capture(test, device):
     """With tet contact the capture exports the published split force and summary as state fields with their
     units and meanings, equal to the state, and the contact force meaning names the tet contact share; they
@@ -702,6 +725,7 @@ for function in (
     test_guards,
     test_several_tets_capture,
     test_tet_contact_capture,
+    test_predictor_fallback_scalar,
 ):
     add_function_test(TestToolingInspection, function.__name__, function, devices=get_test_devices())
 
