@@ -51,7 +51,7 @@ def scalar_relations(model):
                     raise ValueError(f"Invalid loop projection: {name}")
             elif kinds[i] != MjcEqualityTargetKind.NONE or targets[i] != -1:
                 raise ValueError(f"Unknown equality projection: {name}")
-            if not enabled[i]:
+            if not enabled[i] or kind == EqType.CONNECT:
                 continue
             if not joint or min(ends) < 0 or np.any(poly[i, 2:] != 0):
                 raise ValueError(f"Unsupported {name}")

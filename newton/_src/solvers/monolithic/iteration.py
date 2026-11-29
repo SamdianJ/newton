@@ -126,6 +126,8 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
         attempt["failure_reason"] = "nonfinite_posterior"
         return False
     if all(row["residual"] <= row["limit"] for row in postchecks.values()):
+        if getattr(self, "_connections", None) is not None:
+            return self._connections.constrain(self, scale, pcg, residual, limits)
         return True
     # A direction whose true residual misses a limit is a linear failure; the
     # caller retries with the next regularization rather than correcting it.
@@ -250,6 +252,9 @@ def iterate(solver, dt):
                     best_merit=best_merit,
                     dtype=native,
                 )
+                connections = getattr(self, "_connections", None)
+                if connections is not None and connections.feasibility(self._trial) > 1:
+                    passes = r and passes
                 conservative = problem.conservative_energy()
                 self._variational["trials"].append(
                     {
@@ -277,6 +282,8 @@ def iterate(solver, dt):
                     problem.record_step(moved)
                     # No coordinate changed by more than its rounding: further iterations cannot move.
                     small = problem.unrepresentable(effective, eps)
+                    if connections is not None and np.any(connections.dlambda):
+                        small = False
                     problem.accept()
                     self._metrics["accepted_alpha"] = alpha
                     accepted = True

@@ -29,8 +29,10 @@ class CoupledState(ArticulationState):
         cable_contact=False,
         floating=None,
         mimic=None,
+        connections=None,
     ):
         self.mimic = mimic
+        self.connections = connections
         self.actors = actors
         self.rigid = rigid
         self.floating = floating
@@ -71,6 +73,8 @@ class CoupledState(ArticulationState):
             force_valid=((1,), wp.int32),
             precision=((1,), wp.int32),
         )
+        if connections is not None:
+            self.schema["connection_force"] = ((len(connections.rows),), self.vector)
         if mimic is not None:
             self.schema["mimic_force"] = ((mimic.rows.size,), self.dtype)
         self.cloth_contact = cloth_contact
@@ -316,11 +320,13 @@ class CoupledState(ArticulationState):
             or (self.rigid is not None and self.rigid.count)
             or (self.floating is not None and self.floating.count)
         )
-        if self.materials is not None or native or self.mimic is not None:
+        if self.materials is not None or native or self.mimic is not None or self.connections is not None:
             scratch = self._copy_unchecked(state)
             self._reset(scratch, dt=dt)
             if self.rigid is not None and self.rigid.count:
                 self.rigid.initialize(scratch, dt)
+            if self.connections is not None:
+                self.connections.reset(scratch)
             self.bind(scratch, dt=dt)
             self.validate(scratch)
             state.assign(scratch)
@@ -332,6 +338,8 @@ class CoupledState(ArticulationState):
             self.floating.initialize(state)
 
     def _reset(self, state, *, dt):
+        if self.connections is not None:
+            getattr(state, self.namespace).connection_force.zero_()
         if self.mimic is not None:
             self.mimic.check_state(state)
             self.mimic.expand(state)
