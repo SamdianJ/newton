@@ -367,6 +367,14 @@ and body2's orientation relative to body1. A site-based WELD aligns the two
 local site frames. A zero ``torquescale`` leaves the relative rotation free.
 Positive values enforce the same hard orientation after row normalization.
 
+A passive tree-external REVOLUTE joint closes both anchor points and aligns
+the hinge axes. A PRISMATIC joint locks rotation and transverse motion while
+allowing travel along its parent-frame axis. Its reaction force on both bodies
+acts at the sliding child anchor. The equal and opposite forces there, together
+with the reported reaction couple, give zero work for allowed sliding and
+transport with the rotating parent. The public scalar coordinate and speed are
+reconstructed from both endpoints. Hinge angles follow their continuous branch.
+
 The solver reuses the current positive-definite mechanical operator for the
 constraint directions and solves a small dense Schur system. Dependent rows
 share the minimum-norm reaction. Each step also projects the endpoint velocities
@@ -375,7 +383,7 @@ constraint solves run on the host. MJCF compliance parameters do not enter the
 hard connection law.
 
 ``get_constraint_forces(state)`` returns a world force in N on each second
-endpoint, ordered by source. The first endpoint receives its opposite. Both
+endpoint, ordered by source. The first endpoint receives its opposite. For coincident-point connections, both
 forces act at their own anchor, with the corresponding moment about the body COM.
 The ``torque`` entry is the world-space pure couple in N·m acting on the
 second anchor. Add the moment of the anchor force to obtain its torque about
