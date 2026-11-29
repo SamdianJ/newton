@@ -46,6 +46,7 @@ from .mimic import ScalarMimic, scalar_relations
 from .problem import _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
+from .scalar_constraints import HardScalarRows, ScalarCoordinates, partition
 from .segment_graph import _SegmentGraphCache
 from .self_collision import SelfCollision
 from .solver_types import (
@@ -276,9 +277,14 @@ class SolverMonolithic(SolverBase):
         self._precision = options.precision
         self._dtype = wp.float64 if self._precision == self.Precision.FP64 else wp.float32
         self._numpy_dtype = np.float64 if self._precision == self.Precision.FP64 else np.float32
+        exact, hard = partition(model, self._actors, relations) if relations else ([], [])
+        affine = [(r.follower, r.leader, *r.coefficients[:2], r.source) for r in (relations[i] for i in exact)]
         self._mimic = (
-            ScalarMimic(model, self._actors, self._articulation_actor, relations, self._dtype) if relations else None
+            ScalarMimic(model, self._actors, self._articulation_actor, affine, self._dtype) if affine else None
         )
+        self._scalar_feedback = ScalarCoordinates(model, relations, self._numpy_dtype) if relations else None
+        self._scalar_order = np.argsort(exact + hard)
+        hard_scalars = HardScalarRows(model, [relations[i] for i in hard], self) if hard else None
         self._rigid = RigidObjective(model, self._actors, dtype=self._dtype)
         if smooth_sdf is not None:
             smooth_sdf = smooth_sdf.for_precision(self._dtype)
@@ -493,6 +499,8 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["self_collision"] = self._self_collision.identity
         if self._mimic is not None:
             self._coupled_config["mimic"] = self._mimic.identity
+        if hard_scalars is not None:
+            self._coupled_config["scalar_constraints"] = hard_scalars.identity
         if point_rows:
             self._coupled_config["connections"] = np.array(
                 [(*r.bodies, r.joint, *r.anchors[0], *r.anchors[1]) for r in point_rows]
@@ -523,7 +531,9 @@ class SolverMonolithic(SolverBase):
             },
         )
         SolverBase.__init__(self, model)
-        self._connections = constraints.PointConnections(point_rows, self) if point_rows else None
+        self._connections = (
+            constraints.PointConnections(point_rows, self, hard_scalars) if point_rows or hard_scalars else None
+        )
         self._floating = FloatingRoots(self._kinematics, model, implicit_pd=self._joint_terms.implicit_pd)
         self._self_collision.bind(self._articulation_actors, mimic=self._mimic)
         self._self_collision.check()
@@ -860,6 +870,8 @@ class SolverMonolithic(SolverBase):
             self._states.load_checkpoint(state, path)
             if self._mimic is not None:
                 self._mimic.check_state(state)
+            if self._connections is not None and self._connections.scalar is not None:
+                self._connections.scalar.check_state(state, max(2e-7, self._connections.tolerance))
         except Exception:
             state.assign(backup)
             raise
@@ -885,15 +897,28 @@ class SolverMonolithic(SolverBase):
         """Return the published generalized reaction on each active follower [N or N·m].
 
         Entries follow raw equality order, then unprojected Newton mimic order.
+        ``leader_force`` is the reaction on the independent joint, or zero for a fixed-value row.
+        Position and velocity errors are the follower values minus their prescribed values.
         The source descriptions distinguish rows with identical labels.
         Generation and validity follow contact force publication.
         """
         history = self._states.validate(state)
+        if self._scalar_feedback is None:
+            data = {
+                key: np.empty(0, dtype=self._numpy_dtype)
+                for key in ("force", "leader_force", "position_error", "velocity_error")
+            }
+            data["sources"] = ()
+        else:
+            pieces = [
+                getattr(history, name).numpy() for name in ("mimic_force", "scalar_force") if hasattr(history, name)
+            ]
+            data = self._scalar_feedback.diagnostics(state, np.concatenate(pieces)[self._scalar_order])
+        for value in data.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
         return {
-            "sources": () if self._mimic is None else self._mimic.names,
-            "force": np.empty(0, dtype=self._numpy_dtype)
-            if self._mimic is None
-            else _diagnostic_snapshot(history.mimic_force),
+            **data,
             "generation": int(history.force_generation.numpy()[0]),
             "valid": bool(history.force_valid.numpy()[0]),
         }
@@ -1508,6 +1533,8 @@ class SolverMonolithic(SolverBase):
         if self._connections is not None:
             self._connections.publish(self, state)
             arrays.append(history.connection_force)
+            if self._connections.scalar is not None:
+                arrays.append(history.scalar_force)
             if self._connections.has_weld:
                 arrays.append(history.connection_torque)
         if self._mimic is not None:
