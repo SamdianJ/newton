@@ -33,11 +33,18 @@ forces are recomputed here from the recorded topology and published frames.
   increments in the gates file's undriven phases.
 
 A quantity that the record cannot support is reported as NOT_AVAILABLE with its reason;
-nothing is filled in. Gate values come from a gates file. PASS also needs frozen gates,
-the canonical frozen recipe of the scene (content and hash), tet contact enabled in E1-E3,
-the canonical frozen method file (content and hash), the method thickness equal to the
-gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
-first missing condition. The verdict is reported with precision, device and graph mode;
+nothing is filled in, and a gate of the scene left NOT_AVAILABLE fails the run. Gate values
+come from a gates file whose fields the judge must all understand (an unknown field is an
+error). Step rows that do not match the summary (one per attempted request, published steps
+1..N, one frame each) make the verdict BROKEN_RECORD. PASS also needs frozen gates, the
+canonical frozen recipe of the scene (content and hash), tet contact enabled in E1-E3, the
+canonical frozen method file (content and hash), the method thickness equal to the gates'
+eps_m, the tet-tet law bound (``tet_contact_identity``), a clean source tree and the
+runner's newton import from that tree (``qualification``); otherwise the verdict names the
+first missing condition. ``bind_verdict`` demotes a PASS judged by gates other than the
+pinned frozen bytes at the frozen path, or by a judge whose files (this module and the
+modules it imports) are modified. ``--negative-control-of <acceptance run>`` judges a
+tet-contact-off run as that run's negative control (``negative_control``). The verdict is reported with precision, device and graph mode;
 only FP32 CUDA production-graph runs whose step rows show graph replays growing are acceptance runs (PRD
 section 5): every other configuration
 that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
@@ -60,6 +67,23 @@ from .cloth_contact_run import write_json
 FIXTURES = Path(__file__).with_name("fixtures")
 FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
+# The frozen gates' bytes (user approval 2026-11-23): a canonical verdict needs this content at the frozen path.
+FROZEN_GATES_SHA256 = "3aa28c24a17143870f723ca571ebf76f3a52c138dd7554fddaf4e1c978f6906f"
+# Fields of a gates file the judge understands; any other field is an error, not ignored.
+GATE_FIELDS = {
+    "schema_version": None,
+    "status": None,
+    "description": None,
+    "eps_m": None,
+    "hard_failure_max": None,
+    "strict_intersection": {"scenes", "max", "definition"},
+    "envelope_intrusion": {"scenes", "peak_max_eps_fraction", "definition"},
+    "min_det_f": {"min", "definition"},
+    "force_balance": {"scenes", "delta", "definition"},
+    "energy": {"phases", "frame_increment_abs_J", "frame_increment_rel", "definition"},
+    "dcd": {"scenes", "definition"},
+    "diagnostics": None,
+}
 # Frozen recipes (user approval 2026-11-21) and their pinned sha256: a PASS needs both the pinned bytes on disk
 # and the same content recorded in the run manifest.
 _E1 = ("tet_contact_e1_stack_frozen_v1.json", "a740d889abade1fee7750c3c97f225f4d2e72abce0944406e96c1393973ca292")
@@ -452,7 +476,13 @@ def load_run(directory):
 
 def judge_files():
     here = Path(__file__).resolve().parent
-    return [Path(__file__).resolve(), here / "cloth_contact_run.py", here / "tet_contact_oracle.py"]
+    # This file and every module it imports: a changed definition anywhere shows in the judge's identity.
+    return [
+        Path(__file__).resolve(),
+        here / "cloth_contact_run.py",
+        here / "tet_contact_oracle.py",
+        here / "tet_contact_scenes.py",
+    ]
 
 
 _OPERATORS = {
@@ -755,6 +785,78 @@ def passing_verdict(arguments, rows):
     return "PASS" if acceptance_configuration(arguments, rows) else "PASS_DIAGNOSTIC"
 
 
+def check_gates(gates):
+    """Raise ValueError naming every gates-file field the judge does not understand (a gate it would ignore)."""
+    unknown = [key for key in gates if key not in GATE_FIELDS]
+    for key, fields in GATE_FIELDS.items():
+        if fields is not None and isinstance(gates.get(key), dict):
+            unknown += [f"{key}.{field}" for field in gates[key] if field not in fields]
+    if unknown:
+        raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
+
+
+def step_record_problems(run):
+    """Integrity of the step rows against the summary: one row per attempted request, and the published rows'
+    steps exactly 1 .. published_steps in order (a deleted, duplicated or reordered row is named)."""
+    summary, rows = run.summary, run.steps
+    problems = []
+    published = summary.get("published_steps")
+    if published is None:
+        return ["summary records no published_steps"]
+    attempted = summary.get("attempted_requests")
+    if attempted is not None and len(rows) != attempted:
+        problems.append(f"{len(rows)} step rows for {attempted} attempted requests")
+    steps = [r.get("step") for r in rows if r.get("publication_status") in ("CONVERGED", "STOPPED_ACCEPTED")]
+    if steps != list(range(1, published + 1)):
+        problems.append(f"published step rows {steps[:5]}... ({len(steps)}) are not steps 1..{published}")
+    if run.frames is not None and len(run.frames["step"]) != published + 1:
+        problems.append(f"{len(run.frames['step']) - 1} recorded frames for {published} published steps")
+    return problems
+
+
+def newton_from_source(manifest):
+    """The runner's newton import (``environment.newton``) is the recorded source tree's newton/__init__.py."""
+    imported = (manifest.get("environment") or {}).get("newton")
+    source = manifest.get("source")
+    if not imported or not source:
+        return False
+    return Path(imported).resolve() == (Path(source) / "newton/__init__.py").resolve()
+
+
+def negative_control(criteria, manifest, acceptance_dir):
+    """Judge a tet-contact-off run as the negative control of an acceptance run: same source commit and recipe
+    bytes, both trees clean and unchanged during the run, this run with tet contact off; confirmed when its
+    bodies strictly intersect (what the acceptance run's contact prevents). Returns the record to store."""
+    acceptance_dir = Path(acceptance_dir)
+    accepted = json.loads((acceptance_dir / "manifest.json").read_text())
+
+    def clean(m):
+        return (
+            m.get("git_status") == ""
+            and not m.get("untracked_files_sha256")
+            and m.get("source_files_changed_during_run") == []
+        )
+
+    conditions = {
+        "tet_contact_off": manifest["arguments"].get("tet_contact") == "off",
+        "acceptance_tet_contact_on": accepted["arguments"].get("tet_contact") == "method",
+        "same_source_sha": manifest.get("source_sha") == accepted.get("source_sha"),
+        "same_recipe_sha256": manifest.get("recipe_sha256") == accepted.get("recipe_sha256"),
+        "same_scene": manifest["arguments"].get("scene") == accepted["arguments"].get("scene"),
+        "clean_trees": clean(manifest) and clean(accepted),
+        "strict_intersections": int(criteria.get("diagnostics", {}).get("strict_intersection_pairs_max") or 0) > 0,
+    }
+    confirmed = all(conditions.values())
+    return {
+        "verdict": "NEGATIVE_CONTROL_CONFIRMED" if confirmed else "NEGATIVE_CONTROL_NOT_CONFIRMED",
+        "acceptance_run": str(acceptance_dir.resolve()),
+        "acceptance_source_sha": accepted.get("source_sha"),
+        "conditions": conditions,
+        "proves": "without tet contact the bodies of this recipe strictly intersect at this commit, so the "
+        "acceptance run's zero-intersection result is due to the contact",
+    }
+
+
 def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     """Identity conditions a PASS needs, in P9c ladder order; returns (first failed label or None, details)."""
     frozen_method = FROZEN_METHOD if frozen_method is None else Path(frozen_method)
@@ -796,6 +898,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "eps_consistent": bool(eps_consistent),
         "tet_identity_bound": identity_reason is None,
         "source_clean": bool(source_clean),
+        "newton_from_source": newton_from_source(manifest),
     }
     if identity_reason is not None:
         details["tet_identity_reason"] = identity_reason
@@ -808,6 +911,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         ("eps_consistent", "EPS_MISMATCH"),
         ("tet_identity_bound", "TET_IDENTITY_MISMATCH"),
         ("source_clean", "DIRTY_SOURCE"),
+        ("newton_from_source", "FOREIGN_NEWTON"),
     )
     failed = next((label for key, label in ladder if not details[key]), None)
     return failed, details
@@ -815,6 +919,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
 
 def evaluate(run, gates):
     """Compute every criterion of ``gates`` on a loaded run; returns (criteria, per-frame series)."""
+    check_gates(gates)
     manifest, summary = run.manifest, run.summary
     recipe = manifest["recipe"]
     scene = manifest["arguments"]["scene"]
@@ -831,6 +936,7 @@ def evaluate(run, gates):
         "tet_contact": manifest["arguments"].get("tet_contact"),
         "gates_status": gates.get("status"),
         "evaluator": evaluator_identity(),
+        "runner_newton": (manifest.get("environment") or {}).get("newton"),
         "recipe_sha256": manifest.get("recipe_sha256"),
         "recipe_status": recipe.get("status"),
         "method_sha256": manifest.get("method_sha256"),
@@ -1069,16 +1175,20 @@ def evaluate(run, gates):
 
     # ---- verdict -----------------------------------------------------------------------
     passed = all(r["pass"] for r in results.values())
+    # A gate the scene has but the record cannot support is a failed gate, not a pass (plan section 5).
     missing = [name for name, entry in available.items() if entry.get("status") == "NOT_AVAILABLE"]
     failed_condition, conditions = qualification(scene, gates, manifest)
     base["qualification"] = conditions
     base["source_clean"] = conditions["source_clean"]
-    if not complete:
+    base["missing_gates"] = {name: available[name].get("reason") for name in missing}
+    record_problems = step_record_problems(run)
+    base["record_problems"] = record_problems
+    if record_problems:
+        verdict = "BROKEN_RECORD"
+    elif not complete:
         verdict = "PARTIAL" if summary["status"] == "PARTIAL" else "FAIL"
-    elif not passed:
+    elif not passed or missing:
         verdict = "FAIL"
-    elif missing:
-        verdict = "INCOMPLETE_CRITERIA"
     else:
         verdict = failed_condition or passing_verdict(manifest["arguments"], rows)
     stopped = summary.get("stopped_steps", [])
@@ -1197,7 +1307,9 @@ def bind_verdict(criteria, gates_path):
     gates_path = Path(gates_path)
     criteria["gates_file"] = str(gates_path)
     criteria["gates_sha256"] = hashlib.sha256(gates_path.read_bytes()).hexdigest()
-    criteria["gates_canonical"] = gates_path.resolve() == FROZEN_GATES.resolve()
+    criteria["gates_canonical"] = (
+        gates_path.resolve() == FROZEN_GATES.resolve() and criteria["gates_sha256"] == FROZEN_GATES_SHA256
+    )
     if criteria["verdict"] in ("PASS", "PASS_DIAGNOSTIC"):
         if not criteria["gates_canonical"]:
             criteria["verdict"] = "NON_CANONICAL_GATES"
@@ -1211,12 +1323,21 @@ def main(argv=None):
     parser.add_argument("run", type=Path)
     parser.add_argument("--gates", type=Path, default=FROZEN_GATES)
     parser.add_argument("--output", type=Path, help="criteria.json path; defaults inside the run directory")
+    parser.add_argument(
+        "--negative-control-of",
+        type=Path,
+        help="judge this tet-contact-off run as the negative control of the given acceptance run directory",
+    )
     args = parser.parse_args(argv)
     if not args.gates.is_file():
         raise SystemExit(f"Gates file {args.gates} does not exist; pass --gates explicitly")
     gates = json.loads(args.gates.read_text())
-    criteria, series = evaluate(load_run(args.run), gates)
+    run = load_run(args.run)
+    criteria, series = evaluate(run, gates)
     bind_verdict(criteria, args.gates)
+    if args.negative_control_of is not None:
+        criteria["negative_control"] = negative_control(criteria, run.manifest, args.negative_control_of)
+        criteria["verdict"] = criteria["negative_control"]["verdict"]
     output = args.output or args.run / "criteria.json"
     write_json(output, criteria)
     if series:

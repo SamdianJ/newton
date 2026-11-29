@@ -199,10 +199,13 @@ def execute(args):
     def git(*command):
         return subprocess.check_output(["git", *command], cwd=source, text=True).strip()
 
-    files = sorted((source / "newton/_src/solvers/monolithic").glob("*.py"))
-    files += [*sorted(Path(__file__).parent.glob("*.py")), args.recipe.resolve()]
+    # Every tracked file under newton/ and scripts/monolithic_reference/, and the inputs: the end-of-run check
+    # names any of them that changed while the run used it (plan section 5, P9e PR3b).
+    tracked = [source / name for name in git("ls-files", "--", "newton", "scripts/monolithic_reference").splitlines()]
+    files = {path.resolve() for path in tracked if path.is_file()} | {args.recipe.resolve()}
     if args.method is not None:
-        files.append(args.method.resolve())
+        files.add(args.method.resolve())
+    files = sorted(files)
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     (args.output / "dirty.patch").write_text(git("diff", "--binary", "HEAD"))
     # git diff omits untracked files; bind their content by hash.

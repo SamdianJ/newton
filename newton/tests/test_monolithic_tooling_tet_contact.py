@@ -10,6 +10,7 @@ import importlib
 import io
 import itertools
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -506,7 +507,9 @@ class TestEnergyAndForce(unittest.TestCase):
             criteria = evaluate(load_run(run), GATES)[0]
             self.assertNotIn("force_balance_ratio", criteria["gates"])
             self.assertEqual(criteria["diagnostics"]["force_balance"]["status"], "NOT_AVAILABLE")
-            self.assertEqual(criteria["verdict"], "INCOMPLETE_CRITERIA")
+            # A gate the scene has but the record cannot support fails (plan section 5), with its reason named.
+            self.assertEqual(criteria["verdict"], "FAIL")
+            self.assertIn("force_balance", criteria["missing_gates"])
 
 
 def _sha(path):
@@ -534,6 +537,8 @@ class TestQualification(unittest.TestCase):
             "recipe_sha256": _sha(recipe_file),
             "method": json.loads(Path(method_file).read_text()),
             "method_sha256": _sha(method_file),
+            "source": str(ROOT),
+            "environment": {"newton": str(ROOT / "newton/__init__.py")},
             "git_status": "",
             "untracked_files_sha256": {},
             "source_files_changed_during_run": [],
@@ -617,6 +622,14 @@ class TestQualification(unittest.TestCase):
                 ),
                 (frozen, self.manifest(git_status=" M x.py"), canonical_method, "DIRTY_SOURCE"),
                 (frozen, self.manifest(untracked_files_sha256={"y.py": "0"}), canonical_method, "DIRTY_SOURCE"),
+                # The runner's newton import must be the recorded source tree's.
+                (
+                    frozen,
+                    self.manifest(environment={"newton": "/elsewhere/newton/__init__.py"}),
+                    canonical_method,
+                    "FOREIGN_NEWTON",
+                ),
+                (frozen, self.manifest(environment={}), canonical_method, "FOREIGN_NEWTON"),
                 (frozen, self.manifest(), canonical_method, None),
                 # A committed content change that keeps "status": "frozen": the pinned sha256 rejects it.
                 (frozen, self.manifest(recipe_file=edited_recipe), canonical_method, "NON_CANONICAL_RECIPE", edited),
@@ -721,6 +734,111 @@ class TestQualification(unittest.TestCase):
             self.assertFalse(acceptance_configuration(arguments))
 
 
+class TestJudgeIntegrity(unittest.TestCase):
+    """Plan section 5 checks of the judge (P9e PR3b): each one has a record or file it rejects."""
+
+    def test_unknown_gate_field_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = load_run(_write_stack(Path(directory) / "run", gap=0.0003))
+            for gates, name in (
+                (dict(GATES, intrusion_p99_max=1e-4), "intrusion_p99_max"),
+                (dict(GATES, min_det_f=dict(GATES["min_det_f"], max=1.0)), "min_det_f.max"),
+            ):
+                with self.subTest(field=name), self.assertRaisesRegex(ValueError, name):
+                    evaluate(run, gates)
+
+    def test_deleted_step_row_breaks_the_record(self):
+        """A step row deleted (or duplicated) from steps.jsonl: BROKEN_RECORD, with the problem named."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = _write_stack(Path(directory) / "run", gap=0.0003)
+            self.assertEqual(evaluate(load_run(run), GATES)[0]["record_problems"], [])
+            lines = (run / "steps.jsonl").read_text().splitlines()
+            for name, kept in (("deleted", lines[:1] + lines[2:]), ("duplicated", [*lines[:2], lines[1], *lines[2:]])):
+                with self.subTest(change=name):
+                    (run / "steps.jsonl").write_text("\n".join(kept) + "\n")
+                    criteria = evaluate(load_run(run), GATES)[0]
+                    self.assertEqual(criteria["verdict"], "BROKEN_RECORD")
+                    self.assertTrue(any("step rows" in problem for problem in criteria["record_problems"]))
+
+    def test_gates_bytes_are_pinned(self):
+        """At the frozen path, gates whose bytes differ from the pinned sha256 are not canonical."""
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / FROZEN_GATES.name
+            path.write_bytes(FROZEN_GATES.read_bytes())
+            with mock.patch.object(tet_contact_criteria, "FROZEN_GATES", path):
+                criteria = bind_verdict({"verdict": "PASS", "evaluator": {"file_status": ""}}, path)
+                self.assertTrue(criteria["gates_canonical"])
+                self.assertEqual(criteria["verdict"], "PASS")
+                path.write_bytes(FROZEN_GATES.read_bytes().replace(b'"hard_failure_max": 0', b'"hard_failure_max": 1'))
+                criteria = bind_verdict({"verdict": "PASS", "evaluator": {"file_status": ""}}, path)
+                self.assertFalse(criteria["gates_canonical"])
+                self.assertEqual(criteria["verdict"], "NON_CANONICAL_GATES")
+
+    def test_judge_identity_covers_its_imports(self):
+        """Every module the judge imports is in its identity, and a changed byte in one of them demotes a PASS to
+        DIRTY_JUDGE (shown on a temporary repository holding copies of the judge files)."""
+        source = Path(tet_contact_criteria.__file__).read_text()
+        imported = set(re.findall(r"from \.(\w+) import", source)) | set(re.findall(r"from \. import (\w+)", source))
+        names = {path.stem for path in tet_contact_criteria.judge_files()}
+        self.assertEqual(imported - names, set())
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            target = root / "scripts/monolithic_reference"
+            target.mkdir(parents=True)
+            copies = []
+            for path in tet_contact_criteria.judge_files():
+                copy_path = target / path.name
+                copy_path.write_bytes(path.read_bytes())
+                copies.append(copy_path)
+            for command in (
+                ["init", "-q"],
+                ["add", "."],
+                ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"],
+            ):
+                subprocess.run(["git", *command], cwd=root, check=True)
+            with mock.patch.object(tet_contact_criteria, "judge_files", lambda: copies):
+                identity = tet_contact_criteria.evaluator_identity()
+                self.assertEqual(identity["file_status"], "")
+                self.assertIn("tet_contact_scenes.py", identity["inputs_sha256"])
+                scenes = target / "tet_contact_scenes.py"
+                scenes.write_bytes(scenes.read_bytes() + b"\n")
+                identity = tet_contact_criteria.evaluator_identity()
+            self.assertNotEqual(identity["file_status"], "")
+            criteria = bind_verdict({"verdict": "PASS", "evaluator": identity}, FROZEN_GATES)
+            self.assertEqual(criteria["verdict"], "DIRTY_JUDGE")
+
+    def test_negative_control(self):
+        """A tet-contact-off run is the negative control of an acceptance run only at the same commit and recipe,
+        both clean, and only when its bodies strictly intersect."""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            accepted = _write_stack(directory / "accepted", gap=0.0003, tet_contact="method")
+            control = _write_stack(directory / "control", gap=-0.002, shift=(0.003, 0.002))
+            separated = _write_stack(directory / "separated", gap=0.0003)
+            criteria = evaluate(load_run(control), GATES)[0]
+            record = tet_contact_criteria.negative_control(criteria, load_run(control).manifest, accepted)
+            self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_CONFIRMED", record)
+            self.assertEqual(record["acceptance_run"], str(accepted.resolve()))
+            criteria = evaluate(load_run(separated), GATES)[0]
+            record = tet_contact_criteria.negative_control(criteria, load_run(separated).manifest, accepted)
+            self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
+            self.assertFalse(record["conditions"]["strict_intersections"])
+            criteria = evaluate(load_run(control), GATES)[0]
+            for change, condition in (
+                ({"source_sha": "other"}, "same_source_sha"),
+                ({"git_status": " M x.py"}, "clean_trees"),
+                (
+                    {"arguments": {**load_run(control).manifest["arguments"], "tet_contact": "method"}},
+                    "tet_contact_off",
+                ),
+            ):
+                with self.subTest(condition=condition):
+                    manifest = {**load_run(control).manifest, **change}
+                    record = tet_contact_criteria.negative_control(criteria, manifest, accepted)
+                    self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
+                    self.assertFalse(record["conditions"][condition])
+
+
 def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.0002):
     rest = np.vstack(vertex_sets)
     ranges, tet_ranges, tets, start, tet_start = [], [], [], 0, 0
@@ -813,7 +931,9 @@ def _write_stack(
     manifest = {
         "recipe": recipe,
         "arguments": {"scene": "E1", "precision": "fp64", "device": "cpu", "graph": False, "tet_contact": tet_contact},
+        "source": str(ROOT),
         "source_sha": "synthetic",
+        "environment": {"newton": str(ROOT / "newton/__init__.py")},
         "git_status": "",
         "recipe_sha256": None,
         "method": method,
@@ -824,6 +944,8 @@ def _write_stack(
     summary = {
         "status": "COMPLETE",
         "publication_counts": {"CONVERGED": 4, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 0},
+        "published_steps": 4,
+        "attempted_requests": 4,
         "stopped_steps": [],
         "chunks": ["frames-0000.npz"],
     }
@@ -838,7 +960,7 @@ def _write_stack(
         "graph_captures": 0,
         "publication_status": "CONVERGED",
     }
-    (directory / "steps.jsonl").write_text("".join(json.dumps(row) + "\n" for _ in range(4)))
+    (directory / "steps.jsonl").write_text("".join(json.dumps({"step": k, **row}) + "\n" for k in range(1, 5)))
     return directory
 
 
@@ -881,7 +1003,9 @@ def _write_single(directory, *, replays, captures=None):
             "graph": True,
             "tet_contact": "off",
         },
+        "source": str(ROOT),
         "source_sha": "synthetic",
+        "environment": {"newton": str(ROOT / "newton/__init__.py")},
         "git_status": "",
         "method": None,
         "method_sha256": None,
@@ -891,6 +1015,8 @@ def _write_single(directory, *, replays, captures=None):
     summary = {
         "status": "COMPLETE",
         "publication_counts": {"CONVERGED": steps, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 0},
+        "published_steps": steps,
+        "attempted_requests": steps,
         "stopped_steps": [],
         "chunks": ["frames-0000.npz"],
     }
@@ -1063,6 +1189,49 @@ class TestRunnerReceipt(unittest.TestCase):
             row = json.loads((output / "steps.jsonl").read_text().splitlines()[0])
             for name in ("non_positive_curvature", "near_zero_curvature", "control_seconds", "step_seconds"):
                 self.assertIn(name, row)
+
+    def test_receipt_tracks_sources_through_a_failure(self):
+        """The receipt hashes every tracked file under newton/ and scripts/monolithic_reference/ (not only the
+        monolithic solver directory) and the inputs; when the rollout raises, the end-of-run check is still
+        written, and an input changed during the run is named."""
+        from scripts.monolithic_reference import run_tet_contact  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            recipe = Path(directory) / "recipe.json"
+            recipe.write_bytes(RECIPES["single"].read_bytes())
+
+            def fail(scene):
+                recipe.write_text(recipe.read_text() + "\n")
+                raise RuntimeError("injected rollout failure")
+
+            output = Path(directory) / "run"
+            with mock.patch.object(run_tet_contact.TetContactScene, "solve_step", fail):
+                code = run_tet_contact.main(
+                    [
+                        "single-cube",
+                        "--recipe",
+                        str(recipe),
+                        "--precision",
+                        "fp64",
+                        "--max-steps",
+                        "1",
+                        "--output",
+                        str(output),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            manifest = json.loads((output / "manifest.json").read_text())
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual(summary["status"], "HARD_FAILURE")
+            self.assertIn("injected rollout failure", summary["error"])
+            self.assertEqual(manifest["source_files_changed_during_run"], [str(recipe.resolve())])
+            hashes = manifest["source_files_sha256"]
+            for name in (
+                "newton/_src/sim/model.py",
+                "newton/__init__.py",
+                "scripts/monolithic_reference/tet_contact_criteria.py",
+            ):
+                self.assertIn(str((ROOT / name).resolve()), hashes)
 
     def test_receipt_records_the_tet_contact_configuration(self):
         """With tet contact on, the manifest records the solver's resolved configuration, and it binds to the
