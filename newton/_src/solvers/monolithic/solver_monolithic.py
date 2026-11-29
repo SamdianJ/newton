@@ -182,6 +182,10 @@ class SolverMonolithic(SolverBase):
     tolerance) raises ``TetIntersectionError``, so bodies must start with a
     gap; pre-compressed samples are listed in ``tet_contact_report``. The
     configuration is fixed for the solver lifetime and checkpoint identity.
+    With tet contact the state publishes ``tet_contact_particle_force`` (also
+    added to the contact particle force) and a five-value summary read by
+    ``get_tet_contact_diagnostics``; the checkpoint schema version is the
+    one without tet contact plus 200.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -796,6 +800,7 @@ class SolverMonolithic(SolverBase):
             self._materials,
             cloth_contact=self._cloth_contact is not None,
             cable_contact=self._cable_contact is not None,
+            tet_contact=self._tet_contact is not None,
             floating=self._floating,
         )
 
@@ -849,6 +854,36 @@ class SolverMonolithic(SolverBase):
             "self": channel(4),
             "particle_force_N": history.cable_contact_particle_force.numpy().copy(),
             "configuration": dict(self._cable_contact.config),
+            "protection": {"strategy": "DCD", "continuous_path_checked": False},
+        }
+
+    def get_tet_contact_diagnostics(self, state):
+        """Return the published tet-tet contact counts, compressive load [N], deepest intrusion [m] and particle
+        forces [N].
+
+        ``candidates`` counts the frozen sample-tet contacts of the last evaluation, ``active`` those with a
+        positive normal load; ``compressive_load_n`` sums the normal loads in candidate-identity order;
+        ``max_intrusion_m`` is the largest ``thickness - d`` over the contacts (d the signed soft-minimum
+        distance), at least zero; ``inside_samples`` counts the samples (P1Q3 points and boundary vertices) inside
+        any other tet by the winding number of its whole boundary, at the published positions.
+        """
+        self._states.validate(state)
+        if self._tet_contact is None:
+            return {"method": "off", "enabled": False}
+        history = state._monolithic_coupled
+        values = history.tet_contact_summary.numpy()
+        return {
+            "method": "tet-contact",
+            "enabled": True,
+            "force_valid": bool(history.force_valid.numpy()[0]),
+            "generation": int(history.force_generation.numpy()[0]),
+            "candidates": int(values[0]),
+            "active": int(values[1]),
+            "compressive_load_n": float(values[2]),
+            "max_intrusion_m": float(values[3]),
+            "inside_samples": int(values[4]),
+            "particle_force_N": history.tet_contact_particle_force.numpy().copy(),
+            "configuration": dict(self._tet_contact.config),
             "protection": {"strategy": "DCD", "continuous_path_checked": False},
         }
 

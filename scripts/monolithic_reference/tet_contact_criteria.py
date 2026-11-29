@@ -1247,11 +1247,17 @@ def evaluate(run, gates):
         "graph_captures_final": rows[-1]["graph_captures"] if rows else None,
         "step_seconds_median": float(np.median(times)) if len(times) else None,
         "step_seconds_max": float(times.max()) if len(times) else None,
-        "tet_contact_counts": not_available(
-            "the solver publishes no tet-contact candidate/active counts before P9e PR3b"
-        )
+        "tet_contact_counts": not_available("the step rows carry no published tet contact summary (tet_contact)")
         if not any("tet_contact" in r for r in rows)
-        else "see steps.jsonl",
+        else {
+            "candidates_max": max(r["tet_contact"]["candidates"] for r in rows if "tet_contact" in r),
+            "active_max": max(r["tet_contact"]["active"] for r in rows if "tet_contact" in r),
+            "compressive_load_n_max": max(r["tet_contact"]["compressive_load_n"] for r in rows if "tet_contact" in r),
+            "solver_max_intrusion_m": max(r["tet_contact"]["max_intrusion_m"] for r in rows if "tet_contact" in r),
+            "inside_samples_max": max(r["tet_contact"]["inside_samples"] for r in rows if "tet_contact" in r),
+            "scope": "the solver's published summary per step (soft-minimum distance); the judge's own intrusion "
+            "uses the exact distance",
+        },
         "energy_scope": "kinetic ("
         + recipe["solver"]["mass_mode"]
         + " mass) + gravity + elastic ("

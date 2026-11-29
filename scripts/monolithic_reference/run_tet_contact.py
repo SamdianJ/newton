@@ -291,6 +291,13 @@ def execute(args):
             "covers the solver step and device sync only, control_seconds the host control preparation",
         )
         write_json(args.output / "manifest.json", manifest)
+        history = scene.state._monolithic_coupled
+        summary_field = getattr(history, "tet_contact_summary", None)
+        if args.tet_contact == "method" and (
+            summary_field is None or getattr(history, "tet_contact_particle_force", None) is None
+        ):
+            # The judge's force balance needs the split field; never fall back to the total contact force.
+            raise RuntimeError("--tet-contact method: the solver state publishes no tet_contact_* fields")
         np.savez_compressed(args.output / "topology.npz", **_topology(scene))
         initial = _frame(scene, scene.solver.get_contact_forces(scene.state), 0)
         np.savez_compressed(args.output / "initial.npz", **initial)
@@ -342,6 +349,16 @@ def execute(args):
                     step_error = step_error or f"{type(failure).__name__}: {failure}"
                 counts[label] += 1
                 row["publication_status"] = label
+                if label != "HARD_FAILURE" and summary_field is not None:
+                    # The published tet contact diagnostics of this step (plan K3): read once per step.
+                    values = summary_field.numpy()
+                    row["tet_contact"] = {
+                        "candidates": int(values[0]),
+                        "active": int(values[1]),
+                        "compressive_load_n": float(values[2]),
+                        "max_intrusion_m": float(values[3]),
+                        "inside_samples": int(values[4]),
+                    }
                 if label == "HARD_FAILURE":
                     error = step_error or f"Invalid publication: {stats.status}: {stats.failure_reason}"
                     row["error"] = error

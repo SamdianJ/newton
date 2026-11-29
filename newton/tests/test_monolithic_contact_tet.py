@@ -1534,6 +1534,189 @@ def test_judge_energy_equals_pool_energy(test, device):
     test.assertAlmostEqual(energy, pool, delta=1e-10 * pool)
 
 
+# ---- state, publication and diagnostics (P9e PR3b) -----------------------------------------------------------
+
+
+def _soft_meshes(builder, bodies):
+    """Add tet bodies to a builder as ``tet_model`` does; returns their particle ranges."""
+    ranges = []
+    for vertices, tets in bodies:
+        first = builder.particle_count
+        builder.add_soft_mesh(
+            pos=(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=(0.0, 0.0, 0.0),
+            vertices=np.asarray(vertices).tolist(),
+            indices=np.asarray(tets).ravel().tolist(),
+            particle_radius=0.0,
+            add_surface_mesh_edges=False,
+            **MATERIAL,
+        )
+        ranges.append((first, builder.particle_count))
+    return ranges
+
+
+def test_state_schema_and_fields(test, device):
+    """Plan K2: tet contact adds 200 to the checkpoint schema version and exactly the fields
+    ``tet_contact_particle_force`` (n native vectors) and ``tet_contact_summary`` (5 native scalars), alone, with
+    cloth and cable contact, and with a floating base; a checkpoint written with tet contact is rejected without
+    it."""
+    from newton.tests.test_monolithic_joint_floating_base import floating_chain  # noqa: PLC0415
+
+    cloth_contact = {"radius": 0.02, "normal_stiffness": 1e3, "candidate_capacity": 64}
+
+    def build(kind, contact):
+        if kind == "plain":
+            model, _ranges, _cables, _cloths = tet_model(device, plates(2.0e-4))
+            return make_solver(model, tet_contact=CONFIG if contact else None)
+        if kind == "cloth and cable contact":
+            model, _ranges, cables, cloths = tet_model(device, tilted_pair(), cable=True, cloth=True)
+            options = {"cables": cables, "cloths": cloths, "cloth_contact": cloth_contact, "cable_contact": {}}
+            return make_solver(model, tet_contact=TILTED if contact else None, **options)
+        far = [(v + np.array([2.0, 0.0, 0.0]), t) for v, t in plates(2.0e-4)]
+        model = floating_chain(device, gravity=(0.0, 0.0, 0.0), edit=lambda builder: _soft_meshes(builder, far))
+        return make_solver(model, tet_contact=CONFIG if contact else None)
+
+    for kind in ("plain", "cloth and cable contact", "floating base"):
+        with test.subTest(scene=kind), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            off, on = build(kind, False), build(kind, True)
+            test.assertEqual(on._states.version, off._states.version + 200)
+            if kind == "floating base":
+                test.assertGreaterEqual(on._states.version, 300)
+            test.assertEqual(
+                set(on._states.schema) - set(off._states.schema), {"tet_contact_particle_force", "tet_contact_summary"}
+            )
+            n = on.model.particle_count
+            test.assertEqual(on._states.schema["tet_contact_particle_force"], ((n,), wp.vec3d))
+            test.assertEqual(on._states.schema["tet_contact_summary"], ((5,), wp.float64))
+            if kind == "plain":
+                state = on.create_state(dt=DT)
+                with tempfile.TemporaryDirectory() as name:
+                    path = os.path.join(name, "checkpoint.npz")
+                    on.save_checkpoint(state, path)
+                    on.load_checkpoint(on.create_state(dt=DT), path)
+                    with test.assertRaisesRegex(ValueError, "schema version|identity|layout|config"):
+                        off.load_checkpoint(off.create_state(dt=DT), path)
+
+
+def test_publication_adds_the_split_force(test, device):
+    """The published ``contact_particle_force`` is the shape contact force plus the tet contact split field; here
+    without shapes it equals the split, which nets to zero over the two bodies and pushes them apart."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver, state, ranges = contact_solver(device, plates(2.0e-4), precision=precision, fixed=(0,))
+            solver.step(state, state, solver.create_control(), dt=DT)
+            test.assertEqual(solver.last_stats.variational.get("publication_status"), "CONVERGED")
+            history = state._monolithic_coupled
+            split = history.tet_contact_particle_force.numpy().astype(np.float64)
+            total = solver.get_contact_forces(state).particle_force.astype(np.float64)
+            np.testing.assert_array_equal(total, split)
+            scale = np.abs(split).sum()
+            test.assertGreater(scale, 0.0)
+            tolerance = (1e-12 if precision == "fp64" else 1e-5) * scale
+            test.assertLess(np.abs(split.sum(axis=0)).max(), tolerance)
+            (a0, a1), (b0, b1) = ranges
+            test.assertLess(split[a0:a1, 2].sum(), 0.0)
+            test.assertGreater(split[b0:b1, 2].sum(), 0.0)
+
+
+def test_summary_matches_the_reference(test, device):
+    """The five summary values equal an FP64 reference at the same positions: frozen candidates, loaded contacts
+    and the summed normal load and largest intrusion from the oracle response of each contact, and the samples
+    inside the other body by its winding number. Planar press, and the same press with one upper vertex pushed
+    0.6 mm down into the lower plate."""
+    for precision in PRECISIONS:
+        for pushed in (False, True):
+            with test.subTest(precision=precision, pushed=pushed):
+                bodies = plates(2.0e-4)
+                solver, state, ranges = contact_solver(device, bodies, precision=precision, fixed=(0,))
+                x = state.particle_q.numpy().astype(np.float64)
+                steps = np.zeros_like(x)
+                (b0, b1) = ranges[1]
+                if pushed:
+                    lowest = b0 + int(
+                        np.argmin(x[b0:b1, 2] + 1e-6 * np.abs(x[b0:b1, 0] - 0.01) + 1e-6 * np.abs(x[b0:b1, 1] - 0.01))
+                    )
+                    steps[lowest, 2] = -6.0e-4
+                contact = evaluate_at(solver, state, steps)
+                test.assertEqual(int(contact.flags.numpy()[0]), 0)
+                contact.count_inside(wp.array(x + steps, dtype=state.particle_q.dtype, device=device))
+                summary = contact.summary.numpy().astype(np.float64)
+                references = contact_references(contact, bodies, ranges, x + steps)
+                loads = np.array([r["load"] for r in references])
+                intrusion = max([0.0, *(contact.thickness - r["d"] for r in references)])
+                targets = [
+                    oracle.Body((x + steps)[a:b], tets) for (a, b), (_v, tets) in zip(ranges, bodies, strict=True)
+                ]
+                tables = contact.host_tables
+                inside = 0
+                for k in range(len(ranges)):
+                    other = 1 - k
+                    points = np.vstack(
+                        [
+                            np.einsum("q,tqk->tk", P1Q3[q], (x + steps)[tables.triangles[tables.triangle_tet == k]])
+                            for q in range(3)
+                        ]
+                        + [(x + steps)[np.unique(tables.triangles[tables.triangle_tet == k])]]
+                    )
+                    oa, ob = ranges[other]
+                    inside += int((oracle.winding_number(points, (x + steps)[oa:ob], targets[other]) > 0.5).sum())
+                tolerance = 1e-10 if precision == "fp64" else 1e-4
+                test.assertEqual(summary[0], contact._candidate_count)
+                test.assertEqual(summary[1], int((loads > 0).sum()))
+                test.assertAlmostEqual(summary[2], loads.sum(), delta=tolerance * loads.sum())
+                test.assertAlmostEqual(summary[3], intrusion, delta=tolerance * contact.thickness)
+                test.assertEqual(summary[4], inside)
+                test.assertEqual(inside > 0, pushed)
+                if pushed:
+                    test.assertGreater(summary[3], contact.thickness)
+
+
+def test_reset_and_failed_step_keep_the_published_fields(test, device):
+    """``reset_state`` zeroes the tet contact fields; a failed step leaves them at the last published values."""
+    from newton._src.solvers.monolithic.solver_types import _StepFailure  # noqa: PLC0415
+
+    solver, state, _ranges = contact_solver(device, plates(2.0e-4), fixed=(0,))
+    solver.step(state, state, solver.create_control(), dt=DT)
+    history = state._monolithic_coupled
+    published = (history.tet_contact_particle_force.numpy().copy(), history.tet_contact_summary.numpy().copy())
+    test.assertGreater(np.abs(published[0]).sum(), 0.0)
+    producer = next(p for p in solver._problem.producers if p.name == "tet_contact")
+    failure = _StepFailure(solver.Status.CONTACT_OVERFLOW, "injected tet contact failure")
+    with mock.patch.object(producer, "evaluate", side_effect=failure):
+        solver.step(state, state, solver.create_control(), dt=DT)
+    test.assertTrue(solver.last_stats.rolled_back)
+    np.testing.assert_array_equal(history.tet_contact_particle_force.numpy(), published[0])
+    np.testing.assert_array_equal(history.tet_contact_summary.numpy(), published[1])
+    solver.reset_state(state, dt=DT)
+    test.assertFalse(np.any(history.tet_contact_particle_force.numpy()))
+    test.assertFalse(np.any(history.tet_contact_summary.numpy()))
+
+
+def test_tet_contact_diagnostics(test, device):
+    """``get_tet_contact_diagnostics``: off returns the disabled marker; on, the published summary under its plan K3
+    names, the split force and the configuration."""
+    model, _ranges, _cables, _cloths = tet_model(device, plates(2.0e-4))
+    off = make_solver(model)
+    test.assertEqual(off.get_tet_contact_diagnostics(off.create_state(dt=DT)), {"method": "off", "enabled": False})
+    solver, state, _ranges = contact_solver(device, plates(2.0e-4), fixed=(0,))
+    solver.step(state, state, solver.create_control(), dt=DT)
+    diagnostics = solver.get_tet_contact_diagnostics(state)
+    test.assertEqual(diagnostics["method"], "tet-contact")
+    test.assertTrue(diagnostics["enabled"] and diagnostics["force_valid"])
+    summary = state._monolithic_coupled.tet_contact_summary.numpy()
+    for k, name in enumerate(("candidates", "active", "compressive_load_n", "max_intrusion_m", "inside_samples")):
+        test.assertEqual(diagnostics[name], type(diagnostics[name])(summary[k]))
+    test.assertGreater(diagnostics["active"], 0)
+    test.assertEqual(diagnostics["inside_samples"], 0)
+    np.testing.assert_array_equal(
+        diagnostics["particle_force_N"], state._monolithic_coupled.tet_contact_particle_force.numpy()
+    )
+    test.assertEqual(diagnostics["configuration"], solver._tet_contact.config)
+
+
 def apex_path(device, slope, displacements):
     """Crease fixture (``crease_scene(slope, 0)``, FP64, candidates frozen at the start): at the apex displaced by
     each row of ``displacements``, the contact energy, the apex's residual (the energy gradient), the window size of
@@ -2152,6 +2335,7 @@ for precision in ("fp64", "fp32"):
     launched.clear()
     solver, state, _ranges = contact_solver("cpu", tilted_pair(), precision=precision, config=TILTED)
     contact = evaluate_at(solver, state)
+    contact.count_inside(state.particle_q)  # the publication-time count
     runs[precision] = {"contacts": int(contact._candidate_count), "launched": sorted(launched)}
 print("OVERLOADS " + json.dumps({"before": before, "after": overloads(), "runs": runs}))
 """
@@ -2161,8 +2345,9 @@ def test_kernel_overloads_are_declared_at_import(test, device):
     """A generic kernel overload first created at launch changes the tet contact module, which is then rebuilt with
     all earlier overloads (16 builds, 2.2 h of CUDA compile from a cold cache before b76926c1). The FP32 and FP64
     overloads of every generic kernel of the module are declared at import, so building and evaluating the tilted-cube
-    pair (111 frozen contacts, asserted) with an FP64 and an FP32 solver in a fresh interpreter launches every generic
-    kernel of the module, the response kernel included, and adds no overload: one module build covers both precisions.
+    pair (111 frozen contacts, asserted) with an FP64 and an FP32 solver in a fresh interpreter, and counting the
+    samples inside other tets as publication does, launches every generic kernel of the module, the response kernel
+    included, and adds no overload: one module build covers both precisions.
     The probe's report is written to stderr. Host-side bookkeeping, the same on every device, so the probe runs on
     the CPU."""
     result = subprocess.run(
@@ -2217,6 +2402,11 @@ for _test in (
     test_soft_minimum_matches_oracle,
     test_soft_minimum_is_smooth_along_paths,
     test_judge_energy_equals_pool_energy,
+    test_state_schema_and_fields,
+    test_publication_adds_the_split_force,
+    test_summary_matches_the_reference,
+    test_reset_and_failed_step_keep_the_published_fields,
+    test_tet_contact_diagnostics,
     test_support_width_and_truncation,
     test_coplanar_neighbour_tilts_the_force_boundedly,
     test_truncated_curvature_matches_reference,

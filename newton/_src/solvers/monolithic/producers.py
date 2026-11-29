@@ -1216,8 +1216,9 @@ class _CableContactProducer(_Producer):
 class _TetContactProducer(_Producer):
     """Add contact between different tet bodies to the rows of the tet particles it touches.
 
-    Tet particles have no material reaction blocks, so the contact adds its residual only. Forces are not
-    published yet (P9e PR3b adds the state fields); ``publish`` keeps the generation check.
+    Tet particles have no material reaction blocks, so the contact adds its residual only. ``publish`` copies the
+    final assembled evaluation's particle forces and diagnostics summary into the state (``tet_contact_*``) and adds
+    the forces to ``contact_particle_force``.
     """
 
     interaction = True
@@ -1228,7 +1229,10 @@ class _TetContactProducer(_Producer):
         super().__init__("tet_contact", np.empty(0, dtype=np.int32))
         self.contact = contact = solver._tet_contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = ((contact, "flags", {}, "Invalid tet contact geometry"),)
+        self.checks = (
+            (contact, "flags", {}, "Invalid tet contact geometry"),
+            (contact, "summary_flags", {}, "Invalid tet contact diagnostics"),
+        )
         self.assembly_checks = ((contact.pool.records, "flags", {}, "Invalid tet contact assembly"),)
 
     def begin_step(self, solver, state_in):
@@ -1275,9 +1279,18 @@ class _TetContactProducer(_Producer):
         self.contact.assemble(assembly)
 
     def publish(self, solver, state):
-        contact = self.contact
+        contact, history = self.contact, state._monolithic_coupled
         if contact.assembled_generation != contact.evaluation_generation:
             raise ValueError("Tet contact forces require the final assembled evaluation")
+        contact.count_inside(state.particle_q)
+        wp.copy(scalar_view(history.tet_contact_particle_force), contact.pool.force.result)
+        wp.copy(history.tet_contact_summary, contact.summary)
+        wp.launch(
+            _add_values,
+            contact.pool.force.result.size,
+            [contact.pool.force.result, scalar_view(history.contact_particle_force)],
+            device=solver.model.device,
+        )
 
 
 def build_producers(solver):
