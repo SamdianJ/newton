@@ -14,7 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import warp as wp
 
-from ...sim import JointType, Model
+from ...sim import Model
 from ..solver import SolverBase
 from . import ball, convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
@@ -617,16 +617,7 @@ class SolverMonolithic(SolverBase):
         self._coordinate_scale = wp.array(scale, dtype=self._dtype, device=device)
         self._coordinate_mask = wp.array(mask, dtype=wp.int32, device=device)
         k = self._kinematics
-        dof_types = k.types.numpy()[k.dof_joint.numpy()]
-        # Floating-root rows 3-5 are rotations, like revolute rows.
-        root_rotation = (dof_types == int(JointType.FREE)) & (
-            np.arange(k.count) - k.starts.numpy()[k.dof_joint.numpy()] >= 3
-        )
-        units = np.where(
-            np.isin(dof_types, [JointType.REVOLUTE, JointType.BALL]) | root_rotation,
-            convergence.Unit.TORQUE,
-            convergence.Unit.FORCE,
-        )
+        units = np.where(k.angular_rows, convergence.Unit.TORQUE, convergence.Unit.FORCE)
         self._criterion = convergence.Criterion(
             convergence.row_groups(layout, units), self._config.convergence, dtype=self._dtype, device=device
         )

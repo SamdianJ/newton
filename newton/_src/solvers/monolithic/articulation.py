@@ -14,11 +14,32 @@ import warp as wp
 
 from ...geometry import ShapeFlags
 from ...sim import BodyFlags, JointType
+from ...sim.articulation import transform_2d_rotational_axes
 from . import ball
 from .actors import _joint_motion_types, articulation_view
 from .convergence import abs3, axial_absolute
 from .joint_parameters import _validate_joint_coordinate_layout
 from .numeric_parameters import scalar_value
+
+# Model axes and initial coordinates are authored in FP32.
+D6_AXIS_TOL = float(8 * np.finfo(np.float32).eps)
+
+
+@wp.kernel
+def _initialize_d6_basis(
+    starts: wp.array[int],
+    dof_map: wp.array[int],
+    authored: wp.array[wp.vec3],
+    axes: wp.array[Any],
+):
+    # Newton forms its two-angle basis on the Model device in FP32. For oblique axes,
+    # a different matrix-to-quaternion branch can select a different rotation.
+    i = starts[wp.tid()]
+    a, b = transform_2d_rotational_axes(authored[dof_map[i]], authored[dof_map[i + 1]], 0.0)
+    u = wp.normalize(type(axes[0])(a))
+    v = type(axes[0])(b)
+    axes[i] = u
+    axes[i + 1] = wp.normalize(v - wp.dot(u, v) * u)
 
 
 @wp.kernel
@@ -28,6 +49,7 @@ def _forward(
     parents: wp.array[int],
     children: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
     axes: wp.array[Any],
     xp: wp.array[Any],
     xc: wp.array[Any],
@@ -54,7 +76,6 @@ def _forward(
             rotation = root_rotation[f]
             root = children[j]
             pose = type(xp[0])(root_com[f] - wp.quat_rotate(rotation, local_com[root]), rotation)
-            world_axes[j] = type(axes[0])(0.0)
             pivots[j] = root_com[f]
             joint_rotations[j] = wp.quat_to_matrix(rotation)
             joint_translations[j] = root_com[f]
@@ -67,14 +88,24 @@ def _forward(
             parent = poses[parents[j]]
         joint_frame = parent * xp[j]
         motion = type(xp[0])(type(axes[0])(0.0), wp.quat_identity(dtype=q.dtype))
-        world_axes[j] = type(axes[0])(0.0)
         pivots[j] = wp.transform_get_translation(joint_frame)
         if types[j] == JointType.BALL:
             motion = type(xp[0])(type(axes[0])(0.0), wp.normalize(ball.packed_rotation(q, starts[j], ball_w[j])))
+        elif types[j] == JointType.D6:
+            slide = type(axes[0])(0.0)
+            relative = wp.quat_identity(dtype=q.dtype)
+            for i in range(starts[j], angular_start[j]):
+                slide += axes[i] * q[i]
+                world_axes[i] = wp.transform_vector(joint_frame, axes[i])
+            for i in range(angular_start[j], starts[j + 1]):
+                world_axes[i] = wp.transform_vector(joint_frame, wp.quat_rotate(relative, axes[i]))
+                relative = relative * wp.quat_from_axis_angle(axes[i], q[i])
+            motion = type(xp[0])(slide, relative)
+            pivots[j] = wp.transform_point(joint_frame, slide)
         elif types[j] != JointType.FIXED:
             i = starts[j]
             axis = axes[i]
-            world_axes[j] = wp.transform_vector(joint_frame, axis)
+            world_axes[i] = wp.transform_vector(joint_frame, axis)
             if types[j] == JointType.REVOLUTE:
                 motion = type(xp[0])(type(axes[0])(0.0), wp.quat_from_axis_angle(axis, q[i]))
             else:
@@ -120,6 +151,7 @@ def _forward_step(
     step: wp.array[Any],
     rn: wp.array[Any],
     axes_n: wp.array[Any],
+    angular_start: wp.array[int],
     rotation_steps: wp.array[Any],
     translation_steps: wp.array[Any],
     com_steps: wp.array[Any],
@@ -155,19 +187,31 @@ def _forward_step(
             parent_rn = rn[parents[j]]
         world = wp.matrix(dtype=type(step[0]), shape=(3, 3))
         local = wp.matrix(dtype=type(step[0]), shape=(3, 3))
-        slide, linear = zero, zero
+        slide = type(axes[0])(0.0)
+        linear = type(axes[0])(0.0)
         if types[j] == JointType.BALL:
             local = _rotation_step(ball.exp_rotation(ball.triplet(step, starts[j])))
             anchor = parent_rn * wp.quat_to_matrix(wp.transform_get_rotation(xp[j]))
             world = anchor * local * wp.transpose(anchor)
+        elif types[j] == JointType.D6:
+            for i in range(starts[j], angular_start[j]):
+                slide += axes[i] * step[i]
+                linear += parent_e * (axes_n[i] * q[i]) + axes_n[i] * step[i]
+            # R(q+d) R(q)^T is the ordered product about the transported start axes.
+            # Compose R-I directly so sub-ulp coordinate increments retain their precision.
+            for i in range(angular_start[j], starts[j + 1]):
+                turn = _axis_rotation_step(axes_n[i], step[i])
+                world = world + turn + world * turn
+            anchor = parent_rn * wp.quat_to_matrix(wp.transform_get_rotation(xp[j]))
+            local = wp.transpose(anchor) * world * anchor
         elif types[j] != JointType.FIXED:
             i = starts[j]
             if types[j] == JointType.REVOLUTE:
-                world = _axis_rotation_step(axes_n[j], step[i])
+                world = _axis_rotation_step(axes_n[i], step[i])
                 local = _axis_rotation_step(axes[i], step[i])
             else:
                 slide = axes[i] * step[i]
-                linear = parent_e * (axes_n[j] * q[i]) + axes_n[j] * step[i]
+                linear = parent_e * (axes_n[i] * q[i]) + axes_n[i] * step[i]
         child = children[j]
         e = parent_e + world + parent_e * world
         d = parent_d + parent_e * (parent_rn * wp.transform_get_translation(xp[j])) + linear
@@ -191,6 +235,7 @@ def _jacobians(
     rotations: wp.array[Any],
     types: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
     axes: wp.array[Any],
     pivots: wp.array[Any],
     com: wp.array[Any],
@@ -225,11 +270,11 @@ def _jacobians(
             if parents[joint] >= 0:
                 angular = rotations[parents[joint]] * angular
             translation = wp.cross(angular, com[body] - pivots[joint])
-        elif types[joint] == JointType.REVOLUTE:
-            angular = axes[joint]
+        elif dof >= angular_start[joint]:
+            angular = axes[dof]
             translation = wp.cross(angular, com[body] - pivots[joint])
         else:
-            translation = axes[joint]
+            translation = axes[dof]
     jt[entry / jt.shape[1], entry % jt.shape[1]] = translation
     jw[entry / jw.shape[1], entry % jw.shape[1]] = angular
 
@@ -428,10 +473,7 @@ class _TreeKinematics:
             body_local = {body: i for i, body in enumerate(body_ids)}
             v["joint_parent"] = np.array([body_local[p] if p >= 0 else -1 for p in v["joint_parent"]], dtype=np.int32)
             v["joint_child"] = np.array([body_local[b] for b in v["joint_child"]], dtype=np.int32)
-            # Local DOF prefix: a floating root (FREE with world parent) owns six DOFs.
-            widths = (v["joint_type"] != JointType.FIXED).astype(np.int64)
-            widths[(v["joint_type"] == JointType.FREE) & (v["joint_parent"] == -1)] = 6
-            widths[v["joint_type"] == JointType.BALL] = 3
+            widths = v["joint_dof_dim"].reshape(-1, 2).sum(axis=1)
             prefix = np.r_[0, np.cumsum(widths)].astype(np.int32)
             v["joint_q_start"] = v["joint_qd_start"] = prefix
         else:
@@ -546,6 +588,13 @@ class _TreeKinematics:
         self.parents = array(v["joint_parent"], int)
         self.children = array(v["joint_child"], int)
         self.starts = array(v["joint_q_start"], int)
+        dims = v["joint_dof_dim"].reshape(-1, 2)
+        angular_start = v["joint_qd_start"][:-1] + dims[:, 0]
+        self.angular_start = array(angular_start, int)
+        self.angular_rows = np.arange(self.count) >= angular_start[dof_joint]
+        self.d6_indices = np.flatnonzero(v["joint_type"] == JointType.D6)
+        self.d6_joints = array(self.d6_indices, int)
+        self.three_angle_starts = angular_start[self.d6_indices[dims[self.d6_indices, 1] == 3]]
         self.dof_joint = array(dof_joint, int)
         self.ancestors = array(np.concatenate(ancestors) if ancestors else np.empty(0, dtype=np.int32), int)
         self.tree_joints = array(tree_joints, int)
@@ -569,7 +618,23 @@ class _TreeKinematics:
         norms = np.linalg.norm(axes, axis=1)
         if np.any(abs(norms - 1) > 1e-5):
             raise ValueError("Joint axes must be unit directions")
-        self.axes = array(axes / norms[:, None], self.vector)
+        axes = axes / norms[:, None]
+        for j in self.d6_indices:
+            start, split, end = v["joint_qd_start"][j], angular_start[j], v["joint_qd_start"][j + 1]
+            for group in (axes[start:split], axes[split:end]):
+                if len(group) > 1 and np.linalg.matrix_rank(group, tol=D6_AXIS_TOL) < len(group):
+                    raise ValueError(
+                        f"D6 joint {model.joint_label[joint_ids[j]]!r} requires independent axes within each group"
+                    )
+        self.axes = array(axes, self.vector)
+        two_angle_starts = angular_start[self.d6_indices[dims[self.d6_indices, 1] == 2]]
+        if len(two_angle_starts):
+            wp.launch(
+                _initialize_d6_basis,
+                len(two_angle_starts),
+                [array(two_angle_starts, int), self.dof_map, model.joint_axis, self.axes],
+                device=self.device,
+            )
         for name in ("joint_X_p", "joint_X_c"):
             transforms = v[name].astype(self.numpy_dtype)
             norms = np.linalg.norm(transforms[:, 3:], axis=1)
@@ -583,7 +648,7 @@ class _TreeKinematics:
         self.poses = wp.zeros(self.bodies, dtype=self.transform, device=self.device)
         self.rotations = wp.zeros(self.bodies, dtype=self.matrix, device=self.device)
         self.com = wp.zeros(self.bodies, dtype=self.vector, device=self.device)
-        self.world_axes = wp.zeros(self.joints, dtype=self.vector, device=self.device)
+        self.world_axes = wp.zeros(self.count, dtype=self.vector, device=self.device)
         self.pivots = wp.zeros(self.joints, dtype=self.vector, device=self.device)
         self.joint_rotations = wp.zeros(self.joints, dtype=self.matrix, device=self.device)
         self.joint_translations = wp.zeros(self.joints, dtype=self.vector, device=self.device)
@@ -730,6 +795,12 @@ class _TreeKinematics:
         """Require physical positive inertia at the currently evaluated private FK."""
         if not self.count:
             return
+        if len(self.three_angle_starts):
+            axes = self.world_axes.numpy()
+            a = self.three_angle_starts
+            volume = np.einsum("ij,ij->i", axes[a], np.cross(axes[a + 1], axes[a + 2]))
+            if np.any(abs(volume) <= D6_AXIS_TOL):
+                raise ValueError("D6 angular axes are singular at this configuration")
         v = self.values
         jt, jw, rotation = self.jt.numpy().reshape(-1, 3), self.jw.numpy().reshape(-1, 3), self.rotations.numpy()
         world_inertia = rotation @ v["body_inertia"].astype(self.numpy_dtype) @ rotation.transpose(0, 2, 1)
@@ -779,6 +850,7 @@ class _TreeKinematics:
                 self.parents,
                 self.children,
                 self.starts,
+                self.angular_start,
                 self.axes,
                 self.xp,
                 self.xc,
@@ -811,6 +883,7 @@ class _TreeKinematics:
                 self.rotations,
                 self.types,
                 self.starts,
+                self.angular_start,
                 self.world_axes,
                 self.pivots,
                 self.com,
@@ -871,6 +944,7 @@ class _TreeKinematics:
                 step,
                 rn,
                 axes_n,
+                self.angular_start,
                 self.rotation_steps,
                 self.translation_steps,
                 self.com_steps,
@@ -1161,7 +1235,7 @@ class ArticulationObjective:
             setattr(self, name, wp.zeros(b, dtype=k.vector, device=device))
         for name in ("rn", "predicted_r", "step_r", "kr"):
             setattr(self, name, wp.zeros(b, dtype=k.matrix, device=device))
-        self.axes_n = wp.zeros(k.joints, dtype=k.vector, device=device)
+        self.axes_n = wp.zeros_like(k.world_axes)
         self.step = wp.zeros(n, dtype=k.dtype, device=device)
         self.link_energy = wp.zeros(b, dtype=k.dtype, device=device)
         shape = (n, n) if k.tree_count <= 1 else (k.matrix_rows.size, 1)

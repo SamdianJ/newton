@@ -71,7 +71,9 @@ def _initial_link_rates(
 def _initial_joint_rates(
     types: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
     axes: wp.array[Any],
+    q: wp.array[Any],
     qd: wp.array[Any],
     v: wp.array[Any],
     omega: wp.array[Any],
@@ -82,6 +84,16 @@ def _initial_joint_rates(
     s = starts[j]
     if types[j] == JointType.REVOLUTE:
         omega[j] = axes[s] * qd[s]
+    elif types[j] == JointType.D6:
+        linear, angular = type(v[0])(0.0), type(v[0])(0.0)
+        prefix = wp.quat_identity(dtype=q.dtype)
+        for i in range(s, angular_start[j]):
+            linear += axes[i] * qd[i]
+        for i in range(angular_start[j], starts[j + 1]):
+            angular += wp.quat_rotate(prefix, axes[i]) * qd[i]
+            prefix = prefix * wp.quat_from_axis_angle(axes[i], q[i])
+        v[j] = linear
+        omega[j] = angular
     elif types[j] == JointType.BALL:
         omega[j] = ball.triplet(qd, s)
     elif types[j] == JointType.PRISMATIC:
@@ -358,6 +370,12 @@ class ArticulationState:
                 velocity[dof : dof + count],
             )
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        if len(k.d6_indices):
+            parents = k.values["joint_parent"][k.d6_indices]
+            relative = omega[k.values["joint_child"][k.d6_indices]].copy()
+            relative[parents >= 0] -= omega[parents[parents >= 0]]
+            if np.any(dt * np.linalg.norm(relative, axis=1) >= 1):
+                raise ValueError("Initial D6 angular velocity requires dt * |omega| < 1")
         if (
             not np.isfinite(omega).all()
             or np.any(dt * np.linalg.norm(velocity[k.ball_starts[:, None] + np.arange(3)], axis=1) >= 1)
@@ -383,7 +401,16 @@ class ArticulationState:
         wp.launch(
             _initial_joint_rates,
             k.joints,
-            [k.types, k.starts, k.axes, local_qd, history.joint_v, history.joint_omega],
+            [
+                k.types,
+                k.starts,
+                k.angular_start,
+                k.axes,
+                k.gather_q(state),
+                local_qd,
+                history.joint_v,
+                history.joint_omega,
+            ],
             device=self.device,
         )
         for prefix, count in (("joint", k.joints), ("link", k.bodies)):

@@ -48,6 +48,7 @@ def _ancestor_displacement(
     parents: wp.array[int],
     types: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
     ball_w: wp.array[int],
     parent_length: wp.array[wp.float64],
     child_length: wp.array[wp.float64],
@@ -137,25 +138,28 @@ def _ancestor_displacement(
             cursor = parents[joint]
             continue
         tail = _sum_upper(a, radius)
-        if kind == JointType.REVOLUTE or kind == JointType.PRISMATIC:
-            index = starts[joint]
-            if index < 0 or index >= q0.shape[0]:
+        if kind == JointType.REVOLUTE or kind == JointType.PRISMATIC or kind == JointType.D6:
+            first, stop = starts[joint], starts[joint + 1]
+            if first < 0 or stop > q0.shape[0] or first >= stop:
                 valid = False
                 break
-            start, end = wp.float64(q0[index]), wp.float64(q1[index])
-            if not wp.isfinite(start) or not wp.isfinite(end):
-                valid = False
-                break
-            delta = wp.float64(0.0)
-            if start != end:
-                delta = _next_upper(wp.abs(end - start))
-            if kind == JointType.REVOLUTE:
-                angle = _sum_upper(angle, wp.max(wp.abs(start), wp.abs(end)))
-                # ||R(alpha*dq)-I|| <= min(|dq|,2); never wrap whole revolutions.
-                distance = _sum_upper(distance, _product_upper(wp.min(delta, wp.float64(2.0)), radius))
-            else:
-                distance = _sum_upper(distance, _product_upper(delta, axis))
-                tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
+            if kind == JointType.D6:
+                operations = _sum_upper(operations, wp.float64(512 * (stop - first - 1)))
+            for index in range(first, stop):
+                start, end = wp.float64(q0[index]), wp.float64(q1[index])
+                if not wp.isfinite(start) or not wp.isfinite(end):
+                    valid = False
+                    break
+                delta = wp.float64(0.0)
+                if start != end:
+                    delta = _next_upper(wp.abs(end - start))
+                if index >= angular_start[joint]:
+                    angle = _sum_upper(angle, wp.max(wp.abs(start), wp.abs(end)))
+                    # Telescope the ordered rotation product, using each unwrapped coordinate.
+                    distance = _sum_upper(distance, _product_upper(wp.min(delta, wp.float64(2.0)), radius))
+                else:
+                    distance = _sum_upper(distance, _product_upper(delta, axis))
+                    tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
         elif kind == JointType.BALL:
             # Bound every point on the quaternion short arc about the parent anchor.
             q_start = wp.quatd(ball.packed_rotation(q0, starts[joint], ball_w[joint]))
@@ -253,6 +257,8 @@ class _ArticulationSweep:
         lengths = np.zeros(kinematics.joints)
         moving = np.flatnonzero(types != int(JointType.FIXED))
         lengths[moving] = _length_upper(axes[starts[moving]])
+        for j in kinematics.d6_indices:
+            lengths[j] = _length_upper(axes[starts[j] : starts[j + 1]]).max()
         self.incoming = wp.array(incoming, dtype=int, device=self.device)
         self.parent_length = wp.array(_length_upper(kinematics.xp.numpy()[:, :3]), dtype=wp.float64, device=self.device)
         self.child_length = wp.array(_length_upper(kinematics.xc.numpy()[:, :3]), dtype=wp.float64, device=self.device)
@@ -284,7 +290,9 @@ class _ArticulationSweep:
                 "status",
             )
         }
-        self._borrowed = {name: getattr(kinematics, name) for name in ("parents", "types", "starts", "ball_w")}
+        self._borrowed = {
+            name: getattr(kinematics, name) for name in ("parents", "types", "starts", "angular_start", "ball_w")
+        }
         self.payload_bytes = 28 * kinematics.bodies + 36 * kinematics.joints + 4
 
     def buffers(self):
@@ -330,6 +338,7 @@ class _ArticulationSweep:
                 k.parents,
                 k.types,
                 k.starts,
+                k.angular_start,
                 k.ball_w,
                 self.parent_length,
                 self.child_length,

@@ -222,11 +222,11 @@ def test_floating_mimic(test, device):
 
 
 def test_axis_counts(test, device):
-    for linear, angular in ((0, 0), (2, 0), (0, 2), (1, 1)):
+    for linear, angular in ((4, 0), (0, 4), (1, 4)):
         with test.subTest(linear=linear, angular=angular):
             b = newton.ModelBuilder()
             body = b.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
-            axes = [b.JointDofConfig(axis=axis) for axis in ("x", "y")]
+            axes = [b.JointDofConfig(axis=axis) for axis in ("x", "y", "z", "x")]
             joint = b.add_joint_d6(-1, body, linear_axes=axes[:linear], angular_axes=axes[:angular], label="probe")
             b.add_articulation([joint])
             with test.assertRaisesRegex(ValueError, f"Joint 'probe'.*D6 with {linear} linear and {angular} angular"):

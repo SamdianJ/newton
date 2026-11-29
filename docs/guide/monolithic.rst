@@ -295,10 +295,19 @@ Articulated links also accept a world-frame wrench about the link's COM in
 ``(point - COM) × force``. A nonzero link moment uses the same heuristic
 energy acceptance and physical residual checks as a rigid-body moment.
 
-A D6 joint in an articulation tree may declare one linear axis or one angular
-axis in its parent anchor frame. It uses the same coordinate, speed, drive,
-limits and generalized load as a prismatic or revolute joint, respectively.
-The Model retains its D6 type and public coordinate layout.
+A D6 joint may have up to three linear and three angular axes. Zero axes
+give a fixed connection. Linear coordinates translate the joint along axes in
+the parent anchor frame. Rotations act about that translated point, in the
+declared intrinsic order. Each later angular axis moves with the preceding
+rotations. Two angular axes use Newton's offset-quaternion basis. Three
+angular axes preserve the authored order, including left-handed triples.
+
+Each D6 axis has its own scalar coordinate, speed, drive, limits and generalized
+load in Model order, with translations first. Linear rows carry force in N
+and angular rows carry torque in N·m. Directions within each group must be
+independent. Three-angle trials stay on the same side of the Euler singularity.
+The chart check uses the signed volume of the three unit angular columns,
+with a singularity tolerance of eight times FP32 machine epsilon.
 
 An open-chain BALL joint stores its relative orientation as a unit xyzw
 quaternion. Its three velocity components and the torque in
@@ -364,7 +373,7 @@ velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.j
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
 heuristic. Unsupported, with an error that names the joint: FREE joints below
 the root or several per tree, kinematic floating roots, DISTANCE
-joints, and D6 joints declaring zero or multiple axes. Root armature, damping,
+joints. Root armature, damping,
 friction and limits must be zero and fail construction otherwise. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.
