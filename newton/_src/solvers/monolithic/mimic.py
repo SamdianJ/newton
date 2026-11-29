@@ -11,6 +11,7 @@ import warp as wp
 from ...sim import JointType
 from ..mujoco.enums import EqType
 from ..mujoco.equality import MjcEqualityTargetKind
+from .actors import _joint_motion_types
 
 
 def scalar_relations(model):
@@ -157,7 +158,7 @@ class ScalarMimic:
 
     def __init__(self, model, actors, view, relations, dtype):
         device = model.device
-        types = model.joint_type.numpy()
+        types = _joint_motion_types(model.joint_type.numpy(), model.joint_dof_dim.numpy())
         qs, vs = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
         owner = actors.maps["joint_owner"]
         global_rows = actors.maps["joint_dof_to_global"]
