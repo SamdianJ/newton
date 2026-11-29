@@ -11,9 +11,11 @@ so ``d = (cos t, 0, -sin t)`` points downhill. Group kinds:
 - ``A-static``: a floating-base tree (box base, FIXED child box) on the incline;
 - ``tet-shape``: a soft tet block on the incline.
 
-``mode="global"`` gives every contact pair the recipe's ``global_mu`` (the
-trunk behaviour; used as an X2 bitwise scene). ``mode="material"`` needs the
-per-pair friction coefficients of P9f PR2 and is not available yet.
+A recipe case lists its groups in column order and its mode. ``global`` gives
+every contact pair the recipe's ``global_mu`` (the trunk behaviour; used as an
+X2 bitwise scene). ``material`` needs the per-pair friction coefficients of P9f
+PR2 and is not available yet. An R-R group reports its box relative to its
+plate, so the plate's own creep does not enter the box-on-plate measurement.
 """
 
 import numpy as np
@@ -41,11 +43,13 @@ def _box_inertia(mass, h):
 class FrictionInclineScene:
     """Build the E2 model and solver from the recipe and the E2 method section."""
 
-    def __init__(self, recipe, method, *, mode, device, precision="fp32", use_cuda_graph=False):
+    def __init__(self, recipe, method, *, case, device, precision="fp32", use_cuda_graph=False):
         from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
 
+        spec = recipe["cases"][case]
+        mode = spec["mode"]
         if mode not in ("global", "material"):
-            raise ValueError(f"E2 mode must be 'global' or 'material', got {mode!r}")
+            raise ValueError(f"E2 case {case}: mode must be 'global' or 'material', got {mode!r}")
         if mode == "material":
             raise NotImplementedError("E2 material mode needs the per-pair friction coefficients of P9f PR2")
         self.recipe, self.dt = recipe, float(recipe["dt_s"])
@@ -58,8 +62,10 @@ class FrictionInclineScene:
         )
         surface = self.normal * incline[2]
         self.tracked = []  # per group: ("body", index) or ("particles", indices)
-        lanes = (np.arange(len(recipe["groups"])) - (len(recipe["groups"]) - 1) / 2) * LANE_PITCH_M
-        for group, lane in zip(recipe["groups"], lanes, strict=True):
+        by_name = {g["name"]: g for g in recipe["groups"]}
+        self.groups = [by_name[name] for name in spec["groups"]]
+        lanes = (np.arange(len(self.groups)) - (len(self.groups) - 1) / 2) * LANE_PITCH_M
+        for group, lane in zip(self.groups, lanes, strict=True):
             base = surface + self.downhill * SLIDE_START_M + np.array([0.0, lane, 0.0])
             kind, h = group["kind"], group["half_extent_m"]
             if kind == "rigid-static":
@@ -69,11 +75,11 @@ class FrictionInclineScene:
                 plate = group["plate"]
                 ph = np.asarray(plate["half_extents_m"], dtype=float)
                 center = base + self.downhill * (ph[0] - h) + self.normal * ph[2]
-                self._free_box(builder, center, rotation, plate["mass_kg"], ph, cfg)
+                carrier = self._free_box(builder, center, rotation, plate["mass_kg"], ph, cfg)
                 body = self._free_box(
                     builder, base + self.normal * (2 * ph[2] + h), rotation, group["mass_kg"], (h,) * 3, cfg
                 )
-                self.tracked.append(("body", body))
+                self.tracked.append(("relative", (body, carrier)))
             elif kind == "A-static":
                 child = group["child"]
                 center = base + self.normal * h
@@ -157,14 +163,17 @@ class FrictionInclineScene:
         return body
 
     def positions(self):
-        """Per group: its tracked body origin or the mean of its particles, in world."""
-        body_q = self.state.body_q.numpy()
-        particles = self.state.particle_q.numpy() if self.model.particle_count else None
+        """Per group: its body origin, its box minus its plate (R-R), or the mean of its particles."""
+        body_q = self.state.body_q.numpy().astype(float)
+        particles = self.state.particle_q.numpy().astype(float) if self.model.particle_count else None
         out = []
         for kind, index in self.tracked:
-            out.append(
-                body_q[index, :3].astype(float) if kind == "body" else particles[index].astype(float).mean(axis=0)
-            )
+            if kind == "body":
+                out.append(body_q[index, :3])
+            elif kind == "relative":
+                out.append(body_q[index[0], :3] - body_q[index[1], :3])
+            else:
+                out.append(particles[index].mean(axis=0))
         return np.asarray(out)
 
     def downhill_m(self):

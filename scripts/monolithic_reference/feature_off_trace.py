@@ -200,9 +200,12 @@ def _floating_self(device, precision, graph):
     window = json.loads((FIXTURES / "floating_hand_fixed_fist_self_v1.json").read_text())
     recipe = load_recipe(SOURCE / window["recipe"])
     scene = FloatingHandScene(recipe, device=device, precision=precision, use_cuda_graph=graph, mount="floating")
-    while scene.steps < window["window_steps"][0]:
+    # A step that rolls back does not advance; a bounded replay turns a stuck one into NOT_RUN.
+    for _ in range(2 * window["window_steps"][0]):
+        if scene.steps >= window["window_steps"][0]:
+            return scene.solver, scene.state, scene.step
         scene.step()
-    return scene.solver, scene.state, scene.step
+    raise RuntimeError(f"Floating-hand replay reached step {scene.steps}, not {window['window_steps'][0]}")
 
 
 def _friction_incline(device, precision, graph):
@@ -212,7 +215,7 @@ def _friction_incline(device, precision, graph):
     recipe = json.loads((FIXTURES / "friction_e2_incline_v1.json").read_text())
     method = json.loads((FIXTURES / "friction_method_frozen_v1.json").read_text())["scenes"]["E2"]
     scene = FrictionInclineScene(
-        recipe, method, mode="global", device=device, precision=precision, use_cuda_graph=graph
+        recipe, method, case="global", device=device, precision=precision, use_cuda_graph=graph
     )
     return scene.solver, scene.state, scene.step
 

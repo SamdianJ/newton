@@ -52,7 +52,8 @@ def _git(*command):
 
 
 def _source_files():
-    return sorted((SOURCE / "newton/_src/solvers/monolithic").glob("*.py")) + sorted(Path(__file__).parent.glob("*.py"))
+    """Every Python file of the imported ``newton`` package and of these reference scripts."""
+    return sorted((SOURCE / "newton").rglob("*.py")) + sorted(Path(__file__).parent.glob("*.py"))
 
 
 def _digests():
@@ -185,8 +186,11 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
                 rollbacks.append({"t": rows["t"][-1], "h": h, "reason": reason})
                 if reason not in policy["rollback_reasons"]:
                     raise _Stop(f"rolled back at {t:.6f} s for {reason}, which the method does not retry")
-                if h * policy["rollback_factor"] < DT * policy["min_dt_fraction"] - 1e-15:
-                    raise _Stop(f"rolled back at {t:.6f} s ({reason}) with no step left above the method minimum")
+                # The fork's rule: retry while the failed step is above the minimum (h <= DT/16 stops).
+                if h <= DT * policy["min_dt_fraction"]:
+                    raise _Stop(
+                        f"rolled back at {t:.6f} s ({reason}) at step {h:.3e} s, at or below the method minimum"
+                    )
                 h *= policy["rollback_factor"]
                 continue
             contact = solver.get_contact_forces(state)
@@ -221,6 +225,8 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
             h = min(DT, policy["growth_factor"] * h)
     except _Stop as reason:
         error = str(reason)
+    except Exception as failure:  # The solver raised mid-rollout: keep the published steps and the reason.
+        error = f"{type(failure).__name__} after {rows['t'][-1]:.6f} s: {failure}"
     arrays = {k: np.asarray(v) for k, v in rows.items()}
     arrays.update({k: np.asarray(v) for k, v in steps.items()})
     summary = {

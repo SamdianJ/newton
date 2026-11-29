@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -86,6 +87,124 @@ class TestRecipe(unittest.TestCase):
                 path.write_text(json.dumps(changed))
                 with self.assertRaisesRegex(ValueError, f"geometry.{key}"):
                     cable_hitch.load_recipe(path)
+
+
+class _Array:
+    def __init__(self, value):
+        self.value = np.array(value)
+
+    def numpy(self):
+        return self.value
+
+    def assign(self, value):
+        self.value = np.array(value)
+
+
+class _FakeSolver:
+    """A scripted solver: each step is 'ok', 'stopped', 'rollback:<reason>', 'invalid', 'nan' or 'raise'."""
+
+    def __init__(self, count, script):
+        self.script, self.generation, self.steps = list(script), 0, []
+        self.count = count
+        self.model = SimpleNamespace(device="cpu")
+
+    def create_control(self):
+        return None
+
+    def step(self, state_in, state_out, control, dt):
+        self.steps.append(dt)
+        outcome = self.script.pop(0) if self.script else "ok"
+        if outcome == "raise":
+            raise RuntimeError("solver exploded")
+        rolled = outcome.startswith("rollback:")
+        if not rolled:
+            self.generation += 1
+        if outcome == "nan":
+            state_out.particle_q.value[:] = np.nan
+        label = {"ok": "CONVERGED", "stopped": "STOPPED_ACCEPTED", "nan": "CONVERGED"}.get(outcome, "BOGUS")
+        self.last_stats = SimpleNamespace(
+            rolled_back=rolled,
+            status=SimpleNamespace(value=outcome.split(":")[1] if rolled else "nonlinear_max_iterations"),
+            step_generation=self.generation,
+            converged=label == "CONVERGED",
+            variational={"publication_status": label},
+            nonlinear_iterations=3,
+            linear_iterations=10,
+            line_search_iterations=0,
+            regularization_retries=0,
+            predictor_fallbacks=0,
+        )
+
+    def get_contact_forces(self, state):
+        return SimpleNamespace(
+            force_valid=True, force_generation=self.generation, particle_force=np.zeros((self.count, 3))
+        )
+
+
+class TestRollout(unittest.TestCase):
+    """The rollout's step control and every stop path, on a scripted solver (no GPU)."""
+
+    def run_script(self, script, max_time):
+        recipe = cable_hitch.load_recipe(RECIPE)
+        method = cable_hitch.load_method(METHOD)
+        points = LockingHitch().initial_points
+        solver = _FakeSolver(len(points), script)
+        state = SimpleNamespace(
+            particle_q=_Array(points.astype(np.float32)),
+            particle_qd=_Array(np.zeros(points.shape, np.float32)),
+            particle_f=_Array(np.zeros(points.shape)),
+        )
+        mass = np.full(len(points), 1e-4)
+        with mock.patch.object(cable_hitch, "make_solver", return_value=(solver, state, mass)):
+            arrays, summary = cable_hitch.rollout(
+                recipe, method, "lock", device="cpu", precision="fp32", use_cuda_graph=False, max_time=max_time
+            )
+        return solver.steps, arrays, summary
+
+    def test_halving_growth_and_bookkeeping(self):
+        steps, arrays, summary = self.run_script(
+            ["ok", "rollback:nonlinear_max_iterations", "ok", "stopped"], max_time=0.02
+        )
+        np.testing.assert_allclose(steps[:5], [DT, DT, DT / 2, 1.3 * DT / 2, (1.3**2) * DT / 2])
+        self.assertIsNone(summary["error"])
+        self.assertAlmostEqual(summary["reached_s"], 0.02, places=12)
+        self.assertEqual(summary["counts"]["STOPPED_ACCEPTED"], 1)
+        self.assertEqual(summary["counts"]["CONVERGED"], len(arrays["h"]) - 1)
+        self.assertEqual([r["reason"] for r in summary["rollbacks"]], ["nonlinear_max_iterations"])
+        self.assertAlmostEqual(summary["rollbacks"][0]["t"], DT)
+        self.assertEqual(summary["stopped_steps"][0]["index"], 2)
+        self.assertEqual(len(arrays["t"]), len(arrays["h"]) + 1)
+        self.assertEqual(len(arrays["positions"]), len(arrays["t"]))
+
+    def test_last_step_is_clamped_to_the_end(self):
+        steps, arrays, summary = self.run_script([], max_time=0.0045)
+        np.testing.assert_allclose(steps, [DT, 0.0015])
+        self.assertAlmostEqual(arrays["t"][-1], 0.0045, places=15)
+        self.assertAlmostEqual(summary["reached_s"], 0.0045, places=15)
+
+    def test_minimum_step_is_the_forks_rule(self):
+        retry = "rollback:line_search_exhausted"
+        # Halving stops only once the failed step is at or below DT/16.
+        steps, _, summary = self.run_script([retry] * 5, max_time=0.02)
+        np.testing.assert_allclose(steps, [DT, DT / 2, DT / 4, DT / 8, DT / 16])
+        self.assertIn("at or below the method minimum", summary["error"])
+        # After growth to 1.3 * DT/16 > DT/16, a rollback is retried below DT/16, as in the fork.
+        steps, _, summary = self.run_script([retry] * 4 + ["ok", retry, "ok"], max_time=0.006)
+        self.assertAlmostEqual(steps[5], 1.3 * DT / 16)
+        self.assertAlmostEqual(steps[6], 1.3 * DT / 32)
+        self.assertIsNone(summary["error"])
+
+    def test_each_stop_path_is_a_recorded_reason(self):
+        for script, word in (
+            (["rollback:domain_violation"], "does not retry"),
+            (["ok", "invalid"], "invalid publication"),
+            (["ok", "nan"], "nonfinite"),
+            (["ok", "raise"], "RuntimeError after 0.003000 s: solver exploded"),
+        ):
+            with self.subTest(word=word):
+                _, arrays, summary = self.run_script(script, max_time=0.02)
+                self.assertIn(word, summary["error"])
+                self.assertEqual(len(arrays["t"]), 2 if script[0] == "ok" else 1)
 
 
 class TestRunnerRecord(unittest.TestCase):

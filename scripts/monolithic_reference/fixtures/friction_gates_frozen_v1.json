@@ -326,6 +326,32 @@
               "limit": 0
             }
           ]
+        },
+        "material_tet_stick": {
+          "checks": [
+            {
+              "metric": "e2.groups.tet_stick.creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.tet_stick.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.tet_stick.penetration_m",
+              "op": "<=",
+              "limit": 0.001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
         }
       }
     },

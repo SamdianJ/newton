@@ -18,19 +18,24 @@ incline, E3 torsional and rolling friction. A run directory holds
   and ``clearance_m``.
 
 The verdict is REFUSED when the record cannot be trusted as a record of what
-ran (no or dirty git status, source changed during the run, a recipe or method
-copy that differs from the one the run hashed, Newton imported from another
-tree). Otherwise every gate check is PASS, FAIL or NOT_RUN: a missing value
-fails, a PENDING limit is NOT_RUN. A run that is not an acceptance run (recipe,
-method or gates not FROZEN as committed at the run's commit, an evaluator at
-another commit, a commit off the acceptance branch, FP64, CPU or no CUDA
-graph) is DIAGNOSTIC whatever the gates say; ``gate_outcome`` keeps their
-result.
+ran or is not bound to its inputs: an unfinished record, no 40-character
+source commit, no or dirty git status, source changed during the run, a recipe
+or method copy other than the one the run hashed, Newton imported from another
+tree, a recipe, method or gates file other than the fixture committed at the
+run's commit, a dirty evaluator checkout, or a negative control from another
+commit, recipe or method, or whose case differs beyond the allowed fields.
+Otherwise every gate check is PASS, FAIL or NOT_RUN: a missing value or a
+missing control fails, a PENDING limit is NOT_RUN. A run that is not an
+acceptance run (recipe, method or gates PROPOSED rather than FROZEN at the
+run's commit, an evaluator at another commit, a commit off the acceptance
+branch, FP64, CPU or no CUDA graph) is DIAGNOSTIC whatever the gates say;
+``gate_outcome`` keeps their result.
 """
 
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -50,6 +55,7 @@ ACCEPTANCE = {"precision": "fp32", "use_cuda_graph": True, "pcg_mode": "producti
 CHECK_KEYS = frozenset({"metric", "op", "limit", "scale_of", "factor", "offset", "note"})
 OPS = frozenset({"<=", ">=", "<", ">", "==", "within"})
 TIME_TOL = 1e-9
+COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 def _sha256(path):
@@ -73,13 +79,19 @@ def load_run(run_dir):
 
 def record_problems(manifest):
     """Why the record is not a trustworthy record of what ran: each one refuses the verdict."""
+    status = manifest.get("status")
+    if status in (None, "RUNNING") or "source_sha_end" not in manifest:
+        return [f"the run did not finish writing its record (status {status!r}): it was stopped before the end"]
     problems = []
-    status = manifest.get("git_status")
-    if status is None:
+    commit = manifest.get("source_sha")
+    if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+        problems.append(f"the source commit {commit!r} is not a 40-character commit id")
+    git_status = manifest.get("git_status")
+    if git_status is None:
         problems.append("the manifest records no git status")
-    elif status:
+    elif git_status:
         problems.append("the run's worktree had uncommitted changes")
-    if manifest.get("source_sha_end") != manifest.get("source_sha") or manifest.get("git_status_end") != status:
+    if manifest.get("source_sha_end") != commit or manifest.get("git_status_end") != git_status:
         problems.append("the commit or the worktree status changed during the run")
     if manifest.get("source_files_changed_during_run") is None:
         problems.append("the manifest does not record whether source files changed during the run")
@@ -87,7 +99,7 @@ def record_problems(manifest):
         problems.append(f"source files changed during the run: {manifest['source_files_changed_during_run']}")
     root = manifest.get("source_root")
     imported = (manifest.get("environment") or {}).get("newton")
-    if not root or not imported or not Path(imported).resolve().is_relative_to(Path(root).resolve()):
+    if not root or not imported or Path(imported).resolve() != (Path(root) / "newton/__init__.py").resolve():
         problems.append(f"Newton was imported from {imported!r}, not from the run's worktree {root!r}")
     for kind in ("recipe", "method"):
         name, digest = manifest.get(kind), manifest.get(f"{kind}_sha256")
@@ -99,6 +111,35 @@ def record_problems(manifest):
             problems.append(f"the {kind} {name} is missing from {root}")
         elif _sha256(path) != digest:
             problems.append(f"the {kind} {name} differs from the copy the run hashed")
+    return problems
+
+
+def _bound_files(manifest):
+    scene = manifest.get("scene")
+    return (("recipe", RECIPES.get(scene)), ("method", METHOD), ("gates", GATES))
+
+
+def binding_problems(manifest, *, gates_sha256, evaluator):
+    """Why the recipe, method, gates or evaluator are not bound to the run's commit: each refuses the verdict.
+
+    Each file must be byte-identical to the fixture committed at the run's commit; its status (PROPOSED
+    or FROZEN) is judged by ``acceptance_problems``.
+    """
+    problems, commit = [], manifest.get("source_sha")
+    for kind, name in _bound_files(manifest):
+        if kind != "gates" and (name is None or manifest.get(kind) != FIXTURE_DIR + name):
+            problems.append(f"the {kind} is {manifest.get(kind)!r}, not {FIXTURE_DIR}{name}")
+            continue
+        try:
+            digest, _ = committed_fixture(name, commit)
+        except ValueError as error:
+            problems.append(str(error))
+            continue
+        actual = gates_sha256 if kind == "gates" else manifest.get(f"{kind}_sha256")
+        if actual != digest:
+            problems.append(f"the {kind} is not {name} as committed at {commit}")
+    if evaluator.get("git_status"):
+        problems.append("the evaluator checkout has uncommitted changes")
     return problems
 
 
@@ -115,39 +156,19 @@ def _on_branch(commit, branch):
     return True
 
 
-def acceptance_problems(manifest, gates, *, gates_sha256, evaluator):
-    """Why a trustworthy run is not an acceptance run: each one makes the verdict DIAGNOSTIC."""
-    problems = []
-    commit, scene = manifest.get("source_sha"), manifest.get("scene")
-    expected = {"recipe": RECIPES.get(scene), "method": METHOD}
-    for kind, name in expected.items():
-        recorded = manifest.get(kind) or ""
-        if name is None or recorded != FIXTURE_DIR + name:
-            problems.append(f"the {kind} is {recorded!r}, not {FIXTURE_DIR}{name}")
-            continue
+def acceptance_problems(manifest, gates, *, evaluator):
+    """Why a bound run is not an acceptance run: each one makes the verdict DIAGNOSTIC."""
+    problems, commit = [], manifest.get("source_sha")
+    for _, name in _bound_files(manifest):
         try:
-            digest, committed = committed_fixture(name, commit)
+            _, committed = committed_fixture(name, commit)
         except ValueError as error:
             problems.append(str(error))
             continue
-        if manifest.get(f"{kind}_sha256") != digest:
-            problems.append(f"the {kind} is not {name} as committed at {commit}")
         if committed.get("status") != "FROZEN":
             problems.append(f"{name} at {commit} has status {committed.get('status')!r}, not FROZEN")
-    try:
-        digest, committed = committed_fixture(GATES, commit)
-        if gates_sha256 != digest:
-            problems.append(f"the gates are not {GATES} as committed at {commit}")
-        if committed.get("status") != "FROZEN":
-            problems.append(f"{GATES} at {commit} has status {committed.get('status')!r}, not FROZEN")
-    except ValueError as error:
-        problems.append(str(error))
-    if gates.get("status") != "FROZEN":
-        problems.append(f"the gates have status {gates.get('status')!r}, not FROZEN")
     if evaluator.get("head") != commit:
         problems.append(f"the evaluator checkout is at {evaluator.get('head')}, not the run's {commit}")
-    if evaluator.get("git_status"):
-        problems.append("the evaluator checkout has uncommitted changes")
     branch = gates.get("acceptance_branch")
     if not branch or not commit or not _on_branch(commit, branch):
         problems.append(f"the run's commit {commit} is not on the acceptance branch {branch!r}")
@@ -161,7 +182,7 @@ def acceptance_problems(manifest, gates, *, gates_sha256, evaluator):
 
 
 def control_problems(manifest, control, recipe, allowed):
-    """Why ``control`` is not this run's negative control: same commit, recipe, method and settings."""
+    """Why ``control`` is not this run's negative control (same commit, recipe, method and settings): refusals."""
     problems = []
     if control.get("git_status") is None or control.get("git_status"):
         problems.append("the control run had uncommitted changes or no recorded git status")
@@ -187,6 +208,17 @@ def control_problems(manifest, control, recipe, allowed):
 # ---------------------------------------------------------------------------
 
 
+def _recipe_window(manifest, recipe):
+    """(end time, largest step, per-step arrays the scene must record) of the run's scene and case."""
+    scene, case = manifest.get("scene"), manifest.get("case")
+    if scene == "E1":
+        return recipe["geometry"]["end_s"], recipe["geometry"]["dt_s"], ("positions", "grips", "loads", "contact_y")
+    if scene == "E2":
+        return recipe["end_s"], recipe["dt_s"], ("downhill_m", "clearance_m")
+    spec = recipe["cases"][case]
+    return spec["end_s"], recipe["dt_s"], ("spin_rate" if spec["kind"] == "spin" else "downhill_m", "clearance_m")
+
+
 def step_metrics(manifest, arrays, recipe):
     """Completeness of the published window and the step-status counts."""
     t, h, status = (arrays.get(k) for k in ("t", "h", "status"))
@@ -197,14 +229,15 @@ def step_metrics(manifest, arrays, recipe):
         out["window_complete"] = False
         out["window_problem"] = "no published steps"
         return out
-    end = manifest.get("planned_end_s")
-    dt_max = recipe["geometry"]["dt_s"] if "geometry" in recipe else recipe["dt_s"]
+    end, dt_max, required = _recipe_window(manifest, recipe)
     problems = []
+    if manifest.get("planned_end_s") != end:
+        problems.append(f"the run planned {manifest.get('planned_end_s')} s, not the recipe's {end} s")
     if abs(float(t[0])) > TIME_TOL:
         problems.append(f"the record starts at {t[0]} s, not 0")
     if np.any(np.diff(t) <= 0):
         problems.append("published times are not strictly increasing")
-    if end is None or abs(float(t[-1]) - end) > TIME_TOL:
+    if abs(float(t[-1]) - end) > TIME_TOL:
         problems.append(f"the record ends at {t[-1]} s, not at the planned {end} s")
     if len(h) != len(t) - 1 or len(status) != len(h):
         problems.append("step arrays do not match the published times")
@@ -212,14 +245,19 @@ def step_metrics(manifest, arrays, recipe):
         problems.append("the step sizes do not add up to the published times")
     elif float(np.max(h)) > dt_max + TIME_TOL:
         problems.append(f"a published step of {float(np.max(h))} s exceeds the recipe step {dt_max} s")
-    if len(status) == len(h):
-        if counts.get("CONVERGED") != int(np.sum(status == 0)) or counts.get("STOPPED_ACCEPTED") != int(
-            np.sum(status == 1)
-        ):
-            problems.append("the manifest counts disagree with the per-step status")
+    for name in required:
+        if name not in arrays or len(arrays[name]) != len(t):
+            problems.append(f"the record has no {name} sample for every published time")
+    if not np.isin(status, (0, 1)).all():
+        problems.append("a per-step status is neither CONVERGED (0) nor STOPPED_ACCEPTED (1)")
+    elif len(status) == len(h) and (
+        counts.get("CONVERGED") != int(np.sum(status == 0))
+        or counts.get("STOPPED_ACCEPTED") != int(np.sum(status == 1))
+    ):
+        problems.append("the manifest counts disagree with the per-step status")
     for row in manifest.get("rollbacks") or []:
-        if not row.get("reason") or not row.get("h"):
-            problems.append(f"a rollback record has no reason or step size: {row}")
+        if not row.get("reason") or not row.get("h") or not np.any(np.abs(t - row.get("t", np.nan)) <= TIME_TOL):
+            problems.append(f"a rollback record has no reason, no step size or no published start time: {row}")
             break
     out["window_complete"] = not problems and manifest.get("status") == "COMPLETE"
     out["window_problem"] = "; ".join(problems) or None
@@ -247,15 +285,17 @@ def _quadratic_acceleration(t, x):
     return float(2.0 * np.polyfit(t, x, 2)[0])
 
 
-def evaluate_e2(arrays, recipe, method):
-    """Per group: creep of the sticking groups, fitted acceleration of the sliding ones, penetration."""
+def evaluate_e2(arrays, recipe, method, case):
+    """Per group of the case (its column order): creep of sticking groups, fitted acceleration of sliding ones."""
     t, downhill, clearance = arrays["t"], arrays["downhill_m"], arrays["clearance_m"]
     theta = np.radians(recipe["incline"]["angle_deg"])
     g, v_s = recipe["gravity_m_per_s2"], method["friction_velocity_scale"]
     start, end = recipe["fit_window_s"]
     window = (t >= start - TIME_TOL) & (t <= end + TIME_TOL)
+    by_name = {g["name"]: g for g in recipe["groups"]}
     groups = {}
-    for column, group in enumerate(recipe["groups"]):
+    for column, name in enumerate(recipe["cases"][case]["groups"]):
+        group = by_name[name]
         mu, x = group["mu"], downhill[:, column].astype(np.float64)
         expect = "stick" if mu > np.tan(theta) else "slide"
         if group["expect"] != expect:
@@ -341,7 +381,7 @@ def evaluate(manifest, arrays, recipe, method):
     if scene == "E1":
         metrics["e1"] = evaluate_e1(arrays)
     elif scene == "E2":
-        metrics["e2"] = evaluate_e2(arrays, recipe, method)
+        metrics["e2"] = evaluate_e2(arrays, recipe, method, manifest["case"])
     elif scene == "E3":
         metrics["e3"] = evaluate_e3(arrays, recipe, method, manifest["case"])
     else:
@@ -363,22 +403,44 @@ def _lookup(metrics, path):
     return value
 
 
+def _pending(value):
+    return value == "PENDING" or (isinstance(value, list) and "PENDING" in value)
+
+
 def validate_gates(gates):
-    """Reject gates the verdict cannot judge: unknown keys or ops, and PENDING limits in a FROZEN file."""
+    """Reject gates the verdict cannot judge: unknown keys or ops, malformed limits, PENDING in a FROZEN file."""
+    unknown = set(gates) - {"version", "status", "approval", "acceptance", "acceptance_branch", "scenes"}
+    if unknown:
+        raise ValueError(f"Gates have top-level keys the verdict does not judge: {sorted(unknown)}")
     if gates.get("status") not in ("FROZEN", "PROPOSED"):
         raise ValueError(f"Gates status {gates.get('status')!r} is neither FROZEN nor PROPOSED")
     for scene, spec in gates["scenes"].items():
+        if set(spec) != {"cases"}:
+            raise ValueError(f"Gates {scene} have keys the verdict does not judge: {sorted(set(spec) - {'cases'})}")
         for case, case_spec in spec["cases"].items():
             unknown = set(case_spec) - {"checks", "negative_control"}
             if unknown:
                 raise ValueError(f"Gates {scene}/{case} have keys the verdict does not judge: {sorted(unknown)}")
             control = case_spec.get("negative_control")
-            if control is not None and set(control) - {"case", "allowed_recipe_differences", "checks"}:
-                raise ValueError(f"Gates {scene}/{case} negative_control has unknown keys")
+            if control is not None and set(control) != {"case", "allowed_recipe_differences", "checks"}:
+                raise ValueError(
+                    f"Gates {scene}/{case} negative_control needs exactly case, allowed_recipe_differences, checks"
+                )
             for check in case_spec.get("checks", []) + (control or {}).get("checks", []):
                 if set(check) - CHECK_KEYS or "metric" not in check or check.get("op") not in OPS:
                     raise ValueError(f"Gates {scene}/{case}: cannot judge check {check}")
-                if gates["status"] == "FROZEN" and "PENDING" in (check.get("limit"), check.get("offset")):
+                if ("scale_of" in check) != ("factor" in check) or ("scale_of" in check) == ("limit" in check):
+                    raise ValueError(
+                        f"Gates {scene}/{case}: {check['metric']} needs either a limit or scale_of with factor"
+                    )
+                limit = check.get("limit")
+                if (
+                    check["op"] == "within"
+                    and not _pending(limit)
+                    and not (isinstance(limit, list) and len(limit) == 2)
+                ):
+                    raise ValueError(f"Gates {scene}/{case}: {check['metric']} 'within' needs [low, high]")
+                if gates["status"] == "FROZEN" and (_pending(limit) or _pending(check.get("offset"))):
                     raise ValueError(f"FROZEN gates {scene}/{case}: {check['metric']} has a PENDING limit")
 
 
@@ -393,7 +455,7 @@ def judge(checks, metrics, prefix=""):
             limit = None if reference is None or offset == "PENDING" else check["factor"] * reference + offset
             if offset == "PENDING":
                 limit = "PENDING"
-        if limit == "PENDING":
+        if _pending(limit):
             result = "NOT_RUN"
         elif value is None or limit is None or isinstance(value, str):
             result = "FAIL"
@@ -412,8 +474,12 @@ def judge(checks, metrics, prefix=""):
     return results
 
 
-def gate_verdict(metrics, gates, scene, case, *, control=None, control_issues=(), configuration_issues=()):
-    """Judge one run (and its negative control, when the case has one) against the gates."""
+def gate_verdict(metrics, gates, scene, case, *, control=None, configuration_issues=()):
+    """Judge one run (and its negative control, when the case has one) against the gates.
+
+    ``control`` is the measurements of a control run whose provenance ``main`` has already bound
+    (``control_problems`` refuses the verdict otherwise); a case with a negative control fails without one.
+    """
     validate_gates(gates)
     spec = gates["scenes"].get(scene, {}).get("cases", {}).get(case)
     if spec is None:
@@ -431,14 +497,13 @@ def gate_verdict(metrics, gates, scene, case, *, control=None, control_issues=()
         if control is None:
             checks.append({"name": "negative_control", "value": None, "op": "==", "limit": "run", "result": "FAIL"})
         else:
-            provenance = list(control_issues)
             checks.append(
                 {
-                    "name": "negative_control.provenance",
-                    "value": provenance,
+                    "name": "control.steps.window_complete",
+                    "value": control["steps"]["window_complete"],
                     "op": "==",
-                    "limit": [],
-                    "result": "PASS" if not provenance else "FAIL",
+                    "limit": True,
+                    "result": "PASS" if control["steps"]["window_complete"] else "FAIL",
                 }
             )
             checks += judge(negative.get("checks", []), control, prefix="control.")
@@ -454,6 +519,13 @@ def gate_verdict(metrics, gates, scene, case, *, control=None, control_issues=()
     }
 
 
+def _refuse(run_dir, reasons):
+    verdict = {"verdict": "REFUSED", "reasons": reasons, "run": str(run_dir)}
+    (run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+    print(json.dumps(verdict, indent=2))
+    return 3
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run_dir", type=Path)
@@ -461,48 +533,53 @@ def main(argv=None):
     parser.add_argument("--control", type=Path, help="the negative-control run directory, when the case has one")
     args = parser.parse_args(argv)
     manifest, arrays = load_run(args.run_dir)
-    refusals = record_problems(manifest)
     gates = json.loads(args.gates.read_text())
+    gates_sha256 = _sha256(args.gates)
+    evaluator = {**evaluator_identity(), "criteria_sha256": _sha256(__file__)}
+    refusals = record_problems(manifest)
     try:
         validate_gates(gates)
     except ValueError as error:
         refusals.append(str(error))
     if refusals:
-        verdict = {"verdict": "REFUSED", "reasons": refusals, "run": str(args.run_dir)}
-        (args.run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
-        print(json.dumps(verdict, indent=2))
-        return 3
+        return _refuse(args.run_dir, refusals)
+    refusals = binding_problems(manifest, gates_sha256=gates_sha256, evaluator=evaluator)
     root = Path(manifest["source_root"])
     recipe = json.loads((root / manifest["recipe"]).read_text())
     method = json.loads((root / manifest["method"]).read_text())["scenes"][manifest["scene"]]
-    metrics = evaluate(manifest, arrays, recipe, method)
-    (args.run_dir / "criteria.json").write_text(json.dumps(metrics, indent=2, default=float) + "\n")
-    control, issues = None, ()
-    negative = gates["scenes"].get(manifest["scene"], {}).get("cases", {}).get(manifest["case"], {})
-    negative = negative.get("negative_control")
+    case_gates = gates["scenes"].get(manifest["scene"], {}).get("cases", {}).get(manifest["case"])
+    if case_gates is None:
+        refusals.append(f"the gates have no case {manifest['scene']}/{manifest['case']}")
+    negative = (case_gates or {}).get("negative_control")
+    control = None
     if args.control is not None:
         if negative is None:
-            raise ValueError(f"{manifest['scene']}/{manifest['case']} has no negative control; do not pass one")
-        control_manifest, control_arrays = load_run(args.control)
-        issues = record_problems(control_manifest) + control_problems(
-            manifest, control_manifest, recipe, negative["allowed_recipe_differences"]
-        )
-        if control_manifest.get("case") != negative["case"]:
-            issues.append(f"the control run is case {control_manifest.get('case')!r}, not {negative['case']!r}")
-        control = evaluate(control_manifest, control_arrays, recipe, method)
-    gates_sha256 = _sha256(args.gates)
-    evaluator = {**evaluator_identity(), "criteria_sha256": _sha256(__file__)}
+            refusals.append(f"{manifest['scene']}/{manifest['case']} has no negative control; none may be passed")
+        else:
+            control_manifest, control_arrays = load_run(args.control)
+            issues = record_problems(control_manifest) or control_problems(
+                manifest, control_manifest, recipe, negative["allowed_recipe_differences"]
+            )
+            if control_manifest.get("case") != negative["case"]:
+                issues.append(f"the control run is case {control_manifest.get('case')!r}, not {negative['case']!r}")
+            refusals += [f"control: {issue}" for issue in issues]
+            if not issues:
+                control = evaluate(control_manifest, control_arrays, recipe, method)
+    if refusals:
+        return _refuse(args.run_dir, refusals)
+    metrics = evaluate(manifest, arrays, recipe, method)
+    (args.run_dir / "criteria.json").write_text(json.dumps(metrics, indent=2, default=float) + "\n")
     verdict = gate_verdict(
         metrics,
         gates,
         manifest["scene"],
         manifest["case"],
         control=control,
-        control_issues=issues,
-        configuration_issues=acceptance_problems(manifest, gates, gates_sha256=gates_sha256, evaluator=evaluator),
+        configuration_issues=acceptance_problems(manifest, gates, evaluator=evaluator),
     )
     verdict.update(
         run={k: manifest.get(k) for k in ("source_sha", "recipe", "recipe_sha256", "method_sha256", "configuration")},
+        control=str(args.control) if args.control else None,
         gates_sha256=gates_sha256,
         evaluator=evaluator,
         evaluator_source=_git("rev-parse", "--show-toplevel").decode().strip(),
