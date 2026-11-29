@@ -196,13 +196,15 @@ def test_host_contact_failure_identity(test, device):
 
             def invalid(*args, identity=identity, evaluate=evaluate, run=run, **kwargs):
                 evaluate(*args, **kwargs)
-                run._contact.flags.assign([1, identity])
+                # [largest code, smallest key, reported codes as bits]: one nonfinite sample.
+                run._contact.flags.assign([1, identity, 1 << 1])
 
             with patch.object(run._contact, "evaluate", side_effect=invalid):
                 with test.assertRaises(_StepFailure) as failure:
                     run._evaluate(run._accepted, 0.001)
             test.assertEqual(failure.exception.status, run.Status.NONFINITE)
-            test.assertIn(f"[1, {identity}]", str(failure.exception))
+            test.assertIn(f"[1, {identity}, 2]", str(failure.exception))
+            test.assertEqual(failure.exception.values, (1, identity, 2))
 
 
 class TestPrecisionSafety(unittest.TestCase):

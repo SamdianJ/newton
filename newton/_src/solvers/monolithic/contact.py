@@ -92,8 +92,10 @@ def _response(dtype, count, device):
 
 @wp.func
 def _failure(flags: wp.array[int], key: int, status: int):
+    """Report a failed sample: the largest code, the smallest key and, as bit ``status``, every code reported."""
     wp.atomic_max(flags, 0, status)
     wp.atomic_min(flags, 1, key)
+    wp.atomic_or(flags, 2, 1 << status)
 
 
 @wp.func
@@ -116,6 +118,7 @@ def _penalty64(gap: Any, stiffness: Any, smoothing: Any):
 def _reset_flags(flags: wp.array[int]):
     flags[0] = 0
     flags[1] = 2147483647
+    flags[2] = 0
 
 
 @wp.kernel
