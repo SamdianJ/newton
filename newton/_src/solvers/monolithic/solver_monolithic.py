@@ -42,6 +42,7 @@ from .linear_types import (
     MonolithicLinearStatus,
 )
 from .material_inputs import _MaterialInputs
+from .mimic import ScalarMimic, scalar_relations
 from .problem import _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
@@ -261,6 +262,7 @@ class SolverMonolithic(SolverBase):
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
         cloth_inputs, cable_inputs = tuple(cloth_inputs), tuple(cable_inputs)
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
+        relations = scalar_relations(model)
         self._actors = ActorTable.from_model(model, materials=self._materials)
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
@@ -270,6 +272,9 @@ class SolverMonolithic(SolverBase):
         self._precision = options.precision
         self._dtype = wp.float64 if self._precision == self.Precision.FP64 else wp.float32
         self._numpy_dtype = np.float64 if self._precision == self.Precision.FP64 else np.float32
+        self._mimic = (
+            ScalarMimic(model, self._actors, self._articulation_actor, relations, self._dtype) if relations else None
+        )
         self._rigid = RigidObjective(model, self._actors, dtype=self._dtype)
         if smooth_sdf is not None:
             smooth_sdf = smooth_sdf.for_precision(self._dtype)
@@ -361,6 +366,10 @@ class SolverMonolithic(SolverBase):
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)
             global_columns.append(block.triplet_columns)
+        if self._mimic is not None:
+            self._mimic.padding = sum(map(len, global_rows))
+            global_rows.append(self._mimic.rows_host)
+            global_columns.append(self._mimic.rows_host)
         global_rows = np.concatenate(global_rows).astype(np.int32)
         global_columns = np.concatenate(global_columns).astype(np.int32)
 
@@ -476,6 +485,8 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["cable_contact"] = self._cable_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
+        if self._mimic is not None:
+            self._coupled_config["mimic"] = self._mimic.identity
         self._kinematics = self._make_kinematics(
             model,
             extra_config={
@@ -487,12 +498,13 @@ class SolverMonolithic(SolverBase):
         )
         SolverBase.__init__(self, model)
         self._floating = FloatingRoots(self._kinematics, model, implicit_pd=self._joint_terms.implicit_pd)
-        self._self_collision.bind(self._articulation_actors)
+        self._self_collision.bind(self._articulation_actors, mimic=self._mimic)
         self._self_collision.check()
         self._states = self._make_states()
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
-        self._input_status = wp.zeros(4, dtype=int, device=device)
+        self._has_link_torque = False
+        self._input_status = wp.zeros(5, dtype=int, device=device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
             regularization_values=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0),
@@ -715,7 +727,9 @@ class SolverMonolithic(SolverBase):
             fields.update(self._contact.actor_samples.fields)
         fields.update(self._coupled_config)
         fields.update(self._sdf_fields)
-        return _TreeKinematics(model, actors=self._articulation_actors, extra_config=fields, dtype=self._dtype)
+        return _TreeKinematics(
+            model, actors=self._articulation_actors, extra_config=fields, dtype=self._dtype, mimic=self._mimic
+        )
 
     def _make_states(self):
         return CoupledState(
@@ -726,6 +740,7 @@ class SolverMonolithic(SolverBase):
             cloth_contact=self._cloth_contact is not None,
             cable_contact=self._cable_contact is not None,
             floating=self._floating,
+            mimic=self._mimic,
         )
 
     def get_cloth_contact_diagnostics(self, state):
@@ -822,9 +837,28 @@ class SolverMonolithic(SolverBase):
         backup = self._states.copy(state)
         try:
             self._states.load_checkpoint(state, path)
+            if self._mimic is not None:
+                self._mimic.check_state(state)
         except Exception:
             state.assign(backup)
             raise
+
+    def get_mimic_forces(self, state):
+        """Return the published generalized reaction on each active follower [N or N·m].
+
+        Entries follow raw equality order, then unprojected Newton mimic order.
+        The source descriptions distinguish rows with identical labels.
+        Generation and validity follow contact force publication.
+        """
+        history = self._states.validate(state)
+        return {
+            "sources": () if self._mimic is None else self._mimic.names,
+            "force": np.empty(0, dtype=self._numpy_dtype)
+            if self._mimic is None
+            else _diagnostic_snapshot(history.mimic_force),
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
 
     def get_contact_forces(self, state):
         """Return an independent, read-only snapshot of this state's final contact forces."""
@@ -918,6 +952,7 @@ class SolverMonolithic(SolverBase):
                 control.joint_target_q,
                 control.joint_target_qd,
                 obj.force,
+                obj.torque,
                 obj.joint_force,
                 self._input_status,
             ],
@@ -930,7 +965,8 @@ class SolverMonolithic(SolverBase):
         self._joint_terms.snapshot_targets(control)
         self._floating.snapshot(control, obj)
         if input_status[3]:
-            raise ValueError("Articulation requires finite forces and zero spatial torque")
+            raise ValueError("Articulation requires finite spatial wrenches and gravity")
+        self._has_link_torque = bool(input_status[4])
         self._rigid.prepare(state_in, control, dt)
         if self._original is None:
             self._original = self._states.copy(state_in)
@@ -976,7 +1012,7 @@ class SolverMonolithic(SolverBase):
                 ):
                     wp.copy(target, source)
             else:
-                wp.copy(self._accepted.joint_q, obj.qn)
+                wp.copy(self._accepted.joint_q, self._original.joint_q)
                 self._accepted.joint_qd.zero_()
                 self._joint_step(self._accepted).zero_()
         failure = None
@@ -1150,6 +1186,7 @@ class SolverMonolithic(SolverBase):
     def _conservative_energy(self):
         return (
             self._contact.conservative_energy
+            and not self._has_link_torque
             and not self._rigid.has_torque
             and not self._floating.has_torque
             and (self._cloth_contact is None or self._cloth_contact.mu == 0.0)
@@ -1255,6 +1292,8 @@ class SolverMonolithic(SolverBase):
         )
         assembly = linear.begin_assembly(self._generation)
         self._problem.assemble(assembly, self._dt)
+        if self._mimic is not None:
+            self._mimic.restrict_matrix(assembly.global_scalar_triplets)
         self._require_linear(linear.finalize_assembly(generation=self._generation).status)
         wp.launch(
             kernels.dynamic_diagonal,
@@ -1279,6 +1318,8 @@ class SolverMonolithic(SolverBase):
             ],
             device=self.model.device,
         )
+        if self._mimic is not None:
+            self._mimic.scale_diagonal(self._diagonal)
         epsilon_d = self._config.epsilon_d
         if self._coordinate_rows:
             status = linear.build_mixed_scaling(
@@ -1364,6 +1405,9 @@ class SolverMonolithic(SolverBase):
             arrays.append(torque)
         for array in arrays:
             array.zero_()
+        if self._mimic is not None:
+            self._mimic.publish(history.mimic_force)
+            arrays.append(history.mimic_force)
         self._problem.publish(state)
         if self._cloths or self._cables:
             self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)

@@ -260,6 +260,29 @@ Rigid ``body_f`` and FREE ``control.joint_f`` each contribute a world COM wrench
 Nonzero rigid torque is accepted through the residual-norm predicate; its
 energy acceptance is reported as heuristic.
 
+Articulated links also accept a world-frame wrench about the link's COM in
+``state.body_f``. A force applied at an offset contributes the moment
+``(point - COM) × force``. A nonzero link moment uses the same heuristic
+energy acceptance and physical residual checks as a rigid-body moment.
+
+Monolithic enforces enabled same-tree scalar mimic relations on prismatic and
+revolute joints. For ``follower = offset + ratio * leader``, the initial
+positions and velocities must satisfy the relation. Drives, limits, friction,
+armature and contact on either joint act through the transmission. Chained,
+negative and zero ratios are supported. The public coordinates retain Model
+order. ``get_mimic_forces(state)`` returns each enabled follower's signed reaction
+in N or N·m, the corresponding source descriptions, generation and validity.
+Reset clears these reactions and checkpoints restore them.
+
+An affine two-joint MJCF equality uses the same hard coupling, including with
+a projected Newton mimic. MuJoCo compliance parameters do not enter this hard
+constraint. Active CONNECT, WELD, polynomial or single-joint equalities,
+cross-tree mimic and loop closures produce a construction error.
+
+With scalar implicit drives enabled, POSITION damps the actual velocity toward
+zero, VELOCITY tracks the velocity target, and POSITION_VELOCITY combines both
+terms before effort saturation. EFFORT uses the explicit generalized load.
+
 Smooth SDF construction still produces common offline FP64 coefficients.
 The FP32 solver derives a separately identified coefficient copy and retains
 construction-time validation of the reference source. Both fields must remain

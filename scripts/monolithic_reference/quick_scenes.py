@@ -80,7 +80,13 @@ class FrankaWindow(_Window):
         from newton.examples.softbody.monolithic_franka import DT, FrankaGrasp, targets  # noqa: PLC0415
 
         self.factory = FrozenRobotFactory("franka-cube", dataflow="spatial", precision=precision)
-        case = FrankaGrasp(INPUTS / "franka/sdf-cache", device=device, precision=precision, solver_factory=self.factory)
+        case = FrankaGrasp(
+            INPUTS / "franka/sdf-cache",
+            frozen_independent_fingers=True,
+            device=device,
+            precision=precision,
+            solver_factory=self.factory,
+        )
         self.solver, self.state, self.control, self.dt = case.solver, case.state, case.control, DT
         self.weight, _ = object_weight_and_edge(case.model, case.model.particle_q.numpy())
 

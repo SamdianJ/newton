@@ -250,8 +250,8 @@ def test_invalid_inputs(test, device):
             assert_snapshot(state, original)
             assert_snapshot(out, output)
         setattr(control, name, old)
-    state.body_f.assign([[0, 0, 0, 1, 0, 0]])
-    with test.assertRaisesRegex(ValueError, "torque"):
+    state.body_f.assign([[0, 0, 0, float("inf"), 0, 0]])
+    with test.assertRaisesRegex(ValueError, "finite|Nonfinite"):
         solver.step(state, out, control, dt=0.001)
     state.body_f.zero_()
     for dt in (0, -1, float("nan"), float("inf")):
