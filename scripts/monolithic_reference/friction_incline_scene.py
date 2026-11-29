@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""P9f E2 scene: groups resting on one static incline, each on its own lateral lane.
+
+The incline is a static box whose top face has the normal ``n = (sin t, 0, cos t)``,
+so ``d = (cos t, 0, -sin t)`` points downhill. Group kinds:
+
+- ``rigid-static``: a FREE box on the incline;
+- ``R-R``: a FREE box on a FREE plate that rests on the incline;
+- ``A-static``: a floating-base tree (box base, FIXED child box) on the incline;
+- ``tet-shape``: a soft tet block on the incline.
+
+``mode="global"`` gives every contact pair the recipe's ``global_mu`` (the
+trunk behaviour; used as an X2 bitwise scene). ``mode="material"`` needs the
+per-pair friction coefficients of P9f PR2 and is not available yet.
+"""
+
+import numpy as np
+import warp as wp
+
+import newton
+
+SLIDE_START_M = -0.35  # downhill coordinate of every group's start, near the uphill end
+LANE_PITCH_M = 0.08
+
+
+def _frames(angle_deg):
+    theta = np.radians(angle_deg)
+    normal = np.array([np.sin(theta), 0.0, np.cos(theta)])
+    downhill = np.array([np.cos(theta), 0.0, -np.sin(theta)])
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(theta))
+    return normal, downhill, rotation
+
+
+def _box_inertia(mass, h):
+    h = np.asarray(h, dtype=float) * 2
+    return wp.diag(wp.vec3(*(mass * (h[[1, 0, 0]] ** 2 + h[[2, 2, 1]] ** 2) / 12)))
+
+
+class FrictionInclineScene:
+    """Build the E2 model and solver from the recipe and the E2 method section."""
+
+    def __init__(self, recipe, method, *, mode, device, precision="fp32", use_cuda_graph=False):
+        from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+        if mode not in ("global", "material"):
+            raise ValueError(f"E2 mode must be 'global' or 'material', got {mode!r}")
+        if mode == "material":
+            raise NotImplementedError("E2 material mode needs the per-pair friction coefficients of P9f PR2")
+        self.recipe, self.dt = recipe, float(recipe["dt_s"])
+        self.normal, self.downhill, rotation = _frames(recipe["incline"]["angle_deg"])
+        incline = np.asarray(recipe["incline"]["half_extents_m"], dtype=float)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -recipe["gravity_m_per_s2"]))
+        cfg = builder.ShapeConfig(density=0.0, margin=0.0)
+        builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0), rotation), hx=incline[0], hy=incline[1], hz=incline[2], cfg=cfg
+        )
+        surface = self.normal * incline[2]
+        self.tracked = []  # per group: ("body", index) or ("particles", indices)
+        lanes = (np.arange(len(recipe["groups"])) - (len(recipe["groups"]) - 1) / 2) * LANE_PITCH_M
+        for group, lane in zip(recipe["groups"], lanes, strict=True):
+            base = surface + self.downhill * SLIDE_START_M + np.array([0.0, lane, 0.0])
+            kind, h = group["kind"], group["half_extent_m"]
+            if kind == "rigid-static":
+                body = self._free_box(builder, base + self.normal * h, rotation, group["mass_kg"], (h, h, h), cfg)
+                self.tracked.append(("body", body))
+            elif kind == "R-R":
+                plate = group["plate"]
+                ph = np.asarray(plate["half_extents_m"], dtype=float)
+                center = base + self.downhill * (ph[0] - h) + self.normal * ph[2]
+                self._free_box(builder, center, rotation, plate["mass_kg"], ph, cfg)
+                body = self._free_box(
+                    builder, base + self.normal * (2 * ph[2] + h), rotation, group["mass_kg"], (h,) * 3, cfg
+                )
+                self.tracked.append(("body", body))
+            elif kind == "A-static":
+                child = group["child"]
+                center = base + self.normal * h
+                body = builder.add_link(
+                    xform=wp.transform(wp.vec3(*center), rotation),
+                    mass=group["mass_kg"],
+                    inertia=_box_inertia(group["mass_kg"], (h, h, h)),
+                    label=f"{group['name']}_base",
+                )
+                builder.add_shape_box(body, hx=h, hy=h, hz=h, cfg=cfg)
+                ch = child["half_extent_m"]
+                top = builder.add_link(
+                    xform=wp.transform(wp.vec3(*(center + self.normal * (h + ch))), rotation),
+                    mass=child["mass_kg"],
+                    inertia=_box_inertia(child["mass_kg"], (ch, ch, ch)),
+                    label=f"{group['name']}_child",
+                )
+                builder.add_shape_box(top, hx=ch, hy=ch, hz=ch, cfg=cfg)
+                joints = [
+                    builder.add_joint_free(body),
+                    builder.add_joint_fixed(
+                        body, top, parent_xform=wp.transform(wp.vec3(0.0, 0.0, h + ch), wp.quat_identity())
+                    ),
+                ]
+                builder.add_articulation(joints)
+                self.tracked.append(("body", body))
+            elif kind == "tet-shape":
+                cells, cell = group["cells"], 2 * h / group["cells"][0]
+                young, poisson = group["young_Pa"], group["poisson"]
+                corner = base - (np.array(wp.quat_rotate(rotation, wp.vec3(h, h, 0.0))))
+                first = len(builder.particle_q)
+                builder.add_soft_grid(
+                    pos=wp.vec3(*corner),
+                    rot=rotation,
+                    vel=wp.vec3(0.0),
+                    dim_x=cells[0],
+                    dim_y=cells[1],
+                    dim_z=cells[2],
+                    cell_x=cell,
+                    cell_y=cell,
+                    cell_z=cell,
+                    density=group["density_kg_per_m3"],
+                    k_mu=young / (2 * (1 + poisson)),
+                    k_lambda=young * poisson / ((1 + poisson) * (1 - 2 * poisson)),
+                    k_damp=0.0,
+                    add_surface_mesh_edges=False,
+                    particle_radius=0.0,
+                )
+                self.tracked.append(("particles", np.arange(first, len(builder.particle_q))))
+            else:
+                raise ValueError(f"E2 group {group['name']}: unknown kind {kind!r}")
+        self.model = builder.finalize(device=device)
+        self.solver = SolverMonolithic(
+            self.model,
+            friction_coefficient=recipe["global_mu"],
+            friction_velocity_scale=method["friction_velocity_scale"],
+            contact_stiffness=recipe["contact_stiffness"],
+            mass_mode="lumped",
+            pcg_mode="production",
+            use_cuda_graph=use_cuda_graph,
+            precision=precision,
+            publish_policy=method["publish_policy"],
+            **(
+                {}
+                if method.get("newton_max_iterations") is None
+                else {"newton_max_iterations": method["newton_max_iterations"]}
+            ),
+        )
+        self.state = self.solver.create_state(dt=self.dt)
+        self.control = self.solver.create_control()
+        self.steps = 0
+        self.origin = self.positions()
+
+    @staticmethod
+    def _free_box(builder, center, rotation, mass, h, cfg):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(*center), rotation), mass=mass, inertia=_box_inertia(mass, h)
+        )
+        builder.add_shape_box(body, hx=h[0], hy=h[1], hz=h[2], cfg=cfg)
+        builder.add_articulation([builder.add_joint_free(body)])
+        return body
+
+    def positions(self):
+        """Per group: its tracked body origin or the mean of its particles, in world."""
+        body_q = self.state.body_q.numpy()
+        particles = self.state.particle_q.numpy() if self.model.particle_count else None
+        out = []
+        for kind, index in self.tracked:
+            out.append(
+                body_q[index, :3].astype(float) if kind == "body" else particles[index].astype(float).mean(axis=0)
+            )
+        return np.asarray(out)
+
+    def downhill_m(self):
+        return (self.positions() - self.origin) @ self.downhill
+
+    def step(self):
+        self.solver.step(self.state, self.state, self.control, dt=self.dt)
+        self.steps += 1

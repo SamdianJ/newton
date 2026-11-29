@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "status": "PROPOSED",
+  "approval": "PROPOSED at P9f PR0 (2026-11-30); not frozen. E1 keeps the fork harness settings (user decision U2, 2026-11-30): cable friction velocity scale 0.0005 m/s, Newton limit 16, external mass-proportional drag 4 1/s, rollback retried at half the step down to 1/16 of the recipe step. E3 angular_friction_velocity_scale waits for decision U5 (design recommendation 0.1 rad/s).",
+  "scenes": {
+    "E1": {
+      "cable_contact": {
+        "self": true,
+        "inter": false,
+        "normal_stiffness": 300000.0,
+        "candidate_capacity": 2048,
+        "support_capacity": 24576,
+        "friction_velocity_scale": 0.0005
+      },
+      "shape_contact_stiffness": 600000000.0,
+      "shape_friction_velocity_scale": 0.01,
+      "alignment_policy": "frozen",
+      "box_smoothing": 0.00015,
+      "alignment_smoothing": 0.05,
+      "mass_mode": "lumped",
+      "newton_max_iterations": 16,
+      "publish_policy": "last_accepted",
+      "drag_per_s": 4.0,
+      "dt_policy": {
+        "rollback_reasons": ["regularization_exhausted", "line_search_exhausted", "nonlinear_max_iterations"],
+        "rollback_factor": 0.5,
+        "min_dt_fraction": 0.0625,
+        "growth_factor": 1.3
+      }
+    },
+    "E2": {
+      "friction_velocity_scale": 0.001,
+      "publish_policy": "last_accepted",
+      "newton_max_iterations": null,
+      "dt_policy": {"rollback_reasons": [], "rollback_factor": 0.5, "min_dt_fraction": 1.0, "growth_factor": 1.0}
+    },
+    "E3": {
+      "friction_velocity_scale": 0.001,
+      "angular_friction_velocity_scale": null,
+      "publish_policy": "last_accepted",
+      "newton_max_iterations": null,
+      "dt_policy": {"rollback_reasons": [], "rollback_factor": 0.5, "min_dt_fraction": 1.0, "growth_factor": 1.0}
+    }
+  }
+}
