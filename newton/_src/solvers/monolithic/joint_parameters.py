@@ -26,8 +26,12 @@ def _validate_joint_coordinate_layout(model: Model, actor=None) -> np.ndarray:
     joints = np.arange(model.joint_count) if actor is None else np.asarray(actor.joint_indices, dtype=np.int32)
     roots = set() if actor is None else set(_floating_roots(model, joints).tolist())
     scalar = [j for j in joints if j not in roots]
-    if not np.isin(types[scalar], [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL]).all():
-        raise ValueError("Monolithic supports FIXED, REVOLUTE, PRISMATIC, BALL and a FREE world root in an actor view")
+    if not np.isin(
+        types[scalar], [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.D6]
+    ).all():
+        raise ValueError(
+            "Monolithic supports FIXED, REVOLUTE, PRISMATIC, BALL, D6 and a FREE world root in an actor view"
+        )
     coordinates = []
     for j in joints:
         if j in roots:
@@ -35,7 +39,7 @@ def _validate_joint_coordinate_layout(model: Model, actor=None) -> np.ndarray:
         elif types[j] == JointType.BALL:
             coordinates.extend((-1,) * 3)
         elif types[j] != JointType.FIXED:
-            coordinates.append(starts[j])
+            coordinates.extend(range(starts[j], starts[j + 1]))
     return np.asarray(coordinates, dtype=np.int32)
 
 

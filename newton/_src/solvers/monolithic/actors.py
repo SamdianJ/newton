@@ -130,11 +130,12 @@ def _tree_joint_mask(model):
 
 
 def _joint_motion_types(types, dimensions):
-    """Map one-axis D6 joints to their scalar motion in the parent anchor frame."""
+    """Use fixed and scalar motion kernels for D6 joints with zero or one axis."""
     d6 = types == JointType.D6
     if not d6.any():
         return types
     motion = types.copy()
+    motion[d6 & (dimensions == (0, 0)).all(axis=1)] = JointType.FIXED
     motion[d6 & (dimensions == (1, 0)).all(axis=1)] = JointType.PRISMATIC
     motion[d6 & (dimensions == (0, 1)).all(axis=1)] = JointType.REVOLUTE
     return motion
@@ -145,7 +146,7 @@ def _joint_layout(model):
     types = model.joint_type.numpy()
     if types.shape != (model.joint_count,):
         raise ValueError("Invalid joint_type")
-    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.FREE]
+    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.FREE, JointType.D6]
     owned = _tree_joint_mask(model)
     active_extra = np.flatnonzero(~owned & model.joint_enabled.numpy())
     if active_extra.size:
@@ -158,18 +159,22 @@ def _joint_layout(model):
     if model.joint_count and actual_dimensions.shape != (model.joint_count, 2):
         raise ValueError("Invalid joint_dof_dim")
     types = _joint_motion_types(types, actual_dimensions)
+    d6 = types == JointType.D6
+    counts = actual_dimensions.reshape(-1, 2)
+    invalid = d6 & ((counts < 0).any(axis=1) | (counts > 3).any(axis=1))
+    if np.any(owned & invalid):
+        joint = int(np.flatnonzero(owned & invalid)[0])
+        linear, angular = counts[joint]
+        raise ValueError(
+            f"Joint {_joint_name(model, joint)} is D6 with {linear} linear and {angular} angular axes; "
+            "expected up to three of each"
+        )
     unsupported = np.flatnonzero(owned & ~np.isin(types, supported))
     if unsupported.size:
         joint = int(unsupported[0])
-        if types[joint] == JointType.D6:
-            linear, angular = actual_dimensions[joint]
-            raise ValueError(
-                f"Joint {_joint_name(model, joint)} is D6 with {linear} linear and {angular} angular axes; "
-                "Monolithic requires exactly one linear or angular axis for D6"
-            )
         raise ValueError(
             f"Joint {_joint_name(model, joint)} is {JointType(int(types[joint])).name}; Monolithic supports only "
-            "FIXED, REVOLUTE, PRISMATIC, BALL and single-axis D6 joints, and FREE as a single rigid body "
+            "FIXED, REVOLUTE, PRISMATIC, BALL and D6 joints, and FREE as a single rigid body "
             "or the world root of a tree"
         )
     free, moving = types == JointType.FREE, types != JointType.FIXED
@@ -177,6 +182,7 @@ def _joint_layout(model):
     speeds = np.where(free, 6, moving.astype(int))
     ball = types == JointType.BALL
     widths[ball], speeds[ball] = 4, 3
+    widths[d6] = speeds[d6] = counts[d6].sum(axis=1)
     # A disabled extra edge retains the public Model slots allocated by its type.
     for j in np.flatnonzero(~owned):
         speeds[j], widths[j] = JointType(int(types[j])).dof_count(int(sum(actual_dimensions[j])))
@@ -194,6 +200,7 @@ def _joint_layout(model):
     dimensions = np.stack(
         (np.where(free, 3, types == JointType.PRISMATIC), np.where(free | ball, 3, types == JointType.REVOLUTE)), axis=1
     )
+    dimensions[d6] = counts[d6]
     if not np.array_equal(actual_dimensions[owned], dimensions[owned]) and not (
         model.joint_count == 0 and actual_dimensions.size == 0
     ):
