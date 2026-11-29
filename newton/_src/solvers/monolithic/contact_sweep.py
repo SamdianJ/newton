@@ -49,7 +49,7 @@ def _ancestor_displacement(
     types: wp.array[int],
     starts: wp.array[int],
     angular_start: wp.array[int],
-    ball_w: wp.array[int],
+    rotation_w: wp.array[int],
     parent_length: wp.array[wp.float64],
     child_length: wp.array[wp.float64],
     axis_length: wp.array[wp.float64],
@@ -89,12 +89,13 @@ def _ancestor_displacement(
         if not wp.isfinite(a + b + axis) or a < wp.float64(0.0) or b < wp.float64(0.0) or axis < wp.float64(0.0):
             valid = False
             break
+        body_tail = tail
         radius = _sum_upper(tail, b)
         # <=512 primitive rounding/trig allowances per FK joint, with a
         # factor-two propagation allowance through quaternion normalization.
         operations = _sum_upper(_product_upper(wp.float64(2.0), operations), wp.float64(512.0))
         kind = types[joint]
-        if kind == JointType.FREE:
+        if kind == JointType.FREE and parents[joint] < 0:
             # Floating root: points move by the COM step plus a rotation about the COM, whose
             # chord is <= min(theta, 2) * rho with rho bounding the points about the root COM.
             f = joint_floating[joint]
@@ -160,10 +161,11 @@ def _ancestor_displacement(
                 else:
                     distance = _sum_upper(distance, _product_upper(delta, axis))
                     tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
-        elif kind == JointType.BALL:
-            # Bound every point on the quaternion short arc about the parent anchor.
-            q_start = wp.quatd(ball.packed_rotation(q0, starts[joint], ball_w[joint]))
-            q_end = wp.quatd(ball.packed_rotation(q1, starts[joint], ball_w[joint]))
+        elif kind == JointType.BALL or kind == JointType.FREE:
+            s = starts[joint]
+            angular = angular_start[joint]
+            q_start = wp.quatd(ball.packed_rotation(q0, angular, rotation_w[joint]))
+            q_end = wp.quatd(ball.packed_rotation(q1, angular, rotation_w[joint]))
             if (
                 not wp.isfinite(q_start)
                 or not wp.isfinite(q_end)
@@ -174,6 +176,20 @@ def _ancestor_displacement(
                 break
             relative = q_end * wp.quat_inverse(q_start)
             theta = _sum_upper(wp.length(ball.log_rotation(relative)), wp.float64(64.0) * unit_roundoff)
+            if kind == JointType.FREE:
+                # The relative COM follows a segment and the child rotates about it.
+                # Bound |du| by |dt| + chord * |X_c^-1 com| using outward-rounded lengths.
+                lever = _sum_upper(b, com_length[joint])
+                rho = _sum_upper(com_length[joint], body_tail)
+                radius = _sum_upper(lever, rho)
+                tail = _sum_upper(a, radius)
+                for k in range(3):
+                    t0, t1 = wp.float64(q0[s + k]), wp.float64(q1[s + k])
+                    if not wp.isfinite(t0) or not wp.isfinite(t1):
+                        valid = False
+                        break
+                    distance = _sum_upper(distance, _next_upper(wp.abs(t1 - t0)))
+                    tail = _sum_upper(tail, wp.max(wp.abs(t0), wp.abs(t1)))
             distance = _sum_upper(distance, _product_upper(wp.min(theta, wp.float64(2.0)), radius))
             angle = _sum_upper(angle, wp.float64(3.141592653589794))
         elif kind != JointType.FIXED:
@@ -268,7 +284,8 @@ class _ArticulationSweep:
         joint_floating[root_joints] = np.arange(len(root_joints))
         com_length = np.zeros(kinematics.joints)
         children = kinematics.children.numpy()
-        com_length[root_joints] = _length_upper(kinematics.local_com.numpy()[children[root_joints]])
+        free = types == JointType.FREE
+        com_length[free] = _length_upper(kinematics.local_com.numpy()[children[free]])
         self.joint_floating = wp.array(joint_floating, dtype=int, device=self.device)
         self.com_length = wp.array(com_length, dtype=wp.float64, device=self.device)
         self.radii = wp.array(value.astype(np.float64), dtype=wp.float64, device=self.device)
@@ -291,7 +308,7 @@ class _ArticulationSweep:
             )
         }
         self._borrowed = {
-            name: getattr(kinematics, name) for name in ("parents", "types", "starts", "angular_start", "ball_w")
+            name: getattr(kinematics, name) for name in ("parents", "types", "starts", "angular_start", "rotation_w")
         }
         self.payload_bytes = 28 * kinematics.bodies + 36 * kinematics.joints + 4
 
@@ -339,7 +356,7 @@ class _ArticulationSweep:
                 k.types,
                 k.starts,
                 k.angular_start,
-                k.ball_w,
+                k.rotation_w,
                 self.parent_length,
                 self.child_length,
                 self.axis_length,

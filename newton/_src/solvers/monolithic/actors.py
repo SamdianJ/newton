@@ -174,8 +174,7 @@ def _joint_layout(model):
         joint = int(unsupported[0])
         raise ValueError(
             f"Joint {_joint_name(model, joint)} is {JointType(int(types[joint])).name}; Monolithic supports only "
-            "FIXED, REVOLUTE, PRISMATIC, BALL and D6 joints, and FREE as a single rigid body "
-            "or the world root of a tree"
+            "FIXED, REVOLUTE, PRISMATIC, BALL, D6 and FREE joints"
         )
     free, moving = types == JointType.FREE, types != JointType.FIXED
     widths = np.where(free, 7, moving.astype(int))
@@ -328,12 +327,6 @@ class ActorTable:
             if roots != 1:
                 raise ValueError("Each actor requires one world root")
             free = types[list(joints)] == JointType.FREE
-            if free[1:].any():
-                joint = joints[1 + int(np.flatnonzero(free[1:])[0])]
-                raise ValueError(
-                    f"FREE joint {_joint_name(model, joint)} is not the world root of its tree; only a tree's "
-                    "first joint, with world parent, may be FREE (one floating base per tree)"
-                )
             # A FREE single body is a rigid actor; a FREE root with descendants is a floating-base tree.
             kind = "rigid" if free[0] and len(joints) == 1 else "articulation"
             if kind == "rigid":

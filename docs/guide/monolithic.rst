@@ -320,6 +320,21 @@ work estimate is heuristic, as for world link torques. BALL supports passive
 motion with zero drive gains, armature,
 damping and friction, and unbounded angular motion.
 
+An internal FREE joint stores the child anchor's translation and xyzw unit quaternion
+relative to the parent anchor. Its six velocities are the relative linear velocity
+at the child center of mass and the relative angular velocity, both expressed in
+the moving parent anchor frame. A relative rotation about the center of mass can
+therefore change the stored anchor translation. At the end of a step, the solver
+recovers the public relative velocity from the child body's world twist and the
+velocity its parent imparts at that same point. Internal FREE joints are passive
+and support unbounded motion with zero target gains, armature, damping and friction.
+
+The six ``control.joint_f`` entries of an internal FREE joint apply a world-space
+force and torque at the child center of mass. The solver projects this load through
+the child Jacobian, including the movable ancestors. Contact feedback reports the
+generalized force conjugate to each joint velocity, in parent-anchor axes for an
+internal FREE joint.
+
 Monolithic enforces enabled same-tree scalar mimic relations on single-axis D6,
 prismatic and revolute joints. For ``follower = offset + ratio * leader``, the
 initial positions and velocities must satisfy the relation. Drives, limits, friction,
@@ -371,9 +386,7 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 ``step`` raises), and ``joint_target_qd`` the target COM linear and angular
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
-heuristic. Unsupported, with an error that names the joint: FREE joints below
-the root or several per tree, kinematic floating roots, DISTANCE
-joints. Root armature, damping,
+heuristic. Kinematic floating roots and DISTANCE joints raise a construction error. Root armature, damping,
 friction and limits must be zero and fail construction otherwise. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.
