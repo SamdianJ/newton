@@ -64,11 +64,11 @@ def keyframes(recipe, steps):
 
 def render(directory, *, fps=25, output=None, dpi=100, elevation=ELEVATION, azimuth=AZIMUTH):
     """Render the record in ``directory``; returns the output directory."""
-    import matplotlib  # noqa: PLC0415
+    import matplotlib
 
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt  # noqa: PLC0415
-    from matplotlib.animation import PillowWriter  # noqa: PLC0415
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import PillowWriter
     from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection  # noqa: PLC0415
 
     run = load_run(directory)
@@ -148,7 +148,12 @@ def render(directory, *, fps=25, output=None, dpi=100, elevation=ELEVATION, azim
                 "source_sha": run.manifest.get("source_sha"),
                 "scene": scene,
                 "precision": precision,
-                "view": {"elevation_deg": elevation, "azimuth_deg": azimuth, "centre_m": centre.tolist(), "half_m": half},
+                "view": {
+                    "elevation_deg": elevation,
+                    "azimuth_deg": azimuth,
+                    "centre_m": centre.tolist(),
+                    "half_m": half,
+                },
                 "gif_fps": fps,
                 "gif_steps": [int(steps[k]) for k in picks],
                 "keyframes": stills,

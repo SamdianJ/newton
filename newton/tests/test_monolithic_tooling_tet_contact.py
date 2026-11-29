@@ -858,6 +858,37 @@ class TestRender(unittest.TestCase):
         # A partial record keeps the phases it reaches, each at its last recorded step.
         self.assertEqual(keyframes(recipe, np.arange(0, 4)), [("a", 2), ("b", 3)])
 
+    def test_readme_template_is_filled_from_the_judged_record(self):
+        """The README generator refuses an unjudged record; judged, every section but the analysis comes from the
+        record (identity, verdict and gate table, STOPPED list, negative control, media), and the analysis is a
+        hand-written template."""
+        from scripts.monolithic_reference import tet_contact_readme  # noqa: PLC0415
+        from scripts.monolithic_reference.render_tet_contact import render  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = _write_stack(Path(directory) / "run", gap=0.0003)
+            with self.assertRaisesRegex(ValueError, "judge the record"):
+                tet_contact_readme.readme(run)
+            tet_contact_criteria.main([str(run), "--gates", str(FROZEN_GATES)])
+            render(run, fps=1000)
+            text = tet_contact_readme.readme(run)
+            criteria = json.loads((run / "criteria.json").read_text())
+            for needle in (
+                f"# E1 fp64 cpu: {criteria['verdict']}",
+                "| source commit | `synthetic` |",
+                f"sha256 `{criteria['gates_sha256']}`",
+                "| hard_failures | 0 | 0 | True |",
+                "STOPPED steps (step, reason): []",
+                "No negative control is recorded",
+                "`keyframe-1-rest.png`: phase rest, step 4",
+                "## Analysis",
+            ):
+                self.assertIn(needle, text)
+            control = _write_stack(Path(directory) / "control", gap=-0.002, shift=(0.003, 0.002))
+            tet_contact_criteria.main([str(control), "--gates", str(FROZEN_GATES), "--negative-control-of", str(run)])
+            self.assertIn("NEGATIVE_CONTROL_NOT_CONFIRMED", tet_contact_readme.readme(control))
+            self.assertIn(str(control.resolve()), tet_contact_readme.readme(run, negative_control=control))
+
 
 def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.0002):
     rest = np.vstack(vertex_sets)
