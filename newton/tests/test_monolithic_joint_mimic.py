@@ -13,6 +13,7 @@ import warp as wp
 import newton
 from newton._src.solvers.mujoco.enums import EqType
 from newton._src.solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
+from newton._src.solvers.mujoco.utils import mjc_add_equality_loop_joint
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -198,6 +199,67 @@ def test_cross_tree_raw_rows(test, device):
             SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
 
 
+def test_equal_labels(test, device):
+    """Retain two independent MJCF rows carrying the same label."""
+    b, (leader, a, b_joint) = sliders(3)
+    _register_equality_constraint_attributes(b)
+    for follower in (a, b_joint):
+        _add_equality_constraint(
+            b, EqType.JOINT, joint1=follower, joint2=leader, polycoef=[0, 1, 0, 0, 0], label="gear"
+        )
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    ctrl.joint_f.assign([3, 0, 0])
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_qd.numpy(), [0.01] * 3, rtol=1e-5)
+    reactions = solver.get_mimic_forces(state)
+    test.assertEqual(len(set(reactions["sources"])), 2)
+    np.testing.assert_allclose(reactions["force"], [1, 1], rtol=1e-5)
+
+
+def test_projected_closures(test, device):
+    """Report the authoring row when a geometric equality also produced a loop joint."""
+    for kind in (EqType.CONNECT, EqType.WELD):
+        b, _ = sliders()
+        _register_equality_constraint_attributes(b)
+        mjc_add_equality_loop_joint(b, kind, 1, 2, wp.vec3(0), wp.transform_identity(), 1, "closure", True, {})
+        with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*closure.*1.*2.*projection"):
+            SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+
+
+def test_offset_wrench(test, device):
+    """Match a point load applied at a fixed child to its equivalent parent COM wrench."""
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    bodies = [b.add_link(mass=1, inertia=wp.diag(wp.vec3(1))) for _ in range(2)]
+    b.add_articulation(
+        [
+            b.add_joint_revolute(-1, bodies[0], axis="z", limit_ke=0, limit_kd=0),
+            b.add_joint_fixed(*bodies, parent_xform=wp.transform((0.2, 0, 0), wp.quat_identity())),
+        ]
+    )
+    b.joint_q[0], b.joint_qd[0] = 0.37, 0.5
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    point, com = (solver.create_state(dt=0.0001) for _ in range(2))
+    arm = point.body_q.numpy()[1, :3] - point.body_q.numpy()[0, :3]
+    force = np.array([-1.0, 2.0, 0.0])
+    torque = np.cross(arm, force)
+    twist = point.body_qd.numpy()
+    np.testing.assert_allclose(force @ twist[1, :3], force @ twist[0, :3] + torque @ twist[0, 3:], rtol=1e-6)
+    point.body_f.assign([np.zeros(6), np.r_[force, np.zeros(3)]])
+    com.body_f.assign([np.r_[force, torque], np.zeros(6)])
+    for state in (point, com):
+        solver.step(state, state, model.control(), dt=0.0001)
+        test.assertTrue(solver.last_stats.converged)
+    # The world's point-force moment arm rotates during the implicit step.
+    # Its first-order change in torque is bounded by |r| |F| |delta angle|.
+    speed_delta = abs(point.joint_qd.numpy()[0] - com.joint_qd.numpy()[0])
+    test.assertLess(speed_delta, 0.0001 * np.linalg.norm(arm) * np.linalg.norm(force) * 0.00006)
+
+
 def test_scalar_modes(test, device):
     """Compare single-mode, combined and explicit efforts against one implicit Euler step."""
     modes = newton.JointTargetMode
@@ -254,6 +316,9 @@ for fn in (
     test_follower_impedance,
     test_massless_follower,
     test_cross_tree_raw_rows,
+    test_equal_labels,
+    test_projected_closures,
+    test_offset_wrench,
     test_scalar_modes,
     test_link_torque,
 ):
