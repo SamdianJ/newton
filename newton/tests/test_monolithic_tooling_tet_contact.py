@@ -839,6 +839,26 @@ class TestJudgeIntegrity(unittest.TestCase):
                     self.assertFalse(record["conditions"][condition])
 
 
+class TestRender(unittest.TestCase):
+    def test_render_writes_media_from_the_record(self):
+        """The renderer reads only the record: a GIF, the last-frame preview, one still per recipe phase and its
+        index (identity, view, picks, colouring rule)."""
+        from scripts.monolithic_reference.render_tet_contact import keyframes, render  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = _write_stack(Path(directory) / "run", gap=0.0003, tet_contact="method", split=1.0)
+            out = render(run, fps=1000, output=Path(directory) / "media")
+            for name in ("render.gif", "preview.png", "keyframe-0-settle.png", "keyframe-1-rest.png", "render.json"):
+                self.assertTrue((out / name).is_file(), name)
+            index = json.loads((out / "render.json").read_text())
+            self.assertEqual([k["phase"] for k in index["keyframes"]], ["settle", "rest"])
+            self.assertEqual([k["step"] for k in index["keyframes"]], [1, 4])
+            self.assertEqual(index["source_sha"], "synthetic")
+        recipe = {"phases": [{"name": "a", "steps": 2}, {"name": "b", "steps": 3}, {"name": "c", "steps": 4}]}
+        # A partial record keeps the phases it reaches, each at its last recorded step.
+        self.assertEqual(keyframes(recipe, np.arange(0, 4)), [("a", 2), ("b", 3)])
+
+
 def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.0002):
     rest = np.vstack(vertex_sets)
     ranges, tet_ranges, tets, start, tet_start = [], [], [], 0, 0
