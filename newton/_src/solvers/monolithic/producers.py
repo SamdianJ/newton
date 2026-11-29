@@ -19,6 +19,7 @@ from .rigid_pose import _pose_coordinates, _pose_difference
 from .solver_types import _StepFailure
 from .state_checks import scalar_view
 from .tet_assembly import TetScatterBuffers, assemble_tet_residual_tangent
+from .tet_rows import scalar_row
 
 
 class Producer(Protocol):
@@ -84,9 +85,9 @@ def validate_row_partition(producers, scalar_dof_count):
 
 
 @wp.kernel
-def _scatter_values(values: wp.array[Any], start: int, output: wp.array[Any]):
+def _scatter_values(values: wp.array[Any], start: int, step: wp.vec2i, output: wp.array[Any]):
     i = wp.tid()
-    output[start + i] = values[i]
+    output[scalar_row(start, i, step)] = values[i]
 
 
 @wp.kernel
@@ -102,9 +103,10 @@ def _add_values(source: wp.array[Any], target: wp.array[Any]):
 
 
 @wp.kernel
-def _add_offset(values: wp.array[Any], start: int, output: wp.array[Any]):
+def _add_offset(values: wp.array[Any], start: int, step: wp.vec2i, output: wp.array[Any]):
     i = wp.tid()
-    output[start + i] = output[start + i] + values[i]
+    row = scalar_row(start, i, step)
+    output[row] = output[row] + values[i]
 
 
 @wp.kernel
@@ -133,9 +135,11 @@ def _joint_difference(a: wp.array[Any], b: wp.array[Any], rows: wp.array[int], o
 
 
 @wp.kernel
-def _particle_difference(a: wp.array[Any], b: wp.array[Any], ids: wp.array[int], start: int, out: wp.array[Any]):
+def _particle_difference(
+    a: wp.array[Any], b: wp.array[Any], ids: wp.array[int], start: int, step: wp.vec2i, out: wp.array[Any]
+):
     i = wp.tid()
-    out[start + i] = b[ids[i // 3]][i % 3] - a[ids[i // 3]][i % 3]
+    out[scalar_row(start, i, step)] = b[ids[i // 3]][i % 3] - a[ids[i // 3]][i % 3]
 
 
 @wp.kernel
@@ -229,9 +233,9 @@ def _contact_reaction(
 
 
 @wp.kernel
-def _particle_coordinates(x: wp.array[Any], ids: wp.array[int], start: int, output: wp.array[Any]):
+def _particle_coordinates(x: wp.array[Any], ids: wp.array[int], start: int, step: wp.vec2i, output: wp.array[Any]):
     i = wp.tid()
-    output[start + i] = type(output[0])(wp.abs(x[ids[i / 3]][i % 3]))
+    output[scalar_row(start, i, step)] = type(output[0])(wp.abs(x[ids[i / 3]][i % 3]))
 
 
 @wp.kernel
@@ -646,6 +650,7 @@ class TetProducer(_Producer):
                 solver._tet.mapping,
                 direction,
                 solver._layout.x_scalar_offset,
+                solver._x_step,
                 solver._problem.alpha,
                 solver._problem.dt,
                 trial.particle_q,
@@ -671,14 +676,17 @@ class TetProducer(_Producer):
         wp.launch(
             _scatter_values,
             3 * tet.ids.size,
-            [scalar_view(tet.residual), solver._layout.x_scalar_offset, residual],
+            [scalar_view(tet.residual), solver._layout.x_scalar_offset, solver._x_step, residual],
             device=solver.model.device,
         )
 
     def magnitude(self, solver, out):
         absolute = scalar_view(solver._tet.absolute)
         wp.launch(
-            _add_offset, absolute.size, [absolute, solver._layout.x_scalar_offset, out], device=solver.model.device
+            _add_offset,
+            absolute.size,
+            [absolute, solver._layout.x_scalar_offset, solver._x_step, out],
+            device=solver.model.device,
         )
 
     def coordinates(self, solver, state, out):
@@ -689,7 +697,7 @@ class TetProducer(_Producer):
         wp.launch(
             _particle_coordinates,
             3 * ids.size,
-            [x, ids, solver._layout.x_scalar_offset, out],
+            [x, ids, solver._layout.x_scalar_offset, solver._x_step, out],
             device=solver.model.device,
         )
 
@@ -732,6 +740,7 @@ class TetProducer(_Producer):
                 solver._displacement(trial),
                 solver._tet.ids,
                 solver._layout.x_scalar_offset,
+                solver._x_step,
                 out,
             ],
             device=solver.model.device,

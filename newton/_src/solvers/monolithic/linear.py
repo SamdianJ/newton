@@ -82,7 +82,6 @@ class MonolithicLinearWorkspace:
             raise ValueError(
                 f"A linear workspace of {layout.world_count} worlds does not support cloth or cable actors"
             )
-        layout.require_one_tet_block("A linear workspace")
         if any(k == "cable" for k, *_ in layout.material_ranges) and cable_row_order is None:
             raise ValueError("Material layouts require an explicit cable preconditioner ordering")
         if pcg_mode not in ("diagnostic", "production"):
@@ -112,8 +111,9 @@ class MonolithicLinearWorkspace:
         worlds = row_worlds(layout)
         self.row_world = wp.array(worlds, dtype=int, device=device)
         # World of every dynamic particle, for the particle block triplets.
-        particle_rows = layout.x_scalar_offset + 3 * np.arange(layout.dynamic_particle_count)
-        self._particle_world = wp.array(worlds[particle_rows], dtype=int, device=device)
+        self._particle_world = wp.array(worlds[layout.particle_rows()], dtype=int, device=device)
+        # Where each world holds its tet rows (tet_rows.py); one block for one world.
+        self.x_step = wp.vec2i(*layout.tet_row_step())
         self.compat_groups = wp.array(aliases, dtype=int, device=device)
         self.group_floors = wp.ones(self.group_count, dtype=float, device=device)
         self.group_limits = wp.full(self.group_count, float("inf"), dtype=float, device=device)

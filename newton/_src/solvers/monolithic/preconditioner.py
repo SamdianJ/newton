@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from .linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
+from .tet_rows import particle_row
 
 
 @wp.kernel
@@ -107,12 +108,13 @@ def _assemble_monolithic_x_preconditioner(
     columns: wp.array[int],
     values: wp.array[Any],
     x_start: int,
+    x_step: wp.vec2i,
     scale: wp.array[Any],
     regularization: Any,
     result: wp.array[Any],
 ):
     particle = wp.tid()
-    base = x_start + 3 * particle
+    base = particle_row(x_start, particle, x_step)
     block = result.dtype()
     for i in range(3):
         row = base + i
@@ -161,10 +163,11 @@ def _factor_monolithic_x_cholesky(
     tolerance: Any,
     status: wp.array[int],
     x_start: int,
+    x_step: wp.vec2i,
     row_world: wp.array[int],
 ):
     particle = wp.tid()
-    first = x_start + 3 * particle
+    first = particle_row(x_start, particle, x_step)
     w = row_world[first]
     a, lower = matrix[particle], factor.dtype()
     for i in range(3):
@@ -208,12 +211,13 @@ def _apply_q_preconditioner(
 def _apply_x_preconditioner(
     factor: wp.array[Any],
     x_start: int,
+    x_step: wp.vec2i,
     x: wp.array[Any],
     temporary: wp.array[Any],
 ):
     particle = wp.tid()
     lower = factor[particle]
-    base = x_start + 3 * particle
+    base = particle_row(x_start, particle, x_step)
     result = wp.vector(x[base], x[base + 1], x[base + 2])
     for i in range(3):
         value = x[base + i]
@@ -259,7 +263,7 @@ def _monolithic_preconditioner_matvec(workspace, x, y, z, alpha, beta) -> None:
         wp.launch(
             _apply_x_preconditioner,
             workspace.layout.dynamic_particle_count,
-            [workspace._x_cholesky, workspace.layout.x_scalar_offset, x, workspace._preconditioned],
+            [workspace._x_cholesky, workspace.layout.x_scalar_offset, workspace.x_step, x, workspace._preconditioned],
             device=workspace.device,
         )
     if workspace._cloth_preconditioner is not None:
@@ -289,6 +293,7 @@ def factor_actor_preconditioner(
                 matrix.nrow,
                 self.layout.q_scalar_offset,
                 self.layout.x_scalar_offset,
+                tuple(self.x_step),
                 self._lambda,
                 pivot_tolerance,
             ),
@@ -375,6 +380,7 @@ def _factor_actor_device(self, pivot_tolerance):
                 matrix.columns,
                 matrix.values,
                 self.layout.x_scalar_offset,
+                self.x_step,
                 self.scale,
                 regularization,
                 self._x_preconditioner,
@@ -404,6 +410,7 @@ def _factor_actor_device(self, pivot_tolerance):
                 tolerance,
                 self._status,
                 self.layout.x_scalar_offset,
+                self.x_step,
                 self.row_world,
             ],
             device=self.device,

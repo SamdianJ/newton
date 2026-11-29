@@ -15,8 +15,7 @@ from newton._src.solvers.monolithic import world_admission
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.articulation import _TreeKinematics
 from newton._src.solvers.monolithic.contact_sampling import ContactSamples
-from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
-from newton._src.solvers.monolithic.linear_types import MonolithicLinearCapacities, MonolithicLinearLayout
+from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
 from newton._src.solvers.monolithic.tet_common import tet_particle_radius
 from newton.tests.test_monolithic_tet_multibody import tet_builder
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -92,24 +91,9 @@ def test_worlds_are_the_template_moved(test, device):
                     batch.indices("tet").tolist(),
                     [row + world * rows for world in range(len(worlds)) for row in layout.indices("tet").tolist()],
                 )
-                # Users that place the tet rows from one offset refuse tets in several worlds until they are
-                # converted; a world alone, and worlds without tets, pass.
-                layout.require_one_tet_block("A user")
-                if kind == "basic":
-                    with test.assertRaisesRegex(
-                        ValueError,
-                        f"A linear workspace places the tet rows from one offset .* tet rows in {len(worlds)} worlds",
-                    ):
-                        MonolithicLinearWorkspace(
-                            batch,
-                            MonolithicLinearCapacities(32, 1, 0, 80, 82),
-                            wp.zeros(0, dtype=int, device=device),
-                            device=device,
-                        )
-                    with test.assertRaisesRegex(ValueError, "A PCG plan places the tet rows from one offset"):
-                        batch.require_one_tet_block("A PCG plan")
-                else:
-                    batch.require_one_tet_block("A user")
+                # Every world's particles hold the rows the layout lists for the tets.
+                test.assertEqual(batch.particle_rows().tolist(), batch.indices("tet")[::3].tolist())
+                test.assertEqual(layout.tet_row_step(), (max(layout.dynamic_particle_count, 1), 0))
                 # Rows map to the Model's DOFs and particles world by world: each world's map is the template's,
                 # moved by the world's rows.
                 for name, stem in (("joint_dof_to_global", "joint_dof"), ("particle_to_global", "particle")):

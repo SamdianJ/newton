@@ -9,6 +9,7 @@ from typing import Any
 import warp as wp
 
 from .pcg_common import block_drift, max_block_drift, residual_converged
+from .tet_rows import particle_row
 
 wp.set_module_options({"enable_backward": False})
 
@@ -248,6 +249,7 @@ def _masked_rigid_solve(
 def _masked_x_solve(
     lower_blocks: wp.array[Any],
     x_start: int,
+    x_step: wp.vec2i,
     r: wp.array[Any],
     z: wp.array[Any],
     state: wp.array[_DeviceResult],
@@ -255,7 +257,7 @@ def _masked_x_solve(
     row_world: wp.array[int],
 ):
     particle = wp.tid()
-    base = x_start + 3 * particle
+    base = particle_row(x_start, particle, x_step)
     w = row_world[base]
     if state[w].enabled == 0:
         return

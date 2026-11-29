@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic import bsr, preconditioner
+from newton._src.solvers.monolithic import bsr, preconditioner, tet_rows
 from newton._src.solvers.monolithic import pcg_production as impl
 from newton._src.solvers.monolithic import pcg_production_kernels as kernels
 from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReduction
@@ -691,6 +691,141 @@ def test_workspace_particle_world(test, device):
                 test.assertEqual(worlds[1], tuple(expected))
 
 
+def _tet_worlds_layout(worlds, tet_first):
+    """Worlds of twelve rows: a rigid actor and two tet particles, in either order."""
+    tet, rigid = (0, 6) if tet_first else (6, 0)
+    actors = []
+    for world in range(worlds):
+        pair = (("tet", 12 * world + tet, 6), ("rigid", 12 * world + rigid, 6))
+        actors.extend(sorted(pair, key=lambda actor: actor[1]))
+    return MonolithicLinearLayout(
+        0,
+        2 * worlds,
+        tet_scalar_offset=tet,
+        actor_ranges=tuple(actors),
+        rigid_ranges=tuple((world, 12 * world + rigid) for world in range(worlds)),
+        world_segments=tuple(range(0, 12 * worlds + 1, 12)),
+    )
+
+
+def test_workspace_tets_in_every_world(test, device):
+    """Worlds that each hold tet rows factor, fail and solve as their own workspaces do."""
+    worlds = 3
+    for dtype, native in PRECISIONS:
+        systems = [system(91 + world, 12, margin=0.1 + 0.2 * world) for world in range(worlds)]
+        for tet_first in (False, True):
+            first = 0 if tet_first else 6
+            single = _tet_worlds_layout(1, tet_first)
+            test.assertEqual((single.tet_row_step(), single.particle_rows().tolist()), ((2, 0), [first, first + 3]))
+            layout = _tet_worlds_layout(worlds, tet_first)
+            test.assertEqual(layout.tet_row_step(), (2, 6))
+            test.assertEqual(
+                layout.particle_rows().tolist(), [12 * world + first + 3 * k for world in range(worlds) for k in (0, 1)]
+            )
+            alone = []
+            for each in systems:
+                workspace = workspace_of(device, [each], dtype, layout=single, particles=2)
+                test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+                alone.append((workspace, workspace.scale.numpy().copy(), *solve_workspace(workspace, [each], native)))
+            batch = workspace_of(device, systems, dtype, layout=layout, particles=2 * worlds)
+            label = {"dtype": native.__name__, "tet_first": tet_first}
+            statuses, by_world = prepare(batch)
+            with test.subTest(**label, check="statuses"):
+                test.assertEqual(statuses, (SUCCESS,) * 2)
+                test.assertEqual(by_world, ((SUCCESS,) * worlds,) * 2)
+                test.assertEqual(batch._particle_world.numpy().tolist(), [0, 0, 1, 1, 2, 2])
+            scale = batch.scale.numpy()
+            factors = batch._x_cholesky.numpy()
+            result, y, delta = solve_workspace(batch, systems, native)
+            for world, (workspace, single_scale, single_result, single_y, single_delta) in enumerate(alone):
+                part = slice(12 * world, 12 * world + 12)
+                with test.subTest(**label, world=world):
+                    test.assertEqual(scale[part].tobytes(), single_scale.tobytes())
+                    test.assertEqual(
+                        factors[2 * world : 2 * world + 2].tobytes(), workspace._x_cholesky.numpy().tobytes()
+                    )
+                    test.assertIsNone(same_result(result.world_results[world], workspace._last_masked_pcg_result))
+                    test.assertGreater(single_result.iterations, 0)
+                    test.assertEqual(y[part].tobytes(), single_y.tobytes())
+                    test.assertEqual(delta[part].tobytes(), single_delta.tobytes())
+            # A particle block without a factor fails the world that holds it, whichever world that is.
+            for place in range(worlds):
+                bad = list(systems)
+                bad[place] = (_without_factor(systems[place][0], first, first + 1), systems[place][1])
+                failing = workspace_of(device, bad, dtype, layout=layout, particles=2 * worlds)
+                statuses, by_world = prepare(failing)
+                expected = [SUCCESS] * worlds
+                expected[place] = MonolithicLinearStatus.NON_POSITIVE_PIVOT
+                with test.subTest(**label, check="particle pivot", place=place):
+                    test.assertIs(statuses[1], MonolithicLinearStatus.NON_POSITIVE_PIVOT)
+                    test.assertEqual(by_world[1], tuple(expected))
+    # Tet rows of several worlds that are not equal blocks at equal distances are refused.
+    uneven = MonolithicLinearLayout(
+        0,
+        3,
+        actor_ranges=(("tet", 0, 6), ("rigid", 6, 6), ("tet", 12, 3)),
+        rigid_ranges=((0, 6),),
+        world_segments=(0, 12, 15),
+    )
+    with test.assertRaisesRegex(ValueError, "tet rows of several worlds must be equal blocks at equal distances"):
+        uneven.tet_row_step()
+    # Equal blocks at unequal distances: the third world holds its tet rows after its rigid actor.
+    shifted = MonolithicLinearLayout(
+        0,
+        6,
+        actor_ranges=(
+            ("tet", 0, 6),
+            ("rigid", 6, 6),
+            ("tet", 12, 6),
+            ("rigid", 18, 6),
+            ("rigid", 24, 6),
+            ("tet", 30, 6),
+        ),
+        rigid_ranges=((0, 6), (1, 18), (2, 24)),
+        world_segments=(0, 12, 24, 36),
+    )
+    with test.assertRaisesRegex(ValueError, r"found \(start, rows\) \[\(0, 6\), \(12, 6\), \(30, 6\)\]"):
+        shifted.tet_row_step()
+
+
+def test_tet_row_functions(test, device):
+    """The device row of a particle and of a scalar, and the scalar of a row, are those of the layout."""
+    layouts = [_tet_worlds_layout(worlds, tet_first) for worlds in (1, 3) for tet_first in (False, True)]
+    layouts.append(MonolithicLinearLayout(4, 5))
+    layouts.append(MonolithicLinearLayout(3, 0))
+
+    @wp.kernel
+    def particle_rows(start: int, step: wp.vec2i, out: wp.array[int]):
+        out[wp.tid()] = tet_rows.particle_row(start, wp.tid(), step)
+
+    @wp.kernel
+    def scalar_rows(start: int, step: wp.vec2i, out: wp.array[int]):
+        out[wp.tid()] = tet_rows.scalar_row(start, wp.tid(), step)
+
+    @wp.kernel
+    def row_scalars(start: int, step: wp.vec2i, scalars: int, out: wp.array[int]):
+        out[wp.tid()] = tet_rows.row_scalar(start, wp.tid(), step, scalars)
+
+    for layout in layouts:
+        count, n = layout.dynamic_particle_count, layout.scalar_dof_count
+        start, step = layout.x_scalar_offset, wp.vec2i(*layout.tet_row_step())
+        expected = layout.indices("tet")
+        test.assertEqual(layout.particle_rows().tolist(), expected[::3].tolist())
+        first = wp.zeros(count, dtype=int, device=device)
+        rows = wp.zeros(3 * count, dtype=int, device=device)
+        # Rows past the layout too: none of them is a tet row.
+        scalars = wp.zeros(n + 30, dtype=int, device=device)
+        wp.launch(particle_rows, count, [start, step, first], device=device)
+        wp.launch(scalar_rows, 3 * count, [start, step, rows], device=device)
+        wp.launch(row_scalars, n + 30, [start, step, 3 * count, scalars], device=device)
+        inverse = np.full(n + 30, -1)
+        inverse[expected] = np.arange(3 * count)
+        with test.subTest(worlds=layout.world_count, offset=start, particles=count):
+            test.assertEqual(first.numpy().tolist(), expected[::3].tolist())
+            test.assertEqual(rows.numpy().tolist(), expected.tolist())
+            test.assertEqual(scalars.numpy().tolist(), inverse.tolist())
+
+
 def test_materials_need_one_world(test, device):
     """A layout of several worlds with cloth or cable actors is rejected: their preconditioners act on one world."""
     layout = MonolithicLinearLayout(
@@ -782,7 +917,7 @@ def test_error_words_by_world(test, device):
         blocks3[2] = np.nan
         matrix_type = wp.mat33 if dtype == wp.float32 else wp.mat33d
         z = array(zeros)
-        inputs = [array(blocks3, matrix_type), 0, array(ones), z, state, error, row_world]
+        inputs = [array(blocks3, matrix_type), 0, wp.vec2i(6, 0), array(ones), z, state, error, row_world]
         wp.launch(kernels._masked_x_solve, 6, inputs, device=device)
         check("particle solve", error, 2)
         np.testing.assert_array_equal(z.numpy()[[0, 5, 9, 17]], 1)
@@ -903,7 +1038,8 @@ def test_factor_kernels_by_world(test, device):
         for failing, code in ((-spd, 12), (np.full((3, 3), np.nan), 16)):
             status = wp.zeros(3, dtype=int, device=device)
             inputs = [array(np.array([spd, failing, spd, spd]), matrix_type)]
-            inputs += [wp.zeros(4, dtype=matrix_type, device=device), dtype(0.0), status, 3, particle_world]
+            inputs += [wp.zeros(4, dtype=matrix_type, device=device), dtype(0.0), status, 3, wp.vec2i(4, 0)]
+            inputs.append(particle_world)
             wp.launch(preconditioner._factor_monolithic_x_cholesky, 4, inputs, device=device)
             with test.subTest(dtype=native.__name__, kernel="particle", code=code):
                 np.testing.assert_array_equal(status.numpy(), [0, 0, code])
@@ -1213,6 +1349,8 @@ for function in (
     test_workspace_worlds,
     test_workspace_world_statuses,
     test_workspace_particle_world,
+    test_workspace_tets_in_every_world,
+    test_tet_row_functions,
     test_materials_need_one_world,
     test_factor_kernels_by_world,
     test_error_words_by_world,

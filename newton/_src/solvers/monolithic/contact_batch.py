@@ -530,8 +530,9 @@ class _ContactBatch:
                 if indices[body] >= 0
             }
             mapping = contact.mapping.numpy()
-            contact.layout.require_one_tet_block("A contact batch")
-            particles = np.where(mapping >= 0, contact.layout.x_scalar_offset + 3 * mapping, -1).astype(np.int32)
+            size, gap = contact.layout.tet_row_step()
+            rows = contact.layout.x_scalar_offset + 3 * mapping + (mapping // size) * gap
+            particles = np.where(mapping >= 0, rows, -1).astype(np.int32)
         self.rigid_count = int(np.count_nonzero(kinds == 1))
         offsets, columns, local = [0], [], []
         for body in range(model.body_count):

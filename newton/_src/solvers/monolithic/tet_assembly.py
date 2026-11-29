@@ -66,9 +66,14 @@ class TetScatterBuffers:
 
 
 def build_tet_triplet_pattern(
-    tet_indices: np.ndarray, particle_to_dynamic: np.ndarray, *, x_dof_start: int
+    tet_indices: np.ndarray, particle_to_dynamic: np.ndarray, *, x_dof_start: int, particle_rows=None
 ) -> TetTripletPattern:
-    """Allocate fixed inertia then row-major elastic slots with no runtime append."""
+    """Allocate fixed inertia then row-major elastic slots with no runtime append.
+
+    ``particle_rows`` gives the first scalar row of every dynamic particle
+    when the tet rows are not the one block that starts at ``x_dof_start``
+    (a layout of several worlds, each with its own tet rows).
+    """
     count = _validate_mapping(tet_indices, particle_to_dynamic)
     if not isinstance(x_dof_start, (int, np.integer)) or x_dof_start < 0:
         raise ValueError("x_dof_start must be a nonnegative integer")
@@ -82,8 +87,11 @@ def build_tet_triplet_pattern(
                     rows.append(i)
                     columns.append(j)
     rows, columns = np.asarray(rows, dtype=np.int32), np.asarray(columns, dtype=np.int32)
-    global_rows = (x_dof_start + 3 * rows[:, None] + np.repeat(np.arange(3), 3)).reshape(-1).astype(np.int32)
-    global_columns = (x_dof_start + 3 * columns[:, None] + np.tile(np.arange(3), 3)).reshape(-1).astype(np.int32)
+    first = x_dof_start + 3 * np.arange(count) if particle_rows is None else np.asarray(particle_rows)
+    if first.shape != (count,) or (count and first[0] != x_dof_start):
+        raise ValueError(f"particle_rows must give the first row of each of {count} dynamic particles")
+    global_rows = (first[rows][:, None] + np.repeat(np.arange(3), 3)).reshape(-1).astype(np.int32)
+    global_columns = (first[columns][:, None] + np.tile(np.arange(3), 3)).reshape(-1).astype(np.int32)
     residual_rows = particle_to_dynamic[tet_indices].reshape(-1).astype(np.int32)
     for array in (rows, columns, global_rows, global_columns, slots, residual_rows):
         array.setflags(write=False)

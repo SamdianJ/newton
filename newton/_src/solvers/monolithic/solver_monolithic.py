@@ -315,6 +315,8 @@ class SolverMonolithic(SolverBase):
         self._actors = ActorTable.from_model(model, materials=self._materials)
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
+        # Where each world holds its tet rows (tet_rows.py); one block for one world.
+        self._x_step = wp.vec2i(*layout.tet_row_step())
         if self._actors.world_count > 1:
             # The actor table, the layout, the tree packing and the contact sample table take several worlds;
             # contact, the Newton loop and publication do not yet.
@@ -399,7 +401,10 @@ class SolverMonolithic(SolverBase):
         internal_rows = internal_columns = np.empty(0, dtype=np.int32)
         if self._has_tet:
             pattern = build_tet_triplet_pattern(
-                model.tet_indices.numpy(), self._tet.mapping.numpy(), x_dof_start=layout.x_scalar_offset
+                model.tet_indices.numpy(),
+                self._tet.mapping.numpy(),
+                x_dof_start=layout.x_scalar_offset,
+                particle_rows=layout.particle_rows(),
             )
             global_rows.append(pattern.global_rows)
             global_columns.append(pattern.global_columns)
@@ -1459,6 +1464,7 @@ class SolverMonolithic(SolverBase):
                 k.dof_body_starts,
                 k.dof_body_ends,
                 self._layout.x_scalar_offset,
+                self._x_step,
                 self._diagonal,
             ],
             device=self.model.device,

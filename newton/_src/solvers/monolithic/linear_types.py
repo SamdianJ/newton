@@ -329,22 +329,47 @@ class MonolithicLinearLayout:
     def x_scalar_offset(self) -> int:
         return self.q_dof_count if self.tet_scalar_offset is None else self.tet_scalar_offset
 
-    def require_one_tet_block(self, user):
-        """Raise unless the tet rows are the one block ``[x_scalar_offset, x_scalar_offset + 3 * particles)``.
+    def tet_row_step(self):
+        """Return ``(P, gap)``: dynamic particle ``p`` holds the rows from ``x_scalar_offset + 3 * p + (p // P) * gap``.
 
-        ``user`` places the rows of a dynamic particle from that one offset.
-        In a layout of several worlds with tets, every world holds its own
-        tet rows and they are not one block.
+        One block of tet rows gives ``(max(particles, 1), 0)``. In a layout of
+        several worlds with tets, every world holds the tet rows of its ``P``
+        particles at the same place among its rows, and ``gap`` is the number
+        of rows from the end of one world's tet rows to the start of the next
+        world's.
+
+        Raises:
+            ValueError: The tet rows of the worlds are not equal blocks at equal distances.
         """
-        if len(self.world_segments) == 2:
-            return
-        rows, first = self.indices("tet"), self.x_scalar_offset
-        if not np.array_equal(rows, np.arange(first, first + 3 * self.dynamic_particle_count)):
+        count = self.dynamic_particle_count
+        blocks = []
+        for start, rows in sorted((start, rows) for kind, start, rows in self.actor_ranges if kind == "tet" and rows):
+            if blocks and blocks[-1][0] + blocks[-1][1] == start:
+                blocks[-1][1] += rows
+            else:
+                blocks.append([start, rows])
+        if len(blocks) <= 1:
+            return (max(count, 1), 0)
+        first, rows = blocks[0]
+        stride = blocks[1][0] - first
+        if (
+            first != self.x_scalar_offset
+            or rows % 3
+            or rows * len(blocks) != 3 * count
+            or any(block != [first + k * stride, rows] for k, block in enumerate(blocks))
+        ):
             raise ValueError(
-                f"{user} places the tet rows from one offset and does not support tets in several worlds yet: "
-                f"the layout holds tet rows in {len({int(np.searchsorted(self.world_segments, r, 'right')) for r in rows})} "
-                "worlds"
+                "The tet rows of several worlds must be equal blocks at equal distances, the first at the tet "
+                f"offset {self.x_scalar_offset}; found (start, rows) {[tuple(block) for block in blocks]} for "
+                f"{count} dynamic particles"
             )
+        return (rows // 3, stride - rows)
+
+    def particle_rows(self):
+        """Return the first scalar row of every dynamic particle, in particle order."""
+        size, gap = self.tet_row_step()
+        particles = np.arange(self.dynamic_particle_count)
+        return (self.x_scalar_offset + 3 * particles + (particles // size) * gap).astype(np.int32)
 
     @property
     def world_count(self) -> int:

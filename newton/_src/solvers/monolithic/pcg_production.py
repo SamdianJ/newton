@@ -228,8 +228,6 @@ class MaskedPcgPlan:
             # The material preconditioners and the element operator take one enable flag and report to
             # one error word; in several worlds they would follow and blame the first world.
             raise ValueError(f"A PCG plan of {worlds} worlds does not support cloth or cable actors")
-        if layout is not None:
-            layout.require_one_tet_block("A PCG plan")
         self._cloth_preconditioner = cloth_preconditioner
         self._cloth_signature = None if cloth_preconditioner is None else cloth_preconditioner.signature()
         self._cloth_active = None if cloth_preconditioner is None else wp.zeros(worlds, dtype=int, device=self.device)
@@ -259,6 +257,7 @@ class MaskedPcgPlan:
             wp.zeros((0, 6, 6), dtype=self.dtype, device=self.device) if rigid_cholesky is None else rigid_cholesky
         )
         self.rigid_rows = wp.zeros((0, 6), dtype=int, device=self.device) if rigid_rows is None else rigid_rows
+        self.x_step = wp.vec2i(*self.layout.tet_row_step())
         if (self.layout.q_dof_count, self.layout.dynamic_particle_count) != (self.nq, self.nx):
             raise ValueError("PCG factors do not match the actor layout")
         # Residual groups are those of the layout's worlds: each world's whole group, then its actor groups.
@@ -661,7 +660,16 @@ class MaskedPcgPlan:
             self._launch(
                 _masked_x_solve,
                 self.nx,
-                [self.x_cholesky, self.layout.x_scalar_offset, self.r, self.z, self.state, self.error, self.row_world],
+                [
+                    self.x_cholesky,
+                    self.layout.x_scalar_offset,
+                    self.x_step,
+                    self.r,
+                    self.z,
+                    self.state,
+                    self.error,
+                    self.row_world,
+                ],
             )
         self._emit_products(self.r, self.z)
         worlds = self.world_count

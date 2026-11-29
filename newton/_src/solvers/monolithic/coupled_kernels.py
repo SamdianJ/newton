@@ -9,6 +9,7 @@ import warp as wp
 
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
+from .tet_rows import particle_row, row_scalar
 
 
 @wp.kernel(module="unique", module_options={"fuse_fp": False})
@@ -67,6 +68,7 @@ def particle_trial(
     mapping: wp.array[int],
     direction: wp.array[Any],
     x_start: int,
+    x_step: wp.vec2i,
     alpha_arg: Any,
     dt_arg: Any,
     out: wp.array[Any],
@@ -82,10 +84,11 @@ def particle_trial(
     velocity[i] = type(xn[0])(0.0)
     displacement[i] = type(xn[0])(0.0)
     if j >= 0:
+        row = particle_row(x_start, j, x_step)
         delta = type(xn[0])(
-            type(dt)(direction[x_start + 3 * j]),
-            type(dt)(direction[x_start + 3 * j + 1]),
-            type(dt)(direction[x_start + 3 * j + 2]),
+            type(dt)(direction[row]),
+            type(dt)(direction[row + 1]),
+            type(dt)(direction[row + 2]),
         )
         step = accepted[i] + alpha * delta
         displacement[i] = step
@@ -139,11 +142,13 @@ def dynamic_diagonal(
     dof_body_starts: wp.array[int],
     dof_body_ends: wp.array[int],
     x_start: int,
+    x_step: wp.vec2i,
     out: wp.array[Any],
 ):
     i = wp.tid()
     value = type(dt)(0.0)
     local = q_local[i]
+    scalar = row_scalar(x_start, i, x_step, 3 * ids.shape[0])
     if local >= 0:
         value = armature[local]
         for body in range(dof_body_starts[local], dof_body_ends[local]):
@@ -152,8 +157,8 @@ def dynamic_diagonal(
             entry = jac_offsets[body] + local - body_dof_starts[body]
             t, w = _packed_column(jt, entry), _packed_column(jw, entry)
             value += mass[body] * wp.dot(t, t) + wp.dot(w, world * w)
-    elif i >= x_start and i < x_start + 3 * ids.shape[0]:
-        value = type(dt)(particle_mass[ids[(i - x_start) / 3]])
+    elif scalar >= 0:
+        value = type(dt)(particle_mass[ids[scalar / 3]])
     else:
         return
     out[i] = value / (dt * dt)

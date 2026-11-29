@@ -11,10 +11,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic import world_fields
+from newton._src.solvers.monolithic import coupled_kernels as kernels
+from newton._src.solvers.monolithic import producers, world_fields
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
 from newton._src.solvers.monolithic.problem import _MonolithicProblem
+from newton._src.solvers.monolithic.tet_assembly import build_tet_triplet_pattern
 from newton._src.solvers.monolithic.tet_precision import TetObjective
 from newton.tests.test_monolithic_solver_step_control import _Reads
 from newton.tests.test_monolithic_tet_multibody import (
@@ -179,6 +181,130 @@ def test_several_tets_in_several_worlds(test, device):
             np.testing.assert_array_equal(per_world, per_tet.reshape(3, 2).min(axis=1))
 
 
+def test_tet_rows_of_several_worlds(test, device):
+    """The tet producer's kernels, the trial update and the mass diagonal reach each world's own tet rows."""
+    worlds, particles = 3, 2
+    for tet_first in (False, True):
+        tet, rigid = (0, 6) if tet_first else (6, 0)
+        actors = []
+        for world in range(worlds):
+            pair = (("tet", 12 * world + tet, 6), ("rigid", 12 * world + rigid, 6))
+            actors.extend(sorted(pair, key=lambda actor: actor[1]))
+        layout = MonolithicLinearLayout(
+            0,
+            particles * worlds,
+            tet_scalar_offset=tet,
+            actor_ranges=tuple(actors),
+            rigid_ranges=tuple((world, 12 * world + rigid) for world in range(worlds)),
+            world_segments=tuple(range(0, 12 * worlds + 1, 12)),
+        )
+        n, count = layout.scalar_dof_count, particles * worlds
+        rows, start, step = layout.indices("tet"), layout.x_scalar_offset, wp.vec2i(*layout.tet_row_step())
+        other = np.setdiff1d(np.arange(n), rows)
+        rng = np.random.default_rng(5)
+        # Model particles 1, 3, 5, ... are the dynamic ones.
+        ids_host = 1 + 2 * np.arange(count)
+        ids = wp.array(ids_host, dtype=int, device=device)
+        mapping_host = np.full(2 * count + 1, -1)
+        mapping_host[ids_host] = np.arange(count)
+        a, b = rng.normal(size=(2, 2 * count + 1, 3))
+
+        def vectors(values):
+            return wp.array(values, dtype=wp.vec3d, device=device)
+
+        def filled(n=n):
+            return wp.full(n, 7.0, dtype=wp.float64, device=device)
+
+        values = rng.normal(size=3 * count)
+        with test.subTest(tet_first=tet_first):
+            out = filled()
+            inputs = [wp.array(values, dtype=wp.float64, device=device), start, step, out]
+            wp.launch(producers._scatter_values, 3 * count, inputs, device=device)
+            np.testing.assert_array_equal(out.numpy()[rows], values)
+            np.testing.assert_array_equal(out.numpy()[other], 7.0)
+            wp.launch(producers._add_offset, 3 * count, inputs, device=device)
+            np.testing.assert_array_equal(out.numpy()[rows], values + values)
+            np.testing.assert_array_equal(out.numpy()[other], 7.0)
+            out = filled()
+            wp.launch(producers._particle_coordinates, 3 * count, [vectors(a), ids, start, step, out], device=device)
+            np.testing.assert_array_equal(out.numpy()[rows], np.abs(a[ids_host]).ravel())
+            np.testing.assert_array_equal(out.numpy()[other], 7.0)
+            out = filled()
+            inputs = [vectors(a), vectors(b), ids, start, step, out]
+            wp.launch(producers._particle_difference, 3 * count, inputs, device=device)
+            np.testing.assert_array_equal(out.numpy()[rows], (b[ids_host] - a[ids_host]).ravel())
+            np.testing.assert_array_equal(out.numpy()[other], 7.0)
+            # The trial displacement of a particle is read from its own rows of the direction.
+            direction = rng.normal(size=n)
+            trial, velocity, displacement = (vectors(np.zeros_like(a)) for _ in range(3))
+            wp.launch(
+                kernels.particle_trial,
+                len(a),
+                [
+                    vectors(a),
+                    vectors(b),
+                    wp.array(mapping_host, dtype=int, device=device),
+                    wp.array(direction, dtype=wp.float64, device=device),
+                    start,
+                    step,
+                    wp.float64(0.5),
+                    wp.float64(DT),
+                    trial,
+                    velocity,
+                    displacement,
+                ],
+                device=device,
+            )
+            expected = np.zeros_like(a)
+            expected[ids_host] = a[ids_host] + 0.5 * direction[rows].reshape(count, 3)
+            np.testing.assert_array_equal(displacement.numpy(), expected)
+            # The mass diagonal of a tet row is the mass of its particle; other rows are left alone.
+            masses = rng.uniform(1.0, 2.0, size=len(a)).astype(np.float32)
+            empty = wp.zeros(0, dtype=int, device=device)
+            out = filled()
+            wp.launch(
+                kernels.dynamic_diagonal,
+                n,
+                [
+                    wp.zeros((0, 0), dtype=wp.vec3d, device=device),
+                    wp.zeros((0, 0), dtype=wp.vec3d, device=device),
+                    wp.zeros(0, dtype=wp.mat33d, device=device),
+                    wp.zeros(0, dtype=wp.float64, device=device),
+                    wp.zeros(0, dtype=wp.mat33d, device=device),
+                    wp.zeros(0, dtype=wp.float64, device=device),
+                    ids,
+                    wp.array(masses, dtype=float, device=device),
+                    wp.float64(DT),
+                    wp.full(n, -1, dtype=int, device=device),
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    start,
+                    step,
+                    out,
+                ],
+                device=device,
+            )
+            np.testing.assert_array_equal(
+                out.numpy()[rows], np.repeat(np.float64(masses[ids_host]), 3) / np.float64(DT) ** 2
+            )
+            np.testing.assert_array_equal(out.numpy()[other], 7.0)
+        # The fixed triplet pattern of the elements names the same rows.
+        elements = np.array([[1, 3, 5, 7], [9, 11, 0, 2]][: 1 + (count > 4)])
+        pattern = build_tet_triplet_pattern(
+            elements, mapping_host, x_dof_start=start, particle_rows=layout.particle_rows()
+        )
+        block = build_tet_triplet_pattern(elements, mapping_host, x_dof_start=start)
+        first = layout.particle_rows()
+        np.testing.assert_array_equal(pattern.global_rows.reshape(-1, 9)[:, 0], first[pattern.ax_rows])
+        np.testing.assert_array_equal(pattern.global_columns.reshape(-1, 9)[:, 0], first[pattern.ax_columns])
+        test.assertFalse(np.array_equal(pattern.global_rows, block.global_rows))
+        np.testing.assert_array_equal(pattern.ax_rows, block.ax_rows)
+        with test.assertRaisesRegex(ValueError, "particle_rows must give the first row of each of 6 dynamic particles"):
+            build_tet_triplet_pattern(elements, mapping_host, x_dof_start=start, particle_rows=first[:-1])
+
+
 def test_tet_groups_by_world(test, device):
     """Tets are named within their world: one tet per world is "tet", several are numbered from 0 in each world."""
     solver = tet_solver(device, offsets=(0.0, 0.1), gravity=(0.0, 0.0, 0.0))
@@ -290,6 +416,7 @@ for function in (
     test_per_tet_det_f_in_the_evaluation_read,
     test_inversion_of_one_tet_in_the_control_record,
     test_several_tets_in_several_worlds,
+    test_tet_rows_of_several_worlds,
     test_tet_groups_by_world,
     test_tet_contact_producer_is_single_world,
 ):

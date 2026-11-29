@@ -133,6 +133,7 @@ def test_multitree_objective(test, device):
             k.dof_body_starts,
             k.dof_body_ends,
             k.count,
+            wp.vec2i(1, 0),
             diagonal,
         ],
         device=device,
