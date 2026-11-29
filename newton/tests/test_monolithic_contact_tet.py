@@ -2003,12 +2003,16 @@ def test_truncated_curvature_matches_reference(test, device):
             if fixed:
                 s, _target, begin, end = contact.contacts.numpy()[i]
                 particles, beta, weight = slot_sample(contact, s)
+                # The reference's sign comes from the winding number; d = sign D with D > 0 recovers it, so the two
+                # oracle calls differ only in the dynamic restriction.
+                sign = float(np.sign(r["d"]))
+                test.assertNotEqual(sign, 0.0)
                 everything = oracle.soft_min_response(
                     particles,
                     beta,
                     x,
                     contact.host_tables.triangles[contact.pairs.numpy()[begin:end]],
-                    1.0,
+                    sign,
                     weight,
                     contact.thickness,
                     contact.stiffness,
@@ -2122,9 +2126,10 @@ def test_kernel_overloads_are_declared_at_import(test, device):
     """A generic kernel overload first created at launch changes the tet contact module, which is then rebuilt with
     all earlier overloads (16 builds, 2.2 h of CUDA compile from a cold cache before b76926c1). The FP32 and FP64
     overloads of every generic kernel of the module are declared at import, so building and evaluating the tilted-cube
-    pair (111 frozen contacts) with an FP64 and an FP32 solver in a fresh interpreter launches every generic kernel of
-    the module, the response kernel included, and adds no overload: one module build covers both precisions. Host-side
-    bookkeeping, the same on every device, so the probe runs on the CPU."""
+    pair (111 frozen contacts, asserted) with an FP64 and an FP32 solver in a fresh interpreter launches every generic
+    kernel of the module, the response kernel included, and adds no overload: one module build covers both precisions.
+    The probe's report is written to stderr. Host-side bookkeeping, the same on every device, so the probe runs on
+    the CPU."""
     result = subprocess.run(
         [sys.executable, "-c", _OVERLOAD_PROBE],
         capture_output=True,
@@ -2136,12 +2141,14 @@ def test_kernel_overloads_are_declared_at_import(test, device):
     lines = [line for line in result.stdout.splitlines() if line.startswith("OVERLOADS ")]
     test.assertEqual(result.returncode, 0, result.stderr[-2000:])
     test.assertEqual(len(lines), 1, result.stdout[-2000:])
+    print(f"tet contact overload probe: {lines[0]}", file=sys.stderr)
     report = json.loads(lines[0][len("OVERLOADS ") :])
     generic = sorted(report["before"])
     test.assertIn("_respond", generic)
     for precision, run in report["runs"].items():
         with test.subTest(precision=precision):
-            test.assertGreater(run["contacts"], 0)
+            # The fixture's frozen contact count at the start (as test 3 pins its 29 one-term contacts).
+            test.assertEqual(run["contacts"], 111, run)
             test.assertTrue(set(generic) <= set(run["launched"]), run["launched"])
     test.assertEqual(report["after"], report["before"])
     test.assertTrue(all(len(keys) == 2 for keys in report["before"].values()), report["before"])
