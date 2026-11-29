@@ -235,12 +235,16 @@ class MonolithicLinearLayout:
         """Derive the supported linear view without imposing an actor order."""
         arms = [actor for actor in table.actors if actor.kind == "articulation"]
         tets = [actor for actor in table.actors if actor.kind == "tet"]
-        if len(tets) > 1:
-            raise ValueError("Coupled entry permits at most one tet")
+        # Tet actors share one objective over one row range: contiguous, in ascending tet number k.
+        for k, (tet, following) in enumerate(itertools.pairwise(tets)):
+            if tet.source_index != k or following.dof_start != tet.dof_start + tet.dof_count:
+                raise ValueError("Tet actors must be contiguous rows in ascending tet order")
+        if tets and tets[-1].source_index != len(tets) - 1:
+            raise ValueError("Tet actors must be contiguous rows in ascending tet order")
         arm, tet = next(iter(arms), None), next(iter(tets), None)
         return cls(
             sum(a.dof_count for a in arms),
-            0 if tet is None else len(tet.dynamic_particle_indices),
+            sum(len(t.dynamic_particle_indices) for t in tets),
             0 if arm is None else arm.dof_start,
             0 if tet is None else tet.dof_start,
             table.identity,
@@ -292,6 +296,9 @@ class MonolithicLinearLayout:
         rigid_ids = {start: source for source, start in self.rigid_ranges}
         material_ids = {(kind, start): (source, xyz, theta) for kind, source, start, xyz, theta in self.material_ranges}
         arm_ids = {start: source for source, start, _ in self.articulation_ranges}
+        # One tet keeps the group "tet"; several are named by tet number k (their order among ``actors``).
+        multiple_tets = sum(kind == "tet" for kind, _, _ in actors) > 1
+        tet_number = 0
         for kind, start, count in actors:
             if kind == "rigid":
                 groups.extend(
@@ -305,6 +312,10 @@ class MonolithicLinearLayout:
                     groups.append((f"{kind}_{source}_theta", start + xyz, theta))
             elif kind == "articulation" and count and trees > 1:
                 groups.append((f"articulation_{arm_ids[start]}", start, count))
+            elif kind == "tet" and multiple_tets:
+                if count:
+                    groups.append((f"tet_{tet_number}_x", start, count))
+                tet_number += 1
             elif count:
                 groups.append((kind, start, count))
         return groups
@@ -321,13 +332,22 @@ class MonolithicLinearLayout:
 
         Each world contributes the group of all its rows, named ``"global"``,
         followed by its actor groups, named as in a layout of that world alone:
-        a world with one articulation calls it ``"articulation"``. A group has
-        the same position within its world in a batch and alone. For one world
-        this is :attr:`groups` with world 0.
+        a world with one articulation calls it ``"articulation"``, and its tets
+        are numbered from 0. A group has the same position within its world in
+        a batch and alone. For one world this is :attr:`groups` with world 0.
+
+        A tet without rows still counts in the numbering of its world, as in
+        :attr:`groups`. It has no rows to place it: it is taken into the world
+        whose rows start where it stands (the last world when it stands at the
+        end of the layout).
         """
-        table = []
+        table, end = [], self.scalar_dof_count
         for world, (first, last) in enumerate(itertools.pairwise(self.world_segments)):
-            actors = [actor for actor in self.actor_ranges if first <= actor[1] < last and actor[2]]
+            actors = [
+                (kind, start, count)
+                for kind, start, count in self.actor_ranges
+                if (first <= start < last or (not count and start == last == end)) and (count or kind == "tet")
+            ]
             trees = len({start for _, start, _ in self.articulation_ranges if first <= start < last})
             table.append((world, "global", first, last - first))
             table.extend((world, *group) for group in self._actor_groups(actors, trees))

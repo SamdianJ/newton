@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "status": "frozen",
+  "scene": "E3",
+  "kind": "bin",
+  "description": "P9e E3 drop into a bin (PRD section 5, K11): eight 40 mm cube_r1 blocks in a 2 x 2 x 2 arrangement (4 mm apart horizontally, 4 mm from the walls), bottom layer 5 mm above the floor, top layer 5 mm above the bottom layer; static bin = ground plane floor plus four static box walls (body -1, 10 mm thick, 120 mm high, inner 92 mm x 92 mm). 1.5 s fall and settle, 1.0 s rest (2500 steps). DCD limit, frozen with this recipe: relative approach per step <= dcd_max_relative_approach_m (0.5 mm). Frozen by user approval 2026-11-21 (P9e K11).",
+  "dt_s": 0.001,
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    -9.81
+  ],
+  "particle_radius_m": 0.0002,
+  "shape_margin_m": 0.0,
+  "min_initial_gap_m": 0.0005,
+  "ground": {
+    "type": "plane",
+    "height_m": 0.0
+  },
+  "solver": {
+    "contact_stiffness": 10000000.0,
+    "friction_coefficient": 0.5,
+    "friction_velocity_scale": 0.01,
+    "normal_smoothing": 0.0001,
+    "material_model": "smith_log_stabilized",
+    "mass_mode": "consistent",
+    "min_det_f_guard": 0.2,
+    "newton_max_iterations": 20,
+    "line_search_max_iterations": 8,
+    "linear_max_iterations": 300,
+    "publish_policy": "current_iterate"
+  },
+  "phases": [
+    {
+      "name": "settle",
+      "steps": 1500,
+      "driven": false
+    },
+    {
+      "name": "rest",
+      "steps": 1000,
+      "driven": false
+    }
+  ],
+  "bodies": [
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        -0.022,
+        -0.022,
+        0.025
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        0.022,
+        -0.022,
+        0.025
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        -0.022,
+        0.022,
+        0.025
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        0.022,
+        0.022,
+        0.025
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        -0.022,
+        -0.022,
+        0.07
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        0.022,
+        -0.022,
+        0.07
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        -0.022,
+        0.022,
+        0.07
+      ]
+    },
+    {
+      "asset": "cube_r1",
+      "position_m": [
+        0.022,
+        0.022,
+        0.07
+      ]
+    }
+  ],
+  "bin": {
+    "inner_half_extents_m": [
+      0.046,
+      0.046
+    ],
+    "wall_thickness_m": 0.01,
+    "wall_height_m": 0.12
+  },
+  "dcd_max_relative_approach_m": 0.0005
+}

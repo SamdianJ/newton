@@ -108,6 +108,14 @@ def test_legacy_and_published_force(test, device):
 
 
 class TestContactFullOracle(unittest.TestCase):
+    def test_several_tets_are_rejected(self):
+        """The full oracle serves single-tet scenes; an actor table with two tet actors is rejected (P9e K15)."""
+        from newton.tests.test_monolithic_tet_multibody import tet_solver  # noqa: PLC0415
+
+        run = tet_solver("cpu")
+        with self.assertRaisesRegex(ValueError, "full contact oracle supports at most one tet actor; .* has 2"):
+            evaluate_full(run.model, run._actors, None, None, radius=0.001)
+
     def test_nonfinite_native_input(self):
         """Fail an invalid native state rather than classify it as a spatial omission."""
         run = contact_solver(contact_scene("cpu", "R-T"))

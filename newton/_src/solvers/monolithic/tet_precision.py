@@ -4,6 +4,7 @@
 """Native FP64/FP32 tet E/r from the formula source shared with the tangent assembly."""
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -69,6 +70,12 @@ def _particles(
         wp.atomic_max(flags, 0, 2)
     parts[0, i] = inertia
     parts[1, i] = external
+
+
+@wp.kernel
+def _world_min_det(tet_min_det: wp.array[Any], world_of_tet: wp.array[int], min_det: wp.array[Any]):
+    k = wp.tid()
+    wp.atomic_min(min_det, world_of_tet[k], tet_min_det[k])
 
 
 @wp.kernel
@@ -204,6 +211,9 @@ def _particle_worlds(indices, tet_world, ids, particle_count, world_count):
 class TetObjective:
     """Own native E/r scratch; input coordinates and step history remain read-only."""
 
+    RUN_WARNING_RATIO = 4
+    """Contiguous element runs per tet above which construction warns (several tets only)."""
+
     def __init__(
         self,
         model,
@@ -216,7 +226,16 @@ class TetObjective:
         allow_cloth=False,
         tet_world=None,
         world_count=1,
+        element_tet=None,
     ):
+        """``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
+
+        With one tet it is None: ``tet_min_det_f`` stays None, the element kernel runs once over all elements and
+        writes ``min_det_f``, as before. With several tets the element kernel runs once per contiguous run of
+        elements of one tet (one launch per run, so an element order that alternates between tets costs one launch
+        per element) and writes ``tet_min_det_f`` per tet; ``min_det_f`` of a world is then the minimum of
+        ``tet_min_det_f`` over its tets, taken on the device. More than ``RUN_WARNING_RATIO`` runs per tet raises
+        a RuntimeWarning. Several tets in several worlds are not supported yet."""
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Tet E/r requires float64 or float32")
         self.dtype = dtype
@@ -282,6 +301,48 @@ class TetObjective:
         self.min_det_f = wp.zeros(self.world_count, dtype=self.dtype, device=model.device)
         self.flags = wp.zeros(1, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
+        self.tet_min_det_f, self._element_runs = None, ()
+        if element_tet is not None:
+            element_tet = np.asarray(element_tet, dtype=np.int32)
+            if element_tet.shape != (model.tet_count,) or element_tet.min(initial=0) < 0:
+                raise ValueError("element_tet requires one nonnegative tet number per element")
+            if self.world_count != 1:
+                # A run's det F slot is one element: with several worlds it must become one per (world, tet).
+                raise ValueError(f"Several tets require one world, got {self.world_count} worlds")
+            self.tet_min_det_f = wp.zeros(int(element_tet.max()) + 1, dtype=self.dtype, device=model.device)
+            # World of each tet k: the tet's smallest det F enters the minimum of that world.
+            self._world_of_tet = wp.zeros(self.tet_min_det_f.size, dtype=int, device=model.device)
+            # Several tets: ``_elements`` runs once per contiguous element run of one tet, on views of the
+            # element arrays, with that tet's min det F slot as its ``min_det``. The guard flag and the per-tet
+            # minimum then come from the same det F in the same kernel; ``_elements`` itself is unchanged.
+            physics, runs, start = self.physics, [], 0
+            for end in range(1, model.tet_count + 1):
+                if end == model.tet_count or element_tet[end] != element_tet[start]:
+                    k = int(element_tet[start])
+                    runs.append(
+                        (
+                            end - start,
+                            physics.indices[start:end],
+                            physics.poses[start:end],
+                            physics.materials[start:end],
+                            physics.coefficients[start:end],
+                            self._residual_terms[4 * start : 4 * end],
+                            self._absolute_terms[4 * start : 4 * end],
+                            self._element_parts[:, start:end],
+                            self.tet_world[start:end],
+                            self.tet_min_det_f[k : k + 1],
+                        )
+                    )
+                    start = end
+            self._element_runs = tuple(runs)
+            if len(runs) > self.RUN_WARNING_RATIO * len(set(element_tet.tolist())):
+                warnings.warn(
+                    f"The tet elements form {len(runs)} contiguous runs for {len(set(element_tet.tolist()))} tets "
+                    f"(more than {self.RUN_WARNING_RATIO} per tet); the element kernel launches once per run. "
+                    "Add each tet body's elements contiguously to the Model to avoid the extra launches.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     def evaluate(self, x, xn, vn, forces, gravity, *, dt, min_det_f_guard=0.2, displacement=None, dt_buffer=None):
         """Evaluate directly in the selected dtype, without promoting a rounded residual.
@@ -353,31 +414,78 @@ class TetObjective:
             ],
             device=self.model.device,
         )
-        wp.launch(
-            _elements,
-            self.model.tet_count,
-            [
-                xn,
-                displacement,
-                vn,
-                physics.indices,
-                physics.poses,
-                physics.materials,
-                self.mapping,
-                physics.coefficients,
-                int(physics.material_model == "smith_log_stabilized"),
-                physics.mass_mode == "consistent",
-                self.dtype(dt) if dt_buffer is None else dt_buffer,
-                self.dtype(min_det_f_guard),
-                self._residual_terms,
-                self._absolute_terms,
-                self._element_parts,
-                self.tet_world,
-                self.min_det_f,
-                self.flags,
-            ],
-            device=self.model.device,
-        )
+        if not self._element_runs:
+            wp.launch(
+                _elements,
+                self.model.tet_count,
+                [
+                    xn,
+                    displacement,
+                    vn,
+                    physics.indices,
+                    physics.poses,
+                    physics.materials,
+                    self.mapping,
+                    physics.coefficients,
+                    int(physics.material_model == "smith_log_stabilized"),
+                    physics.mass_mode == "consistent",
+                    self.dtype(dt) if dt_buffer is None else dt_buffer,
+                    self.dtype(min_det_f_guard),
+                    self._residual_terms,
+                    self._absolute_terms,
+                    self._element_parts,
+                    self.tet_world,
+                    self.min_det_f,
+                    self.flags,
+                ],
+                device=self.model.device,
+            )
+        else:
+            self.tet_min_det_f.fill_(float("inf"))
+            for (
+                count,
+                indices,
+                poses,
+                materials,
+                coefficients,
+                terms,
+                absolute,
+                parts,
+                worlds,
+                slot,
+            ) in self._element_runs:
+                wp.launch(
+                    _elements,
+                    count,
+                    [
+                        xn,
+                        displacement,
+                        vn,
+                        indices,
+                        poses,
+                        materials,
+                        self.mapping,
+                        coefficients,
+                        int(physics.material_model == "smith_log_stabilized"),
+                        physics.mass_mode == "consistent",
+                        self.dtype(dt) if dt_buffer is None else dt_buffer,
+                        self.dtype(min_det_f_guard),
+                        terms,
+                        absolute,
+                        parts,
+                        worlds,
+                        slot,
+                        self.flags,
+                    ],
+                    device=self.model.device,
+                )
+            # A world's smallest det F is the smallest of its tets (an exact minimum).
+            wp.launch(
+                _world_min_det,
+                self.tet_min_det_f.size,
+                [self.tet_min_det_f, self._world_of_tet, self.min_det_f],
+                device=self.model.device,
+            )
         wp.launch(
             _accumulate_rows,
             self.residual.size,

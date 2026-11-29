@@ -45,16 +45,23 @@ def _copy_flag(source: wp.array[int], index: int, flags: wp.array2d[int]):
 
 @wp.kernel
 def _pack_evaluation(
-    sums: wp.array2d[Any], minimum: wp.array[Any], flags: wp.array2d[int], packet: wp.array2d[wp.float64]
+    sums: wp.array2d[Any],
+    minimum: wp.array[Any],
+    flags: wp.array2d[int],
+    tet_minimum: wp.array[Any],
+    packet: wp.array2d[wp.float64],
 ):
-    # Per world: energy, absolute energy, smallest det F, then the finite flag and one flag per check.
+    # Per world: energy, absolute energy, smallest det F, then the finite flag and one flag per check. With
+    # several tets (one world), the smallest det F of each tet follows.
     world, column = wp.tid()
     if column < 2:
         packet[world, column] = wp.float64(sums[world, column])
     elif column == 2:
         packet[world, column] = wp.float64(minimum[world])
-    else:
+    elif column < 3 + flags.shape[1]:
         packet[world, column] = wp.float64(flags[world, column - 3])
+    else:
+        packet[world, column] = wp.float64(tet_minimum[column - 3 - flags.shape[1]])
 
 
 @wp.kernel
@@ -192,9 +199,14 @@ class _MonolithicProblem:
                 )
         self._group_energies(count, solver._dtype, solver.model.device)
         self.flags = wp.zeros((worlds.count, 1 + len(self.checks)), dtype=int, device=solver.model.device)
-        # One read per evaluation: energies, det F minimum and flags, transported losslessly as float64.
+        # One read per evaluation: energies, det F minimum and flags, transported losslessly as float64. Several
+        # tets add the min det F of each tet (TetObjective keeps them for one world only).
+        per_tet = getattr(solver._tet, "tet_min_det_f", None)
+        self._tet_minimum = wp.zeros(0, dtype=solver._dtype, device=solver.model.device) if per_tet is None else per_tet
         self.evaluation_packet = wp.zeros(
-            (worlds.count, 3 + self.flags.shape[1]), dtype=wp.float64, device=solver.model.device
+            (worlds.count, 3 + self.flags.shape[1] + self._tet_minimum.size),
+            dtype=wp.float64,
+            device=solver.model.device,
         )
         self.domain_flags = wp.zeros(worlds.count, dtype=int, device=solver.model.device)
         self.assembly_flags = wp.zeros(
@@ -420,6 +432,7 @@ class _MonolithicProblem:
                     "rigid": "rigid_blocks",
                     "cloth": "material_blocks",
                     "cable": "material_blocks",
+                    "tet": "tet_blocks",
                 }[actor.kind]
             if actor is None:
                 floor = solver._config.residual_floor_global
@@ -897,13 +910,13 @@ class _MonolithicProblem:
             wp.launch(
                 _pack_evaluation,
                 self.evaluation_packet.shape,
-                [self.energy_reduction.result, minimum, self.flags, self.evaluation_packet],
+                [self.energy_reduction.result, minimum, self.flags, self._tet_minimum, self.evaluation_packet],
                 device=solver.model.device,
             )
 
         minimum = solver._tet.min_det_f
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
-        result_buffers.extend((minimum, self.evaluation_packet))
+        result_buffers.extend((minimum, self._tet_minimum, self.evaluation_packet))
         result_buffers.extend((row_world, self._single_world, energy_world))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
@@ -914,17 +927,22 @@ class _MonolithicProblem:
         # The only read of an evaluation; a failure message reads the flagged check's own array as well.
         packet = self.evaluation_packet.numpy()
         native = solver._numpy_dtype
-        flags = self._flagged(packet[:, 3:].astype(np.int32))
+        flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 raise _StepFailure(
                     statuses.get(int(flags[index]), solver.Status.NONFINITE),
-                    f"{message}: {source.numpy().tolist()}",
+                    # A callable message reads its own failure detail (only on this failure path).
+                    message(source) if callable(message) else f"{message}: {source.numpy().tolist()}",
                 )
         energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
         solver._metrics["min_det_f"] = float(packet[:, 2].min())
+        if self._tet_minimum.size:
+            # Several tets: the min det F of each tet k (diagnostic) came with the packet.
+            tets = native(packet[0, 3 + self.flags.shape[1] :])
+            solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in tets)
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute

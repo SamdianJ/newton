@@ -11,7 +11,7 @@ import numpy as np
 
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton.examples.softbody.monolithic_recording import state_arrays
-from scripts.monolithic_reference.check_recording import sha
+from scripts.monolithic_reference.check_recording import require_single_tet, sha
 from scripts.monolithic_reference.contact_routes import spatial_parameters
 
 FRAME_FIELDS = {
@@ -138,6 +138,7 @@ def _context(directory, expected_run=None):
             _equal(archive[name], value, name)
     _equal(metadata["config_digest"], run._kinematics.digest.hex(), "physical digest")
     canonical = ActorTable.from_model(model)
+    require_single_tet(canonical, "Actor recording")
     ids = [(a.kind, a.source_index) for a in canonical.actors]
     order = [ids.index((a["kind"], a["source_index"])) for a in metadata["layout"]["actors"]]
     table = ActorTable.from_model(model, actor_order=order)

@@ -9,7 +9,7 @@ Monolithic Coupled Solver
 .. experimental::
 
    :mod:`newton.solvers.experimental.monolithic` supports one world with
-   independent articulations with fixed or floating (FREE) roots, at most one connected tetrahedral body, single-body
+   independent articulations with fixed or floating (FREE) roots, any number of disjoint tetrahedral bodies, single-body
    world-root FREE rigid actors and independent cloth/open cables. Any of these
    may be absent, but the scene needs at least one dynamic degree of freedom.
    Every scene uses the same step pipeline and contact path; see
@@ -272,6 +272,37 @@ qualification is rejected without falling back to resampling.
 
 The coupled solver evaluates contact internally and does not accept external
 Contacts or collision scheduling configuration.
+
+Several tetrahedral bodies
+--------------------------
+
+Each connected component of ``Model.tet_indices`` (tets that share particles)
+is one tet body. The bodies are numbered ``k = 0, 1, ...`` by their smallest
+particle id; each owns its particles and one block of rows, the blocks are
+contiguous in tet order, and every body must be a closed manifold whose
+boundary triangles appear exactly once in ``Model.tri_indices`` (cloth faces
+excluded). A boundary error names the body (``tet k``) when there is more than
+one. All tet particles must share one world and one radius. Materials are per
+tet (``Model.tet_materials``); ``material_model``, ``mass_mode`` and the det F
+guard are solver-wide. The bodies share one tet objective, assembly pattern and
+preconditioner, so a single body keeps its layout, convergence names and
+numerics.
+
+With more than one body each has its own convergence group ``tet_<k>_x``: its
+tolerances use only its own reference residual, and its ratios are reported in
+``Stats.variational["tet_blocks"]`` instead of ``convergence_ratio_x``.
+``Stats.variational["per_tet_min_det_f"]`` lists the minimum det F of each body,
+and a ``TET_INVERSION`` failure names the bodies below the guard. Tet-shape
+pairs in ``actor_contact_pairs`` are split per body and carry a ``"tet"`` key;
+a single body keeps the records without it. Tet pair records exist only for
+actor-sampled contact: FREE rigid targets (kind ``R-T``) and, when the scene
+has cloth or cables, every particle-colliding shape (kind ``tet-shape``).
+Without cloth or cables, tet contact with static shapes and articulation links
+uses the legacy sample path and produces no pair record, so a scene of tets and
+static shapes only (such as a stack or a bin) has none.
+Different tet bodies do not touch
+each other: there is no tet-tet contact, so overlapping bodies pass through
+each other.
 
 Floating bases, capsules and self-collision
 -------------------------------------------
