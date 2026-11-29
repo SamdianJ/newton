@@ -31,6 +31,48 @@ class TestRigidStackMonitoring(unittest.TestCase):
             self.assertTrue((output / "recording/final.npz").is_file())
             self.assertTrue((output / "steps.jsonl.gz").is_file())
 
+    def test_predictor_fallback_diagnostics(self):
+        """Record each step's restart from the step start and report the count and steps in the summary."""
+        import gzip  # noqa: PLC0415
+        import json  # noqa: PLC0415
+
+        from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic  # noqa: PLC0415
+        from scripts.monolithic_reference import run_rigid_stack  # noqa: PLC0415
+
+        model = stack_scene("cpu")
+        domain, forced = SolverMonolithic._domain, []
+
+        def outside_at_step_two(solver, state):
+            # The prediction of the second step leaves the local domain once.
+            if solver._step_generation == 2 and not forced:
+                forced.append(state)
+                return False
+            return domain(solver, state)
+
+        class Audit:
+            def __init__(self, *args):
+                pass
+
+            def evaluate(self):
+                return {"status": "PASS_FULL_RESIDUAL"}
+
+        motion = {"com": np.zeros((model.body_count, 3))}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(run_rigid_stack, "stack_scene", return_value=model),
+            patch.object(run_rigid_stack, "expected_loads", return_value={}),
+            patch.object(run_rigid_stack, "measure", return_value=({}, motion, {})),
+            patch.object(run_rigid_stack, "step_errors", return_value=[]),
+            patch.object(run_rigid_stack, "ContactSystemAudit", Audit),
+            patch.object(SolverMonolithic, "_domain", outside_at_step_two),
+        ):
+            summary = run_rigid_stack.record_run(Path(directory), max_steps=3, device="cpu")
+            with gzip.open(Path(directory) / "steps.jsonl.gz", "rt") as log:
+                rows = [json.loads(line) for line in log]
+        self.assertEqual(len(forced), 1)
+        self.assertEqual([row["predictor_fallbacks"] for row in rows], [0, 1, 0])
+        self.assertEqual((summary["predictor_fallbacks"], summary["predictor_fallback_steps"]), (1, [2]))
+
     def test_box_penetration(self):
         """Detect ground/box overlap and reject an AABB-only false collision."""
         rotations = np.repeat(np.eye(3)[None], 2, axis=0)

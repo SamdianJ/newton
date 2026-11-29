@@ -210,6 +210,7 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
                     "new_captures": capture_count(run) - captures,
                     "pcg_plan_changed": plan is not getattr(run._linear, "_masked_pcg_plan", None),
                     "newton_iterations": stats.nonlinear_iterations,
+                    "predictor_fallbacks": stats.predictor_fallbacks,
                     "pcg_iterations": stats.linear_iterations,
                     "trials": len(stats.variational["trials"]),
                     "rejected_trials": sum(not t.get("accepted", False) for t in stats.variational["trials"]),
@@ -298,6 +299,9 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
         "counts": counts,
         "published_steps": counts["CONVERGED"],
         "planned_steps": case["steps"],
+        # Steps restarted from their start instead of the inertial prediction (diagnostic).
+        "predictor_fallbacks": sum(r["predictor_fallbacks"] for r in rows),
+        "predictor_fallback_steps": [r["step"] for r in rows if r["predictor_fallbacks"]],
         "errors": errors,
         "performance": performance,
         "metrics": metrics,

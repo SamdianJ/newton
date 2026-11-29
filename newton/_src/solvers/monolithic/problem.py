@@ -10,9 +10,10 @@ import numpy as np
 import warp as wp
 
 from . import iteration_device, state_checks
+from .contact import ContactStatus
 from .convergence import Unit
 from .linear_types import MonolithicPcgConfig
-from .producers import validate_row_partition
+from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
@@ -86,6 +87,8 @@ class _MonolithicProblem:
                     raise ValueError(f"Missing nonlinear phase {name}: {producer.name}")
         self._energy_bindings = tuple(binding for producer in self.producers for binding in producer.energies)
         self._check_bindings = tuple(binding for producer in self.producers for binding in producer.checks)
+        # The shape-contact geometry check: the one whose failure at the inertial prediction restarts the step.
+        self._contact_geometry = next((p.checks[0] for p in self.producers if isinstance(p, ContactProducer)), None)
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
         self._finite_bindings = (
             (solver, "_complete_r"),
@@ -417,6 +420,30 @@ class _MonolithicProblem:
             solver._variational["trials"].append({"accepted": False, "domain_failure": str(error)})
             return None
 
+    def contact_geometry_failure(self, error):
+        """Return whether a failed evaluation is only the shape-contact check rejecting sample geometry.
+
+        The check must report invalid or uncertified sample geometry (codes 2 and 5) and nothing else: no
+        other code among its reported codes (a nonfinite sample, a pool failure without a sample), no other
+        failed check and a finite evaluation, including its reduced energy, whose finite terms can still
+        overflow in their sum. Failures without a check source never qualify. Call it right after the
+        failed evaluation: only then does the reduction hold that evaluation's result. It reads the
+        reduction back only when every other condition holds; failed trials never call it.
+        """
+        geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
+        values = error.values
+        return bool(
+            self._contact_geometry is not None
+            and error.check is self._contact_geometry
+            and error.code in (ContactStatus.INVALID_GEOMETRY, ContactStatus.UNCERTIFIED_BOUNDARY)
+            and not error.concurrent
+            and values is not None
+            and len(values) > 2
+            and values[2] != 0
+            and values[2] & ~geometry == 0
+            and np.all(np.isfinite(self.energy_reduction.result.numpy()[0]))
+        )
+
     def accept(self):
         solver = self.solver
         solver._accepted, solver._trial = solver._trial, solver._accepted
@@ -588,9 +615,16 @@ class _MonolithicProblem:
         flags = self.flags.numpy()
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
+                code = int(flags[index])
+                values = tuple(int(value) for value in source.numpy())
                 raise _StepFailure(
-                    statuses.get(int(flags[index]), solver.Status.NONFINITE),
-                    f"{message}: {source.numpy().tolist()}",
+                    statuses.get(code, solver.Status.NONFINITE),
+                    f"{message}: {list(values)}",
+                    check=self._check_bindings[index - 1],
+                    code=code,
+                    values=values,
+                    # The first failed check is raised; the finiteness flag and later checks may hide behind it.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
                 )
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):

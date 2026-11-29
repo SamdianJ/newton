@@ -179,7 +179,11 @@ class Example:
                 self.log.flush()
             self.rows.append(
                 {k: v for k, v in row.items() if k != "stats"}
-                | {"min_det_f": stats.min_det_f, "newton": stats.nonlinear_iterations}
+                | {
+                    "min_det_f": stats.min_det_f,
+                    "newton": stats.nonlinear_iterations,
+                    "predictor_fallbacks": stats.predictor_fallbacks,
+                }
             )
             self.sim_time = self.case.steps * DT
             if self.case.failed:
@@ -204,6 +208,9 @@ class Example:
                 for label in ("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE")
             },
             "zero_accepted_steps": [r["step"] for r in successful if r["zero_accepted"]],
+            # Steps restarted from their start instead of the inertial prediction (diagnostic).
+            "predictor_fallbacks": sum(r["predictor_fallbacks"] for r in self.rows),
+            "predictor_fallback_steps": [r["step"] for r in self.rows if r["predictor_fallbacks"]],
             "final_cube_com": successful[-1]["cube_com"] if successful else self.initial_com,
             "final_ground_force": successful[-1]["ground_force"] if successful else None,
             "maximum_com_rise_m": max((r["cube_com"][2] - self.initial_com[2] for r in successful), default=0.0),

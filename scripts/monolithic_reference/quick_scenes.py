@@ -38,6 +38,8 @@ class _Window:
             "min_det_f": float(stats.min_det_f),
             "ground_force_z": None,
             "newton": int(stats.nonlinear_iterations),
+            # Diagnostic, not a gate: the step restarted from its start (0 or 1).
+            "predictor_fallbacks": int(stats.predictor_fallbacks),
         }
         if not stats.rolled_back:
             fields = self.factory.measure(self.solver, self.state)
