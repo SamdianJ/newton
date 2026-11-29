@@ -13,6 +13,7 @@ from ...core import MAXVAL
 from ...sim import JointType
 from ..mujoco.enums import EqType
 from ..mujoco.equality import MjcEqualityTargetKind
+from . import distance
 from .actors import _tree_joint_mask, articulation_support
 from .articulation import _packed_column
 from .articulation_state import _initial_joint_rates
@@ -32,6 +33,7 @@ class Connection:
     motion: JointType | None = None
     axis: tuple | None = None
     d6: D6Axes | None = None
+    bounds: tuple[float, float] | None = None
 
 
 def connections(model):
@@ -106,7 +108,14 @@ def connections(model):
                     else wp.transform_point(wp.transform_inverse(reference(ends[1])) * reference(ends[0]), anchor)
                 )
                 rows.append(Connection(label, ends, (local[i].astype(float), np.asarray(other, dtype=float)), j))
-    loop_types = [JointType.BALL, JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.D6]
+    loop_types = [
+        JointType.BALL,
+        JointType.FIXED,
+        JointType.REVOLUTE,
+        JointType.PRISMATIC,
+        JointType.D6,
+        JointType.DISTANCE,
+    ]
     for j in np.flatnonzero(outside & enabled & np.isin(kinds, loop_types)):
         if j not in sources:
             ends = int(parents[j]), int(children[j])
@@ -125,11 +134,12 @@ def connections(model):
                     ends,
                     (xp[j, :3], xc[j, :3]),
                     int(j),
-                    (xp[j, 3:], xc[j, 3:]) if motion != JointType.BALL else None,
-                    1.0 if motion != JointType.BALL else 0.0,
+                    (xp[j, 3:], xc[j, 3:]) if motion not in (JointType.BALL, JointType.DISTANCE) else None,
+                    1.0 if motion not in (JointType.BALL, JointType.DISTANCE) else 0.0,
                     motion,
                     axis,
                     D6Axes.from_model(model, j) if motion == JointType.D6 else None,
+                    distance.bounds(model, j) if motion == JointType.DISTANCE else None,
                 )
             )
     for row in rows:
@@ -228,7 +238,7 @@ class PointConnections:
         self.loop_rows = [
             i
             for i, r in enumerate(rows)
-            if r.joint >= 0 and (r.frames is None or r.axis is not None or r.d6 is not None)
+            if r.joint >= 0 and r.bounds is None and (r.frames is None or r.axis is not None or r.d6 is not None)
         ]
         self.loop_joints = [rows[i].joint for i in self.loop_rows]
         self.welds = [i for i, r in enumerate(rows) if r.frames is not None and r.torque_scale > 0]
@@ -266,6 +276,11 @@ class PointConnections:
             for field in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
                 if np.any(getattr(solver.model, field).numpy()[self.loop_dofs]):
                     raise ValueError(f"Passive loop joint does not support {field} on {self.loop_joints}")
+        distance_joints = [r.joint for r in rows if r.bounds is not None]
+        self.distance_dofs = self.model.joint_qd_start.numpy()[distance_joints, None] + np.arange(6)
+        for field in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
+            if np.any(getattr(self.model, field).numpy()[self.distance_dofs]):
+                raise ValueError(f"Passive DISTANCE loop does not support {field} on {distance_joints}")
         support = articulation_support(self.model, solver._articulation_actors)
         rigid_map = {body: i for i, body in enumerate(rigid.body_indices)}
         self.support, self.rigid_map = support, rigid_map
@@ -349,6 +364,9 @@ class PointConnections:
         self.dlambda = np.zeros(
             self.geometric_count + (len(scalar.rows) if scalar is not None else 0), dtype=self.dtype
         )
+        self.distance = (
+            distance.DistanceLimits(rows, self.groups, len(self.dlambda), self.model) if distance_joints else None
+        )
 
     def evaluate(self, state):
         if not self.rows:
@@ -384,6 +402,8 @@ class PointConnections:
         jac = np.zeros((len(self.rows), self.size, 3), dtype=self.dtype)
         np.add.at(jac, self.indices_host, self.weights[:, None] * self.columns.numpy())
         gap = points[:, 0] - points[:, 1]
+        if self.distance is not None:
+            self.distance.transform(gap, jac, state)
         if self.welds:
             angular_gap, angular_jac = self.rotation_rows(state)
             for j, matrix in self.linear_maps.items():
@@ -471,6 +491,8 @@ class PointConnections:
         return gaps, jac
 
     def check_control(self, control):
+        if self.distance_dofs.size and np.any(control.joint_f.numpy()[self.distance_dofs]):
+            raise ValueError("Passive DISTANCE loop does not support joint_f")
         if self.loop_dofs.size and np.any(control.joint_f.numpy()[self.loop_dofs]):
             raise ValueError(f"Passive loop joint does not support joint_f on joints {self.loop_joints}")
 
@@ -484,9 +506,17 @@ class PointConnections:
         return v
 
     def reset(self, state):
+        if self.distance is not None:
+            self.distance.segment_start = None
         self.k.evaluate_state(state)
         gap, jac = self.evaluate(state)
         speed = (jac @ self.native_velocity(state)).reshape(-1, 3)
+        if self.distance is not None:
+            mask = self.distance.unilateral[: self.geometric_count].reshape(-1, 3)
+            speed[mask] = np.where(gap[mask] >= -self.tolerance, np.maximum(0, speed[mask]), 0)
+            gap[mask] = np.maximum(0, gap[mask])
+            state._monolithic_coupled.distance_normal.assign(self.distance.normals)
+            self.distance.publish_mirrors(self.model, state)
         groups = [*self.rows, *(self.rows[i] for i in self.welds)]
         for idx, g, v in zip(self.groups, gap, speed, strict=True):
             row = groups[idx]
@@ -567,7 +597,18 @@ class PointConnections:
         state.joint_q.assign(q)
         state.joint_qd.assign(v)
 
-    def begin(self, accepted, trial):
+    def begin(self, accepted, trial, initial, dt):
+        if self.distance is not None:
+            self.distance.segment_start = None
+            self.k.evaluate_state(initial)
+            self.evaluate(initial)
+            points = self.points.numpy().reshape(-1, 2, 3)
+            ids = [i for i, _ in self.distance.rows]
+            start = points[ids, 0] - points[ids, 1]
+            speed = np.zeros((len(self.rows), 3), dtype=self.dtype)
+            components = self.native_velocity(initial)[self.indices_host[1]] * self.weights
+            np.add.at(speed, self.indices_host[0], components[:, None] * self.columns.numpy())
+            self.distance.begin(start, start + dt * speed[ids], accepted, trial)
         self.geometry.clear()
         self.loads = {id(state): np.zeros_like(self.dlambda) for state in (accepted, trial)}
         self.dlambda.fill(0)
@@ -602,7 +643,10 @@ class PointConnections:
         return expanded
 
     def world_forces(self, load):
-        forces = self.expand_load(load)[: len(self.rows)]
+        expanded = self.expand_load(load)
+        forces = expanded[: len(self.rows)].copy()
+        if self.distance is not None:
+            self.distance.forces(expanded, forces)
         if self.welds:
             for j, matrix in self.linear_maps.items():
                 forces[j] = matrix.T @ forces[j]
@@ -618,9 +662,14 @@ class PointConnections:
         wp.launch(_add_full_force, self.size, [self.full_force, residual, magnitude], device=self.k.device)
 
     def feasibility(self, state):
-        return np.max(np.abs(self.geometry[id(state)][0]), initial=0.0) / self.tolerance
+        c = self.geometry[id(state)][0]
+        if self.distance is not None:
+            c = self.distance.violation(c, self.loads[id(state)])
+        return np.max(np.abs(c), initial=0.0) / self.tolerance
 
     def trial(self, accepted, trial, alpha):
+        if self.distance is not None:
+            self.distance.planes[id(trial)] = self.distance.planes[id(accepted)].copy()
         self.loads[id(trial)][:] = self.loads[id(accepted)] + alpha * self.dlambda
 
     def constrain(self, solver, scale, pcg, residual, limits):
@@ -662,10 +711,28 @@ class PointConnections:
         schur = jac.astype(np.float64) @ columns.astype(np.float64)
         rhs = c + jac @ d
         try:
-            multiplier = _schur_direction(jac, schur, rhs, self.dtype)
+            if self.distance is None:
+                multiplier = _schur_direction(jac, schur, rhs, self.dtype)
+                remaining = rhs - schur @ multiplier
+            else:
+                old = self.loads[id(solver._accepted)]
+                total = distance.mixed_schur(
+                    jac,
+                    schur,
+                    rhs + schur @ old,
+                    self.distance.unilateral,
+                    np.ones(len(rhs), dtype=bool),
+                    self.dtype,
+                    self.tolerance,
+                    _schur_direction,
+                )
+                multiplier = total - old
+                remaining = self.distance.violation(rhs - schur @ multiplier, total)
+        except ValueError as exc:
+            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraints: {exc}") from exc
         except np.linalg.LinAlgError:
             return False
-        if np.max(abs(rhs - schur @ multiplier), initial=0.0) > max(
+        if np.max(abs(remaining), initial=0.0) > max(
             self.tolerance, 128 * np.finfo(self.dtype).eps * np.linalg.norm(rhs)
         ):
             names = ", ".join([r.source for r in self.rows] + (list(self.scalar.sources) if self.scalar else []))
@@ -686,7 +753,7 @@ class PointConnections:
         """Project the endpoint twist in the mechanical mass metric and return the B-end impulse."""
         k, rigid = solver._kinematics, solver._rigid
         hist = state._monolithic_coupled
-        _, g = self.geometry[id(state)]
+        gap, g = self.geometry[id(state)]
         v = self.native_velocity(state)
         local = v[self.q_rows]
         gap_rate = g @ v
@@ -720,9 +787,30 @@ class PointConnections:
             inv_g[ids[:3]] = g[:, ids[:3]].T / rigid.mass.numpy()[i]
             inv_g[ids[3:]] = np.linalg.solve(inertia, g[:, ids[3:]].T)
         schur = g @ inv_g
-        impulse = _schur_direction(g, schur, gap_rate, self.dtype)
+        if self.distance is None:
+            impulse = _schur_direction(g, schur, gap_rate, self.dtype)
+        else:
+            available = ~self.distance.unilateral | (gap >= -self.tolerance)
+            try:
+                impulse = distance.mixed_schur(
+                    g,
+                    schur,
+                    gap_rate,
+                    self.distance.unilateral,
+                    available,
+                    self.dtype,
+                    2e-7 if self.dtype == np.float32 else 1e-11,
+                    _schur_direction,
+                )
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                raise _StepFailure(
+                    solver.Status.NONLINEAR_STAGNATION, f"Inconsistent distance endpoint velocities: {exc}"
+                ) from exc
         dv = -inv_g @ impulse
-        if np.max(abs(gap_rate + g @ dv), initial=0.0) > (2e-6 if self.dtype == np.float32 else 1e-9):
+        remaining = gap_rate + g @ dv
+        if self.distance is not None:
+            remaining = np.where(available, self.distance.violation(remaining, impulse), 0)
+        if np.max(abs(remaining), initial=0.0) > (2e-6 if self.dtype == np.float32 else 1e-9):
             raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, "Inconsistent hard constraint endpoint velocities")
         full_impulse = self.project_load(impulse) if solver._mimic is not None else None
         local_delta = np.zeros_like(local)
@@ -807,5 +895,8 @@ class PointConnections:
             state._monolithic_coupled.scalar_force.assign(load[self.geometric_count :])
         load = load[: self.geometric_count]
         state._monolithic_coupled.connection_force.assign(self.world_forces(load))
+        if self.distance is not None:
+            state._monolithic_coupled.distance_normal.assign(self.distance.normals)
+            self.distance.publish_mirrors(self.model, state)
         if self.has_weld:
             state._monolithic_coupled.connection_torque.assign(self.world_couples(load))
