@@ -99,7 +99,7 @@ def _initial_joint_rates(
     elif types[j] == JointType.PRISMATIC:
         v[j] = axes[s] * qd[s]
     elif types[j] == JointType.FREE:
-        # Floating-root rates are gathered as world COM velocity and angular velocity.
+        # Rates refer to the child COM, in world axes for a root or parent-anchor axes internally.
         v[j] = type(v[0])(qd[s], qd[s + 1], qd[s + 2])
         omega[j] = type(v[0])(qd[s + 3], qd[s + 4], qd[s + 5])
 
@@ -288,7 +288,7 @@ class ArticulationState:
             ):
                 raise ValueError(f"Invalid articulation state array: {name}")
         size = len(fields)
-        status_size = size + 3 + int(k.ball_count > 0)
+        status_size = size + 3 + int(k.relative_rotation_count > 0)
         if self._validation_status is None or self._validation_status.size != status_size:
             self._validation_status = wp.zeros(status_size, dtype=int, device=self.device)
         status = self._validation_status
@@ -303,9 +303,12 @@ class ArticulationState:
             for index, values in checks:
                 if values.size:
                     wp.launch(state_checks.finite, values.size, [values, status, index], device=self.device)
-            if k.ball_count:
+            if k.relative_rotation_count:
                 wp.launch(
-                    ball.check_unit, k.ball_count, [k.ball_indices, state.joint_q, status, size + 3], device=self.device
+                    ball.check_unit,
+                    k.relative_rotation_count,
+                    [k.relative_rotations, state.joint_q, status, size + 3],
+                    device=self.device,
                 )
             if bound:
                 wp.launch(
@@ -346,8 +349,8 @@ class ArticulationState:
         ):
             if result[size + index]:
                 raise ValueError(message)
-        if k.ball_count and result[size + 3]:
-            raise ValueError("BALL coordinates require unit quaternions")
+        if k.relative_rotation_count and result[size + 3]:
+            raise ValueError("BALL and internal FREE coordinates require unit quaternions")
         k.evaluate_state(state)
         k.validate_inertia()
         return history
@@ -378,7 +381,7 @@ class ArticulationState:
                 raise ValueError("Initial D6 angular velocity requires dt * |omega| < 1")
         if (
             not np.isfinite(omega).all()
-            or np.any(dt * np.linalg.norm(velocity[k.ball_starts[:, None] + np.arange(3)], axis=1) >= 1)
+            or np.any(dt * np.linalg.norm(velocity[k.rotation_starts[:, None] + np.arange(3)], axis=1) >= 1)
             or np.any(dt * np.linalg.norm(omega, axis=1) >= 1)
             or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
         ):

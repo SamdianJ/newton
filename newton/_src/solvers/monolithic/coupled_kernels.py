@@ -211,6 +211,30 @@ def _scatter(
 
 
 @wp.kernel
+def apply_internal_free_wrenches(
+    joints: wp.array[int],
+    starts: wp.array[int],
+    children: wp.array[int],
+    joint_force: wp.array[Any],
+    force: wp.array[Any],
+    torque: wp.array[Any],
+    status: wp.array[int],
+):
+    # The public control is a world wrench at this child COM. The link Jacobian
+    # projects it onto all ancestors. Clear its raw rows to count the load once.
+    j = joints[wp.tid()]
+    s, b = starts[j], children[j]
+    f = wp.vector(joint_force[s], joint_force[s + 1], joint_force[s + 2])
+    t = wp.vector(joint_force[s + 3], joint_force[s + 4], joint_force[s + 5])
+    force[b] += f
+    torque[b] += t
+    if t[0] != 0 or t[1] != 0 or t[2] != 0:
+        wp.atomic_max(status, 4, 1)
+    for i in range(6):
+        joint_force[s + i] = joint_force.dtype(0.0)
+
+
+@wp.kernel
 def _coordinate_trial(
     accepted_step: wp.array[Any],
     direction: wp.array[Any],

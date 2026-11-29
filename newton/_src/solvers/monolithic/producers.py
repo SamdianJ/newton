@@ -169,7 +169,7 @@ def _articulation_domain(
         j = dof_joint[i]
         if types[j] == JointType.REVOLUTE and wp.abs(q[i] - qn[i]) >= half_pi:
             wp.atomic_max(flags, 0, 1)
-        if types[j] == JointType.BALL and i == starts[j]:
+        if (types[j] == JointType.BALL and i == starts[j]) or (types[j] == JointType.FREE and i == starts[j] + 3):
             if wp.length(ball.triplet(step, i)) >= half_pi:
                 wp.atomic_max(flags, 0, 1)
     if i < rotations.shape[0]:
@@ -362,8 +362,8 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
-        if k.ball_count:
-            self._advance_ball(solver, accepted, accepted, solver._delta, predict=True)
+        if k.relative_rotation_count:
+            self._advance_relative_pose(solver, accepted, accepted, solver._delta, predict=True)
         if solver._mimic is not None:
             solver._mimic.expand(accepted, solver._joint_step(accepted))
         solver._floating.begin_step(state_in, accepted, solver._root_steps(accepted), obj, dt)
@@ -389,21 +389,21 @@ class ArticulationProducer(_Producer):
             ],
             device=solver.model.device,
         )
-        if k.ball_count:
-            self._advance_ball(solver, accepted, trial, direction, predict=False)
+        if k.relative_rotation_count:
+            self._advance_relative_pose(solver, accepted, trial, direction, predict=False)
         if solver._mimic is not None:
             solver._mimic.expand(trial, solver._joint_step(trial))
         solver._floating.trial(
             solver._root_steps(accepted), trial, solver._root_steps(trial), direction, solver._problem.alpha
         )
 
-    def _advance_ball(self, solver, accepted, trial, direction, *, predict):
+    def _advance_relative_pose(self, solver, accepted, trial, direction, *, predict):
         k, obj = solver._kinematics, solver._objective
         wp.launch(
             ball.advance,
-            k.ball_count,
+            k.relative_rotation_count,
             [
-                k.ball_indices,
+                k.relative_rotations,
                 obj.qn,
                 obj.vn,
                 solver._joint_step(accepted),
@@ -418,6 +418,8 @@ class ArticulationProducer(_Producer):
             ],
             device=k.device,
         )
+
+        k.internal_free_translation(obj.qn, solver._joint_step(trial), trial.joint_q, recover=False)
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         k, obj = solver._kinematics, solver._objective
@@ -478,11 +480,17 @@ class ArticulationProducer(_Producer):
             device=solver.model.device,
         )
         k = solver._kinematics
-        if k.ball_count:
+        if k.relative_rotation_count:
             wp.launch(
                 ball.trial_difference,
-                k.ball_count,
-                [k.ball_indices, solver._linear.q_rows, solver._joint_step(accepted), solver._joint_step(trial), out],
+                k.relative_rotation_count,
+                [
+                    k.relative_rotations,
+                    solver._linear.q_rows,
+                    solver._joint_step(accepted),
+                    solver._joint_step(trial),
+                    out,
+                ],
                 device=k.device,
             )
         solver._floating.difference(solver._root_steps(accepted), solver._root_steps(trial), out)
@@ -550,9 +558,9 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
-        # Root mirrors use the recovered link rates; body outputs then read them.
+        # Publish FREE joint rates from the recovered world link motion before deriving body twists.
         solver._floating.publish(state)
-        k.evaluate(q, state=state, roots=k.state_roots(state))
+        k.evaluate(q, state=state, roots=k.state_roots(state), recovered_rates=(final.link_v_com, final.link_omega))
 
 
 class RigidProducer(_Producer):

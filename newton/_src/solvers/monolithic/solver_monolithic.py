@@ -16,7 +16,7 @@ import warp as wp
 
 from ...sim import Model
 from ..solver import SolverBase
-from . import ball, convergence, iteration_device, state_checks
+from . import convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
 from .actors import ActorTable, articulation_view
 from .articulation import ArticulationObjective, _TreeKinematics
@@ -176,6 +176,9 @@ class SolverMonolithic(SolverBase):
     checkpoint identity. Self pairs add their samples to the static contact set; set
     ``contact_factor_capacity`` so the contact pool stays bounded.
 
+    An internal FREE joint uses relative COM translation and left rotation in the moving parent
+    anchor frame. Its six control forces apply a world-space wrench at the child COM.
+
     A FREE root with descendant links makes a floating tree (six root rows: world COM and left
     rotation increments). With ``JointTerms(implicit_pd=True)`` and POSITION_VELOCITY root DoFs
     whose gains and effort limits are equal within the linear and the angular triple, the root
@@ -301,8 +304,8 @@ class SolverMonolithic(SolverBase):
         for name in ("joint_target_ke", "joint_target_kd", "joint_limit_ke", "joint_limit_kd", "joint_friction"):
             values = getattr(model, name).numpy()[list(view.dof_indices)]
             if name in ("joint_limit_ke", "joint_limit_kd"):
-                # BALL's default limit gains have no effect with unbounded axes.
-                values = values[~self._joint_terms.ball_rows]
+                # Passive quaternion joints can carry inert default gains on their unbounded axes.
+                values = values[~self._joint_terms.passive_rows]
             if name not in self._joint_terms.allowed_properties and np.any(values != 0):
                 raise ValueError(f"Disabled joint term has nonzero parameters: {name}")
         parameters = self._joint_terms.params.numpy()
@@ -955,6 +958,13 @@ class SolverMonolithic(SolverBase):
             ],
             device=self.model.device,
         )
+        if k.internal_free.size:
+            wp.launch(
+                kernels.apply_internal_free_wrenches,
+                k.internal_free.size,
+                [k.internal_free, k.starts, k.children, obj.joint_force, obj.force, obj.torque, self._input_status],
+                device=k.device,
+            )
         input_status = self._input_status.numpy()
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
             if input_status[index]:
@@ -1288,11 +1298,7 @@ class SolverMonolithic(SolverBase):
         k, obj = self._kinematics, self._objective
         if k.count:
             q = k.gather_q(state)
-            wp.launch(kernels.step_displacement, k.count, [q, obj.qn, obj.step], device=k.device)
-            if k.ball_count:
-                wp.launch(
-                    ball.coordinate_difference, k.ball_count, [k.ball_indices, q, obj.qn, obj.step], device=k.device
-                )
+            k.coordinate_difference(q, obj.qn, obj.step)
         return obj.step
 
     def _rigid_steps(self, state):
