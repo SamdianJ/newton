@@ -429,6 +429,27 @@ class TestEnergyAndForce(unittest.TestCase):
         self.assertIsNone(committed)
         self.assertIn("cannot read", reason)
 
+    def test_deep_samples_have_a_tet_penalty(self):
+        """Samples deep inside the other body, with no target triangle within eps + padding of any of them, still
+        get the soft-minimum distance over every target triangle (as ``surface_signed_distance`` does), instead of
+        an empty candidate set."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        small = 0.05 * v
+        rest = np.vstack([v, small])
+        topology = {
+            "rest_positions": rest,
+            "tet_indices": np.vstack([tets, tets + len(v)]),
+            "particle_ranges": np.array([[0, len(v)], [len(v), 2 * len(v)]]),
+            "tet_ranges": np.array([[0, len(tets)], [len(tets), 2 * len(tets)]]),
+        }
+        outer, inner = tet_contact_criteria.make_bodies(topology)
+        config = _tet_config(normal_smoothing=0.0)
+        reach = config["thickness"] + config["candidate_padding"]
+        energy = tet_contact_criteria.tet_tet_penalty(inner, outer, rest, reach, config)
+        # Every inner sample is about 19 mm inside: d ~ -19 mm, penalty k (eps - d)^2 / 2 per unit weight.
+        self.assertTrue(np.isfinite(energy))
+        self.assertGreater(energy, 0.0)
+
     def test_soft_min_batch_matches_soft_min(self):
         """The vectorized soft minimum equals the per-point oracle (window, truncation, taper, nearest row) on
         points above, along and inside a cube's faces, edges and corners, including exact ties."""

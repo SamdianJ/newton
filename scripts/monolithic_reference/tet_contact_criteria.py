@@ -591,6 +591,10 @@ def tet_tet_penalty(src, dst, x, reach, config):
         if not len(loaded):
             continue
         candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=reach))
+        if not len(candidates):
+            # Samples deep inside, farther than the reach from every triangle: every triangle is a candidate (as in
+            # surface_signed_distance), so the depth is exact rather than undefined.
+            candidates = np.arange(len(tb))
         result = tet_contact_oracle.soft_min_batch(
             points[loaded], tb[candidates], kappa=kappa, window=window, terms=terms, taper=taper
         )
