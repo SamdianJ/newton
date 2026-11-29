@@ -337,11 +337,19 @@ class MonolithicLinearLayout:
         a batch and alone. For one world this is :attr:`groups` with world 0.
 
         A tet without rows still counts in the numbering of its world, as in
-        :attr:`groups`. It has no rows to place it: it is taken into the world
-        whose rows start where it stands (the last world when it stands at the
-        end of the layout).
+        :attr:`groups`. It has no rows to place it: inside a world's rows it
+        belongs to that world, and at the end of the layout to the last one.
+        Where two worlds meet, its world cannot be told from the rows, and
+        the table is refused until actors carry their world.
         """
         table, end = [], self.scalar_dof_count
+        inner = set(self.world_segments[1:-1])
+        for index, (kind, start, count) in enumerate(self.actor_ranges):
+            if kind == "tet" and not count and start in inner:
+                raise ValueError(
+                    f"Actor {index} is a tet without rows at row {start}, where two worlds meet: "
+                    "its world cannot be told from its rows"
+                )
         for world, (first, last) in enumerate(itertools.pairwise(self.world_segments)):
             actors = [
                 (kind, start, count)

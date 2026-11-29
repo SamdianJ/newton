@@ -14,7 +14,14 @@ from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
 from newton._src.solvers.monolithic.problem import _MonolithicProblem
 from newton._src.solvers.monolithic.tet_precision import TetObjective
 from newton.tests.test_monolithic_solver_step_control import _Reads
-from newton.tests.test_monolithic_tet_multibody import DT, displacement, tet_actors, tet_builder, tet_solver
+from newton.tests.test_monolithic_tet_multibody import (
+    DT,
+    displacement,
+    make_solver,
+    tet_actors,
+    tet_builder,
+    tet_solver,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -65,6 +72,37 @@ def test_per_tet_det_f_in_the_evaluation_read(test, device):
             test.assertLess(single._metrics["min_det_f"], 0.9)
 
 
+def test_inversion_of_one_tet_in_the_control_record(test, device):
+    """An inverted tet among several fails the step as TET_INVERSION in the device record as in the Stats."""
+    builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    solver = make_solver(model)
+    first = len(tet_actors(solver)[0].particle_indices)
+    positions = model.particle_q.numpy()
+    center = positions[first:].mean(axis=0)
+    positions[first:, 0] = 2 * center[0] - positions[first:, 0]  # mirror tet 1: det F = -1 in every element
+    model.particle_q.assign(positions)
+    solver = make_solver(model)
+    state = solver.create_state(dt=DT)
+    solver.step(state, state, solver.create_control(), dt=DT)
+    stats = solver.last_stats
+    test.assertTrue(stats.rolled_back)
+    test.assertIs(stats.status, solver.Status.TET_INVERSION)
+    test.assertRegex(stats.failure_reason, r"in tet 1 \(min det F -1")
+    record = solver._control.read()
+    test.assertEqual(record.shape, (1,))
+    test.assertFalse(solver._control.failed)
+    test.assertIs(solver._control.statuses[record["status"][0]], solver.Status.TET_INVERSION)
+    test.assertFalse(bool(record["published"][0]))
+    test.assertEqual(int(record["step_generation"][0]), stats.step_generation)
+    # The failed evaluation published no det F to the Stats; the record holds what the Stats hold, and the tets'
+    # own minima name the inverted one.
+    np.testing.assert_array_equal(record["min_det_f"][0], np.float64(stats.min_det_f))
+    per_tet = stats.variational["per_tet_min_det_f"]
+    test.assertLess(per_tet[1], 0.0)
+    test.assertGreater(per_tet[0], 0.9)
+
+
 def test_several_tets_need_one_world(test, device):
     """The per-tet det F of several tets is kept for one world; several worlds are refused by name."""
     builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0))
@@ -92,10 +130,15 @@ def test_tet_groups_by_world(test, device):
     test.assertEqual(names, ["global", "tet_0_x", "tet_1_x"])
     test.assertEqual(layout.world_groups, tuple((0, *group) for group in layout.groups))
 
-    def tets(ranges, segments):
-        rows = segments[-1]
+    def tets(ranges, segments, **others):
+        """A layout of the given actor ranges; its tet rows are the rows of the tet particles."""
         return MonolithicLinearLayout(
-            0, rows // 3, tet_scalar_offset=0, actor_ranges=tuple(ranges), world_segments=tuple(segments)
+            sum(count for kind, _, count in ranges if kind == "articulation"),
+            sum(count for kind, _, count in ranges if kind == "tet") // 3,
+            tet_scalar_offset=min(start for kind, start, _ in ranges if kind == "tet"),
+            actor_ranges=tuple(ranges),
+            world_segments=tuple(segments),
+            **others,
         )
 
     # A tet without rows keeps its number, in the global groups and in its world's.
@@ -105,6 +148,26 @@ def test_tet_groups_by_world(test, device):
     last = tets((("tet", 0, 6), ("tet", 6, 9), ("tet", 15, 0)), (0, 15))
     test.assertEqual([group[0] for group in last.groups], ["global", "tet_0_x", "tet_1_x"])
     test.assertEqual(last.world_groups, tuple((0, *group) for group in last.groups))
+    # One world, other shapes: the first tet without rows; tets after a tree and a rigid body; a tet without
+    # rows standing where the next actor starts.
+    for ranges, others, expected in (
+        ((("tet", 0, 0), ("tet", 0, 6), ("tet", 6, 9)), {}, ["global", "tet_1_x", "tet_2_x"]),
+        (
+            (("articulation", 0, 3), ("rigid", 3, 6), ("tet", 9, 6), ("tet", 15, 6)),
+            {"rigid_ranges": ((0, 3),)},
+            ["global", "articulation", "rigid_0_t", "rigid_0_r", "tet_0_x", "tet_1_x"],
+        ),
+        (
+            (("tet", 0, 6), ("tet", 6, 0), ("cloth", 6, 9)),
+            {"material_ranges": (("cloth", 0, 6, 9, 0),)},
+            ["global", "tet_0_x", "cloth_0_x"],
+        ),
+        ((("tet", 0, 6), ("tet", 6, 0)), {}, ["global", "tet_0_x"]),
+    ):
+        layout = tets(ranges, (0, ranges[-1][1] + ranges[-1][2]), **others)
+        with test.subTest(ranges=ranges):
+            test.assertEqual([group[0] for group in layout.groups], expected)
+            test.assertEqual(layout.world_groups, tuple((0, *group) for group in layout.groups))
     # Two worlds of two tets each: every world numbers its own tets.
     pairs = tets((("tet", 0, 6), ("tet", 6, 6), ("tet", 12, 6), ("tet", 18, 6)), (0, 12, 24))
     test.assertEqual(
@@ -124,6 +187,24 @@ def test_tet_groups_by_world(test, device):
         singles.world_groups, ((0, "global", 0, 6), (0, "tet", 0, 6), (1, "global", 6, 6), (1, "tet", 6, 6))
     )
     test.assertEqual([group[0] for group in singles.groups], ["global", "tet_0_x", "tet_1_x"])
+    # Several worlds with a tet without rows. Inside a world's rows, or at the end of the layout, its world is
+    # known and it keeps its number there.
+    inside = tets((("tet", 0, 6), ("tet", 6, 0), ("tet", 6, 6), ("tet", 12, 6), ("tet", 18, 6)), (0, 12, 24))
+    test.assertEqual(
+        [(world, name) for world, name, _, _ in inside.world_groups],
+        [(0, "global"), (0, "tet_0_x"), (0, "tet_2_x"), (1, "global"), (1, "tet_0_x"), (1, "tet_1_x")],
+    )
+    trailing = tets((("tet", 0, 6), ("tet", 6, 6), ("tet", 12, 0)), (0, 6, 12))
+    test.assertEqual(
+        [(world, name) for world, name, _, _ in trailing.world_groups],
+        [(0, "global"), (0, "tet"), (1, "global"), (1, "tet_0_x")],
+    )
+    # Where two worlds meet, the rows do not say which world it is in: each world alone would call its tets
+    # "tet_0_x", and guessing would call them "tet" and "tet_1_x". The table is refused, naming the actor.
+    meeting = tets((("tet", 0, 6), ("tet", 6, 0), ("tet", 6, 6), ("tet", 12, 0)), (0, 6, 12))
+    with test.assertRaisesRegex(ValueError, "Actor 1 is a tet without rows at row 6, where two worlds meet"):
+        _ = meeting.world_groups
+    test.assertEqual([group[0] for group in meeting.groups], ["global", "tet_0_x", "tet_2_x"])
 
 
 def test_tet_contact_producer_is_single_world(test, device):
@@ -150,6 +231,7 @@ class TestSolverTetWorlds(unittest.TestCase):
 
 for function in (
     test_per_tet_det_f_in_the_evaluation_read,
+    test_inversion_of_one_tet_in_the_control_record,
     test_several_tets_need_one_world,
     test_tet_groups_by_world,
     test_tet_contact_producer_is_single_world,
