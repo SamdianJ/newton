@@ -104,6 +104,26 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
     )
     builder.add_custom_attribute(
         ca(
+            name="equality_constraint_anchor2",
+            frequency=eq_freq,
+            assignment=model_assignment,
+            dtype=wp.vec3,
+            default=wp.vec3(),
+            namespace="mujoco",
+        )
+    )
+    builder.add_custom_attribute(
+        ca(
+            name="equality_constraint_has_anchor2",
+            frequency=eq_freq,
+            assignment=model_assignment,
+            dtype=wp.bool,
+            default=False,
+            namespace="mujoco",
+        )
+    )
+    builder.add_custom_attribute(
+        ca(
             name="equality_constraint_torquescale",
             frequency=eq_freq,
             assignment=model_assignment,
@@ -264,6 +284,8 @@ def _add_equality_constraint(
     label: str | None = None,
     enabled: bool = True,
     custom_attributes: dict[str, Any] | None = None,
+    *,
+    anchor2: Vec3 | None = None,
 ) -> int:
     """Append a row to the ``mujoco:equality_constraint`` custom-attribute frequency on ``builder``.
 
@@ -274,6 +296,7 @@ def _add_equality_constraint(
         body1: Index of the first body (-1 for world).
         body2: Index of the second body (-1 for world).
         anchor: Anchor point on body1. Defaults to the origin.
+        anchor2: Authored point on body2 for a site-based CONNECT. A body-based CONNECT infers it from the reference pose.
         torquescale: Angular residual scale for weld. Defaults to ``1.0`` for
             ``EqType.WELD`` and ``0.0`` otherwise.
         relpose: Relative pose of body2 for weld. Defaults to the identity transform.
@@ -306,6 +329,8 @@ def _add_equality_constraint(
             "mujoco:equality_constraint_anchor": anchor_vec,
             "mujoco:equality_constraint_torquescale": torquescale_value,
             "mujoco:equality_constraint_relpose": relpose_tf,
+            "mujoco:equality_constraint_anchor2": wp.vec3() if anchor2 is None else wp.vec3(anchor2),
+            "mujoco:equality_constraint_has_anchor2": anchor2 is not None,
             "mujoco:equality_constraint_joint1": joint1,
             "mujoco:equality_constraint_joint2": joint2,
             "mujoco:equality_constraint_polycoef": list(polycoef) if polycoef else [0.0, 0.0, 0.0, 0.0, 0.0],

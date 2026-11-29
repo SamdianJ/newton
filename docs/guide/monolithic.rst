@@ -346,8 +346,30 @@ Reset clears these reactions and checkpoints restore them.
 
 An affine two-joint MJCF equality uses the same hard coupling, including with
 a projected Newton mimic. MuJoCo compliance parameters do not enter this hard
-constraint. Active CONNECT, WELD, polynomial or single-joint equalities,
-cross-tree mimic and loop closures produce a construction error.
+constraint. Active WELD, polynomial and single-joint equalities and cross-tree mimic
+currently produce a construction error.
+
+Hard point connections
+^^^^^^^^^^^^^^^^^^^^^^
+
+An MJCF CONNECT or a native tree-external BALL joint constrains two anchor
+points to coincide and leaves their relative rotation free. The endpoints can
+belong to the same tree, separate trees, independent rigid actors or the world.
+A converted MJCF row and its projected joint contribute one constraint.
+Initialize both anchors at the same world point with matching point velocities.
+
+The solver reuses the current positive-definite mechanical operator for the
+constraint directions and solves a small dense Schur system. Dependent rows
+share the minimum-norm reaction. Each step also projects the endpoint velocities
+in the mechanical mass metric. For models with point connections, the small
+constraint solves run on the host. MJCF compliance parameters do not enter the
+hard connection law.
+
+``get_constraint_forces(state)`` returns a world force in N on each second
+endpoint, ordered by source. The first endpoint receives its opposite. Both
+forces act at their own anchor, with the corresponding moment about the body COM.
+Generation and validity follow contact force publication. A native or converted
+BALL loop also publishes its relative quaternion and relative angular velocity.
 
 With scalar implicit drives enabled, POSITION damps the actual velocity toward
 zero, VELOCITY tracks the velocity target, and POSITION_VELOCITY combines both
