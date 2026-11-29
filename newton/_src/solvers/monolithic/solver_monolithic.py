@@ -513,6 +513,10 @@ class SolverMonolithic(SolverBase):
             if row.d6 is not None:
                 self._coupled_config[f"loop_d6_linear_{i}"] = row.d6.linear
                 self._coupled_config[f"loop_d6_angular_{i}"] = row.d6.angular
+        if any(r.bounds is not None for r in point_rows):
+            self._coupled_config["distance_bounds"] = np.array(
+                [(i, *r.bounds) for i, r in enumerate(point_rows) if r.bounds is not None]
+            )
         if any(r.frames is not None for r in point_rows):
             self._coupled_config["weld_frames"] = np.array(
                 [
@@ -893,6 +897,25 @@ class SolverMonolithic(SolverBase):
             "valid": bool(history.force_valid.numpy()[0]),
         }
 
+    def get_distance_limits(self, state):
+        """Return anchor distance [m], separation rate [m/s] and signed tension [N] for each DISTANCE joint."""
+        history = self._states.validate(state)
+        if self._connections is not None and self._connections.distance is not None:
+            sources, bounds, normal, length, speed, tension = self._connections.distance.measurements(self.model, state)
+        else:
+            sources, bounds = (), np.empty((0, 2))
+            normal = np.empty((0, 3), dtype=self._numpy_dtype)
+            length, speed, tension = np.empty((3, 0), dtype=self._numpy_dtype)
+        result = {"bounds": bounds, "normal": normal, "length": length, "radial_speed": speed, "tension": tension}
+        for array in result.values():
+            array.flags.writeable = False
+        return {
+            **result,
+            "sources": sources,
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
+
     def get_mimic_forces(self, state):
         """Return the published generalized reaction on each active follower [N or N·m].
 
@@ -1059,7 +1082,7 @@ class SolverMonolithic(SolverBase):
             self._steps[id(state)][6].fill_(wp.quat_identity(self._dtype))
         self._prepare_step(state_in, state_out, dt)
         if self._connections is not None:
-            self._connections.begin(self._accepted, self._trial)
+            self._connections.begin(self._accepted, self._trial, state_in, dt)
         self._step_generation += 1
         self._metrics = {
             "matrix_assembly_count": 0,
