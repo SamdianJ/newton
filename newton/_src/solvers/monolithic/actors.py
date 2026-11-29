@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import BodyFlags, JointType, Model
+from . import world_admission
 
 
 class TetBoundaryError(ValueError):
@@ -321,10 +322,22 @@ class ActorTable:
     boundary (a cloth face). Not part of :meth:`layout_payload` or ``identity``."""
     element_tet: tuple[int, ...] = ()
     """Tet number ``k`` of each Model tetrahedron. Not part of :meth:`layout_payload` or ``identity``."""
+    world_count: int = 1
+    """Number of worlds. Rows are world first: every world holds the actors of the template (world 0), in the
+    template's order, over an equal number of rows."""
+    actor_world: tuple[int, ...] = ()
+    """World of each actor; empty when one world holds every actor."""
+    world_bases: tuple[tuple[int, int], ...] = ()
+    """Per world, the Model index of its first articulation and of its first joint; empty for one world. An
+    actor's ``source_index`` less its world's base is the identity it has in a table of that world alone."""
 
     @classmethod
     def from_model(cls, model, *, actor_order=None, materials=None):
         """Classify mechanical trees and independently owned rigid/material actors."""
+        # Several worlds must be replicas of world 0, which is checked before anything else so that a world that
+        # differs is reported as such. One world holding every actor (which may be world -1) is the form of
+        # every Model before worlds were admitted.
+        ranges = world_admission.admit(model)
         types, qs, vs, ts = _joint_layout(model)
         starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
         if (
@@ -346,15 +359,18 @@ class ActorTable:
             raise ValueError("Actors require enabled joints and supported body flags")
         material_mode = materials is not None and bool(materials.cloth or materials.cable)
         actor_worlds = np.r_[worlds, model.particle_world.numpy()]
-        if (
-            len(actor_worlds) == 0
-            or len(np.unique(actor_worlds)) != 1
-            or actor_worlds[0] < -1
-            or actor_worlds[0] >= model.world_count
-        ):
-            raise ValueError("Actors must share one valid world")
-        if not np.all(model.joint_world.numpy() == actor_worlds[0]):
-            raise ValueError("Joint and body actors must share one world")
+        if ranges is None:
+            if (
+                len(actor_worlds) == 0
+                or len(np.unique(actor_worlds)) != 1
+                or actor_worlds[0] < -1
+                or actor_worlds[0] >= model.world_count
+            ):
+                raise ValueError("Actors must share one valid world")
+            if not np.all(model.joint_world.numpy() == actor_worlds[0]):
+                raise ValueError("Joint and body actors must share one world")
+        elif material_mode:
+            raise ValueError("Several worlds admit articulations, rigid bodies and tets; not cloth or cable")
         actors, owned = [], set()
         for source, (start, end) in enumerate(zip(starts[:-1], ends, strict=True)):
             joints = tuple(range(int(start), int(end)))
@@ -436,7 +452,8 @@ class ActorTable:
             particles = np.unique(np.concatenate([ids for _, ids, _ in components]))
             if not material_mode and np.any(~np.isin(dynamic, particles)):
                 raise ValueError("Dynamic particles outside every tet require a cloth or cable owner")
-            if not np.all(model.particle_world.numpy()[particles] == actor_worlds[0]):
+            # With several worlds each tet belongs to one world, which the split by world checks.
+            if ranges is None and not np.all(model.particle_world.numpy()[particles] == actor_worlds[0]):
                 raise ValueError("Tet particles must belong to the actor world")
             # One tet actor per connected component, k ascending from 0, appended contiguously.
             for k, (faces, ids, rows) in enumerate(components):
@@ -484,18 +501,31 @@ class ActorTable:
             owned_particles = {i for a in actors for i in a.particle_indices}
             if owned_particles != set(range(model.particle_count)):
                 raise ValueError("Every material-scene particle must have exactly one actor owner")
+        # Rows are world first: world w holds the template's actors in the template's order. With one world the
+        # template is the whole table.
+        world_count = 1 if ranges is None else ranges.count
+        by_world = [actors] if ranges is None else cls._by_world(actors, ranges, worlds, model.particle_world.numpy())
         if actor_order is not None:
-            if any(type(i) is not int for i in actor_order) or sorted(actor_order) != list(range(len(actors))):
-                raise ValueError("actor_order must be a complete permutation")
-            actors = [actors[i] for i in actor_order]
-            positions = [i for i, actor in enumerate(actors) if actor.kind == "tet"]
-            for k, position in enumerate(positions):
-                # The shared tet objective concatenates the tet actors in k order over contiguous rows.
-                if position != positions[0] + k or actors[position].source_index != k:
-                    raise ValueError(
-                        f"actor_order must keep the tet actors contiguous in ascending tet order; position {position} "
-                        f"holds tet {actors[position].source_index}, expected tet {k} at position {positions[0] + k}"
-                    )
+            # A permutation of the template's actors, applied in every world.
+            if any(type(i) is not int for i in actor_order) or sorted(actor_order) != list(range(len(by_world[0]))):
+                raise ValueError(
+                    "actor_order must be a complete permutation"
+                    + ("" if ranges is None else f" of the {len(by_world[0])} actors of one world")
+                )
+            by_world = [[group[i] for i in actor_order] for group in by_world]
+            for world, group in enumerate(by_world):
+                first = world * sum(actor.kind == "tet" for actor in group)
+                positions = [i for i, actor in enumerate(group) if actor.kind == "tet"]
+                for k, position in enumerate(positions):
+                    # The shared tet objective concatenates the tet actors in k order over contiguous rows.
+                    if position != positions[0] + k or group[position].source_index != first + k:
+                        raise ValueError(
+                            "actor_order must keep the tet actors contiguous in ascending tet order; position "
+                            f"{position} holds tet {group[position].source_index - first}, expected tet {k} at "
+                            f"position {positions[0] + k}"
+                        )
+        actors = [actor for group in by_world for actor in group]
+        actor_world = tuple(world for world, group in enumerate(by_world) for _ in group) if ranges is not None else ()
         total = _checked_dof_count(tuple(a.dof_count for a in actors))
         if not total:
             raise ValueError("Monolithic requires at least one dynamic degree of freedom")
@@ -535,7 +565,7 @@ class ActorTable:
                 for i, index in enumerate(actor.free_theta_indices):
                     rows[index] = actor.dof_start + 3 * len(actor.dynamic_particle_indices) + i
             maps.update(theta_owner=tuple(owners), theta_local=tuple(local), theta_to_global=tuple(rows))
-        identity = hashlib.sha256(cls._payload(actors, maps)).hexdigest()
+        identity = hashlib.sha256(cls._payload(actors, maps, actor_world)).hexdigest()
         device_maps = {name: wp.array(value, dtype=wp.int32, device=model.device) for name, value in maps.items()}
         return cls(
             tuple(actors),
@@ -546,19 +576,131 @@ class ActorTable:
             tuple(map(int, np.flatnonzero(shape_bodies == -1))),
             face_tet=tuple(face_tet),
             element_tet=tuple(element_tet),
+            world_count=world_count,
+            actor_world=actor_world,
+            world_bases=()
+            if ranges is None
+            else tuple((ranges.base("articulation", w), ranges.base("joint", w)) for w in range(world_count)),
         )
+
+    @staticmethod
+    def _by_world(actors, ranges, body_world, particle_world):
+        """Split the actors of a Model of several worlds by world and require each world to match world 0.
+
+        Within a world the actors keep the order of the single-world table:
+        articulations, rigid bodies, then tets by tet number.
+        """
+        groups = [[] for _ in range(ranges.count)]
+        for actor in actors:
+            if actor.kind == "tet":
+                owned = {int(w) for w in particle_world[list(actor.particle_indices)]}
+                name = f"Tet {actor.source_index}"
+            else:
+                owned = {int(w) for w in body_world[list(actor.body_indices)]}
+                name = f"The {actor.kind} of joints {actor.joint_indices[0]}..{actor.joint_indices[-1]}"
+            if len(owned) != 1:
+                raise ValueError(f"{name} joins worlds {sorted(owned)}; an actor belongs to one world")
+            groups[owned.pop()].append(actor)
+
+        def shape(actor):
+            return (
+                ("kind", actor.kind),
+                *(
+                    (stem, len(getattr(actor, stem + "_indices")))
+                    for stem in ("body", "joint", "coord", "dof", "target")
+                ),
+                *((stem, len(getattr(actor, stem + "_indices"))) for stem in ("particle", "dynamic_particle", "shape")),
+            )
+
+        template = [shape(actor) for actor in groups[0]]
+        tets = sum(actor.kind == "tet" for actor in groups[0])
+        for world, group in enumerate(groups):
+            if len(group) != len(template):
+                raise ValueError(
+                    f"World {world} differs from world 0 in the number of actors: {len(group)} and {len(template)}"
+                )
+            for position, (actor, expected) in enumerate(zip(group, template, strict=True)):
+                for (field, value), (_, reference) in zip(shape(actor), expected, strict=True):
+                    if value != reference:
+                        raise ValueError(
+                            f"World {world} differs from world 0 in actor {position}: "
+                            f"{field} is {value!r} and {reference!r}"
+                        )
+            # Tets are numbered by their smallest particle; with particles listed world by world the tets of
+            # world w are w * T ... w * T + T - 1.
+            numbers = [actor.source_index for actor in group if actor.kind == "tet"]
+            if numbers != list(range(world * tets, (world + 1) * tets)):
+                raise ValueError(
+                    f"The tets of world {world} are numbered {numbers}, expected "
+                    f"{list(range(world * tets, (world + 1) * tets))}: tets must be numbered world by world"
+                )
+        return groups
+
+    @property
+    def world_rows(self) -> int:
+        """Scalar rows of one world."""
+        return self.scalar_dof_count // self.world_count
+
+    @property
+    def tets(self) -> tuple[Actor, ...]:
+        """The tet actors, one per connected tet body, in ascending tet number ``k``."""
+        return tuple(actor for actor in self.actors if actor.kind == "tet")
+
+    @property
+    def tet_count(self) -> int:
+        """Number of tet bodies of one world (of the template; every world holds as many).
+
+        The one place that says whether a world has one tet or several: group
+        names, per-tet det F minima, the split of contact pairs by tet and the
+        radius messages follow it. A batch of worlds with one tet each is the
+        one-tet case in every world. Code that needs the tets of the whole
+        Model counts :attr:`tets`: tet contact, which several worlds do not
+        admit, and the recording tools that serve one tet in one world.
+        """
+        return len(self.tets) // self.world_count
+
+    def world_tets(self, world: int) -> range:
+        """Tet numbers ``k`` of ``world``: tets are numbered world by world."""
+        return range(world * self.tet_count, (world + 1) * self.tet_count)
+
+    def shape_world(self, shape: int) -> int:
+        """World of the actor that owns ``shape``; -1 for a shape no actor owns."""
+        owner = self.maps["shape_owner"][shape]
+        if owner < 0:
+            return -1
+        return self.actor_world[owner] if self.actor_world else 0
+
+    @property
+    def tet_rows(self) -> tuple[int, int]:
+        """``(start, count)``: the first tet row and the number of tet rows of all worlds.
+
+        In one world the tets' rows are one contiguous range, tets in ``k``
+        order. Every further world holds the same range, moved by
+        :attr:`world_rows`; the layout's ``indices("tet")`` lists them all.
+        """
+        tets = self.tets
+        if not tets:
+            return (0, 0)
+        return (tets[0].dof_start, sum(actor.dof_count for actor in tets))
+
+    def tet_actor(self):
+        """The view of all tets as one actor for the shared tet objective, or ``None`` without tets."""
+        tets = self.tets
+        return tet_view(tets) if tets else None
 
     def layout_payload(self):
         """Return the complete versioned host description used by the layout digest."""
-        return self._payload(self.actors, dict(self.maps))
+        return self._payload(self.actors, dict(self.maps), self.actor_world)
 
     @staticmethod
-    def _payload(actors, maps):
+    def _payload(actors, maps, actor_world=()):
         descriptions = [asdict(a) for a in actors]
         material_mode = "theta_to_global" in maps
         if not material_mode:
             for actor in descriptions:
                 del actor["theta_indices"], actor["free_theta_indices"]
-        return json.dumps(
-            {"version": 2 if material_mode else 1, "actors": descriptions, "maps": maps}, sort_keys=True
-        ).encode()
+        payload = {"version": 2 if material_mode else 1, "actors": descriptions, "maps": maps}
+        if actor_world:
+            # Several worlds only: the description of one world is the one it always had.
+            payload["actor_world"] = list(actor_world)
+        return json.dumps(payload, sort_keys=True).encode()

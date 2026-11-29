@@ -4,6 +4,7 @@
 """Shared layouts, capacities, configuration and results for linear solves."""
 
 import enum
+import functools
 import itertools
 from dataclasses import dataclass
 
@@ -122,6 +123,12 @@ class MonolithicPcgConfig:
             raise ValueError("PCG tolerances must be finite with positive residual floors")
 
 
+@functools.lru_cache(maxsize=16)
+def _world_groups(layout):
+    """Group table of a layout, kept: every user of a batch's layout asks for it and it grows with the worlds."""
+    return layout._build_world_groups()
+
+
 @dataclass(frozen=True, slots=True)
 class MonolithicLinearLayout:
     q_dof_count: int
@@ -135,8 +142,17 @@ class MonolithicLinearLayout:
     # World segment boundaries: world w owns scalar rows [world_segments[w], world_segments[w + 1]).
     world_segments: tuple[int, ...] = ()
     articulation_ranges: tuple[tuple[int, int, int], ...] = ()
+    # Per world, the source identity of its first articulation and the base of its rigid identities: an actor's
+    # group is named by its identity less its world's base, as in a layout of that world alone. Empty: no bases.
+    world_bases: tuple[tuple[int, int], ...] = ()
+    # World of each actor range, from a table of several worlds; empty: an actor's world is that of its rows.
+    actor_worlds: tuple[int, ...] = ()
 
     def __post_init__(self):
+        # The layout is compared, hashed and kept as a key: its ranges are tuples whatever they were given as.
+        for name in ("actor_ranges", "rigid_ranges", "material_ranges", "articulation_ranges", "world_bases"):
+            object.__setattr__(self, name, tuple(tuple(item) for item in getattr(self, name)))
+        object.__setattr__(self, "actor_worlds", tuple(int(world) for world in self.actor_worlds))
         for value in (self.q_dof_count, self.dynamic_particle_count, self.q_scalar_offset, self.x_scalar_offset):
             if (
                 isinstance(value, (bool, np.bool_))
@@ -207,6 +223,19 @@ class MonolithicLinearLayout:
             or not set(segments) <= boundaries
         ):
             raise ValueError("World segments must partition the scalar layout at actor boundaries")
+        if self.world_bases and (
+            len(self.world_bases) != len(self.world_segments) - 1
+            or any(len(bases) != 2 or min(bases) < 0 for bases in self.world_bases)
+        ):
+            raise ValueError("World bases require a nonnegative articulation and rigid base for every world")
+        if self.actor_worlds:
+            worlds = len(self.world_segments) - 1
+            if len(self.actor_worlds) != len(self.actor_ranges) or any(
+                not 0 <= world < worlds
+                or not self.world_segments[world] <= start <= start + count <= self.world_segments[world + 1]
+                for world, (_, start, count) in zip(self.actor_worlds, self.actor_ranges, strict=False)
+            ):
+                raise ValueError("Actor worlds require the world of every actor range, whose rows lie in that world")
         if sorted((start, count) for kind, start, count in self.actor_ranges if kind == "rigid") != sorted(
             (start, 6) for _, start in self.rigid_ranges
         ):
@@ -232,21 +261,32 @@ class MonolithicLinearLayout:
 
     @classmethod
     def from_actors(cls, table):
-        """Derive the supported linear view without imposing an actor order."""
+        """Derive the supported linear view without imposing an actor order.
+
+        A table of several worlds gives the ranges of every world in turn: world w owns the rows
+        ``[w * n, (w + 1) * n)`` and holds there the layout of the template world.
+        """
         arms = [actor for actor in table.actors if actor.kind == "articulation"]
-        tets = [actor for actor in table.actors if actor.kind == "tet"]
-        # Tet actors share one objective over one row range: contiguous, in ascending tet number k.
-        for k, (tet, following) in enumerate(itertools.pairwise(tets)):
-            if tet.source_index != k or following.dof_start != tet.dof_start + tet.dof_count:
-                raise ValueError("Tet actors must be contiguous rows in ascending tet order")
-        if tets and tets[-1].source_index != len(tets) - 1:
+        tets = list(table.tets)
+        worlds = table.world_count
+        per_world = len(tets) // worlds
+        # The tet actors of a world share one row range: contiguous, in ascending tet number k.
+        for world in range(worlds):
+            group = tets[world * per_world : (world + 1) * per_world]
+            for k, tet in enumerate(group):
+                if tet.source_index != world * per_world + k or (
+                    k and tet.dof_start != group[k - 1].dof_start + group[k - 1].dof_count
+                ):
+                    raise ValueError("Tet actors must be contiguous rows in ascending tet order")
+        if len(tets) != worlds * per_world:
             raise ValueError("Tet actors must be contiguous rows in ascending tet order")
-        arm, tet = next(iter(arms), None), next(iter(tets), None)
+        arm = next(iter(arms), None)
+        tet_start, tet_rows = table.tet_rows
         return cls(
             sum(a.dof_count for a in arms),
-            sum(len(t.dynamic_particle_indices) for t in tets),
+            tet_rows // 3,
             0 if arm is None else arm.dof_start,
-            0 if tet is None else tet.dof_start,
+            tet_start,
             table.identity,
             tuple((actor.kind, actor.dof_start, actor.dof_count) for actor in table.actors),
             tuple((actor.source_index, actor.dof_start) for actor in table.actors if actor.kind == "rigid"),
@@ -255,7 +295,10 @@ class MonolithicLinearLayout:
                 for a in table.actors
                 if a.kind in ("cloth", "cable")
             ),
+            world_segments=() if worlds == 1 else tuple(range(0, table.scalar_dof_count + 1, table.world_rows)),
             articulation_ranges=tuple((a.source_index, a.dof_start, a.dof_count) for a in arms),
+            world_bases=table.world_bases,
+            actor_worlds=table.actor_world,
         )
 
     @property
@@ -286,16 +329,37 @@ class MonolithicLinearLayout:
     def x_scalar_offset(self) -> int:
         return self.q_dof_count if self.tet_scalar_offset is None else self.tet_scalar_offset
 
+    def require_one_tet_block(self, user):
+        """Raise unless the tet rows are the one block ``[x_scalar_offset, x_scalar_offset + 3 * particles)``.
+
+        ``user`` places the rows of a dynamic particle from that one offset.
+        In a layout of several worlds with tets, every world holds its own
+        tet rows and they are not one block.
+        """
+        if len(self.world_segments) == 2:
+            return
+        rows, first = self.indices("tet"), self.x_scalar_offset
+        if not np.array_equal(rows, np.arange(first, first + 3 * self.dynamic_particle_count)):
+            raise ValueError(
+                f"{user} places the tet rows from one offset and does not support tets in several worlds yet: "
+                f"the layout holds tet rows in {len({int(np.searchsorted(self.world_segments, r, 'right')) for r in rows})} "
+                "worlds"
+            )
+
     @property
     def world_count(self) -> int:
         return len(self.world_segments) - 1
 
-    def _actor_groups(self, actors, trees):
-        """Name the residual groups of ``actors``; ``trees`` is the number of articulations among them."""
+    def _actor_groups(self, actors, trees, bases=(0, 0)):
+        """Name the residual groups of ``actors``; ``trees`` is the number of articulations among them.
+
+        ``bases`` are the articulation and rigid identity bases of the actors' world: names carry the identity
+        an actor has in a layout of its world alone.
+        """
         groups = []
-        rigid_ids = {start: source for source, start in self.rigid_ranges}
+        rigid_ids = {start: source - bases[1] for source, start in self.rigid_ranges}
         material_ids = {(kind, start): (source, xyz, theta) for kind, source, start, xyz, theta in self.material_ranges}
-        arm_ids = {start: source for source, start, _ in self.articulation_ranges}
+        arm_ids = {start: source - bases[0] for source, start, _ in self.articulation_ranges}
         # One tet keeps the group "tet"; several are named by tet number k (their order among ``actors``).
         multiple_tets = sum(kind == "tet" for kind, _, _ in actors) > 1
         tet_number = 0
@@ -337,28 +401,40 @@ class MonolithicLinearLayout:
         a batch and alone. For one world this is :attr:`groups` with world 0.
 
         A tet without rows still counts in the numbering of its world, as in
-        :attr:`groups`. It has no rows to place it: inside a world's rows it
-        belongs to that world, and at the end of the layout to the last one.
-        Where two worlds meet, its world cannot be told from the rows, and
-        the table is refused until actors carry their world.
+        :attr:`groups`. A layout made from an actor table of several worlds
+        knows the world of every actor. Otherwise a tet without rows has
+        nothing to place it: inside a world's rows it belongs to that world,
+        and at the end of the layout to the last one; where two worlds meet,
+        its world cannot be told and the table is refused.
         """
+        return _world_groups(self)
+
+    def _build_world_groups(self):
         table, end = [], self.scalar_dof_count
         inner = set(self.world_segments[1:-1])
         for index, (kind, start, count) in enumerate(self.actor_ranges):
-            if kind == "tet" and not count and start in inner:
+            if kind == "tet" and not count and start in inner and not self.actor_worlds:
                 raise ValueError(
                     f"Actor {index} is a tet without rows at row {start}, where two worlds meet: "
                     "its world cannot be told from its rows"
                 )
         for world, (first, last) in enumerate(itertools.pairwise(self.world_segments)):
-            actors = [
-                (kind, start, count)
-                for kind, start, count in self.actor_ranges
-                if (first <= start < last or (not count and start == last == end)) and (count or kind == "tet")
-            ]
+            if self.actor_worlds:
+                actors = [
+                    actor
+                    for actor, owner in zip(self.actor_ranges, self.actor_worlds, strict=True)
+                    if owner == world and (actor[2] or actor[0] == "tet")
+                ]
+            else:
+                actors = [
+                    (kind, start, count)
+                    for kind, start, count in self.actor_ranges
+                    if (first <= start < last or (not count and start == last == end)) and (count or kind == "tet")
+                ]
             trees = len({start for _, start, _ in self.articulation_ranges if first <= start < last})
+            bases = self.world_bases[world] if self.world_bases else (0, 0)
             table.append((world, "global", first, last - first))
-            table.extend((world, *group) for group in self._actor_groups(actors, trees))
+            table.extend((world, *group) for group in self._actor_groups(actors, trees, bases))
         return tuple(table)
 
     def indices(self, kind, source_index=None):
@@ -384,6 +460,10 @@ class MonolithicLinearLayout:
                 raise ValueError("Articulation indices require one unambiguous actor")
             start, count = matches[0]
         elif kind == "tet":
+            if len(self.world_segments) > 2:
+                # Every world holds its tet rows at the template's place: the worlds' ranges in turn.
+                blocks = [np.arange(start, start + count) for k, start, count in self.actor_ranges if k == "tet"]
+                return np.concatenate(blocks or [np.empty(0)]).astype(np.int32)
             start, count = self.x_scalar_offset, 3 * self.dynamic_particle_count
         else:
             raise ValueError(f"Unsupported actor kind: {kind}")

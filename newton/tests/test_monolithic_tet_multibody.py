@@ -451,7 +451,8 @@ def test_radius_and_world_rules(test, device):
         add_grid(builder, x)
         builder.end_world()
         test.assertEqual(world, builder.world_count - 1)
-    with test.assertRaisesRegex(ValueError, "Actors must share one valid world"):
+    # One tet in each of two worlds is a Model of two replica worlds, which the solver does not solve yet.
+    with test.assertRaisesRegex(ValueError, "SolverMonolithic does not solve several worlds yet"):
         make_solver(builder.finalize(device=device))
 
 

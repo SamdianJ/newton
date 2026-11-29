@@ -477,7 +477,7 @@ class _TreeKinematics:
             v["joint_q_start"] = v["joint_qd_start"] = prefix
         self.values = v
         self.joint_ids = joint_ids
-        if not v["joint_enabled"].all() or (not empty and len(np.unique(v["body_world"])) != 1):
+        if not v["joint_enabled"].all() or (not empty and actors is None and len(np.unique(v["body_world"])) != 1):
             raise ValueError("Monolithic requires enabled joints in one world")
         self.count, self.bodies, self.joints = len(dof_ids), len(body_ids), len(joint_ids)
         if not self.count and not empty:
@@ -494,6 +494,21 @@ class _TreeKinematics:
         body_dof_starts = np.repeat(tree_dofs[:-1], [s[0] for s in sizes]).astype(np.int32)
         body_dof_counts = np.repeat([s[2] for s in sizes], [s[0] for s in sizes]).astype(np.int32)
         self._tree_sizes = sizes
+        if actors is not None and not empty:
+            # Trees are packed in the order given. One world may hold them all; with several worlds every tree
+            # lies in one world and the trees are listed world by world, as the actor table lists them.
+            tree_worlds = [np.unique(v["body_world"][first:last]) for first, last in itertools.pairwise(tree_bodies)]
+            split = next((t for t, worlds in enumerate(tree_worlds) if len(worlds) != 1), None)
+            if split is not None:
+                raise ValueError(
+                    f"Monolithic requires each tree in one world: tree {split} has bodies in worlds "
+                    f"{tree_worlds[split].tolist()}"
+                )
+            order = np.concatenate(tree_worlds)
+            if np.any(np.diff(order) < 0) or (len(np.unique(order)) > 1 and order[0] < 0):
+                raise ValueError(
+                    "Monolithic requires the trees of several worlds listed world by world, each tree in a world"
+                )
         self.max_dofs = max((s[2] for s in sizes), default=0)
         jac_offsets = np.r_[0, np.cumsum(body_dof_counts)].astype(np.int32)
         seen, roots = set(), 0
@@ -766,7 +781,9 @@ class _TreeKinematics:
         """Take the world of every tree, link and tree DOF from the state's partition.
 
         The owner of the states binds its partition. Kinematics used without
-        states stand alone in one world.
+        states stand alone in one world, also when their trees lie in several
+        worlds of the Model: until a partition is bound, a failed inertia
+        check is reported for world 0 whichever tree it is.
         """
         if partition is None:
             self.world_count = 1

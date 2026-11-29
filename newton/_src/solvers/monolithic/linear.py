@@ -82,6 +82,7 @@ class MonolithicLinearWorkspace:
             raise ValueError(
                 f"A linear workspace of {layout.world_count} worlds does not support cloth or cable actors"
             )
+        layout.require_one_tet_block("A linear workspace")
         if any(k == "cable" for k, *_ in layout.material_ranges) and cable_row_order is None:
             raise ValueError("Material layouts require an explicit cable preconditioner ordering")
         if pcg_mode not in ("diagnostic", "production"):

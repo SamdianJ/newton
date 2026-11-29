@@ -119,9 +119,18 @@ def _validate_mapping(tet_indices: np.ndarray, particle_to_dynamic: np.ndarray) 
 
 
 def validate_tet_scope(
-    model: Model, *, dynamic_particle_ids: np.ndarray, particle_to_dynamic: np.ndarray, allow_cloth: bool = False
+    model: Model,
+    *,
+    dynamic_particle_ids: np.ndarray,
+    particle_to_dynamic: np.ndarray,
+    allow_cloth: bool = False,
+    world_count: int = 1,
 ) -> None:
-    """Validate material, rest data and lumped mass; collision owns the boundary."""
+    """Validate material, rest data and lumped mass; collision owns the boundary.
+
+    One world holds every tet particle unless ``world_count`` is above one;
+    then every tet particle belongs to a world and no element joins two.
+    """
     indices = model.tet_indices.numpy()
     count = _validate_mapping(indices, particle_to_dynamic)
     if not len(indices) or particle_to_dynamic.shape != (model.particle_count,):
@@ -176,11 +185,61 @@ def validate_tet_scope(
             raise ValueError(f"{name} must be zero for the tet-only constitutive scope")
     if model.spring_count:
         raise ValueError("particle springs are unsupported")
-    worlds = model.particle_world.numpy()[referenced]
-    if len(np.unique(worlds)) != 1 or np.any(worlds < -1) or np.any(worlds >= model.world_count):
+    particle_world = model.particle_world.numpy()
+    worlds = particle_world[referenced]
+    labels = np.unique(worlds)
+    if np.any(worlds < -1) or np.any(worlds >= model.world_count) or (len(labels) != 1 and world_count == 1):
         raise ValueError("tet particles must share one valid effective world label")
+    if len(labels) != 1:
+        if labels[0] < 0:
+            raise ValueError(
+                f"With several worlds every tet particle must belong to a world: particle "
+                f"{int(referenced[np.flatnonzero(worlds < 0)[0]])} belongs to none"
+            )
+        joined = np.flatnonzero((particle_world[indices] != particle_world[indices[:, :1]]).any(axis=1))
+        if joined.size:
+            element = int(joined[0])
+            raise ValueError(
+                f"Tet element {element} joins particles of worlds "
+                f"{sorted({int(w) for w in particle_world[indices[element]]})}"
+            )
     if not np.all(np.isfinite(model.gravity.numpy()[worlds])):
         raise ValueError("tet gravity must be finite")
+
+
+def tet_particle_radius(model, actors):
+    """Return the one radius of every tet particle of an actor table; 0 without tets.
+
+    Raises:
+        ValueError: A radius is not finite and nonnegative, or the radii differ. With several tets or several
+            worlds the message names the first tet or world whose radius is not that of the first.
+    """
+    tets = actors.tets
+    if not tets:
+        return 0.0
+    values = model.particle_radius.numpy()
+    radii = values[[particle for actor in tets for particle in actor.particle_indices]]
+    if not np.isfinite(radii).all() or np.any(radii < 0):
+        raise ValueError("Coupled particles require one finite nonnegative radius")
+    if not np.all(radii == radii[0]):
+        if len(tets) == 1:
+            raise ValueError("Coupled particles require one finite nonnegative radius")
+        for actor in tets:
+            own = np.unique(values[list(actor.particle_indices)])
+            if len(own) > 1:
+                raise ValueError(f"Tet particles require one radius: tet {actor.source_index} has radii {own.tolist()}")
+        firsts = [float(values[actor.particle_indices[0]]) for actor in tets]
+        other = next(k for k, value in enumerate(firsts) if value != firsts[0])
+        if actors.world_count > 1 and other >= actors.tet_count:
+            raise ValueError(
+                f"The tet particles of all worlds require one radius: world 0 has {firsts[0]:.9g} m and world "
+                f"{other // actors.tet_count} has {firsts[other]:.9g} m"
+            )
+        raise ValueError(
+            f"All tet particles require one radius: tet 0 has {firsts[0]:.9g} m and tet {other} has "
+            f"{firsts[other]:.9g} m"
+        )
+    return float(radii[0])
 
 
 @wp.kernel

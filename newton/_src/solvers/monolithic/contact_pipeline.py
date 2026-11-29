@@ -239,13 +239,14 @@ class _PooledContactObjective(ContactObjective):
         # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face (face_tet); the
         # samples keep source -1. One tet keeps the trunk records without a "tet" key.
         actors = self.actor_samples.actors
-        tet_count = sum(actor.kind == "tet" for actor in actors.actors)
+        tet_count = actors.tet_count
         face_tet = np.asarray(actors.face_tet, dtype=np.int64) if tet_count > 1 else None
         faces = samples.faces.numpy() if face_tet is not None else None
         grouped = {}
         for pair in self.actor_samples.pair_kinds:
             if face_tet is not None and pair[0] == -1:
-                grouped.update({(*pair, k): [] for k in range(tet_count)})
+                # The tets that can touch the target are those of its world.
+                grouped.update({(*pair, k): [] for k in actors.world_tets(max(actors.shape_world(pair[1]), 0))})
             else:
                 grouped[pair] = []
         for i in np.argsort(identities, kind="stable"):

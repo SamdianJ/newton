@@ -269,6 +269,11 @@ class ContactSamples:
         self.support_size = 0
         self.fields = {}
         self.pair_kinds = {}
+        #: Number of worlds, and for each class of samples (tet faces on rigid shapes, then actor surfaces) the
+        #: first sample and the number of samples of one world. The samples of a class run world by world, each
+        #: world in the order it has alone, so the world of a sample is an integer division.
+        self.world_count = actors.world_count
+        self.world_spans = ((0, 0), (0, 0))
         shape_types = model.shape_type.numpy()
         if _self_box_spacing is None and any(shape_types[s] == GeoType.BOX for p in _self_pairs for s in p):
             raise ValueError("Same-tree box pairs need a box sample spacing (the rest check samples the face grid)")
@@ -343,13 +348,16 @@ class ContactSamples:
         cloth_faces = set() if _materials is None else {int(f) for obj in _materials.cloth for f in obj["triangle_ids"]}
         if _materials is not None:
             tet_targets = _canonical_shapes(actors, np.flatnonzero(flags & int(ShapeFlags.COLLIDE_PARTICLES)))
-        particle_world = model.particle_world.numpy() if _materials is not None else None
+        # A face meets the targets of its own world (and those of no world). One world of rigid and tet actors
+        # holds every target, so nothing is compared there.
+        by_world = _materials is not None or self.world_count > 1
+        particle_world = model.particle_world.numpy() if by_world else None
         for face, tri in enumerate(triangles):
             if face in cloth_faces:
                 continue
             for slot in range(3):
                 for target in tet_targets:
-                    if _materials is not None:
+                    if by_world:
                         world = int(particle_world[tri[0]])
                         target_world = int(self.values["shape_world"][target])
                         if world >= 0 and target_world >= 0 and world != target_world:
@@ -377,6 +385,7 @@ class ContactSamples:
                         cols,
                         sels,
                     )
+        face_samples = self.count
         surfaces, seen = {}, set()
         targets_used = set(tet_targets)
         # Each CONVEX_MESH shape is checked once, however many pairs and roles it takes.
@@ -526,6 +535,9 @@ class ContactSamples:
         self.faces, self.slots = np.asarray(faces, dtype=np.int32), np.asarray(slots, dtype=np.int32)
         self.points, self.normals = np.asarray(points).reshape(-1, 3), np.asarray(normals).reshape(-1, 3)
         self.weights, self.offsets = np.asarray(weights), np.asarray(offsets)
+        if self.world_count > 1:
+            face_world = (particle_world[triangles[:, 0]] if len(triangles) else np.empty(0)).astype(np.int64)
+            self.world_spans = self._spans_by_world(face_samples, face_world, types)
         if self.count:
             self.fields = {
                 "actor_contact.rule": np.frombuffer(b"directed-p1q3/v1", dtype=np.uint8),
@@ -547,6 +559,69 @@ class ContactSamples:
             for s, (_, vertices, indices) in self.meshes.items():
                 self.fields[f"actor_contact.mesh.{s}.vertices"] = vertices
                 self.fields[f"actor_contact.mesh.{s}.indices"] = indices
+
+    def _spans_by_world(self, face_samples, face_world, types):
+        """Return each sample class's ``(first sample, samples of one world)`` once every world holds world 0's.
+
+        A world's samples must be those of world 0 with the shapes and faces
+        of its own: the same sources and targets in the same order, the same
+        faces and slots. The numbers of a sample (point, normal, weight,
+        offset) are the world's own. A source whose number of samples follows
+        its size (a capsule, by its radius and half height) must therefore
+        have the same proportions in every world.
+        """
+        shape_world = self.values["shape_world"].astype(np.int64)
+        members = [np.flatnonzero(shape_world == world) for world in range(self.world_count)]
+        # Name of a shape within its world: its place among the world's shapes, or below -1 among those of none.
+        # The last entry is read through index -1, the source of a tet face sample.
+        local = np.full(len(shape_world) + 1, -1, dtype=np.int64)
+        for shapes in members:
+            local[shapes] = np.arange(len(shapes))
+        static = np.flatnonzero(shape_world < 0)
+        local[static] = -2 - np.arange(len(static))
+        tet = self.source_shapes < 0
+        sample_world = shape_world[np.maximum(self.source_shapes, 0)]
+        sample_world[tet] = face_world[self.faces[tet]]
+        faces = self.faces.astype(np.int64)
+        faces[tet] -= np.searchsorted(face_world, sample_world[tet])
+        keys = np.stack([local[self.source_shapes], local[self.targets], faces, self.slots], axis=1)
+        spans = []
+        for start, end in ((0, face_samples), (face_samples, self.material_start)):
+            worlds = sample_world[start:end]
+            if np.any(worlds < 0) or np.any(np.diff(worlds) < 0):
+                raise ValueError("Contact samples of several worlds are not listed world by world")
+            counts = np.bincount(worlds, minlength=self.world_count)
+            firsts = start + np.r_[0, np.cumsum(counts)]
+            reference = keys[firsts[0] : firsts[1]]
+            for world in range(1, self.world_count):
+                part = keys[firsts[world] : firsts[world + 1]]
+                if len(part) == len(reference) and np.array_equal(part, reference):
+                    continue
+                # Name the first source whose samples differ in number, if there is one.
+                ours, theirs = (
+                    dict(zip(*np.unique(k[:, 0], return_counts=True), strict=True)) for k in (part, reference)
+                )
+                for source in sorted(set(ours) | set(theirs)):
+                    if ours.get(source, 0) != theirs.get(source, 0) and source >= 0:
+                        shape = int(members[world][source])
+                        raise ValueError(
+                            f"World {world} differs from world 0 in the contact samples of shape {shape} "
+                            f"({GeoType(int(types[shape])).name}): {ours.get(source, 0)} and {theirs.get(source, 0)}. "
+                            "The number of samples of a capsule follows its radius and half height, which must "
+                            "have the same proportions in every world"
+                        )
+                raise ValueError(f"World {world} differs from world 0 in its contact samples")
+            spans.append((start, int(counts[0])))
+        return tuple(spans)
+
+    def sample_worlds(self):
+        """World of every sample: 0 throughout for one world, otherwise by division within the sample's class."""
+        worlds = np.zeros(self.count, dtype=np.int32)
+        if self.world_count > 1:
+            for start, size in self.world_spans:
+                if size:
+                    worlds[start : start + size * self.world_count] = np.repeat(np.arange(self.world_count), size)
+        return worlds
 
     def validate_identity(self):
         if not self.sources:

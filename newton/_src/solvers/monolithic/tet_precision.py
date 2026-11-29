@@ -235,7 +235,8 @@ class TetObjective:
         elements of one tet (one launch per run, so an element order that alternates between tets costs one launch
         per element) and writes ``tet_min_det_f`` per tet; ``min_det_f`` of a world is then the minimum of
         ``tet_min_det_f`` over its tets, taken on the device. More than ``RUN_WARNING_RATIO`` runs per tet raises
-        a RuntimeWarning. Several tets in several worlds are not supported yet."""
+        a RuntimeWarning. With several worlds the tets are numbered world by world and every tet lies in one
+        world; ``tet_min_det_f`` then holds one minimum per (world, tet)."""
         if dtype not in (wp.float64, wp.float32):
             raise ValueError("Tet E/r requires float64 or float32")
         self.dtype = dtype
@@ -247,7 +248,13 @@ class TetObjective:
         ).astype(np.int32)
         mapping = np.full(model.particle_count, -1, dtype=np.int32)
         mapping[ids] = np.arange(len(ids))
-        validate_tet_scope(model, dynamic_particle_ids=ids, particle_to_dynamic=mapping, allow_cloth=allow_cloth)
+        validate_tet_scope(
+            model,
+            dynamic_particle_ids=ids,
+            particle_to_dynamic=mapping,
+            allow_cloth=allow_cloth,
+            world_count=world_count,
+        )
         if 4 * model.tet_count >= 2**31:
             raise ValueError("Tet residual contribution capacity exceeds int32")
         self.model = model
@@ -270,6 +277,14 @@ class TetObjective:
         # World of every element (all in world 0 by default); validated before anything is sized by the count.
         self.tet_world = _tet_worlds(tet_world, model.tet_count, world_count, model.device)
         self.world_count = int(world_count)
+        labels = model.particle_world.numpy()[self.physics.indices.numpy()[:, 0]]
+        differ = np.flatnonzero(labels != self.tet_world.numpy())
+        if len(np.unique(labels)) > 1 and differ.size:
+            element = int(differ[0])
+            raise ValueError(
+                f"tet_world differs from Model.particle_world: element {element} is in world "
+                f"{int(self.tet_world.numpy()[element])} of tet_world and world {int(labels[element])} of the Model"
+            )
         # Inertial, elastic and external energy of each world, three entries per world.
         self.parts = wp.zeros(3 * self.world_count, dtype=self.dtype, device=model.device)
         # Per-particle (inertia, external) and per-element (inertia, elastic)
@@ -306,12 +321,20 @@ class TetObjective:
             element_tet = np.asarray(element_tet, dtype=np.int32)
             if element_tet.shape != (model.tet_count,) or element_tet.min(initial=0) < 0:
                 raise ValueError("element_tet requires one nonnegative tet number per element")
-            if self.world_count != 1:
-                # A run's det F slot is one element: with several worlds it must become one per (world, tet).
-                raise ValueError(f"Several tets require one world, got {self.world_count} worlds")
             self.tet_min_det_f = wp.zeros(int(element_tet.max()) + 1, dtype=self.dtype, device=model.device)
-            # World of each tet k: the tet's smallest det F enters the minimum of that world.
-            self._world_of_tet = wp.zeros(self.tet_min_det_f.size, dtype=int, device=model.device)
+            # World of each tet k: the tet's smallest det F enters the minimum of that world. A tet lies in one
+            # world, so its slot is the minimum of one (world, tet).
+            element_world = self.tet_world.numpy()
+            world_of_tet = np.zeros(self.tet_min_det_f.size, dtype=np.int32)
+            world_of_tet[element_tet] = element_world
+            split = np.flatnonzero(world_of_tet[element_tet] != element_world)
+            if split.size:
+                k = int(element_tet[split[0]])
+                worlds = sorted({int(w) for w in element_world[element_tet == k]})
+                raise ValueError(f"Tet {k} has elements in worlds {worlds}; a tet lies in one world")
+            self._world_of_tet = wp.array(world_of_tet, dtype=int, device=model.device)
+            # A run writes its minimum to its tet's one slot, whatever the world: slot 0 of the view it is given.
+            run_slot = self.tet_world if self.world_count == 1 else wp.zeros_like(self.tet_world)
             # Several tets: ``_elements`` runs once per contiguous element run of one tet, on views of the
             # element arrays, with that tet's min det F slot as its ``min_det``. The guard flag and the per-tet
             # minimum then come from the same det F in the same kernel; ``_elements`` itself is unchanged.
@@ -329,7 +352,7 @@ class TetObjective:
                             self._residual_terms[4 * start : 4 * end],
                             self._absolute_terms[4 * start : 4 * end],
                             self._element_parts[:, start:end],
-                            self.tet_world[start:end],
+                            run_slot[start:end],
                             self.tet_min_det_f[k : k + 1],
                         )
                     )

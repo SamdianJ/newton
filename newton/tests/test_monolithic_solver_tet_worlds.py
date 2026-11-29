@@ -8,8 +8,11 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import warp as wp
 
+import newton
 from newton._src.solvers.monolithic import world_fields
+from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
 from newton._src.solvers.monolithic.problem import _MonolithicProblem
 from newton._src.solvers.monolithic.tet_precision import TetObjective
@@ -103,23 +106,77 @@ def test_inversion_of_one_tet_in_the_control_record(test, device):
     test.assertGreater(per_tet[0], 0.9)
 
 
-def test_several_tets_need_one_world(test, device):
-    """The per-tet det F of several tets is kept for one world; several worlds are refused by name."""
+def test_several_tets_in_several_worlds(test, device):
+    """Each (world, tet) keeps its smallest det F; a world's minimum is that of its own tets."""
     builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0))
     model = builder.finalize(device=device)
     count = model.tet_count
     element_tet = np.repeat([0, 1], count // 2).astype(np.int32)
-    options = {"material_model": "kim_stable_no_log", "mass_mode": "lumped", "element_tet": element_tet}
-    objective = TetObjective(model, **options)
+    options = {"material_model": "kim_stable_no_log", "mass_mode": "lumped"}
+    objective = TetObjective(model, element_tet=element_tet, **options)
     test.assertEqual(objective.tet_min_det_f.shape, (2,))
-    with test.assertRaisesRegex(ValueError, "Several tets require one world, got 2 worlds"):
-        TetObjective(model, tet_world=element_tet, world_count=2, **options)
-    # One tet per world is the multi-world form: no per-tet array is involved.
-    worlds = TetObjective(
-        model, tet_world=element_tet, world_count=2, material_model="kim_stable_no_log", mass_mode="lumped"
-    )
+    # One tet per world is the multi-world form of one tet: no per-tet array is involved.
+    worlds = TetObjective(model, tet_world=element_tet, world_count=2, **options)
     test.assertIsNone(worlds.tet_min_det_f)
     test.assertEqual(worlds.min_det_f.shape, (2,))
+    # A tet number whose elements lie in two worlds is refused.
+    with test.assertRaisesRegex(ValueError, r"Tet 0 has elements in worlds \[0, 1\]; a tet lies in one world"):
+        TetObjective(
+            model, tet_world=element_tet, world_count=2, element_tet=np.zeros(count, dtype=np.int32), **options
+        )
+    # Three worlds of two tets: tets are numbered world by world.
+    batch = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    batch.replicate(builder, 3)
+    model = batch.finalize(device=device)
+    table = ActorTable.from_model(model)
+    test.assertEqual((table.world_count, table.tet_count, len(table.tets)), (3, 2, 6))
+    tet_world = model.particle_world.numpy()[model.tet_indices.numpy()[:, 0]]
+    with test.assertRaisesRegex(ValueError, "tet_world differs from Model.particle_world: element 0 is in world 2"):
+        TetObjective(model, tet_world=tet_world[::-1].copy(), world_count=3, **options)
+    # The tet scope of several worlds: every tet particle in a world, no element across two.
+    several = {"tet_world": tet_world, "world_count": 3, "element_tet": table.element_tet, **options}
+    labels, elements = model.particle_world.numpy().copy(), model.tet_indices.numpy().copy()
+    outside = labels.copy()
+    outside[elements[0, 0]] = -1
+    model.particle_world.assign(outside)
+    with test.assertRaisesRegex(ValueError, f"every tet particle must belong to a world: particle {elements[0, 0]} "):
+        TetObjective(model, **several)
+    model.particle_world.assign(labels)
+    joined = elements.copy()
+    joined[0, 3] = elements[-1, 3]
+    model.tet_indices.assign(joined)
+    with test.assertRaisesRegex(ValueError, r"Tet element 0 joins particles of worlds \[0, 2\]"):
+        TetObjective(model, **several)
+    model.tet_indices.assign(elements)
+    start = model.particle_q.numpy().astype(np.float64)
+    factors = (1.2, 0.9, 0.7, 1.1, 1.05, 0.8)
+    for dtype in (wp.float64, wp.float32):
+        objective = TetObjective(
+            model,
+            actor=table.tet_actor(),
+            tet_world=tet_world,
+            world_count=3,
+            element_tet=table.element_tet,
+            dtype=dtype,
+            **options,
+        )
+        test.assertEqual(objective.tet_min_det_f.shape, (6,))
+        test.assertEqual(objective._world_of_tet.numpy().tolist(), [0, 0, 1, 1, 2, 2])
+        moved = start.copy()
+        for actor, factor in zip(table.tets, factors, strict=True):
+            ids = list(actor.particle_indices)
+            moved[ids, 0] = start[ids, 0].min() + factor * (start[ids, 0] - start[ids, 0].min())
+        vector = objective.vector
+        xn = wp.array(start, dtype=vector, device=device)
+        x = wp.array(moved, dtype=vector, device=device)
+        vn = wp.zeros(model.particle_count, dtype=vector, device=device)
+        forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
+        objective.evaluate(x, xn, vn, forces, model.gravity, dt=DT)
+        per_tet, per_world = objective.tet_min_det_f.numpy(), objective.min_det_f.numpy()
+        with test.subTest(dtype=dtype.__name__):
+            np.testing.assert_allclose(per_tet, factors, rtol=1e-5)
+            # The minimum of a world is taken from its own two tets and is exact.
+            np.testing.assert_array_equal(per_world, per_tet.reshape(3, 2).min(axis=1))
 
 
 def test_tet_groups_by_world(test, device):
@@ -232,7 +289,7 @@ class TestSolverTetWorlds(unittest.TestCase):
 for function in (
     test_per_tet_det_f_in_the_evaluation_read,
     test_inversion_of_one_tet_in_the_control_record,
-    test_several_tets_need_one_world,
+    test_several_tets_in_several_worlds,
     test_tet_groups_by_world,
     test_tet_contact_producer_is_single_world,
 ):

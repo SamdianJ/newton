@@ -228,6 +228,8 @@ class MaskedPcgPlan:
             # The material preconditioners and the element operator take one enable flag and report to
             # one error word; in several worlds they would follow and blame the first world.
             raise ValueError(f"A PCG plan of {worlds} worlds does not support cloth or cable actors")
+        if layout is not None:
+            layout.require_one_tet_block("A PCG plan")
         self._cloth_preconditioner = cloth_preconditioner
         self._cloth_signature = None if cloth_preconditioner is None else cloth_preconditioner.signature()
         self._cloth_active = None if cloth_preconditioner is None else wp.zeros(worlds, dtype=int, device=self.device)

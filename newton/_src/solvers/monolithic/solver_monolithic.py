@@ -16,9 +16,9 @@ import warp as wp
 
 from ...sim import JointType, Model
 from ..solver import SolverBase
-from . import convergence, iteration_device, state_checks
+from . import convergence, iteration_device, state_checks, world_admission
 from . import coupled_kernels as kernels
-from .actors import ActorTable, articulation_view, tet_view
+from .actors import ActorTable, articulation_view
 from .articulation import ArticulationObjective, _TreeKinematics
 from .cable_contact import _CableContact
 from .cable_gauge import CableGauges
@@ -65,6 +65,7 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
+from .tet_common import tet_particle_radius
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
 
@@ -298,15 +299,33 @@ class SolverMonolithic(SolverBase):
         if use_cuda_graph and not model.device.is_cuda:
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
         cloth_inputs, cable_inputs = tuple(cloth_inputs), tuple(cable_inputs)
+        # Several worlds: what they do not support is named first, all of it at once.
+        world_admission.refuse_unsupported(
+            model,
+            **{
+                "cloth actors (cloth_inputs)": bool(cloth_inputs),
+                "cable actors (cable_inputs)": bool(cable_inputs),
+                "cloth_contact": cloth_contact is not None,
+                "cable_contact": cable_contact is not None,
+                "self_collision": self_collision is not None,
+                "tet_contact": tet_contact is not None,
+            },
+        )
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
         self._actors = ActorTable.from_model(model, materials=self._materials)
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
+        if self._actors.world_count > 1:
+            # The actor table, the layout, the tree packing and the contact sample table take several worlds;
+            # contact, the Newton loop and publication do not yet.
+            raise ValueError(
+                f"SolverMonolithic does not solve several worlds yet: the Model has {self._actors.world_count} "
+                "worlds. Build one solver per world"
+            )
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
         self._articulation_actor = articulation_view(self._articulation_actors)
         # Every tet actor (one per connected tet body, contiguous rows in k order) shares one tet objective.
-        tet_actors = tuple(actor for actor in self._actors.actors if actor.kind == "tet")
-        tet_actor = tet_view(tet_actors) if tet_actors else None
+        tet_actor = self._actors.tet_actor()
         self._precision = options.precision
         self._dtype = wp.float64 if self._precision == self.Precision.FP64 else wp.float32
         self._numpy_dtype = np.float64 if self._precision == self.Precision.FP64 else np.float32
@@ -319,27 +338,7 @@ class SolverMonolithic(SolverBase):
         self._pcg_mode = options.pcg_mode
         if tet_actor is None and tet_rest_density is not None:
             raise ValueError("tet_rest_density requires a tet with consistent mass")
-        tet_radius = 0.0
-        if tet_actor is not None:
-            radii = model.particle_radius.numpy()[list(tet_actor.particle_indices)]
-            if not np.isfinite(radii).all() or np.any(radii < 0):
-                raise ValueError("Coupled particles require one finite nonnegative radius")
-            if not np.all(radii == radii[0]):
-                if len(tet_actors) == 1:
-                    raise ValueError("Coupled particles require one finite nonnegative radius")
-                firsts = [float(model.particle_radius.numpy()[actor.particle_indices[0]]) for actor in tet_actors]
-                for actor in tet_actors:
-                    values = np.unique(model.particle_radius.numpy()[list(actor.particle_indices)])
-                    if len(values) > 1:
-                        raise ValueError(
-                            f"Tet particles require one radius: tet {actor.source_index} has radii {values.tolist()}"
-                        )
-                other = next(k for k, value in enumerate(firsts) if value != firsts[0])
-                raise ValueError(
-                    f"All tet particles require one radius: tet 0 has {firsts[0]:.9g} m and tet {other} has "
-                    f"{firsts[other]:.9g} m"
-                )
-            tet_radius = float(radii[0])
+        tet_radius = tet_particle_radius(model, self._actors)
         if joint_terms is None:
             joint_terms = self.JointTerms()
         if not isinstance(joint_terms, self.JointTerms):
@@ -367,7 +366,7 @@ class SolverMonolithic(SolverBase):
                 dtype=self._dtype,
                 actor=tet_actor,
                 allow_cloth=bool(self._materials is not None and self._materials.cloth),
-                element_tet=self._actors.element_tet if len(tet_actors) > 1 else None,
+                element_tet=self._actors.element_tet if self._actors.tet_count > 1 else None,
             )
             if self._has_tet
             else _AbsentTet(model, self._dtype)
