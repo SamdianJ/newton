@@ -187,7 +187,7 @@ def test_massless_follower(test, device):
 
 
 def test_cross_tree_raw_rows(test, device):
-    """Identify every enabled cross-tree equality in the original two-slider reproducer."""
+    """Transmit load across two initially independent slider trees through a raw MJCF equality."""
     kind = EqType.JOINT
     b = newton.ModelBuilder(gravity=(0, 0, 0))
     for _ in range(2):
@@ -195,8 +195,15 @@ def test_cross_tree_raw_rows(test, device):
         b.add_articulation([b.add_joint_prismatic(-1, body, axis="x", limit_ke=0, limit_kd=0)])
     _register_equality_constraint_attributes(b)
     _add_equality_constraint(b, kind, body1=0, body2=1, joint1=0, joint2=1, polycoef=[0, 1, 0, 0, 0], label="cross")
-    with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*cross.*0.*1"):
-        SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    ctrl.joint_f.assign([2, 0])
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_q.numpy(), [1e-4, 1e-4], atol=1e-9)
+    np.testing.assert_allclose(solver.get_mimic_forces(state)["force"], [-1], atol=1e-6)
 
 
 def test_equal_labels(test, device):

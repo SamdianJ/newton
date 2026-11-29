@@ -219,8 +219,9 @@ def _schur_direction(jac, schur, rhs, dtype):
 class PointConnections:
     """Evaluate endpoint residuals and their sparse signed Jacobian in solver row order."""
 
-    def __init__(self, rows, solver):
+    def __init__(self, rows, solver, scalar=None):
         self.rows, self.model = rows, solver.model
+        self.scalar = scalar
         k, rigid = solver._kinematics, solver._rigid
         self.k, self.rigid = k, rigid
         self.q_rows = np.array(solver._layout.articulation_indices(), dtype=int)
@@ -249,7 +250,7 @@ class PointConnections:
             self.loop_data = list(zip(self.loop_rows, ps, cs, xp, xc, qs, vs, strict=True))
             widths = solver.model.joint_qd_start.numpy()[np.asarray(joint) + 1] - vs
             self.loop_dofs = np.concatenate([np.arange(v, v + width) for v, width in zip(vs, widths, strict=True)])
-            scalar = np.asarray(
+            limit_dofs = np.asarray(
                 [
                     d
                     for i, v, width in zip(self.loop_rows, vs, widths, strict=True)
@@ -258,8 +259,8 @@ class PointConnections:
                 ],
                 dtype=int,
             )
-            if np.any(self.model.joint_limit_lower.numpy()[scalar] > -MAXVAL) or np.any(
-                self.model.joint_limit_upper.numpy()[scalar] < MAXVAL
+            if np.any(self.model.joint_limit_lower.numpy()[limit_dofs] > -MAXVAL) or np.any(
+                self.model.joint_limit_upper.numpy()[limit_dofs] < MAXVAL
             ):
                 raise ValueError(f"Passive loop coordinate limits are unsupported on {joint}")
             for field in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
@@ -321,6 +322,8 @@ class PointConnections:
         # A velocity impulse couples every DoF in either endpoint's mechanical tree.
         self.actor_blocks = []
         bodies = {b for row in rows for b in row.bodies}
+        if scalar is not None:
+            bodies.update(scalar.bodies)
         local_start, body_start = 0, 0
         for actor in solver._articulation_actors:
             n, nb = actor.dof_count, len(actor.body_indices)
@@ -342,9 +345,14 @@ class PointConnections:
         self.response = wp.zeros_like(self.rhs)
         self.loads = {}
         self.geometry = {}
-        self.dlambda = np.zeros(3 * len(self.groups), dtype=self.dtype)
+        self.geometric_count = 3 * len(self.groups)
+        self.dlambda = np.zeros(
+            self.geometric_count + (len(scalar.rows) if scalar is not None else 0), dtype=self.dtype
+        )
 
     def evaluate(self, state):
+        if not self.rows:
+            return np.empty((0, 3), dtype=self.dtype), np.empty((0, self.size), dtype=self.dtype)
         k, r = self.k, self.rigid
         h = state._monolithic_coupled
         c, rotation = h.rigid_com, h.rigid_rotation
@@ -484,6 +492,8 @@ class PointConnections:
             row = groups[idx]
             if np.max(abs(g)) > max(2e-7, self.tolerance) or np.max(abs(v)) > 2e-6:
                 raise ValueError(f"Incompatible initial position or velocity for {row.source}: gap {g}, velocity {v}")
+        if self.scalar is not None:
+            self.scalar.check_state(state, max(2e-7, self.tolerance))
         self.publish_loop_coordinates(state)
 
     def publish_loop_coordinates(self, state):
@@ -564,12 +574,21 @@ class PointConnections:
 
     def prepare_residual(self, state):
         c, jac = self.evaluate(state)
-        self.geometry[id(state)] = c.ravel(), jac
+        c = c.ravel()
+        if self.scalar is not None:
+            gap, tangent = self.scalar.evaluate(state)
+            c, jac = np.concatenate((c, gap)), np.vstack((jac, tangent))
+        self.geometry[id(state)] = c, jac
         self.full_force.assign(self.project_load(self.loads[id(state)]))
 
     def project_load(self, load):
-        multipliers = self.world_forces(load)[self.indices_host[0]]
         force = np.zeros(self.size, dtype=self.dtype)
+        if self.scalar is not None:
+            self.scalar.add_load(force, load[self.geometric_count :])
+        if not self.rows:
+            return force
+        load = load[: self.geometric_count]
+        multipliers = self.world_forces(load)[self.indices_host[0]]
         np.add.at(force, self.raw_rows, self.signs * np.einsum("ij,ij->i", self.columns.numpy(), multipliers))
         if self.welds:
             couples = self.world_couples(load)
@@ -649,7 +668,7 @@ class PointConnections:
         if np.max(abs(rhs - schur @ multiplier), initial=0.0) > max(
             self.tolerance, 128 * np.finfo(self.dtype).eps * np.linalg.norm(rhs)
         ):
-            names = ", ".join(r.source for r in self.rows)
+            names = ", ".join([r.source for r in self.rows] + (list(self.scalar.sources) if self.scalar else []))
             raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraint rows: {names}")
         self.dlambda[:] = multiplier
         solver._delta.assign(d - columns @ multiplier)
@@ -784,6 +803,9 @@ class PointConnections:
         except ValueError as error:
             raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, str(error)) from error
         load = self.loads[id(state)] + impulse / solver._dt
+        if self.scalar is not None:
+            state._monolithic_coupled.scalar_force.assign(load[self.geometric_count :])
+        load = load[: self.geometric_count]
         state._monolithic_coupled.connection_force.assign(self.world_forces(load))
         if self.has_weld:
             state._monolithic_coupled.connection_torque.assign(self.world_couples(load))

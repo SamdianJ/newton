@@ -12,6 +12,7 @@ from ...sim import JointType
 from ..mujoco.enums import EqType
 from ..mujoco.equality import MjcEqualityTargetKind
 from .actors import _joint_motion_types
+from .scalar_constraints import ScalarRelation
 
 
 def scalar_relations(model):
@@ -53,16 +54,16 @@ def scalar_relations(model):
                 raise ValueError(f"Unknown equality projection: {name}")
             if not enabled[i] or kind in (EqType.CONNECT, EqType.WELD):
                 continue
-            if not joint or min(ends) < 0 or np.any(poly[i, 2:] != 0):
+            if not joint:
                 raise ValueError(f"Unsupported {name}")
             # Newton scalar joint_q already equals MuJoCo qpos minus its reference.
-            relations.append((*ends, float(poly[i, 0]), float(poly[i, 1]), name))
+            relations.append(ScalarRelation(*ends, tuple(map(float, poly[i])), name))
     if native:
         f, l, b, a, enabled = (native[k] for k in ("joint0", "joint1", "coef0", "coef1", "enabled"))
         for i in np.flatnonzero(enabled):
             if i not in projected:
                 name = f"Newton mimic {model.constraint_mimic_label[i]!r} row {i}, endpoints ({f[i]}, {l[i]})"
-                relations.append((int(f[i]), int(l[i]), float(b[i]), float(a[i]), name))
+                relations.append(ScalarRelation(int(f[i]), int(l[i]), (float(b[i]), float(a[i]), 0.0, 0.0, 0.0), name))
     return relations
 
 

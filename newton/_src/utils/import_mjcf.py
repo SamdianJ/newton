@@ -2616,42 +2616,46 @@ def parse_mjcf(
             joint2_name = attribs.get("joint2")
             polycoef = attribs.get("polycoef", "0 1 0 0 0")
 
-            if joint1_name:
-                if verbose:
-                    print(f"Joint constraint: {joint1_name} coupled to {joint2_name} with polycoef {polycoef}")
+            if not joint1_name or joint1_name not in joint_name_to_idx:
+                raise ValueError(f"Joint equality {common['name']!r} has unknown joint1 {joint1_name!r}")
+            if joint2_name is not None and joint2_name not in joint_name_to_idx:
+                raise ValueError(f"Joint equality {common['name']!r} has unknown joint2 {joint2_name!r}")
+            if verbose:
+                print(f"Joint constraint: {joint1_name} coupled to {joint2_name} with polycoef {polycoef}")
 
-                joint1_idx = joint_name_to_idx.get(joint1_name, -1) if joint1_name else -1
-                joint2_idx = joint_name_to_idx.get(joint2_name, -1) if joint2_name else -1
-                polycoef_values = mjc_parse_polycoef(polycoef)
+            joint1_idx = joint_name_to_idx[joint1_name]
+            joint2_idx = joint_name_to_idx[joint2_name] if joint2_name is not None else -1
+            polycoef_values = mjc_parse_polycoef(polycoef)
 
-                if convert_mjc_equality_constraints:
-                    if mjc_polycoef_has_higher_order(polycoef_values):
-                        warnings.warn(
-                            f"Warning: Joint equality '{common['name']}' uses higher-order polycoef terms. "
-                            "They are preserved for SolverMuJoCo, but generic Newton mimic constraints use "
-                            "only coef0/coef1.",
-                            stacklevel=2,
-                        )
-                    mjc_add_equality_mimic(
-                        builder,
-                        joint1_idx,
-                        joint2_idx,
-                        polycoef_values,
-                        equality_label(common),
-                        common["active"],
-                        custom_attrs,
+            # A single-ended equality fixes joint1 to the constant term and has no native mimic proxy.
+            if convert_mjc_equality_constraints and joint2_idx >= 0:
+                if mjc_polycoef_has_higher_order(polycoef_values):
+                    warnings.warn(
+                        f"Warning: Joint equality '{common['name']}' uses higher-order polycoef terms. "
+                        "They are preserved on the MuJoCo equality row, but its Newton mimic projection uses "
+                        "only coef0/coef1.",
+                        stacklevel=2,
                     )
-                else:
-                    _add_equality_constraint(
-                        builder,
-                        constraint_type=EqType.JOINT,
-                        joint1=joint1_idx,
-                        joint2=joint2_idx,
-                        polycoef=polycoef_values,
-                        label=equality_label(common),
-                        enabled=common["active"],
-                        custom_attributes=custom_attrs,
-                    )
+                mjc_add_equality_mimic(
+                    builder,
+                    joint1_idx,
+                    joint2_idx,
+                    polycoef_values,
+                    equality_label(common),
+                    common["active"],
+                    custom_attrs,
+                )
+            else:
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=EqType.JOINT,
+                    joint1=joint1_idx,
+                    joint2=joint2_idx,
+                    polycoef=polycoef_values,
+                    label=equality_label(common),
+                    enabled=common["active"],
+                    custom_attributes=custom_attrs,
+                )
 
         # TODO: add support for equality constraint type "flex" once Newton supports it
 
