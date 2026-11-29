@@ -183,21 +183,24 @@ def test_several_tets_in_several_worlds(test, device):
 
 def test_tet_rows_of_several_worlds(test, device):
     """The tet producer's kernels, the trial update and the mass diagonal reach each world's own tet rows."""
-    worlds, particles = 3, 2
+    # Three particles beside a rigid actor: nine tet rows in a world, six rows between two worlds' tet rows.
+    worlds, particles = 3, 3
+    block, stride = 3 * particles, 3 * particles + 6
     for tet_first in (False, True):
-        tet, rigid = (0, 6) if tet_first else (6, 0)
+        tet, rigid = (0, block) if tet_first else (6, 0)
         actors = []
         for world in range(worlds):
-            pair = (("tet", 12 * world + tet, 6), ("rigid", 12 * world + rigid, 6))
+            pair = (("tet", stride * world + tet, block), ("rigid", stride * world + rigid, 6))
             actors.extend(sorted(pair, key=lambda actor: actor[1]))
         layout = MonolithicLinearLayout(
             0,
             particles * worlds,
             tet_scalar_offset=tet,
             actor_ranges=tuple(actors),
-            rigid_ranges=tuple((world, 12 * world + rigid) for world in range(worlds)),
-            world_segments=tuple(range(0, 12 * worlds + 1, 12)),
+            rigid_ranges=tuple((world, stride * world + rigid) for world in range(worlds)),
+            world_segments=tuple(range(0, stride * worlds + 1, stride)),
         )
+        test.assertEqual(layout.tet_row_step(), (particles, 6))
         n, count = layout.scalar_dof_count, particles * worlds
         rows, start, step = layout.indices("tet"), layout.x_scalar_offset, wp.vec2i(*layout.tet_row_step())
         other = np.setdiff1d(np.arange(n), rows)
@@ -291,17 +294,18 @@ def test_tet_rows_of_several_worlds(test, device):
             )
             np.testing.assert_array_equal(out.numpy()[other], 7.0)
         # The fixed triplet pattern of the elements names the same rows.
-        elements = np.array([[1, 3, 5, 7], [9, 11, 0, 2]][: 1 + (count > 4)])
+        # Every dynamic particle is on an element; particles 0 and 2 are fixed.
+        elements = np.array([[1, 3, 5, 7], [9, 11, 0, 2], [13, 15, 17, 2]])
         pattern = build_tet_triplet_pattern(
             elements, mapping_host, x_dof_start=start, particle_rows=layout.particle_rows()
         )
-        block = build_tet_triplet_pattern(elements, mapping_host, x_dof_start=start)
+        one_block = build_tet_triplet_pattern(elements, mapping_host, x_dof_start=start)
         first = layout.particle_rows()
         np.testing.assert_array_equal(pattern.global_rows.reshape(-1, 9)[:, 0], first[pattern.ax_rows])
         np.testing.assert_array_equal(pattern.global_columns.reshape(-1, 9)[:, 0], first[pattern.ax_columns])
-        test.assertFalse(np.array_equal(pattern.global_rows, block.global_rows))
-        np.testing.assert_array_equal(pattern.ax_rows, block.ax_rows)
-        with test.assertRaisesRegex(ValueError, "particle_rows must give the first row of each of 6 dynamic particles"):
+        test.assertFalse(np.array_equal(pattern.global_rows, one_block.global_rows))
+        np.testing.assert_array_equal(pattern.ax_rows, one_block.ax_rows)
+        with test.assertRaisesRegex(ValueError, "particle_rows must give the first row of each of 9 dynamic particles"):
             build_tet_triplet_pattern(elements, mapping_host, x_dof_start=start, particle_rows=first[:-1])
 
 

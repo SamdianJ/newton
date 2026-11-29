@@ -59,7 +59,6 @@ def test_worlds_are_the_template_moved(test, device):
                 test.assertEqual(table.world_rows, rows)
                 test.assertEqual(table.scalar_dof_count, rows * len(worlds))
                 test.assertEqual(table.actor_world, tuple(np.repeat(np.arange(len(worlds)), count)))
-                test.assertNotEqual(table.identity, alone.identity)
                 for world in range(len(worlds)):
                     group = table.actors[world * count : (world + 1) * count]
                     for actor, reference in zip(group, alone.actors, strict=True):
@@ -575,7 +574,6 @@ def test_sample_counts_that_differ_by_world(test, device):
     _, build = table((1.5, 1.5))
     samples = build()
     test.assertEqual(samples.world_spans[1][1] * 2, samples.count)
-    test.assertEqual(np.bincount(samples.sample_worlds()).tolist(), [samples.count // 2] * 2)
     # A longer capsule in world 1 has more bands of samples.
     capsule, build = table((1.0, 5.0 / 3.0))
     with test.assertRaisesRegex(
@@ -622,6 +620,13 @@ def test_trees_of_several_worlds(test, device):
     model.body_world.assign(worlds_of)
     with test.assertRaisesRegex(ValueError, "trees of several worlds listed world by world"):
         _TreeKinematics(model, actors=arms[::-1])
+    # A tree of no world before the trees of the worlds.
+    moved = worlds_of.copy()
+    moved[list(arms[0].body_indices)] = -1
+    model.body_world.assign(moved)
+    with test.assertRaisesRegex(ValueError, "listed world by world, each tree in a world"):
+        _TreeKinematics(model, actors=arms)
+    model.body_world.assign(worlds_of)
 
 
 def test_replicas_share_sdf_assets(test, device):

@@ -7,8 +7,11 @@ A Model of several worlds is admitted when its worlds have the same structure:
 equal counts of every element class, and equal type and topology arrays once
 the indices they hold are taken relative to the world's first element. Values
 (masses, inertias, materials, joint parameters, shape transforms and scales,
-initial coordinates) may differ between worlds. Shapes that belong to no world
-are static geometry shared by every world.
+initial coordinates) may differ between worlds, with one limit that the
+contact sample table checks when it is built: every world must have as many
+contact samples of each shape as world 0, so capsules, whose number of
+samples follows the ratio of half height to radius, keep their proportions.
+Shapes that belong to no world are static geometry shared by every world.
 """
 
 import numpy as np

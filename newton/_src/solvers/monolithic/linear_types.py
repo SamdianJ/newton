@@ -485,11 +485,9 @@ class MonolithicLinearLayout:
                 raise ValueError("Articulation indices require one unambiguous actor")
             start, count = matches[0]
         elif kind == "tet":
-            if len(self.world_segments) > 2:
-                # Every world holds its tet rows at the template's place: the worlds' ranges in turn.
-                blocks = [np.arange(start, start + count) for k, start, count in self.actor_ranges if k == "tet"]
-                return np.concatenate(blocks or [np.empty(0)]).astype(np.int32)
-            start, count = self.x_scalar_offset, 3 * self.dynamic_particle_count
+            # The three rows of every dynamic particle, from the one table that places them: one block, or every
+            # world's block in turn.
+            return (self.particle_rows()[:, None] + np.arange(3, dtype=np.int32)).reshape(-1)
         else:
             raise ValueError(f"Unsupported actor kind: {kind}")
         return np.arange(start, start + count, dtype=np.int32)
