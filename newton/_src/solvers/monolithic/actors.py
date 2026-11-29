@@ -129,8 +129,19 @@ def _tree_joint_mask(model):
     return owned
 
 
+def _joint_motion_types(types, dimensions):
+    """Map one-axis D6 joints to their scalar motion in the parent anchor frame."""
+    d6 = types == JointType.D6
+    if not d6.any():
+        return types
+    motion = types.copy()
+    motion[d6 & (dimensions == (1, 0)).all(axis=1)] = JointType.PRISMATIC
+    motion[d6 & (dimensions == (0, 1)).all(axis=1)] = JointType.REVOLUTE
+    return motion
+
+
 def _joint_layout(model):
-    """Validate Model prefixes before distinguishing scalar joints from FREE coordinates."""
+    """Validate the authored Model layout and return the motion types used by the solver."""
     types = model.joint_type.numpy()
     if types.shape != (model.joint_count,):
         raise ValueError("Invalid joint_type")
@@ -143,19 +154,27 @@ def _joint_layout(model):
         raise ValueError(
             f"Unsupported Newton loop {JointType(int(types[j])).name} {_joint_name(model, j)}, endpoints ({parent}, {child})"
         )
+    actual_dimensions = model.joint_dof_dim.numpy()
+    if model.joint_count and actual_dimensions.shape != (model.joint_count, 2):
+        raise ValueError("Invalid joint_dof_dim")
+    types = _joint_motion_types(types, actual_dimensions)
     unsupported = np.flatnonzero(owned & ~np.isin(types, supported))
     if unsupported.size:
         joint = int(unsupported[0])
+        if types[joint] == JointType.D6:
+            linear, angular = actual_dimensions[joint]
+            raise ValueError(
+                f"Joint {_joint_name(model, joint)} is D6 with {linear} linear and {angular} angular axes; "
+                "Monolithic requires exactly one linear or angular axis for D6"
+            )
         raise ValueError(
             f"Joint {_joint_name(model, joint)} is {JointType(int(types[joint])).name}; Monolithic supports only "
-            "FIXED, REVOLUTE and PRISMATIC joints, and FREE as a single rigid body or the world root of a tree"
+            "FIXED, REVOLUTE, PRISMATIC and single-axis D6 joints, and FREE as a single rigid body "
+            "or the world root of a tree"
         )
     free, moving = types == JointType.FREE, types != JointType.FIXED
     widths = np.where(free, 7, moving.astype(int))
     speeds = np.where(free, 6, moving.astype(int))
-    actual_dimensions = model.joint_dof_dim.numpy()
-    if model.joint_count and actual_dimensions.shape != (model.joint_count, 2):
-        raise ValueError("Invalid joint_dof_dim")
     # A disabled extra edge retains the public Model slots allocated by its type.
     for j in np.flatnonzero(~owned):
         speeds[j], widths[j] = JointType(int(types[j])).dof_count(int(sum(actual_dimensions[j])))

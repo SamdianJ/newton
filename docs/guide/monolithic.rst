@@ -295,9 +295,14 @@ Articulated links also accept a world-frame wrench about the link's COM in
 ``(point - COM) × force``. A nonzero link moment uses the same heuristic
 energy acceptance and physical residual checks as a rigid-body moment.
 
-Monolithic enforces enabled same-tree scalar mimic relations on prismatic and
-revolute joints. For ``follower = offset + ratio * leader``, the initial
-positions and velocities must satisfy the relation. Drives, limits, friction,
+A D6 joint in an articulation tree may declare one linear axis or one angular
+axis in its parent anchor frame. It uses the same coordinate, speed, drive,
+limits and generalized load as a prismatic or revolute joint, respectively.
+The Model retains its D6 type and public coordinate layout.
+
+Monolithic enforces enabled same-tree scalar mimic relations on single-axis D6,
+prismatic and revolute joints. For ``follower = offset + ratio * leader``, the
+initial positions and velocities must satisfy the relation. Drives, limits, friction,
 armature and contact on either joint act through the transmission. Chained,
 negative and zero ratios are supported. The public coordinates retain Model
 order. ``get_mimic_forces(state)`` returns each enabled follower's signed reaction
@@ -347,9 +352,9 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
 heuristic. Unsupported, with an error that names the joint: FREE joints below
-the root or several per tree, kinematic floating roots, and BALL, D6 and
-DISTANCE joints. Root armature, damping, friction and limits must be zero and
-fail construction otherwise. Each published step
+the root or several per tree, kinematic floating roots, BALL and DISTANCE
+joints, and D6 joints declaring zero or multiple axes. Root armature, damping,
+friction and limits must be zero and fail construction otherwise. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.
 
