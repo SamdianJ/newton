@@ -152,6 +152,8 @@ class FrictionInclineScene:
         self.control = self.solver.create_control()
         self.steps = 0
         self.origin = self.positions()
+        body_q = self.state.body_q.numpy().astype(float)
+        self.carrier_origin = [body_q[index[1], :3] if kind == "relative" else None for kind, index in self.tracked]
 
     @staticmethod
     def _free_box(builder, center, rotation, mass, h, cfg):
@@ -178,6 +180,15 @@ class FrictionInclineScene:
 
     def downhill_m(self):
         return (self.positions() - self.origin) @ self.downhill
+
+    def carrier_downhill_m(self):
+        """Per group: its plate's own downhill displacement (R-R groups); NaN for the other groups."""
+        body_q = self.state.body_q.numpy().astype(float)
+        out = np.full(len(self.tracked), np.nan)
+        for column, (kind, index) in enumerate(self.tracked):
+            if kind == "relative":
+                out[column] = (body_q[index[1], :3] - self.carrier_origin[column]) @ self.downhill
+        return out
 
     def step(self):
         self.solver.step(self.state, self.state, self.control, dt=self.dt)

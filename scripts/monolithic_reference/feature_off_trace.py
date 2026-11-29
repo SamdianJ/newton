@@ -201,11 +201,13 @@ def _floating_self(device, precision, graph):
     recipe = load_recipe(SOURCE / window["recipe"])
     scene = FloatingHandScene(recipe, device=device, precision=precision, use_cuda_graph=graph, mount="floating")
     # A step that rolls back does not advance; a bounded replay turns a stuck one into NOT_RUN.
-    for _ in range(2 * window["window_steps"][0]):
-        if scene.steps >= window["window_steps"][0]:
-            return scene.solver, scene.state, scene.step
+    start, attempts = window["window_steps"][0], 0
+    while scene.steps < start and attempts < 2 * start:
         scene.step()
-    raise RuntimeError(f"Floating-hand replay reached step {scene.steps}, not {window['window_steps'][0]}")
+        attempts += 1
+    if scene.steps < start:
+        raise RuntimeError(f"Floating-hand replay reached step {scene.steps} of {start} in {attempts} attempts")
+    return scene.solver, scene.state, scene.step
 
 
 def _friction_incline(device, precision, graph):

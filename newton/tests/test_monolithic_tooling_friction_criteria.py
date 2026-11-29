@@ -14,10 +14,13 @@ from unittest import mock
 import numpy as np
 
 from scripts.monolithic_reference import friction_criteria as fc
+from scripts.monolithic_reference import friction_report
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "scripts/monolithic_reference/fixtures"
 HEAD = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+METHOD2 = {"friction_velocity_scale": 0.001, "publish_policy": "last_accepted"}
+METHOD3 = {"friction_velocity_scale": 0.001, "angular_friction_velocity_scale": 0.1, "publish_policy": "last_accepted"}
 
 
 def _gates():
@@ -40,12 +43,54 @@ def _frozen(gates):
     return frozen
 
 
+def _times(end, dt):
+    return np.linspace(0.0, end, round(end / dt) + 1)
+
+
+def _plate_creep_speed(group, theta, g, v_s):
+    """The R-R plate's regularized creep speed: its weight plus the box's tangential load on it."""
+    plate, box = group["plate"], group["mass_kg"]
+    on_plate = box * g * (np.sin(theta) if group["expect"] == "stick" else group["mu"] * np.cos(theta))
+    ratio = (plate["mass_kg"] * g * np.sin(theta) + on_plate) / (
+        plate["mu"] * (plate["mass_kg"] + box) * g * np.cos(theta)
+    )
+    return v_s * (1 - np.sqrt(1 - ratio))
+
+
+def _e2_arrays(case, scale=1.0, creep=1.0, carrier=1.0):
+    """Analytic E2 trajectories of one case's groups: exact when every factor is 1."""
+    recipe = _recipe("E2")
+    t = _times(recipe["end_s"], recipe["dt_s"])
+    theta = np.radians(recipe["incline"]["angle_deg"])
+    g, v_s = recipe["gravity_m_per_s2"], METHOD2["friction_velocity_scale"]
+    by_name = {group["name"]: group for group in recipe["groups"]}
+    columns, plates = [], []
+    for name in recipe["cases"][case]["groups"]:
+        group = by_name[name]
+        mu = group["mu"]
+        if group["expect"] == "slide":
+            columns.append(0.5 * scale * g * (np.sin(theta) - mu * np.cos(theta)) * t * t)
+        else:
+            columns.append(creep * v_s * (1 - np.sqrt(1 - np.tan(theta) / mu)) * t)
+        if group["kind"] == "R-R":
+            plates.append(carrier * _plate_creep_speed(group, theta, g, v_s) * t)
+        else:
+            plates.append(np.full_like(t, np.nan))
+    downhill = np.stack(columns, axis=1)
+    return {
+        "t": t,
+        "downhill_m": downhill,
+        "carrier_downhill_m": np.stack(plates, axis=1),
+        "clearance_m": np.full_like(downhill, -1e-4),
+    }
+
+
 class _Run:
     """A synthetic run directory: a manifest whose recipe and method copies live under ``root``."""
 
     def __init__(self, root, scene="E1", case="lock", arrays=None, **changes):
         self.root = Path(root)
-        recipe, method = fc.FIXTURE_DIR + fc.RECIPES[scene], fc.FIXTURE_DIR + fc.METHOD
+        recipe, method = fc.FIXTURE_DIR + fc.RECIPES.get(scene, fc.RECIPES["E1"]), fc.FIXTURE_DIR + fc.METHOD
         for name in (recipe, method):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_bytes((ROOT / name).read_bytes())
@@ -53,6 +98,7 @@ class _Run:
         self.manifest = {
             "scene": scene,
             "case": case,
+            "command": ["python", "-m", "scripts.monolithic_reference.cable_hitch", "--case", case],
             "status": "COMPLETE",
             "error": None,
             "source_root": str(self.root),
@@ -62,6 +108,7 @@ class _Run:
             "git_status_end": "",
             "source_files_changed_during_run": [],
             "environment": {"newton": str(self.root / "newton/__init__.py")},
+            "environment_variables": {"WARP_CACHE_PATH": "/cache"},
             "recipe": recipe,
             "recipe_sha256": fc._sha256(self.root / recipe),
             "method": method,
@@ -71,6 +118,7 @@ class _Run:
                 "device": "cuda:0",
                 "use_cuda_graph": True,
                 "pcg_mode": "production",
+                "publish_policy": "last_accepted",
                 "max_time_s": None,
                 "mounts": [],
             },
@@ -90,15 +138,13 @@ class _Run:
         return directory
 
 
-def _steps(end, dt, *, stopped=(), scene_arrays=()):
-    n = round(end / dt)
-    t = np.linspace(0.0, end, n + 1)
+def _steps(t, *, stopped=(), scene_arrays=None):
+    n = len(t) - 1
     status = np.zeros(n, dtype=np.int8)
     status[list(stopped)] = 1
     arrays = {"t": t, "h": np.diff(t), "status": status}
     arrays.update(newton_iterations=np.ones(n), linear_iterations=np.ones(n), predictor_fallbacks=np.zeros(n))
-    for name in scene_arrays:
-        arrays[name] = np.zeros((n + 1, 2))
+    arrays.update(scene_arrays or {})
     counts = {"CONVERGED": int(np.sum(status == 0)), "STOPPED_ACCEPTED": int(np.sum(status == 1))}
     return arrays, counts
 
@@ -165,6 +211,7 @@ class TestCommitBindings(unittest.TestCase):
         self.gates = _frozen(_gates())
         self.gates_bytes = json.dumps(self.gates).encode()
         self.evaluator = {"head": HEAD, "git_status": ""}
+        self.method = json.loads((FIXTURES / fc.METHOD).read_text())["scenes"]["E1"]
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -183,7 +230,7 @@ class TestCommitBindings(unittest.TestCase):
             mock.patch.object(fc, "_on_branch", lambda commit, branch: on_branch),
         ):
             return fc.acceptance_problems(
-                manifest or self.run.manifest, self.gates, evaluator=evaluator or self.evaluator
+                manifest or self.run.manifest, self.gates, evaluator=evaluator or self.evaluator, method=self.method
             )
 
     def test_acceptance_run_has_no_problem(self):
@@ -228,6 +275,11 @@ class TestCommitBindings(unittest.TestCase):
             ({"manifest": {**m, "configuration": {**config, "use_cuda_graph": False}}}, "use_cuda_graph"),
             ({"manifest": {**m, "configuration": {**config, "max_time_s": 1.0}}}, "max_time_s"),
             ({"manifest": {**m, "configuration": {**config, "mounts": ["wrist"]}}}, "mounts"),
+            ({"manifest": {**m, "configuration": {**config, "publish_policy": "strict"}}}, "publish_policy"),
+            ({"manifest": {**m, "configuration": {**config, "verbose": True}}}, "not acceptance settings"),
+            ({"manifest": {**m, "environment_variables": {"WARP_MODE": "debug"}}}, "['WARP_MODE']"),
+            ({"manifest": {**m, "environment_variables": {"NEWTON_RUN_X": "1"}}}, "['NEWTON_RUN_X']"),
+            ({"manifest": {k: v for k, v in m.items() if k != "environment_variables"}}, "no environment variables"),
         )
         for keywords, word in cases:
             with self.subTest(word=word):
@@ -263,8 +315,9 @@ class TestWindow(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.recipe = _recipe("E1")
-        scene = ("positions", "grips", "loads", "contact_y")
-        self.arrays, counts = _steps(5.0, 0.0025, stopped=(3,), scene_arrays=scene)
+        t = _times(5.0, 0.0025)
+        scene = {name: np.zeros((len(t), 2)) for name in ("positions", "grips", "loads", "contact_y")}
+        self.arrays, counts = _steps(t, stopped=(3,), scene_arrays=scene)
         self.manifest = _Run(self.tmp.name, counts=counts, planned_end_s=5.0).manifest
 
     def tearDown(self):
@@ -279,18 +332,20 @@ class TestWindow(unittest.TestCase):
         a, m = self.arrays, self.manifest
         dropped = {**a, **{k: np.delete(a[k], 10, axis=0) for k in ("t", "h", "status")}}
         truncated = {k: v[:-5] for k, v in a.items()}
-        strided = {**a, "positions": a["positions"][::2]}
         bad_status = {**a, "status": np.where(np.arange(len(a["status"])) == 7, 2, a["status"])}
+        rollback = {"h": 0.003, "reason": "line_search_exhausted"}
         cases = (
             (dropped, m, "add up"),
             (truncated, m, "not at the planned"),
             ({**a, "h": a["h"] * 2.0}, m, "add up"),
-            (strided, m, "no positions sample"),
+            ({**a, "positions": a["positions"][::2]}, m, "no positions sample"),
             ({k: v for k, v in a.items() if k != "contact_y"}, m, "no contact_y sample"),
+            ({k: v for k, v in a.items() if k not in ("h", "status")}, m, "no published steps"),
             (bad_status, m, "neither CONVERGED"),
             (a, {**m, "counts": {"CONVERGED": 1, "STOPPED_ACCEPTED": 0}}, "counts disagree"),
             (a, {**m, "rollbacks": [{"t": 1.0, "h": 0.003}]}, "rollback record"),
-            (a, {**m, "rollbacks": [{"t": 1.0001, "h": 0.003, "reason": "line_search_exhausted"}]}, "rollback record"),
+            (a, {**m, "rollbacks": [{**rollback, "t": 1.0001}]}, "rollback record"),
+            (a, {**m, "rollbacks": [{**rollback, "t": None}]}, "rollback record"),
             (a, {**m, "planned_end_s": 4.0}, "not the recipe's 5.0 s"),
         )
         for arrays, manifest, word in cases:
@@ -298,7 +353,7 @@ class TestWindow(unittest.TestCase):
                 steps = fc.step_metrics(manifest, arrays, self.recipe)
                 self.assertFalse(steps["window_complete"])
                 self.assertIn(word, steps["window_problem"])
-        on_time = {**m, "rollbacks": [{"t": float(a["t"][400]), "h": 0.0025, "reason": "line_search_exhausted"}]}
+        on_time = {**m, "rollbacks": [{**rollback, "t": float(a["t"][400])}]}
         self.assertTrue(fc.step_metrics(on_time, a, self.recipe)["window_complete"])
 
     def test_failed_harness_is_incomplete_with_its_reason(self):
@@ -343,8 +398,13 @@ class TestVerdict(unittest.TestCase):
         frozen = _frozen(_gates())
         verdict = fc.gate_verdict(_e1_metrics(), frozen, "E1", "lock", control=_e1_control())
         self.assertEqual(verdict["verdict"], "PASS", [c for c in verdict["checks"] if c["result"] != "PASS"])
+        self.assertIn("cable-to-cable friction", verdict["negative_control"]["proves"])
         verdict = fc.gate_verdict(_e1_metrics(min_released_turns=0.79), frozen, "E1", "lock", control=_e1_control())
         self.assertEqual(verdict["verdict"], "FAIL")
+        # A stopped fraction above the limit fails.
+        stopped = _e1_metrics()
+        stopped["steps"]["stopped_fraction"] = 0.51
+        self.assertEqual(fc.gate_verdict(stopped, frozen, "E1", "lock", control=_e1_control())["verdict"], "FAIL")
         # A missing hard gate value fails, never passes.
         missing = _e1_metrics()
         del missing["e1"]["rope_overlap_mm"]
@@ -362,7 +422,9 @@ class TestVerdict(unittest.TestCase):
     def test_negative_control(self):
         frozen = _frozen(_gates())
         results = lambda v: {c["name"]: c["result"] for c in v["checks"]}  # noqa: E731
-        self.assertEqual(results(fc.gate_verdict(_e1_metrics(), frozen, "E1", "lock"))["negative_control"], "FAIL")
+        verdict = fc.gate_verdict(_e1_metrics(), frozen, "E1", "lock")
+        self.assertEqual(results(verdict)["negative_control"], "FAIL")
+        self.assertFalse(verdict["negative_control"]["judged"])
         # A control that keeps its wrap does not show that friction holds the hitch.
         verdict = fc.gate_verdict(_e1_metrics(), frozen, "E1", "lock", control=_e1_metrics())
         self.assertEqual(results(verdict)["control.e1.end_turns"], "FAIL")
@@ -386,7 +448,7 @@ class TestVerdict(unittest.TestCase):
             (lambda g: g.update(extra=1), "top-level keys"),
             (lambda g: g["scenes"]["E1"].update(checks=[]), "Gates E1 have keys"),
             (lambda g: lock(g).update(extra=1), "keys the verdict"),
-            (lambda g: lock(g)["negative_control"].pop("allowed_recipe_differences"), "negative_control needs"),
+            (lambda g: lock(g)["negative_control"].pop("proves"), "negative_control needs"),
             (lambda g: lock(g)["checks"][0].update(op="~"), "cannot judge"),
             (lambda g: lock(g)["checks"][0].update(units="mm"), "cannot judge"),
             (lambda g: lock(g)["checks"][0].update(scale_of="e1.end_turns"), "either a limit or scale_of"),
@@ -407,40 +469,24 @@ class TestRates(unittest.TestCase):
 
     def setUp(self):
         self.e2, self.e3 = _recipe("E2"), _recipe("E3")
-        self.method2 = {"friction_velocity_scale": 0.001}
-        self.method3 = {"friction_velocity_scale": 0.001, "angular_friction_velocity_scale": 0.1}
 
     def checks(self, scene, case, prefix):
-        return [
-            c for c in _frozen(_gates())["scenes"][scene]["cases"][case]["checks"] if c["metric"].startswith(prefix)
-        ]
-
-    def e2_arrays(self, case, scale=1.0, creep=1.0):
-        t = np.arange(0.0, self.e2["end_s"] + 1e-12, self.e2["dt_s"])
-        theta = np.radians(self.e2["incline"]["angle_deg"])
-        g, v_s = self.e2["gravity_m_per_s2"], self.method2["friction_velocity_scale"]
-        by_name = {group["name"]: group for group in self.e2["groups"]}
-        columns = []
-        for name in self.e2["cases"][case]["groups"]:
-            mu = by_name[name]["mu"]
-            if by_name[name]["expect"] == "slide":
-                columns.append(0.5 * scale * g * (np.sin(theta) - mu * np.cos(theta)) * t * t)
-            else:
-                columns.append(creep * v_s * (1 - np.sqrt(1 - np.tan(theta) / mu)) * t)
-        downhill = np.stack(columns, axis=1)
-        return {"t": t, "downhill_m": downhill, "clearance_m": np.full_like(downhill, -1e-4)}
+        gates = _frozen(_gates())["scenes"][scene]["cases"][case]["checks"]
+        return [c for c in gates if c["metric"].startswith(prefix)]
 
     def test_e2_groups(self):
         for case in ("material", "material_tet_stick"):
             gates = self.checks("E2", case, "e2.")
-            exact = {"e2": fc.evaluate_e2(self.e2_arrays(case), self.e2, self.method2, case)}
+            exact = {"e2": fc.evaluate_e2(_e2_arrays(case), self.e2, METHOD2, case)}
             with self.subTest(case=case):
                 self.assertTrue(all(r["result"] == "PASS" for r in fc.judge(gates, exact)), fc.judge(gates, exact))
-            for arrays, word in (
-                (self.e2_arrays(case, scale=1.1), "acceleration"),
-                (self.e2_arrays(case, creep=3.0), "creep"),
-            ):
-                results = fc.judge(gates, {"e2": fc.evaluate_e2(arrays, self.e2, self.method2, case)})
+            wrong = (
+                (_e2_arrays(case, scale=1.1), "acceleration"),
+                (_e2_arrays(case, creep=3.0), ".creep_m"),
+                (_e2_arrays(case, carrier=3.0), "carrier_creep"),
+            )
+            for arrays, word in wrong:
+                results = fc.judge(gates, {"e2": fc.evaluate_e2(arrays, self.e2, METHOD2, case)})
                 failed = [r["name"] for r in results if r["result"] == "FAIL"]
                 expected = any(word in c["metric"] for c in gates)
                 with self.subTest(case=case, word=word):
@@ -451,15 +497,15 @@ class TestRates(unittest.TestCase):
         recipe = copy.deepcopy(self.e2)
         recipe["groups"][0]["mu"] = 0.1
         with self.assertRaisesRegex(ValueError, "rigid_stick"):
-            fc.evaluate_e2(self.e2_arrays("material"), recipe, self.method2, "material")
+            fc.evaluate_e2(_e2_arrays("material"), recipe, METHOD2, "material")
 
     def spin(self, case, scale=1.0):
         spec = self.e3["cases"][case]
         body = self.e3["bodies"][spec["body"]]
-        g, omega_s = self.e3["gravity_m_per_s2"], self.method3["angular_friction_velocity_scale"]
+        g, omega_s = self.e3["gravity_m_per_s2"], METHOD3["angular_friction_velocity_scale"]
         lever = body.get("face_lever_factor", 0) * spec["mu"] * body["radius_m"]
         alpha = scale * body["mass_kg"] * g * (spec["mu_torsional_m"] + lever) / body["spin_inertia_kg_m2"]
-        t = np.arange(0.0, spec["end_s"] + 1e-12, self.e3["dt_s"])
+        t = _times(spec["end_s"], self.e3["dt_s"])
         omega = np.maximum(spec["omega0_rad_per_s"] - alpha * t, 0.5 * omega_s)
         return {"t": t, "spin_rate": omega, "clearance_m": np.zeros_like(t)}
 
@@ -467,10 +513,10 @@ class TestRates(unittest.TestCase):
         spec, body = self.e3["cases"][case], self.e3["bodies"]["sphere"]
         m, r, g = body["mass_kg"], body["radius_m"], self.e3["gravity_m_per_s2"]
         theta = np.radians(spec["incline_deg"])
-        t = np.arange(0.0, spec["end_s"] + 1e-12, self.e3["dt_s"])
+        t = _times(spec["end_s"], self.e3["dt_s"])
         drive, resist = m * g * np.sin(theta) * r * r, spec["mu_rolling_m"] * m * g * np.cos(theta) * r
         if case == "incline_hold":
-            omega_s = self.method3["angular_friction_velocity_scale"]
+            omega_s = METHOD3["angular_friction_velocity_scale"]
             x = scale * omega_s * (1 - np.sqrt(1 - drive / resist)) * r * t
         else:
             a = (drive - resist) if case == "incline_roll" else -resist
@@ -480,46 +526,31 @@ class TestRates(unittest.TestCase):
     def test_e3_cases(self):
         for case in ("spin_sphere", "spin_disc", "spin_disc_face", "roll", "incline_roll", "incline_hold"):
             build = self.spin if case.startswith("spin") else self.roll
+            off = 3.0 if case == "incline_hold" else 0.9 if case.startswith("spin") else 1.1
             checks = self.checks("E3", case, "e3.")
-            exact = fc.judge(checks, {"e3": fc.evaluate_e3(build(case), self.e3, self.method3, case)})
-            wrong = fc.judge(
-                checks,
-                {
-                    "e3": fc.evaluate_e3(
-                        build(case, 0.8 if case == "incline_hold" else 0.9 if case.startswith("spin") else 1.1),
-                        self.e3,
-                        self.method3,
-                        case,
-                    )
-                },
-            )
+            exact = fc.judge(checks, {"e3": fc.evaluate_e3(build(case), self.e3, METHOD3, case)})
+            wrong = fc.judge(checks, {"e3": fc.evaluate_e3(build(case, off), self.e3, METHOD3, case)})
             with self.subTest(case=case):
                 self.assertTrue(all(r["result"] == "PASS" for r in exact), exact)
-                if case != "incline_hold":
-                    self.assertIn("FAIL", {r["result"] for r in wrong}, wrong)
-        # A hold creep three times the regularized rate fails.
-        creeping = fc.evaluate_e3(self.roll("incline_hold", 3.0), self.e3, self.method3, "incline_hold")
-        self.assertIn(
-            "FAIL", {r["result"] for r in fc.judge(self.checks("E3", "incline_hold", "e3."), {"e3": creeping})}
-        )
+                self.assertIn("FAIL", {r["result"] for r in wrong}, wrong)
         # Without omega_s (decision U5 open) the torsion rates cannot be judged: FAIL, not PASS.
         pending = {"e3": fc.evaluate_e3(self.spin("spin_sphere"), self.e3, {}, "spin_sphere")}
         self.assertIn("FAIL", {r["result"] for r in fc.judge(self.checks("E3", "spin_sphere", "e3."), pending)})
 
     def test_negative_controls(self):
         frozen = _frozen(_gates())["scenes"]["E3"]["cases"]
-        spin_off = self.spin("spin_sphere_off")
-        roll_off = self.roll("roll_off")
-        for case, arrays, parent in (("spin_sphere_off", spin_off, "spin_sphere"), ("roll_off", roll_off, "roll")):
+        for case, arrays, parent in (
+            ("spin_sphere_off", self.spin("spin_sphere_off"), "spin_sphere"),
+            ("roll_off", self.roll("roll_off"), "roll"),
+        ):
             checks = frozen[parent]["negative_control"]["checks"]
-            measured = {"e3": fc.evaluate_e3(arrays, self.e3, self.method3, case)}
+            measured = {"e3": fc.evaluate_e3(arrays, self.e3, METHOD3, case)}
             with self.subTest(case=case):
                 self.assertEqual(fc.judge(checks, measured)[0]["result"], "PASS")
         # A control that decelerates as much as the run does not show that the term is what stops it.
-        decelerating = {"e3": fc.evaluate_e3(self.spin("spin_sphere"), self.e3, self.method3, "spin_sphere_off")}
-        self.assertEqual(
-            fc.judge(frozen["spin_sphere"]["negative_control"]["checks"], decelerating)[0]["result"], "FAIL"
-        )
+        decelerating = {"e3": fc.evaluate_e3(self.spin("spin_sphere"), self.e3, METHOD3, "spin_sphere_off")}
+        checks = frozen["spin_sphere"]["negative_control"]["checks"]
+        self.assertEqual(fc.judge(checks, decelerating)[0]["result"], "FAIL")
 
     def test_every_gate_metric_is_measured(self):
         """Each gate path resolves in the evaluator output of its case, so no check reads a missing key."""
@@ -529,13 +560,13 @@ class TestRates(unittest.TestCase):
                 if scene == "E1":
                     metrics, control = _e1_metrics(), _e1_control()
                 elif scene == "E2":
-                    metrics = {**steps, "e2": fc.evaluate_e2(self.e2_arrays(case), self.e2, self.method2, case)}
+                    metrics = {**steps, "e2": fc.evaluate_e2(_e2_arrays(case), self.e2, METHOD2, case)}
                     control = None
                 else:
                     build = self.spin if case.startswith("spin") else self.roll
-                    metrics = {**steps, "e3": fc.evaluate_e3(build(case), self.e3, self.method3, case)}
+                    metrics = {**steps, "e3": fc.evaluate_e3(build(case), self.e3, METHOD3, case)}
                     other = case_spec.get("negative_control", {}).get("case")
-                    control = other and {**steps, "e3": fc.evaluate_e3(build(other), self.e3, self.method3, other)}
+                    control = other and {**steps, "e3": fc.evaluate_e3(build(other), self.e3, METHOD3, other)}
                 for check in case_spec.get("checks", []):
                     for path in filter(None, (check["metric"], check.get("scale_of"))):
                         with self.subTest(scene=scene, case=case, path=path):
@@ -558,66 +589,108 @@ class TestInclineScene(unittest.TestCase):
         column = scene.recipe["cases"]["global"]["groups"].index("stack_stick")
         kind, (box, plate) = scene.tracked[column]
         self.assertEqual(kind, "relative")
-        for body, sign in ((plate, -1.0), (box, 1.0)):
+        self.assertTrue(np.isnan(scene.carrier_downhill_m()[0]))
+        # body_q is float32: positions near 0.3 m round to about 3e-8 m.
+        for body, box_m, plate_m in ((plate, -1e-3, 1e-3), (box, 0.0, 1e-3)):
             q = scene.state.body_q.numpy()
             q[body, :3] += 1e-3 * scene.downhill
             scene.state.body_q.assign(wp.array(q, dtype=scene.state.body_q.dtype, device="cpu"))
             with self.subTest(body=body):
-                # body_q is float32: positions near 0.3 m round to about 3e-8 m.
-                self.assertAlmostEqual(scene.downhill_m()[column], -1e-3 if sign < 0 else 0.0, delta=1e-7)
+                self.assertAlmostEqual(scene.downhill_m()[column], box_m, delta=1e-7)
+                self.assertAlmostEqual(scene.carrier_downhill_m()[column], plate_m, delta=1e-7)
         with self.assertRaisesRegex(NotImplementedError, "PR2"):
             FrictionInclineScene(_recipe("E2"), method, case="material", device="cpu")
 
 
 class TestCommandLine(unittest.TestCase):
-    """End to end on synthetic records: REFUSED for an unbound run, DIAGNOSTIC (never PASS) for proposed files."""
+    """End to end on run directories: REFUSED, FAIL, PASS and DIAGNOSTIC, and the README generator."""
 
-    def run_main(self, run_dir, *extra, manifest=None):
-        gates_bytes = (FIXTURES / fc.GATES).read_bytes()
-        committed = _committed(manifest, gates_bytes, recipe_status="PROPOSED", method_status="PROPOSED")
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_main(self, run_dir, *extra, manifest, frozen=False):
+        gates_path = FIXTURES / fc.GATES
+        if frozen:
+            gates_path = self.dir / "gates.json"
+            gates_path.write_text(json.dumps(_frozen(_gates())))
+        status = "FROZEN" if frozen else "PROPOSED"
+        committed = _committed(
+            manifest, gates_path.read_bytes(), recipe_status=status, method_status=status, gates_status=status
+        )
         with (
             mock.patch("sys.stdout"),
             mock.patch.object(fc, "committed_fixture", committed),
             mock.patch.object(fc, "_on_branch", lambda commit, branch: True),
             mock.patch.object(fc, "evaluator_identity", lambda: {"head": HEAD, "git_status": ""}),
         ):
-            code = fc.main([str(run_dir), "--gates", str(FIXTURES / fc.GATES), *extra])
+            code = fc.main([str(run_dir), "--gates", str(gates_path), *extra])
         return code, json.loads((run_dir / "verdict.json").read_text())
 
-    def test_refused_and_diagnostic(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            arrays, counts = _steps(1.2, 0.002)
-            groups = len(_recipe("E2")["cases"]["material"]["groups"])
-            downhill = np.zeros((len(arrays["t"]), groups))
-            arrays.update(downhill_m=downhill, clearance_m=downhill)
-            src = Path(tmp) / "src"
-            run = _Run(src, scene="E2", case="material", arrays=arrays, counts=counts, planned_end_s=1.2)
-            dirty = _Run(src, scene="E2", case="material", arrays=arrays, counts=counts, planned_end_s=1.2)
-            dirty.manifest.update(git_status=" M x.py", git_status_end=" M x.py")
-            code, verdict = self.run_main(dirty.write(Path(tmp) / "dirty"), manifest=dirty.manifest)
-            self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
-            unfinished = _Run(src, scene="E2", case="material", status="RUNNING")
-            del unfinished.manifest["source_sha_end"]
-            code, verdict = self.run_main(unfinished.write(Path(tmp) / "unfinished"), manifest=unfinished.manifest)
-            self.assertEqual(verdict["verdict"], "REFUSED")
-            self.assertIn("did not finish", verdict["reasons"][0])
-            code, verdict = self.run_main(run.write(Path(tmp) / "run"), manifest=run.manifest)
-            self.assertEqual(verdict["verdict"], "DIAGNOSTIC")
-            self.assertNotEqual(code, 0)
-            self.assertTrue(any("PROPOSED" in p for p in verdict["configuration_issues"]), verdict)
-            self.assertEqual(verdict["evaluator"]["criteria_sha256"], fc._sha256(fc.__file__))
+    def e2_run(self, name, case="material", **factors):
+        arrays = _e2_arrays(case, **factors)
+        steps, counts = _steps(arrays["t"], scene_arrays=arrays)
+        run = _Run(self.dir / "src", scene="E2", case=case, arrays=steps, counts=counts, planned_end_s=1.2)
+        return run, run.write(self.dir / name)
+
+    def test_pass_fail_and_diagnostic_on_run_directories(self):
+        run, run_dir = self.e2_run("exact")
+        code, verdict = self.run_main(run_dir, manifest=run.manifest, frozen=True)
+        failing = [c for c in verdict["checks"] if c["result"] != "PASS"]
+        self.assertEqual((code, verdict["verdict"]), (0, "PASS"), failing)
+        self.assertEqual(verdict["run"]["newton"], run.manifest["environment"]["newton"])
+        self.assertEqual(verdict["run"]["source_root"], run.manifest["source_root"])
+        self.assertEqual(verdict["run"]["manifest_sha256"], fc._sha256(run_dir / "manifest.json"))
+        self.assertEqual(verdict["evaluator"]["criteria_sha256"], fc._sha256(fc.__file__))
+        run, run_dir = self.e2_run("fast", scale=1.1)
+        code, verdict = self.run_main(run_dir, manifest=run.manifest, frozen=True)
+        self.assertEqual((code, verdict["verdict"]), (1, "FAIL"))
+        run, run_dir = self.e2_run("proposed")
+        code, verdict = self.run_main(run_dir, manifest=run.manifest)
+        self.assertEqual((code, verdict["verdict"], verdict["gate_outcome"]), (1, "DIAGNOSTIC", "PASS"))
+        self.assertTrue(any("PROPOSED" in p for p in verdict["configuration_issues"]), verdict)
+        readme = friction_report.report([self.dir / "exact", self.dir / "fast", self.dir / "proposed"])
+        self.assertIn("**Verdict: PASS**", readme)
+        self.assertIn("**Verdict: FAIL**", readme)
+        self.assertIn("**Verdict: DIAGNOSTIC** (gates: PASS)", readme)
+        self.assertIn("| `e2.groups.rigid_slide.acceleration_relative_error` |", readme)
+        self.assertIn("CONVERGED 600, STOPPED_ACCEPTED 0", readme)
+
+    def test_refused(self):
+        run, _ = self.e2_run("base")
+        dirty = _Run(self.dir / "src", scene="E2", case="material", git_status=" M x.py", git_status_end=" M x.py")
+        unfinished = _Run(self.dir / "src", scene="E2", case="material", status="RUNNING")
+        del unfinished.manifest["source_sha_end"]
+        unknown = _Run(self.dir / "src", scene="E9", case="material")
+        uncovered = _Run(self.dir / "src", scene="E2", case="global")
+        for name, other, word in (
+            ("dirty", dirty, "uncommitted"),
+            ("unfinished", unfinished, "did not finish"),
+            ("unknown", unknown, "scene 'E9'"),
+            ("uncovered", uncovered, "no case E2/global"),
+        ):
+            with self.subTest(word=word):
+                code, verdict = self.run_main(other.write(self.dir / name), manifest=run.manifest)
+                self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
+                self.assertTrue(any(word in r for r in verdict["reasons"]), verdict["reasons"])
+        # A control for a case without a negative control is refused, not ignored.
+        _, run_dir = self.e2_run("again")
+        code, verdict = self.run_main(run_dir, "--control", str(self.dir / "base"), manifest=run.manifest)
+        self.assertEqual(verdict["verdict"], "REFUSED")
+        self.assertIn("no negative control", verdict["reasons"][0])
 
     def test_a_control_from_another_commit_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "src"
-            lock = _Run(src, case="lock", planned_end_s=5.0)
-            control = _Run(src, case="control", planned_end_s=5.0, source_sha="b" * 40, source_sha_end="b" * 40)
-            control_dir = control.write(Path(tmp) / "control")
-            code, verdict = self.run_main(
-                lock.write(Path(tmp) / "lock"), "--control", str(control_dir), manifest=lock.manifest
-            )
-            self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
-            self.assertTrue(any("control: the control run's source_sha differs" in r for r in verdict["reasons"]))
+        lock = _Run(self.dir / "src", case="lock", planned_end_s=5.0)
+        other = {"source_sha": "b" * 40, "source_sha_end": "b" * 40}
+        control = _Run(self.dir / "src", case="control", planned_end_s=5.0, **other)
+        control_dir = control.write(self.dir / "control")
+        lock_dir = lock.write(self.dir / "lock")
+        code, verdict = self.run_main(lock_dir, "--control", str(control_dir), manifest=lock.manifest)
+        self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
+        self.assertTrue(any("control: the control run's source_sha differs" in r for r in verdict["reasons"]))
 
 
 if __name__ == "__main__":

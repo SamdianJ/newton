@@ -21,8 +21,10 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -44,6 +46,8 @@ from scripts.monolithic_reference.cable_hitch_fixture import (
 from scripts.monolithic_reference.cloth_contact_run import _memory, publication, write_json
 
 SOURCE = Path(__file__).resolve().parents[2]
+# Variables that can change what Warp or Newton compute or load; the verdict checks them.
+ENVIRONMENT_PREFIXES = ("WARP_", "NEWTON_", "CUDA_")
 STATUS_CODE = {"CONVERGED": 0, "STOPPED_ACCEPTED": 1}
 
 
@@ -250,6 +254,7 @@ def main(argv=None):
     parser.add_argument("--no-cuda-graph", action="store_true", help="diagnostic runs only")
     parser.add_argument("--max-time", type=float, help="stop early (the run is PARTIAL, never COMPLETE)")
     parser.add_argument("--output", type=Path, required=True)
+    argv = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(argv)
     if Path(newton.__file__).resolve() != SOURCE / "newton/__init__.py":
         raise RuntimeError(f"Newton import {newton.__file__} does not belong to the tested worktree {SOURCE}")
@@ -263,6 +268,7 @@ def main(argv=None):
         "tool": "cable_hitch",
         "scene": "E1",
         "case": args.case,
+        "command": [sys.executable, "-m", "scripts.monolithic_reference.cable_hitch", *argv],
         "status": "RUNNING",
         "source_root": str(SOURCE),
         "source_sha": _git("rev-parse", "HEAD"),
@@ -282,6 +288,9 @@ def main(argv=None):
             "mounts": [],
         },
         "planned_end_s": END,
+        "environment_variables": {
+            k: v for k, v in sorted(os.environ.items()) if k.startswith(ENVIRONMENT_PREFIXES) or k == "PYTHONPATH"
+        },
         "environment": {
             "python": platform.python_version(),
             "numpy": np.__version__,
@@ -307,7 +316,8 @@ def main(argv=None):
     if arrays is not None:
         np.savez_compressed(args.output / "steps.npz", **arrays)
     end_digests = _digests()
-    changed = sorted(k for k, v in manifest["source_files_sha256"].items() if end_digests.get(k) != v)
+    start_digests = manifest["source_files_sha256"]
+    changed = sorted(k for k in set(start_digests) | set(end_digests) if start_digests.get(k) != end_digests.get(k))
     if summary.get("error"):
         status = "FAILED"
     else:

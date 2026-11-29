@@ -52,6 +52,11 @@ RECIPES = {
     "E3": "friction_e3_spin_roll_v1.json",
 }
 ACCEPTANCE = {"precision": "fp32", "use_cuda_graph": True, "pcg_mode": "production", "max_time_s": None, "mounts": []}
+CONFIGURATION_KEYS = frozenset({*ACCEPTANCE, "device", "publish_policy"})
+# Recorded variables an acceptance run may set: the Warp cache, the import path (bound by the Newton import
+# check) and the device selection (bound by the device check). Any other WARP_/NEWTON_/CUDA_ variable can
+# change what is compiled or computed, so it makes the run diagnostic.
+ENVIRONMENT_ALLOWED = frozenset({"WARP_CACHE_PATH", "PYTHONPATH", "CUDA_VISIBLE_DEVICES"})
 CHECK_KEYS = frozenset({"metric", "op", "limit", "scale_of", "factor", "offset", "note"})
 OPS = frozenset({"<=", ">=", "<", ">", "==", "within"})
 TIME_TOL = 1e-9
@@ -156,8 +161,11 @@ def _on_branch(commit, branch):
     return True
 
 
-def acceptance_problems(manifest, gates, *, evaluator):
-    """Why a bound run is not an acceptance run: each one makes the verdict DIAGNOSTIC."""
+def acceptance_problems(manifest, gates, *, evaluator, method):
+    """Why a bound run is not an acceptance run: each one makes the verdict DIAGNOSTIC.
+
+    ``method`` is the run's scene section of the method file (its publish policy must be the run's).
+    """
     problems, commit = [], manifest.get("source_sha")
     for _, name in _bound_files(manifest):
         try:
@@ -178,6 +186,22 @@ def acceptance_problems(manifest, gates, *, evaluator):
             problems.append(f"{key} is {configuration.get(key)!r}, not {value!r}")
     if not str(configuration.get("device", "")).startswith("cuda"):
         problems.append(f"device {configuration.get('device')!r} is not CUDA")
+    unknown = sorted(set(configuration) - CONFIGURATION_KEYS)
+    if unknown:
+        problems.append(f"configuration keys {unknown} are not acceptance settings")
+    if configuration.get("publish_policy") != method.get("publish_policy"):
+        problems.append(
+            f"publish_policy {configuration.get('publish_policy')!r} is not the method's {method.get('publish_policy')!r}"
+        )
+    variables = manifest.get("environment_variables")
+    if variables is None:
+        problems.append("the run records no environment variables")
+    else:
+        extra = sorted(set(variables) - ENVIRONMENT_ALLOWED)
+        if extra:
+            problems.append(
+                f"environment variables {extra} are set; acceptance allows only {sorted(ENVIRONMENT_ALLOWED)}"
+            )
     return problems
 
 
@@ -214,7 +238,7 @@ def _recipe_window(manifest, recipe):
     if scene == "E1":
         return recipe["geometry"]["end_s"], recipe["geometry"]["dt_s"], ("positions", "grips", "loads", "contact_y")
     if scene == "E2":
-        return recipe["end_s"], recipe["dt_s"], ("downhill_m", "clearance_m")
+        return recipe["end_s"], recipe["dt_s"], ("downhill_m", "carrier_downhill_m", "clearance_m")
     spec = recipe["cases"][case]
     return spec["end_s"], recipe["dt_s"], ("spin_rate" if spec["kind"] == "spin" else "downhill_m", "clearance_m")
 
@@ -256,7 +280,13 @@ def step_metrics(manifest, arrays, recipe):
     ):
         problems.append("the manifest counts disagree with the per-step status")
     for row in manifest.get("rollbacks") or []:
-        if not row.get("reason") or not row.get("h") or not np.any(np.abs(t - row.get("t", np.nan)) <= TIME_TOL):
+        start = row.get("t")
+        if (
+            not row.get("reason")
+            or not row.get("h")
+            or not isinstance(start, (int, float))
+            or not np.any(np.abs(t - start) <= TIME_TOL)
+        ):
             problems.append(f"a rollback record has no reason, no step size or no published start time: {row}")
             break
     out["window_complete"] = not problems and manifest.get("status") == "COMPLETE"
@@ -285,9 +315,20 @@ def _quadratic_acceleration(t, x):
     return float(2.0 * np.polyfit(t, x, 2)[0])
 
 
+def _creep_speed(v_s, ratio):
+    """Steady creep speed of the regularized Coulomb law, psi'(r) = r(2 - r), at load ratio |F_t| / (mu N) < 1."""
+    return v_s * (1.0 - np.sqrt(1.0 - ratio)) if ratio < 1.0 else None
+
+
 def evaluate_e2(arrays, recipe, method, case):
-    """Per group of the case (its column order): creep of sticking groups, fitted acceleration of sliding ones."""
+    """Per group of the case (its column order): creep of sticking groups, fitted acceleration of sliding ones.
+
+    An R-R group's ``downhill_m`` is its box relative to the plate, and ``carrier_downhill_m`` the plate
+    itself (NaN for other groups): the plate must creep at most at its own regularized rate, with the
+    box's tangential load on it (its weight when the box sticks, its kinetic friction when it slides).
+    """
     t, downhill, clearance = arrays["t"], arrays["downhill_m"], arrays["clearance_m"]
+    carrier = arrays["carrier_downhill_m"]
     theta = np.radians(recipe["incline"]["angle_deg"])
     g, v_s = recipe["gravity_m_per_s2"], method["friction_velocity_scale"]
     start, end = recipe["fit_window_s"]
@@ -302,7 +343,7 @@ def evaluate_e2(arrays, recipe, method, case):
             raise ValueError(f"E2 group {group['name']}: mu {mu} at {recipe['incline']['angle_deg']} deg must {expect}")
         out = {"expect": expect, "penetration_m": float(max(0.0, -np.min(clearance[:, column])))}
         if expect == "stick":
-            creep_speed = v_s * (1.0 - np.sqrt(1.0 - np.tan(theta) / mu))
+            creep_speed = _creep_speed(v_s, np.tan(theta) / mu)
             out["creep_m"] = float(np.max(np.abs(x[window] - x[window][0])))
             out["creep_analytic_m"] = float(creep_speed * (t[window][-1] - t[window][0]))
         else:
@@ -310,6 +351,14 @@ def evaluate_e2(arrays, recipe, method, case):
             fitted = _quadratic_acceleration(t[window], x[window])
             out.update(acceleration=fitted, acceleration_analytic=float(analytic))
             out["acceleration_relative_error"] = abs(fitted - analytic) / abs(analytic)
+        if group["kind"] == "R-R":
+            plate, box = group["plate"], group["mass_kg"]
+            on_plate = box * g * (np.sin(theta) if expect == "stick" else mu * np.cos(theta))
+            load = plate["mass_kg"] * g * np.sin(theta) + on_plate
+            speed = _creep_speed(v_s, load / (plate["mu"] * (plate["mass_kg"] + box) * g * np.cos(theta)))
+            y = carrier[:, column].astype(np.float64)
+            out["carrier_creep_m"] = float(np.max(np.abs(y[window] - y[window][0])))
+            out["carrier_creep_analytic_m"] = None if speed is None else float(speed * (t[window][-1] - t[window][0]))
         groups[group["name"]] = out
     return {"groups": groups}
 
@@ -422,9 +471,9 @@ def validate_gates(gates):
             if unknown:
                 raise ValueError(f"Gates {scene}/{case} have keys the verdict does not judge: {sorted(unknown)}")
             control = case_spec.get("negative_control")
-            if control is not None and set(control) != {"case", "allowed_recipe_differences", "checks"}:
+            if control is not None and set(control) != {"case", "allowed_recipe_differences", "checks", "proves"}:
                 raise ValueError(
-                    f"Gates {scene}/{case} negative_control needs exactly case, allowed_recipe_differences, checks"
+                    f"Gates {scene}/{case} negative_control needs exactly case, allowed_recipe_differences, checks, proves"
                 )
             for check in case_spec.get("checks", []) + (control or {}).get("checks", []):
                 if set(check) - CHECK_KEYS or "metric" not in check or check.get("op") not in OPS:
@@ -516,6 +565,9 @@ def gate_verdict(metrics, gates, scene, case, *, control=None, configuration_iss
         "gate_outcome": outcome,
         "checks": checks,
         "configuration_issues": list(configuration_issues),
+        "negative_control": None
+        if negative is None
+        else {"case": negative["case"], "proves": negative["proves"], "judged": control is not None},
     }
 
 
@@ -524,6 +576,18 @@ def _refuse(run_dir, reasons):
     (run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
     print(json.dumps(verdict, indent=2))
     return 3
+
+
+def _identity(manifest, run_dir):
+    keys = ("scene", "case", "source_sha", "source_root", "recipe", "recipe_sha256", "method", "method_sha256")
+    return {
+        **{k: manifest.get(k) for k in keys},
+        "newton": (manifest.get("environment") or {}).get("newton"),
+        "configuration": manifest.get("configuration"),
+        "environment_variables": manifest.get("environment_variables"),
+        "manifest_sha256": _sha256(Path(run_dir) / "manifest.json"),
+        "run_dir": str(run_dir),
+    }
 
 
 def main(argv=None):
@@ -541,20 +605,25 @@ def main(argv=None):
         validate_gates(gates)
     except ValueError as error:
         refusals.append(str(error))
+    scene, case = manifest.get("scene"), manifest.get("case")
+    if scene not in RECIPES:
+        refusals.append(f"the run's scene {scene!r} is not one of {sorted(RECIPES)}")
     if refusals:
         return _refuse(args.run_dir, refusals)
     refusals = binding_problems(manifest, gates_sha256=gates_sha256, evaluator=evaluator)
     root = Path(manifest["source_root"])
     recipe = json.loads((root / manifest["recipe"]).read_text())
-    method = json.loads((root / manifest["method"]).read_text())["scenes"][manifest["scene"]]
-    case_gates = gates["scenes"].get(manifest["scene"], {}).get("cases", {}).get(manifest["case"])
+    method = json.loads((root / manifest["method"]).read_text()).get("scenes", {}).get(scene)
+    if method is None:
+        refusals.append(f"the method {manifest['method']} has no section for scene {scene}")
+    case_gates = gates["scenes"].get(scene, {}).get("cases", {}).get(case)
     if case_gates is None:
-        refusals.append(f"the gates have no case {manifest['scene']}/{manifest['case']}")
+        refusals.append(f"the gates have no case {scene}/{case}")
     negative = (case_gates or {}).get("negative_control")
-    control = None
+    control, control_manifest = None, None
     if args.control is not None:
         if negative is None:
-            refusals.append(f"{manifest['scene']}/{manifest['case']} has no negative control; none may be passed")
+            refusals.append(f"{scene}/{case} has no negative control; none may be passed")
         else:
             control_manifest, control_arrays = load_run(args.control)
             issues = record_problems(control_manifest) or control_problems(
@@ -563,7 +632,7 @@ def main(argv=None):
             if control_manifest.get("case") != negative["case"]:
                 issues.append(f"the control run is case {control_manifest.get('case')!r}, not {negative['case']!r}")
             refusals += [f"control: {issue}" for issue in issues]
-            if not issues:
+            if not issues and method is not None:
                 control = evaluate(control_manifest, control_arrays, recipe, method)
     if refusals:
         return _refuse(args.run_dir, refusals)
@@ -572,14 +641,15 @@ def main(argv=None):
     verdict = gate_verdict(
         metrics,
         gates,
-        manifest["scene"],
-        manifest["case"],
+        scene,
+        case,
         control=control,
-        configuration_issues=acceptance_problems(manifest, gates, evaluator=evaluator),
+        configuration_issues=acceptance_problems(manifest, gates, evaluator=evaluator, method=method),
     )
     verdict.update(
-        run={k: manifest.get(k) for k in ("source_sha", "recipe", "recipe_sha256", "method_sha256", "configuration")},
-        control=str(args.control) if args.control else None,
+        run=_identity(manifest, args.run_dir),
+        control_run=None if control_manifest is None else _identity(control_manifest, args.control),
+        gates=str(args.gates),
         gates_sha256=gates_sha256,
         evaluator=evaluator,
         evaluator_source=_git("rev-parse", "--show-toplevel").decode().strip(),
