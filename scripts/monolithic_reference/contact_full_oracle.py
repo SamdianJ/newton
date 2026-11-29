@@ -15,6 +15,7 @@ import numpy as np
 from .actor_contact_oracle import box_face_samples
 from .actor_contract_oracle import rotation, sphere_samples
 from .articulation_oracle import skew, transform
+from .check_recording import require_single_tet
 from .contact_oracle import frozen_local, geometry, local
 from .smooth_sdf_oracle import NaturalSpline
 
@@ -172,6 +173,7 @@ def iter_full(
     None retains the raw mathematical wrapper; native audits must explicitly
     pass their guard/mask physical policy. Masking retains all enumerated keys.
     """
+    require_single_tet(actors, "The full contact oracle")
     _check_native(state, start)
     if alignment_policy not in (None, "guard", "mask", "frozen"):
         raise ValueError("Unsupported full-oracle alignment policy")
@@ -410,6 +412,7 @@ def evaluate_full(
     alignment_smoothing=0.0,
 ):
     """Return the existing dense small-scene E/r/B, forces and complete per-key records."""
+    require_single_tet(actors, "The full contact oracle")
     _check_native(state, start)
     totals = _totals(model, actors, dense=True)
     dofs = {a.dof_start + i: d for a in actors.actors if a.kind != "tet" for i, d in enumerate(a.dof_indices)}

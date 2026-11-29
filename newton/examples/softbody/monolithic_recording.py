@@ -181,8 +181,12 @@ def contact_fields(run, state):
 
     Penetration covers every contact sample from the step start; forces sum the
     production pool's committed per-contact forces on the tet, split by whether the
-    target shape is a plane. Requires canonical tet-to-shape samples.
+    target shape is a plane. Requires canonical tet-to-shape samples
+    and at most one tet actor.
     """
+    tets = sum(actor.kind == "tet" for actor in run._actors.actors)
+    if tets > 1:
+        raise ValueError(f"Contact fields support at most one tet actor; the scene has {tets} tet actors")
     c = run._contact
     records = c.pool.records
     n = int(records.count.numpy()[0])

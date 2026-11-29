@@ -590,7 +590,25 @@ class TetProducer(_Producer):
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
         self.energies = ((solver._tet, "parts", None),)
-        self.checks = ((solver._tet, "flags", {1: solver.Status.TET_INVERSION}, "Invalid tet candidate"),)
+        message = "Invalid tet candidate"
+        if getattr(solver._tet, "tet_min_det_f", None) is not None:
+
+            def message(flags):
+                # Several tets: on TET_INVERSION (flag 1) only, name each tet below the guard with its min det F
+                # (one read, failure path only). Nonfinite inputs (2) and moved fixed nodes (3) take precedence in
+                # the flag and get no det F attribution.
+                code = flags.numpy().tolist()
+                if code != [1]:
+                    return f"Invalid tet candidate: {code}"
+                values = tuple(float(value) for value in solver._tet.tet_min_det_f.numpy())
+                solver._variational["per_tet_min_det_f"] = values
+                below = [f"tet {k} (min det F {value:.6g})" for k, value in enumerate(values) if value < solver._guard]
+                return (
+                    f"Invalid tet candidate: {code}; det F below the guard {solver._guard:g} in "
+                    f"{', '.join(below) if below else 'no tet'}; min det F per tet {list(values)}"
+                )
+
+        self.checks = ((solver._tet, "flags", {1: solver.Status.TET_INVERSION}, message),)
         self.assembly_checks = (
             (
                 solver._tet_assembly,
@@ -1231,8 +1249,77 @@ class _CableContactProducer(_Producer):
         )
 
 
+class _TetContactProducer(_Producer):
+    """Add contact between different tet bodies to the rows of the tet particles it touches.
+
+    Tet particles have no material reaction blocks, so the contact adds its residual only. Forces are not
+    published yet (P9e PR3b adds the state fields); ``publish`` keeps the generation check.
+    """
+
+    interaction = True
+    single_world = True
+    scale_policy = "none"
+    energy_fields = ("energy",)
+
+    def __init__(self, solver):
+        super().__init__("tet_contact", np.empty(0, dtype=np.int32))
+        self.contact = contact = solver._tet_contact
+        self.energies = ((contact, "energy", "absolute_energy"),)
+        self.checks = ((contact, "flags", {}, "Invalid tet contact geometry"),)
+        self.assembly_checks = ((contact.pool.records, "flags", {}, "Invalid tet contact assembly"),)
+
+    def begin_step(self, solver, state_in):
+        self.contact.begin_step(state_in)
+
+    def evaluate(self, solver, state, dt, residual, *, build_tangent):
+        contact = self.contact
+        contact.evaluate(solver._displacement(state), dt)
+        overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
+        if overflow or dropped:
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, contact.overflow_message(dropped))
+        if flags:
+            raise _StepFailure(solver.Status.NONFINITE, "Invalid tet contact records")
+        wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
+
+    def candidate(self, solver, accepted, trial, direction, alpha, dt):
+        """Read the trial positions supplied by the tet owner."""
+
+    def difference(self, solver, accepted, trial, out):
+        """Own no independent rows."""
+
+    def domain(self, solver, accepted, candidate, flags):
+        """Use discrete contact; continuous crossing paths are not guarded."""
+
+    def magnitude(self, solver, out):
+        values = self.contact.pool.magnitude
+        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
+
+    def coordinates(self, solver, state, out):
+        records = self.contact.pool.records
+        wp.launch(
+            _raise_coordinates,
+            records.rounding.size,
+            [records.count, records.support_offsets, records.factor_columns, records.rounding, out],
+            device=solver.model.device,
+        )
+
+    def graph_buffers(self, solver):
+        pool = self.contact.pool
+        records = pool.records
+        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+
+    def assemble(self, solver, assembly, dt):
+        self.contact.assemble(assembly)
+
+    def publish(self, solver, state):
+        contact = self.contact
+        if contact.assembled_generation != contact.evaluation_generation:
+            raise ValueError("Tet contact forces require the final assembled evaluation")
+
+
 def build_producers(solver):
-    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact and cable contact."""
+    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact, cable contact and tet
+    contact."""
     layout = solver._layout
     producers = []
     if layout.q_dof_count:
@@ -1249,5 +1336,7 @@ def build_producers(solver):
         producers.append(_ClothContactProducer(solver))
     if solver._cable_contact is not None:
         producers.append(_CableContactProducer(solver))
+    if solver._tet_contact is not None:
+        producers.append(_TetContactProducer(solver))
     validate_row_partition([p for p in producers if len(p.rows)], layout.scalar_dof_count)
     return producers

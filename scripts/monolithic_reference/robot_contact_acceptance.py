@@ -13,6 +13,7 @@ import numpy as np
 import newton
 from newton._src.solvers.monolithic import solver_monolithic
 from newton._src.solvers.monolithic.articulation import _configuration_digest, _TreeKinematics
+from scripts.monolithic_reference.check_recording import require_single_tet
 from scripts.monolithic_reference.contact_routes import pooled_audit_route
 from scripts.monolithic_reference.contact_system_audit import ContactSystemAudit
 from scripts.monolithic_reference.coupled_fixtures import NORMAL
@@ -203,6 +204,7 @@ class RobotContactRecorder:
     """Read committed forces and stream full diagnostics on independent offline scratch."""
 
     def __init__(self, run, complete):
+        require_single_tet(run._actors, "The robot contact recorder")
         self.audit = ContactSystemAudit(run, complete)
 
     def measure(self, state):

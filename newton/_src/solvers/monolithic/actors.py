@@ -24,29 +24,36 @@ class TetBoundaryError(ValueError):
         super().__init__(f"INVALID_BOUNDARY: {subreason}")
 
 
-def _validate_and_collect_boundary_faces(model: Model, *, excluded_triangle_ids=()) -> tuple[np.ndarray, np.ndarray]:
-    """Return deterministic model face indices and all referenced particle ids."""
-    tets = model.tet_indices.numpy()
-    positions = model.particle_q.numpy().astype(np.float64)
-    if len(tets) == 0 or tets.shape[1:] != (4,) or np.any(tets < 0) or np.any(tets >= len(positions)):
-        raise TetBoundaryError("invalid_tets")
-    if any(len(set(tet)) != 4 for tet in tets) or len({tuple(sorted(tet)) for tet in tets}) != len(tets):
-        raise TetBoundaryError("duplicate_or_degenerate_tet")
-    referenced = np.unique(tets).astype(np.int32)
-    if not np.isfinite(positions[referenced]).all():
-        raise TetBoundaryError("nonfinite_reference_positions")
-    connected = set(tets[0])
-    remaining = list(tets[1:])
-    while remaining:
-        pending = []
-        for tet in remaining:
-            if connected.intersection(tet):
-                connected.update(tet)
-            else:
-                pending.append(tet)
-        if len(pending) == len(remaining):
-            raise TetBoundaryError("disconnected_tets")
-        remaining = pending
+def _tet_components(tets):
+    """Group tet rows into connected components by shared particles (union-find).
+
+    Components are ordered by their smallest particle id; each holds its tet rows in Model order.
+    """
+    parent = {}
+
+    def find(node):
+        root = node
+        while parent.setdefault(root, root) != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    for tet in tets:
+        root = find(int(tet[0]))
+        for particle in tet[1:]:
+            other = find(int(particle))
+            if other != root:
+                parent[max(root, other)] = min(root, other)
+                root = min(root, other)
+    rows = defaultdict(list)
+    for row, tet in enumerate(tets):
+        rows[find(int(tet[0]))].append(row)
+    return [np.asarray(rows[root], dtype=np.int64) for root in sorted(rows)]
+
+
+def _component_boundary(tets):
+    """Validate one connected component's tet faces and boundary manifold; return its sorted boundary faces."""
     incidence = Counter()
     for tet in tets:
         for opposite in range(4):
@@ -77,24 +84,112 @@ def _validate_and_collect_boundary_faces(model: Model, *, excluded_triangle_ids=
             if len(pending) == len(incident):
                 raise TetBoundaryError("nonmanifold_boundary_vertex")
             incident = pending
+    return boundary
+
+
+def _validate_tet_components(
+    model: Model, *, excluded_triangle_ids=()
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Validate every connected tet component; return (Model face indices, particle ids, tet rows) per component.
+
+    Components are ordered by their smallest particle id. Each component's boundary is validated on its own,
+    and the union of the component boundaries must equal ``tri_indices`` without ``excluded_triangle_ids``.
+    With more than one component, a subreason names the component (``tet k``).
+    """
+    tets = model.tet_indices.numpy()
+    positions = model.particle_q.numpy().astype(np.float64)
+    if len(tets) == 0 or tets.shape[1:] != (4,) or np.any(tets < 0) or np.any(tets >= len(positions)):
+        raise TetBoundaryError("invalid_tets")
+    if any(len(set(tet)) != 4 for tet in tets) or len({tuple(sorted(tet)) for tet in tets}) != len(tets):
+        raise TetBoundaryError("duplicate_or_degenerate_tet")
+    referenced = np.unique(tets).astype(np.int32)
+    if not np.isfinite(positions[referenced]).all():
+        raise TetBoundaryError("nonfinite_reference_positions")
+    components = _tet_components(tets)
+    multiple = len(components) > 1
+
+    def named(subreason, component):
+        return TetBoundaryError(f"{subreason} (tet {component})" if multiple else subreason)
+
+    boundaries = []
+    for component, rows in enumerate(components):
+        try:
+            boundaries.append(_component_boundary(tets[rows]))
+        except TetBoundaryError as error:
+            raise named(error.subreason, component) from None
     triangles = model.tri_indices.numpy()
     triangle_ids = np.delete(np.arange(len(triangles)), excluded_triangle_ids)
     triangles = triangles[triangle_ids]
-    if triangles.shape != (len(boundary), 3):
-        raise TetBoundaryError("missing_or_extra_faces")
+    owner = {face: component for component, faces in enumerate(boundaries) for face in faces}
+    if triangles.shape != (len(owner), 3):
+        if not multiple:
+            raise TetBoundaryError("missing_or_extra_faces")
+        present = Counter(tuple(sorted(face)) for face in triangles)
+        missing = sorted({owner[face] for face in owner if face not in present})
+        if missing:
+            raise named("missing_or_extra_faces: boundary faces missing", missing[0])
+        component_of = {int(p): k for k, rows in enumerate(components) for p in np.unique(tets[rows])}
+        extra = sorted(
+            {component_of.get(face[0], -1) for face, count in present.items() if face not in owner or count > 1}
+        )
+        if extra and extra[-1] >= 0:
+            raise named("missing_or_extra_faces: extra triangles", next(k for k in extra if k >= 0))
+        raise TetBoundaryError("missing_or_extra_faces: extra triangles on no tet")
     face_to_index = {}
     for index, face in enumerate(triangles):
         key = tuple(sorted(face))
         if len(set(face)) != 3 or key in face_to_index:
             raise TetBoundaryError("duplicate_or_repeated_vertices")
         face_to_index[key] = int(triangle_ids[index])
-    if set(face_to_index) != set(boundary):
-        raise TetBoundaryError("boundary_set_mismatch")
-    for face in boundary:
-        a, b, c = positions[list(face)]
-        if np.linalg.norm(np.cross(b - a, c - a)) == 0.0:
-            raise TetBoundaryError("zero_area")
-    return np.asarray([face_to_index[face] for face in boundary], dtype=np.int32), referenced
+    if set(face_to_index) != set(owner):
+        if not multiple:
+            raise TetBoundaryError("boundary_set_mismatch")
+        missing = sorted({owner[face] for face in owner if face not in face_to_index})
+        raise named("boundary_set_mismatch", missing[0])
+    result = []
+    for component, (rows, boundary) in enumerate(zip(components, boundaries, strict=True)):
+        for face in boundary:
+            a, b, c = positions[list(face)]
+            if np.linalg.norm(np.cross(b - a, c - a)) == 0.0:
+                raise named("zero_area", component)
+        result.append(
+            (
+                np.asarray([face_to_index[face] for face in boundary], dtype=np.int32),
+                np.unique(tets[rows]).astype(np.int32),
+                rows,
+            )
+        )
+    return result
+
+
+def _validate_and_collect_boundary_faces(model: Model, *, excluded_triangle_ids=()) -> tuple[np.ndarray, np.ndarray]:
+    """Return deterministic model face indices and all referenced particle ids of every tet component."""
+    components = _validate_tet_components(model, excluded_triangle_ids=excluded_triangle_ids)
+    if len(components) == 1:
+        return components[0][:2]
+    return (
+        np.concatenate([faces for faces, _, _ in components]),
+        np.unique(np.concatenate([particles for _, particles, _ in components])),
+    )
+
+
+def tet_view(actors):
+    """Concatenate tet actors (contiguous, ascending ``k``) into one view for the shared tet objective.
+
+    A single tet actor is returned unchanged, so its mapping is the actor's own.
+    """
+    actors = tuple(actors)
+    if len(actors) == 1:
+        return actors[0]
+    return Actor(
+        "tet",
+        -1,
+        particle_indices=tuple(index for actor in actors for index in actor.particle_indices),
+        dynamic_particle_indices=tuple(index for actor in actors for index in actor.dynamic_particle_indices),
+        dof_start=actors[0].dof_start,
+        dof_count=sum(actor.dof_count for actor in actors),
+        state_count=sum(actor.state_count for actor in actors),
+    )
 
 
 def _checked_dof_count(counts):
@@ -221,6 +316,11 @@ class ActorTable:
     scalar_dof_count: int
     identity: str
     static_shape_indices: tuple[int, ...]
+    face_tet: tuple[int, ...] = ()
+    """Tet number ``k`` (the tet actor's ``source_index``) of each Model triangle; -1 for a triangle on no tet
+    boundary (a cloth face). Not part of :meth:`layout_payload` or ``identity``."""
+    element_tet: tuple[int, ...] = ()
+    """Tet number ``k`` of each Model tetrahedron. Not part of :meth:`layout_payload` or ``identity``."""
 
     @classmethod
     def from_model(cls, model, *, actor_order=None, materials=None):
@@ -323,28 +423,38 @@ class ActorTable:
         actors.sort(key=lambda a: (a.kind != "articulation", a.source_index))
         if not model.tet_count and not material_mode and dynamic.size:
             raise ValueError("Dynamic particles require a tet, cloth or cable owner")
+        face_tet, element_tet = [], [-1] * model.tet_count
         if model.tet_count:
-            if material_mode:
-                # Validate only the native tet boundary; cloth faces are independently owned.
-                selected = np.concatenate([obj["triangle_ids"] for obj in materials.cloth]) if materials.cloth else []
-                _, particles = _validate_and_collect_boundary_faces(model, excluded_triangle_ids=selected)
-            else:
-                _, particles = _validate_and_collect_boundary_faces(model)
-            tet_dynamic = dynamic[np.isin(dynamic, particles)]
-            if not material_mode and np.any(~np.isin(dynamic, particles)):
-                raise ValueError("Tet particles must belong to the actor world and connected body")
-            if not np.all(model.particle_world.numpy()[particles] == actor_worlds[0]):
-                raise ValueError("Tet particles must belong to the actor world and connected body")
-            actors.append(
-                Actor(
-                    "tet",
-                    0,
-                    particle_indices=tuple(map(int, particles)),
-                    dynamic_particle_indices=tuple(map(int, tet_dynamic)),
-                    dof_count=3 * len(tet_dynamic),
-                    state_count=3 * len(particles),
-                )
+            face_tet = [-1] * len(model.tri_indices.numpy())
+            # Validate only the native tet boundaries; cloth faces are independently owned.
+            selected = (
+                np.concatenate([obj["triangle_ids"] for obj in materials.cloth])
+                if material_mode and materials.cloth
+                else []
             )
+            components = _validate_tet_components(model, excluded_triangle_ids=selected)
+            particles = np.unique(np.concatenate([ids for _, ids, _ in components]))
+            if not material_mode and np.any(~np.isin(dynamic, particles)):
+                raise ValueError("Dynamic particles outside every tet require a cloth or cable owner")
+            if not np.all(model.particle_world.numpy()[particles] == actor_worlds[0]):
+                raise ValueError("Tet particles must belong to the actor world")
+            # One tet actor per connected component, k ascending from 0, appended contiguously.
+            for k, (faces, ids, rows) in enumerate(components):
+                for face in faces:
+                    face_tet[face] = k
+                for row in rows:
+                    element_tet[row] = k
+                tet_dynamic = dynamic[np.isin(dynamic, ids)]
+                actors.append(
+                    Actor(
+                        "tet",
+                        k,
+                        particle_indices=tuple(map(int, ids)),
+                        dynamic_particle_indices=tuple(map(int, tet_dynamic)),
+                        dof_count=3 * len(tet_dynamic),
+                        state_count=3 * len(ids),
+                    )
+                )
         if material_mode:
             if not model.tet_count:
                 faces = [int(i) for obj in materials.cloth for i in obj["triangle_ids"]]
@@ -378,6 +488,14 @@ class ActorTable:
             if any(type(i) is not int for i in actor_order) or sorted(actor_order) != list(range(len(actors))):
                 raise ValueError("actor_order must be a complete permutation")
             actors = [actors[i] for i in actor_order]
+            positions = [i for i, actor in enumerate(actors) if actor.kind == "tet"]
+            for k, position in enumerate(positions):
+                # The shared tet objective concatenates the tet actors in k order over contiguous rows.
+                if position != positions[0] + k or actors[position].source_index != k:
+                    raise ValueError(
+                        f"actor_order must keep the tet actors contiguous in ascending tet order; position {position} "
+                        f"holds tet {actors[position].source_index}, expected tet {k} at position {positions[0] + k}"
+                    )
         total = _checked_dof_count(tuple(a.dof_count for a in actors))
         if not total:
             raise ValueError("Monolithic requires at least one dynamic degree of freedom")
@@ -426,6 +544,8 @@ class ActorTable:
             total,
             identity,
             tuple(map(int, np.flatnonzero(shape_bodies == -1))),
+            face_tet=tuple(face_tet),
+            element_tet=tuple(element_tet),
         )
 
     def layout_payload(self):

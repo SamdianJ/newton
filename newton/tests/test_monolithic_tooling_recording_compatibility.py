@@ -70,6 +70,24 @@ class TestActorRecording(unittest.TestCase):
             )
         )
 
+    def test_several_tets_are_rejected(self):
+        """Recording migration serves A+T recordings; a Model with two tet bodies is rejected (P9e K15)."""
+        import warp as wp  # noqa: PLC0415
+
+        from newton.tests.test_monolithic_tet_multibody import tet_builder  # noqa: PLC0415
+        from scripts.monolithic_reference.check_recording import _recording_layout  # noqa: PLC0415
+
+        builder, _ = tet_builder(link=True)
+        model = builder.finalize(device="cpu")
+        arrays = {name: value.numpy() for name, value in vars(model).items() if isinstance(value, wp.array)}
+        with tempfile.TemporaryDirectory() as name:
+            reference, actual = Path(name) / "reference", Path(name) / "actual"
+            for directory in (reference, actual):
+                directory.mkdir()
+                np.savez_compressed(directory / "model.npz", **arrays)
+            with self.assertRaisesRegex(ValueError, "Recording migration supports at most one tet actor; .* has 2"):
+                _recording_layout(reference, actual)
+
     def test_actor_bridge(self):
         """Audit complete Model/layout metadata and preserve physical comparison gates."""
         import warp as wp  # noqa: PLC0415

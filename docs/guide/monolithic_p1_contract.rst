@@ -48,8 +48,10 @@ Constructor and capability boundary
 -------------------------------------------
 
 ``step(state_in, state_out, control, contacts, dt)`` is unchanged. ``contacts``
-must be ``None``; the solver owns collision. The ordinary constructor requires
-one world-anchored articulation and one connected tetrahedral body. The private
+must be ``None``; the solver owns collision. The P1 constructor required one
+world-anchored articulation and one connected tetrahedral body; the current
+constructor accepts the actor combinations of :doc:`monolithic`, including
+several disjoint tetrahedral bodies. The private
 ``SolverMonolithic._create_joint_diagnostic`` entry is restricted to one
 articulation, zero particles/tets and disabled collision participation.
 

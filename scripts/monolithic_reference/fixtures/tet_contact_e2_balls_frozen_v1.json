@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "status": "frozen",
+  "scene": "E2",
+  "kind": "plates",
+  "description": "P9e E2 two balls between plates (PRD section 5): two ball_r3 (R = 20 mm) on the x axis, 1 mm apart, without gravity or ground, between two 10 mm thick plates whose inner faces start 2 mm from the balls. The plates are PD-driven dynamic links, not kinematic plates: 1 kg box links on fixed-base prismatic joints along x, driven by implicit joint PD to a C2 smootherstep position/velocity target (Monolithic rejects kinematic bodies with movable ancestors). Inward plate travel: approach 0.3 s to 2.5 mm, compress 0.5 s to 8.5 mm, hold 0.5 s, release 0.5 s back to 0, free 0.5 s (2300 steps). Ball-plate friction 0.5 (tet-shape contact), ball-ball frictionless. Frozen by user approval 2026-11-21 (P9e K11).",
+  "dt_s": 0.001,
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "particle_radius_m": 0.0002,
+  "shape_margin_m": 0.0,
+  "min_initial_gap_m": 0.0005,
+  "ground": null,
+  "solver": {
+    "contact_stiffness": 10000000.0,
+    "friction_coefficient": 0.5,
+    "friction_velocity_scale": 0.01,
+    "normal_smoothing": 0.0001,
+    "material_model": "smith_log_stabilized",
+    "mass_mode": "consistent",
+    "min_det_f_guard": 0.2,
+    "newton_max_iterations": 20,
+    "line_search_max_iterations": 8,
+    "linear_max_iterations": 300,
+    "publish_policy": "current_iterate"
+  },
+  "phases": [
+    {
+      "name": "approach",
+      "steps": 300,
+      "driven": true,
+      "plate_inward_end_m": 0.0025
+    },
+    {
+      "name": "compress",
+      "steps": 500,
+      "driven": true,
+      "plate_inward_end_m": 0.0085
+    },
+    {
+      "name": "hold",
+      "steps": 500,
+      "driven": true,
+      "plate_inward_end_m": 0.0085
+    },
+    {
+      "name": "release",
+      "steps": 500,
+      "driven": true,
+      "plate_inward_end_m": 0.0
+    },
+    {
+      "name": "free",
+      "steps": 500,
+      "driven": false,
+      "plate_inward_end_m": 0.0
+    }
+  ],
+  "bodies": [
+    {
+      "asset": "ball_r3",
+      "position_m": [
+        -0.0205,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "asset": "ball_r3",
+      "position_m": [
+        0.0205,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "plates": {
+    "axis": [
+      1.0,
+      0.0,
+      0.0
+    ],
+    "centers_m": [
+      [
+        -0.0475,
+        0.0,
+        0.0
+      ],
+      [
+        0.0475,
+        0.0,
+        0.0
+      ]
+    ],
+    "half_extents_m": [
+      0.005,
+      0.03,
+      0.03
+    ],
+    "mass_kg": 1.0,
+    "pd": {
+      "ke": 100000.0,
+      "kd": 600.0,
+      "effort_limit": 50.0,
+      "velocity_limit": 0.2
+    },
+    "inward_end_m": 0.0
+  }
+}

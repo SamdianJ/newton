@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "status": "draft",
+  "scene": "E1",
+  "kind": "stack",
+  "description": "P9e PR3s diagnostic (not frozen, plan K22): the E1 frozen recipe tet_contact_e1_stack_frozen_v1.json with the middle block turned +10 degrees and the top block -7 degrees about the vertical axis through its placement point, so the stack is not aligned and loaded triangle samples meet shallow concave creases (PR-03a section 6.1). Every other field is the frozen E1 recipe's.",
+  "dt_s": 0.001,
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    -9.81
+  ],
+  "particle_radius_m": 0.0002,
+  "shape_margin_m": 0.0,
+  "min_initial_gap_m": 0.0005,
+  "ground": {
+    "type": "plane",
+    "height_m": 0.0
+  },
+  "solver": {
+    "contact_stiffness": 10000000.0,
+    "friction_coefficient": 0.5,
+    "friction_velocity_scale": 0.01,
+    "normal_smoothing": 0.0001,
+    "material_model": "smith_log_stabilized",
+    "mass_mode": "consistent",
+    "min_det_f_guard": 0.2,
+    "newton_max_iterations": 20,
+    "line_search_max_iterations": 8,
+    "linear_max_iterations": 300,
+    "publish_policy": "current_iterate"
+  },
+  "phases": [
+    {
+      "name": "settle",
+      "steps": 1000,
+      "driven": false
+    },
+    {
+      "name": "rest",
+      "steps": 1000,
+      "driven": false
+    }
+  ],
+  "bodies": [
+    {
+      "asset": "cube_r2",
+      "position_m": [
+        0.0,
+        0.0,
+        0.022
+      ]
+    },
+    {
+      "asset": "cube_r2",
+      "position_m": [
+        0.0,
+        0.0,
+        0.063
+      ],
+      "yaw_deg": 10.0
+    },
+    {
+      "asset": "cube_r2",
+      "position_m": [
+        0.0,
+        0.0,
+        0.104
+      ],
+      "yaw_deg": -7.0
+    }
+  ],
+  "roles": {
+    "bottom": 0,
+    "supported": [
+      1,
+      2
+    ],
+    "hold_phase": "rest"
+  }
+}

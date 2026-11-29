@@ -43,7 +43,7 @@ from .numeric_parameters import scalar_value
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
 wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -239,6 +239,14 @@ _FIELDS = {
         "solver._original.particle_q, accepted step displacement",
         "role == published and a tet is present",
     ),
+    "tet_element_tet": (
+        "static",
+        "1",
+        "element",
+        "tet number k of each element (the tet actor's source_index; tet bodies are numbered by their smallest particle id)",
+        "solver._actors.element_tet",
+        "a tet is present",
+    ),
     "contact_identity": (
         "last_evaluation",
         "1",
@@ -284,6 +292,14 @@ _FIELDS = {
         "1",
         "none",
         "second label of each contact pair: the larger shape index of a shape-shape pair, or the shape a -1/-2/-3 surface touches",
+        "Stats.variational['actor_contact_pairs']",
+        "role == published",
+    ),
+    "pair_tet": (
+        "last_evaluation",
+        "1",
+        "none",
+        "tet number k of a tet-shape pair (pair_source -1); -1 for every other pair. With several tets the tet-shape pairs are split by tet ('tet' key of the pair record); with one tet it is 0",
         "Stats.variational['actor_contact_pairs']",
         "role == published",
     ),
@@ -572,6 +588,12 @@ def capture(solver, state, fields=None):
             )
             arrays["tet_det_f"] = read("derived tet det F", det)
 
+    if want("tet_element_tet"):
+        if not solver._has_tet:
+            absent["tet_element_tet"] = "no tet actor"
+        else:
+            arrays["tet_element_tet"] = np.array(solver._actors.element_tet, dtype=np.int32)
+
     contact_names = ("contact_identity", "contact_source", "contact_target", "contact_wrench")
     if any(want(n) for n in contact_names):
         if not evaluated:
@@ -600,7 +622,7 @@ def capture(solver, state, fields=None):
                 if want(name):
                     arrays[name] = np.array(value, copy=True)
 
-    pair_names = ("pair_source", "pair_target", "pair_wrench")
+    pair_names = ("pair_source", "pair_target", "pair_tet", "pair_wrench")
     if any(want(n) for n in pair_names):
         pairs = stats.variational.get("actor_contact_pairs") if role == "published" else None
         if pairs is None:
@@ -611,6 +633,7 @@ def capture(solver, state, fields=None):
             values = {
                 "pair_source": np.array([p["source"] for p in pairs], dtype=np.int32),
                 "pair_target": np.array([p["target"] for p in pairs], dtype=np.int32),
+                "pair_tet": np.array([p.get("tet", 0) if p["source"] == -1 else -1 for p in pairs], dtype=np.int32),
                 "pair_wrench": np.array([p["world_wrench"] for p in pairs], dtype=solver._numpy_dtype).reshape(
                     len(pairs), 2, 6
                 ),

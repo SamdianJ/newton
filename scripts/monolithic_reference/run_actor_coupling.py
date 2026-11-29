@@ -21,7 +21,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 import newton
 from newton.examples.softbody.monolithic_recording import save, serial, state_arrays
 from newton.examples.softbody.monolithic_soft_cube import load_cube
-from scripts.monolithic_reference.check_recording import sha
+from scripts.monolithic_reference.check_recording import require_single_tet, sha
 from scripts.monolithic_reference.contact_routes import pooled_audit_route, spatial_parameters
 
 REPO = Path(__file__).resolve().parents[2]
@@ -227,6 +227,7 @@ def contact_algorithm(run):
 
 def roles(model, table):
     """Bind named physical roles to Model indices and native rigid rows."""
+    require_single_tet(table, "Actor coupling")
     result, rigid_row = {}, 0
     for actor in table.actors:
         if actor.kind == "tet":
