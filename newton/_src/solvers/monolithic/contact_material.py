@@ -239,7 +239,7 @@ class _MaterialSurface:
         self.anchor_x = wp.zeros(c.model.particle_count, dtype=batch.vector, device=batch.device)
         self.x_steps = wp.zeros_like(self.anchor_x)
         self.anchor_d = wp.zeros(c._materials.theta_count, dtype=batch.vector, device=batch.device)
-        self.flags = wp.zeros(2, dtype=int, device=batch.device)
+        self.flags = wp.zeros(3, dtype=int, device=batch.device)
         self._buffer_fields = tuple(name for name, value in vars(self).items() if isinstance(value, wp.array))
 
     def update(self, state, x_steps=None, *, begin=False, check=True):

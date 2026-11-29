@@ -151,7 +151,11 @@ class TestMonolithicCableSolver(unittest.TestCase):
             np.testing.assert_array_equal(snapshot(restored)[name], values, err_msg=name)
 
     def test_collapsed_boundary_rolls_back(self):
-        """Reject a prescribed collapsed edge and preserve every published array."""
+        """Reject a prescribed collapsed edge and preserve every published array.
+
+        The prediction leaves the cable domain, so the step restarts from its start once; the restart keeps
+        the prescribed vertex on its collapsed target, and evaluating that edge rejects the step.
+        """
         _, solver = self.scene(cloth=False, cables=1, fixed_particles=(1,))
         state = solver.create_state(dt=0.01)
         control = solver.create_control()
@@ -160,9 +164,13 @@ class TestMonolithicCableSolver(unittest.TestCase):
         control._monolithic_cable.target_position.assign(target)
         before = snapshot(state)
         solver.step(state, state, control, dt=0.01)
-        self.assertTrue(solver.last_stats.rolled_back)
+        stats = solver.last_stats
+        self.assertTrue(stats.rolled_back)
         for name, values in snapshot(state).items():
             np.testing.assert_array_equal(values, before[name], err_msg=name)
+        self.assertEqual(stats.predictor_fallbacks, 1)
+        self.assertEqual(stats.variational["predictor_fallback"]["trigger"], "domain")
+        self.assertTrue(stats.failure_reason.startswith("Invalid cable geometry"), stats.failure_reason)
 
     def test_trial_path_cannot_cross_edge_collapse(self):
         """Reject collapse between valid endpoints inside the same temporal frame chart."""

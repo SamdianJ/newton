@@ -103,6 +103,36 @@ point in the same direction. Robot surface contact can instead explicitly use
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
 
+Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
+When the prediction leaves the local domain of a joint, a rotation or a cable
+path, or when its first evaluation fails only the shape-contact geometry checks
+(an invalid or uncertified sample geometry, such as a penetrating sample that
+``"guard"`` rejects during a fast impact, with every other value of that
+evaluation finite), the step restarts once from its start ``x_n``. The restart
+point is each actor's zero step: free coordinates return to their step-start
+values with zero increments and zero rates, prescribed coordinates (fixed cable
+vertices and angles) stay on their control targets, as in every trial, and
+particles that no actor owns keep their step-start velocity. The relative
+tolerances of that step then refer to the residual at the restart point, which
+still carries the momentum that the prediction cancels, so they are looser than
+at the prediction. A restart point that already satisfies every row is a
+converged step and is published. A restarted step that stops without accepting
+a trial rolls back with its own stop status under every publication policy:
+publishing its unmoved restart point would discard the step-start momentum
+without the force that removes it. Only where the policy would otherwise have
+published that stop (``"current_iterate"``) does the failure reason name the
+restart and its first failure; under ``"strict"`` and ``"last_accepted"`` the
+step fails with that stop's own status and reason, which do not mention the
+restart (a stop returned at the iteration budget has no reason, as on the
+trunk).
+``Stats.predictor_fallbacks`` counts the restart (0 or 1) and
+``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
+or ``"contact_geometry"``, and the first failure. Other failures of the first
+evaluation (nonfinite values, capacity or assembly failures, tet inversion,
+cloth or cable contact geometry, or a geometry failure reported together with
+any of these) and any failure at the restart point end the step and roll it
+back.
+
 Experimental ``alignment_policy="frozen"`` evaluates each sample's orientation
 weight once, at the physical step start, and keeps it through every Newton
 iterate, trial and candidate refresh of the step; the weight has no derivative
