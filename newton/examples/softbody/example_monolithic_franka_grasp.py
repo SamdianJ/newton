@@ -3,7 +3,7 @@
 
 """Experimental P3 Franka grasp of a 40 mm soft cube; run from the repository checkout.
 
-Uses dynamic arm/fingers with symmetric independent finger PD, C-IE contact,
+Uses a dynamic arm and a leader-driven URDF mimic hand, C-IE contact,
 C2 mesh SDFs and example-local Stopped publication including zero accepted updates.
 """
 
@@ -237,7 +237,7 @@ class Example:
 
     def gui(self, ui):
         ui.text(f"Franka: {self.case.phase} | {self.sim_time:.3f} / {TIMES[-1]:.2f} s")
-        ui.text("Independent dynamic fingers; shared PD targets")
+        ui.text("URDF-coupled fingers with leader-only PD")
         ui.text("Experimental Stopped rule allows zero accepted updates")
 
     def test_final(self):
