@@ -84,14 +84,15 @@ class DistanceLimits:
         self.normals = np.zeros((len(self.rows), 3))
         self.segment_start = None
         self.planes = {}
-        self.offsets = []
+        self.mirrors = []
         for index, r in self.rows:
             lo, hi = r.bounds
             if lo != hi and hi != 0:
                 slot = int(np.flatnonzero(groups == index)[0])
                 self.unilateral[3 * slot : 3 * slot + 2] = [lo > 0, 0 < hi < np.inf]
             qs, vs = model.joint_q_start.numpy()[r.joint], model.joint_qd_start.numpy()[r.joint]
-            self.offsets.append((int(qs), int(vs)))
+            if not r.tree_distance:
+                self.mirrors.append((int(qs), int(vs), r))
 
     @staticmethod
     def crossing_plane(start, end, lower):
@@ -202,6 +203,8 @@ class DistanceLimits:
 
     def publish_mirrors(self, model, state):
         """DISTANCE has a relative anchor transform and a parent-frame relative child-COM twist."""
+        if not self.mirrors:
+            return
         poses, vel = state.body_q.numpy(), state.body_qd.numpy()
         com = model.body_com.numpy()
         q, qd = state.joint_q.numpy().copy(), state.joint_qd.numpy().copy()
@@ -210,7 +213,7 @@ class DistanceLimits:
         def transform(x):
             return wp.transformd(wp.vec3d(x[:3]), wp.quatd(x[3:]))
 
-        for (qs, vs), (_, r) in zip(self.offsets, self.rows, strict=True):
+        for qs, vs, r in self.mirrors:
             parent, child = r.bodies
             parent_pose = wp.transformd() if parent < 0 else transform(poses[parent])
             child_pose = transform(poses[child])

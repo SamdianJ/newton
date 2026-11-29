@@ -130,11 +130,13 @@ def _tree_joint_mask(model):
 
 
 def _joint_motion_types(types, dimensions):
-    """Use fixed and scalar motion kernels for D6 joints with zero or one axis."""
+    """Select the mechanical coordinates for reduced D6 joints and hard radial constraints."""
     d6 = types == JointType.D6
-    if not d6.any():
+    radial = types == JointType.DISTANCE
+    if not (d6.any() or radial.any()):
         return types
     motion = types.copy()
+    motion[radial] = JointType.FREE
     motion[d6 & (dimensions == (0, 0)).all(axis=1)] = JointType.FIXED
     motion[d6 & (dimensions == (1, 0)).all(axis=1)] = JointType.PRISMATIC
     motion[d6 & (dimensions == (0, 1)).all(axis=1)] = JointType.REVOLUTE

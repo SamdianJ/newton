@@ -17,7 +17,7 @@ def _floating_roots(model: Model, joints) -> np.ndarray:
     """Return the FREE world-root joints among ``joints``: the floating bases of their trees."""
     joints = np.asarray(joints, dtype=np.int32)
     types, parents = model.joint_type.numpy()[joints], model.joint_parent.numpy()[joints]
-    return joints[(types == JointType.FREE) & (parents == -1)]
+    return joints[np.isin(types, [JointType.FREE, JointType.DISTANCE]) & (parents == -1)]
 
 
 def _validate_joint_coordinate_layout(model: Model, actor=None) -> np.ndarray:
@@ -107,14 +107,25 @@ class JointParameters:
         root_rows = np.array([d in root_dofs for d in dofs], dtype=bool)
         types = model.joint_type.numpy()
         dof_joints = np.repeat(np.arange(len(types)), np.diff(qd_starts))[list(dofs)]
-        self.passive_rows = (types[dof_joints] == JointType.BALL) | (
-            (types[dof_joints] == JointType.FREE) & (model.joint_parent.numpy()[dof_joints] >= 0)
+        distance_dofs = types[dof_joints] == JointType.DISTANCE
+        distance_bound = distance_dofs & (np.asarray(dofs, dtype=int) == qd_starts[dof_joints])
+        self.passive_rows = (
+            distance_dofs
+            | (types[dof_joints] == JointType.BALL)
+            | ((types[dof_joints] == JointType.FREE) & (model.joint_parent.numpy()[dof_joints] >= 0))
         )
         self.model, self.device, self.count = model, model.device, len(dofs)
         self.dof_map = wp.array(dofs, dtype=int, device=model.device)
         self.implicit_pd = implicit_pd
         nq = self.count
         allowed = set()
+        # The distance law consumes its first axis limits and supplies the sole radial reaction.
+        radial_defaults = {
+            "joint_limit_lower": -MAXVAL,
+            "joint_limit_upper": MAXVAL,
+            "joint_limit_ke": 0.0,
+            "joint_limit_kd": 0.0,
+        }
 
         def read(name):
             array = getattr(model, name)
@@ -125,6 +136,8 @@ class JointParameters:
             ):
                 raise ValueError(f"Invalid joint parameter array: {name}")
             values = array.numpy()[list(dofs)]
+            if name in radial_defaults:
+                values[distance_bound] = radial_defaults[name]
             if not np.isfinite(values).all():
                 raise ValueError(f"Nonfinite joint parameter: {name}")
             return values
@@ -165,7 +178,7 @@ class JointParameters:
                 "joint_damping",
             )
             for name in names:
-                values = getattr(model, name).numpy()[list(dofs)][root_rows]
+                values = read(name)[root_rows]
                 if np.any(values != 0):
                     raise ValueError(
                         f"Floating root joint has nonzero {name}; a floating base supports only its 6D pose drive "

@@ -5685,7 +5685,7 @@ class ModelBuilder:
         custom_attributes: dict[str, Any] | None = None,
         label: str | None = None,
     ) -> int:
-        """Adds a distance joint to the model. The distance joint constraints the distance between the joint anchor points on the two bodies (see :ref:`FK-IK`) it connects to the interval [`min_distance`, `max_distance`].
+        """Adds a joint that constrains the separation of two anchor points (see :ref:`FK-IK`) to the interval [`min_distance`, `max_distance`].
         It has 7 positional degrees of freedom (first 3 linear and then 4 angular dimensions for the orientation quaternion in `xyzw` notation) and 6 velocity degrees of freedom (first 3 linear and then 3 angular velocity dimensions).
 
         Args:
@@ -5703,7 +5703,8 @@ class ModelBuilder:
         Returns:
             The index of the added joint.
 
-        .. note:: Distance joints are currently only supported in :class:`newton.solvers.SolverXPBD`.
+        .. note:: :class:`newton.solvers.SolverXPBD` and the experimental
+           :class:`newton.solvers.experimental.monolithic.SolverMonolithic` support distance joints.
 
         """
 
@@ -5712,6 +5713,10 @@ class ModelBuilder:
             limit_lower=min_distance,
             limit_upper=max_distance,
         )
+        # The first slot stores radial bounds. An unbounded side can make the
+        # generic scalar midpoint nonfinite, even though this joint has no drive.
+        if not math.isfinite(ax.target_pos):
+            ax.target_pos = 0.0
         return self.add_joint(
             JointType.DISTANCE,
             parent,

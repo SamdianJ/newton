@@ -34,6 +34,7 @@ class Connection:
     axis: tuple | None = None
     d6: D6Axes | None = None
     bounds: tuple[float, float] | None = None
+    tree_distance: bool = False
 
 
 def connections(model):
@@ -116,7 +117,7 @@ def connections(model):
         JointType.D6,
         JointType.DISTANCE,
     ]
-    for j in np.flatnonzero(outside & enabled & np.isin(kinds, loop_types)):
+    for j in np.flatnonzero(enabled & ((outside & np.isin(kinds, loop_types)) | (kinds == JointType.DISTANCE))):
         if j not in sources:
             ends = int(parents[j]), int(children[j])
             motion = JointType(int(kinds[j]))
@@ -140,6 +141,7 @@ def connections(model):
                     axis,
                     D6Axes.from_model(model, j) if motion == JointType.D6 else None,
                     distance.bounds(model, j) if motion == JointType.DISTANCE else None,
+                    motion == JointType.DISTANCE and not outside[j],
                 )
             )
     for row in rows:
@@ -277,7 +279,8 @@ class PointConnections:
                 if np.any(getattr(solver.model, field).numpy()[self.loop_dofs]):
                     raise ValueError(f"Passive loop joint does not support {field} on {self.loop_joints}")
         distance_joints = [r.joint for r in rows if r.bounds is not None]
-        self.distance_dofs = self.model.joint_qd_start.numpy()[distance_joints, None] + np.arange(6)
+        outside_distances = [r.joint for r in rows if r.bounds is not None and not r.tree_distance]
+        self.distance_dofs = self.model.joint_qd_start.numpy()[outside_distances, None] + np.arange(6)
         for field in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
             if np.any(getattr(self.model, field).numpy()[self.distance_dofs]):
                 raise ValueError(f"Passive DISTANCE loop does not support {field} on {distance_joints}")
