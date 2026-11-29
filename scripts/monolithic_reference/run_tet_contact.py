@@ -273,8 +273,12 @@ def execute(args):
             if "disconnected_tets" in str(failure):
                 not_applicable = f"{type(failure).__name__}: {failure}"
             raise
+        contact = getattr(scene.solver, "_tet_contact", None)
         manifest.update(
             status="RUNNING",
+            # The solver's resolved tet contact configuration (keys, defaults and module constants): the judge binds
+            # its tet-tet law to this record, checked against the run's commit (plan section 5, PR3b).
+            tet_contact_config=_plain(contact.config) if contact is not None else None,
             scene=scene.info,
             planned_steps=scene.total_steps,
             dt_s=scene.dt,

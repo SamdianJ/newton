@@ -528,6 +528,53 @@ def soft_min(point, x, triangles, *, kappa, window, terms, taper):
     }
 
 
+def soft_min_batch(points, tri_points, *, kappa, window, terms, taper, chunk=1 << 20):
+    """``soft_min``'s distance for many points against one triangle list, vectorized, FP64: for each point the
+    soft minimum over the rows of ``tri_points`` (T, 3, 3) with a nonzero normal, with the same window,
+    truncation (the nearest, the smallest row on ties, then the others by (d_t, row), at most ``terms``) and
+    taper. The window sum runs in (d_t, row) order rather than row order, a rounding-level difference. Returns a
+    dict of arrays over the points: d_min, D, nearest (row), count (window size before truncation), tau, L."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    tri = np.asarray(tri_points, dtype=float).reshape(-1, 3, 3)
+    valid = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) > 0
+    if not valid.any():
+        raise ValueError("soft_min_batch needs a candidate triangle with a nonzero normal")
+    rows = np.flatnonzero(valid)
+    a, b, c = tri[rows, 0], tri[rows, 1], tri[rows, 2]
+    count = len(points)
+    out = {
+        "d_min": np.empty(count),
+        "D": np.empty(count),
+        "nearest": np.empty(count, dtype=np.int64),
+        "count": np.empty(count, dtype=np.int64),
+        "tau": np.empty(count),
+        "L": np.empty(count),
+    }
+    step = max(1, chunk // len(rows))
+    for start in range(0, count, step):
+        p = points[start : start + step, None, :]
+        closest, _gamma, _region = closest_point(p, a[None], b[None], c[None])
+        distance = np.linalg.norm(p - closest, axis=-1)
+        # A stable sort by distance keeps row order on ties: (d_t, row) order, the nearest first.
+        order = np.argsort(distance, axis=1, kind="stable")
+        ranked = np.take_along_axis(distance, order, axis=1)
+        d_min = ranked[:, 0]
+        inside = ranked - d_min[:, None] < window * kappa
+        kept = inside & (np.arange(ranked.shape[1])[None, :] < terms)
+        x_t = np.where(kept, np.exp(-(ranked - d_min[:, None]) / kappa), 0.0)
+        logarithm = np.log(x_t.sum(axis=1))
+        r = d_min / (taper * kappa)
+        tau = np.where(r < 1.0, r**3 * (10.0 - 15.0 * r + 6.0 * r * r), 1.0)
+        block = slice(start, start + len(p))
+        out["d_min"][block] = d_min
+        out["D"][block] = d_min - tau * kappa * logarithm
+        out["nearest"][block] = rows[order[:, 0]]
+        out["count"][block] = inside.sum(axis=1)
+        out["tau"][block] = tau
+        out["L"][block] = logarithm
+    return out
+
+
 def soft_min_response(
     particles, beta, x, triangles, sign, weight, eps, stiffness, smoothing, *, kappa, window, terms, taper, dynamic=None
 ):

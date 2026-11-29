@@ -53,6 +53,7 @@ from newton.tests.test_monolithic_cable_contact import DENSITY, cable_input, str
 from newton.tests.test_monolithic_contact_tet_geometry import fixture_body, grid_body, rotation
 from newton.tests.test_monolithic_material_state import snapshot
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from scripts.monolithic_reference import tet_contact_criteria
 from scripts.monolithic_reference import tet_contact_oracle as oracle
 
 DT = 1.0e-3
@@ -1499,6 +1500,40 @@ def test_soft_minimum_matches_oracle(test, device):
     test.assertGreater(ties, 0)
 
 
+def test_judge_energy_equals_pool_energy(test, device):
+    """The offline judge recomputes the solver's tet-tet penalty (P9e plan section 5, PR3b): on the tilted-cube
+    pair (contacts with up to six window terms) at the start, FP64, the judge's energy from the recorded topology,
+    positions and the solver's resolved configuration (``tet_contact_criteria.tet_tet_penalty`` over both
+    directions) equals the pool energy to 1e-10. The judge builds its own samples, weights, candidates and soft
+    minimum; only the configuration is shared."""
+    bodies = tilted_pair()
+    solver, state, ranges = contact_solver(device, bodies, precision="fp64", config=TILTED)
+    contact = evaluate_at(solver, state)
+    test.assertGreaterEqual(int(contact.window_terms.numpy()[: contact._candidate_count].max()), 2)
+    pool = float(contact.energy.numpy()[0])
+    test.assertGreater(pool, 0.0)
+    tet_ranges, start = [], 0
+    for _vertices, tets in bodies:
+        tet_ranges.append((start, start + len(tets)))
+        start += len(tets)
+    # As the runner records them (``run_tet_contact._topology``): the model's rest positions and tets.
+    topology = {
+        "rest_positions": solver.model.particle_q.numpy().astype(np.float64),
+        "tet_indices": solver.model.tet_indices.numpy().astype(np.int64),
+        "particle_ranges": np.asarray(ranges),
+        "tet_ranges": np.asarray(tet_ranges),
+    }
+    judged = tet_contact_criteria.make_bodies(topology)
+    config = json.loads(json.dumps(contact.config))
+    reach = config["thickness"] + config["candidate_padding"]
+    x = state.particle_q.numpy().astype(np.float64)
+    energy = sum(
+        tet_contact_criteria.tet_tet_penalty(src, dst, x, reach, config)
+        for src, dst in itertools.permutations(judged, 2)
+    )
+    test.assertAlmostEqual(energy, pool, delta=1e-10 * pool)
+
+
 def apex_path(device, slope, displacements):
     """Crease fixture (``crease_scene(slope, 0)``, FP64, candidates frozen at the start): at the apex displaced by
     each row of ``displacements``, the contact energy, the apex's residual (the energy gradient), the window size of
@@ -2181,6 +2216,7 @@ for _test in (
     test_vertex_sample_on_concave_crease_near_the_surface_converges,
     test_soft_minimum_matches_oracle,
     test_soft_minimum_is_smooth_along_paths,
+    test_judge_energy_equals_pool_energy,
     test_support_width_and_truncation,
     test_coplanar_neighbour_tilts_the_force_boundedly,
     test_truncated_curvature_matches_reference,

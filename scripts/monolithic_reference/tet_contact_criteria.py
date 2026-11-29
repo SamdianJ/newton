@@ -13,9 +13,17 @@ forces are recomputed here from the recorded topology and published frames.
   the other triangle's interior). These are not exact predicates: configurations within
   rounding of degenerate (touching, coplanar) may be classified either way. Touching and
   coplanar contact are not strict intersections.
-- Envelope intrusion: signed distance d of each P1Q3 sample to the closed boundary of
-  every other body (nearest point on the triangles, sign by generalized winding number);
-  intrusion ``max(0, eps - d)``.
+- Envelope intrusion: exact signed distance d of each sample (P1Q3 points and boundary
+  vertices, reported apart) to the closed boundary of every other body (nearest point on
+  the triangles, sign by generalized winding number); intrusion ``max(0, eps - d)``.
+- Tet-tet penalty energy: the solver's law on the solver's samples, recomputed here: P1Q3
+  and boundary-vertex samples with the alpha weight rule, the soft-minimum distance of
+  ``tet_contact_oracle.soft_min_batch`` signed by winding number, the C-IE penalty of
+  d - eps. Its constants (alpha, direction weight, kappa, window, terms, taper, thickness,
+  stiffness, smoothing) come from the solver's resolved tet contact configuration recorded
+  in the manifest (``tet_contact_config``), checked against the constants of
+  ``tet_contact.py`` at the run's commit and against the method file; a missing or
+  differing record makes the energy NOT_AVAILABLE and the verdict TET_IDENTITY_MISMATCH.
 - Force balance (E1): vertical tet-contact force on the bottom body over the hold phase,
   from the published split field when present, else total contact force by momentum
   balance minus the published shape-contact force (valid only while the published
@@ -36,6 +44,7 @@ that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 """
 
 import argparse
+import ast
 import hashlib
 import itertools
 import json
@@ -45,6 +54,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from . import tet_contact_oracle
 from .cloth_contact_run import write_json
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -63,6 +73,20 @@ P1Q3 = np.array([[2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6], [1 / 6, 1 / 6, 2 
 # Outward faces of a positively oriented tet (a, b, c, d), as in monolithic_soft_ball._validate_volume.
 TET_FACES = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]])
 CHUNK = 1 << 18
+# Recorded tet contact configuration key -> (solver module, constant) at the run's commit.
+_TET = "newton/_src/solvers/monolithic/tet_contact.py"
+_TET_GEOMETRY = "newton/_src/solvers/monolithic/tet_contact_geometry.py"
+TET_CONSTANTS = {
+    "vertex_fraction": (_TET, "VERTEX_FRACTION"),
+    "direction_weight": (_TET_GEOMETRY, "DIRECTION_WEIGHT"),
+    "distance_smoothing": (_TET, "DISTANCE_SMOOTHING"),
+    "distance_window": (_TET, "DISTANCE_WINDOW"),
+    "distance_terms": (_TET, "DISTANCE_TERMS"),
+    "distance_taper": (_TET, "DISTANCE_TAPER"),
+    "support_width": (_TET, "SUPPORT_WIDTH"),
+}
+# Method file keys the solver takes as given (its resolved value must equal the file's when the file states it).
+TET_METHOD_KEYS = ("normal_stiffness", "thickness", "candidate_padding", "normal_smoothing")
 
 
 def not_available(reason):
@@ -184,6 +208,12 @@ class Body:
         self.sample_triangle = np.repeat(np.arange(len(self.triangles)), 3)
         self.sample_bary = np.tile(P1Q3, (len(self.triangles), 1))
         self.sample_weight = np.repeat(self.rest_area / 3, 3)
+        # Boundary vertices (the solver's vertex samples) and the third of the rest area of their triangles.
+        self.vertices = np.unique(self.triangles)
+        self.vertex_area = np.zeros(len(self.vertices))
+        np.add.at(
+            self.vertex_area, np.searchsorted(self.vertices, self.triangles).ravel(), np.repeat(self.rest_area / 3, 3)
+        )
 
     def tri_points(self, x):
         return x[self.triangles]
@@ -191,6 +221,15 @@ class Body:
     def samples(self, x):
         tri = x[self.triangles][self.sample_triangle]
         return np.einsum("si,sij->sj", self.sample_bary, tri)
+
+    def tet_samples(self, x, fraction):
+        """The solver's tet-tet samples and weights under the alpha rule: {"p1q3": (points, weights), "vertex":
+        (points, weights)}, weights (1 - alpha) A_t / 3 per P1Q3 point and alpha sum_{t at v} A_t / 3 per vertex
+        (before the direction weight)."""
+        return {
+            "p1q3": (self.samples(x), (1.0 - fraction) * self.sample_weight),
+            "vertex": (x[self.vertices], fraction * self.vertex_area),
+        }
 
 
 def make_bodies(topology):
@@ -413,7 +452,123 @@ def load_run(directory):
 
 def judge_files():
     here = Path(__file__).resolve().parent
-    return [Path(__file__).resolve(), here / "cloth_contact_run.py"]
+    return [Path(__file__).resolve(), here / "cloth_contact_run.py", here / "tet_contact_oracle.py"]
+
+
+_OPERATORS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+}
+
+
+def _constant_values(source):
+    """Module-level numeric constants of a Python source: plain number literals and +, -, *, / of numbers and
+    constants defined earlier (the forms tet_contact.py uses)."""
+    values = {}
+
+    def value(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in values:
+            return values[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -value(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in _OPERATORS:
+            return _OPERATORS[type(node.op)](value(node.left), value(node.right))
+        raise ValueError("not a numeric constant expression")
+
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                values[node.targets[0].id] = value(node.value)
+            except (ValueError, KeyError, ZeroDivisionError):
+                pass
+    return values
+
+
+def committed_tet_constants(manifest):
+    """The tet contact module constants (``TET_CONSTANTS``) at the run's commit, read with ``git show`` in the
+    recorded source tree; (constants, None) or (None, reason)."""
+    source, sha = manifest.get("source"), manifest.get("source_sha")
+    if not source or not sha:
+        return None, "the manifest records no source tree or commit"
+    values = {}
+    for path in sorted({path for path, _ in TET_CONSTANTS.values()}):
+        try:
+            text = subprocess.check_output(
+                ["git", "show", f"{sha}:{path}"], cwd=source, text=True, stderr=subprocess.PIPE
+            )
+        except (OSError, subprocess.CalledProcessError) as failure:
+            detail = getattr(failure, "stderr", None) or str(failure)
+            return None, f"cannot read {path} at {sha} in {source}: {detail.strip()}"
+        values[path] = _constant_values(text)
+    missing = [f"{path}:{name}" for path, name in TET_CONSTANTS.values() if name not in values[path]]
+    if missing:
+        return None, f"no numeric constant {missing} at {sha}"
+    return {key: values[path][name] for key, (path, name) in TET_CONSTANTS.items()}, None
+
+
+def tet_contact_identity(manifest):
+    """Bind the tet-tet law the judge recomputes: (config, None) with the solver's resolved configuration recorded
+    in the manifest, or (None, reason) when tet contact is on and that record is missing, lacks a constant, differs
+    from the constants at the run's commit or from the method file. Tet contact off: (None, None)."""
+    if manifest["arguments"].get("tet_contact") != "method":
+        return None, None
+    config = manifest.get("tet_contact_config")
+    if not isinstance(config, dict):
+        return None, "tet contact on, but the manifest records no resolved solver configuration (tet_contact_config)"
+    keys = (*TET_CONSTANTS, *TET_METHOD_KEYS)
+    absent = [key for key in keys if not isinstance(config.get(key), (int, float)) or isinstance(config.get(key), bool)]
+    if absent:
+        return None, f"the recorded tet_contact_config lacks numeric {absent}"
+    committed, reason = committed_tet_constants(manifest)
+    if committed is None:
+        return None, reason
+    differing = {key: (config[key], committed[key]) for key in TET_CONSTANTS if config[key] != committed[key]}
+    if differing:
+        return None, f"recorded tet_contact_config differs from the constants at the run's commit: {differing}"
+    method = (manifest.get("method") or {}).get("tet_contact") or {}
+    differing = {
+        key: (config[key], method[key])
+        for key in TET_METHOD_KEYS
+        if key in method and float(method[key]) != config[key]
+    }
+    if differing:
+        return None, f"recorded tet_contact_config differs from the method file: {differing}"
+    return config, None
+
+
+def tet_tet_penalty(src, dst, x, reach, config):
+    """The solver's tet-tet penalty energy [J] of src's samples against dst at positions x: per sample
+    direction_weight * weight * penalty(s D - eps), D the soft minimum (``soft_min_batch``) over dst's boundary
+    triangles near the samples, s the winding-number sign. Only samples that can be loaded (unsigned d_min below
+    eps + smoothing + kappa log terms, or inside) enter; others carry no energy."""
+    eps, k, smoothing = config["thickness"], config["normal_stiffness"], config["normal_smoothing"]
+    kappa, window = config["distance_smoothing"], config["distance_window"]
+    terms, taper = int(config["distance_terms"]), config["distance_taper"]
+    reach_loaded = eps + smoothing + kappa * np.log(terms)
+    tb = dst.tri_points(x)
+    lo, hi = tb.min(axis=1), tb.max(axis=1)
+    energy = 0.0
+    for points, weights in src.tet_samples(x, config["vertex_fraction"]).values():
+        near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=reach))
+        if not len(near):
+            continue
+        d, _, _, inside, _ = surface_signed_distance(points[near], tb, reach)
+        loaded = near[inside | (np.abs(d) < reach_loaded)]
+        if not len(loaded):
+            continue
+        candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=reach))
+        result = tet_contact_oracle.soft_min_batch(
+            points[loaded], tb[candidates], kappa=kappa, window=window, terms=terms, taper=taper
+        )
+        sign = np.where(winding_number(points[loaded], tb) > 0.5, -1.0, 1.0)
+        energy += float(
+            np.sum(config["direction_weight"] * weights[loaded] * penalty(sign * result["D"] - eps, k, smoothing))
+        )
+    return energy
 
 
 def evaluator_identity():
@@ -628,6 +783,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         and not manifest.get("untracked_files_sha256")
         and manifest.get("source_files_changed_during_run") == []
     )
+    _config, identity_reason = tet_contact_identity(manifest)
     details = {
         "gates_frozen": gates.get("status") == "frozen",
         "recipe_frozen": recipe.get("status") == "frozen",
@@ -638,8 +794,11 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "method_canonical_or_off": bool(method_canonical) or not method_on,
         "method_canonical_file": str(frozen_method),
         "eps_consistent": bool(eps_consistent),
+        "tet_identity_bound": identity_reason is None,
         "source_clean": bool(source_clean),
     }
+    if identity_reason is not None:
+        details["tet_identity_reason"] = identity_reason
     ladder = (
         ("gates_frozen", "PASS_ON_DRAFT_GATES"),
         ("recipe_frozen", "NOT_FROZEN_RECIPE"),
@@ -647,6 +806,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         ("method_on_or_ungated", "METHOD_OFF"),
         ("method_canonical_or_off", "NOT_FROZEN_METHOD"),
         ("eps_consistent", "EPS_MISMATCH"),
+        ("tet_identity_bound", "TET_IDENTITY_MISMATCH"),
         ("source_clean", "DIRTY_SOURCE"),
     )
     failed = next((label for key, label in ladder if not details[key]), None)
@@ -703,6 +863,7 @@ def evaluate(run, gates):
     intersections = np.zeros(count, dtype=np.int64)
     intersection_first = []
     intrusion_peak = np.zeros(count)
+    intrusion_kind = {"p1q3": np.zeros(count), "vertex": np.zeros(count)}
     inside_samples = np.zeros(count, dtype=np.int64)
     deep_samples = np.zeros(count, dtype=np.int64)
     min_signed = np.full(count, np.inf)
@@ -715,14 +876,9 @@ def evaluate(run, gates):
     tet_body = np.zeros(len(energy_model.tets), dtype=np.int64)
     for body in bodies:
         tet_body[int(topo["tet_ranges"][body.index][0]) : int(topo["tet_ranges"][body.index][1])] = body.index
-    method = manifest.get("method") or {}
-    method_config = method.get("tet_contact") or {}
-    tet_k = float(method_config.get("normal_stiffness", 0.0)) if method_on else 0.0
-    # The tet-tet penalty law (its smoothing width) is fixed by P9e PR3a, which must define the solver key
-    # tet_contact.normal_smoothing; that key is the single source. Absent, the tet-tet energy is not available.
-    tet_smoothing = method_config.get("normal_smoothing")
-    tet_law_bound = not method_on or isinstance(tet_smoothing, (int, float))
-    tet_smoothing = float(tet_smoothing) if isinstance(tet_smoothing, (int, float)) else 0.0
+    # The tet-tet law: the solver's resolved configuration, bound to the run's commit and the method file.
+    tet_config, tet_identity_reason = tet_contact_identity(manifest)
+    tet_law_bound = tet_identity_reason is None
     previous_near = {}
     weights_all = np.concatenate([b.sample_weight for b in bodies])
     for k in range(count):
@@ -748,18 +904,23 @@ def evaluate(run, gates):
                 )
             near_now = {}
             for src, dst in ((a, b), (b, a)):
-                ids, d, _, _, inside, deep = sample_distances(src, dst, x, reach)
+                ids, d, _, _, _, _ = sample_distances(src, dst, x, reach)
                 near_now[(src.index, dst.index)] = ids[np.abs(d) <= reach]
-                if not len(ids):
-                    continue
-                intrusion_peak[k] = max(intrusion_peak[k], float(np.max(np.maximum(0.0, eps - d))))
-                inside_samples[k] += int(inside.sum())
-                deep_samples[k] += int(deep.sum())
-                min_signed[k] = min(min_signed[k], float(d.min()))
-                if tet_k > 0 and tet_law_bound:
-                    tet_energy[k] += float(
-                        np.sum(0.5 * src.sample_weight[ids] * penalty(d - eps, tet_k, tet_smoothing))
-                    )
+                # Intrusion on the solver's two sample kinds (exact distance), reported apart.
+                tb = dst.tri_points(x)
+                for kind, (points, _weights) in src.tet_samples(x, 0.0).items():
+                    near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=reach))
+                    if not len(near):
+                        continue
+                    d, _, _, inside, deep = surface_signed_distance(points[near], tb, reach)
+                    peak = float(np.max(np.maximum(0.0, eps - d)))
+                    intrusion_kind[kind][k] = max(intrusion_kind[kind][k], peak)
+                    intrusion_peak[k] = max(intrusion_peak[k], peak)
+                    inside_samples[k] += int(inside.sum())
+                    deep_samples[k] += int(deep.sum())
+                    min_signed[k] = min(min_signed[k], float(d.min()))
+                if tet_config is not None:
+                    tet_energy[k] += tet_tet_penalty(src, dst, x, reach, tet_config)
             for src, dst in ((a, b), (b, a)):
                 key = (src.index, dst.index)
                 if k > 0:
@@ -868,8 +1029,7 @@ def evaluate(run, gates):
     energy_report = {}
     if not tet_law_bound:
         available["energy_nonincrease"] = not_available(
-            "tet contact on, but the method file states no tet-tet penalty smoothing (normal_smoothing); the "
-            "judge must use the law P9e PR3a implements and does not assume a default"
+            f"tet-tet penalty law not bound: {tet_identity_reason}; the judge does not assume the law"
         )
         energy_phases = []
     for name in energy_phases:
@@ -946,11 +1106,12 @@ def evaluate(run, gates):
         "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(1, sum(counts.values())),
         "stopped_steps": stopped[:200],
         "intrusion_p99_m": float(np.percentile(intrusion_peak, 99)) if multi else None,
+        "intrusion_peak_by_kind_m": {kind: float(v.max()) for kind, v in intrusion_kind.items()} if multi else None,
         "intrusion_peak_step": int(steps[int(np.argmax(intrusion_peak))]) if multi else None,
         "intrusion_deep_samples_max": int(deep_samples.max()),
-        "intrusion_scope": "samples within eps + padding of the other body's bounding box; deep samples (inside, "
-        "nearest candidate triangle beyond eps + padding) carry upper-bound depths, so the peak is then an upper "
-        "bound",
+        "intrusion_scope": "P1Q3 and boundary-vertex samples within eps + padding of the other body's bounding box, "
+        "exact nearest distance; deep samples (inside, nearest candidate triangle beyond eps + padding) carry "
+        "upper-bound depths, so the peak is then an upper bound",
         "min_signed_distance_m": float(min_signed.min()) if np.isfinite(min_signed).any() else None,
         "inside_samples_max": int(inside_samples.max()),
         "inside_samples_frames": int(np.count_nonzero(inside_samples)),
@@ -988,10 +1149,12 @@ def evaluate(run, gates):
         + ", FP64) + tet-shape penalty (P1Q3 samples, no orientation weight, contact_stiffness and normal_smoothing "
         "of the recipe)"
         + (
-            f" + tet-tet penalty (PRD decision 4: 0.5 weight per direction, g = d - eps, smoothing {tet_smoothing} m "
-            "from the method file; to be bound to the P9e PR3a law)"
-            if tet_k > 0 and tet_law_bound
-            else "; tet-tet penalty NOT_AVAILABLE (law not bound)"
+            " + tet-tet penalty (the solver's law: alpha-rule P1Q3 and vertex samples, soft-minimum distance with "
+            f"kappa {tet_config['distance_smoothing']} m, window {tet_config['distance_window']}, terms "
+            f"{tet_config['distance_terms']}, taper {tet_config['distance_taper']}; smoothing "
+            f"{tet_config['normal_smoothing']} m; from the recorded tet_contact_config, bound to the run's commit)"
+            if tet_config is not None
+            else f"; tet-tet penalty NOT_AVAILABLE ({tet_identity_reason})"
             if not tet_law_bound
             else "; tet-tet penalty is zero (tet contact off)"
         )
@@ -1012,6 +1175,8 @@ def evaluate(run, gates):
         "step": steps,
         "strict_intersections": intersections,
         "intrusion_peak": intrusion_peak,
+        "intrusion_peak_p1q3": intrusion_kind["p1q3"],
+        "intrusion_peak_vertex": intrusion_kind["vertex"],
         "inside_samples": inside_samples,
         "relative_approach": approach,
         "min_det_f": min_det_f,

@@ -23,9 +23,10 @@ import numpy as np
 import warp as wp
 
 from newton.examples.softbody.monolithic_soft_ball import DENSITY, POISSON_RATIO, YOUNG_MODULUS
-from scripts.monolithic_reference import tet_bitwise_trace
+from scripts.monolithic_reference import tet_bitwise_trace, tet_contact_criteria, tet_contact_oracle
 from scripts.monolithic_reference.tet_contact_criteria import (
     FROZEN_GATES,
+    TET_CONSTANTS,
     Body,
     TetEnergy,
     acceptance_configuration,
@@ -46,6 +47,7 @@ from scripts.monolithic_reference.tet_contact_criteria import (
     strict_intersections,
     strict_tri_tri,
     surface_signed_distance,
+    tet_contact_identity,
     winding_number,
 )
 from scripts.monolithic_reference.tet_contact_scenes import (
@@ -72,6 +74,35 @@ TOOL_SHA = hashlib.sha256(tet_bitwise_trace.TOOL.read_bytes()).hexdigest()
 # The ladder's first rung (draft gates) is exercised with an explicit draft copy.
 DRAFT_GATES = dict(GATES, status="draft")
 METHOD = FIXTURES / "tet_contact_method_draft_v1.json"
+
+
+def _current_constants():
+    """The tet contact constants of this working tree (what committed_tet_constants reads at a clean HEAD)."""
+    values = {}
+    for key, (path, name) in TET_CONSTANTS.items():
+        values[key] = tet_contact_criteria._constant_values((ROOT / path).read_text())[name]
+    return values
+
+
+def _tet_config(method=None, **changes):
+    """A resolved tet contact configuration as the runner records it: the constants plus the method keys."""
+    method = json.loads(METHOD.read_text()) if method is None else method
+    tet = method["tet_contact"]
+    config = {
+        **_current_constants(),
+        "normal_stiffness": float(tet["normal_stiffness"]),
+        "thickness": float(tet["thickness"]),
+        "candidate_padding": float(tet.get("candidate_padding", tet["thickness"])),
+        "normal_smoothing": float(tet.get("normal_smoothing", 0.0)),
+    }
+    config.update(changes)
+    return config
+
+
+def _committed(manifest):
+    return _current_constants(), None
+
+
 MU = YOUNG_MODULUS / (2 * (1 + POISSON_RATIO))
 LAMBDA = YOUNG_MODULUS * POISSON_RATIO / ((1 + POISSON_RATIO) * (1 - 2 * POISSON_RATIO))
 
@@ -308,22 +339,114 @@ class TestEnergyAndForce(unittest.TestCase):
                 self.assertAlmostEqual(balance["supported_reaction_ratio_mean"], ratio, places=12)
                 self.assertEqual(balance["pass"], sign > 0)
 
-    def test_tet_penalty_law_must_be_stated(self):
-        """Tet contact on without a stated penalty smoothing: the energy criterion is NOT_AVAILABLE, not defaulted."""
-        with tempfile.TemporaryDirectory() as directory:
+    def test_tet_penalty_law_must_be_bound(self):
+        """Tet contact on: the tet-tet energy needs the solver's resolved configuration in the manifest, bound to
+        the constants at the run's commit; without it the energy criterion is NOT_AVAILABLE, not defaulted. Bound,
+        it is the solver's law recomputed (alpha-rule P1Q3 and vertex samples, soft minimum, C-IE penalty): equal to
+        a per-sample evaluation with the oracle's ``soft_min`` over every triangle of the other body."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(tet_contact_criteria, "committed_tet_constants", _committed),
+        ):
             run = _write_stack(Path(directory) / "unbound", gap=0.0003, tet_contact="method", split=1.0)
             criteria = evaluate(load_run(run), GATES)[0]
             self.assertNotIn("energy_nonincrease", criteria["gates"])
             self.assertEqual(criteria["diagnostics"]["energy_nonincrease"]["status"], "NOT_AVAILABLE")
+            self.assertIn("tet_contact_config", criteria["diagnostics"]["energy_nonincrease"]["reason"])
+            self.assertFalse(criteria["qualification"]["tet_identity_bound"])
             method = json.loads(METHOD.read_text())
             method["tet_contact"]["normal_smoothing"] = 0.0
-            run = _write_stack(Path(directory) / "bound", gap=0.0003, tet_contact="method", split=1.0, method=method)
-            criteria, series = evaluate(load_run(run), GATES)
+            config = _tet_config(method)
+            run = _write_stack(
+                Path(directory) / "bound", gap=0.0003, tet_contact="method", split=1.0, method=method, config=config
+            )
+            loaded = load_run(run)
+            criteria, series = evaluate(loaded, GATES)
+            self.assertTrue(criteria["qualification"]["tet_identity_bound"], criteria["qualification"])
             self.assertTrue(criteria["gates"]["energy_nonincrease"]["pass"])
-            # 0.3 mm gap, eps 0.5 mm: 0.2 mm compression on both faces of two interfaces, weight 0.5 per direction.
+            bodies = tet_contact_criteria.make_bodies(loaded.topology)
+            x = loaded.frames["x"][0]
+            expected = 0.0
+            for src, dst in itertools.permutations(bodies, 2):
+                tri = dst.triangles
+                for points, weights in src.tet_samples(x, config["vertex_fraction"]).values():
+                    sign = np.where(winding_number(points, dst.tri_points(x)) > 0.5, -1.0, 1.0)
+                    for point, weight, s in zip(points, weights, sign, strict=True):
+                        result = tet_contact_oracle.soft_min(
+                            point,
+                            x,
+                            tri,
+                            kappa=config["distance_smoothing"],
+                            window=config["distance_window"],
+                            terms=config["distance_terms"],
+                            taper=config["distance_taper"],
+                        )
+                        expected += (
+                            config["direction_weight"]
+                            * weight
+                            * tet_contact_criteria.penalty(
+                                s * result["D"] - config["thickness"], config["normal_stiffness"], 0.0
+                            )
+                        )
+            self.assertGreater(expected, 0.0)
+            self.assertAlmostEqual(series["tet_penalty"][0], expected, delta=1e-12 * expected)
+            # Two interfaces, 0.2 mm compression on both faces, weight 0.5 per direction, before the soft-minimum
+            # offset (vertex samples over the other face's tied ring) and the rim shares of the vertex samples.
             area = 0.04**2
-            expected = 2 * 2 * 0.5 * area * 6.0e6 * 0.0002**2 / 2
-            self.assertAlmostEqual(series["tet_penalty"][0], expected, delta=1e-3 * expected)
+            planar = 2 * 2 * 0.5 * area * 6.0e6 * 0.0002**2 / 2
+            self.assertGreater(series["tet_penalty"][0], planar)
+            self.assertLess(series["tet_penalty"][0], 1.1 * planar)
+
+    def test_tet_contact_identity_reasons(self):
+        """Each way the recorded tet contact law can fail to bind is named."""
+        base = {
+            "arguments": {"tet_contact": "method"},
+            "method": json.loads(METHOD.read_text()),
+            "source": str(ROOT),
+            "source_sha": "HEAD",
+        }
+        with mock.patch.object(tet_contact_criteria, "committed_tet_constants", _committed):
+            self.assertEqual(tet_contact_identity({**base, "arguments": {"tet_contact": "off"}}), (None, None))
+            config, reason = tet_contact_identity({**base, "tet_contact_config": _tet_config()})
+            self.assertIsNone(reason)
+            self.assertEqual(config["distance_taper"], _current_constants()["distance_taper"])
+            for manifest_change, text in (
+                ({}, "records no resolved solver configuration"),
+                ({"tet_contact_config": {k: v for k, v in _tet_config().items() if k != "distance_window"}}, "lacks"),
+                ({"tet_contact_config": _tet_config(distance_window=41.0)}, "constants at the run's commit"),
+                ({"tet_contact_config": _tet_config(thickness=0.001)}, "method file"),
+            ):
+                with self.subTest(text=text):
+                    config, reason = tet_contact_identity({**base, **manifest_change})
+                    self.assertIsNone(config)
+                    self.assertIn(text, reason)
+        # The real reader: constants at this checkout's HEAD; an unknown commit is named, not defaulted.
+        committed, reason = tet_contact_criteria.committed_tet_constants(base)
+        self.assertIsNone(reason)
+        self.assertEqual(set(committed), set(TET_CONSTANTS))
+        committed, reason = tet_contact_criteria.committed_tet_constants({**base, "source_sha": "0" * 40})
+        self.assertIsNone(committed)
+        self.assertIn("cannot read", reason)
+
+    def test_soft_min_batch_matches_soft_min(self):
+        """The vectorized soft minimum equals the per-point oracle (window, truncation, taper, nearest row) on
+        points above, along and inside a cube's faces, edges and corners, including exact ties."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        body = Body(0, (0, len(v)), (0, len(tets)), tets, v)
+        rng = np.random.default_rng(3)
+        corners = np.array([[0.02, 0.02, 0.02], [0.02, 0.0, 0.02], [0.0, 0.0, 0.02]])
+        offsets = np.array([[0, 0, 1e-4], [1e-4, 1e-4, 1e-4], [0, 0, 2e-5], [0, 0, -3e-5], [3e-6, -2e-6, 1e-5]])
+        points = np.vstack([c + o for c in corners for o in offsets] + [rng.uniform(-0.021, 0.021, (40, 3))])
+        constants = {"kappa": 1e-6, "window": 40.0, "terms": 6, "taper": 30.0}
+        batch = tet_contact_oracle.soft_min_batch(points, body.tri_points(v), **constants)
+        for i, point in enumerate(points):
+            single = tet_contact_oracle.soft_min(point, v, body.triangles, **constants)
+            self.assertEqual(batch["nearest"][i], single["nearest"])
+            self.assertEqual(batch["count"][i], single["count"])
+            self.assertEqual(batch["d_min"][i], single["d_min"])
+            self.assertAlmostEqual(batch["D"][i], single["D"], delta=1e-15 + 1e-12 * abs(single["D"]))
+            self.assertAlmostEqual(batch["tau"][i], single["tau"], delta=1e-15)
+        self.assertGreater(int((batch["count"] > 1).sum()), 5)
 
     def test_relative_approach_catches_tunnelling(self):
         """A block that moves 3 mm into its neighbour within one step shows a 3 mm normal approach."""
@@ -391,12 +514,21 @@ def _sha(path):
 
 
 class TestQualification(unittest.TestCase):
-    """PASS binds frozen gates, the canonical frozen recipe and method, eps and a clean source (P9c ladder)."""
+    """PASS binds frozen gates, the canonical frozen recipe and method, eps, the tet contact identity and a clean
+    source (P9c ladder)."""
+
+    def setUp(self):
+        patcher = mock.patch.object(tet_contact_criteria, "committed_tet_constants", _committed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def manifest(self, scene="E1", recipe_file=None, *, tet_contact="method", method_file=None, **changes):
         recipe_file = recipe_file or RECIPES["E1"]
         method_file = METHOD if method_file is None else method_file
         manifest = {
+            "tet_contact_config": _tet_config(json.loads(Path(method_file).read_text()))
+            if tet_contact == "method"
+            else None,
             "arguments": {"scene": scene, "tet_contact": tet_contact, "precision": "fp32", "device": "cuda:0"},
             "recipe": json.loads(Path(recipe_file).read_text()),
             "recipe_sha256": _sha(recipe_file),
@@ -475,6 +607,14 @@ class TestQualification(unittest.TestCase):
                 (frozen, self.manifest(), None, "NOT_FROZEN_METHOD"),  # the frozen method file does not exist yet
                 (frozen, self.manifest(method_file=changed_method_file), canonical_method, "NOT_FROZEN_METHOD"),
                 (frozen, self.manifest(method_file=thick_file), thick_file, "EPS_MISMATCH"),
+                # The tet-tet law the judge recomputes must be recorded and match the commit and the method file.
+                (frozen, self.manifest(tet_contact_config=None), canonical_method, "TET_IDENTITY_MISMATCH"),
+                (
+                    frozen,
+                    self.manifest(tet_contact_config=_tet_config(distance_taper=100.0)),
+                    canonical_method,
+                    "TET_IDENTITY_MISMATCH",
+                ),
                 (frozen, self.manifest(git_status=" M x.py"), canonical_method, "DIRTY_SOURCE"),
                 (frozen, self.manifest(untracked_files_sha256={"y.py": "0"}), canonical_method, "DIRTY_SOURCE"),
                 (frozen, self.manifest(), canonical_method, None),
@@ -613,7 +753,16 @@ def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.00
 
 
 def _write_stack(
-    directory, *, gap, ground_carries="all", kick=0.0, tet_contact="off", shift=(0.0, 0.0), split=None, method=None
+    directory,
+    *,
+    gap,
+    ground_carries="all",
+    kick=0.0,
+    tet_contact="off",
+    shift=(0.0, 0.0),
+    split=None,
+    method=None,
+    config=None,
 ):
     """A record of three resting cube_r1 blocks (E1 roles) over four published steps.
 
@@ -668,6 +817,7 @@ def _write_stack(
         "git_status": "",
         "recipe_sha256": None,
         "method": method,
+        "tet_contact_config": config,
         "untracked_files_sha256": {},
         "source_files_changed_during_run": [],
     }
@@ -899,6 +1049,7 @@ class TestRunnerReceipt(unittest.TestCase):
             self.assertEqual(manifest["recipe_sha256"], hashlib.sha256(RECIPES["single"].read_bytes()).hexdigest())
             self.assertEqual(manifest["method_sha256"], hashlib.sha256(METHOD.read_bytes()).hexdigest())
             self.assertFalse(manifest["method_used_by_solver"])
+            self.assertIsNone(manifest["tet_contact_config"])
             hashes = manifest["source_files_sha256"]
             self.assertEqual(hashes[str(RECIPES["single"].resolve())], manifest["recipe_sha256"])
             self.assertIn(str((ROOT / "scripts/monolithic_reference/run_tet_contact.py").resolve()), hashes)
@@ -912,6 +1063,40 @@ class TestRunnerReceipt(unittest.TestCase):
             row = json.loads((output / "steps.jsonl").read_text().splitlines()[0])
             for name in ("non_positive_curvature", "near_zero_curvature", "control_seconds", "step_seconds"):
                 self.assertIn(name, row)
+
+    def test_receipt_records_the_tet_contact_configuration(self):
+        """With tet contact on, the manifest records the solver's resolved configuration, and it binds to the
+        constants at the run's commit (the judge's tet-tet law)."""
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            code = run_main(
+                [
+                    "E1",
+                    "--recipe",
+                    str(RECIPES["E1"]),
+                    "--method",
+                    str(METHOD),
+                    "--tet-contact",
+                    "method",
+                    "--precision",
+                    "fp64",
+                    "--max-steps",
+                    "1",
+                    "--output",
+                    str(output),
+                ]
+            )
+            self.assertEqual(code, 0)
+            manifest = json.loads((output / "manifest.json").read_text())
+            config = manifest["tet_contact_config"]
+            self.assertEqual(set(TET_CONSTANTS) - set(config), set())
+            self.assertEqual(config["thickness"], json.loads(METHOD.read_text())["tet_contact"]["thickness"])
+            if manifest["git_status"] == "":
+                bound, reason = tet_contact_identity(manifest)
+                self.assertIsNone(reason)
+                self.assertEqual(bound, config)
 
     def test_method_and_scene_errors(self):
         from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
