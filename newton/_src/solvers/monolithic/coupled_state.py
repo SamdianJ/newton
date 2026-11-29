@@ -311,7 +311,11 @@ class CoupledState(ArticulationState):
     def reset(self, state, *, dt):
         # Native poses (rigid actors, floating roots) are initialized before validation, so reset
         # them in scratch: a failed reset leaves the state untouched.
-        native = (self.rigid is not None and self.rigid.count) or (self.floating is not None and self.floating.count)
+        native = (
+            self.kinematics.ball_count
+            or (self.rigid is not None and self.rigid.count)
+            or (self.floating is not None and self.floating.count)
+        )
         if self.materials is not None or native or self.mimic is not None:
             scratch = self._copy_unchecked(state)
             self._reset(scratch, dt=dt)

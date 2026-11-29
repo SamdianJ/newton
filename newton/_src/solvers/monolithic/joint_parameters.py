@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
+from ...core.types import MAXVAL
 from ...sim import JointTargetMode, JointType, Model
 from .actors import _joint_layout
 
@@ -20,21 +21,19 @@ def _floating_roots(model: Model, joints) -> np.ndarray:
 
 
 def _validate_joint_coordinate_layout(model: Model, actor=None) -> np.ndarray:
-    """Return mechanical DOF-to-Model coordinates, keeping FREE outside scalar terms.
-
-    Within an actor view a FREE world root is a floating base; its six DOFs have no scalar
-    coordinate and map to -1 (its pose is native solver state).
-    """
+    """Map scalar DOFs to Model coordinates. FREE and BALL tangent rows map to -1."""
     types, starts, _, _ = _joint_layout(model)
     joints = np.arange(model.joint_count) if actor is None else np.asarray(actor.joint_indices, dtype=np.int32)
     roots = set() if actor is None else set(_floating_roots(model, joints).tolist())
     scalar = [j for j in joints if j not in roots]
-    if not np.isin(types[scalar], [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC]).all():
-        raise ValueError("Monolithic supports only FIXED, REVOLUTE and PRISMATIC joints")
+    if not np.isin(types[scalar], [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL]).all():
+        raise ValueError("Monolithic supports FIXED, REVOLUTE, PRISMATIC, BALL and a FREE world root in an actor view")
     coordinates = []
     for j in joints:
         if j in roots:
             coordinates.extend((-1,) * 6)
+        elif types[j] == JointType.BALL:
+            coordinates.extend((-1,) * 3)
         elif types[j] != JointType.FIXED:
             coordinates.append(starts[j])
     return np.asarray(coordinates, dtype=np.int32)
@@ -90,7 +89,7 @@ class JointParameters:
         for value in (implicit_pd, limits, friction):
             if type(value) is not bool:
                 raise ValueError("Joint term switches must be bool")
-        coordinates = _validate_joint_coordinate_layout(model, actor)
+        _validate_joint_coordinate_layout(model, actor)
         dofs = tuple(range(model.joint_dof_count)) if actor is None else actor.dof_indices
         # Rows of floating-root DOFs carry no scalar joint terms; their 6D drive is FloatingRoots'.
         joints = () if actor is None else actor.joint_indices
@@ -98,6 +97,9 @@ class JointParameters:
         qd_starts = model.joint_qd_start.numpy()
         root_dofs = {d for j in roots for d in range(int(qd_starts[j]), int(qd_starts[j]) + 6)}
         root_rows = np.array([d in root_dofs for d in dofs], dtype=bool)
+        types = model.joint_type.numpy()
+        dof_joints = np.repeat(np.arange(len(types)), np.diff(qd_starts))[list(dofs)]
+        self.ball_rows = types[dof_joints] == JointType.BALL
         self.model, self.device, self.count = model, model.device, len(dofs)
         self.dof_map = wp.array(dofs, dtype=int, device=model.device)
         self.implicit_pd = implicit_pd
@@ -129,6 +131,17 @@ class JointParameters:
                 raise ValueError(f"{name} must be positive finite per-DOF values")
             return result
 
+        if self.ball_rows.any():
+            for name in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
+                invalid = np.flatnonzero(self.ball_rows & (read(name) != 0))
+                if invalid.size:
+                    label = model.joint_label[dof_joints[invalid[0]]]
+                    raise ValueError(f"Passive BALL joint {label!r} does not support {name}")
+            bounded = (read("joint_limit_lower") > -MAXVAL) | (read("joint_limit_upper") < MAXVAL)
+            invalid = np.flatnonzero(self.ball_rows & bounded)
+            if invalid.size:
+                label = model.joint_label[dof_joints[invalid[0]]]
+                raise ValueError(f"BALL joint {label!r} does not support scalar limits")
         if root_rows.any():
             names = (
                 "joint_limit_ke",
@@ -184,6 +197,7 @@ class JointParameters:
         if limits:
             low, high = read("joint_limit_lower"), read("joint_limit_upper")
             ke, kd = read("joint_limit_ke"), read("joint_limit_kd")
+            ke[self.ball_rows] = kd[self.ball_rows] = 0
             if np.any(low > high) or np.any(ke < 0) or np.any(kd < 0):
                 raise ValueError("Invalid joint limit bounds or gains")
             parameters[:, 3], parameters[:, 4], parameters[:, 5], parameters[:, 6] = low, high, ke, kd
@@ -202,18 +216,12 @@ class JointParameters:
             model.device,
         ):
             raise ValueError("Invalid joint_target_q_start")
-        if actor is None:
-            target_ids = coordinates
-        else:
-            # One target per DOF: a scalar joint's own entry; a floating root's six DOFs read the first six
-            # entries of its pose target, which are validated for finiteness only.
-            types, target_starts = model.joint_type.numpy(), starts.numpy()
-            target_ids = []
-            for j in actor.joint_indices:
-                if j in set(roots.tolist()):
-                    target_ids.extend(int(target_starts[j]) + k for k in range(6))
-                elif types[j] != JointType.FIXED:
-                    target_ids.append(int(target_starts[j]))
+        target_starts = starts.numpy()
+        target_ids = [
+            int(target_starts[j]) + i
+            for j in (range(model.joint_count) if actor is None else actor.joint_indices)
+            for i in range(qd_starts[j + 1] - qd_starts[j])
+        ]
         self.target_map = wp.array(target_ids, dtype=int, device=model.device)
         self.params = wp.array(parameters, dtype=float, device=model.device)
         self.driven = wp.array(driven, dtype=int, device=model.device)

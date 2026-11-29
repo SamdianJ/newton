@@ -23,6 +23,7 @@ import warp as wp
 
 from ...sim import JointTargetMode
 from .articulation import _rotation_step
+from .ball import log_rotation
 from .convergence import abs3
 from .numeric_parameters import scalar_value
 from .rigid import _initialize, _mirrors
@@ -70,21 +71,6 @@ def _scatter_mirrors(
     if rates != 0:
         for j in range(6):
             qd[vs[f] + j] = vlocal[f, j]
-
-
-@wp.func
-def _quat_log(q: Any):
-    """Rotation vector of a unit quaternion, using the short representative (angle <= pi)."""
-    v = wp.vector(q[0], q[1], q[2])
-    w = q[3]
-    if w < type(w)(0.0):
-        v = -v
-        w = -w
-    length = wp.length(v)
-    factor = type(w)(2.0)
-    if length > type(w)(0.0):
-        factor = type(w)(2.0) * wp.atan2(length, w) / length
-    return factor * v
 
 
 @wp.func
@@ -207,7 +193,7 @@ def _drive_start(
     target_c = wp.transform_get_translation(body) + wp.quat_rotate(rotation, local_com[f])
     error_t[f] = tn[f] - target_c
     # Rotation from the target to the step start: Log(R_n R_t^T).
-    error_r[f] = _quat_log(quat_n[f] * wp.quat_inverse(rotation))
+    error_r[f] = log_rotation(quat_n[f] * wp.quat_inverse(rotation))
     parent = wp.transform_get_rotation(xp[f])
     target_v[f] = wp.quat_rotate(parent, type(tn[0])(rate[f, 0], rate[f, 1], rate[f, 2]))
     target_w[f] = wp.quat_rotate(parent, type(tn[0])(rate[f, 3], rate[f, 4], rate[f, 5]))
@@ -239,7 +225,7 @@ def _drive_terms(
     limited = int(0)
     zero = type(h)(0.0)
     dc = steps[f]
-    phi = _quat_log(rotation_steps[f])
+    phi = log_rotation(rotation_steps[f])
     e = -wp.dot(force[f], dc) + type(h)(0.5) * wp.trace(wp.skew(torque[f]) * _rotation_step(rotation_steps[f]))
     gt, gr = -force[f], -torque[f]
     at, ar = abs3(force[f]), abs3(torque[f])

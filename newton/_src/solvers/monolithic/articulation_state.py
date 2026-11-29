@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType, Model
-from . import state_checks
+from . import ball, state_checks
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
@@ -82,6 +82,8 @@ def _initial_joint_rates(
     s = starts[j]
     if types[j] == JointType.REVOLUTE:
         omega[j] = axes[s] * qd[s]
+    elif types[j] == JointType.BALL:
+        omega[j] = ball.triplet(qd, s)
     elif types[j] == JointType.PRISMATIC:
         v[j] = axes[s] * qd[s]
     elif types[j] == JointType.FREE:
@@ -274,8 +276,9 @@ class ArticulationState:
             ):
                 raise ValueError(f"Invalid articulation state array: {name}")
         size = len(fields)
-        if self._validation_status is None or self._validation_status.size != size + 3:
-            self._validation_status = wp.zeros(size + 3, dtype=int, device=self.device)
+        status_size = size + 3 + int(k.ball_count > 0)
+        if self._validation_status is None or self._validation_status.size != status_size:
+            self._validation_status = wp.zeros(status_size, dtype=int, device=self.device)
         status = self._validation_status
         checks = [
             (index, state_checks.scalar_view(array))
@@ -288,6 +291,10 @@ class ArticulationState:
             for index, values in checks:
                 if values.size:
                     wp.launch(state_checks.finite, values.size, [values, status, index], device=self.device)
+            if k.ball_count:
+                wp.launch(
+                    ball.check_unit, k.ball_count, [k.ball_indices, state.joint_q, status, size + 3], device=self.device
+                )
             if bound:
                 wp.launch(
                     state_checks.history_check,
@@ -327,6 +334,8 @@ class ArticulationState:
         ):
             if result[size + index]:
                 raise ValueError(message)
+        if k.ball_count and result[size + 3]:
+            raise ValueError("BALL coordinates require unit quaternions")
         k.evaluate_state(state)
         k.validate_inertia()
         return history
@@ -351,10 +360,9 @@ class ArticulationState:
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
         if (
             not np.isfinite(omega).all()
+            or np.any(dt * np.linalg.norm(velocity[k.ball_starts[:, None] + np.arange(3)], axis=1) >= 1)
             or np.any(dt * np.linalg.norm(omega, axis=1) >= 1)
-            or np.any(
-                dt * abs(local_qd.numpy()[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1
-            )
+            or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
         ):
             raise ValueError("Initial angular velocity requires dt * |omega| < 1")
         wp.launch(
