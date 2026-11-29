@@ -908,7 +908,7 @@ class SolverMonolithic(SolverBase):
             length, speed, tension = np.empty((3, 0), dtype=self._numpy_dtype)
         result = {"bounds": bounds, "normal": normal, "length": length, "radial_speed": speed, "tension": tension}
         for array in result.values():
-            array.flags.writeable = False
+            array.setflags(write=False)
         return {
             **result,
             "sources": sources,
