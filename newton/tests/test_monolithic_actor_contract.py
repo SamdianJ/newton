@@ -49,6 +49,7 @@ def test_link_inertia_reference(test, device):
             wp.array([mass], dtype=wp.float64, device=device),
             matrix(second),
             vector(force),
+            vector(np.zeros(3)),
             wp.float64(dt),
             energy,
             gt,

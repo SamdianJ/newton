@@ -23,6 +23,7 @@ def freeze_step_forces(
     target_q: wp.array[float],
     target_qd: wp.array[float],
     force: wp.array[Any],
+    torque: wp.array[Any],
     joint_force: wp.array[Any],
     status: wp.array[int],
 ):
@@ -44,7 +45,10 @@ def freeze_step_forces(
     if i < bodies.shape[0]:
         body = bodies[i]
         f = body_f[body]
-        if not wp.isfinite(f) or f[3] != 0.0 or f[4] != 0.0 or f[5] != 0.0:
+        if f[3] != 0.0 or f[4] != 0.0 or f[5] != 0.0:
+            wp.atomic_max(status, 4, 1)
+        torque[i] = type(force[0])(type(mass[0])(f[3]), type(mass[0])(f[4]), type(mass[0])(f[5]))
+        if not wp.isfinite(f):
             wp.atomic_max(status, 3, 1)
         g = gravity[worlds[body]]
         external = type(force[0])(type(mass[0])(f[0]), type(mass[0])(f[1]), type(mass[0])(f[2]))

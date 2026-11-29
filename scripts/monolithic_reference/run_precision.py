@@ -55,6 +55,7 @@ def build(case, *, input_manifest=FROZEN, solver_factory=None):
 
         scene = FrankaGrasp(
             INPUTS / "franka/sdf-cache",
+            frozen_independent_fingers=True,
             precision=case["precision"],
             **({"solver_factory": solver_factory} if solver_factory is not None else {}),
         )
