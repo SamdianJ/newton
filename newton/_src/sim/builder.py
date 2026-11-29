@@ -156,6 +156,20 @@ not show up in builder-state comparisons or survive past either builder's lifeti
 """
 
 
+def _place_world_weld(
+    placement: wp.transform, body1: int, body2: int, anchor: wp.vec3, relpose: wp.transform
+) -> tuple[wp.vec3, wp.transform]:
+    """Place the world-side anchor and orientation of a body-form MuJoCo WELD."""
+    # relpose.p is the point on A, anchor is the point on B, and relpose.q maps B axes into A.
+    # Multiplication preserves the all-zero quaternion that requests the reference orientation.
+    if body1 == -1:
+        relpose = wp.transform(wp.transform_point(placement, relpose.p), placement.q * relpose.q)
+    elif body2 == -1:
+        anchor = wp.transform_point(placement, anchor)
+        relpose = wp.transform(relpose.p, relpose.q * wp.quat_inverse(placement.q))
+    return anchor, relpose
+
+
 def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
     """Build a collision-only mesh containing each exact vertex position once."""
     vertices = source.vertices
@@ -3374,9 +3388,31 @@ class ModelBuilder:
         self.joint_coord_count += world_count * counts["joint_coord"]
         self.joint_constraint_count += world_count * counts["joint_constraint"]
 
+        world_welds = []
+        if builder._equality_constraint_count and any(xform is not None for xform in xforms):
+            from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
+
+            fields = ("type", "body1", "body2", "anchor", "relpose")
+            rows = zip(*(builder._eq_list(f"equality_constraint_{field}") for field in fields), strict=True)
+            world_welds = [
+                (i, body1, body2, wp.vec3(anchor), wp.transform(*relpose))
+                for i, (kind, body1, body2, anchor, relpose) in enumerate(rows)
+                if kind == EqType.WELD and (body1 == -1 or body2 == -1)
+            ]
+
         for world_index, world in enumerate(worlds.tolist()):
             entity_offsets = {kind: int(starts(kind)[world_index]) for kind in counts}
+            first_equality = self._equality_constraint_count
             self._merge_builder_custom_attributes(builder, entity_offsets, world, label_prefixes[world_index])
+            placement = xforms[world_index]
+            if placement is not None:
+                for i, body1, body2, anchor, relpose in world_welds:
+                    point, target = _place_world_weld(placement, body1, body2, anchor, relpose)
+                    self._process_custom_attributes(
+                        first_equality + i,
+                        {"mujoco:equality_constraint_anchor": point, "mujoco:equality_constraint_relpose": target},
+                        expected_frequency="mujoco:equality_constraint",
+                    )
             self._merge_builder_actuators(
                 builder,
                 int(joint_dof_starts[world_index]),
@@ -6197,7 +6233,23 @@ class ModelBuilder:
             joints_to_keep: An optional sequence of joint labels or original joint indices to be excluded from
                 the collapse process.
         """
+        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
+        from ..solvers.mujoco.equality import MjcEqualityTargetKind  # noqa: PLC0415
+
         joints_to_keep = set(joints_to_keep or ())
+        # Projected equalities and extra edges to an already-owned child do not
+        # define its kinematic parent. Attach them after the tree has been collapsed.
+        tree_children = {c for c, a in zip(self.joint_child, self.joint_articulation, strict=True) if a >= 0}
+        projected_joints = {
+            target
+            for kind, target in zip(
+                self._eq_list("equality_constraint_target_kind"),
+                self._eq_list("equality_constraint_target"),
+                strict=True,
+            )
+            if kind == MjcEqualityTargetKind.JOINT
+        }
+        loop_edges = []
 
         body_data = {}
         body_children = {-1: []}
@@ -6228,7 +6280,6 @@ class ModelBuilder:
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
             child = self.joint_child[i]
-            body_children[parent].append(child)
 
             q_start = self.joint_q_start[i]
             qd_start = self.joint_qd_start[i]
@@ -6281,7 +6332,11 @@ class ModelBuilder:
                     }
                 )
 
-            joint_data.setdefault((parent, child), []).append(data)
+            if i in projected_joints or (self.joint_articulation[i] < 0 and child in tree_children):
+                loop_edges.append(data)
+            else:
+                body_children[parent].append(child)
+                joint_data.setdefault((parent, child), []).append(data)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
@@ -6289,6 +6344,8 @@ class ModelBuilder:
 
         # Find bodies referenced in equality constraints that shouldn't be merged into world
         bodies_in_constraints = set()
+        for edge in loop_edges:
+            bodies_in_constraints.update((edge["parent"], edge["child"]))
         for body1, body2 in zip(
             self._eq_list("equality_constraint_body1"),
             self._eq_list("equality_constraint_body2"),
@@ -6494,6 +6551,14 @@ class ModelBuilder:
                     # The child was reached earlier through a loop-closing path (e.g. an
                     # attachment anchor); this root's joint to it must not be dropped.
                     retain_loop_joints(joint_data[(body_id, child)], child, wp.transform(), body_id)
+
+        for edge in loop_edges:
+            for end in ("parent", "child"):
+                original = edge[end]
+                if original in body_merged_parent:
+                    edge[f"{end}_xform"] = body_merged_transform[original] * edge[f"{end}_xform"]
+                    edge[end] = body_merged_parent[original]
+            retained_joints.append(edge)
 
         # Reindex retained bodies in their original relative order: DFS discovery order
         # would reorder bodies whenever a loop-closing joint (e.g. an attachment anchor)
@@ -6789,9 +6854,6 @@ class ModelBuilder:
         self.joint_constraint_count = len(self.joint_cts)
 
         # Remap equality constraint body/joint indices and transform anchors for merged bodies.
-        # Import locally to avoid a cycle while the public simulation package initializes.
-        from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
-
         # Each ``*_values`` is the ``list`` backing the string-frequency CustomAttribute. These
         # lists are sparse: ``add_custom_values`` only populates the fields that were supplied,
         # so an omitted optional field can be ``None``, shorter than the row count, or absent
@@ -6801,6 +6863,8 @@ class ModelBuilder:
         body2_attr = self._eq_attr("equality_constraint_body2")
         type_attr = self._eq_attr("equality_constraint_type")
         anchor_attr = self._eq_attr("equality_constraint_anchor")
+        anchor2_attr = self._eq_attr("equality_constraint_anchor2")
+        has_anchor2 = self._eq_list("equality_constraint_has_anchor2")
         relpose_attr = self._eq_attr("equality_constraint_relpose")
         joint1_attr = self._eq_attr("equality_constraint_joint1")
         joint2_attr = self._eq_attr("equality_constraint_joint2")
@@ -6811,6 +6875,9 @@ class ModelBuilder:
         if anchor_attr.values is None:
             anchor_attr.values = []
         anchor_values = anchor_attr.values
+        if anchor2_attr.values is None:
+            anchor2_attr.values = []
+        anchor2_values = anchor2_attr.values
         if relpose_attr.values is None:
             relpose_attr.values = []
         relpose_values = relpose_attr.values
@@ -6825,6 +6892,12 @@ class ModelBuilder:
                 return default
             return default if values[idx] is None else values[idx]
 
+        def reframe_point(attr, values, idx, transform):
+            point = axis_to_vec3(_at(values, idx, attr.default))
+            if idx >= len(values):
+                values.extend([None] * (idx + 1 - len(values)))
+            values[idx] = wp.transform_point(transform, point)
+
         # Body/joint index remapping for body1/body2/joint1/joint2 is handled generically below
         # via the ``references`` field. Here we only apply the MuJoCo-specific fixups that depend
         # on the original indices: anchor/relpose frame transforms when a referenced body was
@@ -6837,30 +6910,28 @@ class ModelBuilder:
 
             constraint_type = _at(type_values, i, type_attr.default)
 
-            # Transform anchor/relpose from merged body's frame to parent body's frame
-            if body1_was_merged:
-                merge_xform = body_merged_transform[old_body1]
-                if constraint_type == EqType.CONNECT:
-                    anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
-                    while len(anchor_values) <= i:
-                        anchor_values.append(None)
-                    anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                if constraint_type == EqType.WELD:
-                    relpose = _at(relpose_values, i, relpose_attr.default)
-                    while len(relpose_values) <= i:
-                        relpose_values.append(None)
-                    relpose_values[i] = merge_xform * relpose
-
-            if body2_was_merged and constraint_type == EqType.WELD:
-                merge_xform = body_merged_transform[old_body2]
-                anchor = axis_to_vec3(_at(anchor_values, i, anchor_attr.default))
+            if constraint_type == EqType.CONNECT:
+                if body1_was_merged:
+                    reframe_point(anchor_attr, anchor_values, i, body_merged_transform[old_body1])
+                if body2_was_merged and has_anchor2[i]:
+                    reframe_point(anchor2_attr, anchor2_values, i, body_merged_transform[old_body2])
+            elif constraint_type == EqType.WELD and (body1_was_merged or body2_was_merged):
+                # anchor and relpose.p are points in B and A respectively.
+                # relpose.q maps vectors from B to A. A zero quaternion asks
+                # the compiler to derive the target from the reference poses.
+                if body2_was_merged:
+                    reframe_point(anchor_attr, anchor_values, i, body_merged_transform[old_body2])
                 relpose = _at(relpose_values, i, relpose_attr.default)
-                while len(anchor_values) <= i:
-                    anchor_values.append(None)
-                while len(relpose_values) <= i:
-                    relpose_values.append(None)
-                anchor_values[i] = wp.transform_point(merge_xform, anchor)
-                relpose_values[i] = relpose * wp.transform_inverse(merge_xform)
+                if wp.dot(relpose.q, relpose.q) != 0.0:
+                    if body1_was_merged:
+                        relpose = body_merged_transform[old_body1] * relpose
+                    if body2_was_merged:
+                        relpose = wp.transform(
+                            relpose.p, relpose.q * wp.quat_inverse(body_merged_transform[old_body2].q)
+                        )
+                    if i >= len(relpose_values):
+                        relpose_values.extend([None] * (i + 1 - len(relpose_values)))
+                    relpose_values[i] = relpose
 
             old_joint1 = _at(joint1_values, i, joint1_attr.default)
             old_joint2 = _at(joint2_values, i, joint2_attr.default)
