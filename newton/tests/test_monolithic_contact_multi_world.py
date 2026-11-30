@@ -5,11 +5,14 @@
 
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic.actors import ActorTable, articulation_view
+import newton
+from newton._src.solvers.monolithic import contact_batch
+from newton._src.solvers.monolithic.actors import ActorTable, articulation_support, articulation_view
 from newton._src.solvers.monolithic.articulation import _TreeKinematics
 from newton._src.solvers.monolithic.contact_pipeline import _SpatialContactObjective
 from newton._src.solvers.monolithic.contact_pool import _ContactPool, _ContactRows
@@ -393,6 +396,89 @@ def test_candidate_shares(test, device):
         _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=3, device=device, face_world=[0])
 
 
+def test_pairs_of_different_trees_share_no_column(test, device):
+    """Only a same-tree pair may share support columns between its ends; any other pair that does is refused."""
+    if device.is_cuda:
+        test.skipTest("Host construction check; covered on CPU")
+    # A floating tree and a free ball in each of two worlds: tree-rigid, tree-ground and rigid-ground pairs.
+    model, table, _, _, contact = _objective("floating", [0, 1], device)
+    contact.initialize_pool(3 * contact.count, use_cuda_graph=False)
+    support = contact._batch.support
+    offsets, columns = support.offsets.numpy(), support.columns.numpy()
+    bodies, rows = model.shape_body.numpy(), table.world_rows
+    kinds = contact.actor_samples.pair_kinds
+    test.assertIn("A-R", kinds.values())
+    checked = 0
+    for (first, second), kind in kinds.items():
+        ends = [columns[offsets[bodies[s]] : offsets[bodies[s] + 1]] if bodies[s] >= 0 else [] for s in (first, second)]
+        if kind == "A-self" or not len(ends[0]) or not len(ends[1]):
+            continue
+        # Both ends are of one world and their first columns differ: no common prefix.
+        test.assertEqual({int(c) // rows for end in ends for c in end}, {int(ends[0][0]) // rows})
+        test.assertNotEqual(int(ends[0][0]), int(ends[1][0]))
+        checked += int(ends[0][0]) // rows == 1
+    test.assertGreater(checked, 0)
+    # A support table in which the tree's bodies begin with the first row of the rigid ball of their world.
+    rigid_rows = {
+        table.actor_world[i]: actor.dof_start for i, actor in enumerate(table.actors) if actor.kind == "rigid"
+    }
+    body_world = model.body_world.numpy()
+
+    def shared(model, arms):
+        support = articulation_support(model, arms)
+        return {
+            body: (local, ((rigid_rows[int(body_world[body])], 0), *entries))
+            for body, (local, entries) in support.items()
+        }
+
+    _, _, _, _, broken = _objective("floating", [0, 1], device)
+    with patch.object(contact_batch, "articulation_support", shared):
+        with test.assertRaisesRegex(
+            ValueError, r"Contact pair of shapes \d+ and \d+ \(A-R\) on bodies \d+ and \d+ shares its first 1 support"
+        ):
+            broken.initialize_pool(3 * broken.count, use_cuda_graph=False)
+    # Two trees in each world whose balls overlap: bodies of different trees share no column either.
+    template = newton.ModelBuilder(gravity=mws.GRAVITY)
+    for x in (-0.05, 0.05):
+        link = template.add_link(mass=0.01, inertia=wp.diag(wp.vec3(1.0e-6, 1.0e-6, 1.0e-6)))
+        anchor = wp.transform((x, 0.0, 0.2), wp.quat_identity())
+        template.add_articulation(
+            [template.add_joint_prismatic(-1, link, axis=(0, 0, 1), parent_xform=anchor, **mws.JOINT)]
+        )
+        template.add_shape_sphere(body=link, radius=0.06, cfg=template.ShapeConfig(density=0.0))
+
+    def two_trees():
+        builder = newton.ModelBuilder(gravity=mws.GRAVITY)
+        builder.replicate(template, 2)
+        return builder.finalize(device=device)
+
+    _, table, _, _, contact = _objective("trees", [0, 1], device, model=two_trees())
+    test.assertEqual(sorted(contact.actor_samples.pair_kinds.values()), ["A-A", "A-A"])
+    contact.initialize_pool(3 * contact.count, use_cuda_graph=False)
+    first_rows = {}
+    for place, actor in enumerate(table.actors):
+        first_rows.setdefault(table.actor_world[place], actor.dof_start)
+
+    def joined(model, arms):
+        # Every tree's support begins with the first row of the first tree of its world.
+        support = articulation_support(model, arms)
+        world_of = model.body_world.numpy()
+        return {
+            body: (
+                local,
+                entries
+                if entries[0][0] == first_rows[int(world_of[body])]
+                else ((first_rows[int(world_of[body])], 0), *entries),
+            )
+            for body, (local, entries) in support.items()
+        }
+
+    _, _, _, _, broken = _objective("trees", [0, 1], device, model=two_trees())
+    with patch.object(contact_batch, "articulation_support", joined):
+        with test.assertRaisesRegex(ValueError, r"\(A-A\) on bodies \d+ and \d+ shares its first 1 support column"):
+            broken.initialize_pool(3 * broken.count, use_cuda_graph=False)
+
+
 def test_candidates_by_world(test, device):
     """Worlds standing in the same place: each world's samples and candidates are those it has alone."""
     for worlds in WORLD_SETS:
@@ -770,6 +856,7 @@ for function in (
     test_rigid_shapes_by_world,
     test_geometry_failures_stay_in_their_world,
     test_candidate_shares,
+    test_pairs_of_different_trees_share_no_column,
     test_rows_fail_by_world,
     test_pool_worlds_as_alone,
     test_stream_shares,

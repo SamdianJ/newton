@@ -618,6 +618,12 @@ class _ContactBatch:
             setattr(self.all_samples, name, wp.array(values, dtype=scalar, device=self.device))
         bodies = contact.bodies.numpy()
         demands = []
+        # Columns two ends share on a common root path, per pair of shapes on different bodies. Only a
+        # same-tree (self) pair has any; they are dropped there, as the sampling and the projection kernel drop
+        # them. The kernel compares the supports of every pair of different bodies, so any other pair must
+        # share none: it would lose columns the sampling counted.
+        pair_kinds = {} if a is None else a.pair_kinds
+        shared_columns = {}
         for source, target, face in zip(arrays["sources"], arrays["targets"], arrays["faces"], strict=True):
             k = len(body_support.get(int(bodies[target]), ()))
             if source == -3:
@@ -629,10 +635,18 @@ class _ContactBatch:
             else:
                 ends = [body_support.get(int(bodies[s]), ()) for s in (source, target)]
                 k += len(ends[0])
-                # Same-tree (self) pairs drop the columns shared on their common root path; like the
-                # projection kernel, only between two different bodies.
-                if bodies[source] != bodies[target]:
-                    k -= 2 * _shared_prefix(ends[0], ends[1])
+                pair = (int(source), int(target))
+                if pair not in shared_columns:
+                    shared = _shared_prefix(ends[0], ends[1]) if bodies[source] != bodies[target] else 0
+                    kind = pair_kinds.get(tuple(sorted(pair)))
+                    if shared and kind != "A-self":
+                        raise ValueError(
+                            f"Contact pair of shapes {pair[0]} and {pair[1]} ({kind}) on bodies "
+                            f"{int(bodies[source])} and {int(bodies[target])} shares its first {shared} support "
+                            "column(s); only the two ends of a same-tree pair may share columns"
+                        )
+                    shared_columns[pair] = shared
+                k -= 2 * shared_columns[pair]
             demands.append(k)
         worlds = contact.world_count
         if capacity is None:
