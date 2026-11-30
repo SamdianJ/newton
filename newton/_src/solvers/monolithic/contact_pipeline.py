@@ -44,8 +44,9 @@ def _reserve_pool_triplets(records: Any, flags: wp.array[int], triplets: Any, ba
         code = 4
     if code != 0:
         _set_worlds(triplets.status, code)
-    # A world whose contact failed has no tangent: its assembly fails as it does alone, before any refusal.
-    # Whatever the pool holds on its rows is zero.
+    # A world whose contact failed has no tangent: its assembly fails as it does alone, whether or not the
+    # append is refused for the entry count or for room (a stale token, above, is every world's). Whatever
+    # the pool holds on its rows is zero.
     for world in range(triplets.status.shape[0]):
         if records.flags[world] != 0 or flags[world] != 0:
             triplets.status[world] = 7
@@ -213,6 +214,12 @@ class _PooledContactObjective(ContactObjective):
             raise ValueError("Contact assembly requires the matching linear layout")
         if triplets.values.dtype != self.pool.records.triplet_values.dtype:
             raise ValueError("Contact assembly requires a linear workspace in the contact precision")
+        if triplets.status.shape[0] != self.flags.shape[0]:
+            # The reservation reads the contact flags by the worlds of the assembly status.
+            raise ValueError(
+                f"Contact assembly requires one assembly status per world: the triplets keep "
+                f"{triplets.status.shape[0]}, contact has {self.flags.shape[0]} worlds"
+            )
         # Exactly one reservation and append per assembly invocation. Capture
         # warmup/replay may only derive from the complete immutable pool.
         wp.launch(

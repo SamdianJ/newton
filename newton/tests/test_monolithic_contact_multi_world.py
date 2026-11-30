@@ -3,6 +3,7 @@
 
 """Contact of Models of several worlds: each world's samples and candidates are those it has alone."""
 
+import itertools
 import unittest
 import warnings
 from types import SimpleNamespace
@@ -533,7 +534,14 @@ def test_contact_tangent_by_world(test, device):
         ):
             """Append the pool's tangent to triplets whose worlds start with ``status``; return them."""
             triplets = _create_triplets(
-                ASSEMBLY_STRUCTS[dtype].scalar, capacity, total, dtype, device, token, expected_token, worlds=count
+                ASSEMBLY_STRUCTS[dtype].scalar,
+                capacity,
+                total,
+                dtype,
+                device,
+                token,
+                expected_token,
+                worlds=len(status),
             )
             triplets.status.assign(np.array(status, dtype=np.int32))
             generation[0] += 1
@@ -615,6 +623,13 @@ def test_contact_tangent_by_world(test, device):
                 test.assertEqual(
                     triplets.status.numpy().tolist(), [7 if world == place else 4 for world in range(count)]
                 )
+            # A stale assembly is refused for every world, the one whose contact failed included, with
+            # room or without.
+            for capacity in (entries + 8, 1):
+                triplets = append([0] * count, capacity=capacity, expected_token=2)
+                with test.subTest(**label, check="one world's contact failed, stale assembly", place=place):
+                    test.assertEqual(int(triplets.count.numpy()[0]), 0)
+                    test.assertEqual(triplets.status.numpy().tolist(), [2] * count)
             # A world that failed elsewhere and whose contact failed too reports the contact, as alone.
             triplets = append([3] * count)
             with test.subTest(**label, check="one world's contact failed, all failed elsewhere", place=place):
@@ -638,6 +653,34 @@ def test_contact_tangent_by_world(test, device):
                     test.assertEqual(
                         triplets.status.numpy().tolist(), [7 if world == place else 0 for world in range(count)]
                     )
+        # One world alone, in every combination of a stale assembly, a failed contact, an entry count that
+        # is not one of the storage, no room and a status that is not a success already.
+        single = _Contact(worlds[:1], device, dtype)
+        alone = single.evaluate()
+        size = int(alone.pool.records.triplet_count.numpy()[0])
+        test.assertGreater(size, 1)
+        storage = alone.pool.records.triplet_values.shape[0]
+        for stale, failed, miscount, full, before in itertools.product((False, True), repeat=5):
+            flags = alone.pool.records.flags
+            flags.fill_(int(failed))
+            alone.pool.records.triplet_count.fill_(storage + 1 if miscount else size)
+            triplets = append(
+                [3 if before else 0],
+                capacity=size - 1 if full else size + 8,
+                contact=alone,
+                total=single.layout.scalar_dof_count,
+                expected_token=2 if stale else 1,
+            )
+            flags.zero_()
+            alone.pool.records.triplet_count.fill_(size)
+            expected = 2 if stale else 7 if failed else 1 if miscount else 4 if full else 3 if before else 0
+            case = {"stale": stale, "failed": failed, "miscount": miscount, "full": full, "before": before}
+            with test.subTest(**label, check="one world", **case):
+                test.assertEqual(triplets.status.numpy().tolist(), [expected])
+                test.assertEqual(int(triplets.count.numpy()[0]), 0 if expected else size)
+        # The assembly keeps one status per world of the contact.
+        with test.subTest(**label, check="status count"), test.assertRaisesRegex(ValueError, "one assembly status"):
+            append([0])
         # Every world's contact failed: the append is refused for all.
         contact.evaluate(
             wp.array(np.full_like(good, np.inf), dtype=contact.vector, device=device),
