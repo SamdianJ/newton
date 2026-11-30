@@ -611,10 +611,11 @@ JUDGEMENT_FILES = ("verdict.json", "criteria.json")
 
 
 def _set_aside(run_dir):
-    """Move an earlier judgement to ``<name>.previous[.N].json``, N above every generation already kept.
+    """Move an earlier judgement to ``<name>.previous[.N].json``, N above every generation still kept.
 
-    No generation is overwritten, N grows with time even after a kept file is deleted, and one generation's
-    verdict and criteria share N even when a refusal wrote no criteria.
+    No generation is overwritten, a new generation numbers above every kept one (deleting the newest kept
+    generation by hand frees its N again), and one generation's verdict and criteria share N even when a
+    refusal wrote no criteria.
     """
     present = [name for name in JUDGEMENT_FILES if (run_dir / name).exists()]
     if not present:
@@ -626,8 +627,10 @@ def _set_aside(run_dir):
             middle = path.name[len(stem) + len(".previous") : -len(".json")]
             if middle == "":
                 kept.append(1)
-            elif middle.startswith(".") and middle[1:].isdigit():
+            elif re.fullmatch(r"\.[0-9]+", middle):
                 kept.append(int(middle[1:]))
+            else:
+                raise ValueError(f"Unrecognized kept judgement {path}: expected {stem}.previous[.N].json")
     generation = max(kept) + 1
     suffix = ".previous.json" if generation == 1 else f".previous.{generation}.json"
     for name in present:

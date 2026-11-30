@@ -4,10 +4,12 @@
 """Cable friction through the production contact pool, with an independent planar oracle."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.monolithic import iteration
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cable_contact import L, R, cable_contact_solver, hairpin, strands
 
@@ -391,15 +393,20 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
                     steps.assign(dx)
                     contact.evaluate(steps, dt, build_tangent)
                     c = contact.pool.candidates
+                    count = int(c.count.numpy()[0])
+                    # Candidate slots fill in device order: compare the weights by pair, not by slot.
+                    keys = contact.pairs.numpy()[:count, :3]
+                    order = np.lexsort(keys.T[::-1])
                     results[name].append(
                         (
                             contact.energy.numpy().copy(),
                             contact.pool.residual.result.numpy().copy(),
-                            c.weights.numpy()[: int(c.count.numpy()[0])].copy(),
+                            keys[order],
+                            c.weights.numpy()[:count][order],
                         )
                     )
         self.assertEqual(graph._cable_contact.graphs.captures["cable_contact_response"], 1)
-        majorized = results["eager"][2][2][:, 1:]
+        majorized = results["eager"][2][3][:, 1:]
         self.assertTrue(np.any(majorized[:, 0] > 0) and np.allclose(majorized[:, 0], majorized[:, 1], rtol=1e-12))
         for g, e in zip(results["graph"], results["eager"], strict=True):
             for a, b in zip(g, e, strict=True):
@@ -850,6 +857,78 @@ class TestMonolithicCableFrictionSlidingOnset(unittest.TestCase):
 
     def test_sliding_strand_is_captured_within_the_iteration_budget(self):
         self.captured("cpu")
+
+    def final_validation(self, precision):
+        """One onset step whose trials after the first accepted one are all rejected; weights per accepted evaluation."""
+        points, chains = strands()
+        solver, state = cable_contact_solver(
+            points,
+            chains,
+            config={"self": False, "inter": True, "friction_coefficient": 0.35},
+            ground=-0.0019,
+            gravity=(0.0, 0.0, -9.81),
+            precision=precision,
+            publish_policy="last_accepted",
+        )
+        velocity = state.particle_qd.numpy()
+        velocity[list(chains[1]), 0] = SPEED
+        state.particle_qd.assign(velocity)
+        solver.reset_state(state, dt=1e-3)
+        contact, problem = solver._cable_contact, solver._problem
+        snapshots, accepts = [], []
+        evaluate_accepted, accept_iterate, acceptance = (
+            problem.evaluate_accepted,
+            contact.accept_iterate,
+            iteration.acceptance,
+        )
+
+        def weights():
+            count = int(contact.pool.candidates.count.numpy()[0])
+            keys = contact.pairs.numpy()[:count, :3]
+            order = np.lexsort(keys.T[::-1])
+            loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1)[order] > 0
+            return contact.pool.candidates.weights.numpy()[:count, 1:][order][loaded]
+
+        def recorded(dt):
+            result = evaluate_accepted(dt)
+            snapshots.append(weights())
+            return result
+
+        def counted():
+            accepts.append(1)
+            accept_iterate()
+
+        def first_only(*args, **kwargs):
+            passes, *rest = acceptance(*args, **kwargs)
+            return (passes and not accepts, *rest)
+
+        with (
+            patch.object(problem, "evaluate_accepted", side_effect=recorded),
+            patch.object(contact, "accept_iterate", side_effect=counted),
+            patch.object(iteration, "acceptance", side_effect=first_only),
+        ):
+            solver.step(state, state, solver.create_control(), dt=1e-3)
+        return solver.last_stats, accepts, snapshots
+
+    def test_final_validation_reproduces_the_loop_tangent(self):
+        """After every later trial is rejected, the published stop re-validates its iterate with the loop's tangent.
+
+        The first accepted Newton step crosses the stick zone, so that iterate majorizes its reversed patches.
+        Rejecting every trial after it ends the step in REGULARIZATION_EXHAUSTED, published under
+        ``last_accepted``; the final validation re-evaluates the same iterate and must assemble the same weights.
+        Accepting the trial is what moves the friction's iterate history (Problem.accept reaches cable contact).
+        """
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            with self.subTest(precision=precision.value):
+                stats, accepts, snapshots = self.final_validation(precision)
+                self.assertEqual(stats.status, SolverMonolithic.Status.REGULARIZATION_EXHAUSTED, stats.failure_reason)
+                self.assertFalse(stats.rolled_back)
+                self.assertEqual(len(accepts), 1)
+                # The predictor, the accepted iterate, then the final validation of that iterate.
+                self.assertEqual(len(snapshots), 3)
+                loop, final = snapshots[1], snapshots[2]
+                self.assertTrue(np.any((loop[:, 0] > 0) & np.isclose(loop[:, 0], loop[:, 1], rtol=1e-12)))
+                np.testing.assert_array_equal(final, loop)
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
     def test_sliding_strand_is_captured_within_the_iteration_budget_cuda(self):

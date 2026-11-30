@@ -74,6 +74,7 @@ class _MonolithicProblem:
             for name in (
                 "begin_step",
                 "candidate",
+                "accept",
                 "difference",
                 "evaluate",
                 "magnitude",

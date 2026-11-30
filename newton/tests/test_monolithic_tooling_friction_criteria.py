@@ -849,7 +849,15 @@ class TestCommandLine(unittest.TestCase):
         (run_dir / "criteria.previous.json").unlink()
         self.run_main(run_dir, manifest=run.manifest)
         self.assertEqual((run_dir / "verdict.previous.4.json").read_bytes(), written[3][0])
+        self.assertEqual((run_dir / "criteria.previous.4.json").read_bytes(), written[3][1])
         self.assertFalse((run_dir / "verdict.previous.json").exists())
+
+    def test_unrecognized_kept_judgement_is_named(self):
+        run, run_dir = self.e2_run("odd")
+        self.run_main(run_dir, manifest=run.manifest)
+        (run_dir / "verdict.previous.old.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "verdict.previous.old.json"):
+            self.run_main(run_dir, manifest=run.manifest)
 
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")

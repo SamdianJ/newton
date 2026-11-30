@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic.problem import _MonolithicProblem
+from newton._src.solvers.monolithic.producers import _Producer
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_contact_multitree import contact_trees, trees_solver
@@ -152,6 +153,14 @@ def test_required_contributions(test, device):
                 _MonolithicProblem(run)
         finally:
             owner.difference = difference
+    with test.subTest(phase="inherited from the base"):
+        accept = _Producer.accept
+        del _Producer.accept
+        try:
+            with test.assertRaisesRegex(ValueError, "Missing nonlinear phase accept"):
+                _MonolithicProblem(run)
+        finally:
+            _Producer.accept = accept
     _, run = scene(cloth=False, cables=0, mechanical=True, device=device)
     producer = run._producers[0]
     with test.subTest(binding="partial"), patch.object(producer, "energies", producer.energies[:1]):

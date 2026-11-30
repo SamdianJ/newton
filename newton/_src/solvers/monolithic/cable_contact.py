@@ -626,7 +626,8 @@ class _CableContact:
             self.previous_steps.zero_()
 
     def accept_iterate(self):
-        """A line-search trial became the next iterate: the current iterate becomes the previous one."""
+        """A candidate became the next iterate (an accepted line-search trial, or the S-003 restart point): the
+        current iterate becomes the previous one."""
         if self.mu:
             wp.copy(self.previous_steps, self.iterate_steps)
 
