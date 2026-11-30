@@ -66,6 +66,10 @@ TIME_TOL = 1e-9
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
+class RecipeError(ValueError):
+    """A recipe whose groups contradict themselves (an expectation against its mu, a plate that cannot hold)."""
+
+
 def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -348,7 +352,9 @@ def evaluate_e2(arrays, recipe, method, case):
         mu, x = group["mu"], downhill[:, column].astype(np.float64)
         expect = "stick" if mu > np.tan(theta) else "slide"
         if group["expect"] != expect:
-            raise ValueError(f"E2 group {group['name']}: mu {mu} at {recipe['incline']['angle_deg']} deg must {expect}")
+            raise RecipeError(
+                f"E2 group {group['name']}: mu {mu} at {recipe['incline']['angle_deg']} deg must {expect}"
+            )
         out = {"expect": expect, "penetration_m": float(max(0.0, -np.min(clearance[:, column])))}
         if expect == "stick":
             creep_speed = _creep_speed(v_s, np.tan(theta) / mu)
@@ -365,7 +371,7 @@ def evaluate_e2(arrays, recipe, method, case):
             load = plate["mass_kg"] * g * np.sin(theta) + on_plate
             ratio = load / (plate["mu"] * (plate["mass_kg"] + box) * g * np.cos(theta))
             if ratio >= 1.0:
-                raise ValueError(f"E2 group {group['name']}: the plate cannot hold (load ratio {ratio:.3f} >= 1)")
+                raise RecipeError(f"E2 group {group['name']}: the plate cannot hold (load ratio {ratio:.3f} >= 1)")
             speed = _creep_speed(v_s, ratio)
             y = carrier[:, column].astype(np.float64)
             out["carrier_creep_m"] = float(np.max(np.abs(y[window] - y[window][0])))
@@ -583,7 +589,7 @@ def gate_verdict(metrics, gates, scene, case, *, control=None, configuration_iss
 
 
 def _refuse(run_dir, reasons):
-    verdict = {"verdict": "REFUSED", "reasons": reasons, "run": str(run_dir)}
+    verdict = {"verdict": "REFUSED", "reasons": reasons, "run_dir": str(run_dir)}
     (run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
     print(json.dumps(verdict, indent=2))
     return 3
@@ -646,13 +652,13 @@ def main(argv=None):
             if not issues and method is not None:
                 try:
                     control = evaluate(control_manifest, control_arrays, recipe, method)
-                except ValueError as error:
+                except RecipeError as error:
                     refusals.append(f"control: the recipe is inconsistent: {error}")
     if refusals:
         return _refuse(args.run_dir, refusals)
     try:
         metrics = evaluate(manifest, arrays, recipe, method)
-    except ValueError as error:
+    except RecipeError as error:
         return _refuse(args.run_dir, [f"the recipe is inconsistent: {error}"])
     (args.run_dir / "criteria.json").write_text(json.dumps(metrics, indent=2, default=float) + "\n")
     verdict = gate_verdict(

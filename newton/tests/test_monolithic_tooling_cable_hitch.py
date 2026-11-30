@@ -239,10 +239,15 @@ class TestRunnerRecord(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "run"
             argv = ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "lock", "--output", str(output)]
+            # A writable cache: Warp may initialize inside main when this test runs alone.
+            scrubbed = {
+                "WARP_CACHE_PATH": os.environ.get("WARP_CACHE_PATH", str(Path(tmp) / "cache")),
+                "CUDA_HOME": "/cuda",
+            }
             with (
                 mock.patch.object(cable_hitch, "rollout", return_value=(arrays, summary)),
                 mock.patch("builtins.print"),
-                mock.patch.dict(os.environ, {"WARP_CACHE_PATH": "/cache", "CUDA_HOME": "/cuda"}, clear=True),
+                mock.patch.dict(os.environ, scrubbed, clear=True),
             ):
                 code = cable_hitch.main([*argv, "--device", "cpu"])
             self.assertEqual(code, 0)
@@ -256,7 +261,7 @@ class TestRunnerRecord(unittest.TestCase):
             self.assertTrue(metrics["steps"]["window_complete"], metrics["steps"]["window_problem"])
             self.assertEqual(metrics["e1"]["passages"], [])
             # The record carries what the acceptance check reads; on CPU only the device settings are diagnostic.
-            self.assertEqual(manifest["environment_variables"], {"CUDA_HOME": "/cuda", "WARP_CACHE_PATH": "/cache"})
+            self.assertEqual(manifest["environment_variables"], dict(sorted(scrubbed.items())))
             frozen = {"status": "FROZEN"}
             with (
                 mock.patch.object(friction_criteria, "committed_fixture", lambda name, commit: ("x", frozen)),
@@ -268,8 +273,13 @@ class TestRunnerRecord(unittest.TestCase):
                     evaluator={"head": manifest["source_sha"], "git_status": ""},
                     method=method,
                 )
-            self.assertEqual(len(issues), 2, issues)
-            self.assertTrue(issues[0].startswith("use_cuda_graph") and issues[1].startswith("device"), issues)
+            # Only the CPU settings, and the Warp location when this interpreter's Warp is not in the tree's venv.
+            self.assertTrue(any(i.startswith("use_cuda_graph") for i in issues), issues)
+            self.assertTrue(any(i.startswith("device") for i in issues), issues)
+            allowed = ("use_cuda_graph", "device", "Warp was imported")
+            self.assertTrue(all(i.startswith(allowed) for i in issues), issues)
+            in_venv = Path(manifest["environment"]["warp_path"]).resolve().is_relative_to((ROOT / ".venv").resolve())
+            self.assertEqual(len(issues), 2 if in_venv else 3, issues)
 
     def test_a_failed_rollout_is_recorded_with_its_reason(self):
         summary = {"counts": {"CONVERGED": 0, "STOPPED_ACCEPTED": 0}, "stopped_steps": [], "rollbacks": []}

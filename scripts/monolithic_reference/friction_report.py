@@ -33,8 +33,10 @@ def run_section(run_dir):
     manifest = json.loads((run_dir / "manifest.json").read_text())
     verdict_path = run_dir / "verdict.json"
     verdict = json.loads(verdict_path.read_text()) if verdict_path.is_file() else None
-    stale = verdict is not None and verdict.get("verdict") != "REFUSED"
-    stale = stale and (verdict.get("run") or {}).get("manifest_sha256") != _sha256(run_dir / "manifest.json")
+    run = (verdict or {}).get("run")
+    bound = run.get("manifest_sha256") if isinstance(run, dict) else None
+    stale = verdict is not None and verdict.get("verdict") != "REFUSED" and bound is not None
+    stale = stale and bound != _sha256(run_dir / "manifest.json")
     scene, case = manifest.get("scene"), manifest.get("case")
     configuration = manifest.get("configuration") or {}
     lines = [f"## {scene} / {case}", ""]
@@ -75,6 +77,14 @@ def run_section(run_dir):
         lines += [
             f"**Verdict: {verdict['verdict']}** (gates: {verdict['gate_outcome']})",
             "",
+            *(
+                []
+                if bound
+                else [
+                    "The verdict does not bind a manifest hash (written by an older judge); check its run fields.",
+                    "",
+                ]
+            ),
             f"Judged by `friction_criteria.py` sha256 `{str(evaluator.get('criteria_sha256'))[:16]}` at "
             f"`{evaluator.get('head')}`, gates sha256 `{str(verdict.get('gates_sha256'))[:16]}`.",
             "",

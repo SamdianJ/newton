@@ -789,6 +789,23 @@ class TestCommandLine(unittest.TestCase):
         _, fresh = self.e2_run("unjudged")
         self.assertIn("no `verdict.json`", friction_report.report([fresh]))
 
+    def test_only_recipe_errors_are_reported_as_recipe_errors(self):
+        run, run_dir = self.e2_run("crash")
+        with mock.patch.object(fc, "evaluate", side_effect=ValueError("array of sample 0")):
+            with self.assertRaisesRegex(ValueError, "array of sample 0"):
+                self.run_main(run_dir, manifest=run.manifest)
+
+    def test_report_labels_a_verdict_without_a_manifest_hash(self):
+        run, run_dir = self.e2_run("old")
+        self.run_main(run_dir, manifest=run.manifest)
+        verdict = json.loads((run_dir / "verdict.json").read_text())
+        del verdict["run"]["manifest_sha256"]
+        (run_dir / "verdict.json").write_text(json.dumps(verdict))
+        readme = friction_report.report([run_dir])
+        self.assertIn("does not bind a manifest hash", readme)
+        self.assertIn("**Verdict: DIAGNOSTIC**", readme)
+        self.assertNotIn("stale verdict", readme)
+
     def test_a_control_from_another_commit_is_refused(self):
         lock = _Run(self.dir / "src", case="lock", planned_end_s=5.0)
         other = {"source_sha": "b" * 40, "source_sha_end": "b" * 40}
