@@ -338,21 +338,20 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
             self.assertLess(np.dot(a, b), 0.0)
 
     def test_lagged_patches_survive_a_mid_step_refresh(self):
-        """A refresh at a moved iterate keeps every common pair's lagged load and coordinate bit for bit."""
+        """A refresh at a moved iterate keeps every common pair's lagged load, coordinate and sliding velocity."""
         solver, state, ids = sliding_fixture(0.35)
+        velocity = np.zeros_like(state.particle_q.numpy())
+        velocity[list(ids), 0] = 0.05
+        state.particle_qd.assign(velocity)
         contact = solver._cable_contact
         contact.begin_step(state)
+        self.assertGreater(float(np.abs(contact.lag_slide_velocity.numpy()).max()), 0.0)
 
         def lagged():
             c = int(contact.pool.candidates.count.numpy()[0])
             keys = [tuple(p[:3]) for p in contact.pairs.numpy()[:c]]
-            return dict(
-                zip(
-                    keys,
-                    zip(contact.lag_load.numpy()[:c].tolist(), contact.lag_bary.numpy()[:c].tolist(), strict=True),
-                    strict=True,
-                )
-            )
+            frozen = (contact.lag_load, contact.lag_bary, contact.lag_slide_velocity)
+            return dict(zip(keys, zip(*(a.numpy()[:c].tolist() for a in frozen), strict=True), strict=True))
 
         before = lagged()
         moved = state.particle_q.numpy().copy()
@@ -363,7 +362,7 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         common = set(before) & set(after)
         self.assertGreater(len(common), 0)
         # Every loaded patch stays a candidate, so the friction remains one potential across refreshes.
-        loaded = {key for key, (load, _) in before.items() if any(load)}
+        loaded = {key for key, (load, _, _) in before.items() if any(load)}
         self.assertGreater(len(loaded), 0)
         self.assertLessEqual(loaded, set(after))
         for key in common:
@@ -417,61 +416,156 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
             with self.subTest(dt=dt), self.assertRaisesRegex(ValueError, "dt = "):
                 contact.evaluate(steps, dt)
 
-    def test_sliding_tangent_majorizes_for_patches_that_started_sliding(self):
-        """Sliding patches: cap/rho along and across the slip if the patch slid at the step start, else exact.
+    def test_tangent_majorizes_only_after_a_reversed_slip(self):
+        """Exact tangent until a patch's slip reverses against its step-start sliding velocity; then majorized.
 
-        For patches that started sliding, the assembled friction quadratic bounds the friction energy from above
-        along random finite directions (the majorizer property); patches that started at rest have no curvature
-        along the slip (the exact Hessian).
+        The upper strand starts sliding along +x at five times v_s. Slips along +x keep the exact Hessian (no
+        curvature along a slip beyond the falloff f = v_s dt). A slip along -x latches its samples: they use the
+        across curvature cap psi'(rho)/rho along the slip too, in stick and slide alike, until the next step
+        starts. A strand that starts at rest has no sliding direction and never latches.
         """
-        for start_speed, majorized in ((0.05, True), (0.0, False)):
-            solver, state, ids = sliding_fixture(0.35)
-            velocity = np.zeros_like(state.particle_q.numpy())
-            velocity[list(ids), 0] = start_speed
-            state.particle_qd.assign(velocity)
-            contact = solver._cable_contact
-            contact.begin_step(state)
-            steps = wp.zeros_like(state.particle_q)
-            base = np.zeros_like(state.particle_q.numpy())
-            base[list(ids), 0] = 4e-5  # slip 4 f with f = v_s dt = 1e-5 m
-            steps.assign(base)
-            contact.evaluate(steps, 0.001)
-            c = contact.pool.candidates
-            count = int(c.count.numpy()[0])
-            weights = c.weights.numpy()[:count, 1:]
+        f, dt = 1e-5, 0.001
+        solver, state, ids = sliding_fixture(0.35)
+        velocity = np.zeros_like(state.particle_q.numpy())
+        velocity[list(ids), 0] = 0.05
+        state.particle_qd.assign(velocity)
+        contact = solver._cable_contact
+        steps = wp.zeros_like(state.particle_q)
+
+        def tangent(slip):
+            dx = np.zeros_like(state.particle_q.numpy())
+            dx[list(ids), 0] = slip
+            steps.assign(dx)
+            contact.evaluate(steps, dt)
+            count = int(contact.pool.candidates.count.numpy()[0])
             loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1) > 0
             self.assertGreater(int(loaded.sum()), 0)
-            with self.subTest(start_speed=start_speed):
-                if majorized:
-                    np.testing.assert_allclose(weights[loaded, 0], weights[loaded, 1], rtol=1e-12)
-                    self.assertTrue((weights[loaded, 0] > 0).all())
-                else:
-                    np.testing.assert_array_equal(weights[loaded, 0], 0.0)
-            if not majorized:
-                continue
-            free = contact.rows.numpy()[:, None] >= 0
-            rng = np.random.default_rng(11)
+            weights = contact.pool.candidates.weights.numpy()[:count, 1:][loaded]
+            samples = contact.pairs.numpy()[:count, 0][loaded]
+            return weights, contact.friction_latch.numpy()[samples]
 
-            def friction(dx, steps=steps, base=base, contact=contact):
-                steps.assign(base + dx)
-                contact.evaluate(steps, 0.001)
-                return float(contact.energy.numpy()[1])
+        def assert_exact(weights, r):
+            # Exact Hessian: along 2 cap (1 - r) / f in stick, 0 in slide; across cap (2 - r) / f or cap / rho.
+            along = 2 * (1 - r) / (2 - r) if r < 1 else 0.0
+            np.testing.assert_allclose(weights[:, 0], along * weights[:, 1], rtol=1e-12, atol=0.0)
 
-            e0 = friction(np.zeros_like(base))
-            steps.assign(base)
+        def assert_majorized(weights):
+            self.assertTrue((weights[:, 1] > 0).all())
+            np.testing.assert_allclose(weights[:, 0], weights[:, 1], rtol=1e-12)
+
+        contact.begin_step(state)
+        for slip, r in ((4 * f, 4.0), (0.5 * f, 0.5)):
+            with self.subTest(case="aligned", r=r):
+                weights, latch = tangent(slip)
+                assert_exact(weights, r)
+                np.testing.assert_array_equal(latch, 0)
+        with self.subTest(case="reversed"):
+            weights, latch = tangent(-4 * f)
+            assert_majorized(weights)
+            np.testing.assert_array_equal(latch, 1)
+        for slip, r in ((4 * f, 4.0), (0.5 * f, 0.5)):
+            with self.subTest(case="latched", r=r):
+                weights, latch = tangent(slip)
+                assert_majorized(weights)
+                np.testing.assert_array_equal(latch, 1)
+                if r < 1:  # stick zone: the across weight cap (2 - r) / f along the slip as well
+                    np.testing.assert_allclose(weights[:, 0], weights[:, 1], rtol=1e-12)
+        with self.subTest(case="next step"):
+            contact.begin_step(state)
+            weights, latch = tangent(4 * f)
+            assert_exact(weights, 4.0)
+            np.testing.assert_array_equal(latch, 0)
+        with self.subTest(case="restart"):
+            tangent(-4 * f)
+            contact.reset_step_history()
+            weights, _ = tangent(4 * f)
+            assert_exact(weights, 4.0)
+        with self.subTest(case="started at rest"):
+            state.particle_qd.zero_()
+            contact.begin_step(state)
+            np.testing.assert_array_equal(contact.lag_slide_velocity.numpy(), 0.0)
+            weights, latch = tangent(-4 * f)
+            assert_exact(weights, 4.0)
+            np.testing.assert_array_equal(latch, 0)
+
+    def test_latched_tangent_bounds_the_friction_energy(self):
+        """After a reversal the assembled friction quadratic bounds the friction energy from above (majorizer)."""
+        solver, state, ids = sliding_fixture(0.35)
+        velocity = np.zeros_like(state.particle_q.numpy())
+        velocity[list(ids), 0] = 0.05
+        state.particle_qd.assign(velocity)
+        contact = solver._cable_contact
+        contact.begin_step(state)
+        steps = wp.zeros_like(state.particle_q)
+        base = np.zeros_like(state.particle_q.numpy())
+        base[list(ids), 0] = -4e-5  # slip 4 f against the starting velocity, f = v_s dt = 1e-5 m
+        steps.assign(base)
+        contact.evaluate(steps, 0.001)
+        c = contact.pool.candidates
+        count = int(c.count.numpy()[0])
+        loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1) > 0
+        np.testing.assert_array_equal(contact.friction_latch.numpy()[contact.pairs.numpy()[:count, 0][loaded]], 1)
+        free = contact.rows.numpy()[:, None] >= 0
+        rng = np.random.default_rng(11)
+
+        def friction(dx):
+            steps.assign(base + dx)
             contact.evaluate(steps, 0.001)
-            k, f, w, col = (a.numpy()[:count] for a in (c.support_counts, c.factors, c.weights, c.columns))
-            for trial in range(5):
-                d = rng.normal(scale=3e-5, size=base.shape) * free
-                rowdir = _rowdir(solver, contact, d)
-                quadratic = sum(
-                    np.dot(wi[1:], (fi[1:, :n] @ rowdir[ci[:n]]) ** 2)
-                    for n, fi, wi, ci in zip(k, f, w, col, strict=True)
-                )
-                h = 1e-9
-                slope = (friction(h * d) - friction(-h * d)) / (2 * h)
-                with self.subTest(trial=trial):
-                    self.assertLessEqual(friction(d), e0 + slope + 0.5 * quadratic + 1e-15)
+            return float(contact.energy.numpy()[1])
+
+        e0 = friction(np.zeros_like(base))
+        k, f, w, col = (a.numpy()[:count] for a in (c.support_counts, c.factors, c.weights, c.columns))
+        for trial in range(5):
+            d = rng.normal(scale=3e-5, size=base.shape) * free
+            rowdir = _rowdir(solver, contact, d)
+            quadratic = sum(
+                np.dot(wi[1:], (fi[1:, :n] @ rowdir[ci[:n]]) ** 2) for n, fi, wi, ci in zip(k, f, w, col, strict=True)
+            )
+            h = 1e-9
+            slope = (friction(h * d) - friction(-h * d)) / (2 * h)
+            with self.subTest(trial=trial):
+                self.assertLessEqual(friction(d), e0 + slope + 0.5 * quadratic + 1e-15)
+
+    def test_slide_velocity_is_the_tangential_relative_velocity(self):
+        """The step-start sliding direction: sample minus target velocity at the contact, normal part removed.
+
+        Both strands move with velocities linear along x, so the interpolated velocities are the fields at the
+        sample and at its closest target point (same x for these parallel strands). Below v_s it is zero.
+        """
+        points, chains = strands()
+        lower, upper = list(chains[0]), list(chains[1])
+        for scale, sliding in ((1.0, True), (0.1, False)):
+            solver, state = cable_contact_solver(
+                points, chains, config={"self": False, "inter": True, "friction_coefficient": 0.35}
+            )
+            x = state.particle_q.numpy().astype(np.float64)[:, 0]
+            velocity = np.zeros((len(points), 3))
+            velocity[lower] = np.column_stack([-0.02 + 1.0 * x[lower], 0 * x[lower], 0.01 + 0 * x[lower]])
+            velocity[upper] = np.column_stack([0.03 + 0.5 * x[upper], 0.01 + 0 * x[upper], -0.02 + 0 * x[upper]])
+            state.particle_qd.assign(scale * velocity)
+            contact = solver._cable_contact
+            contact.begin_step(state)
+            count = int(contact.pool.candidates.count.numpy()[0])
+            load = contact.lag_load.numpy()[:count]
+            loaded = np.linalg.norm(load, axis=1) > 0
+            self.assertGreater(int(loaded.sum()), 2)
+            # Inter-cable samples belong to the first (lower) cable; the normal points from the target to them.
+            normals = load[loaded] / np.linalg.norm(load[loaded], axis=1)[:, None]
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, -1.0], (len(normals), 1)), atol=1e-12)
+            samples = contact.pairs.numpy()[:count, 0][loaded]
+            edge = contact.tables.sample_edge.numpy()[samples]
+            a, b = contact.tables.seg_a.numpy()[edge], contact.tables.seg_b.numpy()[edge]
+            xi = contact.tables.sample_xi.numpy()[samples]
+            at = x[a] + xi * (x[b] - x[a])
+            expected = scale * np.column_stack([-0.05 + 0.5 * at, -0.01 + 0 * at, 0 * at])
+            slide = contact.lag_slide_velocity.numpy()[:count][loaded]
+            with self.subTest(sliding=sliding):
+                if sliding:
+                    self.assertTrue((np.linalg.norm(expected, axis=1) > 0.012).all())
+                    np.testing.assert_allclose(slide, expected, rtol=0.0, atol=1e-12)
+                else:
+                    self.assertTrue((np.linalg.norm(expected, axis=1) < 0.008).all())
+                    np.testing.assert_array_equal(slide, 0.0)
 
 
 def pulled_strand(precision, pull_ratio, *, device="cpu", steps=60, dt=1e-3, mu=0.35, v_s=0.01):
@@ -576,6 +670,80 @@ class TestMonolithicCableFrictionPull(unittest.TestCase):
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
     def test_slide_above_the_limit_fp32_completes_cuda(self):
         self.completes(SolverMonolithic.Precision.FP32, "cuda:0")
+
+
+def pressed_pull(precision, pull_ratio, *, device="cpu", steps=3, settle=20, dt=1e-3, mu=0.35, v_s=0.01, press=3.5):
+    """An upper cable pressed onto a fixed lower one by ``press`` newtons, settled, then pulled along x by
+    ``pull_ratio * mu * press``; returns the solver statistics of each pulled step.
+
+    The friction stiffness mu press dt / (v_s m) is about a hundred times the inertia, so just above the limit
+    every patch starts a step sliding and ends it barely sliding, close to the edge of the stick zone.
+    """
+    points, chains = strands(count=12, overlap=0.0)
+    lower, upper = list(chains[0]), list(chains[1])
+    solver, state = cable_contact_solver(
+        points,
+        chains,
+        fixed=lower,
+        config={"self": False, "inter": True, "friction_coefficient": mu, "friction_velocity_scale": v_s},
+        device=device,
+        precision=precision,
+        newton_max_iterations=10,  # the solver default; the helper otherwise raises it to 20
+    )
+    mass = solver.model.particle_mass.numpy().astype(np.float64)[upper]
+    force = np.zeros_like(state.particle_q.numpy())
+    force[upper, 2] = -press * mass / mass.sum()
+    control = solver.create_control()
+    for _ in range(settle):  # quasi-static: velocity zeroed after each step
+        state.particle_f.assign(force)
+        solver.step(state, state, control, dt=dt)
+        state.particle_qd.zero_()
+        solver.reset_state(state, dt=dt)
+    force[upper, 0] = pull_ratio * mu * press * mass / mass.sum()
+    stats = []
+    for _ in range(steps):
+        state.particle_f.assign(force)
+        solver.step(state, state, control, dt=dt)
+        stats.append(solver.last_stats)
+        if stats[-1].rolled_back:
+            break
+    return stats
+
+
+class TestMonolithicCableFrictionNearLimit(unittest.TestCase):
+    """Just above the friction limit, each step converges within the default Newton budget.
+
+    A majorizing tangent for every patch that started sliding needed 40 or more iterations at 1.05 and
+    1.2 mu N in FP64 (linear rate near the stick zone); the exact tangent takes 6 to 9.
+    """
+
+    def converges(self, device):
+        for ratio in (1.05, 1.2):
+            for step, stats in enumerate(pressed_pull(SolverMonolithic.Precision.FP64, ratio, device=device)):
+                with self.subTest(device=device, ratio=ratio, step=step):
+                    self.assertTrue(
+                        stats.converged, f"{stats.status.value} after {stats.nonlinear_iterations} iterations"
+                    )
+
+    def completes(self, device):
+        for ratio in (1.05, 1.2):
+            for step, stats in enumerate(pressed_pull(SolverMonolithic.Precision.FP32, ratio, device=device)):
+                with self.subTest(device=device, ratio=ratio, step=step):
+                    self.assertFalse(stats.rolled_back, f"{stats.status.value}: {stats.failure_reason}")
+
+    def test_pull_just_above_the_limit_converges(self):
+        self.converges("cpu")
+
+    def test_pull_just_above_the_limit_fp32_completes(self):
+        self.completes("cpu")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_pull_just_above_the_limit_converges_cuda(self):
+        self.converges("cuda:0")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_pull_just_above_the_limit_fp32_completes_cuda(self):
+        self.completes("cuda:0")
 
 
 SPEED = 0.05  # [m/s], initial sliding speed of the upper strand in the sliding-onset scene

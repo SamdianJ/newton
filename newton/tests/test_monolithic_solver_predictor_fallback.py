@@ -18,6 +18,7 @@ the ``guard`` policy rejects them (P9e-GND-01). A Newton solve started from the 
 to a state without such samples.
 """
 
+import itertools
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -714,11 +715,14 @@ def test_restart_paths_agree_with_joints_and_cable_contact(test, device):
 def test_restart_paths_agree_with_cable_friction(test, device):
     """With lagged cable friction on, the geometry and the domain restart publish the same step, bit for bit.
 
-    The friction patches (load, normal, material coordinate) are frozen from the step start and rebuilt at
-    every candidate refresh from it, so the restart point's refresh reproduces them exactly (P9f PR1).
+    The friction patches (load, normal, material coordinate, sliding velocity) are frozen from the step start
+    and rebuilt at every candidate refresh from it, so the restart point's refresh reproduces them exactly. The
+    restart also forgets the step's slip reversals: the domain path marks every sample reversed before it
+    rejects the prediction, and must still publish what the geometry path does (P9f PR1). The upper cable
+    starts creeping (slip below the falloff v_s dt) or sliding at five times v_s; the second step restarts.
     """
-    for precision in PRECISIONS:
-        with test.subTest(precision=precision):
+    for precision, speed in itertools.product(PRECISIONS, (0.005, 0.05)):
+        with test.subTest(precision=precision, speed=speed):
             published = {}
             for trigger in ("contact_geometry", "domain"):
                 points, chains = strands()
@@ -733,8 +737,7 @@ def test_restart_paths_agree_with_cable_friction(test, device):
                 )
                 control, dt = run.create_control(), 1e-3
                 velocity = state.particle_qd.numpy()
-                # The upper cable creeps along the lower one (slip below the falloff v_s * dt), so friction acts.
-                velocity[len(points) // 2 :, 0] = 0.005
+                velocity[len(points) // 2 :, 0] = speed
                 state.particle_qd.assign(velocity)
                 run.reset_state(state, dt=dt)
                 run.step(state, state, control, dt=dt)
@@ -756,9 +759,12 @@ def test_restart_paths_agree_with_cable_friction(test, device):
 
                 original, domain_calls = run._domain, []
 
-                def first_outside(candidate, original=original, domain_calls=domain_calls):
+                def first_outside(candidate, original=original, domain_calls=domain_calls, run=run):
                     domain_calls.append(candidate)
-                    return False if len(domain_calls) == 1 else original(candidate)
+                    if len(domain_calls) > 1:
+                        return original(candidate)
+                    run._cable_contact.friction_latch.fill_(1)  # as if every slip had reversed
+                    return False
 
                 with ExitStack() as stack:
                     if trigger == "contact_geometry":

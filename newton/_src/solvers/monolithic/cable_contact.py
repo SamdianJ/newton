@@ -34,7 +34,7 @@ from .cable_contact_geometry import (
     cable_segment_response,
     cable_vertex_response,
 )
-from .cable_friction import add_friction, freeze_patches
+from .cable_friction import add_friction, freeze_patches, merge_latch
 from .cloth_contact_point_cloud import _bucket, _cell, _finish_query
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
 from .contact_pool import _ContactPool, _ContactRows
@@ -512,7 +512,10 @@ class _CableContact:
         self.start_velocity = wp.zeros(
             self.model.particle_count if self.mu else 0, dtype=self.vector, device=self.device
         )
-        self.lag_sliding = wp.zeros(capacity if self.mu else 0, dtype=int, device=self.device)
+        self.lag_slide_velocity = wp.zeros(capacity if self.mu else 0, dtype=self.vector, device=self.device)
+        # Per sample: whether its slip reversed against the step-start sliding direction in this step.
+        self.friction_latch = wp.zeros(self.sample_count if self.mu else 0, dtype=int, device=self.device)
+        self.friction_latch_next = wp.zeros(self.sample_count if self.mu else 0, dtype=int, device=self.device)
         # The friction falloff v_s * dt changes with every step size: a device value, not a graph parameter.
         self._falloff = wp.zeros(1, dtype=self.dtype, device=self.device)
         self._falloff_value = None
@@ -615,7 +618,13 @@ class _CableContact:
         wp.copy(self.start, state.particle_q)
         if self.mu:
             wp.copy(self.start_velocity, state.particle_qd)
+        self.reset_step_history()
         self.refresh(state.particle_q)
+
+    def reset_step_history(self):
+        """Forget this step's slip reversals (step start and the restart from the step start)."""
+        if self.mu:
+            self.friction_latch.zero_()
 
     def refresh(self, x):
         metadata = (
@@ -629,7 +638,7 @@ class _CableContact:
             self.lag_load,
             self.lag_bary,
             self.start_velocity,
-            self.lag_sliding,
+            self.lag_slide_velocity,
             self.pool.candidates.count,
             self.pool.candidates.overflow,
         )
@@ -694,7 +703,7 @@ class _CableContact:
                     self.lag_bary,
                     self.start_velocity,
                     self.dtype(self.velocity_scale),
-                    self.lag_sliding,
+                    self.lag_slide_velocity,
                 ],
                 device=self.device,
             )
@@ -707,7 +716,9 @@ class _CableContact:
             steps,
             self.lag_load,
             self.lag_bary,
-            self.lag_sliding,
+            self.lag_slide_velocity,
+            self.friction_latch,
+            self.friction_latch_next,
             self.rows,
             self.pairs,
             self.flags,
@@ -767,6 +778,7 @@ class _CableContact:
                 device=self.device,
             )
             if self.mu:
+                self.friction_latch_next.zero_()
                 wp.launch(
                     add_friction,
                     span,
@@ -777,12 +789,20 @@ class _CableContact:
                         self.pairs,
                         self.lag_load,
                         self.lag_bary,
-                        self.lag_sliding,
+                        self.lag_slide_velocity,
+                        self.friction_latch,
+                        self.friction_latch_next,
                         self.dtype(self.mu),
                         self._falloff,
                         self.pool.candidates,
                         self.flags,
                     ],
+                    device=self.device,
+                )
+                wp.launch(
+                    merge_latch,
+                    self.sample_count,
+                    [self.friction_latch, self.friction_latch_next],
                     device=self.device,
                 )
         wp.launch(_summary_count, 1, [self.flags, self.pool.candidates.count, self._load_count], device=self.device)
