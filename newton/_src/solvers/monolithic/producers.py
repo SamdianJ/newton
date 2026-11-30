@@ -1136,7 +1136,7 @@ class _CableContactProducer(_Producer):
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
-        contact.evaluate(solver._displacement(state), dt)
+        contact.evaluate(solver._displacement(state), dt, build_tangent)
         overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
         if overflow or dropped:
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete cable contact evaluation")

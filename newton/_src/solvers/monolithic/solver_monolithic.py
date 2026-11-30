@@ -153,11 +153,10 @@ class SolverMonolithic(SolverBase):
     material points, tangent plane and net compressive load are frozen at the
     step start. The law reaches sliding friction at the velocity scale. Below
     it, smooth friction allows creep; it carries no cross-step stick history.
-    Its Newton tangent is exact until an iterate reverses a patch's slip
-    against its step-start sliding velocity; that sample then uses the
-    curvature of the friction energy's quadratic upper bound along the slip
-    for the rest of the step. Rolling and twist friction are outside this
-    centerline model.
+    Its Newton tangent is exact, except at a patch whose slip points against
+    its slip at the previous Newton iterate: there the curvature along the
+    slip is that of the friction energy's quadratic upper bound. Rolling and
+    twist friction are outside this centerline model.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -1092,8 +1091,6 @@ class SolverMonolithic(SolverBase):
             for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
                 wp.copy(target, source)
         self._delta.zero_()
-        if self._cable_contact is not None:
-            self._cable_contact.reset_step_history()
         self._problem.candidate(self._numpy_dtype(0), self._dt)
         self._problem.accept()
         self._metrics["predictor_fallbacks"] = 1

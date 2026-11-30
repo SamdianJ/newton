@@ -715,11 +715,12 @@ def test_restart_paths_agree_with_joints_and_cable_contact(test, device):
 def test_restart_paths_agree_with_cable_friction(test, device):
     """With lagged cable friction on, the geometry and the domain restart publish the same step, bit for bit.
 
-    The friction patches (load, normal, material coordinate, sliding velocity) are frozen from the step start
-    and rebuilt at every candidate refresh from it, so the restart point's refresh reproduces them exactly. The
-    restart also forgets the step's slip reversals: the domain path marks every sample reversed before it
-    rejects the prediction, and must still publish what the geometry path does (P9f PR1). The upper cable
-    starts creeping (slip below the falloff v_s dt) or sliding at five times v_s; the second step restarts.
+    The friction patches (load, normal, material coordinate) are frozen from the step start and rebuilt at
+    every candidate refresh from it, so the restart point's refresh reproduces them exactly. The geometry path
+    rejects the prediction after evaluating it (an iterate, recorded for the friction tangent's reversal test),
+    the domain path before; the restart point, itself an iterate, replaces that record, so both publish the
+    same step (P9f PR1). The upper cable starts creeping (slip below the falloff v_s dt) or sliding at
+    five times v_s; the second step restarts.
     """
     for precision, speed in itertools.product(PRECISIONS, (0.005, 0.05)):
         with test.subTest(precision=precision, speed=speed):
@@ -759,12 +760,9 @@ def test_restart_paths_agree_with_cable_friction(test, device):
 
                 original, domain_calls = run._domain, []
 
-                def first_outside(candidate, original=original, domain_calls=domain_calls, run=run):
+                def first_outside(candidate, original=original, domain_calls=domain_calls):
                     domain_calls.append(candidate)
-                    if len(domain_calls) > 1:
-                        return original(candidate)
-                    run._cable_contact.friction_latch.fill_(1)  # as if every slip had reversed
-                    return False
+                    return False if len(domain_calls) == 1 else original(candidate)
 
                 with ExitStack() as stack:
                     if trigger == "contact_geometry":

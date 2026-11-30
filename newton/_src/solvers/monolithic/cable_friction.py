@@ -36,19 +36,13 @@ def freeze_patches(
     flags: wp.array[int],
     normal_load: wp.array[Any],
     bary: wp.array[Any],
-    velocity: wp.array[Any],
-    velocity_scale: Any,
-    slide_velocity: wp.array[Any],
 ):
     """Assign one shear contact to each connected, loaded arc seen by a sample.
 
     Method A' sums segment loads and subtracts each shared vertex load. Walking
     outwards adds only nonnegative segment-minus-vertex increments. The closest
     feature owns the net load; disconnected arcs (including a second strand of
-    the same cable) retain separate contact frames. ``slide_velocity`` keeps the
-    patch's tangential relative velocity at the step start when it exceeds the
-    velocity scale (zero otherwise): the direction a reversed slip is measured
-    against.
+    the same cable) retain separate contact frames.
     """
     i = wp.tid()
     if i >= count[0] or i >= pairs.shape[0] or flags[0] != 0:
@@ -57,7 +51,6 @@ def freeze_patches(
     # Unloaded and non-segment pairs keep zero load and coordinate, so the arrays do not depend on slot history.
     normal_load[i] = normal_load.dtype(zero)
     bary[i] = zero
-    slide_velocity[i] = slide_velocity.dtype(zero)
     sample, seg, kind = pairs[i][0], pairs[i][1], pairs[i][2]
     if kind != 0:
         return
@@ -97,34 +90,18 @@ def freeze_patches(
             load += wp.max(zero, neighbor_load - vertex_load)
             current = neighbor
     bary[i] = t
-    n = delta / distance
-    normal_load[i] = n * (load * tables.sample_weight[sample])
-    c, d, xi = tables.seg_a[seg], tables.seg_b[seg], tables.sample_xi[sample]
-    relative = velocity[a] + xi * (velocity[b] - velocity[a]) - (velocity[c] + t * (velocity[d] - velocity[c]))
-    tangential = relative - wp.dot(relative, n) * n
-    if wp.length(tangential) > velocity_scale:
-        slide_velocity[i] = tangential
-
-
-@wp.kernel
-def merge_latch(latch: wp.array[int], latch_next: wp.array[int]):
-    """Fold this evaluation's reversals into the step's majorization latch."""
-    i = wp.tid()
-    if latch_next[i] != 0:
-        latch[i] = 1
+    normal_load[i] = (delta / distance) * (load * tables.sample_weight[sample])
 
 
 @wp.kernel
 def add_friction(
     tables: Any,
     steps: wp.array[Any],
+    previous: wp.array[Any],
     rows: wp.array[int],
     pairs: wp.array[wp.vec4i],
     normal_load: wp.array[Any],
     bary: wp.array[Any],
-    slide_velocity: wp.array[Any],
-    latch: wp.array[int],
-    latch_next: wp.array[int],
     mu: Any,
     falloff_value: wp.array[Any],
     candidates: Any,
@@ -145,6 +122,7 @@ def add_friction(
     a, b, c, d = tables.seg_a[e], tables.seg_b[e], tables.seg_a[target], tables.seg_b[target]
     xi, t = tables.sample_xi[sample], bary[i]
     slip = (steps[a] - steps[c]) + xi * (steps[b] - steps[a]) - t * (steps[d] - steps[c])
+    before = (previous[a] - previous[c]) + xi * (previous[b] - previous[a]) - t * (previous[d] - previous[c])
     across = wp.cross(n, slip)
     rho = wp.length(across)
     axis = type(n)(one, zero, zero)
@@ -154,13 +132,9 @@ def add_friction(
     if rho > zero:
         v = across / rho
     u = wp.cross(v, n)
-    # A slip against the patch's step-start sliding direction means a Newton step overshot the stick zone
-    # (P9f-FRIC-01): the sample then majorizes for the rest of the step. Reversals of this evaluation go to
-    # latch_next (merged after the launch), so a patch reads only earlier evaluations' latch and its own slip.
-    flipped = rho > zero and wp.dot(slide_velocity[i], u) < zero
-    if flipped:
-        latch_next[sample] = 1
-    majorize = flipped or latch[sample] != 0
+    # A tangential slip pointing against the patch's slip at the previous Newton iterate means the last step
+    # crossed the stick zone (P9f-FRIC-01); only such a patch majorizes its tangent (below).
+    reversed_slip = rho > zero and wp.dot(wp.cross(n, before), across) < zero
     # Same cubic regularization (energy) as rigid/cloth contact, with a fixed normal
     # plane, material coordinates and load throughout this step; the tangent may differ (below).
     cap = mu * load
@@ -175,11 +149,13 @@ def add_friction(
     else:
         transverse = cap / rho
     # The exact Hessian's curvature along the slip falls to zero at the edge of the stick zone and stays zero
-    # beyond it, so after an overshoot the exact step overshoots again. A majorizing sample uses the across
-    # curvature cap psi'(rho) / rho along the slip too: psi'(rho) / rho does not increase, so this quadratic
-    # bounds the friction energy from above. Every other patch keeps the exact tangent, which reaches a sliding
-    # answer in one step where the majorizer converges only linearly. Energy and residual are unchanged.
-    if majorize:
+    # beyond it, so a step from a sliding iterate whose answer sticks crosses the stick zone, and the next
+    # crosses back. A patch whose slip reversed uses the across curvature cap psi'(rho) / rho along the slip too:
+    # psi'(rho) / rho does not increase, so this quadratic bounds the friction energy from above and pulls the
+    # next iterate back towards the stick zone. Every other patch keeps the exact tangent, which reaches a
+    # sliding answer in one step where the majorizer converges only linearly. Energy, residual and forces do not
+    # depend on the choice; the convergence test's FP32 rounding allowance does (it reads the assembled rows).
+    if reversed_slip:
         radial = transverse
     gradient = slope * u
     candidates.energy[i, 1] = cap * psi

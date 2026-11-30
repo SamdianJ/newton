@@ -254,13 +254,12 @@ one patch. Its normal load is the sum of segment loads less the shared
 vertex contributions. The closest target feature represents the patch. Its
 material interpolation, normal and load are lagged at step start. The two
 tangential displacement components contribute to the objective, residual,
-contact reaction and implicit tangent. The tangent is the exact Hessian
-until a Newton iterate moves a patch against its sliding direction at the
-step start, which means the step overshot the narrow stick zone. For the rest
-of that step the patch's sample uses, along the slip, the curvature of the
-quadratic upper bound of the friction energy (the curvature across it), so
-Newton no longer overshoots. Patches that keep their direction or start from
-rest keep the exact tangent, which reaches a sliding answer quickly.
+contact reaction and implicit tangent. The tangent is the exact Hessian,
+which reaches a sliding answer quickly, except at a patch whose slip points
+against its slip at the previous Newton iterate: the last step crossed the
+narrow stick zone. That patch uses, along the slip, the curvature of the
+quadratic upper bound of the friction energy (the curvature across it), which
+pulls the next iterate back towards the stick zone instead of across it again.
 The maximum shear is the coefficient times the lagged load. A newly formed
 patch gains friction next step. Near zero slip the response is regularized,
 so there is no static friction: under a tangential load :math:`F_t` below
