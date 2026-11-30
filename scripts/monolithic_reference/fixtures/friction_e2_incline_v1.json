@@ -1,6 +1,7 @@
 {
   "version": 1,
-  "status": "PROPOSED",
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-11-30 (P9f PR0 decisions U2, U3, U7; values proposed at P9f PR0 before any E2E result of this stage).",
   "scene": "E2",
   "description": "Groups at rest on one incline; each group's contact pair has a friction coefficient on one side of tan(theta). Sticking groups may creep only at the regularized rate; sliding groups accelerate at g(sin theta - mu cos theta). Material mode sets every pair through the per-pair table; global mode uses global_mu for every pair (X2 bitwise scene). Angular friction is off in material mode (mu_torsional = mu_rolling = 0, P9f U16) so E2 measures translational friction only. Each case lists its groups in column order; trunk allows one tet per scene, so the sticking tet block is its own case. R-R groups report the box relative to its plate. stack_slide uses mu 0.33 so the box stays on its 0.4 m plate for the whole run.",
   "dt_s": 0.002,

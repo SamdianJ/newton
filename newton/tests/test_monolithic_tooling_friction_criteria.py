@@ -81,7 +81,7 @@ def _e2_arrays(case, scale=1.0, creep=1.0, carrier=1.0):
         "t": t,
         "downhill_m": downhill,
         "carrier_downhill_m": np.stack(plates, axis=1),
-        "clearance_m": np.full_like(downhill, -1e-4),
+        "clearance_m": np.full_like(downhill, -5e-5),
     }
 
 
@@ -412,16 +412,21 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("cable-to-cable friction", verdict["negative_control"]["proves"])
         verdict = fc.gate_verdict(_e1_metrics(min_released_turns=0.79), frozen, "E1", "lock", control=_e1_control())
         self.assertEqual(verdict["verdict"], "FAIL")
-        # A stopped fraction above the limit fails.
+        # A stopped fraction above the frozen limit (0.80) fails.
         stopped = _e1_metrics()
-        stopped["steps"]["stopped_fraction"] = 0.51
+        stopped["steps"]["stopped_fraction"] = 0.81
         self.assertEqual(fc.gate_verdict(stopped, frozen, "E1", "lock", control=_e1_control())["verdict"], "FAIL")
         # A missing hard gate value fails, never passes.
         missing = _e1_metrics()
         del missing["e1"]["rope_overlap_mm"]
         self.assertEqual(fc.gate_verdict(missing, frozen, "E1", "lock", control=_e1_control())["verdict"], "FAIL")
-        # PENDING limits are NOT_RUN in the proposed gates.
-        verdict = fc.gate_verdict(_e1_metrics(), _gates(), "E1", "lock", control=_e1_control())
+        # PENDING limits are NOT_RUN in proposed gates.
+        proposed = copy.deepcopy(_gates())
+        proposed["status"] = "PROPOSED"
+        next(c for c in proposed["scenes"]["E1"]["cases"]["lock"]["checks"] if c["metric"] == "steps.rollbacks")[
+            "limit"
+        ] = "PENDING"
+        verdict = fc.gate_verdict(_e1_metrics(), proposed, "E1", "lock", control=_e1_control())
         self.assertEqual(verdict["gate_outcome"], "NOT_RUN")
         # Any configuration issue makes the verdict DIAGNOSTIC; the gate outcome is kept.
         for metrics, outcome in ((_e1_metrics(), "PASS"), (_e1_metrics(passages=[3, 2]), "FAIL")):

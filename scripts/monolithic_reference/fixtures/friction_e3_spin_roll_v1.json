@@ -1,6 +1,7 @@
 {
   "version": 1,
-  "status": "PROPOSED",
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-11-30 (P9f PR0 decisions U2, U3, U7; values proposed at P9f PR0 before any E2E result of this stage).",
   "scene": "E3",
   "description": "Torsional and rolling friction on rigid bodies against a static plane or incline, compared with analytic rates (P9f U7: the sphere and the translational-mu = 0 disc gate torsion; the mu > 0 disc checks mu_t N + (2/3) mu R N). Negative controls set mu_torsional = mu_rolling = 0. The angular velocity scale omega_s comes from the method (P9f U5).",
   "dt_s": 0.002,

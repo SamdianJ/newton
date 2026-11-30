@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "status": "PROPOSED",
-  "approval": "PROPOSED at P9f PR0 (2026-11-30); not frozen. E1 keeps the fork harness settings (user decision U2, 2026-11-30): cable friction velocity scale 0.0005 m/s, Newton limit 16, external mass-proportional drag 4 1/s, a rolled-back step retried at half its size unless it was already at or below 1/16 of the recipe step (the fork's rule, h <= DT/16 stops). E3 angular_friction_velocity_scale waits for decision U5 (design recommendation 0.1 rad/s).",
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-11-30 (P9f PR0 decisions). E1 keeps the fork harness settings (U2): cable friction velocity scale 0.0005 m/s, Newton limit 16, external mass-proportional drag 4 1/s, a rolled-back step retried at half its size unless it was already at or below 1/16 of the recipe step (the fork's rule). E3 angular friction velocity scale 0.1 rad/s (U5, design recommendation).",
   "scenes": {
     "E1": {
       "cable_contact": {
@@ -45,7 +45,7 @@
     },
     "E3": {
       "friction_velocity_scale": 0.001,
-      "angular_friction_velocity_scale": null,
+      "angular_friction_velocity_scale": 0.1,
       "publish_policy": "last_accepted",
       "newton_max_iterations": null,
       "dt_policy": {
