@@ -844,6 +844,12 @@ class TestCommandLine(unittest.TestCase):
                 self.assertEqual((run_dir / f"verdict{suffix}").read_bytes(), verdict)
                 kept = run_dir / f"criteria{suffix}"
                 self.assertEqual(kept.read_bytes() if kept.exists() else None, criteria)
+        # A deleted earlier generation does not let a newer judgement number below an older one.
+        (run_dir / "verdict.previous.json").unlink()
+        (run_dir / "criteria.previous.json").unlink()
+        self.run_main(run_dir, manifest=run.manifest)
+        self.assertEqual((run_dir / "verdict.previous.4.json").read_bytes(), written[3][0])
+        self.assertFalse((run_dir / "verdict.previous.json").exists())
 
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")

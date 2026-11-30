@@ -611,24 +611,27 @@ JUDGEMENT_FILES = ("verdict.json", "criteria.json")
 
 
 def _set_aside(run_dir):
-    """Move an earlier judgement to ``<name>.previous[.N].json``, N the first generation free for every file.
+    """Move an earlier judgement to ``<name>.previous[.N].json``, N above every generation already kept.
 
-    No generation is overwritten, and one generation's verdict and criteria share N even when a refusal
-    wrote no criteria.
+    No generation is overwritten, N grows with time even after a kept file is deleted, and one generation's
+    verdict and criteria share N even when a refusal wrote no criteria.
     """
     present = [name for name in JUDGEMENT_FILES if (run_dir / name).exists()]
     if not present:
         return
-
-    def target(name, generation):
-        suffix = ".previous.json" if generation == 1 else f".previous.{generation}.json"
-        return run_dir / name.replace(".json", suffix)
-
-    generation = 1
-    while any(target(name, generation).exists() for name in JUDGEMENT_FILES):
-        generation += 1
+    kept = [0]
+    for name in JUDGEMENT_FILES:
+        stem = name.removesuffix(".json")
+        for path in run_dir.glob(f"{stem}.previous*.json"):
+            middle = path.name[len(stem) + len(".previous") : -len(".json")]
+            if middle == "":
+                kept.append(1)
+            elif middle.startswith(".") and middle[1:].isdigit():
+                kept.append(int(middle[1:]))
+    generation = max(kept) + 1
+    suffix = ".previous.json" if generation == 1 else f".previous.{generation}.json"
     for name in present:
-        (run_dir / name).replace(target(name, generation))
+        (run_dir / name).replace(run_dir / name.replace(".json", suffix))
 
 
 def main(argv=None):
