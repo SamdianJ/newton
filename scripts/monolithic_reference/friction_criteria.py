@@ -607,6 +607,16 @@ def _identity(manifest, run_dir):
     }
 
 
+def _set_aside(path):
+    """Move an earlier judgement to the first free ``<name>.previous[.N].json``: no generation is overwritten."""
+    stem = path.name.removesuffix(".json")
+    target, generation = path.with_name(f"{stem}.previous.json"), 1
+    while target.exists():
+        generation += 1
+        target = path.with_name(f"{stem}.previous.{generation}.json")
+    path.replace(target)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run_dir", type=Path)
@@ -614,11 +624,11 @@ def main(argv=None):
     parser.add_argument("--control", type=Path, help="the negative-control run directory, when the case has one")
     args = parser.parse_args(argv)
     # An earlier judgement never stands beside this one, even if this one stops on an error; it is kept
-    # aside (``*.previous.json``), so re-judging an archived record does not destroy its original verdict.
+    # aside, so re-judging an archived record does not destroy its original verdict.
     for name in ("verdict.json", "criteria.json"):
         path = args.run_dir / name
         if path.exists():
-            path.replace(args.run_dir / name.replace(".json", ".previous.json"))
+            _set_aside(path)
     manifest, arrays = load_run(args.run_dir)
     gates = json.loads(args.gates.read_text())
     gates_sha256 = _sha256(args.gates)

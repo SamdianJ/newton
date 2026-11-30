@@ -806,6 +806,22 @@ class TestCommandLine(unittest.TestCase):
         self.assertFalse((run_dir / "criteria.json").exists())
         self.assertTrue((run_dir / "verdict.previous.json").is_file())
 
+    def test_every_earlier_judgement_is_kept(self):
+        """Re-judging twice keeps both earlier generations: the original verdict is never overwritten."""
+        run, run_dir = self.e2_run("rejudged")
+        verdicts = []
+        for _ in range(3):
+            self.run_main(run_dir, manifest=run.manifest)
+            verdicts.append((run_dir / "verdict.json").read_bytes())
+            # Mark each generation so a later move cannot pass for an earlier one.
+            marked = {**json.loads(verdicts[-1]), "generation": len(verdicts)}
+            verdicts[-1] = json.dumps(marked).encode()
+            (run_dir / "verdict.json").write_bytes(verdicts[-1])
+        self.assertEqual((run_dir / "verdict.previous.json").read_bytes(), verdicts[0])
+        self.assertEqual((run_dir / "verdict.previous.2.json").read_bytes(), verdicts[1])
+        self.assertEqual((run_dir / "verdict.json").read_bytes(), verdicts[2])
+        self.assertTrue((run_dir / "criteria.previous.2.json").is_file())
+
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")
         self.run_main(run_dir, manifest=run.manifest)
