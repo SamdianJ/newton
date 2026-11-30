@@ -607,14 +607,28 @@ def _identity(manifest, run_dir):
     }
 
 
-def _set_aside(path):
-    """Move an earlier judgement to the first free ``<name>.previous[.N].json``: no generation is overwritten."""
-    stem = path.name.removesuffix(".json")
-    target, generation = path.with_name(f"{stem}.previous.json"), 1
-    while target.exists():
+JUDGEMENT_FILES = ("verdict.json", "criteria.json")
+
+
+def _set_aside(run_dir):
+    """Move an earlier judgement to ``<name>.previous[.N].json``, N the first generation free for every file.
+
+    No generation is overwritten, and one generation's verdict and criteria share N even when a refusal
+    wrote no criteria.
+    """
+    present = [name for name in JUDGEMENT_FILES if (run_dir / name).exists()]
+    if not present:
+        return
+
+    def target(name, generation):
+        suffix = ".previous.json" if generation == 1 else f".previous.{generation}.json"
+        return run_dir / name.replace(".json", suffix)
+
+    generation = 1
+    while any(target(name, generation).exists() for name in JUDGEMENT_FILES):
         generation += 1
-        target = path.with_name(f"{stem}.previous.{generation}.json")
-    path.replace(target)
+    for name in present:
+        (run_dir / name).replace(target(name, generation))
 
 
 def main(argv=None):
@@ -625,10 +639,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     # An earlier judgement never stands beside this one, even if this one stops on an error; it is kept
     # aside, so re-judging an archived record does not destroy its original verdict.
-    for name in ("verdict.json", "criteria.json"):
-        path = args.run_dir / name
-        if path.exists():
-            _set_aside(path)
+    _set_aside(args.run_dir)
     manifest, arrays = load_run(args.run_dir)
     gates = json.loads(args.gates.read_text())
     gates_sha256 = _sha256(args.gates)

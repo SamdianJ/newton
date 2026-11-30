@@ -822,6 +822,29 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual((run_dir / "verdict.json").read_bytes(), verdicts[2])
         self.assertTrue((run_dir / "criteria.previous.2.json").is_file())
 
+    def test_kept_generations_pair_verdict_and_criteria(self):
+        """A refusal (verdict only) between two judgements: each kept verdict sits beside its own criteria."""
+        run, run_dir = self.e2_run("paired")
+        manifest_path = run_dir / "manifest.json"
+        clean = manifest_path.read_text()
+        dirty = json.dumps({**json.loads(clean), "git_status": " M x.py"})
+        written = []
+        for text in (clean, dirty, clean, clean):
+            manifest_path.write_text(text)
+            self.run_main(run_dir, manifest=run.manifest)
+            criteria = run_dir / "criteria.json"
+            written.append(
+                ((run_dir / "verdict.json").read_bytes(), criteria.read_bytes() if criteria.exists() else None)
+            )
+        self.assertEqual(json.loads(written[1][0])["verdict"], "REFUSED")
+        self.assertIsNone(written[1][1])
+        for generation, (verdict, criteria) in enumerate(written[:3], start=1):
+            suffix = ".previous.json" if generation == 1 else f".previous.{generation}.json"
+            with self.subTest(generation=generation):
+                self.assertEqual((run_dir / f"verdict{suffix}").read_bytes(), verdict)
+                kept = run_dir / f"criteria{suffix}"
+                self.assertEqual(kept.read_bytes() if kept.exists() else None, criteria)
+
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")
         self.run_main(run_dir, manifest=run.manifest)
