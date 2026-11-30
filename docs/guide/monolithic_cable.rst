@@ -256,6 +256,18 @@ Its material interpolation, normal and load are lagged at step start.
 The two tangential displacement components contribute to the objective,
 residual, contact reaction and implicit tangent. The maximum shear is the
 coefficient times the lagged load. A newly formed patch gains friction next
-step. Near zero slip the response is regularized; very slow creep is possible.
-The model applies translational centerline friction without rolling or spin
-torques or a persistent static-friction anchor.
+step. Near zero slip the response is regularized, so there is no static
+friction: under a tangential load :math:`F_t` below :math:`\mu N` a contact
+creeps at the steady speed
+
+.. math::
+
+   v = v_s \left(1 - \sqrt{1 - F_t / (\mu N)}\right),
+
+where :math:`v_s` is ``friction_velocity_scale``. At the default 0.01 m/s a
+load at half the friction limit creeps at about 2.9 mm/s; holding a load
+(a knot, a wrap) needs a smaller scale, for example 0.0005 m/s. Within a step
+the friction is a potential of the positions (its load, normal and material
+points are frozen at the step start), so the energy acceptance stays
+variational. The model applies translational centerline friction without
+rolling or spin torques or a persistent static-friction anchor.
