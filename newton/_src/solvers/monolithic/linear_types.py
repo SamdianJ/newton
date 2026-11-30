@@ -359,7 +359,7 @@ class MonolithicLinearLayout:
             or any(block != [first + k * stride, rows] for k, block in enumerate(blocks))
         ):
             raise ValueError(
-                "The tet rows of several worlds must be equal blocks at equal distances, the first at the tet "
+                "Tet rows in separate blocks must be equal blocks at equal distances, the first at the tet "
                 f"offset {self.x_scalar_offset}; found (start, rows) {[tuple(block) for block in blocks]} for "
                 f"{count} dynamic particles"
             )

@@ -9,8 +9,9 @@ the indices they hold are taken relative to the world's first element. Values
 (masses, inertias, materials, joint parameters, shape transforms and scales,
 initial coordinates) may differ between worlds, with one limit that the
 contact sample table checks when it is built: every world must have as many
-contact samples of each shape as world 0, so capsules, whose number of
-samples follows the ratio of half height to radius, keep their proportions.
+contact samples of each shape as world 0. A capsule's side is sampled in
+bands whose number follows the ratio of half height to radius, so the
+capsules of all worlds must have the same number of bands.
 Shapes that belong to no world are static geometry shared by every world.
 """
 

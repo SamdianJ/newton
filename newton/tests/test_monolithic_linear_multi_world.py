@@ -783,7 +783,7 @@ def test_workspace_tets_in_every_world(test, device):
         rigid_ranges=((0, 6),),
         world_segments=(0, 12, 15),
     )
-    with test.assertRaisesRegex(ValueError, "tet rows of several worlds must be equal blocks at equal distances"):
+    with test.assertRaisesRegex(ValueError, "Tet rows in separate blocks must be equal blocks at equal distances"):
         uneven.tet_row_step()
     # Equal blocks at unequal distances: the third world holds its tet rows after its rigid actor.
     ranges = (("tet", 0, 6), ("rigid", 6, 6), ("tet", 12, 6), ("rigid", 18, 6), ("rigid", 24, 6), ("tet", 30, 6))
@@ -792,7 +792,7 @@ def test_workspace_tets_in_every_world(test, device):
     )
     with test.assertRaisesRegex(ValueError, r"found \(start, rows\) \[\(0, 6\), \(12, 6\), \(30, 6\)\]"):
         shifted.tet_row_step()
-    with test.assertRaisesRegex(ValueError, "tet rows of several worlds must be equal blocks"):
+    with test.assertRaisesRegex(ValueError, "Tet rows in separate blocks must be equal blocks"):
         shifted.indices("tet")
     # One world whose tet rows are two equal blocks: the row list and the particle rows are one table.
     split = MonolithicLinearLayout(
@@ -800,6 +800,12 @@ def test_workspace_tets_in_every_world(test, device):
     )
     test.assertEqual(split.particle_rows().tolist(), [0, 3, 12, 15])
     test.assertEqual(split.indices("tet").tolist(), [*range(6), *range(12, 18)])
+    # Unequal blocks in one world have no such table and are refused, by the row list as by the row step.
+    ragged = MonolithicLinearLayout(
+        0, 3, actor_ranges=(("tet", 0, 6), ("rigid", 6, 6), ("tet", 12, 3)), rigid_ranges=((0, 6),)
+    )
+    with test.assertRaisesRegex(ValueError, r"separate blocks .* found \(start, rows\) \[\(0, 6\), \(12, 3\)\]"):
+        ragged.indices("tet")
 
 
 def _preconditioned(workspace, vector):
@@ -832,7 +838,10 @@ def test_tet_row_functions(test, device):
     for layout in layouts:
         count, n = layout.dynamic_particle_count, layout.scalar_dof_count
         start, step = layout.x_scalar_offset, wp.vec2i(*layout.tet_row_step())
-        expected = layout.indices("tet")
+        # The rows the actor ranges give the tets, which neither the row step nor the functions are made from.
+        ranges = sorted((start, rows) for kind, start, rows in layout.actor_ranges if kind == "tet")
+        expected = np.array([row for start, rows in ranges for row in range(start, start + rows)], dtype=np.int64)
+        test.assertEqual(layout.indices("tet").tolist(), expected.tolist())
         test.assertEqual(layout.particle_rows().tolist(), expected[::3].tolist())
         first = wp.zeros(count, dtype=int, device=device)
         rows = wp.zeros(3 * count, dtype=int, device=device)

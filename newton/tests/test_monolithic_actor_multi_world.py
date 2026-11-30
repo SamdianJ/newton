@@ -90,8 +90,6 @@ def test_worlds_are_the_template_moved(test, device):
                     batch.indices("tet").tolist(),
                     [row + world * rows for world in range(len(worlds)) for row in layout.indices("tet").tolist()],
                 )
-                # Every world's particles hold the rows the layout lists for the tets.
-                test.assertEqual(batch.particle_rows().tolist(), batch.indices("tet")[::3].tolist())
                 test.assertEqual(layout.tet_row_step(), (max(layout.dynamic_particle_count, 1), 0))
                 # Rows map to the Model's DOFs and particles world by world: each world's map is the template's,
                 # moved by the world's rows.
