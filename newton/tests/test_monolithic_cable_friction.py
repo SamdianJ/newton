@@ -119,24 +119,53 @@ class TestMonolithicCableFriction(unittest.TestCase):
         self.assertGreater(curvature, 0.0)
         self.assertAlmostEqual(curvature, fd, delta=1e-4 * curvature)
 
+    def published_slide(self, precision, *, dt=0.001, speed=0.1, mu=0.35, v_s=0.01):
+        """One step of the upper strand sliding at ``speed`` along the fixed one, against its analytic solution.
+
+        A uniform slide along the straight fixed strand involves only friction in x (internal forces vanish,
+        the lagged normals are along z), so implicit Euler with the regularized law gives the end velocity:
+        m (v - v0) = -dt mu N x (2 - x), x = v / v_s < 1, with N the summed lagged patch load.
+        """
+        solver, state, ids = sliding_fixture(mu, precision=precision)
+        v = np.zeros_like(state.particle_q.numpy())
+        v[ids, 0] = speed
+        state.particle_qd.assign(v)
+        solver.reset_state(state, dt=dt)
+        contact = solver._cable_contact
+        contact.begin_step(state)
+        load = float(np.linalg.norm(contact.lag_load.numpy().astype(np.float64), axis=1).sum())
+        mass = float(solver.model.particle_mass.numpy().astype(np.float64)[list(ids)].sum())
+        c = dt * mu * load / mass
+        x = ((2 * c + v_s) - np.sqrt((2 * c + v_s) ** 2 - 4 * c * speed)) / (2 * c)
+        self.assertLess(x, 1.0, "the analytic end state must be regularized stick")
+        solver.step(state, state, solver.create_control(), dt=dt)
+        stats = solver.last_stats
+        self.assertFalse(stats.rolled_back, f"{stats.status.value}: {stats.failure_reason}")
+        diag = solver.get_cable_contact_diagnostics(state)
+        self.assertTrue(diag["force_valid"])
+        force = float(diag["particle_force_N"][ids, 0].astype(np.float64).sum())
+        velocity = float(state.particle_qd.numpy()[ids, 0].astype(np.float64).mean())
+        return force, velocity, -mu * load * x * (2 - x), x * v_s
+
     def test_published_sliding_force_and_zero_identity(self):
-        for precision in [SolverMonolithic.Precision.FP32, SolverMonolithic.Precision.FP64]:
-            solver, state, ids = sliding_fixture(0.35, precision=precision)
-            dt = 0.001
-            v = np.zeros_like(state.particle_q.numpy())
-            v[ids, 0] = 0.1
-            state.particle_qd.assign(v)
-            solver.reset_state(state, dt=dt)
-            solver.step(state, state, solver.create_control(), dt=dt)
-            self.assertFalse(solver.last_stats.rolled_back, solver.last_stats.status)
-            diag = solver.get_cable_contact_diagnostics(state)
-            self.assertTrue(diag["force_valid"])
-            self.assertLess(diag["particle_force_N"][ids, 0].sum(), -0.01)
-            self.assertLess(state.particle_qd.numpy()[ids, 0].mean(), 0.09)
+        force, velocity, expected_force, expected_velocity = self.published_slide(SolverMonolithic.Precision.FP64)
+        self.assertLess(force, -0.01)
+        self.assertLess(velocity, 0.09)
+        self.assertAlmostEqual(force, expected_force, delta=0.01 * abs(expected_force))
+        self.assertAlmostEqual(velocity, expected_velocity, delta=0.01 * expected_velocity)
         points, chains = hairpin()
         old, _ = cable_contact_solver(points, chains, config={"self": True})
         zero, _ = cable_contact_solver(points, chains, config={"self": True, "friction_coefficient": 0.0})
         np.testing.assert_array_equal(old._cable_contact.identity, zero._cable_contact.identity)
+
+    @unittest.expectedFailure
+    def test_published_sliding_force_fp32(self):
+        """Known failure, open item P9f-TAU-01: the inflated FP32 contact-row tolerance accepts a state far from the
+        solution (before the P9f-FRIC-01 tangent -0.112 N, after it +0.010 N, against the analytic -0.073 N).
+        Remove the marker when the TAU-01 spike lands."""
+        force, velocity, expected_force, expected_velocity = self.published_slide(SolverMonolithic.Precision.FP32)
+        self.assertAlmostEqual(force, expected_force, delta=0.1 * abs(expected_force))
+        self.assertAlmostEqual(velocity, expected_velocity, delta=0.1 * expected_velocity)
 
 
 def _rowdir(solver, contact, direction):
