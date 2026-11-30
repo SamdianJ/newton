@@ -142,7 +142,12 @@ def add_friction(
         transverse = (cap / falloff) * (type(mu)(2.0) - r)
         psi = rho * r * (one - r / type(mu)(3.0))
     else:
+        # Sliding: the exact Hessian has no curvature along the slip, so a Newton step from a sliding point
+        # overshoots the stick zone (width falloff) and flips the slip each iteration (P9f-FRIC-01). Use the
+        # curvature cap / rho of the majorizing quadratic instead: psi'(rho) / rho does not increase, so this
+        # quadratic bounds the friction energy from above. Energy and residual are unchanged.
         transverse = cap / rho
+        radial = transverse
     gradient = slope * u
     candidates.energy[i, 1] = cap * psi
     candidates.energy_magnitude[i, 1] = cap * psi

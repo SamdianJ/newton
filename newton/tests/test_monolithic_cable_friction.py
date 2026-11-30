@@ -354,3 +354,135 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         """Within a step the lagged friction is a potential: the energy acceptance is variational."""
         solver, _, _ = sliding_fixture(0.35)
         self.assertTrue(solver._conservative_energy())
+
+
+def pulled_strand(precision, pull_ratio, *, device="cpu", steps=60, dt=1e-3, mu=0.35, v_s=0.01):
+    """An upper cable resting on a fixed lower one under gravity, pulled along x by ``pull_ratio * mu * N``.
+
+    Returns the upper cable's mean x speed over the second half of the run, the friction limit speed scale and
+    the analytic acceleration (F - mu N) / m when sliding.
+    """
+    # Start just touching: a 0.4 mm overlap pushes with ~40 N/m against a ~0.15 N/m weight and throws the cable off.
+    points, chains = strands(count=12, overlap=0.0)
+    lower, upper = list(chains[0]), list(chains[1])
+    solver, state = cable_contact_solver(
+        points,
+        chains,
+        fixed=lower,
+        gravity=(0.0, 0.0, -9.81),
+        config={"self": False, "inter": True, "friction_coefficient": mu, "friction_velocity_scale": v_s},
+        device=device,
+        precision=precision,
+    )
+    mass = solver.model.particle_mass.numpy().astype(np.float64)
+    weight = float(mass[upper].sum()) * 9.81
+    force = np.zeros_like(state.particle_q.numpy())
+    force[upper, 0] = pull_ratio * mu * weight * mass[upper] / mass[upper].sum()
+    control = solver.create_control()
+    # Settle quasi-statically onto the lower cable (velocity zeroed after each step), then pull from rest.
+    for _ in range(40):
+        solver.step(state, state, control, dt=dt)
+        if solver.last_stats.rolled_back:
+            return None, f"settle: {solver.last_stats.status.value}: {solver.last_stats.failure_reason}"
+        state.particle_qd.zero_()
+        solver.reset_state(state, dt=dt)
+    x = []
+    for _ in range(steps):
+        state.particle_f.assign(force)
+        solver.step(state, state, control, dt=dt)
+        stats = solver.last_stats
+        if stats.rolled_back:
+            return None, f"{stats.status.value}: {stats.failure_reason}"
+        x.append(state.particle_q.numpy()[upper, 0].astype(np.float64).mean())
+    x = np.asarray(x)
+    t = dt * np.arange(1, steps + 1)
+    half = slice(steps // 2, steps)
+    return {
+        "speed": float(np.polyfit(t[half], x[half], 1)[0]),
+        "x": x,
+        "t": t,
+        "weight": weight,
+        "mass": float(mass[upper].sum()),
+    }, None
+
+
+class TestMonolithicCableFrictionPull(unittest.TestCase):
+    """Small integration: a pulled cable creeps below the friction limit and slides above it."""
+
+    def test_creep_below_the_limit(self):
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            with self.subTest(precision=precision.value):
+                result, error = pulled_strand(precision, 0.5)
+                self.assertIsNone(error, error)
+                bound = 0.01 * (1 - np.sqrt(1 - 0.5))  # steady regularized creep speed at half the limit
+                self.assertGreater(result["speed"], 0.0)
+                self.assertLess(result["speed"], 1.2 * bound)
+
+    def assert_slides(self, precision):
+        result, error = pulled_strand(precision, 1.5, steps=80)
+        self.assertIsNone(error, error)
+        accel = 0.5 * 0.35 * result["weight"] / result["mass"]  # (F - mu N) / m with F = 1.5 mu N
+        half = slice(40, 80)
+        fitted = 2 * np.polyfit(result["t"][half], result["x"][half], 2)[0]
+        self.assertAlmostEqual(fitted, accel, delta=0.1 * accel)
+
+    def test_slide_above_the_limit_fp64(self):
+        self.assert_slides(SolverMonolithic.Precision.FP64)
+
+    @unittest.expectedFailure
+    def test_slide_above_the_limit_fp32(self):
+        """Known failure, open item P9f-TAU-01 (also on trunk 7d078e4a, with friction off): the FP32 row
+        tolerance of contact rows is inflated by the contact-raised coordinates, so these small pulls are
+        accepted at iteration 0 and the cable does not move. Remove the marker when the TAU-01 spike lands."""
+        self.assert_slides(SolverMonolithic.Precision.FP32)
+
+
+SPEED = 0.05  # [m/s], initial sliding speed of the upper strand in the sliding-onset scene
+
+
+def sliding_onset_step(precision, device):
+    """Two pressed strands on a ground plane; the upper one starts sliding at five times the friction falloff."""
+    points, chains = strands()
+    solver, state = cable_contact_solver(
+        points,
+        chains,
+        config={"self": False, "inter": True, "friction_coefficient": 0.35},
+        ground=-0.0019,
+        gravity=(0.0, 0.0, -9.81),
+        precision=precision,
+        device=device,
+        newton_max_iterations=10,  # the solver default; the helper otherwise raises it to 20
+    )
+    upper, lower = list(chains[1]), list(chains[0])
+    velocity = state.particle_qd.numpy()
+    velocity[upper, 0] = SPEED
+    state.particle_qd.assign(velocity)
+    solver.reset_state(state, dt=1e-3)
+    solver.step(state, state, solver.create_control(), dt=1e-3)
+    qd = state.particle_qd.numpy().astype(np.float64)
+    return solver.last_stats, float(qd[upper, 0].mean() - qd[lower, 0].mean())
+
+
+class TestMonolithicCableFrictionSlidingOnset(unittest.TestCase):
+    """P9f-FRIC-01: a sliding strand is captured within the default Newton budget.
+
+    The friction impulse mu N dt (~1.1e-3 N s) exceeds the relative momentum (~6e-5 N s) about twentyfold,
+    so the end-of-step state is regularized stick (relative slip speed below v_s). The predictor starts in
+    the sliding regime; a tangent with zero curvature along the slip there made Newton overshoot the stick
+    zone (width v_s dt = 1e-5 m) by ~100x and alternate sign (FP64: 16 iterations, FP32: rolled back).
+    """
+
+    def test_sliding_strand_is_captured_within_the_iteration_budget(self):
+        devices = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
+        for device in devices:
+            for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+                with self.subTest(device=device, precision=precision.value):
+                    stats, relative = sliding_onset_step(precision, device)
+                    self.assertFalse(stats.rolled_back, f"{stats.status.value}: {stats.failure_reason}")
+                    self.assertTrue(
+                        stats.converged,
+                        f"{stats.status.value} after {stats.nonlinear_iterations} iterations "
+                        f"({stats.line_search_iterations} trials, {stats.regularization_retries} retries)",
+                    )
+                    # The friction impulse stops the relative slip within the step.
+                    self.assertLess(abs(relative), 0.01, f"relative slip speed {relative:.4g} m/s")
