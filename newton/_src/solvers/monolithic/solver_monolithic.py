@@ -1080,8 +1080,9 @@ class SolverMonolithic(SolverBase):
         zero step from the step start: a candidate along a zero direction with alpha 0, accepted. Free
         coordinates return to x_n with zero increments (identity rotation increments) and zero rates;
         prescribed coordinates (fixed cable vertices and angles) stay on their control targets, as in every
-        trial and in the prediction, with the rates of that motion. A restarted step that stops without an
-        accepted trial is not published (``_can_publish``). At most once per step; the restart is counted and
+        trial and in the prediction, with the rates of that motion. Cable friction's iterate history starts
+        over, as at the step start. A restarted step that stops without an accepted trial is not published
+        (``_can_publish``). At most once per step; the restart is counted and
         its trigger and first failure are recorded.
         """
         if self._metrics["predictor_fallbacks"]:
@@ -1091,6 +1092,8 @@ class SolverMonolithic(SolverBase):
             for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
                 wp.copy(target, source)
         self._delta.zero_()
+        if self._cable_contact is not None:
+            self._cable_contact.reset_step_history()
         self._problem.candidate(self._numpy_dtype(0), self._dt)
         self._problem.accept()
         self._metrics["predictor_fallbacks"] = 1

@@ -380,14 +380,16 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         results = {}
         for name, solver, s in (("graph", graph, state), ("eager", eager, eager_state)):
             contact = solver._cable_contact
+            steps = wp.zeros_like(s.particle_q)  # one buffer: the graph is keyed on its address
             results[name] = []
             for dt in (0.001, 0.0005, 0.002):
                 for slip, build_tangent in ((3e-5, True), (0.0, False), (-3e-5, True)):
+                    if build_tangent:
+                        contact.accept_iterate()
                     dx = np.zeros_like(s.particle_q.numpy())
                     dx[list(ids), 0] = slip
-                    contact.evaluate(
-                        wp.array(dx, dtype=s.particle_q.dtype, device=s.particle_q.device), dt, build_tangent
-                    )
+                    steps.assign(dx)
+                    contact.evaluate(steps, dt, build_tangent)
                     c = contact.pool.candidates
                     results[name].append(
                         (
@@ -430,28 +432,34 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
     def test_tangent_majorizes_only_where_the_slip_reversed(self):
         """Exact tangent unless a patch's slip points against its slip at the previous Newton iterate.
 
-        Iterates are evaluations with a tangent; a line-search trial in between records the iterate it starts
-        from. Without curvature along a slip beyond the falloff f = v_s dt, the exact Hessian is zero along the
-        slip; a reversed patch uses the across weight along the slip too, in stick and slide alike. The history
-        is per particle, so a refresh that rebuilds the candidates keeps it; a new step forgets it.
+        An evaluation with a tangent is the current iterate; only an accepted trial moves it to the previous
+        one, so trials, rejected or not, change nothing and re-evaluating an iterate (the final validation)
+        reproduces its tangent. Beyond the falloff f = v_s dt the exact Hessian has no curvature along the slip;
+        a reversed patch uses the across weight along the slip too, in stick and slide alike. The history is per
+        particle, so a refresh that rebuilds the candidates keeps it; a new step starts it over.
         """
         f, dt = 1e-5, 0.001
         solver, state, ids = sliding_fixture(0.35)
         contact = solver._cable_contact
         steps = wp.zeros_like(state.particle_q)
 
-        def evaluate(slip, *, trial=False):
+        def evaluate(slip, *, build_tangent=True):
             dx = np.zeros_like(state.particle_q.numpy())
             dx[list(ids), 0] = slip
             steps.assign(dx)
-            contact.evaluate(steps, dt, build_tangent=not trial)
+            contact.evaluate(steps, dt, build_tangent)
             count = int(contact.pool.candidates.count.numpy()[0])
             loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1) > 0
             self.assertGreater(int(loaded.sum()), 0)
             return contact.pool.candidates.weights.numpy()[:count, 1:][loaded]
 
+        def rejected_trials():
+            evaluate(7 * f, build_tangent=False)
+            evaluate(-3 * f, build_tangent=False)
+
         def iterate(slip):
-            evaluate(0.0, trial=True)  # the line search that reached this iterate
+            rejected_trials()  # the line search that reached this iterate
+            contact.accept_iterate()
             return evaluate(slip)
 
         def assert_exact(weights, r):
@@ -469,19 +477,27 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         with self.subTest(case="reversed in slide"):
             assert_majorized(iterate(-4 * f))
         with self.subTest(case="same iterate again"):
-            assert_majorized(evaluate(-4 * f))  # the final validation re-evaluates the last iterate
+            assert_majorized(evaluate(-4 * f))
+        with self.subTest(case="same iterate after rejected trials"):
+            rejected_trials()
+            assert_majorized(evaluate(-4 * f))
         with self.subTest(case="kept direction into stick"):
             assert_exact(iterate(-0.5 * f), 0.5)
         with self.subTest(case="reversed in stick"):
             assert_majorized(iterate(0.5 * f))  # the across weight cap (2 - r) / f along the slip as well
         with self.subTest(case="across a refresh"):
+            count = int(contact.pool.candidates.count.numpy()[0])
+            order = contact.pairs.numpy()[:count, :3].tolist()
             moved = state.particle_q.numpy().copy()
-            moved[list(ids), 0] += 0.003  # a different candidate order
+            moved[list(ids), 0] += 0.003
             contact.refresh(wp.array(moved, dtype=state.particle_q.dtype, device=state.particle_q.device))
+            count = int(contact.pool.candidates.count.numpy()[0])
+            self.assertNotEqual(contact.pairs.numpy()[:count, :3].tolist(), order)
             assert_majorized(iterate(-0.5 * f))
         with self.subTest(case="next step"):
+            # The history holds +0.5 f (previous) and -0.5 f (iterate); a new step forgets both.
             contact.begin_step(state)
-            assert_exact(evaluate(4 * f), 4.0)
+            assert_exact(evaluate(-4 * f), 4.0)
 
     def test_reversal_is_measured_on_the_tangential_relative_slip(self):
         """The previous slip is sample minus target at the patch, with its normal part removed."""
@@ -495,26 +511,29 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         steps = wp.zeros_like(state.particle_q)
 
         def iterate(sample_dx, target_dx):
+            contact.accept_iterate()
             dx = np.zeros_like(state.particle_q.numpy())
-            steps.assign(dx)
-            contact.evaluate(steps, dt, build_tangent=False)
             dx[lower], dx[upper] = sample_dx, target_dx  # inter-cable samples belong to the first (lower) cable
             steps.assign(dx)
             contact.evaluate(steps, dt)
             count = int(contact.pool.candidates.count.numpy()[0])
             loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1) > 0
             self.assertGreater(int(loaded.sum()), 2)
-            weights = contact.pool.candidates.weights.numpy()[:count, 1:][loaded]
-            return np.allclose(weights[:, 0], weights[:, 1], rtol=1e-12) and (weights[:, 1] > 0).all()
+            return contact.pool.candidates.weights.numpy()[:count, 1:][loaded]
+
+        def exact_slide(weights):  # tangential slips beyond f: no curvature along the slip
+            np.testing.assert_array_equal(weights[:, 0], 0.0)
+            self.assertTrue((weights[:, 1] > 0).all())
 
         contact.begin_step(state)
-        self.assertFalse(iterate([2 * f, 0, 0], [0, 0, 0]))
+        exact_slide(iterate([2 * f, 0, 0], [0, 0, 0]))
         with self.subTest(case="target overtakes the sample"):
-            self.assertTrue(iterate([2 * f, 0, 0], [6 * f, 0, 0]))
+            weights = iterate([2 * f, 0, 0], [6 * f, 0, 0])
+            np.testing.assert_allclose(weights[:, 0], weights[:, 1], rtol=1e-12)
         contact.begin_step(state)
-        self.assertFalse(iterate([2 * f, 0, -50 * f], [0, 0, 0]))
+        exact_slide(iterate([2 * f, 0, -50 * f], [0, 0, 0]))
         with self.subTest(case="only the normal part reverses"):
-            self.assertFalse(iterate([3 * f, 0, 50 * f], [0, 0, 0]))
+            exact_slide(iterate([3 * f, 0, 50 * f], [0, 0, 0]))
 
     def test_majorized_tangent_bounds_the_friction_energy(self):
         """At a reversed patch the assembled friction quadratic bounds the friction energy from above."""
@@ -523,10 +542,11 @@ class TestMonolithicCableFrictionGaps(unittest.TestCase):
         contact.begin_step(state)
         steps = wp.zeros_like(state.particle_q)
         base = np.zeros_like(state.particle_q.numpy())
-        for slip, build_tangent in ((4e-5, True), (0.0, False), (-4e-5, True)):  # f = v_s dt = 1e-5 m
+        for slip in (4e-5, -4e-5):  # f = v_s dt = 1e-5 m; the second iterate reverses every patch
+            contact.accept_iterate()
             base[list(ids), 0] = slip
             steps.assign(base)
-            contact.evaluate(steps, 0.001, build_tangent=build_tangent)
+            contact.evaluate(steps, 0.001)
         c = contact.pool.candidates
         count = int(c.count.numpy()[0])
         # Copies: on the CPU numpy() is a view, and the energy probes below rewrite the weights.

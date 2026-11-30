@@ -40,6 +40,8 @@ class Producer(Protocol):
 
     def candidate(self, solver: Any, accepted: Any, trial: Any, direction: Any, alpha: float, dt: float) -> None: ...
 
+    def accept(self, solver: Any) -> None: ...
+
     def evaluate(self, solver: Any, state: Any, dt: float, residual: Any, *, build_tangent: bool) -> None: ...
 
     def magnitude(self, solver: Any, out: Any) -> None: ...
@@ -267,6 +269,9 @@ class _Producer:
 
     def scale(self, solver, diagonal, coordinate):
         """Write coordinate-policy unit scales for this producer's rows."""
+
+    def accept(self, solver):
+        """The trial became the accepted iterate (line search or restart); host side, outside every graph."""
 
     def graph_buffers(self, solver):
         """Every array ``magnitude`` and ``coordinates`` read beyond the problem's own; it joins the problem graph keys."""
@@ -1153,6 +1158,9 @@ class _CableContactProducer(_Producer):
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by the cable owners."""
+
+    def accept(self, solver):
+        self.contact.accept_iterate()
 
     def difference(self, solver, accepted, trial, out):
         """Own no independent rows."""

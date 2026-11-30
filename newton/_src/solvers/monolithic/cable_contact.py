@@ -508,8 +508,8 @@ class _CableContact:
         self.pairs = wp.zeros(capacity, dtype=wp.vec4i, device=self.device)
         self.lag_load = wp.zeros(capacity if self.mu else 0, dtype=self.vector, device=self.device)
         self.lag_bary = wp.zeros(capacity if self.mu else 0, dtype=self.dtype, device=self.device)
-        # Step displacements of the last two Newton iterates whose tangent was built (trials excluded): a patch
-        # whose slip reverses between them majorizes its friction tangent (see add_friction).
+        # Step displacements of the current Newton iterate (its last evaluation with a tangent) and of the iterate
+        # before it: a patch whose slip reverses between them majorizes its friction tangent (see add_friction).
         self.iterate_steps = wp.zeros(
             self.model.particle_count if self.mu else 0, dtype=self.vector, device=self.device
         )
@@ -616,10 +616,19 @@ class _CableContact:
 
     def begin_step(self, state):
         wp.copy(self.start, state.particle_q)
+        self.reset_step_history()
+        self.refresh(state.particle_q)
+
+    def reset_step_history(self):
+        """Start the iterate history over (step start, and the restart from the step start)."""
         if self.mu:
             self.iterate_steps.zero_()
             self.previous_steps.zero_()
-        self.refresh(state.particle_q)
+
+    def accept_iterate(self):
+        """A line-search trial became the next iterate: the current iterate becomes the previous one."""
+        if self.mu:
+            wp.copy(self.previous_steps, self.iterate_steps)
 
     def refresh(self, x):
         metadata = (
@@ -701,12 +710,11 @@ class _CableContact:
     def evaluate(self, steps, dt, build_tangent=True):
         """Write normal and optional lagged friction responses into the pool.
 
-        ``build_tangent`` marks a Newton iterate (the default) rather than a line-search trial: the friction
-        tangent compares each patch's slip with the previous iterate's, so a trial first records the iterate
-        it starts from. Re-evaluating an iterate without a trial in between reproduces its tangent.
+        ``build_tangent`` marks an evaluation of the current Newton iterate (the default) rather than of a
+        line-search trial; it records ``steps`` as that iterate. The friction tangent compares each patch's slip
+        with the previous iterate's, which only ``accept_iterate`` advances, so trials, rejected or not, leave
+        the history alone and re-evaluating an iterate reproduces its tangent.
         """
-        if self.mu and not build_tangent:
-            wp.copy(self.previous_steps, self.iterate_steps)
         buffers = (
             *self._table_buffers(),
             self.start,

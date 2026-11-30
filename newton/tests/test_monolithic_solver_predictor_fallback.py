@@ -717,20 +717,25 @@ def test_restart_paths_agree_with_cable_friction(test, device):
 
     The friction patches (load, normal, material coordinate) are frozen from the step start and rebuilt at
     every candidate refresh from it, so the restart point's refresh reproduces them exactly. The geometry path
-    rejects the prediction after evaluating it (an iterate, recorded for the friction tangent's reversal test),
-    the domain path before; the restart point, itself an iterate, replaces that record, so both publish the
-    same step (P9f PR1). The upper cable starts creeping (slip below the falloff v_s dt) or sliding at
-    five times v_s; the second step restarts.
+    evaluates the prediction (an iterate, recorded for the friction tangent's reversal test) before it rejects
+    it, the domain path does not; the restart starts that history over, so both publish the same step (P9f
+    PR1). The upper cable starts creeping (slip below the falloff v_s dt) or sliding at five times v_s; the
+    second step restarts. In the prescribed case the lower cable is fixed and its target moves 2 f along +x
+    while the upper one again slides at five times v_s: the prediction's slip (-3 f) points against the
+    restart point's (+2 f), so a history kept from the prediction would majorize the restart point.
     """
-    for precision, speed in itertools.product(PRECISIONS, (0.005, 0.05)):
-        with test.subTest(precision=precision, speed=speed):
+    cases = (("creep", 0.005), ("slide", 0.05), ("prescribed", 0.05))
+    for precision, (case, speed) in itertools.product(PRECISIONS, cases):
+        with test.subTest(precision=precision, case=case):
             published = {}
             for trigger in ("contact_geometry", "domain"):
                 points, chains = strands()
+                lower, upper = list(chains[0]), list(chains[1])
                 run, state = cable_contact_solver(
                     points,
                     chains,
                     config={"self": False, "inter": True, "friction_coefficient": 0.35},
+                    fixed=lower if case == "prescribed" else (),
                     ground=-0.0019,
                     gravity=(0.0, 0.0, -9.81),
                     device=device,
@@ -738,12 +743,21 @@ def test_restart_paths_agree_with_cable_friction(test, device):
                 )
                 control, dt = run.create_control(), 1e-3
                 velocity = state.particle_qd.numpy()
-                velocity[len(points) // 2 :, 0] = speed
+                velocity[upper, 0] = speed
                 state.particle_qd.assign(velocity)
                 run.reset_state(state, dt=dt)
                 run.step(state, state, control, dt=dt)
                 test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
                 test.assertGreater(float(np.abs(run._cable_contact.lag_load.numpy()).max()), 0.0)
+                if case == "prescribed":
+                    velocity = state.particle_qd.numpy()
+                    velocity[upper, 0] = speed
+                    state.particle_qd.assign(velocity)
+                    run.reset_state(state, dt=dt)
+                    cable = control._monolithic_cable
+                    target = cable.target_position.numpy().copy()
+                    target[lower, 0] += 2e-5  # 2 f with f = v_s dt = 1e-5 m
+                    cable.target_position.assign(target)
                 batch = run._contact._batch
                 evaluate, calls = batch.evaluate, []
 
