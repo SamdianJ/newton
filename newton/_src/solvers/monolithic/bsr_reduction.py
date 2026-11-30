@@ -11,9 +11,29 @@ import warp as wp
 from warp import sparse
 from warp.utils import radix_sort_pairs
 
-from .contact_pool import _CONTACT_WORKERS
+from .contact_pool import _CONTACT_WORKERS, _all_worlds_failed, _world_of
 from .linear_types import MonolithicLinearStatus
 from .segment_graph import _SegmentGraphCache
+
+
+@wp.func
+def _status_world(status: wp.array[int], world: int) -> int:
+    """Entry of a status array for ``world``: its own, or the only one of a status kept for all worlds."""
+    if status.shape[0] == 1:
+        return 0
+    return world
+
+
+@wp.func
+def _fail_world(status: wp.array[int], world: int, code: int):
+    wp.atomic_max(status, _status_world(status, world), code)
+
+
+@wp.func
+def _fail_worlds(status: wp.array[int], code: int):
+    """Fail every world: the failure belongs to no one world."""
+    for world in range(status.shape[0]):
+        wp.atomic_max(status, world, code)
 
 
 def _value_bits(dtype):
@@ -22,10 +42,22 @@ def _value_bits(dtype):
 
 
 @wp.kernel
-def _topology_rows(rows: wp.array[int], values: wp.array[Any], masked: wp.array[int]):
+def _topology_rows(
+    rows: wp.array[int],
+    columns: wp.array[int],
+    values: wp.array[Any],
+    size: int,
+    row_world: wp.array[int],
+    masked: wp.array[int],
+):
     i = wp.tid()
     # Preserve Warp's zero-input pruning without performing its value reduction.
-    masked[i] = wp.where(values[i] == values.dtype(0.0), -1, rows[i])
+    row = wp.where(values[i] == values.dtype(0.0), -1, rows[i])
+    if row >= 0 and row_world.shape[0] != 0 and columns[i] >= 0 and columns[i] < size:
+        # An entry that couples two worlds gets no coordinate: the matrix holds each world's block only.
+        if row_world[row] != row_world[columns[i]]:
+            row = -1
+    masked[i] = row
 
 
 @wp.kernel
@@ -91,6 +123,7 @@ def _write_bsr(
     offsets: wp.array[int],
     columns: wp.array[int],
     values: wp.array[Any],
+    row_world: wp.array[int],
     status: wp.array[int],
 ):
     row = wp.tid()
@@ -98,13 +131,14 @@ def _write_bsr(
         key = wp.uint64(row) * wp.uint64(size) + wp.uint64(columns[entry])
         first = _lower_bound(keys, key, count)
         if first >= count:
-            wp.atomic_max(status, 0, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
+            _fail_worlds(status, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
         elif keys[first] != key:
-            wp.atomic_max(status, 0, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
+            _fail_worlds(status, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
         else:
             values[entry] = work[first]
             if not wp.isfinite(work[first]):
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                # A sum that is not finite fails the world of its row.
+                _fail_world(status, _world_of(row_world, row), int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
 
 
 class _ScalarBsrReduction:
@@ -120,13 +154,25 @@ class _ScalarBsrReduction:
         self.indices = wp.empty(2 * capacity, dtype=int, device=device)
         self.starts = wp.empty(capacity, dtype=int, device=device)
         self.work = wp.empty(capacity, dtype=dtype, device=device)
+        # The table of one world: no row needs a lookup.
+        self._one_world = wp.empty(0, dtype=int, device=device)
         self.graphs = _SegmentGraphCache(device, enabled=use_cuda_graph)
 
-    def build(self, matrix, triplets, count, *, layout_identity, graphs):
+    def build(self, matrix, triplets, count, *, layout_identity, graphs, row_world=None):
+        """``row_world`` names the world of every row; a status kept per world requires it."""
+        if row_world is None:
+            if triplets.status.shape[0] != 1:
+                raise ValueError("A scalar reduction with a status per world needs the world of every row")
+            row_world = self._one_world
         if count == 0:
             sparse.bsr_set_zero(matrix)
             return
-        wp.launch(_topology_rows, count, [triplets.rows, triplets.values, self.rows], device=self.device)
+        wp.launch(
+            _topology_rows,
+            count,
+            [triplets.rows, triplets.columns, triplets.values, matrix.nrow, row_world, self.rows],
+            device=self.device,
+        )
         # Negative rows are ignored by Warp's topology builder. Zero-only entries
         # disappear, while cancellation of nonzero inputs retains its stored zero.
         sparse.bsr_set_from_triplets(matrix, self.rows[:count], triplets.columns[:count], count=triplets.count)
@@ -143,16 +189,17 @@ class _ScalarBsrReduction:
             matrix.offsets,
             matrix.columns,
             matrix.values,
+            row_world,
         ]
         cache = self.graphs if graphs is None else graphs
         cache.run(
             "scalar_reduction",
             (layout_identity, count, matrix.nrow),
             buffers,
-            lambda: self._reduce(matrix, triplets, count),
+            lambda: self._reduce(matrix, triplets, count, row_world),
         )
 
-    def _reduce(self, matrix, triplets, count):
+    def _reduce(self, matrix, triplets, count, row_world):
         wp.launch(
             _value_keys, count, [triplets.values.view(self.bits_type), self.bits, self.indices], device=self.device
         )
@@ -179,7 +226,17 @@ class _ScalarBsrReduction:
         wp.launch(
             _write_bsr,
             matrix.nrow,
-            [self.keys, self.work, count, matrix.nrow, matrix.offsets, matrix.columns, matrix.values, triplets.status],
+            [
+                self.keys,
+                self.work,
+                count,
+                matrix.nrow,
+                matrix.offsets,
+                matrix.columns,
+                matrix.values,
+                row_world,
+                triplets.status,
+            ],
             device=self.device,
         )
 
@@ -188,10 +245,11 @@ class _ScalarBsrReduction:
 def _fixed_bsr_begin(
     count: wp.array[int], incoming: wp.array[int], status: wp.array[int], scan_size: wp.array[int], capacity: int
 ):
-    status[0] = incoming[0]
+    for world in range(status.shape[0]):
+        status[world] = incoming[_status_world(incoming, world)]
     span = int(1)
     if count[0] < 0 or count[0] > capacity:
-        wp.atomic_max(status, 0, int(MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW))
+        _fail_worlds(status, int(MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW))
     else:
         # Include the terminal prefix[count] without reading count on the host.
         while span <= count[0]:
@@ -223,12 +281,17 @@ def _fixed_bsr_value_keys(
         key = wp.uint64(0) - wp.uint64(1)
         if i < n:
             if rows[i] < 0 or rows[i] >= size or columns[i] < 0 or columns[i] >= size:
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
-            elif row_world[rows[i]] != row_world[columns[i]]:
-                # Worlds are not coupled: the matrix has no storage for such an entry.
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
-            if not wp.isfinite(values[i]):
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                # An entry outside the matrix belongs to no world.
+                _fail_worlds(status, int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+                if not wp.isfinite(values[i]):
+                    _fail_worlds(status, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+            else:
+                if row_world[rows[i]] != row_world[columns[i]]:
+                    # Worlds are not coupled: the matrix has no storage for such an entry. Both fail.
+                    _fail_world(status, row_world[rows[i]], int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+                    _fail_world(status, row_world[columns[i]], int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE))
+                if not wp.isfinite(values[i]):
+                    _fail_world(status, row_world[rows[i]], int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
             key = wp.uint64(bits[i])
         keys[i] = key
         indices[i] = i
@@ -301,6 +364,8 @@ def _fixed_bsr_pair(
     count: wp.array[int],
     stride: int,
     workers: int,
+    size: int,
+    row_world: wp.array[int],
     status: wp.array[int],
 ):
     i = wp.tid()
@@ -316,7 +381,9 @@ def _fixed_bsr_pair(
                     value = work[i] + work[right]
                     work[i] = value
                     if not wp.isfinite(value):
-                        wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                        # The sum of a coordinate fails the world of its row.
+                        row = int(keys[i] / wp.uint64(size))
+                        _fail_world(status, row_world[row], int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
         i += workers
 
 
@@ -410,7 +477,7 @@ def _fixed_bsr_entries(
             if entry < 0 or entry >= columns.shape[0]:
                 # More coordinates than the output holds, which the world map rules out while it
                 # matches the segments. Fail the build; never write past the storage.
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
+                _fail_worlds(status, int(MonolithicLinearStatus.BSR_BUILD_FAILURE))
             else:
                 columns[entry] = int(keys[i] % wp.uint64(size))
                 values[entry] = work[i]
@@ -419,13 +486,44 @@ def _fixed_bsr_entries(
 
 @wp.kernel
 def _fixed_bsr_clear_failed(values: wp.array[Any], status: wp.array[int]):
-    if status[0] != 0:
+    # The matrix is left empty when no world is left to use it.
+    if _all_worlds_failed(status):
         values[wp.tid()] = values.dtype(0)
 
 
 @wp.kernel
+def _clear_failed_world_blocks(
+    offsets: wp.array[int], values: wp.array[Any], row_world: wp.array[int], status: wp.array[int]
+):
+    """Zero the stored values of the rows of every failed world; the topology stays for the other worlds.
+
+    Offsets of a failed build may point past the storage (more coordinates than the output holds): entries
+    are clamped to it. When every world failed the caller empties the matrix as a whole.
+    """
+    row = wp.tid()
+    if status[_status_world(status, _world_of(row_world, row))] != 0:
+        first = wp.max(offsets[row], 0)
+        last = wp.min(offsets[row + 1], values.shape[0])
+        for entry in range(first, last):
+            values[entry] = values.dtype(0)
+
+
+@wp.kernel
+def _fixed_bsr_join_status(status: wp.array[int]):
+    """Give every world the largest status of any: a caller that keeps one status for all worlds gets an
+    empty matrix on any failure, on a first build as on every later one."""
+    code = int(0)
+    for world in range(status.shape[0]):
+        code = wp.max(code, status[world])
+    for world in range(status.shape[0]):
+        status[world] = code
+
+
+@wp.kernel
 def _fixed_bsr_publish_status(status: wp.array[int], incoming: wp.array[int]):
-    wp.atomic_max(incoming, 0, status[0])
+    # World by world; a status kept for all worlds takes the largest.
+    world = wp.tid()
+    wp.atomic_max(incoming, _status_world(incoming, world), status[world])
 
 
 class _FixedScalarBsrReduction:
@@ -467,7 +565,8 @@ class _FixedScalarBsrReduction:
         byte_count = (
             (32 + scalar_bytes) * capacity
             + 4 * p
-            + 8
+            + 4
+            + 4 * self.world_count
             + 4 * size
             + 4 * (size + 1)
             + (4 + scalar_bytes) * output_capacity
@@ -479,7 +578,9 @@ class _FixedScalarBsrReduction:
         self.device = wp.get_device(device)
         self._spec = {"keys": (2 * capacity, wp.uint64), "indices": (2 * capacity, wp.int32)}
         self._spec.update(dict.fromkeys(("starts", "live"), (capacity, wp.int32)))
-        self._spec.update(work=(capacity, dtype), prefix=(p, wp.int32), scan_size=(1, wp.int32), status=(1, wp.int32))
+        self._spec.update(work=(capacity, dtype), prefix=(p, wp.int32), scan_size=(1, wp.int32))
+        # One status per world: a failed world empties its block, the others keep theirs.
+        self._spec.update(status=(self.world_count, wp.int32))
         self._spec.update(row_world=(size, wp.int32))
         for name, (length, scalar) in self._spec.items():
             setattr(self, name, wp.zeros(length, dtype=scalar, device=self.device))
@@ -524,7 +625,8 @@ class _FixedScalarBsrReduction:
             ("columns", (self.capacity, wp.int32)),
             ("values", (self.capacity, self.dtype)),
             ("count", (1, wp.int32)),
-            ("status", (1, wp.int32)),
+            # The caller's status: one for all worlds, or one per world.
+            ("status", (triplets.status.shape[0] if triplets.status.shape[0] == 1 else self.world_count, wp.int32)),
         ):
             arrays.append(getattr(triplets, name))
             specs.append(spec)
@@ -604,7 +706,17 @@ class _FixedScalarBsrReduction:
                 wp.launch(
                     _fixed_bsr_pair,
                     workers,
-                    [keys, self.starts, self.work, triplets.count, stride, workers, self.status],
+                    [
+                        keys,
+                        self.starts,
+                        self.work,
+                        triplets.count,
+                        stride,
+                        workers,
+                        self.size,
+                        self.row_world,
+                        self.status,
+                    ],
                     device=self.device,
                 )
                 stride *= 2
@@ -662,18 +774,30 @@ class _FixedScalarBsrReduction:
                 ],
                 device=self.device,
             )
+        if self.world_count > 1:
+            if triplets.status.shape[0] == 1:
+                wp.launch(_fixed_bsr_join_status, 1, [self.status], device=self.device)
+            elif self.size:
+                # A failed world among others keeps no values; the topology stays for the other worlds.
+                wp.launch(
+                    _clear_failed_world_blocks,
+                    self.size,
+                    [matrix.offsets, matrix.values, self.row_world, self.status],
+                    device=self.device,
+                )
         for array in (matrix.offsets, matrix.columns, matrix.values):
             if array.size:
                 wp.launch(_fixed_bsr_clear_failed, array.size, [array, self.status], device=self.device)
-        wp.launch(_fixed_bsr_publish_status, 1, [self.status, triplets.status], device=self.device)
+        wp.launch(_fixed_bsr_publish_status, self.world_count, [self.status, triplets.status], device=self.device)
         matrix.notify_nnz_changed(nnz=self.output_capacity, nnz_capacity=self.output_capacity)
 
 
 @wp.kernel
 def _fixed_internal_begin(count: wp.array[int], incoming: wp.array[int], status: wp.array[int], capacity: int):
-    status[0] = incoming[0]
+    for world in range(status.shape[0]):
+        status[world] = incoming[_status_world(incoming, world)]
     if count[0] != capacity:
-        wp.atomic_max(status, 0, int(MonolithicLinearStatus.INTERNAL_TRIPLET_OVERFLOW))
+        _fail_worlds(status, int(MonolithicLinearStatus.INTERNAL_TRIPLET_OVERFLOW))
 
 
 @wp.kernel
@@ -685,6 +809,7 @@ def _fixed_internal_validate(
     expected_rows: wp.array[int],
     expected_columns: wp.array[int],
     active: wp.array[int],
+    row_world: wp.array[int],
     status: wp.array[int],
 ):
     i = wp.tid()
@@ -692,13 +817,15 @@ def _fixed_internal_validate(
     if count[0] != active.shape[0]:
         return
     if rows[i] != expected_rows[i] or columns[i] != expected_columns[i]:
-        wp.atomic_max(status, 0, int(MonolithicLinearStatus.INVALID_ARGUMENT))
+        # Not the pattern the storage was built for: no world can be told from the entry.
+        _fail_worlds(status, int(MonolithicLinearStatus.INVALID_ARGUMENT))
+    world = _world_of(row_world, expected_rows[i])
     nonzero = False
     for row in range(3):
         for column in range(3):
             value = values[i][row, column]
             if not wp.isfinite(value):
-                wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                _fail_world(status, world, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
             nonzero = nonzero or value != type(value)(0.0)
     if nonzero:
         active[i] = 1
@@ -712,6 +839,7 @@ def _fixed_internal_values(
     active: wp.array[int],
     live: wp.array[int],
     work: wp.array3d[Any],
+    group_world: wp.array[int],
     status: wp.array[int],
 ):
     group, row, column = wp.tid()
@@ -729,7 +857,9 @@ def _fixed_internal_values(
             else:
                 value += term
                 if not wp.isfinite(value):
-                    wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                    _fail_world(
+                        status, _world_of(group_world, group), int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION)
+                    )
     work[group, row, column] = value
     if row == 0 and column == 0:
         live[group] = wp.where(found, 1, 0)
@@ -767,13 +897,15 @@ def _fixed_internal_entries(
 
 
 @wp.kernel
-def _fixed_internal_finite(offsets: wp.array[int], values: wp.array[Any], status: wp.array[int]):
+def _fixed_internal_finite(
+    offsets: wp.array[int], values: wp.array[Any], row_world: wp.array[int], status: wp.array[int]
+):
     row = wp.tid()
     for entry in range(offsets[row], offsets[row + 1]):
         for i in range(3):
             for j in range(3):
                 if not wp.isfinite(values[entry][i, j]):
-                    wp.atomic_max(status, 0, int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
+                    _fail_world(status, _world_of(row_world, row), int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION))
 
 
 class _FixedInternalBsrReduction:
@@ -786,9 +918,24 @@ class _FixedInternalBsrReduction:
     This component is only for the complete static tet owner pattern, not contact.
     """
 
-    def __init__(self, size, rows, columns, device, *, use_cuda_graph, dtype=wp.float32):
+    def __init__(self, size, rows, columns, device, *, use_cuda_graph, dtype=wp.float32, row_world=None, world_count=1):
+        """``row_world`` names the world of every row (particle) of ``world_count`` worlds; one world needs none."""
         if isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer)) or not 0 <= size <= 2**31 - 2:
             raise ValueError("Invalid fixed internal BSR size")
+        worlds = np.zeros(int(size), dtype=np.int32) if row_world is None else np.asarray(row_world, dtype=np.int32)
+        if (
+            isinstance(world_count, (bool, np.bool_))
+            or not isinstance(world_count, (int, np.integer))
+            or world_count < 1
+            or worlds.shape != (int(size),)
+            or np.any(worlds < 0)
+            or np.any(worlds >= world_count)
+        ):
+            raise ValueError(
+                f"row_world must name a world in 0..{world_count - 1} for each of the {int(size)} rows of the "
+                "fixed internal BSR"
+            )
+        self.world_count = int(world_count)
         rows, columns = np.asarray(rows), np.asarray(columns)
         if (
             rows.ndim != 1
@@ -827,9 +974,13 @@ class _FixedInternalBsrReduction:
             + (12 + block_bytes) * groups
             + 8 * (int(size) + 1)
             + 4 * p
-            + 8
+            + 4
+            + 4 * self.world_count
             + (4 + block_bytes) * self.output_capacity
         )
+        if self.world_count > 1:
+            # World of every row and of every group of blocks.
+            byte_count += 4 * (int(size) + groups)
         if byte_count >= 2**63:
             raise ValueError("Fixed internal BSR byte capacity exceeds int64")
         self._spec = dict.fromkeys(("expected_rows", "expected_columns", "indices", "active"), (capacity, wp.int32))
@@ -839,8 +990,15 @@ class _FixedInternalBsrReduction:
             row_groups=(int(size) + 1, wp.int32),
             work=(groups, self.block_type),
             prefix=(p, wp.int32),
-            status=(1, wp.int32),
+            status=(self.world_count, wp.int32),
         )
+        # The world of every row and of every group of blocks, for several worlds. One world needs no lookup:
+        # its tables are empty and are not part of the storage that is bound, checked and rebound.
+        several = self.world_count > 1
+        if several:
+            self._spec.update(row_world=(int(size), wp.int32), group_world=(groups, wp.int32))
+        else:
+            self.row_world = self.group_world = wp.empty(0, dtype=wp.int32, device=self.device)
         for name, (length, scalar) in self._spec.items():
             setattr(self, name, wp.zeros(length, dtype=scalar, device=self.device))
         for name, data in (
@@ -850,6 +1008,7 @@ class _FixedInternalBsrReduction:
             ("group_columns", group_columns),
             ("group_offsets", np.r_[starts, capacity].astype(np.int32)),
             ("row_groups", row_groups),
+            *((("row_world", worlds), ("group_world", worlds[group_rows])) if several else ()),
         ):
             getattr(self, name).assign(data)
         self.matrix = sparse.bsr_zeros(
@@ -883,7 +1042,8 @@ class _FixedInternalBsrReduction:
             ("columns", wp.int32, self.capacity),
             ("values", self.block_type, self.capacity),
             ("count", wp.int32, 1),
-            ("status", wp.int32, 1),
+            # The caller's status: one for all worlds, or one per world.
+            ("status", wp.int32, triplets.status.shape[0] if triplets.status.shape[0] == 1 else self.world_count),
         ):
             arrays.append(getattr(triplets, name))
             specs.append((length, scalar))
@@ -922,12 +1082,15 @@ class _FixedInternalBsrReduction:
                     self.expected_rows,
                     self.expected_columns,
                     self.active,
+                    self.row_world,
                     self.status,
                 ],
                 device=self.device,
             )
         if self.device.is_cpu:
-            if self.status.numpy()[0] == 0:
+            # The builder runs while a world is left; a failed world's blocks are built with the rest and its
+            # rows are zeroed below, so the other worlds' rows are what they are without it.
+            if not self.status.numpy().all():
                 # Preserve native CPU std::sort and numerical-zero pruning.
                 sparse.bsr_set_from_triplets(
                     matrix, triplets.rows, triplets.columns, triplets.values, count=triplets.count
@@ -936,7 +1099,7 @@ class _FixedInternalBsrReduction:
                     wp.launch(
                         _fixed_internal_finite,
                         self.size,
-                        [matrix.offsets, matrix.values, self.status],
+                        [matrix.offsets, matrix.values, self.row_world, self.status],
                         device=self.device,
                     )
         else:
@@ -957,6 +1120,7 @@ class _FixedInternalBsrReduction:
                             shape=(self.group_count, 3, 3),
                             device=self.device,
                         ),
+                        self.group_world,
                         self.status,
                     ],
                     device=self.device,
@@ -996,8 +1160,19 @@ class _FixedInternalBsrReduction:
                     [self.live, self.prefix, self.group_columns, self.work, matrix.columns, matrix.values],
                     device=self.device,
                 )
+        if self.world_count > 1:
+            if triplets.status.shape[0] == 1:
+                wp.launch(_fixed_bsr_join_status, 1, [self.status], device=self.device)
+            elif self.size:
+                # A failed world among others keeps no values; the topology stays for the other worlds.
+                wp.launch(
+                    _clear_failed_world_blocks,
+                    self.size,
+                    [matrix.offsets, matrix.values, self.row_world, self.status],
+                    device=self.device,
+                )
         for array in (matrix.offsets, matrix.columns, matrix.values):
             if array.size:
                 wp.launch(_fixed_bsr_clear_failed, array.size, [array, self.status], device=self.device)
-        wp.launch(_fixed_bsr_publish_status, 1, [self.status, triplets.status], device=self.device)
+        wp.launch(_fixed_bsr_publish_status, self.world_count, [self.status, triplets.status], device=self.device)
         matrix.notify_nnz_changed(nnz=self.output_capacity, nnz_capacity=self.output_capacity)

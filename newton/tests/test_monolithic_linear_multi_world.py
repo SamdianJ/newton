@@ -10,11 +10,16 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import warp as wp
+from warp import sparse
 
 from newton._src.solvers.monolithic import bsr, preconditioner, tet_rows
 from newton._src.solvers.monolithic import pcg_production as impl
 from newton._src.solvers.monolithic import pcg_production_kernels as kernels
-from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReduction
+from newton._src.solvers.monolithic.bsr_reduction import (
+    _FixedInternalBsrReduction,
+    _FixedScalarBsrReduction,
+    _ScalarBsrReduction,
+)
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
 from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearCapacities,
@@ -446,12 +451,50 @@ WORKSPACE_CONFIG = MonolithicPcgConfig(60, 5, 1e-6, 1e-12, 1e-12, 1e-12, linear_
 SUCCESS = MonolithicLinearStatus.SUCCESS
 
 
-def workspace_of(device, systems, dtype, *, layout=None, particles=0, extra=(), require=True):
+def _fill_assembly(workspace, native, dense, internal, failed):
+    """Write the parts of an assembly that are not scalar triplets: dense tree blocks, particle blocks and a
+    status some producer left for one world."""
+    if dense is not None:
+        workspace.aq_actor_dense.assign(np.asarray(dense, dtype=native).reshape(workspace.aq_actor_dense.shape))
+    if internal is not None:
+        rows, columns, blocks = internal
+        triplets = workspace._internal
+        if triplets.rows.shape[0] != len(rows):
+            raise AssertionError("The particle block storage does not hold exactly the given blocks")
+        triplets.rows.assign(np.asarray(rows, dtype=np.int32))
+        triplets.columns.assign(np.asarray(columns, dtype=np.int32))
+        triplets.values.assign(np.asarray(blocks, dtype=native))
+        triplets.count.fill_(len(rows))
+    for world, code, *buffer in failed or ():
+        # In the scalar triplets, or in the particle blocks when named.
+        triplets = workspace._internal if buffer == ["internal"] else workspace._global
+        status = triplets.status.numpy()
+        status[world] = int(code)
+        triplets.status.assign(status)
+
+
+def workspace_of(
+    device,
+    systems,
+    dtype,
+    *,
+    layout=None,
+    particles=0,
+    extra=(),
+    require=True,
+    dense=None,
+    internal=None,
+    failed=None,
+):
     """Assemble the block-diagonal system of the given worlds in a linear workspace.
 
-    ``extra`` appends ``(row, column, value)`` entries; the status of the
-    assembly is kept in ``assembly_status`` and must be a success unless
-    ``require`` is cleared.
+    ``extra`` appends ``(row, column, value)`` entries; ``dense`` gives the
+    dense tree blocks, ``internal`` the particle blocks as ``(rows, columns,
+    blocks)`` and ``failed`` the ``(world, status)`` pairs some producer left
+    before the assembly is finalized (``(world, status, "internal")`` for the
+    particle blocks). The result of the assembly is kept in
+    ``assembly_result``, its status in ``assembly_status``; the status must be
+    a success unless ``require`` is cleared.
     """
     native = np.float32 if dtype == wp.float32 else np.float64
     starts = np.cumsum([0] + [len(rhs) for _, rhs in systems])
@@ -465,7 +508,7 @@ def workspace_of(device, systems, dtype, *, layout=None, particles=0, extra=(), 
     entries.extend(extra)
     workspace = MonolithicLinearWorkspace(
         layout_of(len(systems), len(systems[0][1])) if layout is None else layout,
-        MonolithicLinearCapacities(len(entries) + 8, 1, 0, 80, 82),
+        MonolithicLinearCapacities(len(entries) + 8, 1 if internal is None else len(internal[0]), 0, 80, 82),
         wp.array(np.arange(particles, dtype=np.int32), dtype=int, device=device),
         device=device,
         dtype=dtype,
@@ -481,7 +524,9 @@ def workspace_of(device, systems, dtype, *, layout=None, particles=0, extra=(), 
     for array, values in zip((triplets.rows, triplets.columns, triplets.values), packed, strict=True):
         array.assign(values)
     triplets.count.fill_(len(entries))
-    workspace.assembly_status = workspace.finalize_assembly(generation=GENERATION).status
+    _fill_assembly(workspace, native, dense, internal, failed)
+    workspace.assembly_result = workspace.finalize_assembly(generation=GENERATION)
+    workspace.assembly_status = workspace.assembly_result.status
     if require and workspace.assembly_status != SUCCESS:
         raise AssertionError(f"The fixture did not assemble: {workspace.assembly_status}")
     return workspace
@@ -1090,36 +1135,59 @@ def test_factor_kernels_by_world(test, device):
             np.testing.assert_allclose(outputs[2].numpy()[[0, 1, 3, 5]], 1 / np.sqrt([1.0, 2.0, 4.0, 6.0]), rtol=1e-6)
 
 
-def fixed_workspace_of(device, systems, dtype):
-    """Assemble the given worlds through the fixed-pattern storage the solver uses: every entry has its own slot."""
+def fixed_workspace_of(
+    device,
+    systems,
+    dtype,
+    *,
+    layout=None,
+    particles=0,
+    extra=(),
+    require=True,
+    dense=None,
+    internal=None,
+    failed=None,
+):
+    """Assemble the given worlds through the fixed-pattern storage the solver uses: every entry has its own slot.
+
+    The options are those of :func:`workspace_of`; an ``extra`` entry and a
+    particle block each get a slot of their own.
+    """
     native = np.float32 if dtype == wp.float32 else np.float64
-    rows = len(systems[0][1])
+    starts = np.cumsum([0] + [len(rhs) for _, rhs in systems])
     entries = [
-        (world * rows + i, world * rows + j, matrix[i, j])
-        for world, (matrix, _) in enumerate(systems)
-        for i in range(rows)
-        for j in range(rows)
+        (start + i, start + j, matrix[i, j])
+        for start, (matrix, _) in zip(starts, systems, strict=False)
+        for i in range(len(matrix))
+        for j in range(len(matrix))
         if matrix[i, j] != 0.0
     ]
+    entries.extend(extra)
+    empty = np.zeros(0, dtype=np.int32)
+    internal_rows, internal_columns = (empty, empty) if internal is None else internal[:2]
     workspace = MonolithicLinearWorkspace(
-        layout_of(len(systems), rows),
-        MonolithicLinearCapacities(len(entries) + 8, 0, 0, 80, 82),
-        wp.zeros(0, dtype=int, device=device),
+        layout_of(len(systems), len(systems[0][1])) if layout is None else layout,
+        MonolithicLinearCapacities(len(entries) + 8, len(internal_rows), 0, 80, 82),
+        wp.array(np.arange(particles, dtype=np.int32), dtype=int, device=device),
         device=device,
         dtype=dtype,
         pcg_mode="production",
         use_cuda_graph=device.is_cuda,
     )
     slot_rows, slot_columns, values = (np.array(part) for part in zip(*entries, strict=True))
-    empty = np.zeros(0, dtype=np.int32)
     workspace._set_fixed_triplet_pattern(
-        global_rows=slot_rows, global_columns=slot_columns, internal_rows=empty, internal_columns=empty
+        global_rows=slot_rows,
+        global_columns=slot_columns,
+        internal_rows=np.asarray(internal_rows),
+        internal_columns=np.asarray(internal_columns),
     )
     workspace._enable_fixed_bsr_storage()
     workspace.begin_assembly(GENERATION)
     workspace._global.values[: len(entries)].assign(values.astype(native))
-    status = workspace.finalize_assembly(generation=GENERATION).status
-    if status != SUCCESS:
+    _fill_assembly(workspace, native, dense, internal, failed)
+    workspace.assembly_result = workspace.finalize_assembly(generation=GENERATION)
+    workspace.assembly_status = status = workspace.assembly_result.status
+    if require and status != SUCCESS:
         raise AssertionError(f"The fixed fixture did not assemble: {status}")
     return workspace
 
@@ -1368,6 +1436,451 @@ def test_coupling_entries_are_refused(test, device):
         )
 
 
+def _matrix_rows(matrix, first, last, shift):
+    """Rows ``[first, last)`` of a BSR matrix as stored: row lengths, columns less ``shift`` and value bytes."""
+    offsets, columns, values = (a.numpy() for a in (matrix.offsets, matrix.columns, matrix.values))
+    begin, end = int(offsets[first]), int(offsets[last])
+    return (
+        (offsets[first : last + 1] - begin).tolist(),
+        (columns[begin:end] - shift).tolist(),
+        values[begin:end].tobytes(),
+    )
+
+
+def _row_values(matrix, first, last):
+    """Stored values of rows ``[first, last)`` of a BSR matrix."""
+    offsets, values = matrix.offsets.numpy(), matrix.values.numpy()
+    return values[int(offsets[first]) : int(offsets[last])]
+
+
+def test_assembly_failures_stay_in_their_world(test, device):
+    """An entry that is not finite, or a sum that overflows, fails the assembly of its world alone."""
+    rows = WORKSPACE_ROWS
+    nonfinite, outside = (
+        MonolithicLinearStatus.NONFINITE_CONTRIBUTION,
+        MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE,
+    )
+    for dtype, native in PRECISIONS:
+        systems = [system(131 + world, rows, margin=0.2 + 0.1 * world) for world in range(3)]
+        large = float(np.finfo(native).max / 1.5)
+        for storage, build in (("legacy", workspace_of), ("fixed", fixed_workspace_of)):
+            alone = []
+            for each in systems:
+                workspace = build(device, [each], dtype)
+                test.assertEqual(workspace.assembly_statuses, (SUCCESS,))
+                test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+                alone.append((_matrix_rows(workspace.k_global_scalar_bsr, 0, rows, 0), workspace.scale.numpy().copy()))
+
+            def check(workspace, place, code, label, alone=alone):
+                """World ``place`` failed with ``code`` and keeps no value; the others are as they are alone."""
+                expected = tuple(code if world == place else SUCCESS for world in range(3))
+                with test.subTest(**label):
+                    test.assertIs(workspace.assembly_status, code)
+                    test.assertEqual(workspace.assembly_statuses, expected)
+                    # The other worlds are assembled and can go on; the failed one stays failed through the
+                    # scaling, with the status of its assembly.
+                    test.assertTrue(workspace._valid)
+                    # The stored entries are reported: the matrices serve the worlds that assembled.
+                    test.assertGreater(workspace.assembly_result.global_nnz, 0)
+                    statuses, by_world = prepare(workspace)
+                    test.assertEqual((statuses[0], by_world[0]), (code, expected))
+                    matrix, scale = workspace.k_global_scalar_bsr, workspace.scale.numpy()
+                    for world in range(3):
+                        first, last = world * rows, (world + 1) * rows
+                        if world == place:
+                            test.assertFalse(_row_values(matrix, first, last).any())
+                        else:
+                            test.assertEqual(_matrix_rows(matrix, first, last, first), alone[world][0])
+                            test.assertEqual(scale[first:last].tobytes(), alone[world][1].tobytes())
+
+            for place in range(3):
+                row = place * rows + 2
+                for kind, extra in (
+                    ("nonfinite", [(row, row, float("nan"))]),
+                    ("sum", [(row, row + 1, large), (row, row + 1, large)]),
+                ):
+                    label = {"dtype": native.__name__, "storage": storage, "place": place, "kind": kind}
+                    check(build(device, systems, dtype, extra=extra, require=False), place, nonfinite, label)
+                # A producer that failed one world before the assembly is finalized: its block alone is empty.
+                label = {"dtype": native.__name__, "storage": storage, "place": place, "kind": "failed before"}
+                workspace = build(device, systems, dtype, failed=[(place, nonfinite)], require=False)
+                check(workspace, place, nonfinite, label)
+            # Every world failed before the assembly is finalized, each with a status of its own: nothing is
+            # built, and each world reports its own.
+            codes = (nonfinite, outside, MonolithicLinearStatus.INVALID_ARGUMENT)
+            workspace = build(device, systems, dtype, failed=list(enumerate(codes)), require=False)
+            with test.subTest(dtype=native.__name__, storage=storage, kind="all failed before"):
+                test.assertEqual(workspace.assembly_statuses, codes)
+                test.assertIs(workspace.assembly_status, nonfinite)
+                test.assertFalse(workspace._valid)
+                test.assertEqual(workspace.assembly_result.global_nnz, 0)
+            workspace = build(device, systems, dtype, failed=[(2, nonfinite)], require=False)
+            # A scaling that does not read the matrix refuses to go on with a failed world.
+            ones = np.ones(3 * rows)
+            test.assertIs(workspace.build_coordinate_scaling(ones, generation=GENERATION), nonfinite)
+            whole = build(device, systems, dtype)
+            test.assertIs(whole.build_coordinate_scaling(ones, generation=GENERATION), SUCCESS)
+        # An entry that couples two worlds fails both and gets no coordinate; an entry outside the matrix
+        # belongs to no world and fails all. The fixed storage refuses such entries when its pattern is set.
+        workspace = workspace_of(device, systems, dtype, extra=[(1, rows + 2, 0.5)], require=False)
+        with test.subTest(dtype=native.__name__, kind="coupling"):
+            test.assertEqual(workspace.assembly_statuses, (outside, outside, SUCCESS))
+            test.assertTrue(workspace._valid)
+            matrix = workspace.k_global_scalar_bsr
+            columns = matrix.columns.numpy()[: int(matrix.offsets.numpy()[-1])]
+            owner = np.repeat(np.arange(3 * rows), np.diff(matrix.offsets.numpy()))
+            test.assertTrue(np.array_equal(owner // rows, columns // rows))
+            reference = workspace_of(device, [systems[2]], dtype)
+            test.assertEqual(
+                _matrix_rows(matrix, 2 * rows, 3 * rows, 2 * rows),
+                _matrix_rows(reference.k_global_scalar_bsr, 0, rows, 0),
+            )
+        # Every world fails the validation of its entries, not all for the same reason: each reports its own.
+        extra = [(2, 2, float("nan")), (rows + 1, 2 * rows + 2, 0.5)]
+        workspace = workspace_of(device, systems, dtype, extra=extra, require=False)
+        with test.subTest(dtype=native.__name__, kind="all failed their validation"):
+            test.assertEqual(workspace.assembly_statuses, (nonfinite, outside, outside))
+            test.assertIs(workspace.assembly_status, nonfinite)
+            test.assertFalse(workspace._valid)
+        workspace = workspace_of(device, systems, dtype, extra=[(3 * rows + 1, 0, 1.0)], require=False)
+        with test.subTest(dtype=native.__name__, kind="outside"):
+            test.assertEqual(workspace.assembly_statuses, (outside,) * 3)
+            test.assertFalse(workspace._valid)
+
+
+def test_fixed_reduction_fails_by_world(test, device):
+    """The fixed scalar reduction with a status per world: a coupling entry fails its two worlds, a third is
+    as it is alone; building again from the same storage gives the same; a good build recovers."""
+    size, worlds = 5, 3
+    outside = int(MonolithicLinearStatus.TRIPLET_INDEX_OUT_OF_RANGE)
+    nonfinite = int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION)
+    for dtype, native in PRECISIONS:
+        entries = [_world_entries(171 + world, size) for world in range(worlds)]
+        packed = [
+            np.concatenate([part[k] + (world * size if k < 2 else 0) for world, part in enumerate(entries)])
+            for k in range(3)
+        ]
+        count = len(packed[0])
+        capacity = count + 4
+        alone = []
+        for rows, columns, values in entries:
+            owner = _FixedScalarBsrReduction(size, capacity, device, use_cuda_graph=False, dtype=dtype)
+            owner.build(_triplets(device, capacity, rows, columns, values.astype(native), native, dtype))
+            alone.append(_matrix_rows(owner.matrix, 0, size, 0))
+        segments = tuple(range(0, worlds * size + 1, size))
+        owner = _FixedScalarBsrReduction(
+            worlds * size, capacity, device, use_cuda_graph=device.is_cuda, dtype=dtype, world_segments=segments
+        )
+        triplets = _triplets(device, capacity, packed[0], packed[1], packed[2].astype(native), native, dtype)
+        triplets.status = wp.zeros(worlds, dtype=int, device=device)
+        rows, columns, values = (a.numpy().copy() for a in (triplets.rows, triplets.columns, triplets.values))
+
+        def build(
+            extra,
+            expected,
+            owner=owner,
+            triplets=triplets,
+            rows=rows,
+            columns=columns,
+            values=values,
+            count=count,
+            alone=alone,
+        ):
+            """Build the worlds' entries with ``extra`` appended, twice from the same storage."""
+            current = [rows.copy(), columns.copy(), values.copy()]
+            for slot, entry in enumerate(extra, start=count):
+                for array, value in zip(current, entry, strict=True):
+                    array[slot] = value
+            for array, data in zip((triplets.rows, triplets.columns, triplets.values), current, strict=True):
+                array.assign(data)
+            triplets.count.fill_(count + len(extra))
+            for _ in range(2):
+                triplets.status.zero_()
+                owner.build(triplets)
+                test.assertEqual(owner.status.numpy().tolist(), expected)
+                test.assertEqual(triplets.status.numpy().tolist(), expected)
+                for world in range(worlds):
+                    first, last = world * size, (world + 1) * size
+                    if expected[world]:
+                        test.assertFalse(_row_values(owner.matrix, first, last).any())
+                    else:
+                        test.assertEqual(_matrix_rows(owner.matrix, first, last, first), alone[world])
+
+        with test.subTest(dtype=native.__name__):
+            build([], [0, 0, 0])
+            build([(1, size + 2, 0.5)], [outside, outside, 0])
+            build([(2 * size + 1, size + 2, 0.5)], [0, outside, outside])
+            build([(size + 1, size + 1, float("nan"))], [0, nonfinite, 0])
+            build([], [0, 0, 0])
+            if device.is_cuda:
+                test.assertEqual(owner.graphs.captures["fixed_scalar_bsr"], 1)
+            # One status for all worlds: any failure is every world's and leaves an empty matrix, on the first
+            # build as on the next.
+            triplets.status = wp.zeros(1, dtype=int, device=device)
+            triplets.values.assign(np.r_[values[:count], [np.nan], values[count + 1 :]].astype(native))
+            triplets.rows.assign(np.r_[rows[:count], [size + 1], rows[count + 1 :]])
+            triplets.columns.assign(np.r_[columns[:count], [size + 1], columns[count + 1 :]])
+            triplets.count.fill_(count + 1)
+            for _ in range(2):
+                triplets.status.zero_()
+                owner.build(triplets)
+                test.assertEqual(triplets.status.numpy().tolist(), [nonfinite])
+                test.assertEqual(owner.status.numpy().tolist(), [nonfinite] * worlds)
+                np.testing.assert_array_equal(owner.matrix.offsets.numpy(), 0)
+        # The sorting reduction needs the rows' worlds when its status is kept per world.
+        legacy = _ScalarBsrReduction(8, device, use_cuda_graph=False, dtype=dtype)
+        matrix = sparse.bsr_zeros(worlds * size, worlds * size, dtype, device=device)
+        several = _triplets(device, 8, [0], [0], np.ones(1), native, dtype)
+        several.status = wp.zeros(worlds, dtype=int, device=device)
+        with test.assertRaisesRegex(ValueError, "status per world needs the world of every row"):
+            legacy.build(matrix, several, 1, layout_identity="", graphs=None)
+
+
+def test_dense_blocks_fail_by_world(test, device):
+    """A dense tree block that is not finite fails the world of its tree, for one tree and for packed trees."""
+    rows = WORKSPACE_ROWS
+    nonfinite = MonolithicLinearStatus.NONFINITE_CONTRIBUTION
+    for dtype, native in PRECISIONS:
+        rng = np.random.default_rng(41)
+        # Packed: every world has a tree of two rows, four dense entries each, world after world.
+        systems = [system(151 + world, rows, margin=0.2 + 0.1 * world) for world in range(3)]
+        for storage, build in (("legacy", workspace_of), ("fixed", fixed_workspace_of)):
+            alone = [_matrix_rows(build(device, [each], dtype).k_global_scalar_bsr, 0, rows, 0) for each in systems]
+            dense = rng.uniform(0.5, 2.0, 12).astype(native)
+            whole = build(device, systems, dtype, dense=dense)
+            test.assertEqual(whole.aq_actor_dense.shape, (12, 1))
+            test.assertEqual(whole._dense_world.numpy().tolist(), np.repeat(np.arange(3), 4).tolist())
+            test.assertEqual(whole.aq_actor_dense.numpy().tobytes(), dense.tobytes())
+            for place in range(3):
+                bad = dense.copy()
+                bad[4 * place + 1] = np.nan
+                workspace = build(device, systems, dtype, dense=bad, require=False)
+                with test.subTest(dtype=native.__name__, storage=storage, trees="packed", place=place):
+                    expected = tuple(nonfinite if world == place else SUCCESS for world in range(3))
+                    test.assertEqual(workspace.assembly_statuses, expected)
+                    found = workspace.aq_actor_dense.numpy().ravel()
+                    for world in range(3):
+                        part = found[4 * world : 4 * world + 4]
+                        first, last = world * rows, (world + 1) * rows
+                        if world == place:
+                            test.assertFalse(part.any())
+                            test.assertFalse(_row_values(workspace.k_global_scalar_bsr, first, last).any())
+                        else:
+                            test.assertEqual(part.tobytes(), dense[4 * world : 4 * world + 4].tobytes())
+                            test.assertEqual(
+                                _matrix_rows(workspace.k_global_scalar_bsr, first, last, first), alone[world]
+                            )
+        # One tree: the dense block is the tree's square, wherever the tree's world stands.
+        for tree_world in (0, 1):
+            if tree_world == 0:
+                actors = (("articulation", 0, 2), ("rigid", 2, 6), ("rigid", 8, 6))
+                segments, sizes = (0, 8, 14), (8, 6)
+            else:
+                actors = (("rigid", 0, 6), ("articulation", 6, 2), ("rigid", 8, 6))
+                segments, sizes = (0, 6, 14), (6, 8)
+            tree = next(start for kind, start, _ in actors if kind == "articulation")
+            layout = MonolithicLinearLayout(
+                2,
+                0,
+                q_scalar_offset=tree,
+                actor_ranges=actors,
+                rigid_ranges=tuple((k, start) for k, (_, start, _) in enumerate(a for a in actors if a[0] == "rigid")),
+                world_segments=segments,
+                articulation_ranges=((0, tree, 2),),
+            )
+            parts = [system(161 + world, size, margin=0.2) for world, size in enumerate(sizes)]
+            bad = rng.uniform(0.5, 2.0, 4).astype(native)
+            bad[2] = np.inf
+            workspace = workspace_of(device, parts, dtype, layout=layout, dense=bad, require=False)
+            with test.subTest(dtype=native.__name__, trees="one", tree_world=tree_world):
+                test.assertEqual(workspace.aq_actor_dense.shape, (2, 2))
+                test.assertEqual(workspace._dense_world.numpy().tolist(), [tree_world] * 2)
+                expected = tuple(nonfinite if world == tree_world else SUCCESS for world in range(2))
+                test.assertEqual(workspace.assembly_statuses, expected)
+                test.assertFalse(workspace.aq_actor_dense.numpy().any())
+                other = 1 - tree_world
+                reference = workspace_of(device, [parts[other]], dtype, layout=layout_of(1, sizes[other]))
+                test.assertEqual(
+                    _matrix_rows(workspace.k_global_scalar_bsr, segments[other], segments[other + 1], segments[other]),
+                    _matrix_rows(reference.k_global_scalar_bsr, 0, sizes[other], 0),
+                )
+
+
+def _particle_pattern(worlds, particles):
+    """Particle blocks of every world: three blocks on the first diagonal coordinate, one on each other
+    diagonal coordinate and both off-diagonal blocks of the first two particles."""
+    local_rows = np.array([0, 0, 0, *range(1, particles), 0, 1])
+    local_columns = np.array([0, 0, 0, *range(1, particles), 1, 0])
+    rows = np.concatenate([local_rows + world * particles for world in range(worlds)])
+    columns = np.concatenate([local_columns + world * particles for world in range(worlds)])
+    return local_rows, local_columns, rows, columns
+
+
+def test_particle_blocks_fail_by_world(test, device):
+    """The particle-block reduction fails the world of a block that is not finite, or whose sum is not."""
+    worlds, particles = 3, 2
+    local_rows, local_columns, rows, columns = _particle_pattern(worlds, particles)
+    blocks = len(local_rows)
+    nonfinite = int(MonolithicLinearStatus.NONFINITE_CONTRIBUTION)
+    for dtype, native in PRECISIONS:
+        block = wp.mat33 if dtype == wp.float32 else wp.mat33d
+        rng = np.random.default_rng(23)
+        shape = (worlds, blocks, 3, 3)
+        if device.is_cuda:
+            # Values of very different sizes: the sum of three blocks depends on the order they are added in,
+            # which the device reduction fixes by the blocks' own order.
+            values = (rng.standard_normal(shape) * np.exp(rng.uniform(-8, 8, shape))).astype(native)
+        else:
+            # The CPU builder is Warp's own. Its sort leaves the order of the blocks of one coordinate open,
+            # and that order follows the whole input: with values like those above a world's sum differs in
+            # the last bit between a batch and the world alone (measured before this change as well). Small
+            # integers sum exactly in any order.
+            values = rng.integers(-8, 9, shape).astype(native)
+
+        def triplets(rows, columns, blocks, count, block=block):
+            return SimpleNamespace(
+                rows=wp.array(rows.astype(np.int32), dtype=int, device=device),
+                columns=wp.array(columns.astype(np.int32), dtype=int, device=device),
+                values=wp.array(blocks, dtype=block, device=device),
+                count=wp.full(1, len(rows), dtype=int, device=device),
+                status=wp.zeros(count, dtype=int, device=device),
+            )
+
+        alone = []
+        for world in range(worlds):
+            owner = _FixedInternalBsrReduction(
+                particles, local_rows, local_columns, device, use_cuda_graph=device.is_cuda, dtype=dtype
+            )
+            owner.build(triplets(local_rows, local_columns, values[world], 1))
+            test.assertEqual(owner.status.numpy().tolist(), [0])
+            test.assertEqual(owner.payload_bytes, sum(a.capacity for a in owner.buffers()))
+            alone.append(_matrix_rows(owner.matrix, 0, particles, 0))
+        owner = _FixedInternalBsrReduction(
+            worlds * particles,
+            rows,
+            columns,
+            device,
+            use_cuda_graph=device.is_cuda,
+            dtype=dtype,
+            row_world=np.repeat(np.arange(worlds), particles),
+            world_count=worlds,
+        )
+        test.assertEqual(owner.payload_bytes, sum(a.capacity for a in owner.buffers()))
+        large = native(np.finfo(native).max / 1.5)
+        inputs = triplets(rows, columns, values.reshape(-1, 3, 3), worlds)
+        for place in (None, 0, 1, 2, None):
+            for kind in ("nonfinite", "sum"):
+                current = values.copy()
+                if place is not None and kind == "nonfinite":
+                    current[place, 3, 1, 1] = np.nan
+                elif place is not None:
+                    # Two of the three blocks of the first diagonal coordinate sum past the largest value.
+                    current[place, 0, 0, 0] = current[place, 1, 0, 0] = large
+                inputs.values.assign(current.reshape(-1, 3, 3))
+                expected = [nonfinite if world == place else 0 for world in range(worlds)]
+                # Twice from the same storage: the second build replays the captured graph on CUDA.
+                for round_ in range(2):
+                    inputs.status.zero_()
+                    owner.build(inputs)
+                    with test.subTest(dtype=native.__name__, place=place, kind=kind, round=round_):
+                        test.assertEqual(owner.status.numpy().tolist(), expected)
+                        test.assertEqual(inputs.status.numpy().tolist(), expected)
+                        for world in range(worlds):
+                            first, last = world * particles, (world + 1) * particles
+                            if world == place:
+                                test.assertFalse(_row_values(owner.matrix, first, last).any())
+                            else:
+                                test.assertEqual(_matrix_rows(owner.matrix, first, last, first), alone[world])
+        if device.is_cuda:
+            test.assertEqual(owner.graphs.captures["fixed_internal_bsr"], 1)
+        # One status for all worlds: any failure is every world's and leaves an empty matrix.
+        current = values.copy()
+        current[1, 3, 1, 1] = np.nan
+        single = triplets(rows, columns, current.reshape(-1, 3, 3), 1)
+        for _ in range(2):
+            single.status.zero_()
+            owner.build(single)
+            test.assertEqual(single.status.numpy().tolist(), [nonfinite])
+            test.assertEqual(owner.status.numpy().tolist(), [nonfinite] * worlds)
+            np.testing.assert_array_equal(owner.matrix.offsets.numpy(), 0)
+        with test.assertRaisesRegex(ValueError, "row_world must name a world in 0..1 for each of the 6 rows"):
+            _FixedInternalBsrReduction(
+                worlds * particles,
+                rows,
+                columns,
+                device,
+                use_cuda_graph=False,
+                dtype=dtype,
+                row_world=np.repeat(np.arange(worlds), particles),
+                world_count=2,
+            )
+
+
+def test_particle_blocks_in_the_workspace(test, device):
+    """A particle block that fails in an assembly fails its world in every matrix of the workspace."""
+    worlds, particles, rows = 3, 3, 15
+    local_rows, local_columns, block_rows, block_columns = _particle_pattern(worlds, particles)
+    blocks = len(local_rows)
+    nonfinite = MonolithicLinearStatus.NONFINITE_CONTRIBUTION
+    for dtype, native in PRECISIONS:
+        rng = np.random.default_rng(57)
+        # Small integers: the sum of a coordinate's blocks is exact in any order (see the reduction's test).
+        values = rng.integers(1, 9, (worlds, blocks, 3, 3)).astype(native)
+        large = native(np.finfo(native).max / 1.5)
+        systems = [system(181 + world, rows, margin=0.2 + 0.1 * world) for world in range(worlds)]
+        layout, single = _tet_worlds_layout(worlds, False), _tet_worlds_layout(1, False)
+        for storage, build in (("legacy", workspace_of), ("fixed", fixed_workspace_of)):
+            alone = []
+            for world, each in enumerate(systems):
+                workspace = build(
+                    device,
+                    [each],
+                    dtype,
+                    layout=single,
+                    particles=particles,
+                    internal=(local_rows, local_columns, values[world]),
+                )
+                alone.append(
+                    (
+                        _matrix_rows(workspace.k_global_scalar_bsr, 0, rows, 0),
+                        _matrix_rows(workspace.ax_internal_bsr3, 0, particles, 0),
+                    )
+                )
+            for place in range(worlds):
+                for kind in ("nonfinite", "sum", "failed before"):
+                    current = values.copy()
+                    if kind == "nonfinite":
+                        current[place, 3, 1, 1] = np.nan
+                    elif kind == "sum":
+                        current[place, 0, 0, 0] = current[place, 1, 0, 0] = large
+                    workspace = build(
+                        device,
+                        systems,
+                        dtype,
+                        layout=layout,
+                        particles=worlds * particles,
+                        internal=(block_rows, block_columns, current.reshape(-1, 3, 3)),
+                        # A producer that failed the world in the particle blocks before the assembly is finalized.
+                        failed=[(place, nonfinite, "internal")] if kind == "failed before" else None,
+                        require=False,
+                    )
+                    expected = tuple(nonfinite if world == place else SUCCESS for world in range(worlds))
+                    with test.subTest(dtype=native.__name__, storage=storage, place=place, kind=kind):
+                        test.assertEqual(workspace.assembly_statuses, expected)
+                        test.assertTrue(workspace._valid)
+                        scalar, internal = workspace.k_global_scalar_bsr, workspace.ax_internal_bsr3
+                        for world in range(worlds):
+                            first, last = world * rows, (world + 1) * rows
+                            head, tail = world * particles, (world + 1) * particles
+                            if world == place:
+                                # The world keeps no value in either matrix.
+                                test.assertFalse(_row_values(scalar, first, last).any())
+                                test.assertFalse(_row_values(internal, head, tail).any())
+                            else:
+                                test.assertEqual(_matrix_rows(scalar, first, last, first), alone[world][0])
+                                test.assertEqual(_matrix_rows(internal, head, tail, head), alone[world][1])
+
+
 class TestMonolithicLinearMultiWorld(unittest.TestCase):
     pass
 
@@ -1389,6 +1902,11 @@ for function in (
     test_fixed_bsr_worlds,
     test_fixed_workspace_worlds,
     test_coupling_entries_are_refused,
+    test_assembly_failures_stay_in_their_world,
+    test_fixed_reduction_fails_by_world,
+    test_dense_blocks_fail_by_world,
+    test_particle_blocks_fail_by_world,
+    test_particle_blocks_in_the_workspace,
 ):
     add_function_test(TestMonolithicLinearMultiWorld, function.__name__, function, devices=get_test_devices())
 

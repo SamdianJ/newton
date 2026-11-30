@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from .bsr_reduction import _fail_world, _fail_worlds, _status_world
+from .contact_pool import _all_worlds_failed, _world_of
 from .linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
 
 
@@ -78,6 +80,14 @@ ASSEMBLY_STRUCTS = {
 """Assembly structs keyed by the solver scalar type."""
 
 
+@wp.func
+def _common_failure(status: wp.array[int]) -> int:
+    """The status of the first world when every world has failed, otherwise 0."""
+    if _all_worlds_failed(status):
+        return status[0]
+    return 0
+
+
 @wp.kernel
 def _pack_assembly_counts(
     global_triplets: Any,
@@ -88,8 +98,9 @@ def _pack_assembly_counts(
     packet[0] = global_triplets.count[0]
     packet[1] = internal_triplets.count[0]
     packet[2] = factors.count[0]
-    packet[3] = global_triplets.status[0]
-    packet[4] = internal_triplets.status[0]
+    # A buffer's status stops the assembly when every world has one; a world that failed alone is carried on.
+    packet[3] = _common_failure(global_triplets.status)
+    packet[4] = _common_failure(internal_triplets.status)
     packet[5] = factors.status[0]
 
 
@@ -101,11 +112,13 @@ def _pack_assembly_result(
     internal_offsets: wp.array[int],
     packet: wp.array[int],
 ):
-    packet[0] = status[0]
-    packet[1] = global_offsets[global_offsets.shape[0] - 1]
-    packet[2] = internal_offsets[internal_offsets.shape[0] - 1]
-    # The outcome of the triplet validation, where the builders did not wait for it.
-    packet[3] = validation[0]
+    packet[0] = global_offsets[global_offsets.shape[0] - 1]
+    packet[1] = internal_offsets[internal_offsets.shape[0] - 1]
+    # Per world: the status, then the outcome of the triplet validation where the builders did not wait for it.
+    worlds = status.shape[0]
+    for world in range(worlds):
+        packet[2 + world] = status[world]
+        packet[2 + worlds + world] = validation[world]
 
 
 @wp.func
@@ -113,14 +126,14 @@ def _append_monolithic_scalar_triplet(triplets: Any, row: int, column: int, valu
     if triplets.active_token[0] != triplets.token:
         return
     if row < 0 or row >= triplets.row_count or column < 0 or column >= triplets.column_count:
-        wp.atomic_max(triplets.status, 0, 3)
+        _fail_worlds(triplets.status, 3)
         return
     if not wp.isfinite(value):
-        wp.atomic_max(triplets.status, 0, 7)
+        _fail_worlds(triplets.status, 7)
         return
     slot = wp.atomic_add(triplets.count, 0, 1)
     if slot >= triplets.capacity:
-        wp.atomic_max(triplets.status, 0, 4)
+        _fail_worlds(triplets.status, 4)
         return
     triplets.rows[slot] = row
     triplets.columns[slot] = column
@@ -147,16 +160,16 @@ def _accumulate_monolithic_internal_x_block(
         or dynamic_particle_column < 0
         or dynamic_particle_column >= ax_internal_triplets.column_count
     ):
-        wp.atomic_max(ax_internal_triplets.status, 0, 3)
+        _fail_worlds(ax_internal_triplets.status, 3)
         return
     for i in range(3):
         for j in range(3):
             if not wp.isfinite(value[i, j]):
-                wp.atomic_max(ax_internal_triplets.status, 0, 7)
+                _fail_worlds(ax_internal_triplets.status, 7)
                 return
     slot = wp.atomic_add(ax_internal_triplets.count, 0, 1)
     if slot >= ax_internal_triplets.capacity:
-        wp.atomic_max(ax_internal_triplets.status, 0, 5)
+        _fail_worlds(ax_internal_triplets.status, 5)
         return
     ax_internal_triplets.rows[slot] = dynamic_particle_row
     ax_internal_triplets.columns[slot] = dynamic_particle_column
@@ -177,7 +190,7 @@ def _reserve_monolithic_contact_factor(factors: Any) -> int:
         return -1
     slot = wp.atomic_add(factors.count, 0, 1)
     if slot >= factors.capacity:
-        wp.atomic_max(factors.status, 0, 6)
+        _fail_worlds(factors.status, 6)
         return -1
     return slot
 
@@ -191,23 +204,23 @@ def _append_monolithic_contact_factor_triplets(
     if factors.active_token[0] != factors.token or global_triplets.active_token[0] != global_triplets.token:
         return
     if factor_index < 0 or factor_index >= factors.capacity:
-        wp.atomic_max(factors.status, 0, 3)
+        _fail_worlds(factors.status, 3)
         return
     weight = factors.weights[factor_index]
     zero = factors.weights.dtype(0.0)
     if not wp.isfinite(weight) or weight < zero:
-        wp.atomic_max(factors.status, 0, 8)
+        _fail_worlds(factors.status, 8)
         return
     begin, end = factors.offsets[factor_index], factors.offsets[factor_index + 1]
     if begin < 0 or end < begin or end > factors.values.shape[0] or end > factors.columns.shape[0]:
-        wp.atomic_max(factors.status, 0, 6)
+        _fail_worlds(factors.status, 6)
         return
     for i in range(begin, end):
         if factors.columns[i] < 0 or factors.columns[i] >= factors.scalar_dof_count:
-            wp.atomic_max(factors.status, 0, 3)
+            _fail_worlds(factors.status, 3)
             return
         if not wp.isfinite(factors.values[i]):
-            wp.atomic_max(factors.status, 0, 7)
+            _fail_worlds(factors.status, 7)
             return
     if weight == zero:
         return
@@ -227,13 +240,14 @@ class MonolithicLinearAssembly:
     global_scalar_triplets: Any
 
 
-def _create_triplets(struct_type, capacity, size, dtype, device, active_token, token):
+def _create_triplets(struct_type, capacity, size, dtype, device, active_token, token, worlds=1):
+    """``worlds`` sizes the status: one entry per world."""
     triplets = struct_type()
     triplets.rows = wp.zeros(capacity, dtype=int, device=device)
     triplets.columns = wp.zeros(capacity, dtype=int, device=device)
     triplets.values = wp.zeros(capacity, dtype=dtype, device=device)
     triplets.count = wp.zeros(1, dtype=int, device=device)
-    triplets.status = wp.zeros(1, dtype=int, device=device)
+    triplets.status = wp.zeros(worlds, dtype=int, device=device)
     triplets.capacity = capacity
     triplets.row_count = size
     triplets.column_count = size
@@ -253,28 +267,50 @@ def _validate_triplets(
 ):
     index = wp.tid()
     if rows[index] < 0 or rows[index] >= size or columns[index] < 0 or columns[index] >= size:
-        wp.atomic_max(status, 0, 3)
-    elif index_world[rows[index]] != index_world[columns[index]]:
-        # Worlds are not coupled. The entry is reported as an index outside its world's block, with
-        # the status of an index outside the matrix.
-        wp.atomic_max(status, 0, 3)
-    if not wp.isfinite(values[index]):
-        wp.atomic_max(status, 0, 7)
+        # An entry outside the matrix belongs to no world: every world fails.
+        _fail_worlds(status, 3)
+        if not wp.isfinite(values[index]):
+            _fail_worlds(status, 7)
+    else:
+        row_world, column_world = index_world[rows[index]], index_world[columns[index]]
+        if row_world != column_world:
+            # Worlds are not coupled. The entry is reported as an index outside its world's block, with
+            # the status of an index outside the matrix, for both worlds.
+            _fail_world(status, row_world, 3)
+            _fail_world(status, column_world, 3)
+        if not wp.isfinite(values[index]):
+            _fail_world(status, row_world, 7)
 
 
 @wp.kernel
-def _validate_bsr_finite(offsets: wp.array[int], values: wp.array[Any], status: wp.array[int]):
+def _assembly_failures(assembly: wp.array[int], status: wp.array[int]):
+    world = wp.tid()
+    if assembly[world] != 0:
+        status[world] = assembly[world]
+
+
+@wp.kernel
+def _validate_bsr_finite(
+    offsets: wp.array[int], values: wp.array[Any], row_world: wp.array[int], status: wp.array[int]
+):
     row = wp.tid()
     for index in range(offsets[row], offsets[row + 1]):
         if not wp.isfinite(values[index]):
-            wp.atomic_max(status, 0, 7)
+            _fail_world(status, _world_of(row_world, row), 7)
 
 
 @wp.kernel
-def _validate_aq_finite(values: wp.array2d[Any], status: wp.array[int]):
+def _validate_aq_finite(values: wp.array2d[Any], row_world: wp.array[int], status: wp.array[int]):
     row, column = wp.tid()
     if not wp.isfinite(values[row, column]):
-        wp.atomic_max(status, 0, 7)
+        _fail_world(status, _world_of(row_world, row), 7)
+
+
+@wp.kernel
+def _clear_failed_aq(values: wp.array2d[Any], row_world: wp.array[int], status: wp.array[int]):
+    row, column = wp.tid()
+    if status[_status_world(status, _world_of(row_world, row))] != 0:
+        values[row, column] = values.dtype(0.0)
 
 
 @wp.kernel
@@ -451,6 +487,7 @@ def build_scaling(
                 dynamic_diagonal,
                 self.dynamic_diagonal,
                 self._status,
+                self._global.status,
                 self.row_world,
                 self.floor_count,
                 matrix.offsets,
@@ -506,6 +543,7 @@ def build_mixed_scaling(
                 *inputs,
                 self.dynamic_diagonal,
                 self._status,
+                self._global.status,
                 self.row_world,
                 self.floor_count,
                 matrix.offsets,
@@ -551,6 +589,14 @@ def _build_mixed_scaling_device(self, dynamic_diagonal, coordinate_scale, coordi
         ],
         device=self.device,
     )
+    _keep_assembly_failures(self)
+
+
+def _keep_assembly_failures(self):
+    """A world whose assembly failed stays failed through the scaling, with the assembly's status: its
+    matrix block is empty, which a scaling may or may not notice."""
+    if self.layout.world_count > 1:
+        wp.launch(_assembly_failures, self.layout.world_count, [self._global.status, self._status], device=self.device)
 
 
 def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
@@ -579,3 +625,4 @@ def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
         ],
         device=self.device,
     )
+    _keep_assembly_failures(self)

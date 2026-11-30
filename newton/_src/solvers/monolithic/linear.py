@@ -14,6 +14,7 @@ from . import bsr, preconditioner
 from .bsr import (
     ASSEMBLY_STRUCTS,
     MonolithicLinearAssembly,
+    _clear_failed_aq,
     _create_triplets,
     _monolithic_scaled_matvec,
     _pack_assembly_counts,
@@ -23,6 +24,7 @@ from .bsr import (
     _validate_triplets,
 )
 from .bsr_reduction import (
+    _clear_failed_world_blocks,
     _fixed_bsr_publish_status,
     _FixedInternalBsrReduction,
     _FixedScalarBsrReduction,
@@ -112,6 +114,13 @@ class MonolithicLinearWorkspace:
         self.row_world = wp.array(worlds, dtype=int, device=device)
         # World of every dynamic particle, for the particle block triplets.
         self._particle_world = wp.array(worlds[layout.particle_rows()], dtype=int, device=device)
+        # World of every row of the dense tree blocks: one tree's rows, or the packed entries of every tree.
+        blocks = layout.articulation_ranges
+        if len(blocks) <= 1:
+            dense_world = np.full(layout.q_matrix_shape[0], worlds[blocks[0][1]] if blocks else 0, dtype=np.int32)
+        else:
+            dense_world = np.concatenate([np.full(count * count, worlds[start]) for _, start, count in blocks])
+        self._dense_world = wp.array(dense_world.astype(np.int32), dtype=int, device=device)
         # Where each world holds its tet rows (tet_rows.py); one block for one world.
         self.x_step = wp.vec2i(*layout.tet_row_step())
         self.compat_groups = wp.array(aliases, dtype=int, device=device)
@@ -191,6 +200,7 @@ class MonolithicLinearWorkspace:
             device,
             self._active_token,
             0,
+            worlds=layout.world_count,
         )
         self._scalar_reduction = _ScalarBsrReduction(
             capacities.global_scalar_triplet_count, self.device, use_cuda_graph=use_cuda_graph, dtype=dtype
@@ -203,6 +213,7 @@ class MonolithicLinearWorkspace:
             device,
             self._active_token,
             0,
+            worlds=layout.world_count,
         )
         factors = structs.factors()
         if contact_support is None:
@@ -236,9 +247,12 @@ class MonolithicLinearWorkspace:
         factors.token = 0
         self._factors = factors
         self._assembly_counts = wp.zeros(6, dtype=int, device=device)
-        self._assembly_result = wp.zeros(4, dtype=int, device=device)
+        # Stored entries of both matrices, then every world's status and every world's validation outcome.
+        self._assembly_result = wp.zeros(2 + 2 * layout.world_count, dtype=int, device=device)
+        #: Status of the last assembly, world by world.
+        self.assembly_statuses = (MonolithicLinearStatus.SUCCESS,) * layout.world_count
         # Outcome of the triplet validation when the fixed builders run without waiting for it.
-        self._validation = wp.zeros(1, dtype=int, device=device)
+        self._validation = wp.zeros(layout.world_count, dtype=int, device=device)
         n = layout.scalar_dof_count
         for name in (
             "dynamic_diagonal",
@@ -345,6 +359,8 @@ class MonolithicLinearWorkspace:
             self.device,
             use_cuda_graph=self.use_cuda_graph,
             dtype=self.dtype,
+            row_world=self._particle_world.numpy() if self.layout.world_count > 1 else None,
+            world_count=self.layout.world_count,
         )
         self._fixed_bsr = scalar, internal
         self.k_global_scalar_bsr, self.ax_internal_bsr3 = scalar.matrix, internal.matrix
@@ -481,6 +497,9 @@ class MonolithicLinearWorkspace:
         counts = [int(value) for value in packet[:3]]
         nnz = (0, 0)
         status = MonolithicLinearStatus.SUCCESS
+        worlds = self.layout.world_count
+        # Until the result below says otherwise, a failure is that of every world.
+        world_codes = None
         for index, (buffer, overflow) in enumerate(
             [
                 (self._global, MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW),
@@ -491,6 +510,9 @@ class MonolithicLinearWorkspace:
             code = int(packet[3 + index])
             if code:
                 status = MonolithicLinearStatus(code)
+                if worlds > 1 and buffer.status.shape[0] == worlds:
+                    # Every world failed in this buffer, each with its own status (read on this failure path).
+                    world_codes = [int(value) for value in buffer.status.numpy()]
                 break
             minimum = self._fixed_patterns[index][0].size if self._fixed_patterns is not None and index < 2 else 0
             if counts[index] < minimum:
@@ -507,18 +529,23 @@ class MonolithicLinearWorkspace:
             validation = self._validation if deferred else self._global.status
             self._validation.zero_()
             # Fixed-slot kernels write raw arrays, bypassing append-time validation.
-            for buffer, count, worlds in zip(
-                (self._global, self._internal), counts[:2], (self.row_world, self._particle_world), strict=True
-            ):
+            checked = tuple(
+                zip((self._global, self._internal), counts[:2], (self.row_world, self._particle_world), strict=True)
+            )
+            for buffer, count, worlds_of in checked:
                 if count:
                     wp.launch(
                         _validate_triplets,
                         count,
-                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, worlds, validation],
+                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, worlds_of, validation],
                         device=self.device,
                     )
             if not deferred:
-                status = MonolithicLinearStatus(int(self._global.status.numpy()[0]))
+                # The assembly stops here when no world is left; a world that failed alone is carried on.
+                codes = self._global.status.numpy()
+                if codes.all():
+                    status = MonolithicLinearStatus(int(codes[0]))
+                    world_codes = [int(value) for value in codes]
         if status == MonolithicLinearStatus.SUCCESS:
             try:
                 for (matrix, triplets), count in zip(
@@ -534,7 +561,10 @@ class MonolithicLinearWorkspace:
                             reduction.build(triplets, layout_identity=self.layout.identity)
                         if matrix is self.ax_internal_bsr3:
                             wp.launch(
-                                _fixed_bsr_publish_status, 1, [triplets.status, self._global.status], device=self.device
+                                _fixed_bsr_publish_status,
+                                worlds,
+                                [triplets.status, self._global.status],
+                                device=self.device,
                             )
                         continue
                     if matrix is self.k_global_scalar_bsr:
@@ -544,6 +574,7 @@ class MonolithicLinearWorkspace:
                             count,
                             layout_identity=self.layout.identity,
                             graphs=self._segment_graphs,
+                            row_world=self.row_world,
                         )
                         continue
                     arrays = (triplets.rows, triplets.columns, triplets.values)
@@ -556,23 +587,54 @@ class MonolithicLinearWorkspace:
                 status = MonolithicLinearStatus.BSR_BUILD_FAILURE
                 if deferred:
                     # Entries that failed validation are reported as such, as when it was awaited.
-                    status = MonolithicLinearStatus(int(self._validation.numpy()[0]) or int(status))
+                    failed = [int(code) for code in self._validation.numpy() if code]
+                    status = MonolithicLinearStatus(failed[0] if failed else int(status))
         if status == MonolithicLinearStatus.SUCCESS:
             # Finite local terms can overflow during owner or duplicate reductions.
-            for matrix in (self.k_global_scalar_bsr, self.ax_internal_bsr3):
+            blocks = (
+                (self.k_global_scalar_bsr, self.row_world),
+                (self.ax_internal_bsr3, self._particle_world),
+            )
+            for matrix, worlds_of in blocks:
                 if matrix.nrow:
                     wp.launch(
                         _validate_bsr_finite,
                         matrix.nrow,
-                        [matrix.offsets, matrix.values, self._global.status],
+                        [matrix.offsets, matrix.values, worlds_of, self._global.status],
                         device=self.device,
                     )
             wp.launch(
                 _validate_aq_finite,
                 self.aq_actor_dense.shape,
-                [self.aq_actor_dense, self._global.status],
+                [self.aq_actor_dense, self._dense_world, self._global.status],
                 device=self.device,
             )
+            if worlds > 1:
+                if not deferred:
+                    # A world that failed in the particle blocks alone is a failed world.
+                    wp.launch(
+                        _fixed_bsr_publish_status,
+                        worlds,
+                        [self._internal.status, self._global.status],
+                        device=self.device,
+                    )
+                # A world that failed keeps no block: the values of its rows are zeroed in the two matrices and
+                # the dense blocks. The builders check what the validation checks, so their status names every
+                # world the validation names.
+                for matrix, worlds_of in blocks:
+                    if matrix.nrow:
+                        wp.launch(
+                            _clear_failed_world_blocks,
+                            matrix.nrow,
+                            [matrix.offsets, matrix.values, worlds_of, self._global.status],
+                            device=self.device,
+                        )
+                wp.launch(
+                    _clear_failed_aq,
+                    self.aq_actor_dense.shape,
+                    [self.aq_actor_dense, self._dense_world, self._global.status],
+                    device=self.device,
+                )
             wp.launch(
                 _pack_assembly_result,
                 1,
@@ -586,11 +648,17 @@ class MonolithicLinearWorkspace:
                 device=self.device,
             )
             result = self._assembly_result.numpy()
-            # A failed validation is the status, as when the builders waited for it.
-            status = MonolithicLinearStatus(int(result[3]) or int(result[0]))
-            if status == MonolithicLinearStatus.SUCCESS:
-                nnz = (int(result[1]), int(result[2]))
-        self._valid = status == MonolithicLinearStatus.SUCCESS
+            # A failed validation is the status of its world, as when the builders waited for it.
+            world_codes = [int(result[2 + worlds + world]) or int(result[2 + world]) for world in range(worlds)]
+            status = MonolithicLinearStatus(next((code for code in world_codes if code), 0))
+            if not all(world_codes):
+                # The matrices serve the worlds that assembled.
+                nnz = (int(result[0]), int(result[1]))
+        if world_codes is None:
+            world_codes = [int(status)] * worlds
+        self.assembly_statuses = tuple(MonolithicLinearStatus(code) for code in world_codes)
+        # The matrices serve the worlds that assembled; the returned status is that of the first that did not.
+        self._valid = any(code == 0 for code in world_codes)
         return MonolithicLinearBuildResult(
             status,
             generation,
@@ -703,6 +771,10 @@ class MonolithicLinearWorkspace:
         self._scaling_valid = False
         self._factor_valid = False
         self._warm_start_key = None
+        failed = next((code for code in self.assembly_statuses if code != MonolithicLinearStatus.SUCCESS), None)
+        if failed is not None:
+            # This scaling does not look at the matrix: a world whose assembly failed would go on unnoticed.
+            return failed
         values = np.asarray(scale, dtype=self._native)
         if values.shape != self.scale.shape or not np.isfinite(values).all() or np.any(values <= 0):
             return MonolithicLinearStatus.INVALID_ARGUMENT

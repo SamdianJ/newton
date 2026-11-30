@@ -24,18 +24,26 @@ from .segment_graph import _SegmentGraphCache
 CONTACT_BATCH_CAPACITY = 8192
 
 
+@wp.func
+def _set_worlds(status: wp.array[int], code: int):
+    for world in range(status.shape[0]):
+        status[world] = code
+
+
 @wp.kernel
 def _reserve_pool_triplets(records: Any, flags: wp.array[int], triplets: Any, base: wp.array[int]):
     base[0] = -1
+    # A refusal is that of every world: the pool appends the entries of all of them at once. Worlds whose
+    # assembly failed elsewhere do not keep the others' contact entries out.
     if triplets.active_token[0] != triplets.token:
-        triplets.status[0] = 2
+        _set_worlds(triplets.status, 2)
     elif _all_worlds_failed(records.flags) or _all_worlds_failed(flags):
-        triplets.status[0] = 7
+        _set_worlds(triplets.status, 7)
     elif records.triplet_count[0] < 0 or records.triplet_count[0] > records.triplet_values.shape[0]:
-        triplets.status[0] = 1
+        _set_worlds(triplets.status, 1)
     elif triplets.count[0] < 0 or triplets.count[0] > triplets.capacity - records.triplet_count[0]:
-        triplets.status[0] = 4
-    elif triplets.status[0] == 0:
+        _set_worlds(triplets.status, 4)
+    elif not _all_worlds_failed(triplets.status):
         base[0] = triplets.count[0]
         triplets.count[0] += records.triplet_count[0]
 
@@ -43,7 +51,7 @@ def _reserve_pool_triplets(records: Any, flags: wp.array[int], triplets: Any, ba
 @wp.kernel
 def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], workers: int):
     i = wp.tid()
-    if base[0] < 0 or triplets.status[0] != 0:
+    if base[0] < 0:
         return
     while i < records.triplet_count[0]:
         triplets.rows[base[0] + i] = records.triplet_rows[i]

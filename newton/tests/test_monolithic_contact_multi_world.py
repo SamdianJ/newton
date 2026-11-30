@@ -5,6 +5,7 @@
 
 import unittest
 import warnings
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -14,6 +15,7 @@ import newton
 from newton._src.solvers.monolithic import contact_batch
 from newton._src.solvers.monolithic.actors import ActorTable, articulation_support, articulation_view
 from newton._src.solvers.monolithic.articulation import _TreeKinematics
+from newton._src.solvers.monolithic.bsr import ASSEMBLY_STRUCTS, _create_triplets
 from newton._src.solvers.monolithic.contact_pipeline import _SpatialContactObjective
 from newton._src.solvers.monolithic.contact_pool import _ContactPool, _ContactRows
 from newton._src.solvers.monolithic.contact_query import _ContactQuery
@@ -505,6 +507,118 @@ def test_pairs_of_different_trees_share_no_column(test, device):
             broken.initialize_pool(3 * broken.count, use_cuda_graph=False)
 
 
+def test_contact_tangent_by_world(test, device):
+    """The contact tangent is appended for the worlds that have one, whatever became of the others."""
+    worlds = [3, 0, 5]
+    count = len(worlds)
+    for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
+        batch = _Contact(worlds, device, dtype)
+        contact = batch.evaluate()
+        rows, total = batch.table.world_rows, batch.layout.scalar_dof_count
+        expected = [_world_triplets(contact, world, rows) for world in range(count)]
+        entries = int(contact.pool.records.triplet_count.numpy()[0])
+        test.assertGreater(min(len(part) for part in expected), 0)
+        token = wp.ones(1, dtype=int, device=device)
+        generation = [100]
+
+        def append(
+            status,
+            capacity=entries + 8,
+            contact=contact,
+            token=token,
+            generation=generation,
+            dtype=dtype,
+            total=total,
+            expected_token=1,
+        ):
+            """Append the pool's tangent to triplets whose worlds start with ``status``; return them."""
+            triplets = _create_triplets(
+                ASSEMBLY_STRUCTS[dtype].scalar, capacity, total, dtype, device, token, expected_token, worlds=count
+            )
+            triplets.status.assign(np.array(status, dtype=np.int32))
+            generation[0] += 1
+            identity = SimpleNamespace(contact_generation=contact.evaluation_generation, sequence=generation[0])
+            contact.assemble_tangent(SimpleNamespace(generation=identity, global_scalar_triplets=triplets))
+            return triplets
+
+        def appended(triplets, world, rows=rows):
+            n = int(triplets.count.numpy()[0])
+            row, column = triplets.rows.numpy()[:n], triplets.columns.numpy()[:n]
+            values = triplets.values.numpy()[:n]
+            own = (row >= world * rows) & (row < (world + 1) * rows) & (values != 0)
+            return sorted(
+                zip(
+                    (row[own] - world * rows).tolist(),
+                    (column[own] - world * rows).tolist(),
+                    values[own].tolist(),
+                    strict=True,
+                )
+            )
+
+        label = {"dtype": native.__name__}
+        triplets = append([0] * count)
+        with test.subTest(**label, check="whole"):
+            test.assertEqual(int(triplets.count.numpy()[0]), entries)
+            test.assertEqual(triplets.status.numpy().tolist(), [0] * count)
+            test.assertEqual([appended(triplets, world) for world in range(count)], expected)
+        # A world whose assembly failed elsewhere does not keep the other worlds' contact entries out.
+        for place in range(count):
+            status = [7 if world == place else 0 for world in range(count)]
+            triplets = append(status)
+            with test.subTest(**label, check="one world failed elsewhere", place=place):
+                test.assertEqual(int(triplets.count.numpy()[0]), entries)
+                test.assertEqual(triplets.status.numpy().tolist(), status)
+                test.assertEqual([appended(triplets, world) for world in range(count)], expected)
+        # Nothing is appended when no world is left, or when the entries do not fit: a failure of every world.
+        triplets = append([7] * count)
+        with test.subTest(**label, check="every world failed elsewhere"):
+            test.assertEqual(int(triplets.count.numpy()[0]), 0)
+        triplets = append([0] * count, capacity=entries - 1)
+        with test.subTest(**label, check="capacity"):
+            test.assertEqual(int(triplets.count.numpy()[0]), 0)
+            test.assertEqual(triplets.status.numpy().tolist(), [4] * count)
+        # Triplets of an assembly that is no longer open, and a pool whose entry count is not one of its
+        # storage: refused for every world.
+        triplets = append([0] * count, expected_token=2)
+        with test.subTest(**label, check="stale assembly"):
+            test.assertEqual(int(triplets.count.numpy()[0]), 0)
+            test.assertEqual(triplets.status.numpy().tolist(), [2] * count)
+        records = contact.pool.records
+        records.triplet_count.fill_(records.triplet_values.shape[0] + 1)
+        triplets = append([0] * count)
+        records.triplet_count.fill_(entries)
+        with test.subTest(**label, check="entry count"):
+            test.assertEqual(int(triplets.count.numpy()[0]), 0)
+            test.assertEqual(triplets.status.numpy().tolist(), [1] * count)
+        # A world whose contact failed appends zeros on its rows; the others append what they have alone.
+        k, good = batch.kinematics, batch.x.numpy()
+        particles = batch.model.particle_count // count
+        for place in range(count):
+            own = np.arange(place * particles, (place + 1) * particles)
+            bad = good.copy()
+            bad[int(own[np.argmax(good[own, 2])]), 2] = np.inf
+            x = wp.array(bad, dtype=contact.vector, device=device)
+            contact.evaluate(x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
+            triplets = append([0] * count)
+            with test.subTest(**label, check="one world's contact failed", place=place):
+                test.assertEqual(triplets.status.numpy().tolist(), [0] * count)
+                for world in range(count):
+                    test.assertEqual(appended(triplets, world), [] if world == place else expected[world])
+        # Every world's contact failed: the append is refused for all.
+        contact.evaluate(
+            wp.array(np.full_like(good, np.inf), dtype=contact.vector, device=device),
+            k.poses,
+            k.com,
+            k.jt,
+            k.jw,
+            dt=mws.DT,
+        )
+        triplets = append([0] * count)
+        with test.subTest(**label, check="every world's contact failed"):
+            test.assertEqual(int(triplets.count.numpy()[0]), 0)
+            test.assertEqual(triplets.status.numpy().tolist(), [7] * count)
+
+
 def test_candidates_by_world(test, device):
     """Worlds standing in the same place: each world's samples and candidates are those it has alone."""
     for worlds in WORLD_SETS:
@@ -964,6 +1078,7 @@ for function in (
     test_contact_rows_by_world,
     test_rigid_shapes_by_world,
     test_geometry_failures_stay_in_their_world,
+    test_contact_tangent_by_world,
     test_candidate_shares,
     test_pairs_of_different_trees_share_no_column,
     test_rows_fail_by_world,
