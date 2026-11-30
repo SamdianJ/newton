@@ -53,10 +53,13 @@ RECIPES = {
 }
 ACCEPTANCE = {"precision": "fp32", "use_cuda_graph": True, "pcg_mode": "production", "max_time_s": None, "mounts": []}
 CONFIGURATION_KEYS = frozenset({*ACCEPTANCE, "device", "publish_policy"})
-# Recorded variables an acceptance run may set: the Warp cache, the import path (bound by the Newton import
-# check) and the device selection (bound by the device check). Any other WARP_/NEWTON_/CUDA_ variable can
+# Recorded variables an acceptance run may set: the Warp cache, the import path (Newton and Warp must come from
+# the run's tree and venv, checked separately), the device selection (the GPU is recorded) and the CUDA toolkit
+# location, which Warp reads only when it builds its own libraries. Any other WARP_/NEWTON_/CUDA_ variable can
 # change what is compiled or computed, so it makes the run diagnostic.
-ENVIRONMENT_ALLOWED = frozenset({"WARP_CACHE_PATH", "PYTHONPATH", "CUDA_VISIBLE_DEVICES"})
+ENVIRONMENT_ALLOWED = frozenset(
+    {"WARP_CACHE_PATH", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "CUDA_PATH", "CUDA_ROOT", "CUDA_VERSION"}
+)
 CHECK_KEYS = frozenset({"metric", "op", "limit", "scale_of", "factor", "offset", "note"})
 OPS = frozenset({"<=", ">=", "<", ">", "==", "within"})
 TIME_TOL = 1e-9
@@ -193,6 +196,10 @@ def acceptance_problems(manifest, gates, *, evaluator, method):
         problems.append(
             f"publish_policy {configuration.get('publish_policy')!r} is not the method's {method.get('publish_policy')!r}"
         )
+    warp = (manifest.get("environment") or {}).get("warp_path")
+    root = manifest.get("source_root")
+    if not warp or not root or not Path(warp).resolve().is_relative_to((Path(root) / ".venv").resolve()):
+        problems.append(f"Warp was imported from {warp!r}, not from the run's venv {root!r}/.venv")
     variables = manifest.get("environment_variables")
     if variables is None:
         problems.append("the run records no environment variables")
@@ -210,7 +217,8 @@ def control_problems(manifest, control, recipe, allowed):
     problems = []
     if control.get("git_status") is None or control.get("git_status"):
         problems.append("the control run had uncommitted changes or no recorded git status")
-    for key in ("source_sha", "recipe_sha256", "method_sha256", "configuration", "scene"):
+    keys = ("source_sha", "recipe_sha256", "method_sha256", "configuration", "scene", "environment_variables")
+    for key in (*keys, "environment"):
         if control.get(key) != manifest.get(key):
             problems.append(f"the control run's {key} differs")
     cases = recipe.get("cases", {})
@@ -355,10 +363,13 @@ def evaluate_e2(arrays, recipe, method, case):
             plate, box = group["plate"], group["mass_kg"]
             on_plate = box * g * (np.sin(theta) if expect == "stick" else mu * np.cos(theta))
             load = plate["mass_kg"] * g * np.sin(theta) + on_plate
-            speed = _creep_speed(v_s, load / (plate["mu"] * (plate["mass_kg"] + box) * g * np.cos(theta)))
+            ratio = load / (plate["mu"] * (plate["mass_kg"] + box) * g * np.cos(theta))
+            if ratio >= 1.0:
+                raise ValueError(f"E2 group {group['name']}: the plate cannot hold (load ratio {ratio:.3f} >= 1)")
+            speed = _creep_speed(v_s, ratio)
             y = carrier[:, column].astype(np.float64)
             out["carrier_creep_m"] = float(np.max(np.abs(y[window] - y[window][0])))
-            out["carrier_creep_analytic_m"] = None if speed is None else float(speed * (t[window][-1] - t[window][0]))
+            out["carrier_creep_analytic_m"] = float(speed * (t[window][-1] - t[window][0]))
         groups[group["name"]] = out
     return {"groups": groups}
 
@@ -633,10 +644,16 @@ def main(argv=None):
                 issues.append(f"the control run is case {control_manifest.get('case')!r}, not {negative['case']!r}")
             refusals += [f"control: {issue}" for issue in issues]
             if not issues and method is not None:
-                control = evaluate(control_manifest, control_arrays, recipe, method)
+                try:
+                    control = evaluate(control_manifest, control_arrays, recipe, method)
+                except ValueError as error:
+                    refusals.append(f"control: the recipe is inconsistent: {error}")
     if refusals:
         return _refuse(args.run_dir, refusals)
-    metrics = evaluate(manifest, arrays, recipe, method)
+    try:
+        metrics = evaluate(manifest, arrays, recipe, method)
+    except ValueError as error:
+        return _refuse(args.run_dir, [f"the recipe is inconsistent: {error}"])
     (args.run_dir / "criteria.json").write_text(json.dumps(metrics, indent=2, default=float) + "\n")
     verdict = gate_verdict(
         metrics,

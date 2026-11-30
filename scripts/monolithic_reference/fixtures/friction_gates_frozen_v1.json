@@ -2,7 +2,7 @@
   "version": 1,
   "status": "PROPOSED",
   "acceptance_branch": "SamiulJ/monolithic-p9f",
-  "approval": "PROPOSED at P9f PR0 (2026-11-30); not frozen. E1 limits are those of the fork test (354827ad), chosen by its author on code that included e62345a4; the E1 step-status limits are PENDING the R1 decision (U1) after the E1 baseline. E2 and E3 limits are analytic and set before any E2 or E3 result (user decision U3): 5% relative error on fitted rates, creep at most 1.2 times the regularized-law rate plus 0.2 mm,  the R-R plate's own creep at most 1.2 times its regularized rate plus 0.2 mm, penetration 5% of the smallest dimension (P9d precedent), stopped fraction 1% (P9d precedent) and no rollback.",
+  "approval": "PROPOSED at P9f PR0 (2026-11-30); not frozen. E1 limits are those of the fork test (354827ad), chosen by its author on code that included e62345a4; the E1 step-status limits are PENDING the R1 decision (U1) after the E1 baseline. E2 and E3 limits are analytic and set before any E2 or E3 result (user decision U3): 5% relative error on fitted rates, creep at most 1.2 times the regularized-law rate plus 0.2 mm, the R-R plate's own creep at most 1.2 times its regularized rate plus 0.2 mm, penetration 5% of the smallest dimension (P9d precedent), stopped fraction 1% (P9d precedent) and no rollback.",
   "acceptance": "FP32 CUDA production graph; FP64, CPU and graph-off runs are diagnostic",
   "scenes": {
     "E1": {

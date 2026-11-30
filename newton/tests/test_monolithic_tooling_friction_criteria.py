@@ -107,7 +107,11 @@ class _Run:
             "git_status": "",
             "git_status_end": "",
             "source_files_changed_during_run": [],
-            "environment": {"newton": str(self.root / "newton/__init__.py")},
+            "environment": {
+                "newton": str(self.root / "newton/__init__.py"),
+                "warp_path": str(self.root / ".venv/lib/warp/__init__.py"),
+                "warp": "1.17.0",
+            },
             "environment_variables": {"WARP_CACHE_PATH": "/cache"},
             "recipe": recipe,
             "recipe_sha256": fc._sha256(self.root / recipe),
@@ -280,12 +284,17 @@ class TestCommitBindings(unittest.TestCase):
             ({"manifest": {**m, "environment_variables": {"WARP_MODE": "debug"}}}, "['WARP_MODE']"),
             ({"manifest": {**m, "environment_variables": {"NEWTON_RUN_X": "1"}}}, "['NEWTON_RUN_X']"),
             ({"manifest": {k: v for k, v in m.items() if k != "environment_variables"}}, "no environment variables"),
+            ({"manifest": {**m, "environment": {**m["environment"], "warp_path": "/other/warp/__init__.py"}}}, "Warp"),
         )
         for keywords, word in cases:
             with self.subTest(word=word):
                 problems = self.acceptance(**keywords)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(word, problems[0])
+
+    def test_toolkit_location_variables_are_allowed(self):
+        variables = {"WARP_CACHE_PATH": "/c", "CUDA_HOME": "/usr/local/cuda", "CUDA_VERSION": "12.9"}
+        self.assertEqual(self.acceptance({**self.run.manifest, "environment_variables": variables}), [])
 
     def test_control_provenance(self):
         recipe = _recipe("E1")
@@ -300,6 +309,8 @@ class TestCommitBindings(unittest.TestCase):
             ({"configuration": {**m["configuration"], "precision": "fp64"}}, "configuration"),
             ({"git_status": " M x.py"}, "uncommitted"),
             ({"case": "lock"}, "not another case"),
+            ({"environment_variables": {"WARP_CACHE_PATH": "/cache", "WARP_MODE": "debug"}}, "environment_variables"),
+            ({"environment": {**m["environment"], "warp": "1.16.0"}}, "environment"),
         ):
             with self.subTest(word=word):
                 problems = fc.control_problems(m, {**control, **change}, recipe, allowed)
@@ -493,6 +504,18 @@ class TestRates(unittest.TestCase):
                     self.assertEqual(bool(failed), expected, failed)
                     self.assertTrue(all(word in n for n in failed), failed)
 
+    def test_plate_creep_matches_hand_computed_values(self):
+        """Hand values: stick ratio tan(20 deg)/0.9; slide ratio (0.5 sin + 0.05*0.33 cos)/(0.9*0.55 cos)."""
+        groups = fc.evaluate_e2(_e2_arrays("material"), self.e2, METHOD2, "material")["groups"]
+        self.assertAlmostEqual(groups["stack_stick"]["carrier_creep_analytic_m"], 2.282561e-4, delta=1e-9)
+        self.assertAlmostEqual(groups["stack_slide"]["carrier_creep_analytic_m"], 2.260362e-4, delta=1e-9)
+
+    def test_a_plate_that_cannot_hold_is_a_recipe_error(self):
+        recipe = copy.deepcopy(self.e2)
+        next(g for g in recipe["groups"] if g["name"] == "stack_stick")["plate"]["mu"] = 0.3
+        with self.assertRaisesRegex(ValueError, "plate cannot hold"):
+            fc.evaluate_e2(_e2_arrays("material"), recipe, METHOD2, "material")
+
     def test_e2_rejects_a_group_whose_expectation_contradicts_its_mu(self):
         recipe = copy.deepcopy(self.e2)
         recipe["groups"][0]["mu"] = 0.1
@@ -602,6 +625,37 @@ class TestInclineScene(unittest.TestCase):
             FrictionInclineScene(_recipe("E2"), method, case="material", device="cpu")
 
 
+class TestTraceReplay(unittest.TestCase):
+    """The X2 floating-hand replay counts attempts, so rollbacks neither hang it nor cut the last step."""
+
+    def replay(self, rollbacks):
+        from scripts.monolithic_reference import feature_off_trace  # noqa: PLC0415
+
+        class Scene:
+            def __init__(self, *args, **kwargs):
+                self.steps, self.solver, self.state, self.left = 0, "solver", "state", rollbacks
+
+            def step(self):
+                if self.left:
+                    self.left -= 1
+                else:
+                    self.steps += 1
+
+        with (
+            mock.patch("scripts.monolithic_reference.floating_hand_scenes.FloatingHandScene", Scene),
+            mock.patch("scripts.monolithic_reference.floating_hand_scenes.load_recipe", lambda path: {}),
+        ):
+            return feature_off_trace._floating_self("cuda:0", "fp32", True)
+
+    def test_replay_bound(self):
+        start = json.loads((FIXTURES / "floating_hand_fixed_fist_self_v1.json").read_text())["window_steps"][0]
+        self.assertEqual(self.replay(0)[:2], ("solver", "state"))
+        # Reaching the start on the last allowed attempt (start rollbacks, then start steps) still succeeds.
+        self.assertEqual(self.replay(start)[:2], ("solver", "state"))
+        with self.assertRaisesRegex(RuntimeError, "reached step"):
+            self.replay(start + 1)
+
+
 class TestCommandLine(unittest.TestCase):
     """End to end on run directories: REFUSED, FAIL, PASS and DIAGNOSTIC, and the README generator."""
 
@@ -681,6 +735,59 @@ class TestCommandLine(unittest.TestCase):
         code, verdict = self.run_main(run_dir, "--control", str(self.dir / "base"), manifest=run.manifest)
         self.assertEqual(verdict["verdict"], "REFUSED")
         self.assertIn("no negative control", verdict["reasons"][0])
+
+    def test_control_identity_and_environment(self):
+        """A bound control's identity is in the verdict; a control from another environment is refused."""
+        e3 = _recipe("E3")
+        arrays = {}
+        for case in ("spin_sphere", "spin_sphere_off"):
+            t = _times(e3["cases"][case]["end_s"], e3["dt_s"])
+            spin = np.full_like(t, e3["cases"][case]["omega0_rad_per_s"])
+            arrays[case] = _steps(t, scene_arrays={"spin_rate": spin, "clearance_m": np.zeros_like(t)})
+        main = _Run(self.dir / "src", scene="E3", case="spin_sphere", arrays=arrays["spin_sphere"][0])
+        main.manifest.update(counts=arrays["spin_sphere"][1], planned_end_s=e3["cases"]["spin_sphere"]["end_s"])
+        control = _Run(self.dir / "src", scene="E3", case="spin_sphere_off", arrays=arrays["spin_sphere_off"][0])
+        control.manifest.update(
+            counts=arrays["spin_sphere_off"][1], planned_end_s=e3["cases"]["spin_sphere_off"]["end_s"]
+        )
+        control_dir = control.write(self.dir / "control")
+        run_dir = main.write(self.dir / "run")
+        code, verdict = self.run_main(run_dir, "--control", str(control_dir), manifest=main.manifest, frozen=True)
+        self.assertIn(verdict["verdict"], ("PASS", "FAIL"))
+        self.assertEqual(verdict["control_run"]["manifest_sha256"], fc._sha256(control_dir / "manifest.json"))
+        self.assertEqual(verdict["control_run"]["newton"], control.manifest["environment"]["newton"])
+        self.assertEqual(verdict["control_run"]["case"], "spin_sphere_off")
+        control.manifest["environment_variables"] = {"WARP_CACHE_PATH": "/cache", "WARP_MODE": "debug"}
+        other_dir = control.write(self.dir / "control-debug")
+        code, verdict = self.run_main(run_dir, "--control", str(other_dir), manifest=main.manifest, frozen=True)
+        self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
+        self.assertTrue(any("environment_variables differs" in r for r in verdict["reasons"]), verdict["reasons"])
+
+    def test_inconsistent_recipe_is_refused(self):
+        run, _ = self.e2_run("base")
+        recipe_path = Path(run.manifest["source_root"]) / run.manifest["recipe"]
+        recipe = json.loads(recipe_path.read_text())
+        next(g for g in recipe["groups"] if g["name"] == "stack_slide")["plate"]["mu"] = 0.2
+        recipe_path.write_text(json.dumps(recipe))
+        run.manifest["recipe_sha256"] = fc._sha256(recipe_path)
+        code, verdict = self.run_main(run.write(self.dir / "inconsistent"), manifest=run.manifest)
+        self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
+        self.assertIn("plate cannot hold", verdict["reasons"][0])
+
+    def test_report_marks_stale_refused_and_unjudged_runs(self):
+        run, run_dir = self.e2_run("judged")
+        self.run_main(run_dir, manifest=run.manifest)
+        self.assertNotIn("stale verdict", friction_report.report([run_dir]))
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        manifest["total_seconds"] = 1.0
+        (run_dir / "manifest.json").write_text(json.dumps(manifest))
+        self.assertIn("stale verdict", friction_report.report([run_dir]))
+        dirty = _Run(self.dir / "src", scene="E2", case="material", git_status=" M x.py", git_status_end=" M x.py")
+        dirty_dir = dirty.write(self.dir / "dirty")
+        self.run_main(dirty_dir, manifest=run.manifest)
+        self.assertIn("**Verdict: REFUSED**", friction_report.report([dirty_dir]))
+        _, fresh = self.e2_run("unjudged")
+        self.assertIn("no `verdict.json`", friction_report.report([fresh]))
 
     def test_a_control_from_another_commit_is_refused(self):
         lock = _Run(self.dir / "src", case="lock", planned_end_s=5.0)

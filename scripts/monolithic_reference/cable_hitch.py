@@ -64,6 +64,15 @@ def _digests():
     return {str(p.relative_to(SOURCE)): hashlib.sha256(p.read_bytes()).hexdigest() for p in _source_files()}
 
 
+def _device_identity(device):
+    """The GPU (name, architecture, driver) or CPU the run computes on."""
+    resolved = wp.get_device(device)
+    identity = {"device_name": resolved.name, "device_arch": getattr(resolved, "arch", None)}
+    if resolved.is_cuda:
+        identity["cuda_driver_version"] = list(wp.get_cuda_driver_version())
+    return identity
+
+
 def load_recipe(path):
     """The E1 recipe; its fixture constants must equal the fixture module the run imports."""
     recipe = json.loads(Path(path).read_text())
@@ -295,8 +304,10 @@ def main(argv=None):
             "python": platform.python_version(),
             "numpy": np.__version__,
             "warp": wp.__version__,
+            "warp_path": wp.__file__,
             "newton": newton.__file__,
             "scipy": importlib.metadata.version("scipy"),
+            **_device_identity(args.device),
         },
     }
     write_json(args.output / "manifest.json", manifest)

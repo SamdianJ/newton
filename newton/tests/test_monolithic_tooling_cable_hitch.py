@@ -5,6 +5,7 @@
 
 import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -237,13 +238,13 @@ class TestRunnerRecord(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "run"
+            argv = ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "lock", "--output", str(output)]
             with (
                 mock.patch.object(cable_hitch, "rollout", return_value=(arrays, summary)),
                 mock.patch("builtins.print"),
+                mock.patch.dict(os.environ, {"WARP_CACHE_PATH": "/cache", "CUDA_HOME": "/cuda"}, clear=True),
             ):
-                code = cable_hitch.main(
-                    ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "lock", "--output", str(output)]
-                )
+                code = cable_hitch.main([*argv, "--device", "cpu"])
             self.assertEqual(code, 0)
             manifest, loaded = friction_criteria.load_run(output)
             self.assertEqual(manifest["status"], "COMPLETE")
@@ -254,6 +255,21 @@ class TestRunnerRecord(unittest.TestCase):
             metrics = friction_criteria.evaluate(manifest, loaded, recipe, method)
             self.assertTrue(metrics["steps"]["window_complete"], metrics["steps"]["window_problem"])
             self.assertEqual(metrics["e1"]["passages"], [])
+            # The record carries what the acceptance check reads; on CPU only the device settings are diagnostic.
+            self.assertEqual(manifest["environment_variables"], {"CUDA_HOME": "/cuda", "WARP_CACHE_PATH": "/cache"})
+            frozen = {"status": "FROZEN"}
+            with (
+                mock.patch.object(friction_criteria, "committed_fixture", lambda name, commit: ("x", frozen)),
+                mock.patch.object(friction_criteria, "_on_branch", lambda commit, branch: True),
+            ):
+                issues = friction_criteria.acceptance_problems(
+                    manifest,
+                    {"acceptance_branch": "SamiulJ/monolithic-p9f"},
+                    evaluator={"head": manifest["source_sha"], "git_status": ""},
+                    method=method,
+                )
+            self.assertEqual(len(issues), 2, issues)
+            self.assertTrue(issues[0].startswith("use_cuda_graph") and issues[1].startswith("device"), issues)
 
     def test_a_failed_rollout_is_recorded_with_its_reason(self):
         summary = {"counts": {"CONVERGED": 0, "STOPPED_ACCEPTED": 0}, "stopped_steps": [], "rollbacks": []}
@@ -267,9 +283,8 @@ class TestRunnerRecord(unittest.TestCase):
                 mock.patch.object(cable_hitch, "rollout", return_value=(arrays, summary)),
                 mock.patch("builtins.print"),
             ):
-                code = cable_hitch.main(
-                    ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "control", "--output", str(output)]
-                )
+                argv = ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "control", "--output", str(output)]
+                code = cable_hitch.main([*argv, "--device", "cpu"])
             manifest = json.loads((output / "manifest.json").read_text())
         self.assertEqual(code, 1)
         self.assertEqual(manifest["status"], "FAILED")

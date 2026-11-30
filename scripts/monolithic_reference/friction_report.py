@@ -12,9 +12,14 @@ with their reasons, never merged) and a media section. A run without
 """
 
 import argparse
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _value(value):
@@ -28,6 +33,8 @@ def run_section(run_dir):
     manifest = json.loads((run_dir / "manifest.json").read_text())
     verdict_path = run_dir / "verdict.json"
     verdict = json.loads(verdict_path.read_text()) if verdict_path.is_file() else None
+    stale = verdict is not None and verdict.get("verdict") != "REFUSED"
+    stale = stale and (verdict.get("run") or {}).get("manifest_sha256") != _sha256(run_dir / "manifest.json")
     scene, case = manifest.get("scene"), manifest.get("case")
     configuration = manifest.get("configuration") or {}
     lines = [f"## {scene} / {case}", ""]
@@ -42,6 +49,9 @@ def run_section(run_dir):
         f"| Precision / device / CUDA graph | {configuration.get('precision')} / {configuration.get('device')} / "
         f"{configuration.get('use_cuda_graph')} |",
         f"| Run status | {manifest.get('status')}{'; ' + manifest['error'] if manifest.get('error') else ''} |",
+        f"| Newton / Warp | `{(manifest.get('environment') or {}).get('newton')}` / "
+        f"`{(manifest.get('environment') or {}).get('warp_path')}` |",
+        f"| GPU | {(manifest.get('environment') or {}).get('device_name')} |",
         f"| Wall time | {_value(manifest.get('total_seconds'))} s |",
     ]
     counts = manifest.get("counts") or {}
@@ -56,10 +66,19 @@ def run_section(run_dir):
     ]
     if verdict is None:
         lines += ["**Not judged**: no `verdict.json`.", ""]
+    elif stale:
+        lines += ["**Not judged**: `verdict.json` was written for another `manifest.json` (stale verdict).", ""]
     elif verdict["verdict"] == "REFUSED":
         lines += ["**Verdict: REFUSED**", "", *[f"- {reason}" for reason in verdict["reasons"]], ""]
     else:
-        lines += [f"**Verdict: {verdict['verdict']}** (gates: {verdict['gate_outcome']})", ""]
+        evaluator = verdict.get("evaluator") or {}
+        lines += [
+            f"**Verdict: {verdict['verdict']}** (gates: {verdict['gate_outcome']})",
+            "",
+            f"Judged by `friction_criteria.py` sha256 `{str(evaluator.get('criteria_sha256'))[:16]}` at "
+            f"`{evaluator.get('head')}`, gates sha256 `{str(verdict.get('gates_sha256'))[:16]}`.",
+            "",
+        ]
         for issue in verdict.get("configuration_issues") or []:
             lines.append(f"- not an acceptance run: {issue}")
         negative = verdict.get("negative_control")
