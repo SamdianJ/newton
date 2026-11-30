@@ -239,8 +239,8 @@ def test_contact_rows_by_world(test, device):
             test.assertTrue(np.all(status == 0), status)
             test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
             if count > 2:
-                # The candidates of the batch are staged in several chunks, those of a world alone in one.
-                test.assertGreater(sum(contact._spatial.mode_counts), contact._batch.batch_capacity)
+                # One class of candidates of the batch is cut into several chunks; chunks are cut class by class.
+                test.assertGreater(max(contact._spatial.mode_counts), contact._batch.batch_capacity)
             # Two energy terms of every world, world by world, in storage that is bound once.
             test.assertEqual((contact.energy.shape, contact.absolute_energy.shape), ((2 * count,),) * 2)
             test.assertTrue(contact.energy.is_contiguous and contact.absolute_energy.is_contiguous)
@@ -255,6 +255,8 @@ def test_contact_rows_by_world(test, device):
                 single = alone.evaluate()
                 with test.subTest(dtype=native.__name__, worlds=count, world=world):
                     test.assertEqual(single.flags.numpy()[0], 0)
+                    # Each class of candidates of a world alone fits one chunk.
+                    test.assertLessEqual(max(single._spatial.mode_counts), single._batch.batch_capacity)
                     expected = single.residual.numpy()
                     test.assertGreater(np.count_nonzero(expected), 0)
                     test.assertEqual(residual[world * rows : (world + 1) * rows].tobytes(), expected.tobytes())
@@ -408,6 +410,7 @@ def test_candidate_shares(test, device):
         warnings.simplefilter("ignore", RuntimeWarning)
         candidates, dropped = batch.candidates()
     test.assertEqual(len(candidates), 0)
+    test.assertEqual((int(batch.spatial.query.count.numpy()[0]), int(batch.spatial.count.numpy()[0])), (0, 0))
     test.assertEqual(batch.spatial.query.world_dropped.numpy().tolist(), found.tolist())
     test.assertEqual(dropped, int(found.sum()))
     # The share given is one world's; a query of several worlds needs its faces' worlds and an equal split.
@@ -821,6 +824,36 @@ def test_stream_shares(test, device):
                         test.assertEqual((outputs["status"], outputs["counts"]), ((0, 4, 0), (0, 8, 4)))
 
 
+def test_stream_conclusion_in_graphs(test, device):
+    """With captured graphs a world flagged by a row sum reports the same on capture and on replay, and recovers."""
+    worlds = [3, 0, 5]
+    count, capacity, batch = len(worlds), 8, 4
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        good = _batch_payload(worlds, native, np.arange(5 * count))
+        bad = _batch_payload(worlds, native, np.arange(5 * count))
+        bad["residual"][0, 1] = bad["residual"][4, 0] = native(np.finfo(native).max / 1.5)
+        pool = _world_pool(count, capacity, dtype, device, batch_capacity=batch, use_cuda_graph=device.is_cuda)
+        reference = _world_pool(count, capacity, dtype, device, batch_capacity=batch)
+        _stream(reference, good, batch)
+        expected = [_world_outputs(reference, world, count) for world in range(count)]
+        # The first evaluation captures the graphs, the second replays them.
+        for round_ in range(2):
+            _stream(pool, bad, batch)
+            with test.subTest(dtype=native.__name__, round=round_):
+                failed = _world_outputs(pool, 0, count)
+                test.assertEqual(failed["counts"], (0, 8, 0))
+                test.assertEqual(failed["status"][2] & 4, 4)
+                test.assertEqual(failed["identities"], [])
+                for world in range(1, count):
+                    test.assertEqual(_world_outputs(pool, world, count), expected[world])
+        for round_ in range(2):
+            _stream(pool, good, batch)
+            with test.subTest(dtype=native.__name__, recovered=round_):
+                test.assertEqual([_world_outputs(pool, world, count) for world in range(count)], expected)
+        if device.is_cuda:
+            test.assertEqual(pool.graphs.captures["contact_stream_finish"], 1)
+
+
 def test_pool_failures_stay_in_their_world(test, device):
     """A world over its share, or with a nonfinite contact, fails alone: the others are as without it."""
     worlds = [3, 0, 5]
@@ -936,6 +969,7 @@ for function in (
     test_rows_fail_by_world,
     test_pool_worlds_as_alone,
     test_stream_shares,
+    test_stream_conclusion_in_graphs,
     test_pool_failures_stay_in_their_world,
 ):
     add_function_test(TestContactMultiWorld, function.__name__, function, devices=get_test_devices())
