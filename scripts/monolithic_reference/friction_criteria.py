@@ -613,6 +613,9 @@ def main(argv=None):
     parser.add_argument("--gates", type=Path, required=True)
     parser.add_argument("--control", type=Path, help="the negative-control run directory, when the case has one")
     args = parser.parse_args(argv)
+    # An earlier judgement never outlives this one, even if this one stops on an error.
+    for name in ("verdict.json", "criteria.json"):
+        (args.run_dir / name).unlink(missing_ok=True)
     manifest, arrays = load_run(args.run_dir)
     gates = json.loads(args.gates.read_text())
     gates_sha256 = _sha256(args.gates)

@@ -796,9 +796,14 @@ class TestCommandLine(unittest.TestCase):
 
     def test_only_recipe_errors_are_reported_as_recipe_errors(self):
         run, run_dir = self.e2_run("crash")
+        self.run_main(run_dir, manifest=run.manifest)
+        self.assertTrue((run_dir / "verdict.json").is_file())
         with mock.patch.object(fc, "evaluate", side_effect=ValueError("array of sample 0")):
             with self.assertRaisesRegex(ValueError, "array of sample 0"):
                 self.run_main(run_dir, manifest=run.manifest)
+        # The crashed re-judge leaves no earlier verdict or criteria behind.
+        self.assertFalse((run_dir / "verdict.json").exists())
+        self.assertFalse((run_dir / "criteria.json").exists())
 
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")
