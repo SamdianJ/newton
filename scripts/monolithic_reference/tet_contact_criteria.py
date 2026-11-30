@@ -723,7 +723,10 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
 
     Samples within ``reach`` of dst's surface in either frame are compared; the approach is the decrease
     of their signed distance (positive = moving toward or into dst), so a sample that tunnels from just
-    outside to deep inside within one step is caught. Deep samples carry upper-bound depths.
+    outside to deep inside within one step is caught. Both distances are exact: a sample within ``reach``
+    in one frame is within ``reach`` plus the largest motion of the src samples and dst vertices between
+    the frames in the other, so candidate boxes inflated by that pad hold its nearest triangle. (Inflated
+    by ``reach`` alone, a sample beyond reach in one frame kept an upper-bound distance there.)
     """
     if near_now is None:
         ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach)
@@ -731,8 +734,13 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
     union = np.union1d(near_now, previous_ids).astype(np.int64)
     if not len(union):
         return 0.0, near_now
-    a, *_ = surface_signed_distance(src.samples(x_prev)[union], dst.tri_points(x_prev), reach)
-    b, *_ = surface_signed_distance(src.samples(x_now)[union], dst.tri_points(x_now), reach)
+    before, after = src.samples(x_prev)[union], src.samples(x_now)[union]
+    tri_before, tri_after = dst.tri_points(x_prev), dst.tri_points(x_now)
+    motion = float(np.max(np.linalg.norm(after - before, axis=1))) + float(
+        np.max(np.linalg.norm(tri_after - tri_before, axis=2))
+    )
+    a, *_ = surface_signed_distance(before, tri_before, reach + motion)
+    b, *_ = surface_signed_distance(after, tri_after, reach + motion)
     return float(max(0.0, np.max(a - b))), near_now
 
 

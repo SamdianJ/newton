@@ -486,6 +486,28 @@ class TestEnergyAndForce(unittest.TestCase):
         still, _ = relative_approach(b, a, rest, rest, reach, previous)
         self.assertEqual(still, 0.0)
 
+    def test_relative_approach_uses_exact_distances_for_samples_entering_reach(self):
+        """A block that drops 0.6 mm from 1.27 mm above its neighbour shows a 0.6 mm approach. Its samples were beyond
+        reach in the previous frame, and one raised corner of the lower top face passes a box filter inflated by reach
+        alone, so the previous distance of the other samples came from that corner (an upper bound, E3 step 49: 27.8 mm
+        for an exact 0.68 mm)."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        lower = v.copy()
+        corner = int(np.argmax(v @ np.array([1.0, 1.0, 1.0])))
+        lower[corner, 2] += 4.0e-4
+        rest = np.vstack([lower, v + np.array([0.0, 0.0, 0.04 + 1.27e-3])])
+        tet_all = np.vstack([tets, tets + len(v)])
+        a = Body(0, (0, len(v)), (0, len(tets)), tet_all, rest)
+        b = Body(1, (len(v), 2 * len(v)), (len(tets), 2 * len(tets)), tet_all, rest)
+        moved = rest.copy()
+        moved[len(v) :, 2] -= 6.0e-4
+        reach = 0.001
+        previous = relative_approach(b, a, rest, rest, reach, np.empty(0, dtype=np.int64))[1]
+        self.assertEqual(len(previous), 0)
+        value, near = relative_approach(b, a, rest, moved, reach, previous)
+        self.assertGreater(len(near), 0)
+        self.assertAlmostEqual(value, 6.0e-4, delta=1e-9)
+
     def test_plate_energy(self):
         """Driven plates: kinetic m v^2 / 2 and PD spring ke (q - target)^2 / 2 against the recipe target."""
         recipe = load_recipe(RECIPES["E2"])
