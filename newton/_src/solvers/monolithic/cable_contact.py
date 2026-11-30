@@ -449,6 +449,7 @@ class _CableContact:
         self.velocity_scale = _positive(
             config.get("friction_velocity_scale", 0.01), "friction_velocity_scale", numpy_dtype
         )
+        self._numpy_dtype = numpy_dtype
 
         ranges, positions, particles, radii = [], [], [], []
         for obj in cables:
@@ -507,6 +508,9 @@ class _CableContact:
         self.pairs = wp.zeros(capacity, dtype=wp.vec4i, device=self.device)
         self.lag_load = wp.zeros(capacity if self.mu else 0, dtype=self.vector, device=self.device)
         self.lag_bary = wp.zeros(capacity if self.mu else 0, dtype=self.dtype, device=self.device)
+        # The friction falloff v_s * dt changes with every step size: a device value, not a graph parameter.
+        self._falloff = wp.zeros(1, dtype=self.dtype, device=self.device)
+        self._falloff_value = None
         self._query_count = wp.zeros(1, dtype=wp.uint64, device=self.device)
         buckets = 1 << max(1, (2 * self.segment_count - 1).bit_length())
         self.heads = wp.zeros(buckets, dtype=int, device=self.device)
@@ -706,19 +710,25 @@ class _CableContact:
         )
         count, capacity = self._candidate_count, self.pairs.size
         span = capacity if count is None else min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0
-        falloff = self.velocity_scale * dt if self.mu else 0.0
+        if self.mu:
+            falloff = self._numpy_dtype(self.velocity_scale) * self._numpy_dtype(dt)
+            if not np.isfinite(falloff) or falloff <= 0:
+                raise ValueError(f"Cable friction needs a positive finite falloff velocity_scale * dt; dt = {dt!r}")
+            if falloff != self._falloff_value:
+                self._falloff.fill_(self.dtype(falloff))
+                self._falloff_value = falloff
         self.graphs.run(
             "cable_contact_response",
-            (span, falloff),
-            buffers,
-            lambda: self._evaluate(steps, span, falloff),
+            (span,),
+            (*buffers, self._falloff),
+            lambda: self._evaluate(steps, span),
             warmup=False,
         )
         self.pool.evaluate(candidate_count=self._candidate_count)
         self.evaluation_generation += 1
         self.assembled_generation = -1
 
-    def _evaluate(self, steps, span, falloff):
+    def _evaluate(self, steps, span):
         wp.copy(self.flags, self.query_flags)
         self._summary_counts.zero_()
         self._overlaps.zero_()
@@ -755,7 +765,7 @@ class _CableContact:
                         self.lag_load,
                         self.lag_bary,
                         self.dtype(self.mu),
-                        self.dtype(falloff),
+                        self._falloff,
                         self.pool.candidates,
                         self.flags,
                     ],

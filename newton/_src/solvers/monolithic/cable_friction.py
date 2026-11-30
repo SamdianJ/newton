@@ -48,7 +48,9 @@ def freeze_patches(
     if i >= count[0] or i >= pairs.shape[0] or flags[0] != 0:
         return
     zero = type(stiffness)(0.0)
+    # Unloaded and non-segment pairs keep zero load and coordinate, so the arrays do not depend on slot history.
     normal_load[i] = normal_load.dtype(zero)
+    bary[i] = zero
     sample, seg, kind = pairs[i][0], pairs[i][1], pairs[i][2]
     if kind != 0:
         return
@@ -100,7 +102,7 @@ def add_friction(
     normal_load: wp.array[Any],
     bary: wp.array[Any],
     mu: Any,
-    falloff: Any,
+    falloff_value: wp.array[Any],
     candidates: Any,
     flags: wp.array[int],
 ):
@@ -112,6 +114,7 @@ def add_friction(
     zero, one = type(mu)(0.0), type(mu)(1.0)
     if load == zero:
         return
+    falloff = falloff_value[0]
     n = load_vector / load
     sample, target = pairs[i][0], pairs[i][1]
     e = tables.sample_edge[sample]

@@ -711,6 +711,74 @@ def test_restart_paths_agree_with_joints_and_cable_contact(test, device):
                     np.testing.assert_array_equal(geometry[0][key], value, err_msg=key)
 
 
+def test_restart_paths_agree_with_cable_friction(test, device):
+    """With lagged cable friction on, the geometry and the domain restart publish the same step, bit for bit.
+
+    The friction patches (load, normal, material coordinate) are frozen from the step start and rebuilt at
+    every candidate refresh from it, so the restart point's refresh reproduces them exactly (P9f PR1).
+    """
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            published = {}
+            for trigger in ("contact_geometry", "domain"):
+                points, chains = strands()
+                run, state = cable_contact_solver(
+                    points,
+                    chains,
+                    config={"self": False, "inter": True, "friction_coefficient": 0.35},
+                    ground=-0.0019,
+                    gravity=(0.0, 0.0, -9.81),
+                    device=device,
+                    precision=SolverMonolithic.Precision(precision),
+                )
+                control, dt = run.create_control(), 1e-3
+                velocity = state.particle_qd.numpy()
+                # The upper cable creeps along the lower one (slip below the falloff v_s * dt), so friction acts.
+                velocity[len(points) // 2 :, 0] = 0.005
+                state.particle_qd.assign(velocity)
+                run.reset_state(state, dt=dt)
+                run.step(state, state, control, dt=dt)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                test.assertGreater(float(np.abs(run._cable_contact.lag_load.numpy()).max()), 0.0)
+                batch = run._contact._batch
+                evaluate, calls = batch.evaluate, []
+
+                def rejected_prediction(*args, evaluate=evaluate, calls=calls, batch=batch, **kwargs):
+                    evaluate(*args, **kwargs)
+                    calls.append(1)
+                    if len(calls) == 1:
+                        wp.launch(
+                            _report_sample,
+                            1,
+                            [batch.flags, 0, int(ContactStatus.INVALID_GEOMETRY)],
+                            device=batch.device,
+                        )
+
+                original, domain_calls = run._domain, []
+
+                def first_outside(candidate, original=original, domain_calls=domain_calls):
+                    domain_calls.append(candidate)
+                    return False if len(domain_calls) == 1 else original(candidate)
+
+                with ExitStack() as stack:
+                    if trigger == "contact_geometry":
+                        stack.enter_context(patch.object(batch, "evaluate", side_effect=rejected_prediction))
+                    else:
+                        stack.enter_context(patch.object(run, "_domain", side_effect=first_outside))
+                    run.step(state, state, control, dt=dt)
+                stats = run.last_stats
+                test.assertTrue(stats.converged, f"{trigger}: {stats.status}: {stats.failure_reason}")
+                test.assertEqual(stats.predictor_fallbacks, 1)
+                test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+                test.assertGreater(float(np.abs(run._cable_contact.lag_load.numpy()).max()), 0.0)
+                published[trigger] = (snapshot(state), stats.nonlinear_iterations, stats.line_search_iterations)
+            geometry, domain = published["contact_geometry"], published["domain"]
+            test.assertEqual(geometry[1:], domain[1:])
+            test.assertEqual(geometry[0].keys(), domain[0].keys())
+            for key, value in domain[0].items():
+                np.testing.assert_array_equal(geometry[0][key], value, err_msg=key)
+
+
 def test_restart_keeps_prescribed_cable_targets(test, device):
     """A restarted step keeps prescribed cable vertices and angles on their control targets.
 
@@ -893,6 +961,7 @@ for _test in (
     test_restart_without_accepted_trial_rolls_back,
     test_restart_refuses_concurrent_failures,
     test_restart_paths_agree_with_joints_and_cable_contact,
+    test_restart_paths_agree_with_cable_friction,
     test_restart_keeps_prescribed_cable_targets,
     test_restart_trigger_table,
 ):

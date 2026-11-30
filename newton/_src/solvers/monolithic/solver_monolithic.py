@@ -1206,7 +1206,8 @@ class SolverMonolithic(SolverBase):
             and not self._rigid.has_torque
             and not self._floating.has_torque
             and (self._cloth_contact is None or self._cloth_contact.mu == 0.0)
-            and (self._cable_contact is None or self._cable_contact.mu == 0.0)
+            # Cable friction freezes its load, normal and material points at the step start, so within a
+            # step it is a potential of the positions and keeps the energy variational.
         )
 
     def _trial_evaluation(self, dt, *, device_result=False):
