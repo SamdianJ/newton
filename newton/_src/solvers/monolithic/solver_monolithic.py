@@ -153,7 +153,10 @@ class SolverMonolithic(SolverBase):
     material points, tangent plane and net compressive load are frozen at the
     step start. The law reaches sliding friction at the velocity scale. Below
     it, smooth friction allows creep; it carries no cross-step stick history.
-    Rolling and twist friction are outside this centerline model.
+    Its Newton tangent is exact, except that a patch already sliding at the
+    step start uses the curvature of the friction energy's quadratic upper
+    bound along the slip. Rolling and twist friction are outside this
+    centerline model.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

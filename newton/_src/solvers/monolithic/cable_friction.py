@@ -36,13 +36,18 @@ def freeze_patches(
     flags: wp.array[int],
     normal_load: wp.array[Any],
     bary: wp.array[Any],
+    velocity: wp.array[Any],
+    velocity_scale: Any,
+    sliding: wp.array[int],
 ):
     """Assign one shear contact to each connected, loaded arc seen by a sample.
 
     Method A' sums segment loads and subtracts each shared vertex load. Walking
     outwards adds only nonnegative segment-minus-vertex increments. The closest
     feature owns the net load; disconnected arcs (including a second strand of
-    the same cable) retain separate contact frames.
+    the same cable) retain separate contact frames. ``sliding`` records whether
+    the patch's tangential relative velocity at the step start exceeded the
+    velocity scale.
     """
     i = wp.tid()
     if i >= count[0] or i >= pairs.shape[0] or flags[0] != 0:
@@ -51,6 +56,7 @@ def freeze_patches(
     # Unloaded and non-segment pairs keep zero load and coordinate, so the arrays do not depend on slot history.
     normal_load[i] = normal_load.dtype(zero)
     bary[i] = zero
+    sliding[i] = 0
     sample, seg, kind = pairs[i][0], pairs[i][1], pairs[i][2]
     if kind != 0:
         return
@@ -90,7 +96,12 @@ def freeze_patches(
             load += wp.max(zero, neighbor_load - vertex_load)
             current = neighbor
     bary[i] = t
-    normal_load[i] = (delta / distance) * (load * tables.sample_weight[sample])
+    n = delta / distance
+    normal_load[i] = n * (load * tables.sample_weight[sample])
+    c, d, xi = tables.seg_a[seg], tables.seg_b[seg], tables.sample_xi[sample]
+    relative = velocity[a] + xi * (velocity[b] - velocity[a]) - (velocity[c] + t * (velocity[d] - velocity[c]))
+    if wp.length(relative - wp.dot(relative, n) * n) > velocity_scale:
+        sliding[i] = 1
 
 
 @wp.kernel
@@ -101,6 +112,7 @@ def add_friction(
     pairs: wp.array[wp.vec4i],
     normal_load: wp.array[Any],
     bary: wp.array[Any],
+    sliding: wp.array[int],
     mu: Any,
     falloff_value: wp.array[Any],
     candidates: Any,
@@ -130,8 +142,8 @@ def add_friction(
     if rho > zero:
         v = across / rho
     u = wp.cross(v, n)
-    # Same cubic regularization as rigid/cloth contact, with a fixed normal
-    # plane, material coordinates and load throughout this step.
+    # Same cubic regularization (energy) as rigid/cloth contact, with a fixed normal
+    # plane, material coordinates and load throughout this step; the sliding tangent differs (below).
     cap = mu * load
     slope, radial, transverse = cap, zero, zero
     psi = rho - falloff / type(mu)(3.0)
@@ -142,12 +154,15 @@ def add_friction(
         transverse = (cap / falloff) * (type(mu)(2.0) - r)
         psi = rho * r * (one - r / type(mu)(3.0))
     else:
-        # Sliding: the exact Hessian has no curvature along the slip, so a Newton step from a sliding point
-        # overshoots the stick zone (width falloff) and flips the slip each iteration (P9f-FRIC-01). Use the
-        # curvature cap / rho of the majorizing quadratic instead: psi'(rho) / rho does not increase, so this
-        # quadratic bounds the friction energy from above. Energy and residual are unchanged.
         transverse = cap / rho
-        radial = transverse
+        # The exact Hessian has no curvature along the slip here. For a patch that was sliding at the step
+        # start, a Newton step from a sliding iterate can overshoot the stick zone (width falloff) and flip the
+        # slip each iteration when the answer is stick (P9f-FRIC-01); it uses the curvature cap / rho of the
+        # majorizing quadratic instead (psi'(rho) / rho does not increase, so that quadratic bounds the friction
+        # energy from above). A patch that started at rest keeps the exact tangent, which reaches a sliding
+        # answer in one step where the majorizer converges only linearly. Energy and residual are unchanged.
+        if sliding[i] != 0:
+            radial = transverse
     gradient = slope * u
     candidates.energy[i, 1] = cap * psi
     candidates.energy_magnitude[i, 1] = cap * psi

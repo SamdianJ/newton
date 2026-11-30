@@ -801,9 +801,10 @@ class TestCommandLine(unittest.TestCase):
         with mock.patch.object(fc, "evaluate", side_effect=ValueError("array of sample 0")):
             with self.assertRaisesRegex(ValueError, "array of sample 0"):
                 self.run_main(run_dir, manifest=run.manifest)
-        # The crashed re-judge leaves no earlier verdict or criteria behind.
+        # The crashed re-judge leaves no earlier verdict or criteria in place; they are kept aside.
         self.assertFalse((run_dir / "verdict.json").exists())
         self.assertFalse((run_dir / "criteria.json").exists())
+        self.assertTrue((run_dir / "verdict.previous.json").is_file())
 
     def test_report_labels_a_verdict_without_a_manifest_hash(self):
         run, run_dir = self.e2_run("old")

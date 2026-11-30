@@ -245,20 +245,24 @@ to the physical thresholds is used to grant the concession.
 Cable-to-cable friction
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Set the experimental cable-contact dictionary's ``friction_coefficient`` to a
-nonnegative value (default zero). This coefficient is separate from shape
+Set the experimental cable-contact dictionary's ``friction_coefficient`` to
+a nonnegative value (default zero). This coefficient is separate from shape
 friction. Both self and inter-cable contacts use it. The optional
 ``friction_velocity_scale`` sets the transition to sliding in m/s (default
 0.01). For each Gauss or end sample, connected loaded target segments form
 one patch. Its normal load is the sum of segment loads less the shared
-vertex contributions. The closest target feature represents the patch.
-Its material interpolation, normal and load are lagged at step start.
-The two tangential displacement components contribute to the objective,
-residual, contact reaction and implicit tangent. The maximum shear is the
-coefficient times the lagged load. A newly formed patch gains friction next
-step. Near zero slip the response is regularized, so there is no static
-friction: under a tangential load :math:`F_t` below :math:`\mu N` a contact
-creeps at the steady speed
+vertex contributions. The closest target feature represents the patch. Its
+material interpolation, normal and load are lagged at step start. The two
+tangential displacement components contribute to the objective, residual,
+contact reaction and implicit tangent. The tangent is the exact Hessian
+except for a sliding patch that was already sliding at the step start: there
+the curvature along the slip is that of the quadratic upper bound of the
+friction energy (the curvature across it), so Newton does not overshoot into
+stick, while a patch that starts sliding from rest keeps the exact tangent.
+The maximum shear is the coefficient times the lagged load. A newly formed
+patch gains friction next step. Near zero slip the response is regularized,
+so there is no static friction: under a tangential load :math:`F_t` below
+:math:`\mu N` a contact creeps at the steady speed
 
 .. math::
 
