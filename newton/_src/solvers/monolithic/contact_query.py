@@ -397,7 +397,9 @@ class _ContactQuery:
         self.count = wp.zeros(1, dtype=int, device=self.device)
         self.dropped = wp.zeros(1, dtype=wp.int64, device=self.device)
         self.status = wp.zeros(1, dtype=int, device=self.device)
-        # Candidates found and dropped by each world. One world: the totals themselves.
+        # Candidates found and dropped by each world while the shares limit them. One world: the totals
+        # themselves. Several worlds whose every potential candidate has its reserved place: left at zero, as
+        # nothing can drop there and the total is counted at once.
         self.share = capacity // self.world_count
         several = self.world_count > 1
         self.world_counts = wp.zeros(self.world_count, dtype=int, device=self.device) if several else self.count
@@ -414,7 +416,7 @@ class _ContactQuery:
         # Every potential candidate of every world fits the world's share: positions are reserved, nothing drops.
         potential = np.bincount(worlds, weights=sizes, minlength=self.world_count) if len(sizes) else np.zeros(1)
         self._full_capacity = bool(np.all(potential <= self.share))
-        limited = several and not self._full_capacity
+        limited = self._by_world = several and not self._full_capacity
         # Each world stages within its share; the worlds' candidates are then placed one after another.
         self._world_keys = wp.empty(capacity if limited else 0, dtype=wp.uint64, device=self.device)
         self._world_kept = wp.zeros(self.world_count if limited else 0, dtype=int, device=self.device)
@@ -511,7 +513,7 @@ class _ContactQuery:
         self._prepare_bounds(face_lo, face_hi, target_lo, target_hi)
         output_keys = self._keys if sort else self._result_keys
         # Several worlds with shares that do not hold every potential candidate stage by world first.
-        staged_keys = self._world_keys if self._world_keys.size else output_keys
+        staged_keys = self._world_keys if self._by_world else output_keys
         if self.bvh is not None:
             self._update_finite_bounds()
             self.bvh.refit()
@@ -598,7 +600,8 @@ class _ContactQuery:
                 ],
                 device=self.device,
             )
-        if self._world_keys.size:
+        if self._by_world:
+            # Also for shares of zero: the totals are what the worlds found and dropped.
             wp.launch(
                 _close_world_candidates,
                 1,
@@ -612,12 +615,13 @@ class _ContactQuery:
                 ],
                 device=self.device,
             )
-            wp.launch(
-                _compact_world_candidates,
-                self.capacity,
-                [self._world_keys, self._world_kept, self._world_prefix, self.share, output_keys, self._indices],
-                device=self.device,
-            )
+            if self.capacity:
+                wp.launch(
+                    _compact_world_candidates,
+                    self.capacity,
+                    [self._world_keys, self._world_kept, self._world_prefix, self.share, output_keys, self._indices],
+                    device=self.device,
+                )
         if not sort:
             return
         keys, scratch = self._keys, self._scratch_keys

@@ -802,20 +802,25 @@ def _pool_row_flags(records: Any, energy: wp.array[int], residual: wp.array[int]
        finite flags the world.
     """
     world = wp.tid()
-    records.voided[world] = 1
+    if records.voided[world] != 0:
+        # Concluded already: a captured graph executes the end of an evaluation more than once, and the
+        # flags a row sum set must not be taken for an invalid contact the second time.
+        return
     if records.flags[world] != 0:
+        records.voided[world] = 1
         records.requested[world] = 0
         records.dropped[world] = 0
         records.admitted[world] = 0
     elif records.requested[world] > capacity:
+        records.voided[world] = 1
         records.dropped[world] += records.admitted[world]
         records.admitted[world] = 0
     else:
         records.flags[world] = energy[world] | residual[world] | force[world]
         if records.flags[world] != 0:
+            records.voided[world] = 1
             records.admitted[world] = 0
         else:
-            records.voided[world] = 0
             records.used[world] = records.requested[world]
 
 
@@ -1331,6 +1336,7 @@ class _ContactPool:
             "dropped",
             "accepted",
             "admitted",
+            "voided",
             "support_count",
             "energy_count",
             "force_count",

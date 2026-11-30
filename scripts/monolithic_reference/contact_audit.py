@@ -344,7 +344,7 @@ def _contact_at(run, frame, start, dt, *, sparse=False, frozen=None, allow_taint
     if run._contact_spatial:
         query(frame if frozen is None else frozen, False, refresh=True)
     query(frame, False)
-    if c.flags.numpy()[0] or c.start_flags.numpy()[0]:
+    if c.flags.numpy().any() or c.start_flags.numpy().any():
         raise ValueError("Invalid native contact audit")
     if c.evaluation_diagnostics()["tainted"] and not allow_tainted:
         raise ValueError("Capacity overflow cannot qualify complete contacts")

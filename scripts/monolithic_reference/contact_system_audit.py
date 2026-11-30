@@ -107,7 +107,7 @@ class ContactSystemAudit:
         self._contact(run._original, begin=True)
         self._contact(run._accepted, begin=False)
         batch = self.complete._contact._batch
-        if batch.flags.numpy()[0] or batch.start_flags.numpy()[0]:
+        if batch.flags.numpy().any() or batch.start_flags.numpy().any():
             raise ValueError("Invalid complete native contact residual")
         if self.shell_residual is not None:
             # Published block.raw already includes contact. Reevaluate noncontact shell

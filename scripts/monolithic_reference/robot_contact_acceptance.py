@@ -228,7 +228,7 @@ class RobotContactRecorder:
         keys, omitted_sum = [], np.zeros(4)
         for mode in b._chunks():
             b._stage(args, mode, run._dt, begin=False)
-            if b._flags.numpy()[0]:
+            if b._flags[:1].numpy()[0]:
                 raise ValueError("Invalid full robot diagnostic geometry")
             n = int(b.pool.candidates.count.numpy()[0])
             ids = b.pool.candidates.identities.numpy()[:n]
