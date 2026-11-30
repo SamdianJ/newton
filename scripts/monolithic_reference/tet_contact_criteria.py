@@ -84,11 +84,12 @@ GATE_FIELDS = {
     "dcd": {"scenes", "definition"},
     "diagnostics": None,
 }
-# Frozen recipes (user approval 2026-11-21) and their pinned sha256: a PASS needs both the pinned bytes on disk
-# and the same content recorded in the run manifest.
+# Frozen recipes (user approval 2026-11-21; E3 v2 2026-11-30) and their pinned sha256: a PASS needs both the pinned
+# bytes on disk and the same content recorded in the run manifest. E3 v1 (5 mm drops) stays for the tet-contact-off
+# bitwise trace; its top layer landed on the rebounding bottom layer beyond the DCD limit.
 _E1 = ("tet_contact_e1_stack_frozen_v1.json", "a740d889abade1fee7750c3c97f225f4d2e72abce0944406e96c1393973ca292")
 _E2 = ("tet_contact_e2_balls_frozen_v1.json", "b9b2040b7dbe464c8847a396395670a71026aacf66b30824d6910b3c2bba275a")
-_E3 = ("tet_contact_e3_bin_frozen_v1.json", "0bda4d5936c412ecff822df8745edbb9fbbaac4c8a438d5f72ff86a6eb10aa0b")
+_E3 = ("tet_contact_e3_bin_frozen_v2.json", "800ba265d1ffa5f6590992840c3ef98f4f4f689125bca86c157f1dcf9fc66ec1")
 _SINGLE = ("tet_contact_single_frozen_v1.json", "bb519f3b21b1ed2cc38995be27593cab94141087849eb4a07aacbe5ab51ba80e")
 CANONICAL_RECIPES = {"E1": _E1, "E2": _E2, "E3": _E3, "single-cube": _SINGLE, "single-ball": _SINGLE}
 GATED_SCENES = ("E1", "E2", "E3")

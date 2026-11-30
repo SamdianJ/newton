@@ -66,7 +66,7 @@ FIXTURES = ROOT / "scripts/monolithic_reference/fixtures"
 RECIPES = {
     "E1": FIXTURES / "tet_contact_e1_stack_frozen_v1.json",
     "E2": FIXTURES / "tet_contact_e2_balls_frozen_v1.json",
-    "E3": FIXTURES / "tet_contact_e3_bin_frozen_v1.json",
+    "E3": FIXTURES / "tet_contact_e3_bin_frozen_v2.json",
     "single": FIXTURES / "tet_contact_single_frozen_v1.json",
 }
 GATES = json.loads((FIXTURES / "tet_contact_gates_frozen_v1.json").read_text())
