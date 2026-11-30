@@ -143,7 +143,8 @@ def capture_output(run, boundary, result):
     arrays = {
         "residual": run._complete_r.numpy().copy(),
         "tet_flags": run._tet.flags.numpy().copy(),
-        "contact_flags": run._contact.flags.numpy().copy(),
+        # Status of every world, then the smallest contact sample that failed.
+        "contact_flags": np.r_[run._contact.flags.numpy(), run._contact._batch.flag_key.numpy()],
         "contact_r": run._contact.residual.numpy().copy(),
     }
     if run._contact_pool:

@@ -24,7 +24,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "_src/solvers/monolithic"
 _INTEGER_ARRAYS = ("wp.array[int]", "wp.array[wp.int32]", "wp.array[wp.int64]", "wp.array[wp.uint64]")
 _INTEGER_CASTS = ("int", "wp.int32", "wp.int64", "wp.uint64")
 # Reviewed struct fields with a nonliteral integer increment; check the declared dtype before adding one.
-_INTEGER_FIELDS = {("contact_pool.py", "_reserve_contacts", "records.requested")}
+_INTEGER_FIELDS = {("contact_pool.py", "_request_contacts", "records.requested")}
 
 
 def _integer_increment(value):

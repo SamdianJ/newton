@@ -11,9 +11,18 @@ import numpy as np
 import warp as wp
 
 from .actors import articulation_support
-from .contact import _freeze_orientation, _geometry_type, _law, _reset_flags, _response, _validate_start
+from .contact import (
+    CHUNK_FLAG_HEADER,
+    _chunk_failed,
+    _freeze_orientation,
+    _geometry_type,
+    _law,
+    _reset_chunk_flags,
+    _response,
+    _validate_start,
+)
 from .contact_actor import _absolute_matrix, _actor_geometry, _center, _point_column, _point_column_magnitude
-from .contact_pool import _ContactPool, _ContactRows
+from .contact_pool import _all_worlds_failed, _ContactPool, _ContactRows, _flag_worlds, _world_table
 from .contact_roundoff import _abs_vector
 from .contact_sampling import _shared_prefix
 from .segment_graph import _SegmentGraphCache
@@ -60,11 +69,11 @@ def _validate_selection(
     i = wp.tid()
     n = count[0]
     if status[0] != 0 or n < 0 or n > ids.shape[0]:
-        wp.atomic_or(records.flags, 0, 2)
+        _flag_worlds(records.flags, 2)
         return
     while i < n:
         if ids[i] >= wp.uint64(limit) or (i > 0 and ids[i] <= ids[i - 1]):
-            wp.atomic_or(records.flags, 0, 2)
+            _flag_worlds(records.flags, 2)
         i += workers
 
 
@@ -99,13 +108,20 @@ def _select_sparse_chunk(
     end = lo + 0
     begin[0] = start + offset
     count[0] = wp.max(0, wp.min(capacity, end - start - offset))
-    if records.flags[0] != 0:
+    if _all_worlds_failed(records.flags):
         count[0] = 0
 
 
 @wp.kernel
 def _load_contact_chunk(
-    all_samples: Any, batch: Any, first: wp.array[int], candidates: Any, selected: wp.array[wp.uint64], sparse: bool
+    all_samples: Any,
+    batch: Any,
+    first: wp.array[int],
+    candidates: Any,
+    selected: wp.array[wp.uint64],
+    sparse: bool,
+    identity_world: wp.array[int],
+    flags: wp.array[int],
 ):
     i = wp.tid()
     if i < candidates.count[0]:
@@ -113,6 +129,9 @@ def _load_contact_chunk(
         if sparse:
             key = int(selected[key])
         candidates.identities[i] = wp.uint64(key)
+        if identity_world.shape[0] != 0:
+            # The world of the sample, for the failures of this chunk.
+            flags[CHUNK_FLAG_HEADER + flags[2] + i] = identity_world[key]
         candidates.support_counts[i] = 0
         candidates.force_counts[i] = 0
         for axis in range(2):
@@ -185,28 +204,42 @@ def _copy_contact_geometry(source: Any, target: Any, ids: wp.array[wp.uint64], c
 
 
 @wp.kernel
-def _merge_contact_chunk_flags(flags: wp.array[int], chunk: wp.array[int], ids: wp.array[wp.uint64], records: Any):
-    if chunk[0] != 0:
-        wp.atomic_max(flags, 0, chunk[0])
+def _reset_world_flags(flags: wp.array[int], key: wp.array[int]):
+    flags[wp.tid()] = 0
+    key[0] = 2147483647
+
+
+@wp.kernel
+def _merge_contact_chunk_flags(
+    flags: wp.array[int], key: wp.array[int], chunk: wp.array[int], ids: wp.array[wp.uint64], records: Any
+):
+    # A chunk's failures stay with the worlds of the samples that failed.
+    world = wp.tid()
+    status = chunk[CHUNK_FLAG_HEADER + world]
+    if status != 0:
+        wp.atomic_max(flags, world, status)
+        wp.atomic_or(records.flags, world, wp.where(status == 1, 4, 2))
+    if world == 0 and chunk[0] != 0:
         identity = int(-1)
         if chunk[1] >= 0 and chunk[1] < ids.shape[0]:
             identity = int(ids[chunk[1]])
-        wp.atomic_min(flags, 1, identity)
-        wp.atomic_or(records.flags, 0, wp.where(chunk[0] == 1, 4, 2))
+        wp.atomic_min(key, 0, identity)
 
 
 @wp.kernel
 def _contact_pool_start_flags(records: Any, flags: wp.array[int]):
-    if flags[0] != 0:
-        wp.atomic_or(records.flags, 0, wp.where(flags[0] == 1, 4, 2))
+    world = wp.tid()
+    if flags[world] != 0:
+        wp.atomic_or(records.flags, world, wp.where(flags[world] == 1, 4, 2))
 
 
 @wp.kernel
-def _contact_pool_failure(flags: wp.array[int], records: Any):
-    if records.flags[0] != 0:
-        status = wp.where((records.flags[0] & 4) != 0, 1, 2)
-        wp.atomic_max(flags, 0, status)
-        wp.atomic_min(flags, 1, -1)
+def _contact_pool_failure(flags: wp.array[int], key: wp.array[int], records: Any):
+    world = wp.tid()
+    if records.flags[world] != 0:
+        status = wp.where((records.flags[world] & 4) != 0, 1, 2)
+        wp.atomic_max(flags, world, status)
+        wp.atomic_min(key, 0, -1)
 
 
 @wp.kernel
@@ -309,7 +342,7 @@ def _project_contact_chunk(
     response: Any,
 ):
     i = wp.tid()
-    if i >= candidates.count[0] or flags[0] != 0:
+    if i >= candidates.count[0] or _chunk_failed(flags, i):
         return
     source, target = samples.sources[i] + 0, samples.targets[i] + 0
     if source == -3:
@@ -550,17 +583,18 @@ class _ContactBatch:
             ("com", model.body_com.numpy().astype(contact.numpy_dtype), self.vector),
         ):
             setattr(self.support, name, wp.array(values, dtype=scalar, device=self.device))
-        shapes, triangles = contact.shapes.numpy(), contact.triangles.numpy()
+        triangles = contact.triangles.numpy()
         n = contact.legacy_count
+        legacy_targets, legacy_faces, legacy_slots = contact.legacy_samples()
         legacy = {
             "sources": np.full(n, -1, np.int32),
-            "targets": np.tile(shapes, len(triangles) * 3),
-            "faces": np.repeat(np.arange(len(triangles)), 3 * len(shapes)),
-            "slots": np.tile(np.repeat(np.arange(3), len(shapes)), len(triangles)),
+            "targets": legacy_targets,
+            "faces": legacy_faces,
+            "slots": legacy_slots,
             "points": np.zeros((n, 3)),
             "normals": np.zeros((n, 3)),
-            "area": np.repeat(contact.area.numpy(), 3 * len(shapes)),
-            "gaps": np.tile(contact.parameters[4] + contact.margins.numpy()[shapes], len(triangles) * 3),
+            "area": contact.area.numpy()[legacy_faces],
+            "gaps": contact.parameters[4] + contact.margins.numpy()[legacy_targets],
         }
         a = contact.actor_samples
         self.all_samples, self.samples = samples_type(), samples_type()
@@ -600,8 +634,28 @@ class _ContactBatch:
                 if bodies[source] != bodies[target]:
                     k -= 2 * _shared_prefix(ends[0], ends[1])
             demands.append(k)
+        worlds = contact.world_count
         if capacity is None:
             capacity = sum(max(1, k) for k in demands)
+            if capacity % worlds:
+                raise ValueError(f"{worlds} worlds cannot share a contact support demand of {capacity} equally")
+            # The share of one world: every sample of the world.
+            capacity //= worlds
+        tables = {}
+        if worlds > 1:
+            # World of every residual row, of every force row (particles, then bodies) and of every sample.
+            from .pcg_common import row_worlds  # noqa: PLC0415
+
+            _, legacy_faces, _ = contact.legacy_samples()
+            face_world = model.particle_world.numpy()[triangles[:, 0]] if len(triangles) else np.empty(0, np.int32)
+            tables = {
+                "world_count": worlds,
+                "row_world": row_worlds(contact.layout),
+                "force_row_world": np.r_[
+                    np.repeat(model.particle_world.numpy(), 3), np.repeat(model.body_world.numpy(), 6)
+                ],
+                "identity_world": np.r_[face_world[legacy_faces], a.sample_worlds()].astype(np.int32),
+            }
         self.pool = _ContactPool(
             contact.layout.scalar_dof_count,
             3 * model.particle_count
@@ -616,6 +670,7 @@ class _ContactBatch:
             batch_capacity=batch_capacity,
             contact_factor_capacity=contact_factor_capacity,
             use_cuda_graph=use_cuda_graph,
+            **tables,
         )
         for name in fields:
             array = getattr(self.all_samples, name)
@@ -634,7 +689,15 @@ class _ContactBatch:
         self.omitted = wp.zeros((batch_capacity, 4), dtype=self.dtype, device=self.device)
         self.mask = wp.zeros(batch_capacity, dtype=int, device=self.device)
         self.response = _response(self.dtype, batch_capacity, self.device)
-        self.flags, self.start_flags, self._flags = (wp.zeros(2, dtype=int, device=self.device) for _ in range(3))
+        # One status per world, of the evaluation and of the step start, and the smallest sample that failed
+        # in either (for messages). The flags of the staged chunk add each world's status and each sample's
+        # world to its two entries (``contact.CHUNK_FLAG_HEADER``).
+        self.flags, self.start_flags = (wp.zeros(worlds, dtype=int, device=self.device) for _ in range(2))
+        self.flag_key, self.start_flag_key = (wp.zeros(1, dtype=int, device=self.device) for _ in range(2))
+        chunk = np.zeros(CHUNK_FLAG_HEADER + worlds + batch_capacity, dtype=np.int32)
+        chunk[2] = worlds
+        self._flags = wp.array(chunk, dtype=int, device=self.device)
+        self._identity_world = _world_table(tables.get("identity_world"), self.device)
         self._empty_scalar = wp.empty(0, dtype=self.dtype, device=self.device)
         self._empty_int = wp.empty(0, dtype=int, device=self.device)
         self._empty_selector = wp.empty(0, dtype=wp.vec2i, device=self.device)
@@ -751,6 +814,8 @@ class _ContactBatch:
 
     def evaluate_reference(self, x, poses, com, jt, jw, *, dt, rigid_com=None, rigid_rotation=None, steps=None):
         """Stream every sample into a native residual without capacity truncation or tangent storage."""
+        if self.contact.world_count != 1:
+            raise ValueError("The reference evaluation sums over all samples; it supports one world")
         if not self._started or not np.isfinite(dt) or dt <= 0:
             raise ValueError("Freeze a physical step before its full reference")
         dt = self.contact.numpy_dtype(dt)
@@ -773,6 +838,7 @@ class _ContactBatch:
 
     def _evaluate_reference(self, state, dt):
         wp.copy(self.flags, self.start_flags)
+        wp.copy(self.flag_key, self.start_flag_key)
         self.pool.records.flags.zero_()
         self.reference_residual.zero_()
         self.reference_energy.zero_()
@@ -780,8 +846,8 @@ class _ContactBatch:
             self._stage(state, mode, dt, begin=False)
             wp.launch(
                 _merge_contact_chunk_flags,
-                1,
-                [self.flags, self._flags, self.pool.candidates.identities, self.pool.records],
+                self.flags.size,
+                [self.flags, self.flag_key, self._flags, self.pool.candidates.identities, self.pool.records],
                 device=self.device,
             )
             self.reference_inputs[-1].zero_()
@@ -1011,7 +1077,7 @@ class _ContactBatch:
     def _stage(self, state, mode, dt, *, begin, selection=None):
         c, out = self.contact, self.pool.candidates
         alignment = 2 if c._alignment_policy == "frozen" else int(mode == 4 or c._alignment_policy == "mask")
-        wp.launch(_reset_flags, 1, [self._flags], device=self.device)
+        wp.launch(_reset_chunk_flags, CHUNK_FLAG_HEADER + self.flags.size, [self._flags], device=self.device)
         wp.launch(
             _load_contact_chunk,
             self.batch_capacity,
@@ -1022,6 +1088,8 @@ class _ContactBatch:
                 out,
                 self._empty_ids if selection is None else selection.identities,
                 selection is not None,
+                self._identity_world,
+                self._flags,
             ],
             device=self.device,
         )
@@ -1147,13 +1215,19 @@ class _ContactBatch:
         self._started = True
 
     def _begin_step(self, state):
-        wp.launch(_reset_flags, 1, [self.start_flags], device=self.device)
+        wp.launch(_reset_world_flags, self.flags.size, [self.start_flags, self.start_flag_key], device=self.device)
         for mode in self._chunks():
             self._stage(state, mode, 0, begin=True)
             wp.launch(
                 _merge_contact_chunk_flags,
-                1,
-                [self.start_flags, self._flags, self.pool.candidates.identities, self.pool.records],
+                self.flags.size,
+                [
+                    self.start_flags,
+                    self.start_flag_key,
+                    self._flags,
+                    self.pool.candidates.identities,
+                    self.pool.records,
+                ],
                 device=self.device,
             )
 
@@ -1193,14 +1267,17 @@ class _ContactBatch:
         )
         self.pool._stream_started = True
         self.pool.finish()
-        wp.launch(_contact_pool_failure, 1, [self.flags, self.pool.records], device=self.device)
+        wp.launch(
+            _contact_pool_failure, self.flags.size, [self.flags, self.flag_key, self.pool.records], device=self.device
+        )
 
     def _evaluate_batches(self, state, dt, selection):
         self.response.max_condition.zero_()
         # Reset the entire stream inside the graph before any additive append.
         self.pool._begin_stream()
         wp.copy(self.flags, self.start_flags)
-        wp.launch(_contact_pool_start_flags, 1, [self.pool.records, self.start_flags], device=self.device)
+        wp.copy(self.flag_key, self.start_flag_key)
+        wp.launch(_contact_pool_start_flags, self.flags.size, [self.pool.records, self.start_flags], device=self.device)
         if selection is not None:
             if selection.mode_counts is None:
                 raise ValueError("Check spatial selection before scheduling batches")
@@ -1222,8 +1299,8 @@ class _ContactBatch:
             self._stage(state, mode, dt, begin=False, selection=selection)
             wp.launch(
                 _merge_contact_chunk_flags,
-                1,
-                [self.flags, self._flags, self.pool.candidates.identities, self.pool.records],
+                self.flags.size,
+                [self.flags, self.flag_key, self._flags, self.pool.candidates.identities, self.pool.records],
                 device=self.device,
             )
             self.pool._append_stream()

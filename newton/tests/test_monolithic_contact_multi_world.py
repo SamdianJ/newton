@@ -1,0 +1,782 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Contact of Models of several worlds: each world's samples and candidates are those it has alone."""
+
+import unittest
+import warnings
+
+import numpy as np
+import warp as wp
+
+from newton._src.solvers.monolithic.actors import ActorTable, articulation_view
+from newton._src.solvers.monolithic.articulation import _TreeKinematics
+from newton._src.solvers.monolithic.contact_pipeline import _SpatialContactObjective
+from newton._src.solvers.monolithic.contact_pool import _ContactPool, _ContactRows
+from newton._src.solvers.monolithic.contact_query import _ContactQuery
+from newton._src.solvers.monolithic.contact_spatial import _ContactSpatial
+from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
+from newton.solvers.experimental.monolithic import build_smooth_sdf
+from newton.tests.test_monolithic_contact_pool import assign_contacts, contact_payload, row_inputs
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference import multi_world_scenes as mws
+
+WORLD_SETS = ([0, 1], [3, 0, 5, 1, 2])
+# How far the first body of a rigid scene sinks into the ground and the second into the first [m], before the
+# world's own step: the capsule scene starts 0.1 mm clear, the hull scene 0.5 mm and 1 mm.
+RIGID_PRESS = {"capsule": (2.0e-4, 2.0e-4), "convex": (7.0e-4, 1.3e-3)}
+# Travel of the prismatic joint that brings the tip ball onto the block [m].
+PRESS = 0.003
+
+
+def _objective(kind, worlds, device, dtype=wp.float64, model=None, **options):
+    """The contact objective of a scene's Model, built as the solver builds it; its pool is not allocated yet."""
+    model = mws.build_model(kind, worlds, device=device) if model is None else model
+    table = ActorTable.from_model(model)
+    layout = MonolithicLinearLayout.from_actors(table)
+    arms = [actor for actor in table.actors if actor.kind == "articulation"]
+    mapping = np.full(model.particle_count, -1, dtype=np.int32)
+    dynamic = model.particle_inv_mass.numpy() > 0
+    mapping[dynamic] = np.arange(np.count_nonzero(dynamic))
+    if kind == "convex":
+        # The hull is a mesh target: its distance comes from the smooth field of the Model's SDF.
+        options["smooth_sdf"] = build_smooth_sdf(model).for_precision(dtype)
+    contact = _SpatialContactObjective(
+        model,
+        mapping,
+        q_dof_count=layout.q_dof_count,
+        layout=layout,
+        articulation_actor=articulation_view(arms),
+        actors=table,
+        normal_stiffness=1.0e7,
+        friction_coefficient=0.5,
+        friction_velocity_scale=0.01,
+        smoothing_width=1.0e-4,
+        particle_radius=mws.PARTICLE_RADIUS if kind == "basic" else 0.0,
+        dtype=dtype,
+        **options,
+    )
+    return model, table, layout, arms, contact
+
+
+def _world_energy(result, world, count):
+    """The two energy rows of a world followed by its two absolute rows."""
+    return np.r_[result[2 * world : 2 * world + 2], result[2 * count + 2 * world : 2 * count + 2 * world + 2]]
+
+
+def _world_triplets(contact, world, rows):
+    """Tangent entries of the rows of one world, as sorted (row, column, value bits) relative to the world."""
+    records = contact.pool.records
+    count = int(records.triplet_count.numpy()[0])
+    row, column = records.triplet_rows.numpy()[:count], records.triplet_columns.numpy()[:count]
+    values = records.triplet_values.numpy()[:count]
+    own = (row >= world * rows) & (row < (world + 1) * rows)
+    # A void world keeps its entries with value zero; entries that are zero say nothing either way.
+    own &= values != 0
+    entries = zip(
+        (row[own] - world * rows).tolist(), (column[own] - world * rows).tolist(), values[own].tolist(), strict=True
+    )
+    return sorted(entries)
+
+
+class _Contact:
+    """The contact objective of a basic-scene Model with its spatial query, built as the solver builds them."""
+
+    def __init__(self, worlds, device, dtype=wp.float64, factor_capacity=None, **options):
+        self.model, self.table, self.layout, arms, self.contact = _objective("basic", worlds, device, dtype, **options)
+        model = self.model
+        share = self.contact.count // len(worlds)
+        self.contact.initialize_pool(3 * share if factor_capacity is None else factor_capacity, use_cuda_graph=False)
+        self.kinematics = k = _TreeKinematics(model, actors=arms, dtype=dtype)
+        state = model.state()
+        # Lower every arm until its tip ball presses the block: the block's faces then have the ball, a shape
+        # of their own world, among their candidates.
+        q = k.gather_q(state).numpy().copy()
+        q[:: len(q) // len(worlds)] -= [PRESS + 0.005 * (index % 2) for index in worlds]
+        # Worlds of odd index swing the elbow, which carries the ball to other faces of the block.
+        q[1 :: len(q) // len(worlds)] += [1.0 * (index % 2) for index in worlds]
+        self.q = wp.array(q, dtype=dtype, device=device)
+        k.evaluate(self.q)
+        self.x = wp.array(state.particle_q.numpy(), dtype=self.contact.vector, device=device)
+        self.spatial = _ContactSpatial(
+            self.contact._batch, k, self.q, self.x, k.poses, capacity=self.contact.candidate_capacity
+        )
+
+    def evaluate(self):
+        """Begin a step at the pressed state and evaluate contact there, through the objective as the solver does."""
+        k, contact = self.kinematics, self.contact
+        state = (self.x, k.poses, k.com, k.jt, k.jw)
+        contact.begin_step(*state, kinematics=k, q0=self.q)
+        contact.refresh(self.q, self.x, rigid_com=None)
+        contact.evaluate(*state, dt=mws.DT)
+        return contact
+
+    def candidates(self):
+        """Sample identities of the current candidates, ascending."""
+        self.spatial.update(self.q, self.x)
+        test_dropped = self.spatial.check(warn=False)
+        count = int(self.spatial.count.numpy()[0])
+        return self.spatial.identities.numpy()[:count].astype(np.int64), test_dropped
+
+    def sample_worlds(self):
+        """World of every sample identity: the tet face samples by their face, then the actor samples."""
+        contact = self.contact
+        _, faces, _ = contact.legacy_samples()
+        triangles = self.model.tri_indices.numpy()
+        face_world = self.model.particle_world.numpy()[triangles[:, 0]]
+        legacy = np.maximum(face_world[faces], 0) if len(faces) else np.empty(0, dtype=np.int64)
+        return np.r_[legacy, contact.actor_samples.sample_worlds()]
+
+
+class _RigidContact:
+    """Contact of a scene of free rigid bodies (capsule, convex hull), each world pressed by its own depth."""
+
+    def __init__(self, kind, worlds, device, dtype=wp.float64):
+        self.model, self.table, _, _, self.contact = _objective(kind, worlds, device, dtype)
+        contact, model = self.contact, self.model
+        contact.initialize_pool(3 * contact.count, use_cuda_graph=False)
+        self.kinematics = k = _TreeKinematics(model, actors=[], dtype=dtype)
+        self.q = wp.zeros(0, dtype=dtype, device=device)
+        k.evaluate(self.q)
+        self.x = wp.zeros(0, dtype=contact.vector, device=device)
+        rigid = [actor for actor in self.table.actors if actor.kind == "rigid"]
+        per_world = len(rigid) // len(worlds)
+        poses, com = model.body_q.numpy().astype(np.float64), model.body_com.numpy().astype(np.float64)
+        centers, rotations = [], []
+        for place, actor in enumerate(rigid):
+            body = actor.body_indices[0]
+            # The Model stores single precision: renormalize the rotation in double.
+            poses[body, 3:] /= np.linalg.norm(poses[body, 3:])
+            position, (x, y, z, w) = poses[body, :3], poses[body, 3:]
+            u, v = np.array([x, y, z]), com[body]
+            center = position + v + 2.0 * np.cross(u, np.cross(u, v) + w * v)
+            # The first body of a world sinks into the ground and the second into the first, by the world's depth.
+            step = 1.0e-4 * (worlds[place // per_world] % 3)
+            first, second = RIGID_PRESS[kind]
+            center[2] -= (first + step) if place % per_world == 0 else (first + second + 2.0 * step)
+            centers.append(center)
+            rotations.append(poses[body, 3:])
+        quaternion = wp.quatd if dtype == wp.float64 else wp.quat
+        self.rigid = {
+            "rigid_com": wp.array(np.array(centers), dtype=contact.vector, device=device),
+            "rigid_rotation": wp.array(np.array(rotations), dtype=quaternion, device=device),
+        }
+
+    def evaluate(self):
+        """Candidates at the pressed state and the contact evaluated on them."""
+        k, contact = self.kinematics, self.contact
+        state = (self.x, k.poses, k.com, k.jt, k.jw)
+        contact.begin_step(*state, kinematics=k, q0=self.q, **self.rigid)
+        contact.refresh(self.q, self.x, rigid_com=self.rigid["rigid_com"])
+        contact.evaluate(*state, dt=mws.DT, **self.rigid)
+        spatial = contact._spatial
+        count = int(spatial.count.numpy()[0])
+        return contact, spatial.identities.numpy()[:count].astype(np.int64)
+
+
+def energy_ptr(contact):
+    return contact.pool.energy.result.ptr
+
+
+def energy_size(contact):
+    return wp.types.type_size_in_bytes(contact.pool.energy.result.dtype)
+
+
+def test_rigid_shapes_by_world(test, device):
+    """Capsule sources and targets, and a convex hull target (CUDA): each world as it is alone."""
+    kinds = ("capsule", "convex") if device.is_cuda else ("capsule",)
+    for kind in kinds:
+        for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
+            worlds = [3, 0, 5, 1]
+            count = len(worlds)
+            batch = _RigidContact(kind, worlds, device, dtype)
+            contact, found = batch.evaluate()
+            sample_world = contact.actor_samples.sample_worlds()
+            rows, per_world = batch.table.world_rows, contact.count // count
+            residual, energy = contact.residual.numpy(), contact.pool.energy.result.numpy()
+            force = contact.pool.force.result.numpy()
+            bodies = batch.model.body_count // count
+            test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
+            test.assertTrue(np.all(contact.pool.status.numpy() == 0))
+            for world, index in enumerate(worlds):
+                single, expected = _RigidContact(kind, [index], device, dtype).evaluate()
+                with test.subTest(kind=kind, dtype=native.__name__, world=world):
+                    test.assertEqual(single.flags.numpy().tolist(), [0])
+                    test.assertTrue(np.array_equal(found[sample_world[found] == world] - world * per_world, expected))
+                    part = residual[world * rows : (world + 1) * rows]
+                    test.assertGreater(np.count_nonzero(part), 0)
+                    test.assertEqual(part.tobytes(), single.residual.numpy().tobytes())
+                    test.assertEqual(
+                        _world_energy(energy, world, count).tobytes(), single.pool.energy.result.numpy().tobytes()
+                    )
+                    test.assertEqual(
+                        force[6 * bodies * world : 6 * bodies * (world + 1)].tobytes(),
+                        single.pool.force.result.numpy().tobytes(),
+                    )
+            test.assertGreater(len({residual[w * rows : (w + 1) * rows].tobytes() for w in range(count)}), 1)
+            kinds_found = set(contact.actor_samples.pair_kinds.values())
+            test.assertLessEqual({"R-R", "rigid-static"}, kinds_found)
+
+
+def test_contact_rows_by_world(test, device):
+    """Evaluated through the batches: each world's residual rows, energy and forces are those it has alone."""
+    for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
+        for worlds in WORLD_SETS:
+            count = len(worlds)
+            batch = _Contact(worlds, device, dtype)
+            contact = batch.evaluate()
+            rows = batch.table.world_rows
+            particles, bodies = batch.model.particle_count // count, batch.model.body_count // count
+            residual, energy = contact.residual.numpy(), contact.pool.energy.result.numpy()
+            force, magnitude = contact.pool.force.result.numpy(), contact.pool.magnitude.numpy()
+            status = contact.pool.status.numpy().reshape(count, 3)
+            test.assertTrue(np.all(status == 0), status)
+            test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
+            # Two energy terms of every world, world by world, in storage that is bound once.
+            test.assertEqual((contact.energy.shape, contact.absolute_energy.shape), ((2 * count,),) * 2)
+            test.assertTrue(contact.energy.is_contiguous and contact.absolute_energy.is_contiguous)
+            test.assertEqual(
+                (contact.energy.ptr, contact.absolute_energy.ptr - contact.energy.ptr),
+                (energy_ptr(contact), 2 * count * energy_size(contact)),
+            )
+            test.assertEqual(contact.pool.payload_bytes, sum(a.capacity for a in contact.pool.buffers()))
+            admitted = contact.pool.records.admitted.numpy()
+            for world, index in enumerate(worlds):
+                alone = _Contact([index], device, dtype)
+                single = alone.evaluate()
+                with test.subTest(dtype=native.__name__, worlds=count, world=world):
+                    test.assertEqual(single.flags.numpy()[0], 0)
+                    expected = single.residual.numpy()
+                    test.assertGreater(np.count_nonzero(expected), 0)
+                    test.assertEqual(residual[world * rows : (world + 1) * rows].tobytes(), expected.tobytes())
+                    test.assertEqual(
+                        magnitude[world * rows : (world + 1) * rows].tobytes(), single.pool.magnitude.numpy().tobytes()
+                    )
+                    test.assertEqual(
+                        _world_energy(energy, world, count).tobytes(), single.pool.energy.result.numpy().tobytes()
+                    )
+                    theirs = single.pool.force.result.numpy()
+                    ours = np.r_[
+                        force[3 * particles * world : 3 * particles * (world + 1)],
+                        force[3 * particles * count :][6 * bodies * world : 6 * bodies * (world + 1)],
+                    ]
+                    test.assertEqual(ours.tobytes(), theirs.tobytes())
+                    test.assertEqual(int(admitted[world]), int(single.pool.records.admitted.numpy()[0]))
+                    # The tangent entries on the world's rows, whatever their place in the dense records.
+                    test.assertEqual(_world_triplets(contact, world, rows), _world_triplets(single, 0, rows))
+                    # The share of a world is what the world's own pool holds.
+                    test.assertEqual(contact.pool.capacity, single.pool.capacity)
+                    test.assertEqual(contact.pool.support_capacity, count * single.pool.support_capacity)
+                    test.assertGreater(int(admitted[world]), 0)
+            # The worlds are not copies of one another.
+            test.assertGreater(len({residual[w * rows : (w + 1) * rows].tobytes() for w in range(count)}), 1)
+            if count == 2 and dtype == wp.float64:
+                # A factor capacity that is smaller but holds every world's contacts gives the same rows.
+                # The limit counts three factors for each unit of support a world asks for.
+                requested = contact.pool.records.requested.numpy()
+                share = 3 * (int(requested.max()) + 8)
+                smaller = _Contact(worlds, device, dtype, factor_capacity=share).evaluate()
+                test.assertLess(smaller.pool.capacity, contact.pool.capacity)
+                test.assertTrue(np.all(smaller.pool.status.numpy() == 0))
+                test.assertEqual(smaller.residual.numpy().tobytes(), residual.tobytes())
+                test.assertEqual(smaller.pool.energy.result.numpy().tobytes(), energy.tobytes())
+
+
+def test_geometry_failures_stay_in_their_world(test, device):
+    """A sample whose geometry is not finite fails its world; the other worlds' rows are those they have alone."""
+    worlds = [3, 0, 5]
+    count = len(worlds)
+    for dtype, native in ((wp.float64, np.float64), (wp.float32, np.float32)):
+        alone = []
+        for index in worlds:
+            single = _Contact([index], device, dtype).evaluate()
+            alone.append((single.residual.numpy().tobytes(), single.pool.energy.result.numpy().tobytes()))
+        batch = _Contact(worlds, device, dtype)
+        contact = batch.evaluate()
+        rows, particles = batch.table.world_rows, batch.model.particle_count // count
+        test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
+        admitted = contact.pool.records.admitted.numpy().tolist()
+        good = batch.x.numpy()
+        k = batch.kinematics
+        for place in range(count):
+            # The highest particle of the world's block is under the ball: a trial that sends it to infinity.
+            own = np.arange(place * particles, (place + 1) * particles)
+            top = int(own[np.argmax(good[own, 2])])
+            bad = good.copy()
+            bad[top, 2] = np.inf
+            x = wp.array(bad, dtype=contact.vector, device=device)
+            contact.evaluate(x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
+            flags = contact.flags.numpy()
+            status = contact.pool.status.numpy().reshape(count, 3)
+            residual, energy = contact.residual.numpy(), contact.pool.energy.result.numpy()
+            magnitude, force = contact.pool.magnitude.numpy(), contact.pool.force.result.numpy()
+            records = contact.pool.records
+            contacts = int(records.count.numpy()[0])
+            # Published contacts by world: the mask is kept by staging slot, the world comes from the identity.
+            published = records.accepted.numpy()[records.source_slots.numpy()[:contacts]]
+            contact_world = batch.sample_worlds()[records.identities.numpy()[:contacts].astype(np.int64)]
+            published = np.bincount(contact_world[published != 0], minlength=count)
+            for world in range(count):
+                with test.subTest(dtype=native.__name__, place=place, world=world):
+                    part = residual[world * rows : (world + 1) * rows]
+                    if world == place:
+                        # Whichever code the geometry gives an infinite point, it is the world's own.
+                        test.assertNotEqual(int(flags[world]), 0)
+                        test.assertNotEqual(int(status[world, 2]), 0)
+                        test.assertFalse(part.any())
+                        test.assertFalse(_world_energy(energy, world, count).any())
+                        test.assertFalse(magnitude[world * rows : (world + 1) * rows].any())
+                        test.assertFalse(force[3 * particles * world : 3 * particles * (world + 1)].any())
+                        test.assertEqual(_world_triplets(contact, world, rows), [])
+                        test.assertEqual(int(published[world]), 0)
+                    else:
+                        test.assertEqual((int(flags[world]), int(status[world, 2])), (0, 0))
+                        test.assertEqual((part.tobytes(), _world_energy(energy, world, count).tobytes()), alone[world])
+                        test.assertEqual(int(published[world]), admitted[world])
+                        test.assertGreater(admitted[world], 0)
+            # A step that starts at the bad state flags the same world alone.
+            contact._batch.begin_step(x, k.poses, k.com, k.jt, k.jw)
+            started = contact.start_flags.numpy()
+            test.assertEqual([int(v != 0) for v in started], [int(w == place) for w in range(count)])
+            contact._batch.begin_step(batch.x, k.poses, k.com, k.jt, k.jw)
+        contact._batch.begin_step(batch.x, k.poses, k.com, k.jt, k.jw)
+        test.assertEqual(contact.start_flags.numpy().tolist(), [0] * count)
+        # The next evaluation at the good state is whole again.
+        contact.evaluate(batch.x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
+        test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
+        for world in range(count):
+            test.assertEqual(contact.residual.numpy()[world * rows : (world + 1) * rows].tobytes(), alone[world][0])
+
+
+def test_candidate_shares(test, device):
+    """Each world finds its candidates within its own share: a world over it contributes none, the others all."""
+    worlds = WORLD_SETS[1]
+    count = len(worlds)
+    full = _Contact(worlds, device)
+    test.assertTrue(full.spatial.query._full_capacity)
+    expected, _ = full.candidates()
+    sample_world = full.sample_worlds()
+    found = np.bincount(sample_world[expected], minlength=count)
+    test.assertGreater(len(set(found.tolist())), 1, found)
+    contact = full.evaluate()
+    rows = full.table.world_rows
+    reference = contact.residual.numpy().copy()
+    for share, over in ((int(found.max()), []), (int(found.max()) - 3, np.flatnonzero(found == found.max()).tolist())):
+        batch = _Contact(worlds, device, candidate_capacity=share)
+        query = batch.spatial.query
+        # Not every potential candidate of a world fits its share: the worlds reserve as they find.
+        test.assertFalse(query._full_capacity)
+        test.assertEqual((query.share, query.capacity), (share, share * count))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            candidates, dropped = batch.candidates()
+            evaluated = batch.evaluate()
+        kept = np.isin(sample_world[expected], over, invert=True)
+        with test.subTest(share=share, over=over):
+            test.assertTrue(np.array_equal(candidates, expected[kept]))
+            lost = query.world_dropped.numpy()
+            test.assertEqual(lost.tolist(), [int(found[w]) if w in over else 0 for w in range(count)])
+            test.assertEqual(dropped, int(lost.sum()))
+            residual = evaluated.residual.numpy()
+            for world in range(count):
+                part = residual[world * rows : (world + 1) * rows]
+                if world in over:
+                    test.assertFalse(part.any())
+                else:
+                    test.assertEqual(part.tobytes(), reference[world * rows : (world + 1) * rows].tobytes())
+    # The share given is one world's; a query of several worlds needs its faces' worlds and an equal split.
+    with test.assertRaisesRegex(ValueError, "A contact query of 2 worlds needs the world of each of 1 faces"):
+        _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=4, device=device, world_count=2)
+    with test.assertRaisesRegex(ValueError, "2 worlds cannot share a query capacity of 3 equally"):
+        _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=3, device=device, world_count=2, face_world=[1])
+    with test.assertRaisesRegex(ValueError, "A contact query of one world takes no face worlds"):
+        _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=3, device=device, face_world=[0])
+
+
+def test_candidates_by_world(test, device):
+    """Worlds standing in the same place: each world's samples and candidates are those it has alone."""
+    for worlds in WORLD_SETS:
+        batch = _Contact(worlds, device)
+        contact, count = batch.contact, len(worlds)
+        sample_world = batch.sample_worlds()
+        targets = contact._batch.all_samples.targets.numpy()
+        sources = contact._batch.all_samples.sources.numpy()
+        shape_world = batch.model.shape_world.numpy()
+        with test.subTest(worlds=count, check="samples"):
+            test.assertEqual(len(sample_world), contact.count)
+            # The rows of the dynamic particles in the batch's support are the layout's particle rows.
+            support = contact._batch.support.particles.numpy()
+            test.assertEqual(support[support >= 0].tolist(), batch.layout.particle_rows().tolist())
+            # No sample joins two worlds: the target is of the sample's world or of none.
+            test.assertTrue(np.all((shape_world[targets] == sample_world) | (shape_world[targets] < 0)))
+            own = sources >= 0
+            test.assertTrue(np.array_equal(shape_world[sources[own]], sample_world[own]))
+        found, dropped = batch.candidates()
+        test.assertEqual(dropped, 0)
+        test.assertGreater(len(found), 0)
+        legacy, per_class = contact.legacy_count, None
+        for world, index in enumerate(worlds):
+            alone = _Contact([index], device)
+            single = alone.contact
+            with test.subTest(worlds=count, world=world):
+                test.assertEqual(contact.count, count * single.count)
+                test.assertEqual(legacy, count * single.legacy_count)
+                per_class = (single.legacy_count, single.count - single.legacy_count)
+                expected, dropped = alone.candidates()
+                test.assertEqual(dropped, 0)
+                test.assertGreater(len(expected), 0)
+                # The world's identities, class by class, less the world's place in the class.
+                mine = found[sample_world[found] == world]
+                local = np.where(
+                    mine < legacy, mine - world * per_class[0], mine - legacy - world * per_class[1] + per_class[0]
+                )
+                test.assertTrue(np.array_equal(local, expected), (len(local), len(expected)))
+                # The samples themselves are the world's own.
+                part = np.flatnonzero(sample_world == world)
+                for name in ("faces", "slots", "area", "gaps", "points", "normals"):
+                    ours = getattr(contact._batch.all_samples, name).numpy()[part]
+                    theirs = getattr(single._batch.all_samples, name).numpy()
+                    if name == "faces":
+                        tet = sources[part] < 0
+                        ours = np.where(tet, ours - world * (len(batch.model.tri_indices.numpy()) // count), ours)
+                    test.assertTrue(np.array_equal(ours, theirs), name)
+        # The block's faces have the ball of their world among their candidates, and the worlds differ in them.
+        ball = np.flatnonzero(batch.model.shape_body.numpy() >= 0)
+        on_ball = found[(found < legacy) & np.isin(targets[found], ball)]
+        per_world = np.bincount(sample_world[on_ball], minlength=count)
+        test.assertTrue(np.all(per_world > 0), per_world)
+        faces = contact._batch.all_samples.faces.numpy()
+        own_faces = len(batch.model.tri_indices.numpy()) // count
+        touched = {
+            tuple(sorted(set((faces[on_ball[sample_world[on_ball] == world]] - world * own_faces).tolist())))
+            for world in range(count)
+        }
+        test.assertGreater(len(touched), 1)
+
+
+ROWS, FORCE_ROWS, IDENTITIES, SUPPORT = 4, 2, 64, 3
+
+
+def _world_payload(world, native):
+    """The pool test payload with the numbers of one world: every value scaled by a factor of the world."""
+    data = contact_payload(native)
+    scale = native(1.0 + 0.375 * world)
+    for name in ("residual", "weights", "factors", "energy", "forces", "pairs"):
+        data[name] = (data[name] * scale).astype(native)
+    return data
+
+
+def _batch_payload(worlds, native, order):
+    """The payloads of the worlds staged together: rows, force rows and identities moved to each world's place."""
+    parts = []
+    for world, index in enumerate(worlds):
+        data = _world_payload(index, native)
+        data["identities"] = np.asarray(data["identities"]) + world * IDENTITIES
+        data["columns"] = data["columns"] + world * ROWS
+        data["force_rows"] = data["force_rows"] + world * FORCE_ROWS
+        parts.append(data)
+    merged = {"count": [5 * len(worlds)], "overflow": [0]}
+    for name in parts[0]:
+        if name not in merged:
+            merged[name] = np.concatenate([np.asarray(part[name]) for part in parts])[order]
+    return merged
+
+
+def _world_pool(count, capacity, dtype, device, **options):
+    return _ContactPool(
+        ROWS * count,
+        FORCE_ROWS * count,
+        5 * count,
+        capacity,
+        SUPPORT,
+        IDENTITIES * count,
+        dtype,
+        device,
+        world_count=count,
+        row_world=np.repeat(np.arange(count), ROWS),
+        force_row_world=np.repeat(np.arange(count), FORCE_ROWS),
+        identity_world=np.repeat(np.arange(count), IDENTITIES),
+        **options,
+    )
+
+
+def _world_outputs(pool, world, count):
+    """What a pool holds for one world, with rows and identities taken relative to the world."""
+    records = pool.records
+    triplets = int(records.triplet_count.numpy()[0])
+    rows = records.triplet_rows.numpy()[:triplets]
+    own = (rows >= world * ROWS) & (rows < (world + 1) * ROWS)
+    contacts = int(records.count.numpy()[0])
+    identities = records.identities.numpy()[:contacts].astype(np.int64)
+    # The contacts the pool published: the dense records keep those of a void world, unpublished.
+    published = records.accepted.numpy()[records.source_slots.numpy()[:contacts]] != 0
+    mine = (identities // IDENTITIES == world) & published
+    own &= records.triplet_values.numpy()[:triplets] != 0
+    return {
+        "residual": pool.residual.result.numpy()[world * ROWS : (world + 1) * ROWS].tobytes(),
+        "magnitude": pool.magnitude.numpy()[world * ROWS : (world + 1) * ROWS].tobytes(),
+        "energy": _world_energy(pool.energy.result.numpy(), world, count).tobytes(),
+        "force": pool.force.result.numpy()[world * FORCE_ROWS : (world + 1) * FORCE_ROWS].tobytes(),
+        "triplets": (
+            (rows[own] - world * ROWS).tolist(),
+            (records.triplet_columns.numpy()[:triplets][own] - world * ROWS).tolist(),
+            records.triplet_values.numpy()[:triplets][own].tobytes(),
+        ),
+        "identities": (identities[mine] - world * IDENTITIES).tolist(),
+        "pairs": records.pairs.numpy()[:contacts][mine].tobytes(),
+        "status": tuple(int(v) for v in pool.status.numpy()[3 * world : 3 * world + 3]),
+        "counts": tuple(int(getattr(records, name).numpy()[world]) for name in ("used", "requested", "dropped")),
+    }
+
+
+def test_rows_fail_by_world(test, device):
+    """Row sums of several worlds: a sum that is not finite fails the world of its row; a bad key fails all."""
+    count, rows = 3, 2
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        owner = _ContactRows(
+            count * rows,
+            2 * count * rows,
+            64,
+            1,
+            dtype,
+            device,
+            world_count=count,
+            row_world=np.repeat(np.arange(count), rows),
+        )
+        large = native(np.finfo(native).max / 1.5)
+        # Two entries on every row; world 1's second row sums two large values.
+        row_ids = np.repeat(np.arange(count * rows), 2)
+        values = np.arange(1, 2 * count * rows + 1).astype(native)
+        values[row_ids == 3] = large
+        inputs = row_inputs(row_ids, np.arange(len(row_ids)), np.zeros(len(row_ids)), values, device, dtype)
+        owner.reduce(*inputs)
+        result = owner.result.numpy()
+        with test.subTest(dtype=native.__name__, check="sum"):
+            test.assertEqual(owner.flags.numpy().tolist(), [0, 4, 0])
+            np.testing.assert_array_equal(result, [3, 7, 0, 0, 19, 23])
+            # The offsets stay: two worlds still read them.
+            np.testing.assert_array_equal(owner.offsets.numpy(), np.arange(0, 2 * count * rows + 1, 2))
+        # A row outside the table belongs to no world: every world fails and nothing is published.
+        row_ids = row_ids.copy()
+        row_ids[0] = count * rows
+        values = np.arange(1, 2 * count * rows + 1).astype(native)
+        owner.reduce(*row_inputs(row_ids, np.arange(len(row_ids)), np.zeros(len(row_ids)), values, device, dtype))
+        with test.subTest(dtype=native.__name__, check="key"):
+            test.assertTrue(np.all(owner.flags.numpy() & 2))
+            np.testing.assert_array_equal(owner.result.numpy(), 0)
+            np.testing.assert_array_equal(owner.offsets.numpy(), 0)
+
+
+def test_pool_worlds_as_alone(test, device):
+    """A pool of several worlds holds for each world what the world's own pool holds, in any staging order."""
+    worlds = [3, 0, 5, 1, 2]
+    count = len(worlds)
+    rng = np.random.default_rng(31)
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        for capacity in (8, 15):
+            alone = []
+            for index in worlds:
+                pool = _ContactPool(ROWS, FORCE_ROWS, 5, capacity, SUPPORT, IDENTITIES, dtype, device)
+                assign_contacts(pool, _world_payload(index, native))
+                pool.evaluate()
+                test.assertEqual(tuple(pool.status.numpy()), (0, 0, 0))
+                alone.append(_world_outputs(pool, 0, 1))
+            test.assertGreater(len({outputs["residual"] for outputs in alone}), 1)
+            batch = _world_pool(count, capacity, dtype, device, use_cuda_graph=device.is_cuda)
+            test.assertEqual((batch.contact_capacity, batch.support_capacity), (5 * count, capacity * count))
+            for trial in range(4):
+                order = rng.permutation(5 * count) if trial else np.arange(5 * count)
+                assign_contacts(batch, _batch_payload(worlds, native, order))
+                batch.evaluate()
+                for world in range(count):
+                    with test.subTest(dtype=native.__name__, capacity=capacity, trial=trial, world=world):
+                        outputs = _world_outputs(batch, world, count)
+                        test.assertEqual(outputs, alone[world])
+                        # Eight units asked for and used, nothing dropped.
+                        test.assertEqual(outputs["counts"], (8, 8, 0))
+                test.assertEqual(batch.records.admitted.numpy().tolist(), [4] * count)
+                accepted = batch.records.accepted.numpy()
+                # Contact 3 of every world is all zero and asks for nothing.
+                test.assertEqual(int(accepted.sum()), 4 * count)
+
+
+def _stream(pool, data, batch):
+    """Evaluate staged contacts through the pool's batches of ``batch`` candidates."""
+    total = int(data["count"][0])
+    pool.begin()
+    for first in range(0, total, batch):
+        chunk = {"count": [min(batch, total - first)], "overflow": [0]}
+        for name, values in data.items():
+            if name not in chunk:
+                part = np.asarray(values)[first : first + batch]
+                padded = np.zeros((batch, *part.shape[1:]), dtype=part.dtype)
+                padded[: len(part)] = part
+                chunk[name] = padded
+        assign_contacts(pool, chunk)
+        pool.append()
+    pool.finish()
+
+
+def test_stream_shares(test, device):
+    """Staged in batches that cut through the worlds: a world over its share holds nothing, as it does alone."""
+    worlds = [3, 0, 5]
+    count, capacity, batch = len(worlds), 8, 4
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        for place in (None, 0, 1, 2):
+            data = _batch_payload(worlds, native, np.arange(5 * count))
+            if place is not None:
+                # The all-zero contact of the world becomes a live one: nine units for a share of eight, of
+                # which the world's first batch alone would fit.
+                data["energy"][5 * place + 3] = [1.0, 0.5]
+            pool = _world_pool(count, capacity, dtype, device, batch_capacity=batch)
+            _stream(pool, data, batch)
+            for world, index in enumerate(worlds):
+                single = _world_payload(index, native)
+                if world == place:
+                    single["energy"][3] = [1.0, 0.5]
+                alone = _ContactPool(
+                    ROWS, FORCE_ROWS, 5, capacity, SUPPORT, IDENTITIES, dtype, device, batch_capacity=5
+                )
+                _stream(alone, single, 5)
+                with test.subTest(dtype=native.__name__, place=place, world=world):
+                    outputs = _world_outputs(pool, world, count)
+                    test.assertEqual(outputs, _world_outputs(alone, 0, 1))
+                    if world == place:
+                        test.assertEqual((outputs["status"], outputs["counts"]), ((0, 5, 0), (0, 9, 5)))
+                        test.assertEqual(outputs["identities"], [])
+                        test.assertFalse(np.frombuffer(outputs["residual"], dtype=native).any())
+                    else:
+                        test.assertEqual(outputs["status"], (0, 0, 0))
+                        test.assertEqual(len(outputs["identities"]), 4)
+        # A share of five: every world is over it once its third contact is staged. One world's last contact
+        # is not finite, staged after the world went over its share: it is flagged, with no drop and no request
+        # to report, as when its contacts come in one batch and the invalid one is seen before any is admitted.
+        for place in range(count):
+            data = _batch_payload(worlds, native, np.arange(5 * count))
+            data["residual"][5 * place + 4, 0] = np.nan
+            pool = _world_pool(count, 5, dtype, device, batch_capacity=2)
+            _stream(pool, data, 2)
+            for world, index in enumerate(worlds):
+                single = _world_payload(index, native)
+                if world == place:
+                    single["residual"][4, 0] = np.nan
+                alone = _ContactPool(ROWS, FORCE_ROWS, 5, 5, SUPPORT, IDENTITIES, dtype, device, batch_capacity=5)
+                _stream(alone, single, 5)
+                with test.subTest(dtype=native.__name__, invalid=place, world=world):
+                    outputs = _world_outputs(pool, world, count)
+                    test.assertEqual(outputs, _world_outputs(alone, 0, 1))
+                    if world == place:
+                        test.assertEqual(outputs["status"][:2], (0, 0))
+                        test.assertEqual(outputs["status"][2] & 4, 4)
+                        test.assertEqual(outputs["counts"], (0, 0, 0))
+                    else:
+                        test.assertEqual((outputs["status"], outputs["counts"]), ((0, 4, 0), (0, 8, 4)))
+
+
+def test_pool_failures_stay_in_their_world(test, device):
+    """A world over its share, or with a nonfinite contact, fails alone: the others are as without it."""
+    worlds = [3, 0, 5]
+    count, capacity = len(worlds), 8
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        alone = []
+        for index in worlds:
+            pool = _ContactPool(ROWS, FORCE_ROWS, 5, capacity, SUPPORT, IDENTITIES, dtype, device)
+            assign_contacts(pool, _world_payload(index, native))
+            pool.evaluate()
+            alone.append(_world_outputs(pool, 0, 1))
+        zero = np.zeros(ROWS, dtype=native).tobytes()
+        for place in range(count):
+            for kind in ("share", "nonfinite", "sum"):
+                data = _batch_payload(worlds, native, np.arange(5 * count))
+                if kind == "share":
+                    # The all-zero contact of the world becomes a live one: nine units for a share of eight.
+                    data["energy"][5 * place + 3] = [1.0, 0.5]
+                elif kind == "nonfinite":
+                    data["residual"][5 * place + 4, 0] = np.nan
+                else:
+                    # Two finite contributions to one row of the world whose sum is not finite: found by the
+                    # row reduction, after both contacts were admitted.
+                    large = native(np.finfo(native).max / 1.5)
+                    data["residual"][5 * place, 1] = large
+                    data["residual"][5 * place + 4, 0] = large
+                batch = _world_pool(count, capacity, dtype, device)
+                assign_contacts(batch, data)
+                batch.evaluate()
+                label = {"dtype": native.__name__, "place": place, "kind": kind}
+                for world in range(count):
+                    outputs = _world_outputs(batch, world, count)
+                    with test.subTest(**label, world=world):
+                        if world != place:
+                            test.assertEqual(outputs, alone[world])
+                            continue
+                        test.assertEqual((outputs["residual"], outputs["magnitude"], outputs["energy"]), (zero,) * 3)
+                        test.assertEqual(outputs["force"], np.zeros(FORCE_ROWS, dtype=native).tobytes())
+                        if kind == "share":
+                            # Five live contacts dropped; nothing used; no flag: an overflow is not an error.
+                            test.assertEqual(outputs["status"], (0, 5, 0))
+                            test.assertEqual(outputs["counts"], (0, 9, 5))
+                            test.assertEqual(outputs["identities"], [])
+                        else:
+                            test.assertEqual(outputs["status"][:2], (0, 0))
+                            test.assertEqual(outputs["status"][2] & 4, 4)
+                            # A failed world reports no use and no drop, whenever it failed.
+                            test.assertEqual(outputs["counts"][0], 0)
+                            test.assertEqual(int(batch.records.admitted.numpy()[world]), 0)
+                            test.assertFalse(np.frombuffer(outputs["triplets"][2], dtype=native).any())
+                accepted = batch.records.accepted.numpy().reshape(count, 5)
+                test.assertEqual(accepted.sum(axis=1).tolist(), [0 if world == place else 4 for world in range(count)])
+        # A contact that reaches a residual row or a force row of another world is an error of every world.
+        for name, value in (("columns", ROWS), ("force_rows", FORCE_ROWS)):
+            data = _batch_payload(worlds, native, np.arange(5 * count))
+            data[name][0, 0] = value  # world 0's first contact on the first row of world 1
+            batch = _world_pool(count, capacity, dtype, device)
+            assign_contacts(batch, data)
+            batch.evaluate()
+            with test.subTest(dtype=native.__name__, reaches=name):
+                test.assertTrue(np.all(batch.status.numpy().reshape(count, 3)[:, 2] & 2))
+                test.assertEqual(int(batch.records.accepted.numpy().sum()), 0)
+                test.assertEqual(int(batch.records.count.numpy()[0]), 0)
+                for owner in (batch.energy, batch.residual, batch.force):
+                    np.testing.assert_array_equal(owner.result.numpy(), 0)
+    # World tables are required and checked.
+    with test.assertRaisesRegex(ValueError, r"Contact rows of 2 worlds need the world of every one \(row_world\)"):
+        _ContactPool(8, 4, 10, 8, 3, 128, wp.float64, device, world_count=2)
+    with test.assertRaisesRegex(ValueError, "row_world must name a world in 0..1 for each of 8 rows"):
+        _ContactPool(8, 4, 10, 8, 3, 128, wp.float64, device, world_count=2, row_world=np.arange(8))
+    with test.assertRaisesRegex(ValueError, "2 worlds cannot share 9 contact candidates equally"):
+        _ContactPool(
+            8,
+            4,
+            9,
+            8,
+            3,
+            128,
+            wp.float64,
+            device,
+            world_count=2,
+            row_world=np.repeat([0, 1], 4),
+            force_row_world=np.repeat([0, 1], 2),
+            identity_world=np.repeat([0, 1], 64),
+        )
+
+
+class TestContactMultiWorld(unittest.TestCase):
+    pass
+
+
+for function in (
+    test_candidates_by_world,
+    test_contact_rows_by_world,
+    test_rigid_shapes_by_world,
+    test_geometry_failures_stay_in_their_world,
+    test_candidate_shares,
+    test_rows_fail_by_world,
+    test_pool_worlds_as_alone,
+    test_stream_shares,
+    test_pool_failures_stay_in_their_world,
+):
+    add_function_test(TestContactMultiWorld, function.__name__, function, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main()

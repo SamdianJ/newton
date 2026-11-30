@@ -935,14 +935,19 @@ class ContactProducer(_Producer):
     scale_policy = "none"
     interaction = True
     energy_fields = ("energy",)
-    # One pool, one capacity and one status (with the smallest failing key in entry 1) for all worlds.
-    single_world = True
+    # Two energy terms and one status per world; the pool keeps a share of its capacity for each world.
+    energy_classes: ClassVar[dict[str, str]] = {"energy": "world"}
 
     def __init__(self, solver):
         super().__init__("contact", np.empty(0, dtype=np.int32))
         contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = ((contact, "flags", {}, "Invalid contact geometry"),)
+
+        def geometry_message(flags):
+            # The status of every world, then the smallest sample that failed.
+            return f"Invalid contact geometry: {[*flags.numpy().tolist(), int(contact._batch.flag_key.numpy()[0])]}"
+
+        self.checks = ((contact, "flags", {}, geometry_message),)
         self.assembly_checks = (
             (
                 contact,
@@ -953,6 +958,8 @@ class ContactProducer(_Producer):
         )
         surface = contact._batch.material_surface
         if surface is not None:
+            # Material surfaces keep one status for all they hold; they are admitted in one world only.
+            self.single_world = True
             self.checks += ((surface, "flags", {}, "Invalid cable contact frame"),)
         self._materials = tuple(solver._cloths + solver._cables)
         self._theta_start = 3 * solver.model.particle_count + 6 * solver.model.body_count

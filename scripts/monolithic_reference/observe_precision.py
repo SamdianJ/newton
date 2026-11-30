@@ -144,7 +144,8 @@ class Observer:
                 data.update({prefix + "." + k: v for k, v in state_arrays(owner).items()})
             if role == "trial":
                 data.update({"base." + k: v for k, v in self.base.items()})
-            data["native.contact_flags"] = run._contact.flags.numpy()
+            # Status of every world, then the smallest contact sample that failed.
+            data["native.contact_flags"] = np.r_[run._contact.flags.numpy(), run._contact._batch.flag_key.numpy()]
             data["native.poses"] = run._kinematics.poses.numpy()
             norms = wp.empty(run.model.shape_count, dtype=run._dtype, device=run.model.device)
             wp.launch(

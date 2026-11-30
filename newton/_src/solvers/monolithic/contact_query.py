@@ -74,16 +74,21 @@ def _emit_candidates(
     indices: wp.array[int],
     count: wp.array[int],
     dropped: wp.array[wp.int64],
+    world: int,
+    share: int,
 ):
-    slot = wp.atomic_add(count, 0, 0)
+    # Each world reserves within its own share of the storage and counts for itself: what one world finds
+    # takes no slot of another.
+    slot = wp.atomic_add(count, world, 0)
     reserved = int(0)
-    while slot < keys.shape[0]:
-        reserved = wp.min(samples_per_patch, keys.shape[0] - slot)
-        previous = wp.atomic_cas(count, 0, slot, slot + reserved)
+    while slot < share:
+        reserved = wp.min(samples_per_patch, share - slot)
+        previous = wp.atomic_cas(count, world, slot, slot + reserved)
         if previous == slot:
             break
         slot = previous
         reserved = 0
+    slot += world * share
     for sample in range(reserved):
         # Stable geometric ordinal, independent of the reservation order.
         keys[slot + sample] = (wp.uint64(face) * wp.uint64(targets) + wp.uint64(target)) * wp.uint64(
@@ -91,7 +96,59 @@ def _emit_candidates(
         ) + wp.uint64(sample)
         indices[slot + sample] = slot + sample
     if reserved < samples_per_patch:
-        wp.atomic_add(dropped, 0, wp.int64(samples_per_patch - reserved))
+        wp.atomic_add(dropped, world, wp.int64(samples_per_patch - reserved))
+
+
+@wp.func
+def _face_world(face_world: wp.array[int], face: int) -> int:
+    """World of a face; one world keeps no table."""
+    if face_world.shape[0] == 0:
+        return 0
+    return face_world[face]
+
+
+@wp.kernel(enable_backward=False)
+def _close_world_candidates(
+    counts: wp.array[int],
+    dropped: wp.array[wp.int64],
+    kept: wp.array[int],
+    prefix: wp.array[int],
+    count: wp.array[int],
+    total_dropped: wp.array[wp.int64],
+):
+    """Place the worlds' candidates one after another; a world over its share contributes none."""
+    total = int(0)
+    lost = wp.int64(0)
+    for world in range(counts.shape[0]):
+        n = counts[world]
+        if dropped[world] != wp.int64(0):
+            # What the world did store is dropped with the rest.
+            dropped[world] += wp.int64(n)
+            n = 0
+        kept[world] = n
+        prefix[world] = total
+        total += n
+        lost += dropped[world]
+    count[0] = total
+    total_dropped[0] = lost
+
+
+@wp.kernel(enable_backward=False)
+def _compact_world_candidates(
+    staged: wp.array[wp.uint64],
+    kept: wp.array[int],
+    prefix: wp.array[int],
+    share: int,
+    keys: wp.array[wp.uint64],
+    indices: wp.array[int],
+):
+    i = wp.tid()
+    world = i / share
+    local = i - world * share
+    if local < kept[world]:
+        slot = prefix[world] + local
+        keys[slot] = staged[i]
+        indices[slot] = slot
 
 
 @wp.kernel(enable_backward=False)
@@ -123,16 +180,19 @@ def _query_faces(
     count: wp.array[int],
     dropped: wp.array[wp.int64],
     status: wp.array[int],
+    face_world: wp.array[int],
+    share: int,
 ):
     face = wp.tid()
     if status[0] != 0:
         return
+    world = _face_world(face_world, face)
     query = wp.bvh_query_aabb(bvh, lower[face], upper[face])
     item = int(0)
     while wp.bvh_query_next(query, item):
         target = finite_targets[item]
         if _allowed(face_sources[face], target, offsets, sources):
-            _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped)
+            _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped, world, share)
 
 
 @wp.kernel(enable_backward=False)
@@ -148,12 +208,15 @@ def _query_planes(
     count: wp.array[int],
     dropped: wp.array[wp.int64],
     status: wp.array[int],
+    face_world: wp.array[int],
+    share: int,
 ):
     face, plane = wp.tid()
     target = planes[plane]
     # Keep allowed plane patches, parallel across faces instead of one long loop.
     if status[0] == 0 and _allowed(face_sources[face], target, offsets, sources):
-        _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped)
+        world = _face_world(face_world, face)
+        _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped, world, share)
 
 
 @wp.func
@@ -228,7 +291,7 @@ class _ContactQuery:
     """Query supplied patch/target envelopes without asserting their physical coverage.
 
     Faces are unique (source key, face) pairs in canonical order. A source key is a
-    permission key only: the source shape, -1 for tet, or shape_count + shape for a
+    permission key only: the source shape, -1 for tet (2 * shape_count + world for the tets of several worlds), or shape_count + shape for a
     box's same-tree face grid; bounds passed to update follow ``faces`` and ``targets``. Directed permissions
     come from the sampling owner, including particle flags and shape pair filters.
     Each patch retains all three P1Q3 slots. Candidate capacity drops individual
@@ -240,7 +303,18 @@ class _ContactQuery:
     """
 
     def __init__(
-        self, faces, targets, allowed, *, planes=(), capacity, device, initial_bounds=None, _samples_per_patch=3
+        self,
+        faces,
+        targets,
+        allowed,
+        *,
+        planes=(),
+        capacity,
+        device,
+        initial_bounds=None,
+        _samples_per_patch=3,
+        world_count=1,
+        face_world=None,
     ):
         def integers(values, columns):
             a = np.asarray(values)
@@ -269,7 +343,25 @@ class _ContactQuery:
             or not set(self.allowed[:, 1]).issubset(self.targets)
         ):
             raise ValueError("Invalid contact query identities or permissions")
-        self.faces = self.faces[np.lexsort((self.faces[:, 1], self.faces[:, 0]))]
+        order = np.lexsort((self.faces[:, 1], self.faces[:, 0]))
+        self.faces = self.faces[order]
+        # Several worlds: ``capacity`` holds every world's equal share, and each face belongs to a world.
+        if isinstance(world_count, bool) or not isinstance(world_count, (int, np.integer)) or world_count < 1:
+            raise ValueError(f"Invalid contact query world count: {world_count!r}")
+        self.world_count = int(world_count)
+        if self.world_count == 1:
+            if face_world is not None:
+                raise ValueError("A contact query of one world takes no face worlds")
+            worlds = np.zeros(len(self.faces), dtype=np.int32)
+        else:
+            worlds = np.asarray(() if face_world is None else face_world, dtype=np.int32)
+            if worlds.shape != (len(self.faces),) or np.any(worlds < 0) or np.any(worlds >= self.world_count):
+                raise ValueError(
+                    f"A contact query of {self.world_count} worlds needs the world of each of {len(self.faces)} faces"
+                )
+            worlds = worlds[order]
+            if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity % self.world_count:
+                raise ValueError(f"{self.world_count} worlds cannot share a query capacity of {capacity} equally")
         if (
             not isinstance(capacity, int)
             or isinstance(capacity, bool)
@@ -305,6 +397,12 @@ class _ContactQuery:
         self.count = wp.zeros(1, dtype=int, device=self.device)
         self.dropped = wp.zeros(1, dtype=wp.int64, device=self.device)
         self.status = wp.zeros(1, dtype=int, device=self.device)
+        # Candidates found and dropped by each world. One world: the totals themselves.
+        self.share = capacity // self.world_count
+        several = self.world_count > 1
+        self.world_counts = wp.zeros(self.world_count, dtype=int, device=self.device) if several else self.count
+        self.world_dropped = wp.zeros(self.world_count, dtype=wp.int64, device=self.device) if several else self.dropped
+        self._face_world = wp.array(worlds if several else [], dtype=int, device=self.device)
         # Static permissions bound every patch's output, including planes. Only
         # complete capacity can change reservation order without changing clipping.
         source_ids, target_counts = np.unique(self.allowed[:, 0], return_counts=True)
@@ -313,7 +411,14 @@ class _ContactQuery:
             [int(permissions.get(source, 0)) * self.samples_per_patch for source in self.faces[:, 0]], dtype=np.int64
         )
         starts = np.concatenate(([0], np.cumsum(sizes)))
-        self._full_capacity = int(starts[-1]) <= capacity
+        # Every potential candidate of every world fits the world's share: positions are reserved, nothing drops.
+        potential = np.bincount(worlds, weights=sizes, minlength=self.world_count) if len(sizes) else np.zeros(1)
+        self._full_capacity = bool(np.all(potential <= self.share))
+        limited = several and not self._full_capacity
+        # Each world stages within its share; the worlds' candidates are then placed one after another.
+        self._world_keys = wp.empty(capacity if limited else 0, dtype=wp.uint64, device=self.device)
+        self._world_kept = wp.zeros(self.world_count if limited else 0, dtype=int, device=self.device)
+        self._world_prefix = wp.zeros(self.world_count if limited else 0, dtype=int, device=self.device)
         self._candidate_starts = wp.array(starts if self._full_capacity else [], dtype=int, device=self.device)
         self._candidate_keys = wp.empty(
             int(starts[-1]) if self._full_capacity else 0, dtype=wp.uint64, device=self.device
@@ -385,6 +490,9 @@ class _ContactQuery:
         self.count.zero_()
         self.dropped.zero_()
         self.status.zero_()
+        if self.world_count > 1:
+            self.world_counts.zero_()
+            self.world_dropped.zero_()
         wp.launch(
             _copy_bounds,
             len(self.faces),
@@ -402,6 +510,8 @@ class _ContactQuery:
         """Refit and enumerate on device, optionally sorting the fixed result storage."""
         self._prepare_bounds(face_lo, face_hi, target_lo, target_hi)
         output_keys = self._keys if sort else self._result_keys
+        # Several worlds with shares that do not hold every potential candidate stage by world first.
+        staged_keys = self._world_keys if self._world_keys.size else output_keys
         if self.bvh is not None:
             self._update_finite_bounds()
             self.bvh.refit()
@@ -457,11 +567,13 @@ class _ContactQuery:
                     self.samples_per_patch,
                     self.offsets,
                     self.sources,
-                    output_keys,
+                    staged_keys,
                     self._indices,
-                    self.count,
-                    self.dropped,
+                    self.world_counts,
+                    self.world_dropped,
                     self.status,
+                    self._face_world,
+                    self.share,
                 ],
                 device=self.device,
             )
@@ -476,12 +588,34 @@ class _ContactQuery:
                     self.samples_per_patch,
                     self.offsets,
                     self.sources,
-                    output_keys,
+                    staged_keys,
                     self._indices,
+                    self.world_counts,
+                    self.world_dropped,
+                    self.status,
+                    self._face_world,
+                    self.share,
+                ],
+                device=self.device,
+            )
+        if self._world_keys.size:
+            wp.launch(
+                _close_world_candidates,
+                1,
+                [
+                    self.world_counts,
+                    self.world_dropped,
+                    self._world_kept,
+                    self._world_prefix,
                     self.count,
                     self.dropped,
-                    self.status,
                 ],
+                device=self.device,
+            )
+            wp.launch(
+                _compact_world_candidates,
+                self.capacity,
+                [self._world_keys, self._world_kept, self._world_prefix, self.share, output_keys, self._indices],
                 device=self.device,
             )
         if not sort:

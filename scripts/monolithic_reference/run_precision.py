@@ -195,7 +195,11 @@ def worker(case, controls, output, max_steps, *, input_manifest=FROZEN):
                     for name, value in state_arrays(run._original).items():
                         np.testing.assert_array_equal(state_arrays(state)[name], value, err_msg=name)
                     receipt["rollback_verified"] = True
-                    receipt["contact_flags"] = run._contact.flags.numpy().tolist()
+                    # Status of every world, then the smallest contact sample that failed.
+                    receipt["contact_flags"] = [
+                        *run._contact.flags.numpy().tolist(),
+                        int(run._contact._batch.flag_key.numpy()[0]),
+                    ]
                     receipt["first_failure_step"] = step
                     break
         flush()

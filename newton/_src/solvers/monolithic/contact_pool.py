@@ -16,9 +16,32 @@ from .segment_graph import _SegmentGraphCache
 _CONTACT_WORKERS = 262144
 
 
+@wp.func
+def _world_of(table: wp.array[int], index: int) -> int:
+    """World of a row or of an identity; one world keeps no table."""
+    if table.shape[0] == 0:
+        return 0
+    return table[index]
+
+
+@wp.func
+def _flag_worlds(flags: wp.array[int], bits: int):
+    """Flag every world: an error of the storage or of the keys belongs to no one world."""
+    for world in range(flags.shape[0]):
+        wp.atomic_or(flags, world, bits)
+
+
+@wp.func
+def _all_worlds_failed(flags: wp.array[int]) -> bool:
+    for world in range(flags.shape[0]):
+        if flags[world] == 0:
+            return False
+    return True
+
+
 @wp.kernel
 def _reset_rows(count: wp.array[int], capacity: int, flags: wp.array[int]):
-    flags[0] = wp.where(count[0] < 0 or count[0] > capacity, 1, 0)
+    flags[wp.tid()] = wp.where(count[0] < 0 or count[0] > capacity, 1, 0)
 
 
 @wp.kernel
@@ -33,6 +56,7 @@ def _contact_keys(
     local_count: int,
     keys: wp.array[wp.uint64],
     indices: wp.array[int],
+    row_world: wp.array[int],
     flags: wp.array[int],
 ):
     i = wp.tid()
@@ -46,9 +70,13 @@ def _contact_keys(
             and local_ids[i] < local_count
         )
         if not valid:
-            wp.atomic_or(flags, 0, 2)
+            _flag_worlds(flags, 2)
         if not wp.isfinite(values[i]):
-            wp.atomic_or(flags, 0, 4)
+            # A value on a valid row fails the world of that row.
+            if valid:
+                wp.atomic_or(flags, _world_of(row_world, rows[i]), 4)
+            else:
+                _flag_worlds(flags, 4)
         if valid:
             key = (wp.uint64(rows[i]) * identity_count + identities[i]) * wp.uint64(local_count)
             key += wp.uint64(local_ids[i])
@@ -132,7 +160,7 @@ def _contact_work(
         if i > 0:
             if keys[i] == keys[i - 1]:
                 # A duplicated local contribution has no valid stable order.
-                wp.atomic_or(flags, 0, 8)
+                _flag_worlds(flags, 8)
     work[i] = value
 
 
@@ -143,6 +171,7 @@ def _contact_tree(
     offsets: wp.array[int],
     work: wp.array[Any],
     distance: int,
+    row_world: wp.array[int],
     flags: wp.array[int],
 ):
     i = wp.tid()
@@ -158,7 +187,7 @@ def _contact_tree(
                 value = work[i] + right
                 work[i] = value
                 if not wp.isfinite(value):
-                    wp.atomic_or(flags, 0, 4)
+                    wp.atomic_or(flags, _world_of(row_world, row), 4)
 
 
 @wp.kernel
@@ -171,11 +200,13 @@ def _contact_result(offsets: wp.array[int], work: wp.array[Any], result: wp.arra
 
 
 @wp.kernel
-def _clear_failed_rows(offsets: wp.array[int], result: wp.array[Any], flags: wp.array[int]):
+def _clear_failed_rows(offsets: wp.array[int], result: wp.array[Any], row_world: wp.array[int], flags: wp.array[int]):
     row = wp.tid()
-    if flags[0] != 0:
+    # A failed world publishes zero rows. The offsets are zeroed only when no world is left to use them.
+    if _all_worlds_failed(flags):
         offsets[row] = 0
-        if row < result.shape[0]:
+    if row < result.shape[0]:
+        if flags[_world_of(row_world, row)] != 0:
             result[row] = result.dtype(0)
 
 
@@ -188,11 +219,29 @@ class _ContactRows:
     data: 1=count, 2=key, 4=nonfinite input/sum, 8=duplicate key. Inputs must be
     contiguous and disjoint from owned scratch. Errors publish zero
     rows and offsets, without disguising invalid data as a capacity overflow.
+
+    With ``row_world`` (the world of every row) there is one flag word per
+    world. A nonfinite value or sum on a row fails the world of that row and
+    zeroes that world's rows only; count, key and duplicate errors fail every
+    world. A row's sum is taken over its own entries alone, so the other
+    worlds' rows are what they are without the failed one.
     """
 
     BLOCK_SIZE = 256
 
-    def __init__(self, row_count, capacity, identity_count, local_count, dtype, device, *, use_cuda_graph=False):
+    def __init__(
+        self,
+        row_count,
+        capacity,
+        identity_count,
+        local_count,
+        dtype,
+        device,
+        *,
+        use_cuda_graph=False,
+        row_world=None,
+        world_count=1,
+    ):
         for name, value, minimum, upper in (
             ("row_count", row_count, 0, 2**31 - 2),
             ("capacity", capacity, 0, 2**30 - 1),
@@ -214,6 +263,7 @@ class _ContactRows:
         byte_count = int(capacity) * (24 + native_bytes) + (int(row_count) + 1) * 4 + int(row_count) * native_bytes + 4
         if byte_count > 2**63 - 1:
             raise ValueError("Contact row byte capacity exceeds int64")
+        self.world_count, row_world = _row_worlds(row_world, world_count, row_count)
         self.row_count = int(row_count)
         self.capacity = int(capacity)
         self.identity_count = int(identity_count)
@@ -221,13 +271,14 @@ class _ContactRows:
         self.stride = wp.uint64(stride)
         self.dtype = dtype
         self.device = wp.get_device(device)
+        self.row_world = _world_table(row_world, self.device)
         # Warp radix sort uses the second half as explicit key/value scratch.
         self.keys = wp.empty(2 * capacity, dtype=wp.uint64, device=self.device)
         self.indices = wp.empty(2 * capacity, dtype=int, device=self.device)
         self.work = wp.empty(capacity, dtype=dtype, device=self.device)
         self.offsets = wp.empty(row_count + 1, dtype=int, device=self.device)
         self.result = wp.empty(row_count, dtype=dtype, device=self.device)
-        self.flags = wp.empty(1, dtype=int, device=self.device)
+        self.flags = wp.empty(self.world_count, dtype=int, device=self.device)
         self.graphs = _SegmentGraphCache(self.device, enabled=use_cuda_graph and self.device.is_cuda)
 
     def buffers(self):
@@ -267,21 +318,36 @@ class _ContactRows:
         inputs = (rows, identities, local_ids, values, count)
         self.graphs.run(
             "contact_rows",
-            (self.row_count, self.capacity, self.identity_count, self.local_count, self.dtype, self.BLOCK_SIZE),
+            (
+                self.row_count,
+                self.capacity,
+                self.identity_count,
+                self.local_count,
+                self.dtype,
+                self.BLOCK_SIZE,
+                self.world_count,
+            ),
             (*inputs, *self.buffers()),
             lambda: self._reduce(*inputs),
         )
 
     def _validate_storage(self):
         types = (wp.uint64, wp.int32, self.dtype, wp.int32, self.dtype, wp.int32)
-        sizes = (2 * self.capacity, 2 * self.capacity, self.capacity, self.row_count + 1, self.row_count, 1)
+        sizes = (
+            2 * self.capacity,
+            2 * self.capacity,
+            self.capacity,
+            self.row_count + 1,
+            self.row_count,
+            self.world_count,
+        )
         for array, dtype, size in zip(self.buffers(), types, sizes, strict=True):
             if array.shape != (size,) or array.dtype != dtype or array.device != self.device or not array.is_contiguous:
                 raise ValueError("Invalid contact row scratch storage")
 
     def _reduce(self, rows, identities, local_ids, values, count, span=None):
         span = self.capacity if span is None else span
-        wp.launch(_reset_rows, 1, [count, min(self.capacity, span), self.flags], device=self.device)
+        wp.launch(_reset_rows, self.world_count, [count, min(self.capacity, span), self.flags], device=self.device)
         keys, indices = self.keys, self.indices
         if span:
             wp.launch(
@@ -298,6 +364,7 @@ class _ContactRows:
                     self.local_count,
                     keys,
                     indices,
+                    self.row_world,
                     self.flags,
                 ],
                 device=self.device,
@@ -321,7 +388,7 @@ class _ContactRows:
                 wp.launch(
                     _contact_tree,
                     span,
-                    [keys, self.stride, self.offsets, self.work, distance, self.flags],
+                    [keys, self.stride, self.offsets, self.work, distance, self.row_world, self.flags],
                     device=self.device,
                 )
                 distance *= 2
@@ -329,13 +396,43 @@ class _ContactRows:
                 wp.launch(
                     _contact_tree,
                     span,
-                    [keys, self.stride, self.offsets, self.work, distance, self.flags],
+                    [keys, self.stride, self.offsets, self.work, distance, self.row_world, self.flags],
                     device=self.device,
                 )
                 distance *= 2
         if self.row_count:
             wp.launch(_contact_result, self.row_count, [self.offsets, self.work, result], device=self.device)
-        wp.launch(_clear_failed_rows, self.row_count + 1, [self.offsets, result, self.flags], device=self.device)
+        wp.launch(
+            _clear_failed_rows,
+            self.row_count + 1,
+            [self.offsets, result, self.row_world, self.flags],
+            device=self.device,
+        )
+
+
+def _row_worlds(row_world, world_count, row_count, name="row_world", what="rows"):
+    """Check the world of every row and return the world count with the table, ``None`` for one world.
+
+    ``name`` and ``what`` say which table and which elements a message is about.
+    Nothing is allocated here: callers check every resource first.
+    """
+    if isinstance(world_count, (bool, np.bool_)) or not isinstance(world_count, (int, np.integer)) or world_count < 1:
+        raise ValueError(f"Invalid contact world count: {world_count!r}")
+    if row_world is None:
+        if world_count != 1:
+            raise ValueError(f"Contact {what} of {world_count} worlds need the world of every one ({name})")
+        return 1, None
+    worlds = np.asarray(row_world, dtype=np.int32)
+    if worlds.shape != (row_count,) or np.any(worlds < 0) or np.any(worlds >= world_count):
+        raise ValueError(f"{name} must name a world in 0..{world_count - 1} for each of {row_count} {what}")
+    return int(world_count), worlds
+
+
+def _world_table(worlds, device):
+    """Device table of ``_row_worlds``; empty for one world, whose rows need no lookup."""
+    if worlds is None:
+        return wp.empty(0, dtype=int, device=device)
+    return wp.array(worlds, dtype=int, device=device)
 
 
 @cache
@@ -401,23 +498,42 @@ def _pool_types(dtype):
         triplet_columns: wp.array[int]
         triplet_values: wp.array[dtype]
         pairs: wp.array3d[dtype]
+        admitted: wp.array[int]
+        voided: wp.array[int]
+        identity_world: wp.array[int]
+        row_world: wp.array[int]
+        force_row_world: wp.array[int]
 
     return Candidates, Records
 
 
+@wp.func
+def _candidate_world(candidates: Any, records: Any, i: int) -> int:
+    """World of candidate ``i``, from its identity; an identity outside the table is flagged by the ledger."""
+    table = records.identity_world
+    if table.shape[0] == 0:
+        return 0
+    identity = candidates.identities[i]
+    if identity >= wp.uint64(table.shape[0]):
+        return 0
+    return table[int(identity)]
+
+
 @wp.kernel
 def _pack_status(candidates: Any, records: Any, status: wp.array[int]):
-    # Candidate overflow, dropped contacts and record flags, read back once per evaluation.
-    status[0] = candidates.overflow[0]
-    status[1] = records.dropped[0]
-    status[2] = records.flags[0]
+    # Candidate overflow, dropped contacts and record flags of each world, read back once per evaluation.
+    world = wp.tid()
+    status[3 * world] = candidates.overflow[0]
+    status[3 * world + 1] = records.dropped[world]
+    status[3 * world + 2] = records.flags[world]
 
 
 @wp.kernel
 def _begin_pool(candidates: Any, records: Any, identity_flags: wp.array[int]):
-    records.flags[0] = identity_flags[0]
+    world = wp.tid()
+    records.flags[world] = identity_flags[0]
     if candidates.overflow[0] < 0 or candidates.overflow[0] > 2147483647 - wp.max(candidates.count[0], 0):
-        wp.atomic_or(records.flags, 0, 1)
+        wp.atomic_or(records.flags, world, 1)
 
 
 @wp.kernel
@@ -426,34 +542,38 @@ def _validate_contacts(candidates: Any, records: Any, row_count: int, force_row_
     active[i] = 0
     if i >= candidates.count[0]:
         return
+    world = _candidate_world(candidates, records, i)
     k, f = candidates.support_counts[i], candidates.force_counts[i]
     if k < 0 or k > candidates.columns.shape[1] or f < 0 or f > candidates.force_rows.shape[1]:
-        wp.atomic_or(records.flags, 0, 2)
+        wp.atomic_or(records.flags, world, 2)
         return
     nonzero = False
     for j in range(2):
         energy_value = candidates.energy[i, j] + candidates.energy.dtype(0)
         if not wp.isfinite(energy_value):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         magnitude = candidates.energy_magnitude[i, j]
         if not wp.isfinite(magnitude) or magnitude < type(magnitude)(0):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         nonzero = nonzero or energy_value != type(energy_value)(0) or magnitude > type(magnitude)(0)
         for axis in range(6):
             force = candidates.pairs[i, j, axis]
             if not wp.isfinite(force):
-                wp.atomic_or(records.flags, 0, 4)
+                wp.atomic_or(records.flags, world, 4)
             nonzero = nonzero or force != type(force)(0)
     for j in range(k):
         residual_row = candidates.columns[i, j] + 0
         residual_value = candidates.residual[i, j] + candidates.residual.dtype(0)
         if residual_row < 0 or residual_row >= row_count:
-            wp.atomic_or(records.flags, 0, 2)
+            wp.atomic_or(records.flags, world, 2)
+        elif _world_of(records.row_world, residual_row) != world:
+            # A contact reaches the rows of its own world only.
+            _flag_worlds(records.flags, 2)
         if not wp.isfinite(residual_value):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         magnitude = candidates.magnitude[i, j]
         if not wp.isfinite(magnitude) or magnitude < type(magnitude)(0):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         nonzero = nonzero or residual_value != type(residual_value)(0) or magnitude > type(magnitude)(0)
     zero = candidates.weights.dtype(0)
     for component in range(3):
@@ -461,29 +581,44 @@ def _validate_contacts(candidates: Any, records: Any, row_count: int, force_row_
         # Only the normal curvature is a square; a curved target makes the
         # tangential weights signed.
         if not wp.isfinite(weight) or (component == 0 and weight < zero):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         maximum = candidates.weights.dtype(0)
         for j in range(k):
             factor_value = candidates.factors[i, component, j] + zero
             if not wp.isfinite(factor_value):
-                wp.atomic_or(records.flags, 0, 4)
+                wp.atomic_or(records.flags, world, 4)
             maximum = wp.max(maximum, wp.abs(factor_value))
         # Monotonic absolute products bound every (weight*gi)*gj without
         # quadratic validation. Keep the original left-associated arithmetic.
         bound = (weight * maximum) * maximum
         if not wp.isfinite(bound):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         nonzero = nonzero or (weight != zero and maximum != zero)
     for j in range(f):
         force_row = candidates.force_rows[i, j] + 0
         force_value = candidates.forces[i, j] + candidates.forces.dtype(0)
         if force_row < 0 or force_row >= force_row_count:
-            wp.atomic_or(records.flags, 0, 2)
+            wp.atomic_or(records.flags, world, 2)
+        elif _world_of(records.force_row_world, force_row) != world:
+            _flag_worlds(records.flags, 2)
         if not wp.isfinite(force_value):
-            wp.atomic_or(records.flags, 0, 4)
+            wp.atomic_or(records.flags, world, 4)
         nonzero = nonzero or force_value != type(force_value)(0)
     if nonzero:
         active[i] = 1
+
+
+@wp.kernel
+def _request_contacts(candidates: Any, records: Any, indices: wp.array[int], active: wp.array[int]):
+    """Add the units u = max(1, k) of every live contact to the request of its world."""
+    index = wp.tid()
+    if index >= candidates.count[0]:
+        return
+    i = indices[index]
+    world = _candidate_world(candidates, records, i)
+    if records.flags[world] != 0 or active[i] == 0:
+        return
+    wp.atomic_add(records.requested, world, wp.max(1, candidates.support_counts[i]))
 
 
 @wp.kernel
@@ -493,39 +628,25 @@ def _reserve_contacts(
     indices: wp.array[int],
     active: wp.array[int],
     capacity: int,
-    complete: bool,
     selected: wp.array[int],
     demands: wp.array[wp.vec4i],
 ):
     index = wp.tid()
     selected[index] = 0
     demands[index] = wp.vec4i(0)
-    if records.flags[0] != 0 or index >= candidates.count[0]:
+    if index >= candidates.count[0]:
         return
     i = indices[index]
-    if active[i] == 0:
+    world = _candidate_world(candidates, records, i)
+    if records.flags[world] != 0 or active[i] == 0:
         return
+    if records.requested[world] > capacity:
+        # The world is over its share: no resource counter or partial row is published for this contact.
+        wp.atomic_add(records.dropped, world, 1)
+        return
+    selected[index] = 1
+    wp.atomic_add(records.admitted, world, 1)
     k = candidates.support_counts[i]
-    units = wp.max(1, k)
-    if complete:
-        selected[index] = 1
-        # The scan already totals support units. Only zero-DoF contacts
-        # need the extra unit retained by the admission budget.
-        if k == 0:
-            wp.atomic_add(records.requested, 0, 1)
-    else:
-        wp.atomic_add(records.requested, 0, units)
-        before = wp.atomic_add(records.used, 0, 0)
-        while before <= capacity - units:
-            actual = wp.atomic_cas(records.used, 0, before, before + units)
-            if actual == before:
-                selected[index] = 1
-                break
-            before = actual
-        if selected[index] == 0:
-            # No resource counter or partial row is published on failure.
-            wp.atomic_add(records.dropped, 0, 1)
-            return
     components = int(0)
     for axis in range(3):
         if candidates.weights[i, axis] != candidates.weights.dtype(0):
@@ -550,11 +671,8 @@ def _scan_seed(demands: wp.array[wp.vec4i], prefix: wp.array[wp.vec4i], records:
 
 
 @wp.kernel
-def _scan_counts(prefix: wp.array[wp.vec4i], records: Any, complete: bool):
+def _scan_counts(prefix: wp.array[wp.vec4i], records: Any):
     total = prefix[prefix.shape[0] - 1]
-    if complete:
-        records.used[0] = total[1] + records.requested[0]
-        records.requested[0] = records.used[0]
     records.count[0] = total[0]
     records.support_count[0] = total[1]
     records.triplet_count[0] = total[2]
@@ -578,6 +696,7 @@ def _write_contacts(
     contact, r_begin, f_begin = offset[0], offset[1], offset[3]
     identity = candidates.identities[i]
     k = candidates.support_counts[i]
+    world = _candidate_world(candidates, records, i)
     records.identities[contact] = identity
     records.source_slots[contact] = i
     records.support_offsets[contact] = r_begin
@@ -614,7 +733,10 @@ def _write_contacts(
             records.e_values[slot] = candidates.energy[i, j]
         else:
             records.e_values[slot] = wp.max(wp.abs(candidates.energy[i, j % 2]), candidates.energy_magnitude[i, j % 2])
-        records.e_rows[slot] = j
+        # Two energy rows of every world, then two absolute rows of every world.
+        records.e_rows[slot] = 2 * world + j
+        if j >= 2:
+            records.e_rows[slot] = 2 * records.flags.shape[0] + 2 * world + j - 2
         records.e_ids[slot] = identity
         records.e_local[slot] = 0
     for j in range(candidates.force_counts[i]):
@@ -663,20 +785,65 @@ def _write_contact_triplets(records: Any, workers: int):
 
 
 @wp.kernel
-def _pool_row_flags(records: Any, energy: wp.array[int], residual: wp.array[int], force: wp.array[int]):
-    records.flags[0] = records.flags[0] | energy[0] | residual[0] | force[0]
+def _pool_row_flags(records: Any, energy: wp.array[int], residual: wp.array[int], force: wp.array[int], capacity: int):
+    """Conclude each world: its flags, its counters, and whether what it holds is void.
+
+    The conclusion does not depend on how the world's contacts were split
+    into batches, which follows the other worlds' candidates:
+
+    1. A world with an invalid contact or sample is flagged. It reports no
+       request, use, drop or admission, as when the invalid contact comes
+       before all others.
+    2. Otherwise a world that asked for more than its share is over it, not
+       flagged. Whatever earlier batches admitted is dropped with the rest,
+       and row sums over that part are not its failure: it holds nothing and
+       has dropped every live contact, as when staged in one batch.
+    3. Otherwise every live contact was admitted, and a row sum that is not
+       finite flags the world.
+    """
+    world = wp.tid()
+    records.voided[world] = 1
+    if records.flags[world] != 0:
+        records.requested[world] = 0
+        records.dropped[world] = 0
+        records.admitted[world] = 0
+    elif records.requested[world] > capacity:
+        records.dropped[world] += records.admitted[world]
+        records.admitted[world] = 0
+    else:
+        records.flags[world] = energy[world] | residual[world] | force[world]
+        if records.flags[world] != 0:
+            records.admitted[world] = 0
+        else:
+            records.voided[world] = 0
+            records.used[world] = records.requested[world]
 
 
 @wp.kernel
-def _publish_contacts(records: Any, indices: wp.array[int], selected: wp.array[int]):
+def _clear_void_triplets(records: Any, workers: int):
+    # A void world contributes no tangent: its entries stay in place with value zero.
     i = wp.tid()
-    if records.flags[0] == 0 and selected[i] != 0:
-        records.accepted[indices[i]] = 1
+    while i < records.triplet_count[0]:
+        if records.voided[_world_of(records.row_world, records.triplet_rows[i])] != 0:
+            records.triplet_values[i] = records.triplet_values.dtype(0)
+        if workers >= records.triplet_count[0] - i:
+            break
+        i += workers
+
+
+@wp.kernel
+def _publish_contacts(candidates: Any, records: Any, indices: wp.array[int], selected: wp.array[int]):
+    i = wp.tid()
+    if selected[i] != 0:
+        if records.voided[_candidate_world(candidates, records, indices[i])] == 0:
+            records.accepted[indices[i]] = 1
 
 
 @wp.kernel
 def _clear_failed_pool(values: wp.array[Any], flags: wp.array[int], workers: int):
-    if flags[0] != 0:
+    # The records are dense over the worlds: they are cleared when every world is void (failed, or over its
+    # share). A void world among others has its rows and tangent values zeroed and its contacts unpublished.
+    if _all_worlds_failed(flags):
         i = wp.tid()
         while i < values.shape[0]:
             values[i] = values.dtype(0)
@@ -686,13 +853,21 @@ def _clear_failed_pool(values: wp.array[Any], flags: wp.array[int], workers: int
 
 
 @wp.kernel
+def _clear_failed_world_rows(result: wp.array[Any], row_world: wp.array[int], flags: wp.array[int]):
+    # Rows of a void world: failed in a contact or a reduction, or over its share.
+    row = wp.tid()
+    if flags[_world_of(row_world, row)] != 0:
+        result[row] = result.dtype(0)
+
+
+@wp.kernel
 def _begin_contact_batch(candidates: Any, records: Any, count: wp.array[int], base: wp.array[int], capacity: int):
     n = candidates.count[0]
     base[0] = -1
     if n < 0 or n > candidates.identities.shape[0] or count[0] > capacity - n:
-        wp.atomic_or(records.flags, 0, 1)
+        _flag_worlds(records.flags, 1)
     elif candidates.overflow[0] < 0 or candidates.overflow[0] > 2147483647 - n:
-        wp.atomic_or(records.flags, 0, 1)
+        _flag_worlds(records.flags, 1)
     else:
         base[0] = count[0]
         count[0] += n
@@ -713,7 +888,7 @@ def _contact_batch_identities(
         identity = candidates.identities[i]
         identities[base[0] + i] = identity
         if identity >= identity_count:
-            wp.atomic_or(records.flags, 0, 2)
+            _flag_worlds(records.flags, 2)
 
 
 @wp.kernel
@@ -725,14 +900,19 @@ def _contact_batch_sources(records: Any, selected: wp.array[int], prefix: wp.arr
 
 @wp.kernel
 def _contact_stream_flags(records: Any, flags: wp.array[int]):
-    records.flags[0] = records.flags[0] | flags[0]
+    world = wp.tid()
+    records.flags[world] = records.flags[world] | flags[0]
 
 
 @wp.kernel
 def _publish_contact_stream(records: Any):
     i = wp.tid()
-    if records.flags[0] == 0 and i < records.count[0]:
-        records.accepted[records.source_slots[i]] = 1
+    if i < records.count[0]:
+        world = int(0)
+        if records.identity_world.shape[0] != 0:
+            world = records.identity_world[int(records.identities[i])]
+        if records.voided[world] == 0:
+            records.accepted[records.source_slots[i]] = 1
 
 
 @wp.kernel
@@ -758,7 +938,8 @@ class _ContactPool:
 
     All live inputs are validated before reservation, even at zero capacity.
     Admission reserves u=max(1,k); a fixed integer scan derives addresses.
-    Full-capacity nonstreaming pools admit without per-contact CAS. Publish accepted only after every local E/r/B/force
+    A world's contacts are admitted while its summed request fits its share, by integer sums and without
+    per-contact compare-and-swap, so admission does not depend on thread order. Publish accepted only after every local E/r/B/force
     write and native row reduction. No physical state/history is changed here.
     Staging overflow is supplied by the producer separately from written count.
     With batch_capacity set, reuse only batch x support candidate storage and
@@ -769,6 +950,18 @@ class _ContactPool:
     Three FP32 factors and all their COO records retain the existing arithmetic;
     fixed BSR topology/duplicate reduction remain with linear assembly.
     ``force_terms`` is the width of each contact's particle/body force rows.
+
+    Several worlds (``world_count`` with ``row_world``, ``force_row_world`` and
+    ``identity_world``): ``capacity`` and the factor and triplet limits are the
+    share of one world, and ``candidate_capacity`` holds every world's equal
+    share. A world's contacts are admitted when all of them fit its share; a
+    world that asks for more admits nothing from then on, and at the end of
+    the evaluation drops what earlier batches admitted for it as well: it
+    holds nothing, as it does alone. Flags, requests, use, drops and the four
+    energy rows are kept per world. A world that failed or went over its share
+    is void: its rows and tangent values are zero and none of its contacts is
+    published; the others are as they are without it. The dense records keep
+    the entries of a void world, with ``accepted`` zero for its contacts.
     """
 
     FORCE_TERMS = 15  # Default width: three tet vertices plus one body; joint force comes from r.
@@ -789,6 +982,10 @@ class _ContactPool:
         use_cuda_graph=False,
         batch_capacity=None,
         force_terms=FORCE_TERMS,
+        world_count=1,
+        row_world=None,
+        force_row_world=None,
+        identity_world=None,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -808,6 +1005,20 @@ class _ContactPool:
         if dtype not in (wp.float32, wp.float64):
             raise ValueError("Contact pool requires native scalar precision")
         m, c, k = int(candidate_capacity), int(capacity), int(max_support)
+        worlds, row_world = _row_worlds(row_world, world_count, row_count)
+        _, force_row_world = _row_worlds(force_row_world, world_count, force_row_count, "force_row_world", "force rows")
+        if worlds > 1 and identity_count >= 2**31:
+            raise ValueError("Contact identities of several worlds exceed int32")
+        if worlds > 1 and m == 0 and identity_world is not None and len(identity_world) == 0:
+            # No contact sample at all: the one identity kept for the keys belongs to no contact.
+            identity_world = np.zeros(int(identity_count), dtype=np.int32)
+        _, identity_world = _row_worlds(
+            identity_world, world_count, int(identity_count), "identity_world", "identities"
+        )
+        if m % worlds:
+            raise ValueError(f"{worlds} worlds cannot share {m} contact candidates equally")
+        # Candidates of one world; the budgets below are one world's share.
+        mw = m // worlds
         b = m if batch_capacity is None else batch_capacity
         if (
             isinstance(b, (bool, np.bool_))
@@ -828,16 +1039,16 @@ class _ContactPool:
                 or not 0 <= limit < 2**31
             ):
                 raise ValueError(f"Invalid contact {name} capacity")
-            if name == "factor" and 3 * min(m, c) > limit:
+            if name == "factor" and 3 * min(mw, c) > limit:
                 c = min(c, int(limit) // 3)
-            if name == "triplet" and 3 * k * min(m * k, c) > limit:
+            if name == "triplet" and 3 * k * min(mw * k, c) > limit:
                 c = min(c, int(limit) // (3 * k))
-        n, r, f = min(m, c), min(m * k, c), int(force_terms)
+        n, r, f = worlds * min(mw, c), worlds * min(mw * k, c), int(force_terms)
         t = 3 * k * r
         p = b + 1  # Include the existing base and the final total.
         if 3 * k * k >= 2**31:
             raise ValueError("Contact triplet demand exceeds int32")
-        for rows, local in ((1, 1), (4, 1), (row_count, k), (force_row_count, f)):
+        for rows, local in ((1, 1), (4 * worlds, 1), (row_count, k), (force_row_count, f)):
             stride = int(identity_count) * local
             if stride > 2**64 - 1 or int(rows) * stride > 2**64 - 1:
                 raise ValueError("Contact pool key exceeds uint64 sentinel capacity")
@@ -874,6 +1085,9 @@ class _ContactPool:
             ),
             ((1,), wp.int32),
         )
+        # One per world; the counts of the dense records stay totals.
+        for name in ("flags", "used", "requested", "dropped"):
+            record_spec[name] = ((worlds,), wp.int32)
         record_spec.update(
             {
                 "accepted": ((m,), wp.int32),
@@ -910,15 +1124,25 @@ class _ContactPool:
         )
         byte_count += 24 * b + 16 * p + (4 + native_bytes) * m
         byte_count += row_count * native_bytes
-        byte_count += 12  # packed status
+        byte_count += 12 * worlds  # packed status
         if batch_capacity is not None:
             byte_count += 8 * m + 4 * b + 32
-        for rows, size in ((1, m), (4, 4 * n), (row_count, r), (force_row_count, f * n)):
-            byte_count += size * (24 + native_bytes) + 4 * (int(rows) + 1) + int(rows) * native_bytes + 4
+        for rows, size, flags in (
+            (1, m, 1),
+            (4 * worlds, 4 * n, worlds),
+            (row_count, r, worlds),
+            (force_row_count, f * n, worlds),
+        ):
+            byte_count += size * (24 + native_bytes) + 4 * (int(rows) + 1) + int(rows) * native_bytes + 4 * flags
+        byte_count += 8 * worlds  # admitted contacts and the void mark of each world
+        if worlds > 1:
+            # World of every energy, residual and force row and of every identity.
+            byte_count += 4 * (4 * worlds + int(row_count) + int(force_row_count) + int(identity_count))
         if byte_count >= 2**63:
             raise ValueError("Contact pool byte capacity exceeds int64")
         self.row_count, self.force_row_count = int(row_count), int(force_row_count)
         self.capacity, self.requested_capacity = c, requested_capacity
+        self.world_count = worlds
         self.candidate_capacity, self.max_support, self.batch_capacity = m, k, b
         self.force_terms = f
         self.contact_capacity, self.support_capacity, self.triplet_capacity = n, r, t
@@ -928,6 +1152,10 @@ class _ContactPool:
         for struct, spec in zip((self.candidates, self.records), self._specs, strict=True):
             for name, (shape, scalar) in spec.items():
                 setattr(struct, name, wp.zeros(shape, dtype=scalar, device=self.device))
+        # Per world; not part of the record schema that sizes and names the dense payload.
+        self.records.admitted = wp.zeros(worlds, dtype=wp.int32, device=self.device)
+        self.records.voided = wp.zeros(worlds, dtype=wp.int32, device=self.device)
+        self.records.identity_world = _world_table(identity_world, self.device)
         self._active, self._selected = (wp.zeros(b, dtype=int, device=self.device) for _ in range(2))
         self._demands = wp.zeros(b, dtype=wp.vec4i, device=self.device)
         self._prefix = wp.zeros(p, dtype=wp.vec4i, device=self.device)
@@ -935,15 +1163,32 @@ class _ContactPool:
         self._zero_values = wp.zeros(m, dtype=dtype, device=self.device)
         self._scratch_spec = ((b, wp.int32), (b, wp.int32), (b, wp.vec4i), (p, wp.vec4i), (m, wp.int32), (m, dtype))
         self._identity = _ContactRows(1, m, identity_count, 1, dtype, self.device)
-        self.energy = _ContactRows(4, 4 * n, identity_count, 1, dtype, self.device)
-        self.residual = _ContactRows(row_count, r, identity_count, k, dtype, self.device)
+        self.energy = _ContactRows(
+            4 * worlds,
+            4 * n,
+            identity_count,
+            1,
+            dtype,
+            self.device,
+            world_count=worlds,
+            row_world=None if worlds == 1 else np.tile(np.repeat(np.arange(worlds), 2), 2),
+        )
+        self.residual = _ContactRows(
+            row_count, r, identity_count, k, dtype, self.device, world_count=worlds, row_world=row_world
+        )
         self.magnitude = wp.zeros(row_count, dtype=dtype, device=self.device)
         # Candidate overflow, dropped contacts and record flags of the last evaluation, as written
         # after a failed evaluation clears its outputs; callers read this one array. A batched
         # evaluation reports the overflow staged with its last batch: producers that stage
         # overflow per batch must carry earlier batches' overflow into it.
-        self.status = wp.zeros(3, dtype=wp.int32, device=self.device)
-        self.force = _ContactRows(force_row_count, f * n, identity_count, f, dtype, self.device)
+        # Three entries per world.
+        self.status = wp.zeros(3 * worlds, dtype=wp.int32, device=self.device)
+        self.force = _ContactRows(
+            force_row_count, f * n, identity_count, f, dtype, self.device, world_count=worlds, row_world=force_row_world
+        )
+        # The reductions hold the tables of their rows; the records name the same arrays.
+        self.records.row_world = self.residual.row_world
+        self.records.force_row_world = self.force.row_world
         self.graphs = _SegmentGraphCache(self.device, enabled=use_cuda_graph and self.device.is_cuda)
         self.payload_bytes = byte_count
         self._finish_counts = wp.zeros(6, dtype=int, device=self.device) if batch_capacity is not None else None
@@ -965,7 +1210,9 @@ class _ContactPool:
             for name in spec
         ]
         buffers.extend((self._active, self._selected, self._demands, self._prefix, self._zero_rows, self._zero_values))
-        buffers.extend((self.magnitude, self.status))
+        buffers.extend((self.magnitude, self.status, self.records.admitted, self.records.voided))
+        buffers.extend((self.energy.row_world, self.residual.row_world, self.force.row_world))
+        buffers.append(self.records.identity_world)
         for owner in (self._identity, self.energy, self.residual, self.force):
             buffers.extend(owner.buffers())
         if self._stream is not None:
@@ -981,7 +1228,7 @@ class _ContactPool:
         ):
             raise ValueError("Invalid contact magnitude storage")
         if (
-            self.status.shape != (3,)
+            self.status.shape != (3 * self.world_count,)
             or self.status.dtype != wp.int32
             or self.status.device != self.device
             or not self.status.is_contiguous
@@ -1066,6 +1313,7 @@ class _ContactPool:
                 self.dtype,
                 self.energy.BLOCK_SIZE,
                 spans,
+                self.world_count,
             ),
             buffers,
             lambda: self._evaluate(spans),
@@ -1082,6 +1330,7 @@ class _ContactPool:
             "requested",
             "dropped",
             "accepted",
+            "admitted",
             "support_count",
             "energy_count",
             "force_count",
@@ -1097,25 +1346,36 @@ class _ContactPool:
             a.count,
             span=None if spans is None else spans[0],
         )
-        wp.launch(_begin_pool, 1, [a, out, self._identity.flags], device=self.device)
+        wp.launch(_begin_pool, self.world_count, [a, out, self._identity.flags], device=self.device)
         m = self.candidate_capacity
-        complete = self.capacity >= m * self.max_support
         if m:
             wp.launch(
                 _validate_contacts, m, [a, out, self.row_count, self.force_row_count, self._active], device=self.device
             )
-            wp.launch(
-                _reserve_contacts,
-                m,
-                [a, out, indices, self._active, self.capacity, complete, self._selected, self._demands],
-                device=self.device,
-            )
+        self._admit(m, indices)
         wp.launch(_scan_seed, self._prefix.size, [self._demands, self._prefix, out, False], device=self.device)
         array_scan(self._prefix, self._prefix)
-        wp.launch(_scan_counts, 1, [self._prefix, out, complete], device=self.device)
+        wp.launch(_scan_counts, 1, [self._prefix, out], device=self.device)
         if m:
             wp.launch(_write_contacts, m, [a, out, indices, self._selected, self._prefix], device=self.device)
         self._finish_records(indices, spans)
+
+    def _admit(self, count, indices):
+        """Admit the staged contacts world by world: integer sums of the requests, then each world against its share.
+
+        A world whose summed request fits its share admits every live contact; one that asks for more admits
+        nothing further. What each world used is concluded once, at the end of the evaluation.
+        """
+        a, out = self.candidates, self.records
+        if count:
+            wp.launch(_request_contacts, count, [a, out, indices, self._active], device=self.device)
+        if count:
+            wp.launch(
+                _reserve_contacts,
+                count,
+                [a, out, indices, self._active, self.capacity, self._selected, self._demands],
+                device=self.device,
+            )
 
     def _finish_records(self, indices=None, spans=None):
         out = self.records
@@ -1138,8 +1398,14 @@ class _ContactPool:
             out.a_values, self.residual.capacity if spans is None else spans[2], self.magnitude
         )
         wp.launch(
-            _pool_row_flags, 1, [out, self.energy.flags, self.residual.flags, self.force.flags], device=self.device
+            _pool_row_flags,
+            self.world_count,
+            [out, self.energy.flags, self.residual.flags, self.force.flags, self.capacity],
+            device=self.device,
         )
+        if self.triplet_capacity:
+            workers = min(self.triplet_capacity if spans is None else spans[5], _CONTACT_WORKERS)
+            wp.launch(_clear_void_triplets, workers, [out, workers], device=self.device)
         if indices is None:
             if self.contact_capacity:
                 wp.launch(
@@ -1149,18 +1415,35 @@ class _ContactPool:
                     device=self.device,
                 )
         elif self.candidate_capacity:
-            wp.launch(_publish_contacts, self.candidate_capacity, [out, indices, self._selected], device=self.device)
+            wp.launch(
+                _publish_contacts,
+                self.candidate_capacity,
+                [self.candidates, out, indices, self._selected],
+                device=self.device,
+            )
         # A row-sum overflow is a hard error for the complete evaluation, not a
         # capacity warning or a partially usable force/B record.
-        outputs = [getattr(out, name) for name in self._specs[1] if name not in ("flags", "requested")]
-        for owner in (self.energy, self.residual, self.force):
-            outputs.extend((owner.result, owner.offsets))
-        outputs.append(self.magnitude)
+        # The counters of each world were concluded above; the rest is cleared when every world is void.
+        kept = ("flags", "requested", "used", "dropped")
+        outputs = [getattr(out, name) for name in self._specs[1] if name not in kept]
+        for owner, results in (
+            (self.energy, (self.energy.result,)),
+            (self.residual, (self.residual.result, self.magnitude)),
+            (self.force, (self.force.result,)),
+        ):
+            # Reduced rows are zeroed for each failed world; the dense records and the offsets below when no
+            # world is left to read them.
+            for result in results:
+                if result.size:
+                    wp.launch(
+                        _clear_failed_world_rows, result.size, [result, owner.row_world, out.voided], device=self.device
+                    )
+            outputs.append(owner.offsets)
         for values in outputs:
             if values.size:
                 workers = min(values.size, self.energy.BLOCK_SIZE)
-                wp.launch(_clear_failed_pool, workers, [values.flatten(), out.flags, workers], device=self.device)
-        wp.launch(_pack_status, 1, [self.candidates, out, self.status], device=self.device)
+                wp.launch(_clear_failed_pool, workers, [values.flatten(), out.voided, workers], device=self.device)
+        wp.launch(_pack_status, self.world_count, [self.candidates, out, self.status], device=self.device)
 
     def begin(self):
         """Reset one evaluation; retain only bounded batch x support staging."""
@@ -1192,11 +1475,13 @@ class _ContactPool:
                 getattr(self.records, name).zero_()
         for name in ("support_offsets", "factor_offsets", "triplet_offsets"):
             getattr(self.records, name)[:1].zero_()
+        self.records.admitted.zero_()
+        self.records.voided.zero_()
         for array in self._stream[1:3]:
             array.zero_()
 
     def append(self):
-        """Validate a whole batch and append once against the shared CAS budget."""
+        """Validate a whole batch and append once against each world's share."""
         if not self._stream_started:
             raise ValueError("Begin a contact evaluation before appending")
         buffers = self._validate_storage()
@@ -1210,6 +1495,7 @@ class _ContactPool:
                 self.max_support,
                 self.identity_count,
                 self.dtype,
+                self.world_count,
             ),
             buffers,
             self._append_stream,
@@ -1231,15 +1517,10 @@ class _ContactPool:
             wp.launch(
                 _validate_contacts, b, [a, out, self.row_count, self.force_row_count, self._active], device=self.device
             )
-            wp.launch(
-                _reserve_contacts,
-                b,
-                [a, out, indices, self._active, self.capacity, False, self._selected, self._demands],
-                device=self.device,
-            )
+        self._admit(b, indices)
         wp.launch(_scan_seed, self._prefix.size, [self._demands, self._prefix, out, True], device=self.device)
         array_scan(self._prefix, self._prefix)
-        wp.launch(_scan_counts, 1, [self._prefix, out, False], device=self.device)
+        wp.launch(_scan_counts, 1, [self._prefix, out], device=self.device)
         if b:
             wp.launch(_write_contacts, b, [a, out, indices, self._selected, self._prefix], device=self.device)
             wp.launch(_contact_batch_sources, b, [out, self._selected, self._prefix, base], device=self.device)
@@ -1265,7 +1546,15 @@ class _ContactPool:
         )
         self.graphs.run(
             "contact_stream_finish",
-            (self.candidate_capacity, self.capacity, self.max_support, self.identity_count, self.dtype, spans),
+            (
+                self.candidate_capacity,
+                self.capacity,
+                self.max_support,
+                self.identity_count,
+                self.dtype,
+                spans,
+                self.world_count,
+            ),
             buffers,
             lambda: self._finish_stream(spans),
         )
@@ -1274,5 +1563,5 @@ class _ContactPool:
     def _finish_stream(self, spans):
         identities, count, _, _ = self._stream
         self._identity._reduce(self._zero_rows, identities, self._zero_rows, self._zero_values, count, span=spans[0])
-        wp.launch(_contact_stream_flags, 1, [self.records, self._identity.flags], device=self.device)
+        wp.launch(_contact_stream_flags, self.world_count, [self.records, self._identity.flags], device=self.device)
         self._finish_records(spans=spans)

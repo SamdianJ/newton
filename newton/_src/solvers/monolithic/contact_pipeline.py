@@ -16,7 +16,7 @@ import warp as wp
 from . import state_checks
 from .contact import ContactObjective
 from .contact_batch import _ContactBatch
-from .contact_pool import _CONTACT_WORKERS
+from .contact_pool import _CONTACT_WORKERS, _all_worlds_failed
 from .contact_spatial import _ContactSpatial
 from .segment_graph import _SegmentGraphCache
 
@@ -29,7 +29,7 @@ def _reserve_pool_triplets(records: Any, flags: wp.array[int], triplets: Any, ba
     base[0] = -1
     if triplets.active_token[0] != triplets.token:
         triplets.status[0] = 2
-    elif records.flags[0] != 0 or flags[0] != 0:
+    elif _all_worlds_failed(records.flags) or _all_worlds_failed(flags):
         triplets.status[0] = 7
     elif records.triplet_count[0] < 0 or records.triplet_count[0] > records.triplet_values.shape[0]:
         triplets.status[0] = 1
@@ -48,6 +48,7 @@ def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], worker
     while i < records.triplet_count[0]:
         triplets.rows[base[0] + i] = records.triplet_rows[i]
         triplets.columns[base[0] + i] = records.triplet_columns[i]
+        # The values of a void world are zero in the pool's records already.
         triplets.values[base[0] + i] = records.triplet_values[i]
         if workers >= records.triplet_count[0] - i:
             break
@@ -57,9 +58,14 @@ def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], worker
 @wp.kernel
 def _pool_counts(records: Any, packet: wp.array[int]):
     packet[0] = records.count[0]
-    packet[1] = records.used[0]
-    packet[2] = records.requested[0]
-    packet[3] = records.dropped[0]
+    used, requested, dropped = int(0), int(0), int(0)
+    for world in range(records.flags.shape[0]):
+        used += records.used[world]
+        requested += records.requested[world]
+        dropped += records.dropped[world]
+    packet[1] = used
+    packet[2] = requested
+    packet[3] = dropped
     packet[4] = records.support_count[0]
     packet[5] = records.factor_count[0]
     packet[6] = records.triplet_count[0]
@@ -132,11 +138,16 @@ class _PooledContactObjective(ContactObjective):
 
     @property
     def energy(self):
-        return self.pool.energy.result[:2]
+        return self._energy_rows(0)
 
     @property
     def absolute_energy(self):
-        return self.pool.energy.result[2:]
+        return self._energy_rows(2)
+
+    def _energy_rows(self, first):
+        """Two rows of every world, world by world: the energy rows, or the absolute rows that follow them."""
+        size = 2 * self.pool.world_count
+        return self.pool.energy.result[first * self.pool.world_count : first * self.pool.world_count + size]
 
     def buffers(self):
         return (*self._batch.buffers(), self._append_base, self._packet, self._model_rows)
@@ -295,6 +306,9 @@ class _SpatialContactObjective(_PooledContactObjective):
         super().__init__(*args, **kwargs)
         if self.candidate_capacity is None:
             self.candidate_capacity = self.count
+        else:
+            # The capacity given is the share of one world; the storage holds every world's.
+            self.candidate_capacity *= self.world_count
         if not 0 <= self.candidate_capacity < 2**31:
             raise ValueError("Invalid spatial candidate capacity")
 

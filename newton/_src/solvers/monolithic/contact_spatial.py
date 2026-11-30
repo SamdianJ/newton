@@ -329,6 +329,15 @@ class _ContactSpatial:
         if grid:
             sources = np.where((faces >= BOX_TRIANGLES) & np.isin(sources, list(grid)), sources + virtual, sources)
             fields[0] = sources
+        if c.world_count > 1 and np.any(sources == -1):
+            # The tet faces of a world meet the targets of that world and of none: each world's faces take
+            # their own permission key, 2 * shape_count + world, so that a face of one world and a target of
+            # another, which may stand in the same place, are no pair of the query.
+            face_world = m.particle_world.numpy()[c.triangles.numpy()[:, 0]]
+            tet = sources == -1
+            sources = sources.copy()
+            sources[tet] = 2 * virtual + face_world[faces[tet]]
+            fields[0] = sources
         material = c._materials is not None
         slots_per_patch = 1 if material else 3
         sample_stride = int(max(_slots, default=0)) + 1
@@ -369,7 +378,7 @@ class _ContactSpatial:
         bound_triangles = c.triangles.numpy().tolist()
         face_reach, face_material = [], []
         for key, ordinal in unique_faces:
-            source = key - virtual if key >= virtual else key
+            source = -1 if key >= 2 * virtual else key - virtual if key >= virtual else key
             face = ordinal // sample_stride if material else ordinal
             source_shapes.append(max(-1, source))
             face_material.append(face if source == -3 else -1)
@@ -497,6 +506,14 @@ class _ContactSpatial:
         if material:
             query_faces = [(i, 0) for i in range(len(unique_faces))]
             allowed = sorted({(self.face_index[s, f], int(t)) for s, t, f in zip(sources, targets, faces, strict=True)})
+        face_world = None
+        if c.world_count > 1:
+            # World of every face: of its tet's particles, or of its source shape.
+            shape_world = m.shape_world.numpy()
+            face_world = [
+                key - 2 * virtual if key >= 2 * virtual else int(shape_world[key - virtual if key >= virtual else key])
+                for key, _ in unique_faces
+            ]
         self.query = _ContactQuery(
             query_faces,
             unique_targets,
@@ -506,6 +523,8 @@ class _ContactSpatial:
             device=self.device,
             initial_bounds=(self.face_lo, self.face_hi, self.target_lo, self.target_hi),
             _samples_per_patch=slots_per_patch,
+            world_count=c.world_count,
+            face_world=face_world,
         )
         # Only complete cloth groups with one fixed sphere/mesh share all six boxes
         # and permissions. Keep capacity clipping on the original admission path.

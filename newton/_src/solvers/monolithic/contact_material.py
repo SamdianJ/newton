@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 from .cable import _transport, _transport_differential
-from .contact import _failure, _reset_flags
+from .contact import _chunk_failed, _failure, _reset_flags
 from .contact_actor import _absolute_matrix, _center, _point_column, _point_column_magnitude
 from .contact_batch import _project_contact_column
 from .contact_roundoff import _abs_vector
@@ -118,7 +118,7 @@ def _project_surface(
     response: Any,
 ):
     i = wp.tid()
-    if i >= candidates.count[0] or samples.sources[i] != -3 or flags[0] != 0:
+    if i >= candidates.count[0] or samples.sources[i] != -3 or _chunk_failed(flags, i):
         return
     face, target = samples.faces[i], samples.targets[i]
     point, rotation, n = points[i], geometry.rotation[i], normal[i]

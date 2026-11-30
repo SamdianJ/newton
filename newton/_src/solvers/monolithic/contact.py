@@ -90,10 +90,44 @@ def _response(dtype, count, device):
     return result
 
 
+# Flags of a staged chunk of several worlds: after status and key come the world count W, the status of each
+# world and the world of each sample of the chunk. A two-entry array is the whole status of one world.
+CHUNK_FLAG_HEADER = 3
+
+
 @wp.func
 def _failure(flags: wp.array[int], key: int, status: int):
     wp.atomic_max(flags, 0, status)
     wp.atomic_min(flags, 1, key)
+    if flags.shape[0] > 2:
+        worlds = flags[2]
+        sample = CHUNK_FLAG_HEADER + worlds + key
+        if key >= 0 and sample < flags.shape[0]:
+            # The failure of a sample is the failure of its world.
+            wp.atomic_max(flags, CHUNK_FLAG_HEADER + flags[sample], status)
+        else:
+            for world in range(worlds):
+                wp.atomic_max(flags, CHUNK_FLAG_HEADER + world, status)
+
+
+@wp.func
+def _chunk_failed(flags: wp.array[int], key: int) -> bool:
+    """Whether the staging of sample ``key`` is void: its world failed in this chunk."""
+    if flags.shape[0] > 2:
+        sample = CHUNK_FLAG_HEADER + flags[2] + key
+        if key >= 0 and sample < flags.shape[0]:
+            return flags[CHUNK_FLAG_HEADER + flags[sample]] != 0
+    return flags[0] != 0
+
+
+@wp.kernel
+def _reset_chunk_flags(flags: wp.array[int]):
+    # Status, key and the status of each world; the world count and the samples' worlds stay.
+    i = wp.tid()
+    if i == 1:
+        flags[i] = 2147483647
+    elif i != 2:
+        flags[i] = 0
 
 
 @wp.func
@@ -208,7 +242,7 @@ def _law(
     key = wp.tid()
     if direct >= 2 and key >= batch_count[0]:
         return
-    if flags[0] != 0:
+    if _chunk_failed(flags, key + key_offset):
         return
     face = key / (3 * shapes.shape[0])
     slot = (key / shapes.shape[0]) % 3
@@ -626,7 +660,23 @@ class ContactObjective:
             raise ValueError("Surface faces must have positive finite rest area")
         if np.any(v["shape_body"][shapes] < -1) or np.any(v["shape_body"][shapes] >= model.body_count):
             raise ValueError("Invalid shape body")
-        count = len(triangles) * 3 * len(shapes)
+        # Targets of every tet face, in the order of ``shapes``. One world: all of them. Several worlds: the
+        # shapes of the face's own world and those of no world, as many for every face.
+        self.world_count = 1 if actors is None else actors.world_count
+        if self.world_count > 1 and len(triangles) and len(shapes):
+            face_world = model.particle_world.numpy()[triangles[:, 0]]
+            shape_world = model.shape_world.numpy()[shapes]
+            own = [shapes[(shape_world == world) | (shape_world < 0)] for world in range(self.world_count)]
+            sizes = {len(part) for part in own}
+            if len(sizes) != 1:
+                raise ValueError(
+                    f"The worlds differ in the number of shapes their tet faces can touch: {[len(p) for p in own]}"
+                )
+            face_shapes = np.stack(own)[face_world]
+        else:
+            face_shapes = np.broadcast_to(shapes, (len(triangles), len(shapes)))
+        self._face_shapes = face_shapes
+        count = face_shapes.size * 3
         if 3 * count >= 2**31:
             raise ValueError("Contact query capacity exceeds int32")
         self.layout = layout or MonolithicLinearLayout(q_dof_count, len(dynamic))
@@ -651,9 +701,9 @@ class ContactObjective:
         if type(base_triplet_count) is not int or not 0 <= base_triplet_count < 2**31:
             raise ValueError("Invalid base triplet capacity")
         support_count, triplet_count = 0, 0
-        for face in triangles:
+        for face, targets in zip(triangles, face_shapes, strict=True):
             soft_count = 3 * int(np.count_nonzero(mapping[face] >= 0))
-            for shape in shapes:
+            for shape in targets:
                 body = int(v["shape_body"][shape])
                 q_count = (
                     len(ancestors[body])
@@ -764,6 +814,17 @@ class ContactObjective:
         box_targets = targets[v["shape_type"][targets] == GeoType.BOX]
         if box_smoothing and len(box_targets) and box_smoothing * math.log(6) >= np.min(v["shape_scale"][box_targets]):
             raise ValueError("BOX smoothing must retain an interior")
+
+    def legacy_samples(self):
+        """Return ``(targets, faces, slots)`` of the tet face samples: face by face, three slots, each over the
+        face's targets."""
+        face_shapes = self._face_shapes
+        faces, per_face = face_shapes.shape
+        return (
+            np.tile(face_shapes, (1, 3)).reshape(-1).astype(np.int32),
+            np.repeat(np.arange(faces), 3 * per_face),
+            np.tile(np.repeat(np.arange(3), per_face), faces),
+        )
 
     @property
     def quaternion_norm_tolerance(self):

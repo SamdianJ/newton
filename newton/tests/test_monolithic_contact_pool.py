@@ -423,7 +423,7 @@ def check_admitted(test, pool, data, *, stable_order=True):
 
 
 def test_whole_contact_admission(test, device):
-    """Commit E/r/factors/triplets/forces together at zero, exact and insufficient capacity."""
+    """Commit E/r/factors/triplets/forces together when they fit the capacity; admit nothing when they do not."""
     for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
         data = contact_payload(native)
         for capacity in (0, 1, 2, 7, 8, 9, 15):
@@ -438,8 +438,10 @@ def test_whole_contact_admission(test, device):
                 test.assertEqual(int(pool.records.requested.numpy()[0]), 8)
                 if capacity >= 8:
                     np.testing.assert_array_equal(mask, [True, True, True, False, True])
-                if capacity == 0:
+                else:
+                    # The request of 8 units is over the share: nothing is admitted, whatever would fit.
                     test.assertFalse(mask.any())
+                    test.assertEqual(int(pool.records.used.numpy()[0]), 0)
 
 
 def test_admission_order(test, device):
@@ -921,7 +923,8 @@ def test_pool_packed_status(test, device):
             test.assertEqual(status, packed_status(pool))
             # Contact 3 is all zero and never requests budget.
             test.assertEqual(status, (2, 4 - int(mask.sum()), 0))
-            test.assertEqual(status[1], {15: 0, 1: 3, 0: 4}[capacity])
+            # A world that asks for more than its share admits none of its contacts.
+            test.assertEqual(status[1], {15: 0, 1: 4, 0: 4}[capacity])
         # A failed evaluation clears its dropped count and reports its flags.
         data["residual"][4, 0] = np.nan
         assign_contacts(pool, data)

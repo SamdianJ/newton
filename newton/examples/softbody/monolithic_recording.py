@@ -117,7 +117,7 @@ def measure(run, state):
     masked_keys, masked_gaps, omitted_sum = [], [], np.zeros(4)
     for mode in batch._chunks():
         batch._stage(args, mode, run._dt, begin=False)
-        if batch._flags.numpy()[0]:
+        if batch._flags[:1].numpy()[0]:
             raise ValueError("Invalid contact measurement geometry")
         n = int(batch.pool.candidates.count.numpy()[0])
         gaps.append(batch.current.distance.numpy()[:n] - batch.samples.gaps.numpy()[:n])

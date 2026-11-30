@@ -196,7 +196,9 @@ def test_host_contact_failure_identity(test, device):
 
             def invalid(*args, identity=identity, evaluate=evaluate, run=run, **kwargs):
                 evaluate(*args, **kwargs)
-                run._contact.flags.assign([1, identity])
+                # One status per world, and the smallest sample that failed beside it.
+                run._contact.flags.assign([1])
+                run._contact._batch.flag_key.assign([identity])
 
             with patch.object(run._contact, "evaluate", side_effect=invalid):
                 with test.assertRaises(_StepFailure) as failure:
