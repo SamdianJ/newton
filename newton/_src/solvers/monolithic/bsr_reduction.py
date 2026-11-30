@@ -53,7 +53,7 @@ def _topology_rows(
     i = wp.tid()
     # Preserve Warp's zero-input pruning without performing its value reduction.
     row = wp.where(values[i] == values.dtype(0.0), -1, rows[i])
-    if row >= 0 and row_world.shape[0] != 0 and columns[i] >= 0 and columns[i] < size:
+    if row >= 0 and row < size and row_world.shape[0] != 0 and columns[i] >= 0 and columns[i] < size:
         # An entry that couples two worlds gets no coordinate: the matrix holds each world's block only.
         if row_world[row] != row_world[columns[i]]:
             row = -1

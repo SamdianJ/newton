@@ -590,7 +590,8 @@ def test_contact_tangent_by_world(test, device):
         with test.subTest(**label, check="entry count"):
             test.assertEqual(int(triplets.count.numpy()[0]), 0)
             test.assertEqual(triplets.status.numpy().tolist(), [1] * count)
-        # A world whose contact failed appends zeros on its rows; the others append what they have alone.
+        # A world whose contact failed fails its assembly, as it does alone, and has zeros on its rows; the
+        # others append what they have alone.
         k, good = batch.kinematics, batch.x.numpy()
         particles = batch.model.particle_count // count
         for place in range(count):
@@ -601,9 +602,42 @@ def test_contact_tangent_by_world(test, device):
             contact.evaluate(x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
             triplets = append([0] * count)
             with test.subTest(**label, check="one world's contact failed", place=place):
-                test.assertEqual(triplets.status.numpy().tolist(), [0] * count)
+                test.assertEqual(
+                    triplets.status.numpy().tolist(), [7 if world == place else 0 for world in range(count)]
+                )
                 for world in range(count):
                     test.assertEqual(appended(triplets, world), [] if world == place else expected[world])
+            # Its failure comes before a refusal of the append, which is every other world's. (The pool
+            # holds fewer entries now, so the room is taken away altogether.)
+            triplets = append([0] * count, capacity=1)
+            with test.subTest(**label, check="one world's contact failed, no room", place=place):
+                test.assertEqual(int(triplets.count.numpy()[0]), 0)
+                test.assertEqual(
+                    triplets.status.numpy().tolist(), [7 if world == place else 4 for world in range(count)]
+                )
+            # A world that failed elsewhere and whose contact failed too reports the contact, as alone.
+            triplets = append([3] * count)
+            with test.subTest(**label, check="one world's contact failed, all failed elsewhere", place=place):
+                test.assertEqual(int(triplets.count.numpy()[0]), 0)
+                test.assertEqual(
+                    triplets.status.numpy().tolist(), [7 if world == place else 3 for world in range(count)]
+                )
+        # The pool and the batch each report a world's failure; either alone fails its assembly.
+        batch.evaluate()
+        for name, flags in (("pool", contact.pool.records.flags), ("batch", contact.flags)):
+            for place in range(count):
+                clean = flags.numpy().copy()  # On the CPU ``numpy()`` is a view of the array.
+                test.assertFalse(clean.any())
+                marked = clean.copy()
+                marked[place] = 1
+                flags.assign(marked)
+                triplets = append([0] * count)
+                flags.assign(clean)
+                with test.subTest(**label, check=f"flag of the {name} alone", place=place):
+                    test.assertEqual(int(triplets.count.numpy()[0]), entries)
+                    test.assertEqual(
+                        triplets.status.numpy().tolist(), [7 if world == place else 0 for world in range(count)]
+                    )
         # Every world's contact failed: the append is refused for all.
         contact.evaluate(
             wp.array(np.full_like(good, np.inf), dtype=contact.vector, device=device),

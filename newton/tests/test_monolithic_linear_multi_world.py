@@ -1505,6 +1505,22 @@ def test_assembly_failures_stay_in_their_world(test, device):
                 label = {"dtype": native.__name__, "storage": storage, "place": place, "kind": "failed before"}
                 workspace = build(device, systems, dtype, failed=[(place, nonfinite)], require=False)
                 check(workspace, place, nonfinite, label)
+                # The mixed scaling keeps the failure too, although it takes the failed world's rows from
+                # coordinate units and never looks at its empty block.
+                workspace = build(device, systems, dtype, failed=[(place, nonfinite)], require=False)
+                mask = np.zeros(3 * rows, dtype=np.int32)
+                mask[place * rows : (place + 1) * rows] = 1
+                mixed = workspace.build_mixed_scaling(
+                    wp.ones(3 * rows, dtype=dtype, device=device),
+                    wp.ones(3 * rows, dtype=dtype, device=device),
+                    wp.array(mask, dtype=wp.int32, device=device),
+                    epsilon_d=1e-8,
+                    generation=GENERATION,
+                )
+                with test.subTest(**label, check="mixed scaling"):
+                    test.assertIs(mixed, nonfinite)
+                    expected = tuple(nonfinite if world == place else SUCCESS for world in range(3))
+                    test.assertEqual(workspace.world_statuses, expected)
             # Every world failed before the assembly is finalized, each with a status of its own: nothing is
             # built, and each world reports its own.
             codes = (nonfinite, outside, MonolithicLinearStatus.INVALID_ARGUMENT)
@@ -1670,6 +1686,23 @@ def test_dense_blocks_fail_by_world(test, device):
                             test.assertEqual(
                                 _matrix_rows(workspace.k_global_scalar_bsr, first, last, first), alone[world]
                             )
+                # A world that failed elsewhere, in the scalar entries or in the particle blocks, keeps no
+                # dense block either; the other worlds' blocks are untouched.
+                for where in ((), ("internal",)):
+                    failed = [(place, nonfinite, *where)]
+                    workspace = build(device, systems, dtype, dense=dense, failed=failed, require=False)
+                    with test.subTest(
+                        dtype=native.__name__, storage=storage, trees="packed", place=place, failed=where or "scalar"
+                    ):
+                        expected = tuple(nonfinite if world == place else SUCCESS for world in range(3))
+                        test.assertEqual(workspace.assembly_statuses, expected)
+                        found = workspace.aq_actor_dense.numpy().ravel()
+                        for world in range(3):
+                            part = found[4 * world : 4 * world + 4]
+                            if world == place:
+                                test.assertFalse(part.any())
+                            else:
+                                test.assertEqual(part.tobytes(), dense[4 * world : 4 * world + 4].tobytes())
         # One tree: the dense block is the tree's square, wherever the tree's world stands.
         for tree_world in (0, 1):
             if tree_world == 0:
@@ -1704,6 +1737,42 @@ def test_dense_blocks_fail_by_world(test, device):
                     _matrix_rows(workspace.k_global_scalar_bsr, segments[other], segments[other + 1], segments[other]),
                     _matrix_rows(reference.k_global_scalar_bsr, 0, sizes[other], 0),
                 )
+
+
+@wp.kernel
+def _append_scalar(triplets: Any, rows: wp.array[int], columns: wp.array[int], values: wp.array[Any]):
+    i = wp.tid()
+    bsr._append_monolithic_scalar_triplet(triplets, rows[i], columns[i], values[i])
+
+
+def test_appended_entries_fail_every_world(test, device):
+    """An entry refused when it is appended fails every world: the append does not know the worlds of rows."""
+    worlds, size = 3, 4
+    for dtype, native in PRECISIONS:
+        struct = bsr.ASSEMBLY_STRUCTS[dtype].scalar
+        token = wp.ones(1, dtype=int, device=device)
+        cases = {
+            "not finite": ([(5, 5, float("nan"))], 2, 7),
+            "outside": ([(worlds * size, 0, 1.0)], 2, 3),
+            "overflow": ([(1, 1, 1.0), (5, 5, 2.0), (9, 9, 3.0)], 2, 4),
+            "accepted": ([(1, 1, 1.0), (9, 9, 3.0)], 2, 0),
+        }
+        for name, (entries, capacity, code) in cases.items():
+            triplets = bsr._create_triplets(struct, capacity, worlds * size, dtype, device, token, 1, worlds=worlds)
+            rows, columns, values = zip(*entries, strict=True)
+            wp.launch(
+                _append_scalar,
+                len(entries),
+                [
+                    triplets,
+                    wp.array(rows, dtype=int, device=device),
+                    wp.array(columns, dtype=int, device=device),
+                    wp.array(np.array(values, dtype=native), dtype=dtype, device=device),
+                ],
+                device=device,
+            )
+            with test.subTest(dtype=native.__name__, case=name):
+                test.assertEqual(triplets.status.numpy().tolist(), [code] * worlds)
 
 
 def _particle_pattern(worlds, particles):
@@ -1903,6 +1972,7 @@ for function in (
     test_fixed_workspace_worlds,
     test_coupling_entries_are_refused,
     test_assembly_failures_stay_in_their_world,
+    test_appended_entries_fail_every_world,
     test_fixed_reduction_fails_by_world,
     test_dense_blocks_fail_by_world,
     test_particle_blocks_fail_by_world,

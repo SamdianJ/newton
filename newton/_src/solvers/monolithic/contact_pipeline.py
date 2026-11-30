@@ -33,17 +33,25 @@ def _set_worlds(status: wp.array[int], code: int):
 @wp.kernel
 def _reserve_pool_triplets(records: Any, flags: wp.array[int], triplets: Any, base: wp.array[int]):
     base[0] = -1
-    # A refusal is that of every world: the pool appends the entries of all of them at once. Worlds whose
-    # assembly failed elsewhere do not keep the others' contact entries out.
     if triplets.active_token[0] != triplets.token:
         _set_worlds(triplets.status, 2)
-    elif _all_worlds_failed(records.flags) or _all_worlds_failed(flags):
-        _set_worlds(triplets.status, 7)
-    elif records.triplet_count[0] < 0 or records.triplet_count[0] > records.triplet_values.shape[0]:
-        _set_worlds(triplets.status, 1)
+        return
+    # A refusal is that of every world: the pool appends the entries of all of them at once.
+    code = int(0)
+    if records.triplet_count[0] < 0 or records.triplet_count[0] > records.triplet_values.shape[0]:
+        code = 1
     elif triplets.count[0] < 0 or triplets.count[0] > triplets.capacity - records.triplet_count[0]:
-        _set_worlds(triplets.status, 4)
-    elif not _all_worlds_failed(triplets.status):
+        code = 4
+    if code != 0:
+        _set_worlds(triplets.status, code)
+    # A world whose contact failed has no tangent: its assembly fails as it does alone, before any refusal.
+    # Whatever the pool holds on its rows is zero.
+    for world in range(triplets.status.shape[0]):
+        if records.flags[world] != 0 or flags[world] != 0:
+            triplets.status[world] = 7
+    # Worlds whose assembly failed, here or elsewhere, do not keep the others' contact entries out; after
+    # a refusal no world is left.
+    if not _all_worlds_failed(triplets.status):
         base[0] = triplets.count[0]
         triplets.count[0] += records.triplet_count[0]
 
