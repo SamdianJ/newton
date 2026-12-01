@@ -268,8 +268,18 @@ class MonolithicLinearWorkspace:
         self.factor_failure_count = 0
         self.factor_last_status = None
         # One status word per world: scaling and factorization fail the world of the offending row or block.
+        # The scaling keeps its own, so that a world it failed stays out of every later factorization and solve.
+        self._scaling_status = wp.zeros(layout.world_count, dtype=int, device=device)
         self._status = wp.zeros(layout.world_count, dtype=int, device=device)
         self.world_statuses = (MonolithicLinearStatus.SUCCESS,) * layout.world_count
+        self._scaling_codes = (0,) * layout.world_count
+        # Worlds whose rows of the last solution may start the next solve of the same system.
+        self._warm_worlds = (False,) * layout.world_count
+        # Of "scaling" and "factor": those whose statuses were left on the device for the next solve to report.
+        self._status_pending = set()
+        #: Worlds the next solve is for, one flag each; a caller that iterates worlds separately writes
+        #: it on the device. A world left out is neither read nor written by the solve.
+        self.participation = wp.ones(layout.world_count, dtype=int, device=device)
         self.floor_count = wp.zeros(1, dtype=int, device=device)
         self._q_preconditioner = wp.zeros_like(self.aq_actor_dense)
         self._q_cholesky = wp.zeros_like(self.aq_actor_dense)
@@ -731,21 +741,70 @@ class MonolithicLinearWorkspace:
         if any(vector.dtype != self.dtype for vector in vectors):
             raise ValueError(f"Linear operator vectors must be {self.dtype.__name__}")
 
-    def _read_status(self) -> MonolithicLinearStatus:
-        """Read every world's status in one read; return that of the first world that did not succeed.
+    def _read_status(self, status) -> MonolithicLinearStatus:
+        """Read every world's entry of ``status`` in one read; return that of the first world that did not succeed.
 
-        The statuses of all worlds stay in :attr:`world_statuses`.
+        The statuses of all worlds stay in :attr:`world_statuses`. A world whose
+        scaling failed keeps that status through the factorizations that follow.
         """
-        self.world_statuses = tuple(MonolithicLinearStatus(int(value)) for value in self._status.numpy())
+        codes = [int(value) for value in status.numpy()]
+        if status is self._scaling_status:
+            self._scaling_codes = tuple(codes)
+            self._status_pending.discard("scaling")
+        else:
+            if "scaling" in self._status_pending:
+                # The scaling's outcome was left on the device: this factorization reads it with its own.
+                self._scaling_codes = tuple(int(value) for value in self._scaling_status.numpy())
+                self._status_pending.discard("scaling")
+            self._status_pending.discard("factor")
+            codes = [scaled or code for scaled, code in zip(self._scaling_codes, codes, strict=True)]
+        self.world_statuses = tuple(MonolithicLinearStatus(code) for code in codes)
         return next(
             (status for status in self.world_statuses if status != MonolithicLinearStatus.SUCCESS),
             MonolithicLinearStatus.SUCCESS,
         )
 
+    def _any_world(self) -> bool:
+        """Whether the last status read left a world to go on with."""
+        return any(status == MonolithicLinearStatus.SUCCESS for status in self.world_statuses)
+
+    def _record_entry_statuses(self, results) -> None:
+        """Take the scaling and factorization statuses a solve found from its result packet.
+
+        A scaling or factorization made with ``read=False`` leaves its outcome
+        on the device; the solve that follows reports it for every world, and
+        the host records are completed here.
+        """
+        if not self._status_pending:
+            return
+        scaling = tuple(result.scaling_status for result in results)
+        codes = [scaled or result.factor_status for scaled, result in zip(scaling, results, strict=True)]
+        self._scaling_codes = scaling
+        self.world_statuses = tuple(MonolithicLinearStatus(code) for code in codes)
+        if "factor" in self._status_pending:
+            status = next(
+                (s for s in self.world_statuses if s != MonolithicLinearStatus.SUCCESS), self.world_statuses[0]
+            )
+            self.factor_last_status = status
+            self.factor_failure_count += int(status != MonolithicLinearStatus.SUCCESS)
+        self._status_pending = set()
+
     def build_scaling(
-        self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration
+        self,
+        dynamic_diagonal: wp.array,
+        *,
+        epsilon_d: float,
+        generation: MonolithicLinearGeneration,
+        read: bool = True,
     ) -> MonolithicLinearStatus:
-        return bsr.build_scaling(self, dynamic_diagonal, epsilon_d=epsilon_d, generation=generation)
+        """Freeze D and S for the current assembly and return the status of the first world that failed.
+
+        With ``read`` cleared the outcome stays on the device (``_scaling_status``,
+        one entry per world) and SUCCESS is returned unless the call itself is
+        invalid: a caller that concludes worlds on the device reads it there, and
+        the next solve reports it with its result.
+        """
+        return bsr.build_scaling(self, dynamic_diagonal, epsilon_d=epsilon_d, generation=generation, read=read)
 
     def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
         return bsr._build_scaling_device(self, dynamic_diagonal, epsilon_d)
@@ -758,10 +817,18 @@ class MonolithicLinearWorkspace:
         *,
         epsilon_d: float,
         generation: MonolithicLinearGeneration,
+        read: bool = True,
     ) -> MonolithicLinearStatus:
-        """Scale diagonal-policy rows from D and masked rows by fixed coordinate units."""
+        """Scale diagonal-policy rows from D and masked rows by fixed coordinate units; ``read`` as in
+        :meth:`build_scaling`."""
         return bsr.build_mixed_scaling(
-            self, dynamic_diagonal, coordinate_scale, coordinate_mask, epsilon_d=epsilon_d, generation=generation
+            self,
+            dynamic_diagonal,
+            coordinate_scale,
+            coordinate_mask,
+            epsilon_d=epsilon_d,
+            generation=generation,
+            read=read,
         )
 
     def build_coordinate_scaling(self, scale, *, generation):
@@ -784,6 +851,9 @@ class MonolithicLinearWorkspace:
         self.scale.assign(values)
         self.diagonal.assign(diagonal)
         self.dynamic_diagonal.assign(diagonal)
+        self._scaling_status.zero_()
+        self._scaling_codes = (0,) * self.layout.world_count
+        self._status_pending.discard("scaling")
         self._scaling_valid = True
         return MonolithicLinearStatus.SUCCESS
 
@@ -800,9 +870,17 @@ class MonolithicLinearWorkspace:
         return MonolithicLinearStatus.SUCCESS
 
     def factor_actor_preconditioner(
-        self, *, generation: MonolithicLinearGeneration, pivot_tolerance: float
+        self, *, generation: MonolithicLinearGeneration, pivot_tolerance: float, read: bool = True
     ) -> MonolithicLinearStatus:
-        return preconditioner.factor_actor_preconditioner(self, generation=generation, pivot_tolerance=pivot_tolerance)
+        """Factor every world's actor blocks and return the status of the first world that failed.
+
+        With ``read`` cleared the outcome stays on the device and SUCCESS is
+        returned unless the call itself is invalid; the solve that follows leaves
+        out the worlds that failed and reports their status with its result.
+        """
+        return preconditioner.factor_actor_preconditioner(
+            self, generation=generation, pivot_tolerance=pivot_tolerance, read=read
+        )
 
     def _factor_actor_device(self, pivot_tolerance):
         return preconditioner._factor_actor_device(self, pivot_tolerance)

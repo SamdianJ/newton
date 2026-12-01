@@ -274,7 +274,7 @@ def _monolithic_preconditioner_matvec(workspace, x, y, z, alpha, beta) -> None:
 
 
 def factor_actor_preconditioner(
-    self, *, generation: MonolithicLinearGeneration, pivot_tolerance: float
+    self, *, generation: MonolithicLinearGeneration, pivot_tolerance: float, read: bool = True
 ) -> MonolithicLinearStatus:
     if not self._current(generation) or not self._scaling_valid:
         return MonolithicLinearStatus.STALE_GENERATION
@@ -320,11 +320,18 @@ def factor_actor_preconditioner(
             + (() if self._cloth_preconditioner is None else self._cloth_preconditioner.buffers()),
             lambda: self._factor_actor_device(pivot_tolerance),
         )
-    status = self._read_status()
-    self._factor_valid = status == MonolithicLinearStatus.SUCCESS
+    if not read:
+        # The solve that follows leaves out the worlds that failed and reports them.
+        self._status_pending.add("factor")
+        self._factor_valid = True
+        self._factor_binding = self._factor_storage_binding()
+        return MonolithicLinearStatus.SUCCESS
+    status = self._read_status(self._status)
+    # The factors stand for the worlds they succeeded in; a solve leaves the others out.
+    self._factor_valid = self._any_world()
     self._factor_binding = self._factor_storage_binding() if self._factor_valid else None
     self.factor_last_status = status
-    self.factor_failure_count += int(not self._factor_valid)
+    self.factor_failure_count += int(status != MonolithicLinearStatus.SUCCESS)
     return status
 
 

@@ -16,6 +16,10 @@ wp.set_module_options({"enable_backward": False})
 _RUNNING = wp.constant(-1)
 
 
+# A world the solve was not asked for: terminal from the start, without an output.
+_IDLE = wp.constant(-2)
+
+
 _SUCCESS = wp.constant(0)
 
 
@@ -47,6 +51,9 @@ class _Parameters:
 class _DeviceResult:
     status: int
     enabled: int
+    entered: int  # Whether the world took part in the solve: it was asked for and had not failed before it.
+    scaling_status: int  # The statuses the world's scaling and factorization ended with, as the solve found
+    factor_status: int  # them: the result packet reports them without a read of their own.
     pending_check: int  # Zero, or the deferred breakdown reason.
     restart: int
     recovering: int
@@ -97,6 +104,7 @@ def _initialize_state(state: wp.array[_DeviceResult], error: wp.array[int], scal
     s = _DeviceResult()
     s.status = _RUNNING
     s.enabled = 1
+    s.entered = 1
     s.slots = slots
     s.scheduled = 1
     s.last_true_slot = -1
@@ -113,9 +121,51 @@ def _initialize_state(state: wp.array[_DeviceResult], error: wp.array[int], scal
 
 
 @wp.kernel
-def _initialize_vectors(y: wp.array[Any], r: wp.array[Any], zero_guess: wp.array[int]):
+def _enter_worlds(
+    state: wp.array[_DeviceResult],
+    participation: wp.array[int],
+    scaling: wp.array[int],
+    factor: wp.array[int],
+):
+    """Leave out the worlds the solve is not for and those that failed before it.
+
+    A world whose scaling or factorization failed ends with that status, the
+    scaling's first; a world that does not take part ends idle. Neither runs a
+    slot nor writes an output, and the worlds that solve do not read them.
+    """
+    w = wp.tid()
+    code = int(0)
+    if participation[w] == 0:
+        code = _IDLE
+    elif scaling[w] != 0:
+        code = scaling[w]
+    elif factor[w] != 0:
+        code = factor[w]
+    s = state[w]
+    s.scaling_status = scaling[w]
+    s.factor_status = factor[w]
+    if code != 0:
+        s.status = code
+        s.enabled = 0
+        s.entered = 0
+        s.slots = 0
+        s.scheduled = 0
+    state[w] = s
+
+
+@wp.kernel
+def _initialize_vectors(
+    y: wp.array[Any],
+    r: wp.array[Any],
+    zero_guess: wp.array[int],
+    state: wp.array[_DeviceResult],
+    row_world: wp.array[int],
+):
     i = wp.tid()
-    if zero_guess[0] != 0:
+    w = row_world[i]
+    # A world that does not take part keeps its rows of the solution; the others start from zero
+    # unless their own last solution is kept.
+    if state[w].entered != 0 and zero_guess[w] != 0:
         y[i] = y.dtype(0.0)
     r[i] = r.dtype(0.0)
 

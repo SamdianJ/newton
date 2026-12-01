@@ -466,7 +466,7 @@ def _monolithic_scaled_matvec(workspace, x, y, z, alpha, beta) -> None:
 
 
 def build_scaling(
-    self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration
+    self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration, read: bool = True
 ) -> MonolithicLinearStatus:
     """Freeze D and S for the current unregularized assembly."""
     if not self._current(generation):
@@ -486,7 +486,7 @@ def build_scaling(
             (
                 dynamic_diagonal,
                 self.dynamic_diagonal,
-                self._status,
+                self._scaling_status,
                 self._global.status,
                 self.row_world,
                 self.floor_count,
@@ -499,8 +499,15 @@ def build_scaling(
             ),
             lambda: self._build_scaling_device(dynamic_diagonal, epsilon_d),
         )
-    status = self._read_status()
-    self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
+    if not read:
+        # Left on the device for the caller's own conclusion and the next solve's report.
+        self._status_pending.add("scaling")
+        self._scaling_valid = True
+        self._lambda = 0.0
+        return MonolithicLinearStatus.SUCCESS
+    status = self._read_status(self._scaling_status)
+    # The scaling stands for the worlds it succeeded in; the others stay out of what follows.
+    self._scaling_valid = self._any_world()
     self._lambda = 0.0
     return status
 
@@ -513,6 +520,7 @@ def build_mixed_scaling(
     *,
     epsilon_d: float,
     generation: MonolithicLinearGeneration,
+    read: bool = True,
 ) -> MonolithicLinearStatus:
     """Freeze D and S with diagonal rows from the assembly and fixed coordinate rows."""
     if not self._current(generation):
@@ -542,7 +550,7 @@ def build_mixed_scaling(
             (
                 *inputs,
                 self.dynamic_diagonal,
-                self._status,
+                self._scaling_status,
                 self._global.status,
                 self.row_world,
                 self.floor_count,
@@ -555,14 +563,21 @@ def build_mixed_scaling(
             ),
             lambda: _build_mixed_scaling_device(self, *inputs, epsilon_d),
         )
-    status = self._read_status()
-    self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
+    if not read:
+        # Left on the device for the caller's own conclusion and the next solve's report.
+        self._status_pending.add("scaling")
+        self._scaling_valid = True
+        self._lambda = 0.0
+        return MonolithicLinearStatus.SUCCESS
+    status = self._read_status(self._scaling_status)
+    # The scaling stands for the worlds it succeeded in; the others stay out of what follows.
+    self._scaling_valid = self._any_world()
     self._lambda = 0.0
     return status
 
 
 def _build_mixed_scaling_device(self, dynamic_diagonal, coordinate_scale, coordinate_mask, epsilon_d):
-    self._status.zero_()
+    self._scaling_status.zero_()
     self.floor_count.zero_()
     matrix = self.k_global_scalar_bsr
     wp.launch(
@@ -584,7 +599,7 @@ def _build_mixed_scaling_device(self, dynamic_diagonal, coordinate_scale, coordi
             self.diagonal,
             self.scale,
             self.floor_count,
-            self._status,
+            self._scaling_status,
             self.row_world,
         ],
         device=self.device,
@@ -596,12 +611,17 @@ def _keep_assembly_failures(self):
     """A world whose assembly failed stays failed through the scaling, with the assembly's status: its
     matrix block is empty, which a scaling may or may not notice."""
     if self.layout.world_count > 1:
-        wp.launch(_assembly_failures, self.layout.world_count, [self._global.status, self._status], device=self.device)
+        wp.launch(
+            _assembly_failures,
+            self.layout.world_count,
+            [self._global.status, self._scaling_status],
+            device=self.device,
+        )
 
 
 def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
     wp.copy(self.dynamic_diagonal, dynamic_diagonal)
-    self._status.zero_()
+    self._scaling_status.zero_()
     self.floor_count.zero_()
     matrix = self.k_global_scalar_bsr
     wp.launch(
@@ -620,7 +640,7 @@ def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
             self.diagonal,
             self.scale,
             self.floor_count,
-            self._status,
+            self._scaling_status,
             self.row_world,
         ],
         device=self.device,

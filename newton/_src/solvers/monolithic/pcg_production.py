@@ -47,6 +47,7 @@ from .pcg_production_kernels import (
     _chunk_products,
     _clear_norm_work,
     _DeviceResult,
+    _enter_worlds,
     _finalize_result,
     _finish_direction,
     _finish_norms,
@@ -86,6 +87,7 @@ wp.set_module_options({"enable_backward": False})
 
 
 class ProductionStatus(enum.IntEnum):
+    IDLE = -2  # The solve was not asked for this world.
     RUNNING = -1
     SUCCESS = 0
     NON_POSITIVE_CURVATURE = 13
@@ -146,7 +148,7 @@ class MaskedPcgConfig:
 
 @dataclass(frozen=True)
 class MaskedPcgResult:
-    status: ProductionStatus
+    status: ProductionStatus | MonolithicLinearStatus
     enabled: bool
     pending_check: int
     iteration_slots: int
@@ -160,6 +162,12 @@ class MaskedPcgResult:
     output_valid: bool
     ratios: tuple[float, float, float]
     current_drifts: tuple[float, float, float]
+    entered: bool = True
+    """Whether the world took part in the solve. A world that did not is idle (the solve was not asked
+    for it) or carries the status its scaling or its factorization failed with."""
+    scaling_status: int = 0
+    factor_status: int = 0
+    """The statuses the world's scaling and factorization had when the solve began."""
 
 
 def _plan_identity(config):
@@ -214,6 +222,9 @@ class MaskedPcgPlan:
         cable_preconditioner=None,
         cloth_preconditioner=None,
         material_operator=None,
+        participation=None,
+        scaling_status=None,
+        factor_status=None,
     ):
         self.config = MaskedPcgConfig() if config is None else config
         if not isinstance(self.config, MaskedPcgConfig):
@@ -239,6 +250,23 @@ class MaskedPcgPlan:
         self._material_active = None if material_operator is None else wp.zeros(worlds, dtype=int, device=self.device)
         self.n = y.size
         self.world_count = worlds
+        # Which worlds a solve is for, and the status their scaling and their factors ended with: a world
+        # that is left out or failed before the solve does not enter it (see ``_enter_worlds``). A plan
+        # bound without them solves every world.
+        entry = {
+            "participation": (participation, wp.ones),
+            "scaling_status": (scaling_status, wp.zeros),
+            "factor_status": (factor_status, wp.zeros),
+        }
+        for name, (given, default) in entry.items():
+            array = default(worlds, dtype=int, device=self.device) if given is None else given
+            if (
+                not isinstance(array, wp.array)
+                or (array.shape, array.dtype, array.device) != ((worlds,), wp.int32, self.device)
+                or not array.is_contiguous
+            ):
+                raise ValueError(f"{name} must be a contiguous int array with one entry per world ({worlds})")
+            setattr(self, name, array)
         # Owned vectors use the solution's precision; stopping thresholds are FP32 and compared in FP64.
         self.dtype = y.dtype
         self.matrix_type = wp.mat33d if self.dtype == wp.float64 else wp.mat33
@@ -284,6 +312,9 @@ class MaskedPcgPlan:
             self.rigid_cholesky,
             self.rigid_rows,
             self.q_blocks,
+            self.participation,
+            self.scaling_status,
+            self.factor_status,
             rhs_hat,
             y,
         )
@@ -300,6 +331,9 @@ class MaskedPcgPlan:
             (self.rigid_cholesky, self.dtype, (count, 6, 6)),
             (self.rigid_rows, wp.int32, (count, 6)),
             (self.q_blocks, wp.vec3i, (len(self.layout.articulation_ranges),)),
+            (self.participation, wp.int32, (worlds,)),
+            (self.scaling_status, wp.int32, (worlds,)),
+            (self.factor_status, wp.int32, (worlds,)),
             (rhs_hat, self.dtype, (self.n,)),
             (y, self.dtype, (self.n,)),
         )
@@ -373,7 +407,8 @@ class MaskedPcgPlan:
         self.error = wp.zeros(worlds, dtype=int, device=self.device)
         self.state = wp.zeros(worlds, dtype=_DeviceResult, device=self.device)
         self.regularization = wp.zeros(1, dtype=self.dtype, device=self.device)
-        self.zero_guess = wp.ones(1, dtype=int, device=self.device)
+        # Per world: whether its solve starts from zero rather than from its rows of the solution array.
+        self.zero_guess = wp.ones(worlds, dtype=int, device=self.device)
         self.condition = wp.zeros(1, dtype=int, device=self.device)
         self.residual_norm_limits = wp.full(self.group_count, float("inf"), dtype=float, device=self.device)
         # The absolute tolerance follows each Newton iterate's limits, so it is a
@@ -400,6 +435,7 @@ class MaskedPcgPlan:
         self._failed = False
         self._bound_stream = wp.get_stream(self.device) if self.device.is_cuda else None
         self._prepared_regularization = None
+        self._zero_guess = (True,) * worlds
         self._storage_names = tuple(name for name, value in vars(self).items() if isinstance(value, wp.array))
         self._storage = tuple(getattr(self, name) for name in self._storage_names)
         self._storage_signature = tuple(map(_signature, self._storage))
@@ -446,6 +482,9 @@ class MaskedPcgPlan:
             cable_preconditioner=workspace._cable_preconditioner,
             cloth_preconditioner=workspace._cloth_preconditioner,
             material_operator=workspace._material_operator,
+            participation=workspace.participation,
+            scaling_status=workspace._scaling_status,
+            factor_status=workspace._status,
         )
         plan._workspace = workspace
         plan._generation = workspace._generation
@@ -506,6 +545,9 @@ class MaskedPcgPlan:
             workspace._rigid_cholesky,
             workspace.rigid_rows,
             workspace.q_blocks,
+            workspace.participation,
+            workspace._scaling_status,
+            workspace._status,
             rhs_hat,
             y,
             self.delta if delta is None else delta,
@@ -527,8 +569,13 @@ class MaskedPcgPlan:
         # changes their contents, not the launch schedule or bound capacities.
         return bindings_match
 
-    def set_solve_parameters(self, *, regularization: float, zero_initial_guess: bool = True):
-        """Update device parameters before enqueue/replay; matrix/factors must match."""
+    def set_solve_parameters(self, *, regularization: float, zero_initial_guess=True):
+        """Update device parameters before enqueue/replay; matrix/factors must match.
+
+        ``zero_initial_guess`` is one flag for every world or a sequence with one
+        flag per world: a world whose flag is cleared starts from its rows of
+        the solution array.
+        """
         if self.device.is_capturing:
             raise RuntimeError("Set host-provided solve parameters outside capture")
         if (
@@ -538,8 +585,14 @@ class MaskedPcgPlan:
             or regularization > np.finfo(np.float32).max
         ):
             raise ValueError("regularization must be finite, nonnegative float32")
-        if type(zero_initial_guess) is not bool:
-            raise TypeError("zero_initial_guess must be bool")
+        if type(zero_initial_guess) is bool:
+            zero_initial_guess = (zero_initial_guess,) * self.world_count
+        elif (
+            not isinstance(zero_initial_guess, (tuple, list))
+            or len(zero_initial_guess) != self.world_count
+            or any(type(flag) is not bool for flag in zero_initial_guess)
+        ):
+            raise TypeError(f"zero_initial_guess must be bool, or one bool for each of the {self.world_count} worlds")
         self._validate_storage()
         if self._in_flight:
             raise RuntimeError("Collect the previous result before reusing this plan")
@@ -554,7 +607,10 @@ class MaskedPcgPlan:
             self._failed = False
         self._prepared_regularization = regularization
         self.regularization.fill_(float(regularization))
-        self.zero_guess.fill_(int(zero_initial_guess))
+        zero_initial_guess = tuple(zero_initial_guess)
+        if zero_initial_guess != self._zero_guess:
+            self.zero_guess.assign(np.array(zero_initial_guess, dtype=np.int32))
+            self._zero_guess = zero_initial_guess
 
     def _launch(self, kernel, dim, args):
         wp.launch(kernel, dim=dim, inputs=args, device=self.device)
@@ -784,7 +840,8 @@ class MaskedPcgPlan:
         interval = self.config.true_residual_interval
         worlds = self.world_count
         self._launch(_initialize_state, worlds, [self.state, self.error, self.scalars, nslots])
-        self._launch(_initialize_vectors, self.n, [self.y, self.r, self.zero_guess])
+        self._launch(_enter_worlds, worlds, [self.state, self.participation, self.scaling_status, self.factor_status])
+        self._launch(_initialize_vectors, self.n, [self.y, self.r, self.zero_guess, self.state, self.row_world])
         self._emit_checkpoint(0, initial=True)
         if observer is not None:
             observer()
@@ -901,7 +958,9 @@ class MaskedPcgPlan:
         try:
             results = []
             for item in self.state.numpy():
-                status = ProductionStatus(int(item["status"]))
+                # A world that failed before the solve ends with the status of its scaling or its factors.
+                code = int(item["status"])
+                status = ProductionStatus(code) if bool(item["entered"]) or code < 0 else MonolithicLinearStatus(code)
                 if status == ProductionStatus.RUNNING or (
                     status == ProductionStatus.SUCCESS and not bool(item["output_valid"])
                 ):
@@ -909,6 +968,9 @@ class MaskedPcgPlan:
                 results.append(
                     MaskedPcgResult(
                         status=status,
+                        entered=bool(item["entered"]),
+                        scaling_status=int(item["scaling_status"]),
+                        factor_status=int(item["factor_status"]),
                         enabled=bool(item["enabled"]),
                         pending_check=int(item["pending_check"]),
                         iteration_slots=int(item["slots"]),
@@ -938,11 +1000,18 @@ class MaskedPcgPlan:
 
 
 def _batch_result(results):
-    """Summarize the results of several worlds as one: any world that did not succeed decides the status."""
+    """Summarize the results of several worlds as one: any world that did not succeed decides the status.
+
+    Worlds the solve was not asked for are left out; a solve asked for no world reports the first.
+    """
+    results = tuple(r for r in results if r.status != ProductionStatus.IDLE) or results[:1]
     failed = next((r for r in results if r.status != ProductionStatus.SUCCESS), None)
     lead = results[0] if failed is None else failed
     return MaskedPcgResult(
         status=lead.status,
+        entered=any(r.entered for r in results),
+        scaling_status=lead.scaling_status,
+        factor_status=lead.factor_status,
         enabled=any(r.enabled for r in results),
         pending_check=lead.pending_check,
         iteration_slots=max(r.iteration_slots for r in results),
@@ -1046,9 +1115,12 @@ def solve_pcg_production(
         if limits is None:
             plan.absolute_tolerance.fill_(float(prod_config.linear_absolute_tolerance))
             plan.residual_norm_limits.assign(np.asarray(group_policy(workspace.layout, config)[1], dtype=np.float32))
-        plan.set_solve_parameters(
-            regularization=workspace._lambda, zero_initial_guess=warm_start == MonolithicPcgWarmStart.ZERO
-        )
+        # A warm start keeps the solution of the worlds whose last solve succeeded; the others start from zero.
+        if warm_start == MonolithicPcgWarmStart.ZERO:
+            zero = True
+        else:
+            zero = tuple(not warm for warm in workspace._warm_worlds)
+        plan.set_solve_parameters(regularization=workspace._lambda, zero_initial_guess=zero)
     except (TypeError, ValueError, AttributeError):
         return invalid(MonolithicLinearStatus.INVALID_ARGUMENT)
     if limits is not None:
@@ -1085,14 +1157,18 @@ def solve_pcg_production(
 
         plan.enqueue_solve(observer if observe else None)
     results = plan.collect_results()
+    workspace._record_entry_statuses(results)
     result = results[0] if len(results) == 1 else _batch_result(results)
     workspace._last_masked_pcg_result = result
-    if result.status == ProductionStatus.SUCCESS:
+    # The solution can start the next solve of the same system for the worlds that solved it.
+    workspace._warm_worlds = tuple(r.entered and r.status == ProductionStatus.SUCCESS for r in results)
+    if any(workspace._warm_worlds):
         workspace._warm_start_key = workspace._solve_binding(y)
     # Keep existing rho fields fresh; checkpoint_ratios retain the last valid check.
     ratios = result.ratios if result.residual_matches_y else (math.nan,) * 3
     return MonolithicLinearSolveResult(
-        status=MonolithicLinearStatus(int(result.status)),
+        # A solve asked for no world has nothing to report: no failure and no output.
+        status=MonolithicLinearStatus(max(int(result.status), 0)),
         generation=generation,
         iterations=result.iterations,
         true_residual_checks=result.true_residual_checks,
@@ -1114,4 +1190,5 @@ def solve_pcg_production(
         capture_seconds=capture_seconds,
         graph_rebuilt=graph_rebuilt,
         world_results=results if len(results) > 1 else (),
+        entered=result.entered,
     )

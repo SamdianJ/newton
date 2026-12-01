@@ -582,10 +582,14 @@ class MonolithicLinearSolveResult:
     world_results: tuple = ()
     """The PCG result of every world of a layout of several worlds; empty for one world.
 
-    The other fields then summarize the batch: the status is that of the first
-    world that did not succeed, counts and slots are the largest over the
-    worlds, and the output is valid only if every world's is.
+    The other fields then summarize the worlds the solve was asked for: the
+    status is that of the first that did not succeed, counts and slots are the
+    largest over them, and the output is valid only if every one's is.
     """
+
+    entered: bool = True
+    """Whether any world took part in the solve; a world whose scaling or factorization had failed
+    does not, and its status is that failure."""
 
 
 @dataclass(frozen=True, slots=True)

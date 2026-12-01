@@ -557,7 +557,8 @@ def solve_workspace(workspace, systems, native):
     """Solve the assembled worlds; return the result, the solution and the published output of all rows."""
     n = workspace.layout.scalar_dof_count
     rhs = np.concatenate([rhs for _, rhs in systems]).astype(native) * workspace.scale.numpy()
-    y = wp.zeros(n, dtype=workspace.dtype, device=workspace.device)
+    # The solve starts from zero, whatever the solution array holds; a world that does not solve keeps it.
+    y = wp.full(n, SENTINEL, dtype=workspace.dtype, device=workspace.device)
     delta = wp.full(n, SENTINEL, dtype=workspace.dtype, device=workspace.device)
     result = workspace.solve_pcg(
         wp.array(rhs.astype(native), dtype=workspace.dtype, device=workspace.device),
@@ -674,6 +675,226 @@ def test_workspace_world_statuses(test, device):
                         # The other worlds' scaling, and their factors if factorization ran, are as alone.
                         for found, reference in list(zip(arrays, next(others), strict=True))[: 3 if stage else 1]:
                             test.assertEqual(found[world].tobytes(), reference[0].tobytes(), world)
+
+
+def test_workspace_participation(test, device):
+    """A solve leaves out the worlds it is not asked for and those whose scaling or factors failed.
+
+    The other worlds solve as they do alone, bit for bit; a world left out
+    keeps its output and reports why it did not take part.
+    """
+    rows, count = WORKSPACE_ROWS, 3
+    pivot = MonolithicLinearStatus.NON_POSITIVE_PIVOT
+    diagonal = MonolithicLinearStatus.INVALID_DIAGONAL
+    for dtype, native in PRECISIONS:
+        clean = [
+            system(91, rows, margin=0.3),
+            system(95, rows, margin=0.0005, scale=3.0),
+            system(93, rows, margin=0.1, scale=1e-2),
+        ]
+        alone = []
+        for each in clean:
+            workspace = workspace_of(device, [each], dtype)
+            test.assertEqual(prepare(workspace)[0], (SUCCESS,) * 2)
+            alone.append((workspace, *solve_workspace(workspace, [each], native)))
+        # The worlds stop at different checkpoints, so one that stops does not hide another.
+        test.assertGreater(len({entry[1].iterations for entry in alone}), 1)
+
+        def prepared(systems, dtype=dtype):
+            """Scale and factor whatever the outcome; return the workspace and the two statuses."""
+            workspace = workspace_of(device, systems, dtype)
+            dynamic = wp.ones(workspace.layout.scalar_dof_count, dtype=dtype, device=device)
+            scaling = workspace.build_scaling(dynamic, epsilon_d=1e-8, generation=GENERATION)
+            factor = workspace.factor_actor_preconditioner(generation=GENERATION, pivot_tolerance=0.0)
+            return workspace, scaling, factor
+
+        def check(label, systems, result, y, delta, left_out, alone=alone, native=native):
+            """Worlds of ``left_out`` (world: status) did not take part; the others are as alone."""
+            for world in range(count):
+                part = slice(world * rows, (world + 1) * rows)
+                found = result.world_results[world]
+                with test.subTest(**label, world=world):
+                    if world in left_out:
+                        test.assertEqual(int(found.status), int(left_out[world]))
+                        test.assertEqual(
+                            (found.entered, found.enabled, found.output_valid, found.iterations, found.iteration_slots),
+                            (False, False, False, 0, 0),
+                        )
+                        untouched = np.full(rows, SENTINEL, dtype=native).tobytes()
+                        test.assertEqual((y[part].tobytes(), delta[part].tobytes()), (untouched, untouched))
+                    else:
+                        single_workspace, _, single_y, single_delta = alone[world]
+                        test.assertIsNone(same_result(found, single_workspace._last_masked_pcg_result))
+                        test.assertTrue(found.entered)
+                        test.assertEqual(y[part].tobytes(), single_y.tobytes())
+                        test.assertEqual(delta[part].tobytes(), single_delta.tobytes())
+            solved = [alone[world][1] for world in range(count) if world not in left_out]
+            failed = [status for status in left_out.values() if status != STATUS.IDLE]
+            with test.subTest(**label, check="summary"):
+                test.assertIs(result.status, failed[0] if failed else SUCCESS)
+                test.assertEqual(result.output_valid, bool(solved) and not failed)
+                test.assertEqual(result.iterations, max((each.iterations for each in solved), default=0))
+                test.assertEqual(result.entered, bool(solved))
+
+        for place in range(count):
+            label = {"dtype": native.__name__, "place": place}
+            # The scaling of one world fails: the factorization and the solve go on for the others.
+            negative = clean[place][0].copy()
+            negative[4, 4] = -1.0
+            systems = list(clean)
+            systems[place] = (negative, clean[place][1])
+            workspace, scaling, factor = prepared(systems)
+            expected = tuple(diagonal if world == place else SUCCESS for world in range(count))
+            with test.subTest(**label, case="scaling"):
+                # The failed world keeps the scaling's status through the factorization.
+                test.assertEqual((scaling, factor), (diagonal, diagonal))
+                test.assertEqual(workspace.world_statuses, expected)
+            check(
+                {**label, "case": "scaling"}, systems, *solve_workspace(workspace, systems, native), {place: diagonal}
+            )
+            # The block of one world has no factor.
+            systems = list(clean)
+            systems[place] = (_without_factor(clean[place][0], 8, 9), clean[place][1])
+            workspace, scaling, factor = prepared(systems)
+            with test.subTest(**label, case="factor"):
+                test.assertEqual((scaling, factor), (SUCCESS, pivot))
+                test.assertEqual(workspace.factor_last_status, pivot)
+                test.assertEqual(workspace.factor_failure_count, 1)
+            check({**label, "case": "factor"}, systems, *solve_workspace(workspace, systems, native), {place: pivot})
+            # The same world is also left out of the solve: that is what it reports, and nothing failed.
+            workspace.participation.assign(np.array([world != place for world in range(count)], dtype=np.int32))
+            outcome = solve_workspace(workspace, systems, native)
+            check({**label, "case": "factor, left out"}, systems, *outcome, {place: STATUS.IDLE})
+
+        # One plan, solved again and again with other worlds taking part: the captured solve reads the mask.
+        workspace, scaling, factor = prepared(clean)
+        test.assertEqual((scaling, factor), (SUCCESS, SUCCESS))
+        n = workspace.layout.scalar_dof_count
+        rhs = np.concatenate([rhs for _, rhs in clean]).astype(native) * workspace.scale.numpy()
+        rhs = wp.array(rhs.astype(native), dtype=dtype, device=device)
+        y = wp.zeros(n, dtype=dtype, device=device)
+        delta = wp.zeros(n, dtype=dtype, device=device)
+        plans = set()
+        for mask in ((1, 1, 1), (0, 1, 1), (1, 0, 0), (0, 0, 0), (1, 1, 0), (1, 1, 1)):
+            workspace.participation.assign(np.array(mask, dtype=np.int32))
+            y.fill_(SENTINEL)
+            delta.fill_(SENTINEL)
+            result = workspace.solve_pcg(
+                rhs,
+                y,
+                generation=GENERATION,
+                warm_start=MonolithicPcgWarmStart.ZERO,
+                config=WORKSPACE_CONFIG,
+                delta=delta,
+            )
+            plans.add(id(workspace._masked_pcg_plan))
+            idle = {world: STATUS.IDLE for world in range(count) if not mask[world]}
+            check({"dtype": native.__name__, "mask": mask}, clean, result, y.numpy(), delta.numpy(), idle)
+        test.assertEqual(len(plans), 1)
+        if device.is_cuda:
+            test.assertFalse(workspace._masked_pcg_plan is None or workspace._masked_pcg_plan.graph is None)
+
+        # A warm start keeps the solution of the worlds that solved last time. World 1 sat out: it starts
+        # from zero and solves as it does alone; the others start at their solution and stop at once.
+        workspace.participation.assign(np.array((1, 0, 1), dtype=np.int32))
+        cold = workspace.solve_pcg(
+            rhs, y, generation=GENERATION, warm_start=MonolithicPcgWarmStart.ZERO, config=WORKSPACE_CONFIG, delta=delta
+        )
+        workspace.participation.fill_(1)
+        y.assign(np.where(np.arange(n) // rows == 1, SENTINEL, y.numpy()).astype(native))
+        warm = workspace.solve_pcg(
+            rhs,
+            y,
+            generation=GENERATION,
+            warm_start=MonolithicPcgWarmStart.SAME_GENERATION,
+            config=WORKSPACE_CONFIG,
+            delta=delta,
+        )
+        with test.subTest(dtype=native.__name__, case="warm start by world"):
+            test.assertEqual([r.entered for r in cold.world_results], [True, False, True])
+            test.assertIs(warm.status, SUCCESS)
+            test.assertEqual(y.numpy()[rows : 2 * rows].tobytes(), alone[1][2].tobytes())
+            test.assertEqual(warm.world_results[1].iterations, alone[1][1].iterations)
+            for world in (0, 2):
+                test.assertLess(warm.world_results[world].iterations, alone[world][1].iterations)
+        # After a solve in which no world took part there is nothing to start from.
+        workspace.participation.zero_()
+        workspace.solve_pcg(
+            rhs, y, generation=GENERATION, warm_start=MonolithicPcgWarmStart.ZERO, config=WORKSPACE_CONFIG, delta=delta
+        )
+        workspace.participation.fill_(1)
+        stale = workspace.solve_pcg(
+            rhs,
+            y,
+            generation=GENERATION,
+            warm_start=MonolithicPcgWarmStart.SAME_GENERATION,
+            config=WORKSPACE_CONFIG,
+            delta=delta,
+        )
+        with test.subTest(dtype=native.__name__, case="no world to warm start"):
+            test.assertIs(stale.status, MonolithicLinearStatus.STALE_GENERATION)
+
+        # Scaling and factorization that leave their outcome on the device: no read until the solve, whose
+        # packet reports both. A world failed by the scaling, another by the factorization, a third solves.
+        negative = clean[0][0].copy()
+        negative[4, 4] = -1.0
+        systems = [(negative, clean[0][1]), (_without_factor(clean[1][0], 8, 9), clean[1][1]), clean[2]]
+        workspace = workspace_of(device, systems, dtype)
+        dynamic = wp.ones(workspace.layout.scalar_dof_count, dtype=dtype, device=device)
+        reads = []
+        original = wp.array.numpy
+
+        def counted(array, *args, reads=reads, original=original, **kwargs):
+            reads.append(array)
+            return original(array, *args, **kwargs)
+
+        wp.array.numpy = counted
+        try:
+            scaling = workspace.build_scaling(dynamic, epsilon_d=1e-8, generation=GENERATION, read=False)
+            factor = workspace.factor_actor_preconditioner(generation=GENERATION, pivot_tolerance=0.0, read=False)
+            before = len(reads)
+        finally:
+            wp.array.numpy = original
+        with test.subTest(dtype=native.__name__, case="statuses left on the device"):
+            test.assertEqual((scaling, factor, before), (SUCCESS, SUCCESS, 0))
+            test.assertEqual(workspace.factor_failure_count, 0)
+        outcome = solve_workspace(workspace, systems, native)
+        check({"dtype": native.__name__, "case": "no read"}, systems, *outcome, {0: diagonal, 1: pivot})
+        with test.subTest(dtype=native.__name__, case="statuses with the solve"):
+            test.assertEqual(workspace.world_statuses, (diagonal, pivot, SUCCESS))
+            test.assertEqual([r.scaling_status for r in outcome[0].world_results], [int(diagonal), 0, 0])
+            test.assertEqual(outcome[0].world_results[1].factor_status, int(pivot))
+            test.assertEqual((workspace.factor_last_status, workspace.factor_failure_count), (diagonal, 1))
+        # A factorization that reads after a scaling that did not: it reads the scaling's outcome too.
+        workspace = workspace_of(device, systems, dtype)
+        workspace.build_scaling(dynamic, epsilon_d=1e-8, generation=GENERATION, read=False)
+        factor = workspace.factor_actor_preconditioner(generation=GENERATION, pivot_tolerance=0.0)
+        with test.subTest(dtype=native.__name__, case="read at the factorization"):
+            test.assertIs(factor, diagonal)
+            test.assertEqual(workspace.world_statuses, (diagonal, pivot, SUCCESS))
+
+        # One world: left out, the solve has no output and no failure; a failed factorization still stops
+        # the solve at its entry, as it did.
+        single = workspace_of(device, [clean[0]], dtype)
+        test.assertEqual(prepare(single)[0], (SUCCESS,) * 2)
+        single.participation.zero_()
+        result, _, delta = solve_workspace(single, [clean[0]], native)
+        with test.subTest(dtype=native.__name__, case="one world left out"):
+            test.assertEqual((result.status, result.output_valid, result.entered), (SUCCESS, False, False))
+            test.assertEqual(result.iterations, 0)
+            test.assertEqual(delta.tobytes(), np.full(rows, SENTINEL, dtype=native).tobytes())
+        single, scaling, factor = prepared([(_without_factor(clean[0][0], 8, 9), clean[0][1])])
+        result, _, _ = solve_workspace(single, [clean[0]], native)
+        with test.subTest(dtype=native.__name__, case="one world without factors"):
+            test.assertEqual((scaling, factor), (SUCCESS, pivot))
+            test.assertIs(result.status, MonolithicLinearStatus.PRECONDITIONER_NOT_FACTORED)
+        # Every world failed: there is nothing to solve with.
+        systems = [(_without_factor(matrix, 8, 9), rhs) for matrix, rhs in clean]
+        workspace, scaling, factor = prepared(systems)
+        result, _, _ = solve_workspace(workspace, systems, native)
+        with test.subTest(dtype=native.__name__, case="no world with factors"):
+            test.assertEqual(workspace.world_statuses, (pivot,) * count)
+            test.assertIs(result.status, MonolithicLinearStatus.PRECONDITIONER_NOT_FACTORED)
 
 
 def _mixed_layout(tet_first):
@@ -1962,6 +2183,7 @@ for function in (
     test_batch_summary,
     test_workspace_worlds,
     test_workspace_world_statuses,
+    test_workspace_participation,
     test_workspace_particle_world,
     test_workspace_tets_in_every_world,
     test_tet_row_functions,
