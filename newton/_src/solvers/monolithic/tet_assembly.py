@@ -50,11 +50,16 @@ class TetAssemblyWorkspace:
     min_det_f: wp.array
     """Smallest determinant of F of each world, in the assembly precision."""
     failure_flags: wp.array[int]
+    """One failure code per world."""
     physics: object = None
     tet_world: wp.array[int] = None
     """World of every element."""
     world_count: int = 1
-    """Number of worlds: the length of ``min_det_f`` and the bound of ``tet_world``."""
+    """Number of worlds: the length of ``min_det_f`` and ``failure_flags`` and the bound of ``tet_world``."""
+    particle_world: wp.array[int] = None
+    """World of every dynamic particle."""
+    slot_world: wp.array[int] = None
+    """World of every owner block slot: that of the block's row particle."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +125,14 @@ def create_tet_assembly_workspace(
     worlds = _tet_worlds(tet_world, tet_count, world_count, device)
     offsets, slots = _row_gather_map(pattern.residual_rows, pattern.dynamic_count, device)
     vector = wp.vec3d if dtype == wp.float64 else wp.vec3
+    # A dynamic particle lies in the world of the elements that hold it (one world: the tet objective
+    # checks that no particle is shared between worlds).
+    element_world = worlds.numpy()
+    particles = np.zeros(pattern.dynamic_count, dtype=np.int32)
+    rows = np.asarray(pattern.residual_rows).reshape(-1, 4)
+    for node in range(4):
+        held = rows[:, node] >= 0
+        particles[rows[held, node]] = element_world[held]
     return TetAssemblyWorkspace(
         wp.array(pattern.elastic_block_slots, dtype=int, device=device),
         offsets,
@@ -127,10 +140,12 @@ def create_tet_assembly_workspace(
         wp.zeros(4 * tet_count, dtype=vector, device=device),
         wp.zeros(tet_count, dtype=dtype, device=device),
         wp.zeros(world_count, dtype=dtype, device=device),
-        wp.zeros(1, dtype=int, device=device),
+        wp.zeros(world_count, dtype=int, device=device),
         physics,
         worlds,
         int(world_count),
+        wp.array(particles, dtype=int, device=device),
+        wp.array(particles[np.asarray(pattern.ax_rows, dtype=np.int64)], dtype=int, device=device),
     )
 
 
@@ -268,7 +283,7 @@ def _assemble_elastic_residual_tangent(
         if material_model == 1:
             nodal, converged = _project_element_psd(_nodal_hessian(projected, pose), epsilon)
             if not converged:
-                wp.atomic_max(failure_flags, 0, 5)
+                wp.atomic_max(failure_flags, tet_world[tet], 5)
                 return
         for a in range(4):
             ga = _shape_gradient(pose, a)
@@ -280,7 +295,7 @@ def _assemble_elastic_residual_tangent(
                 if slot >= 0:
                     transpose_slot = elastic_block_slots[tet, 4 * b + a]
                     if slot >= ax_values.shape[0] or transpose_slot < 0 or transpose_slot >= ax_values.shape[0]:
-                        wp.atomic_max(failure_flags, 0, 4)
+                        wp.atomic_max(failure_flags, tet_world[tet], 4)
                         continue
                     gb = _shape_gradient(pose, b)
                     block = wp.matrix(shape=(3, 3), dtype=type(inv_dt_sq))
@@ -305,17 +320,23 @@ def _assemble_elastic_residual_tangent(
 
 
 @wp.kernel
-def _check_residual_finite(residual: wp.array[Any], failure_flags: wp.array[int]):
+def _check_residual_finite(residual: wp.array[Any], particle_world: wp.array[int], failure_flags: wp.array[int]):
     index = wp.tid()
     for axis in range(3):
         if not wp.isfinite(residual[index][axis]):
-            wp.atomic_max(failure_flags, 0, 2)
+            wp.atomic_max(failure_flags, particle_world[index], 2)
 
 
 @wp.kernel
-def _check_scatter_finite(values: wp.array[Any], failure_flags: wp.array[int]):
-    if not wp.isfinite(values[wp.tid()]):
-        wp.atomic_max(failure_flags, 0, 2)
+def _check_scatter_finite(values: wp.array[Any], slot_world: wp.array[int], failure_flags: wp.array[int]):
+    # Nine scalars for each owner block slot; a slot past the fixed pattern belongs to no element.
+    i = wp.tid()
+    if not wp.isfinite(values[i]):
+        slot = i / 9
+        world = int(0)
+        if slot < slot_world.shape[0]:
+            world = slot_world[slot]
+        wp.atomic_max(failure_flags, world, 2)
 
 
 def _prepare_evaluation(model, args):
@@ -339,6 +360,7 @@ def _prepare_evaluation(model, args):
             args["frozen_particle_f"],
             physics.indices if physics is not None else model.tet_indices,
             args["particle_to_dynamic"],
+            workspace.tet_world,
             workspace.failure_flags,
         ],
         device=model.device,
@@ -491,10 +513,15 @@ def assemble_tet_residual_tangent(
         [workspace.residual_offsets, workspace.residual_slots, workspace.residual_terms, residual_x],
         device=model.device,
     )
-    wp.launch(_check_residual_finite, residual_x.size, [residual_x, workspace.failure_flags], device=model.device)
+    wp.launch(
+        _check_residual_finite,
+        residual_x.size,
+        [residual_x, workspace.particle_world, workspace.failure_flags],
+        device=model.device,
+    )
     wp.launch(
         _check_scatter_finite,
         scatter.global_values.size,
-        [scatter.global_values, workspace.failure_flags],
+        [scatter.global_values, workspace.slot_world, workspace.failure_flags],
         device=model.device,
     )

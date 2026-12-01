@@ -187,32 +187,39 @@ def test_trial_decision(test, device):
                 accept = wp.full(WORLDS, 7, dtype=int, device=device)
                 packet = wp.zeros((groups + WORLDS, len(COLUMN)), dtype=wp.float64, device=device)
                 eps = np.finfo(native).eps
-                wp.launch(
-                    device_layer._decide_trial,
-                    WORLDS,
-                    [
-                        _array(evaluation, wp.float64, device),
-                        _array(sums, dtype, device),
-                        _column(batch, "square", dtype, device),
-                        _array(AGGREGATE, int, device),
-                        _column(batch, "rows", int, device),
-                        _column(batch, "alpha", dtype, device),
-                        _column(batch, "outside", int, device),
-                        _column(batch, "moved", int, device),
-                        _column(batch, "e", dtype, device),
-                        _column(batch, "absolute", dtype, device),
-                        _column(batch, "merit", dtype, device),
-                        _column(batch, "best_e", dtype, device),
-                        _column(batch, "best_m", dtype, device),
-                        dtype(eps),
-                        dtype(1e-30),
-                        dtype(1.0e-4),
-                        small,
-                        accept,
-                        packet,
-                    ],
-                    device=device,
-                )
+
+                def decide(
+                    deciding, small, accept, packet, batch=batch, sums=sums, evaluation=evaluation, eps=eps, dtype=dtype
+                ):
+                    wp.launch(
+                        device_layer._decide_trial,
+                        WORLDS,
+                        [
+                            _array(evaluation, wp.float64, device),
+                            _array(sums, dtype, device),
+                            _column(batch, "square", dtype, device),
+                            _array(AGGREGATE, int, device),
+                            _column(batch, "rows", int, device),
+                            _column(batch, "alpha", dtype, device),
+                            _column(batch, "outside", int, device),
+                            _column(batch, "moved", int, device),
+                            _column(batch, "e", dtype, device),
+                            _column(batch, "absolute", dtype, device),
+                            _column(batch, "merit", dtype, device),
+                            _column(batch, "best_e", dtype, device),
+                            _column(batch, "best_m", dtype, device),
+                            dtype(eps),
+                            dtype(1e-30),
+                            dtype(1.0e-4),
+                            small,
+                            deciding,
+                            accept,
+                            packet,
+                        ],
+                        device=device,
+                    )
+
+                decide(wp.ones(WORLDS, dtype=int, device=device), small, accept, packet)
                 rows = packet.numpy()[groups:]
                 np.testing.assert_array_equal(packet.numpy()[:groups], 0)
                 for world, case in enumerate(batch):
@@ -231,6 +238,25 @@ def test_trial_decision(test, device):
                             got = tuple(bool(row[COLUMN[name]]) for name in ("armijo", "resnorm", "improved"))
                             test.assertEqual(got, predicates)
                             seen.setdefault(case["label"], set()).add(predicates)
+                # A world that is not deciding accepts nothing and keeps its row and its stagnation flag; the
+                # other worlds decide as they do with every world deciding.
+                left = (shift + start // WORLDS) % WORLDS
+                mask = np.ones(WORLDS, dtype=np.int32)
+                mask[left] = 0
+                small_masked = wp.full(WORLDS, 7, dtype=int, device=device)
+                accept_masked = wp.full(WORLDS, 7, dtype=int, device=device)
+                packet_masked = wp.full(packet.shape, -3.0, dtype=wp.float64, device=device)
+                decide(_array(mask, int, device), small_masked, accept_masked, packet_masked)
+                with test.subTest(dtype=native.__name__, shift=shift, start=start, check="not deciding"):
+                    test.assertEqual(int(accept_masked.numpy()[left]), 0)
+                    test.assertEqual(int(small_masked.numpy()[left]), 7)
+                    np.testing.assert_array_equal(packet_masked.numpy()[groups + left], -3.0)
+                    others = np.flatnonzero(mask)
+                    test.assertEqual(accept_masked.numpy()[others].tolist(), accept.numpy()[others].tolist())
+                    test.assertEqual(small_masked.numpy()[others].tolist(), small.numpy()[others].tolist())
+                    test.assertEqual(
+                        packet_masked.numpy()[groups + others].tobytes(), packet.numpy()[groups + others].tobytes()
+                    )
         # The table brackets every threshold: both outcomes of the predicate occur around it.
         with test.subTest(dtype=native.__name__, check="thresholds bracketed"):
             for label, index in (
@@ -334,34 +360,32 @@ def test_assessment_decision(test, device):
                 pcg_limits = wp.zeros(groups, dtype=wp.float32, device=device)
                 pcg_absolute = wp.zeros(WORLDS, dtype=wp.float32, device=device)
                 conclusion = wp.full(WORLDS, 7, dtype=int, device=device)
-                wp.launch(
-                    device_layer._decide_assessment,
-                    WORLDS,
-                    [
-                        _array(evaluation, wp.float64, device),
-                        _array(sums, dtype, device),
-                        _array(worst, dtype, device),
-                        _column(cases, "square", dtype, device),
-                        _array(CRITERION_WORLD, int, device),
-                        _array(GROUP_WORLD, int, device),
-                        _array(AGGREGATE, int, device),
-                        _column(cases, "rows", int, device),
-                        _array([iteration_now], int, device),
-                        _array([newton_max], int, device),
-                        _array([native(1e-4)], dtype, device),
-                        _column(cases, "small", int, device),
-                        energy,
-                        absolute,
-                        merit,
-                        best_e,
-                        best_m,
-                        limits,
-                        pcg_limits,
-                        pcg_absolute,
-                        conclusion,
-                    ],
-                    device=device,
-                )
+                running = wp.ones(WORLDS, dtype=int, device=device)
+                inputs = [
+                    _array(evaluation, wp.float64, device),
+                    _array(sums, dtype, device),
+                    _array(worst, dtype, device),
+                    _column(cases, "square", dtype, device),
+                    _array(CRITERION_WORLD, int, device),
+                    _array(GROUP_WORLD, int, device),
+                    _array(AGGREGATE, int, device),
+                    _column(cases, "rows", int, device),
+                    _array([iteration_now], int, device),
+                    _array([newton_max], int, device),
+                    _array([native(1e-4)], dtype, device),
+                    _column(cases, "small", int, device),
+                    energy,
+                    absolute,
+                    merit,
+                    best_e,
+                    best_m,
+                    limits,
+                    pcg_limits,
+                    pcg_absolute,
+                    running,
+                    conclusion,
+                ]
+                wp.launch(device_layer._decide_assessment, WORLDS, inputs, device=device)
                 for world, (case, pick) in enumerate(zip(cases, picks, strict=True)):
                     expected = _host_assessment(case, native)
                     seen.add(expected["conclusion"])
@@ -382,6 +406,31 @@ def test_assessment_decision(test, device):
                         test.assertEqual(pcg_limits.numpy()[mine].tobytes(), host.astype(np.float32).tobytes())
                         largest = np.float32(max(expected["limits"]))
                         test.assertEqual(pcg_absolute.numpy()[world].tobytes(), largest.tobytes())
+                # A world that has its conclusion is left alone: nothing of it is written, and the other
+                # worlds conclude as they do with every world running.
+                done = shift
+                again = list(inputs)
+                outputs = {12: energy, 13: absolute, 14: merit, 17: limits, 18: pcg_limits, 19: pcg_absolute}
+                for index, array in outputs.items():
+                    again[index] = wp.full(array.shape, -3.0, dtype=array.dtype, device=device)
+                again[15], again[16] = _column(cases, "best_e", dtype, device), _column(cases, "best_m", dtype, device)
+                again[20] = _array([int(world != done) for world in range(WORLDS)], int, device)
+                again[21] = wp.full(WORLDS, 7, dtype=int, device=device)
+                wp.launch(device_layer._decide_assessment, WORLDS, again, device=device)
+                with test.subTest(dtype=native.__name__, shift=shift, iteration=iteration_now, check="not running"):
+                    test.assertEqual(int(again[21].numpy()[done]), 7)
+                    test.assertEqual(again[15].numpy()[done].tobytes(), cases[done]["best_e"].tobytes())
+                    test.assertEqual(again[16].numpy()[done].tobytes(), cases[done]["best_m"].tobytes())
+                    for index, array in outputs.items():
+                        by_world = array.shape[0] == WORLDS
+                        mine = np.array([done]) if by_world else np.flatnonzero(GROUP_WORLD == done)
+                        rest = np.setdiff1d(np.arange(array.shape[0]), mine)
+                        np.testing.assert_array_equal(again[index].numpy()[mine], -3.0)
+                        test.assertEqual(again[index].numpy()[rest].tobytes(), array.numpy()[rest].tobytes())
+                    rest = [world for world in range(WORLDS) if world != done]
+                    test.assertEqual(again[21].numpy()[rest].tolist(), conclusion.numpy()[rest].tolist())
+                    for index, array in ((15, best_e), (16, best_m)):
+                        test.assertEqual(again[index].numpy()[rest].tobytes(), array.numpy()[rest].tobytes())
         with test.subTest(dtype=native.__name__, check="all conclusions seen"):
             test.assertEqual(seen, set(range(5)))
 

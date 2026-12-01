@@ -403,13 +403,13 @@ def test_single_world_producers(test, device):
     single = {producer.name: producer.single_world for producer in run._producers}
     test.assertEqual(
         single,
-        {"articulation": False, "rigid": False, "tet": True, "cloth_0": True, "cable_0": True, "cable_1": True}
+        {"articulation": False, "rigid": False, "tet": False, "cloth_0": True, "cable_0": True, "cable_1": True}
         | {"contact": True},
     )
     batch = world_fields.WorldPartition(2, device=device)
     with patch.object(run._states, "worlds", batch):
         with test.assertRaisesRegex(
-            ValueError, "Producers that support one world only: tet, cloth_0, cable_0, cable_1, contact"
+            ValueError, "Producers that support one world only: cloth_0, cable_0, cable_1, contact"
         ):
             _MonolithicProblem(run)
 

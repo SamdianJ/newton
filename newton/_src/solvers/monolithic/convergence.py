@@ -82,10 +82,16 @@ class RowGroups:
     """Unit of each row, int32."""
     groups: np.ndarray
     """Group index of each row, int32."""
+    worlds: np.ndarray | None = None
+    """World of each group, int32; ``None`` when every group is in world 0."""
 
 
 def row_groups(layout, joint_units):
     """Split each layout group by physical unit.
+
+    The groups are those of the layout's worlds, world after world, named as
+    in a layout of that world alone: a world's groups do not depend on the
+    worlds beside it.
 
     Args:
         layout: Linear layout providing the actor convergence groups.
@@ -94,13 +100,13 @@ def row_groups(layout, joint_units):
     n = layout.scalar_dof_count
     units = np.full(n, -1, dtype=np.int32)
     groups = np.full(n, -1, dtype=np.int32)
-    names = []
+    names, worlds = [], []
     joint_units = np.asarray(joint_units, dtype=np.int32)
     if joint_units.shape != (layout.q_dof_count,):
         raise ValueError("Joint units must match the articulation rows")
     q_units = np.full(n, -1, dtype=np.int32)
     q_units[layout.articulation_indices()] = joint_units
-    for kind, start, count in layout.groups:
+    for world, kind, start, count in layout.world_groups:
         if kind == "global" or not count:
             continue
         rows = np.arange(start, start + count)
@@ -116,9 +122,10 @@ def row_groups(layout, joint_units):
                 units[part] = unit
                 groups[part] = len(names)
                 names.append(name)
+                worlds.append(world)
     if np.any(groups < 0):
         raise ValueError("Every scalar row requires a convergence group")
-    return RowGroups(tuple(names), units, groups)
+    return RowGroups(tuple(names), units, groups, np.asarray(worlds, dtype=np.int32))
 
 
 def tolerances(reference, magnitude, rows, policy, dtype):

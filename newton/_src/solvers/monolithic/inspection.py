@@ -480,6 +480,12 @@ def capture(solver, state, fields=None):
     device = wp.get_device(solver.model.device)
     if device.is_cuda and device.is_capturing:
         raise RuntimeError("capture cannot run during CUDA graph capture; it synchronizes with the host")
+    worlds = solver._states.worlds.count
+    if worlds > 1:
+        raise ValueError(
+            f"capture describes one world; the solver holds {worlds}. Build a solver for the world of "
+            "interest alone and capture its state there"
+        )
     requested = set(_FIELDS) if fields is None else set(fields)
     unknown = sorted(requested - set(_FIELDS))
     if unknown:

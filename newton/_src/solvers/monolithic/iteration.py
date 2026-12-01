@@ -77,8 +77,14 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     what the last assessment wrote on the device instead: ``limits`` and the
     limits of ``pcg`` are then the host's copies of those values, for the
     records, and nothing is uploaded. The Newton loop calls it that way.
+
+    Returns whether a direction qualified. With several worlds that is
+    whether any world's did; ``solver._direction_worlds`` then says which.
     """
     self = solver
+    several = self._problem.worlds.count > 1
+    # With several worlds: whether each world's direction qualified. None did until the solve says so.
+    self._direction_worlds = [False] * self._problem.worlds.count if several else None
     if not device_limits:
         self._problem.force_limits(limits)
     native = self._numpy_dtype
@@ -102,6 +108,11 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     )
     self._metrics["linear_iterations"] += result.iterations
     self._metrics["linear_scheduled_slots"] += result.scheduled_slots
+    if several:
+        # Each world's own solve: a world that did not enter it has none.
+        entered = [each.entered for each in result.world_results]
+        self._control.count("linear_iterations", entered, [each.iterations for each in result.world_results])
+        self._control.count("linear_scheduled_slots", entered, [each.iteration_slots for each in result.world_results])
     attempt.update(
         iterations=result.iterations,
         status=result.status.name,
@@ -110,7 +121,14 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     )
     # A failed solve is this direction's failure, not the step's: the caller tries the next regularization.
     failure = self._linear_failure(result.status)
-    if failure is None and not result.output_valid:
+    if several:
+        # The summary names the first world that failed; the worlds that solved go on.
+        solved = [r.entered and int(r.status) == 0 and r.output_valid for r in result.world_results]
+        if any(solved):
+            failure = None
+        elif failure is None:
+            failure = (self.Status.NONFINITE, "Invalid PCG output")
+    elif failure is None and not result.output_valid:
         failure = (self.Status.NONFINITE, "Invalid PCG output")
     if failure is not None:
         attempt["failure_reason"] = failure[0].value
@@ -119,33 +137,46 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     direction = self._delta
     error = self._physical_linear_error(None, direction, residual, scale, device_result=True)
     norms = self._problem.posterior_norms(error)
-    postchecks = {}
-    for index, (name, _) in enumerate(blocks(self)):
-        # The limit includes the rounding floor: the stored direction resolves its residual only to
-        # the rounding of |A| |y|; in FP32 an ill-conditioned limit can lie below it.
-        error_norm, _rhs_norm, _magnitude, original, term, internal, limit, floor, _ = norms[index]
-        postchecks[name] = {
-            "residual": error_norm,
-            "limit": limit,
-            "rounding_floor": floor,
-            "original_residual": original,
-            "regularization_term": term,
-            "internal_residual": internal,
-            "external_minus_internal_norm": error_norm - internal,
-        }
-    self._variational["linear_postchecks"].append(
-        {
-            "residual": postchecks[self._problem.aggregate_name]["residual"],
-            "limit": min(row["limit"] for row in postchecks.values()),
-            "regularization": regularization,
-            "actual_regularization": float(native(regularization)),
-            "equation": "regularized" if native(regularization) else "original",
-            "iteration": iteration,
-            "retry": retry,
-            "iterations": result.iterations,
-            "blocks": postchecks,
-        }
-    )
+    if not several:
+        # The record of one world's posterior check; several worlds keep none (one entry per group of every world
+        # on every solve).
+        postchecks = {}
+        for index, (name, _) in enumerate(blocks(self)):
+            # The limit includes the rounding floor: the stored direction resolves its residual only to
+            # the rounding of |A| |y|; in FP32 an ill-conditioned limit can lie below it.
+            error_norm, _rhs_norm, _magnitude, original, term, internal, limit, floor, _ = norms[index]
+            postchecks[name] = {
+                "residual": error_norm,
+                "limit": limit,
+                "rounding_floor": floor,
+                "original_residual": original,
+                "regularization_term": term,
+                "internal_residual": internal,
+                "external_minus_internal_norm": error_norm - internal,
+            }
+        self._variational["linear_postchecks"].append(
+            {
+                "residual": postchecks[self._problem.aggregate_name]["residual"],
+                "limit": min(row["limit"] for row in postchecks.values()),
+                "regularization": regularization,
+                "actual_regularization": float(native(regularization)),
+                "equation": "regularized" if native(regularization) else "original",
+                "iteration": iteration,
+                "retry": retry,
+                "iterations": result.iterations,
+                "blocks": postchecks,
+            }
+        )
+    if several:
+        # Each world's outcome stands in the rows of its groups; a world that did not solve has none.
+        first = self._decisions.aggregate_host
+        self._direction_worlds = [
+            solved[world] and int(norms[first[world], 8]) == iteration_device.DIRECTION_ACCEPTED
+            for world in range(len(solved))
+        ]
+        if not any(self._direction_worlds):
+            attempt["failure_reason"] = "direction_posterior"
+        return any(self._direction_worlds)
     decision = int(norms[0, 8])
     if decision == iteration_device.DIRECTION_NONFINITE:
         attempt["failure_reason"] = "nonfinite_posterior"
@@ -168,85 +199,150 @@ def iterate(solver, dt):
     converged, stagnated or used its budget, the limits of its linear solve,
     whether a direction qualifies, and whether a trial is accepted. This loop
     reads them back through its packets and reports them; it does not decide.
+
+    Every world iterates for itself. The loop runs while a world has no
+    conclusion, a regularization is tried while a world has accepted no trial
+    in this iteration, and a step length while a world is in the line search
+    of this regularization. Each world's conclusion is kept in
+    ``solver._control.worlds``. A world that has its conclusion is still
+    evaluated with the others, but nothing of it is written any more: not its
+    accepted iterate, not its decisions, and it takes no part in the linear
+    solves.
     """
     try:
         return _iterate(solver, dt)
     finally:
-        # Outside the loop ``accept`` takes the trial for every world.
+        # Outside the loop ``accept`` takes the trial for every world, and the assessment, the trial
+        # decision and the linear solve act on every world.
         solver._problem.accept_mask.fill_(1)
+        solver._decisions.every_world()
+        solver._problem.set_participation(None)
 
 
 def _iterate(solver, dt):
     self = solver
     control, decisions = self._control, self._decisions
-
-    def concluded(status, message, phase="iterate"):
-        control.fail(status, message, phase)
-        return status
-
     native = getattr(self, "_numpy_dtype", np.float64)
     eps = native(np.finfo(native).eps)
     config = self._config
     problem = self._problem
+    count = control.world_count
+    several = count > 1
+    worlds = range(count)
     reference = None
     # Host copies of the running bests, for the trial records; the device keeps the ones it decides with.
     best_energy = best_merit = math.inf
     decisions.begin_step(self.newton_max_iterations, self._dtype(self.linear_tolerance))
+
+    def fail(failures, phase):
+        """Conclude every running world that has a failure; return whether a world still runs."""
+        running = control.running
+        for world, failure in enumerate(failures):
+            if failure is not None and running[world]:
+                control.conclude(world, failure[0], failure[1], phase)
+        return any(control.running)
+
+    def pending():
+        """A failure a loop-facing entry recorded for the whole step is that of every running world."""
+        failure = (control.status, control.message, control.phase)
+        for world in worlds:
+            control.conclude(world, *failure)
+
+    def finish():
+        if not several:
+            return control.status if control.failed else control.worlds[0][0]
+        # The worlds are published one by one from their conclusions; the status returned names the batch.
+        return self._batch_status([conclusion[0] for conclusion in control.worlds])
+
     for iteration in range(self.newton_max_iterations + 1):
         if not problem.refresh():
-            return control.status
-        evaluated = problem.evaluate_accepted(dt)
-        if evaluated is None:
-            return control.status
-        e, residual, _ = evaluated
+            # Candidate queries are not laid out by world: their failure concludes every world.
+            pending()
+            return finish()
+        energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
+        if not fail(failures, "evaluate"):
+            return finish()
+        # As alone, a world's counters and scalars are taken once the phase has succeeded for it.
+        control.note("min_det_f", control.running, problem.min_det_f)
         if iteration == 0:
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
             # cancels, so a fast body would loosen its whole block's tolerance
             # and stop at the predictor with its load unresolved.
             reference = problem.freeze_reference(residual)
-        scale = problem.linearize(iteration)
-        if scale is None:
-            return control.status
+        scale, failures = problem.linearize_worlds(iteration)
+        if not fail(failures, "assemble"):
+            return finish()
+        control.count("matrix_assembly_count", control.running)
         self._reference_residual = reference
         decisions.iteration.fill_(iteration)
+        running = control.running
+        decisions.set_mask("running", running)
         assessment = _measured(self, residual, reference, scale)
         if assessment is None:
-            return control.status
-        merit = assessment.merit
+            pending()
+            return finish()
+        e, merit = energies[0], assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration
         if iteration == 0:
             problem.record_initial_merit()
         problem.record_residual(e, residual)
-        conclusion = assessment.conclusion
-        if conclusion == iteration_device.CONVERGED:
-            return self.Status.SUCCESS
-        if conclusion == iteration_device.STAGNATED:
-            return concluded(self.Status.NONLINEAR_STAGNATION, "Unrepresentable step with unresolved physical residual")
-        if conclusion == iteration_device.BUDGET_EXHAUSTED:
-            return self.Status.NONLINEAR_MAX_ITERATIONS
-        if conclusion != iteration_device.NEED_DIRECTION:
-            return concluded(self.Status.NONFINITE, "Nonfinite convergence summary", "assess")
+        # Worlds that have accepted no trial in this iteration; they take part in its linear solves.
+        searching = [False] * count
+        for world in worlds:
+            if not running[world]:
+                continue
+            # One world reads the conclusion a wrapped assessment may have replaced.
+            conclusion = assessment.conclusions[world] if several else assessment.conclusion
+            if conclusion in (
+                iteration_device.CONVERGED,
+                iteration_device.STAGNATED,
+                iteration_device.BUDGET_EXHAUSTED,
+                iteration_device.NEED_DIRECTION,
+            ):
+                control.tally["nonlinear_iterations"][world] = iteration
+            if conclusion == iteration_device.CONVERGED:
+                control.conclude(world, self.Status.SUCCESS)
+            elif conclusion == iteration_device.STAGNATED:
+                control.conclude(
+                    world,
+                    self.Status.NONLINEAR_STAGNATION,
+                    "Unrepresentable step with unresolved physical residual",
+                    "iterate",
+                )
+            elif conclusion == iteration_device.BUDGET_EXHAUSTED:
+                control.conclude(world, self.Status.NONLINEAR_MAX_ITERATIONS)
+            elif conclusion != iteration_device.NEED_DIRECTION:
+                control.conclude(world, self.Status.NONFINITE, "Nonfinite convergence summary", "assess")
+            else:
+                searching[world] = True
+        if not any(searching):
+            return finish()
         # The limits were written to the linear solve on the device; the host copy checks that
         # they are representable and names them in the records.
-        limits = assessment.limits
+        limits = problem.searching_limits(assessment.limits, searching)
         pcg = problem.pcg_config(limits)
-        accepted = False
         for retry, regularization in enumerate(config.regularization_values):
             self._metrics["regularization_retries"] += int(retry > 0)
             self._metrics["lambda_value"] = regularization
-            # A regularization that cannot be set or factored is skipped, not a failure of the step.
+            control.count("regularization_retries", searching, int(retry > 0))
+            control.note("lambda_value", searching, float(regularization))
+            # A regularization that cannot be set or factored is skipped, not a failure of the step. A
+            # world whose blocks have no factor is left out of the solve; the others go on.
             if (
                 self._linear_failure(self._linear.set_regularization(regularization, generation=self._generation))
                 is not None
-                or self._linear_failure(
-                    self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
-                )
-                is not None
             ):
                 continue
-            if not solve_direction(
+            factored = self._linear_failure(
+                self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
+            )
+            if factored is not None and not (several and self._linear._factor_valid):
+                # One world, or no world of several, has factors.
+                continue
+            problem.set_participation(searching)
+            qualified = solve_direction(
                 self,
                 residual,
                 scale,
@@ -256,56 +352,95 @@ def _iterate(solver, dt):
                 retry=retry,
                 regularization=regularization,
                 device_limits=True,
-            ):
+            )
+            directions = self._direction_worlds if several else (qualified,)
+            # Worlds in the line search of this regularization.
+            line = [searching[world] and bool(directions[world]) for world in worlds]
+            if not any(line):
                 continue
             for search in range(self.line_search_max_iterations):
                 alpha = native(0.5**search)
                 self._metrics["line_search_iterations"] += 1
+                control.count("line_search_iterations", line)
                 problem.candidate(alpha, dt)
-                trial = problem.evaluate_trial(dt)
+                trial_energies, failures = problem.evaluate_trial_worlds(dt, line)
+                # A contact overflow concludes its world; any other failure rejects its trial at this step.
+                for world, failure in enumerate(failures):
+                    if failure is not None and line[world] and failure[2]:
+                        control.conclude(world, failure[0], failure[1], "evaluate")
+                        line[world] = searching[world] = False
                 if control.failed:
-                    return control.status
-                if trial is None:
+                    return finish()
+                deciding = [line[world] and failures[world] is None for world in worlds]
+                if not any(deciding):
+                    if not any(line):
+                        break
                     continue
-                te, _, _ = trial
+                control.note("min_det_f", deciding, problem.min_det_f)
+                decisions.set_mask("deciding", deciding)
                 decision = decide_trial(self, residual, eps)
-                if not decision.inside:
-                    continue
-                if decision.status == iteration_device.TRIAL_NONFINITE:
-                    raise ValueError("Nonfinite variational trial")
-                if decision.status == iteration_device.TRIAL_INVALID:
-                    raise ValueError("Invalid variational acceptance parameters")
-                conservative = problem.conservative_energy()
-                self._variational["trials"].append(
-                    {
-                        "iteration": iteration,
-                        "retry": retry,
-                        "alpha": alpha,
-                        "energy": te,
-                        "merit": decision.merit,
-                        "slope": decision.slope if conservative else None,
-                        "Armijo": decision.armijo if conservative else None,
-                        "acceptance_slope": decision.slope,
-                        "energy_predicate": decision.armijo,
-                        "energy_change": te - e,
-                        "energy_noise": decision.energy_noise,
-                        "residual_noise": decision.residual_noise,
-                        "slope_noise": decision.slope_noise,
-                        "ResNorm": decision.resnorm,
-                        "accepted": decision.accepted,
-                        "improved": decision.improved,
-                        "best_energy": best_energy,
-                        "best_merit": best_merit,
-                    }
-                )
-                if decision.accepted:
-                    problem.record_step(decision.moved)
+                trials = problem.trials if several else (decision,)
+                accepted = []
+                for world in worlds:
+                    if not deciding[world] or not trials[world].inside:
+                        continue
+                    trial = trials[world]
+                    invalid = {
+                        iteration_device.TRIAL_NONFINITE: "Nonfinite variational trial",
+                        iteration_device.TRIAL_INVALID: "Invalid variational acceptance parameters",
+                    }.get(trial.status)
+                    if invalid is not None:
+                        if not several:
+                            raise ValueError(invalid)
+                        control.conclude(world, self.Status.NONFINITE, invalid, "iterate")
+                        line[world] = searching[world] = False
+                        continue
+                    if not several:
+                        te = trial_energies[0]
+                        conservative = problem.conservative_energy()
+                        self._variational["trials"].append(
+                            {
+                                "iteration": iteration,
+                                "retry": retry,
+                                "alpha": alpha,
+                                "energy": te,
+                                "merit": trial.merit,
+                                "slope": trial.slope if conservative else None,
+                                "Armijo": trial.armijo if conservative else None,
+                                "acceptance_slope": trial.slope,
+                                "energy_predicate": trial.armijo,
+                                "energy_change": te - e,
+                                "energy_noise": trial.energy_noise,
+                                "residual_noise": trial.residual_noise,
+                                "slope_noise": trial.slope_noise,
+                                "ResNorm": trial.resnorm,
+                                "accepted": trial.accepted,
+                                "improved": trial.improved,
+                                "best_energy": best_energy,
+                                "best_merit": best_merit,
+                            }
+                        )
+                    if trial.accepted:
+                        accepted.append(world)
+                        control.accepted[world] += 1
+                        control.tally["accepted_alpha"][world] = float(alpha)
+                        line[world] = searching[world] = False
+                if accepted:
+                    problem.record_step(trials[accepted[0]].moved)
                     problem.accept()
                     self._metrics["accepted_alpha"] = alpha
-                    accepted = True
+                if not any(line):
                     break
-            if accepted:
+            if not any(searching):
                 break
-        if not accepted:
-            return concluded(self.Status.REGULARIZATION_EXHAUSTED, "No direction/trial passed unchanged physical gates")
+        for world in worlds:
+            if searching[world]:
+                control.conclude(
+                    world,
+                    self.Status.REGULARIZATION_EXHAUSTED,
+                    "No direction/trial passed unchanged physical gates",
+                    "iterate",
+                )
+        if not any(control.running):
+            return finish()
     raise AssertionError("Unreachable")

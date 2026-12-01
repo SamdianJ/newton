@@ -777,6 +777,26 @@ class _TreeKinematics:
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
         return matrices
 
+    def element_worlds(self, world_count):
+        """World of every tree, link, tree joint and tree DOF, by element class.
+
+        With one world every element is in world 0, whatever label the Model
+        gives its bodies. With several, a tree lies in the world of its bodies
+        (each tree lies in one world, checked when the trees were packed).
+        """
+        sizes = self._tree_sizes
+        if int(world_count) == 1 or not sizes:
+            trees = np.zeros(len(sizes), dtype=np.int32)
+        else:
+            first = np.r_[0, np.cumsum([size[0] for size in sizes])][:-1]
+            trees = self.values["body_world"][first].astype(np.int32)
+        return {
+            "tree": trees,
+            "link": np.repeat(trees, [size[0] for size in sizes]),
+            "tree_joint": np.repeat(trees, [size[1] for size in sizes]),
+            "tree_dof": np.repeat(trees, [size[2] for size in sizes]),
+        }
+
     def bind_worlds(self, partition=None):
         """Take the world of every tree, link and tree DOF from the state's partition.
 

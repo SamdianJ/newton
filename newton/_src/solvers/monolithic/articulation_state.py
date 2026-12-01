@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType, Model
-from . import state_checks
+from . import state_checks, world_admission
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 from .world_fields import STANDARD, WorldPartition
@@ -189,8 +189,9 @@ class ArticulationState:
     namespace = "_monolithic_articulation"
     version = 1
 
-    def __init__(self, kinematics):
+    def __init__(self, kinematics, world_count=1):
         self.kinematics = kinematics
+        world_count = int(world_count)
         self.dtype, self.vector = kinematics.dtype, kinematics.vector
         self.model, self.device = kinematics.model, kinematics.device
         j, b = kinematics.joints, kinematics.bodies
@@ -210,9 +211,9 @@ class ArticulationState:
             "link_vsym": ((b, 6), self.dtype),
             "bound_q": ((self.model.joint_coord_count,), self.dtype),
             "bound_qd": ((self.model.joint_dof_count,), self.dtype),
-            "last_dt": ((1,), self.dtype),
+            "last_dt": ((world_count,), self.dtype),
             "schema_version": ((1,), wp.int32),
-            "valid": ((1,), wp.int32),
+            "valid": ((world_count,), wp.int32),
             "config_digest": ((32,), wp.uint8),
         }
         # Element class of every schema field (see ``world_fields``); it gives the world of each element.
@@ -230,20 +231,27 @@ class ArticulationState:
             "valid": "world",
             "config_digest": "batch",
         }
-        # The world of every element, by class. One world until batches are admitted: every element
-        # is in world 0. A subclass declares the classes of its own fields.
-        self.worlds = WorldPartition(1, device=self.device)
+        # The world of every element, by class. With one world every element is in world 0; with several
+        # the Model lists the elements of each class world by world. A subclass declares the classes of
+        # its own fields.
+        self.worlds = WorldPartition(world_count, device=self.device)
+        several = world_count > 1
         for element_class, size in (
             ("particle", self.model.particle_count),
             ("body", self.model.body_count),
             ("joint_coord", self.model.joint_coord_count),
             ("joint_dof", self.model.joint_dof_count),
+        ):
+            worlds = world_admission.element_worlds(self.model, element_class) if several else None
+            self.worlds.declare(element_class, size, worlds)
+        trees = kinematics.element_worlds(world_count)
+        for element_class, size in (
             ("tree_joint", j),
             ("tree_dof", kinematics.count),
             ("link", b),
             ("tree", kinematics.tree_count),
         ):
-            self.worlds.declare(element_class, size)
+            self.worlds.declare(element_class, size, trees[element_class] if several else None)
         self._bind_worlds()
 
     def _bind_worlds(self):
@@ -334,7 +342,7 @@ class ArticulationState:
         self.validate(scratch)
         state.assign(scratch)
 
-    def validate(self, state, *, bound=True, extra=()):
+    def validate(self, state, *, bound=True, extra=(), by_world=False):
         """Reject incomplete, incompatible, nonfinite or externally edited states.
 
         The structure of the state is checked on the host. Its values are checked
@@ -344,12 +352,18 @@ class ArticulationState:
         ``extra`` holds ``(int32 array, handler)`` pairs: the arrays are read
         with the flags and, once every check has passed, each handler receives
         its array's values.
+
+        With ``by_world`` the failed value checks are not raised: the message of
+        each world's first failed check is returned, ``None`` for a world whose
+        values pass. What describes the whole batch is still raised.
         """
         packet = self._flag_packet
         packet.begin()
         report = self.stage(state, packet, bound=bound)
         group = packet.stage([array for array, _ in extra])
         values = packet.read()
+        if by_world:
+            return report(values, by_world=True)
         history = report(values)
         for (_, handler), value in zip(extra, values[group], strict=True):
             handler(value)
@@ -365,13 +379,42 @@ class ArticulationState:
         history, checks = self._check(state, bound=bound)
         group = packet.stage([flags for flags, _ in checks])
 
-        def report(values):
+        def report(values, by_world=False):
+            if by_world:
+                failures = self._report_worlds(checks, values[group])
+                self._check_host(state, history, bound=bound)
+                return failures
             for (_, raise_failure), value in zip(checks, values[group], strict=True):
                 raise_failure(value)
             self._check_host(state, history, bound=bound)
             return history
 
         return report
+
+    def _report_worlds(self, checks, values):
+        """Return the message of each world's first failed check, in the order of the checks, or ``None``.
+
+        Every flag array holds one row per world, and a report reads the rows it
+        is given. A report marked ``batch`` describes the whole batch (the actor
+        layout) and is raised.
+        """
+        for (_, raise_failure), value in zip(checks, values, strict=True):
+            if getattr(raise_failure, "batch", False):
+                raise_failure(value)
+        failures = []
+        for world in range(self.worlds.count):
+            try:
+                for (_, raise_failure), value in zip(checks, values, strict=True):
+                    if not getattr(raise_failure, "batch", False):
+                        raise_failure(value[world : world + 1])
+            except ValueError as error:
+                structural = {text for _, each in checks for text in getattr(each, "batch_messages", ())}
+                if str(error) in structural:
+                    raise
+                failures.append(str(error))
+            else:
+                failures.append(None)
+        return failures
 
     def _check_host(self, state, history, *, bound):
         """Checks made on the host after every device check has passed."""
@@ -495,6 +538,12 @@ class ArticulationState:
             ):
                 if result[size + index]:
                     raise ValueError(message)
+
+        # A state of another schema or configuration is no single world's failure.
+        report.batch_messages = (
+            "Invalid articulation state version/validity",
+            "Incompatible articulation state configuration",
+        )
 
         # The kinematics are evaluated and their inertia checked before the flags above are read: a
         # state that fails them is still reported by its first failed check.

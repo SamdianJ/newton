@@ -1,0 +1,933 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check that a solver of several worlds steps every world as a solver of that world alone does."""
+
+import gc
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import newton
+from newton._src.solvers.monolithic import floating, inspection
+from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
+from newton._src.solvers.monolithic.step_control import PHASES
+from newton.tests import test_monolithic_tet_multibody as tet
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference import multi_world_scenes as mws
+
+PRECISIONS = ("fp64", "fp32")
+
+
+def world_slices(solver, state):
+    """The bytes of every state array, world by world: ``{name: [bytes of world 0, ...]}``.
+
+    Arrays that describe the whole batch (schema, layout identity) are left out.
+    """
+    states = solver._states
+    slices = {}
+    for name, array, _, element_class in states.copy_fields(state, state):
+        if element_class in (None, "batch") or not array.size:
+            continue
+        values = array.numpy()
+        world = states.worlds.world(element_class).numpy()
+        slices[name] = [values[world == index].tobytes() for index in range(states.worlds.count)]
+    return slices
+
+
+def run(
+    device,
+    kind,
+    worlds,
+    precision,
+    steps,
+    *,
+    graph=False,
+    spoil=None,
+    in_place=True,
+    edit=None,
+    disturb=None,
+    disturb_out=None,
+    prepare=None,
+    schedule=None,
+    **options,
+):
+    """Step the listed worlds together; return the solver, the final state and a record of every step.
+
+    ``spoil(step, control)`` may change the control of a step after it is
+    set. The state is stepped in place, or, without ``in_place``, into a
+    second state that takes its turn as the input of the next step. A step's
+    record holds the slices of the output state before and after it, the
+    step's Stats and, for several worlds, what became of each world.
+    ``edit(model)`` may change the Model before the solver is built,
+    ``prepare(solver)`` the solver before its first step,
+    ``disturb(step, state)`` the incoming state of a step and
+    ``disturb_out(step, out)`` the output state of a step that is not in
+    place. ``schedule(step)`` names the step whose control a step applies.
+    """
+    # A solver holds its contact storage (gigabytes for a few worlds of the scenes with shape contact) in
+    # reference cycles: collect the solvers of earlier runs before the next one allocates.
+    gc.collect()
+    model = mws.build_model(kind, worlds, device=device)
+    if edit is not None:
+        edit(model)
+    solver = mws.make_solver(model, kind, precision=precision, use_cuda_graph=graph, **options)
+    state, out = solver.create_state(dt=mws.DT), solver.create_state(dt=mws.DT)
+    control = solver.create_control()
+    if prepare is not None:
+        prepare(solver)
+    records = []
+    for step in range(steps):
+        mws.set_control(control, kind, worlds, step if schedule is None else schedule(step))
+        if spoil is not None:
+            spoil(step, control)
+        if in_place:
+            out = state
+        if disturb is not None:
+            disturb(step, state)
+        if disturb_out is not None and not in_place:
+            disturb_out(step, out)
+        before = world_slices(solver, out)
+        solver.step(state, out, control, None, mws.DT)
+        state, out = out, state
+        stats = solver.last_stats
+        records.append(
+            {
+                "before": before,
+                "after": world_slices(solver, state),
+                "stats": stats,
+                "worlds": stats.variational.get("worlds"),
+                # The device record of the step, one entry per world.
+                "entries": solver.read_world_results().copy(),
+            }
+        )
+    return solver, state, records
+
+
+def modes(device):
+    """Direct execution everywhere; the captured graphs as well on CUDA."""
+    return (False, True) if device.is_cuda else (False,)
+
+
+def assert_as_alone(test, batch, alone, world, label):
+    """Every step of world ``world`` of the batch is the step of that world alone, bit for bit."""
+    for step, (mine, single) in enumerate(zip(batch, alone, strict=True)):
+        stats = single["stats"]
+        outcome = mine["worlds"][world]
+        if (outcome["status"], outcome["published"]) != (stats.status.value, not stats.rolled_back):
+            test.fail(f"{label}: step {step}: {outcome} in the batch, {stats.status.value} alone")
+        for name, values in mine["after"].items():
+            if values[world] != single["after"][name][0]:
+                test.fail(f"{label}: step {step}: {name} differs from the world alone")
+        # The world's entry of the record: its conclusion and its own counters, as alone.
+        entry, expected = mine["entries"][world], single["entries"][0]
+        for name in entry.dtype.names:
+            if entry[name].tobytes() != expected[name].tobytes():
+                test.fail(f"{label}: step {step}: record field {name} is {entry[name]}, alone {expected[name]}")
+
+
+def test_worlds_step_as_alone(test, device):
+    """Each world of a batch is, at every step, what a solver of that world alone publishes.
+
+    The worlds have their own parameters, initial states and controls, stand
+    at different places of the batch and need different numbers of Newton
+    iterations; none of that reaches another world.
+    """
+    # Steps of each scene: enough for its worlds to need different numbers of iterations. The scene with a
+    # tet and contact separates them once contact sets in (worlds 0, 1 and 2 at step 22 in FP64 and at step
+    # 24 in FP32, on CPU); the floating scene at once. The hull and the ball of the convex scene fall freely
+    # until they touch, and the worlds, which differ in mass alone, are then the same problem in FP32: their
+    # states part at step 9.
+    steps = {"basic": 26, "floating": 8, "capsule": 8, "convex": 14}
+    kinds = ("basic", "floating", "capsule") + (("convex",) if device.is_cuda else ())
+    for kind in kinds:
+        # Five worlds of the scene whose solver is small in memory.
+        batches = ((0, 1), (2, 0, 1), *(((4, 1, 3, 0, 2),) if kind == "basic" else ()))
+        for precision in PRECISIONS:
+            for graph in modes(device):
+                count = steps[kind]
+                alone = {
+                    world: run(device, kind, [world], precision, count, graph=graph)[2]
+                    for world in sorted({world for batch in batches for world in batch})
+                }
+                for worlds in batches:
+                    _, _, records = run(device, kind, list(worlds), precision, count, graph=graph)
+                    label = f"{kind} {precision} graph={graph} worlds={worlds}"
+                    if kind == "floating" and precision == PRECISIONS[0] and not graph:
+                        # Stepping into a second state gives the same states as stepping in place.
+                        two = run(device, kind, list(worlds), precision, count, in_place=False)[2]
+                        with test.subTest(kind=kind, precision=precision, worlds=worlds, check="two states"):
+                            test.assertTrue(all(a["after"] == b["after"] for a, b in zip(two, records, strict=True)))
+                    with test.subTest(kind=kind, precision=precision, graph=graph, worlds=worlds):
+                        for place, world in enumerate(worlds):
+                            assert_as_alone(test, records, alone[world], place, f"{label} world {world}")
+                        # The batch converges when every world does; its counters are the worlds' sums.
+                        for step, record in enumerate(records):
+                            singles = [alone[world][step]["stats"] for world in worlds]
+                            stats = record["stats"]
+                            test.assertEqual(stats.converged, all(each.converged for each in singles), (label, step))
+                            for name in ("nonlinear_iterations", "line_search_iterations", "linear_iterations"):
+                                total = sum(getattr(each, name) for each in singles)
+                                test.assertEqual(getattr(stats, name), total, (label, step, name))
+                            counts = stats.variational["world_status_counts"]
+                            test.assertEqual(sum(counts.values()), len(worlds))
+                # The fixture: no two worlds are the same problem.
+                finals = [alone[world][-1]["after"] for world in sorted(alone)]
+                test.assertTrue(all(a != b for k, a in enumerate(finals) for b in finals[:k]), (kind, precision))
+                if kind in ("basic", "floating"):
+                    # The fixture separates the worlds: at some step they need different numbers of iterations.
+                    counts = {
+                        tuple(alone[world][step]["stats"].nonlinear_iterations for world in batches[1])
+                        for step in range(count)
+                    }
+                    test.assertTrue(any(len(set(each)) > 1 for each in counts), (kind, precision, counts))
+
+
+def test_refused_world_is_rolled_back(test, device):
+    """A control that is not finite fails the step of its world alone; one world alone raises."""
+    kind, worlds, bad_step = "floating", (0, 1, 2), 2
+    for precision, in_place in ((PRECISIONS[0], True), (PRECISIONS[1], True), (PRECISIONS[0], False)):
+        alone = {world: run(device, kind, [world], precision, bad_step + 1)[2] for world in worlds}
+        for place in range(len(worlds)):
+
+            def spoil(step, control, place=place):
+                if step == bad_step:
+                    values = control.joint_f.numpy().copy()
+                    values[place * (len(values) // len(worlds))] = np.nan
+                    control.joint_f.assign(values)
+
+            solver, _, records = run(
+                device, kind, list(worlds), precision, bad_step + 2, spoil=spoil, in_place=in_place
+            )
+            record = records[bad_step]
+            stats = record["stats"]
+            with test.subTest(precision=precision, place=place, in_place=in_place):
+                # The batch reports its worst world; the world itself says what failed and where.
+                test.assertEqual(
+                    (stats.status, stats.converged, stats.rolled_back), (solver.Status.NONFINITE, False, True)
+                )
+                test.assertEqual(stats.failure_reason, "Invalid articulation control: joint_f")
+                outcome = record["worlds"][place]
+                test.assertEqual(
+                    outcome,
+                    {
+                        "status": "nonfinite",
+                        "failure": "Invalid articulation control: joint_f",
+                        "phase": "input",
+                        "published": False,
+                    },
+                )
+                for name, values in record["after"].items():
+                    # The refused world keeps what the output state held before the step (stepped in place,
+                    # the state the step started from); the others step as alone.
+                    test.assertTrue(values[place] == record["before"][name][place], name)
+                    for other, world in enumerate(worlds):
+                        if other != place:
+                            test.assertTrue(values[other] == alone[world][bad_step]["after"][name][0], (name, other))
+                for other in range(len(worlds)):
+                    if other != place:
+                        test.assertEqual(
+                            (record["worlds"][other]["status"], record["worlds"][other]["published"]),
+                            ("success", True),
+                        )
+                # The device record of the refused step: the world's entry says so, the others' are as alone.
+                entries = record["entries"]
+                test.assertEqual(
+                    (int(entries["status"][place]), int(entries["phase"][place]), int(entries["published"][place])),
+                    (list(solver.Status).index(solver.Status.NONFINITE), PHASES.index("input"), 0),
+                )
+                for other, world in enumerate(worlds):
+                    if other != place:
+                        expected = alone[world][bad_step]["entries"][0]
+                        for name in entries.dtype.names:
+                            test.assertEqual(entries[name][other].tobytes(), expected[name].tobytes(), (name, other))
+                # The step after, with a clean control, publishes every world again.
+                test.assertTrue(all(world["published"] for world in records[bad_step + 1]["worlds"]))
+        # The device record of the step: one entry per world.
+        entries = solver._control.read()
+        with test.subTest(precision=precision, in_place=in_place, check="record"):
+            test.assertEqual(entries["published"].tolist(), [1] * len(worlds))
+            test.assertEqual(entries["phase"].tolist(), [PHASES.index("none")] * len(worlds))
+
+        def spoil_single(step, control):
+            values = control.joint_f.numpy().copy()
+            values[0] = np.nan
+            control.joint_f.assign(values)
+
+        with test.subTest(precision=precision, in_place=in_place, check="one world raises"):
+            with test.assertRaisesRegex(ValueError, "Invalid articulation control: joint_f"):
+                run(device, kind, [0], precision, 1, spoil=spoil_single)
+
+
+def _spoiled(field, place, count, when):
+    """Return the state disturbance that puts a NaN into ``field`` of the world at ``place`` at step ``when``."""
+
+    def disturb(step, state):
+        if step == when:
+            array = getattr(state, field)
+            values = array.numpy().copy()
+            values[place * (len(values) // count)] = np.nan
+            array.assign(values)
+
+    return disturb
+
+
+def test_refused_state_is_rolled_back(test, device):
+    """A world whose incoming state is not finite is refused alone, also where the worlds share the contact query.
+
+    The first step of a solver included: its own states and the contact
+    query are then built with the refused world in them.
+    """
+    worlds = (0, 1, 2)
+    count = len(worlds)
+    # (scene, field, message, step of the disturbance)
+    cases = (
+        ("floating", "joint_q", "Nonfinite articulation state: joint_q", 1),
+        ("basic", "particle_q", "Nonfinite articulation state: particle_q", 1),
+        ("basic", "joint_q", "Nonfinite articulation state: joint_q", 1),
+        ("basic", "particle_q", "Nonfinite articulation state: particle_q", 0),
+        ("floating", "joint_q", "Nonfinite articulation state: joint_q", 0),
+    )
+    for kind, field, message, bad_step in cases:
+        for precision in PRECISIONS:
+            alone = {world: run(device, kind, [world], precision, bad_step + 2)[2] for world in worlds}
+            for place in range(count):
+                disturb = _spoiled(field, place, count, bad_step)
+                solver, _, records = run(device, kind, list(worlds), precision, bad_step + 2, disturb=disturb)
+                with test.subTest(kind=kind, field=field, precision=precision, place=place, bad_step=bad_step):
+                    if kind == "basic":
+                        # The fixture: one candidate query serves every world.
+                        test.assertTrue(solver._contact_spatial)
+                    # The state stays as it is until the caller resets the world: it is refused again.
+                    for step in (bad_step, bad_step + 1):
+                        test.assertIsNotNone(records[step]["worlds"])
+                        outcome = records[step]["worlds"][place]
+                        test.assertEqual(
+                            outcome, {"status": "nonfinite", "failure": message, "phase": "input", "published": False}
+                        )
+                        for name, values in records[step]["after"].items():
+                            test.assertTrue(values[place] == records[step]["before"][name][place], name)
+                    # The others step as alone, in the refused step and after it.
+                    for other, world in enumerate(worlds):
+                        if other != place:
+                            label = f"{kind} {field} {precision} place {place}, world {world}"
+                            assert_as_alone(test, records, alone[world], other, label)
+
+            with test.subTest(kind=kind, field=field, precision=precision, check="one world raises"):
+                with test.assertRaisesRegex(ValueError, message):
+                    run(device, kind, [0], precision, 1, disturb=_spoiled(field, 0, 1, 0))
+
+
+def test_refused_output_state(test, device):
+    """A world that is not finite in the output state of a step is refused alone; one world alone raises."""
+    kind, worlds, bad_step, field = "floating", (0, 1, 2), 1, "joint_q"
+    count = len(worlds)
+    message = "Nonfinite articulation state: joint_q"
+    for precision in PRECISIONS:
+        alone = {world: run(device, kind, [world], precision, bad_step + 1)[2] for world in worlds}
+        for place in range(count):
+            spoil = _spoiled(field, place, count, bad_step)
+            _, _, records = run(device, kind, list(worlds), precision, bad_step + 1, in_place=False, disturb_out=spoil)
+            record = records[bad_step]
+            with test.subTest(precision=precision, place=place):
+                test.assertEqual(
+                    record["worlds"][place],
+                    {"status": "nonfinite", "failure": message, "phase": "input", "published": False},
+                )
+                for name, values in record["after"].items():
+                    # Nothing of the refused world is written to the output state.
+                    test.assertTrue(values[place] == record["before"][name][place], name)
+                    for other, world in enumerate(worlds):
+                        if other != place:
+                            test.assertTrue(values[other] == alone[world][bad_step]["after"][name][0], (name, other))
+        with test.subTest(precision=precision, check="one world raises"):
+            with test.assertRaisesRegex(ValueError, message):
+                run(device, kind, [0], precision, 1, in_place=False, disturb_out=_spoiled(field, 0, 1, 0))
+
+
+def test_repaired_world_goes_on(test, device):
+    """A refused world whose state the caller repairs goes on as if the refused step had not been.
+
+    Nothing of the step in which it was parked stays behind: from the repair
+    on it publishes what it publishes alone under the controls it then gets.
+    """
+    kind, worlds, steps, bad_step, field = "basic", (0, 1, 2), 5, 1, "joint_q"
+    count = len(worlds)
+    for precision in PRECISIONS:
+        whole = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        for place in range(count):
+            kept = {}
+
+            def disturb(step, state, place=place, kept=kept):
+                array = getattr(state, field)
+                if step == bad_step:
+                    kept["values"] = array.numpy().copy()
+                    values = kept["values"].copy()
+                    values[place * (len(values) // count)] = np.nan
+                    array.assign(values)
+                elif step == bad_step + 1:
+                    # The repair: the world's coordinates as they were, the other worlds as they are now.
+                    values = array.numpy().copy()
+                    size = len(values) // count
+                    values[place * size : (place + 1) * size] = kept["values"][place * size : (place + 1) * size]
+                    array.assign(values)
+
+            _, _, records = run(device, kind, list(worlds), precision, steps, disturb=disturb)
+            # Alone, the world never sees the control of the refused step.
+            skipped = run(
+                device,
+                kind,
+                [worlds[place]],
+                precision,
+                steps - 1,
+                schedule=lambda step: step if step < bad_step else step + 1,
+            )[2]
+            with test.subTest(precision=precision, place=place):
+                test.assertFalse(records[bad_step]["worlds"][place]["published"])
+                for step in range(bad_step + 1, steps):
+                    outcome = records[step]["worlds"][place]
+                    test.assertEqual((outcome["status"], outcome["published"]), ("success", True), step)
+                    for name, values in records[step]["after"].items():
+                        if "force_generation" in name:
+                            # The generation counts the steps of the batch, of which the world missed one.
+                            continue
+                        test.assertTrue(values[place] == skipped[step - 1]["after"][name][0], (step, name))
+                for other, world in enumerate(worlds):
+                    if other != place:
+                        assert_as_alone(test, records, whole[world], other, f"{precision} place {place}, world {world}")
+
+
+def test_root_controls_are_reported_by_world(test, device):
+    """The report of the floating roots' controls names the roots of the world it is asked for, and no other."""
+    if device.is_cuda:
+        test.skipTest("Host report; covered on CPU")
+    worlds = (0, 1, 2)
+    solver, _, _ = run(device, "floating", list(worlds), "fp64", 0)
+    roots = solver._floating
+    root_world = roots.world.numpy()
+    test.assertEqual(sorted(root_world.tolist()), list(range(len(worlds))))
+    bad = int(np.flatnonzero(root_world == 1)[0])
+    status = np.zeros(roots.count, dtype=np.int32)
+    status[bad] = floating._NONUNIT_TARGET
+    roots.status.assign(status)
+    flags = np.zeros((len(worlds), 2), dtype=np.int32)
+    flags[1, 0] = 1
+    for world in range(len(worlds)):
+        if world == 1:
+            with test.assertRaisesRegex(ValueError, "Floating root joint .* target quaternion must be unit"):
+                roots.report_controls(flags[world : world + 1], world)
+        else:
+            roots.report_controls(flags[world : world + 1], world)
+    # A world flagged without a root of its own to name is a disagreement of the flags and the statuses.
+    flags[0, 0] = 1
+    with test.assertRaisesRegex(RuntimeError, "disagree"):
+        roots.report_controls(flags[0:1], 0)
+
+
+def test_publish_policies_by_world(test, device):
+    """Each publish policy decides world by world: a world that stops is published or rolled back alone."""
+    kind, worlds, steps = "floating", (0, 1), 6
+    for precision in PRECISIONS:
+        for policy in ("strict", "last_accepted", "current_iterate"):
+            options = {"publish_policy": policy, "newton_max_iterations": 1}
+            alone = {world: run(device, kind, [world], precision, steps, **options)[2] for world in worlds}
+            solver, _, records = run(device, kind, list(worlds), precision, steps, **options)
+            success, stopped = solver.Status.SUCCESS, solver.Status.NONLINEAR_MAX_ITERATIONS
+            with test.subTest(precision=precision, policy=policy):
+                for place, world in enumerate(worlds):
+                    assert_as_alone(test, records, alone[world], place, f"{precision} {policy} world {world}")
+                # The fixture separates the worlds: at some step one converges and the other stops at the limit.
+                statuses = [[alone[world][step]["stats"].status for world in worlds] for step in range(steps)]
+                separating = [step for step, pair in enumerate(statuses) if len(set(pair)) > 1]
+                test.assertTrue(separating, statuses)
+                step = separating[0]
+                test.assertEqual(set(statuses[step]), {success, stopped})
+                late = statuses[step].index(stopped)
+                stats = records[step]["stats"]
+                test.assertEqual(stats.status, stopped)
+                test.assertFalse(stats.converged)
+                # Rolled back says whether any world was; strict rolls the stopped world back.
+                test.assertEqual(stats.rolled_back, policy == "strict")
+                test.assertEqual(records[step]["worlds"][late]["published"], policy != "strict")
+                test.assertTrue(records[step]["worlds"][1 - late]["published"])
+
+
+def _invert(place, count):
+    """Return the Model edit that pushes the first node of a world's first tet through the opposite face."""
+
+    def edit(model):
+        tets = model.tet_indices.numpy().reshape(-1, 4)
+        tet = tets[place * (len(tets) // count)]
+        points = model.particle_q.numpy().copy()
+        centre = points[tet[1:]].mean(axis=0)
+        points[tet[0]] = centre + 1.5 * (centre - points[tet[0]])
+        model.particle_q.assign(points)
+
+    return edit
+
+
+def test_tet_inversion_fails_its_world(test, device):
+    """A world that starts with an inverted tet fails with TET_INVERSION at every step; the others step as alone."""
+    kind, worlds, steps = "basic", (0, 1, 2), 3
+    for precision in PRECISIONS:
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        count = len(worlds)
+        for place in range(count):
+            solver, _, records = run(device, kind, list(worlds), precision, steps, edit=_invert(place, count))
+            single = run(device, kind, [worlds[place]], precision, 1, edit=_invert(0, 1))
+            with test.subTest(precision=precision, place=place):
+                # The world alone fails the same way.
+                stats = single[2][0]["stats"]
+                test.assertEqual((stats.status, stats.rolled_back), (solver.Status.TET_INVERSION, True))
+                for step, record in enumerate(records):
+                    outcome = record["worlds"][place]
+                    test.assertEqual(
+                        (outcome["status"], outcome["phase"], outcome["published"]),
+                        ("tet_inversion", "evaluate", False),
+                    )
+                    test.assertEqual(record["stats"].status, solver.Status.TET_INVERSION)
+                    for name, values in record["after"].items():
+                        test.assertTrue(values[place] == record["before"][name][place], name)
+                        for other, world in enumerate(worlds):
+                            if other != place:
+                                test.assertTrue(values[other] == alone[world][step]["after"][name][0], (name, other))
+                # The failed world's entry of the record is the entry of that world alone; the other worlds
+                # keep their own det F, and the batch reports the smallest of those that evaluated.
+                entries, expected = records[0]["entries"], single[2][0]["entries"][0]
+                for name in entries.dtype.names:
+                    test.assertEqual(entries[name][place].tobytes(), expected[name].tobytes(), name)
+                others = [entries["min_det_f"][other] for other in range(len(worlds)) if other != place]
+                test.assertTrue(all(value > 0.5 for value in others), others)
+                test.assertEqual(records[0]["stats"].min_det_f, min(others))
+
+
+def _two_tets(device, worlds, precision, steps, *, invert=None):
+    """Step worlds that hold two soft grids each; return the solver and, per step, Stats and particle bytes by world.
+
+    The grids of world index ``w`` stand at heights that follow ``w``, so the
+    worlds are different problems. ``invert`` names the place of a world
+    whose second grid starts with a tet pushed through itself.
+    """
+    gc.collect()
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    for world in worlds:
+        builder.begin_world()
+        tet.add_grid(builder, 0.0, z=0.002 * world)
+        tet.add_grid(builder, 0.1, z=0.001 * world)
+        builder.end_world()
+    cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=True)
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg, label="ground")
+    model = builder.finalize(device=device)
+    count = len(worlds)
+    if invert is not None:
+        tets = model.tet_indices.numpy().reshape(-1, 4)
+        size = len(tets) // count
+        # The first element of the world's second grid.
+        element = tets[invert * size + size // 2]
+        points = model.particle_q.numpy().copy()
+        centre = points[element[1:]].mean(axis=0)
+        points[element[0]] = centre + 1.5 * (centre - points[element[0]])
+        model.particle_q.assign(points)
+    solver = tet.make_solver(model, precision, contact_stiffness=1.0e7)
+    state, control = solver.create_state(dt=tet.DT), solver.create_control()
+    records = []
+    for _ in range(steps):
+        solver.step(state, state, control, None, tet.DT)
+        arrays = [state.particle_q.numpy().reshape(count, -1), state.particle_qd.numpy().reshape(count, -1)]
+        records.append(
+            (solver.last_stats, [tuple(array[world].tobytes() for array in arrays) for world in range(count)])
+        )
+    return solver, records
+
+
+def test_two_tets_in_every_world(test, device):
+    """Worlds of two tets each step as alone, and an inverted tet is named within its own world."""
+    worlds, steps = (0, 1, 2), 12
+    for precision in PRECISIONS:
+        alone = {world: _two_tets(device, [world], precision, steps)[1] for world in worlds}
+        solver, records = _two_tets(device, list(worlds), precision, steps)
+        with test.subTest(precision=precision):
+            test.assertEqual((solver._actors.tet_count, solver._actors.world_count), (2, len(worlds)))
+            # The fixture: the worlds need different numbers of iterations.
+            last = [alone[world][-1][0].nonlinear_iterations for world in worlds]
+            test.assertGreater(len(set(last)), 1, last)
+            for step, (stats, slices) in enumerate(records):
+                test.assertTrue(stats.converged, step)
+                for place, world in enumerate(worlds):
+                    test.assertTrue(slices[place] == alone[world][step][1][0], (step, world))
+        for place in range(len(worlds)):
+            _, single = _two_tets(device, [worlds[place]], precision, 1, invert=0)
+            solver, records = _two_tets(device, list(worlds), precision, 1, invert=place)
+            with test.subTest(precision=precision, place=place, check="inversion"):
+                expected = single[0][0]
+                test.assertEqual(expected.status, solver.Status.TET_INVERSION)
+                test.assertIn("det F below the guard", expected.failure_reason)
+                test.assertIn("tet 1 (min det F", expected.failure_reason)
+                # The world's message names its own tets, as alone.
+                outcome = records[0][0].variational["worlds"][place]
+                test.assertEqual((outcome["status"], outcome["failure"]), ("tet_inversion", expected.failure_reason))
+                for other, world in enumerate(worlds):
+                    if other != place:
+                        test.assertTrue(records[0][1][other] == alone[world][0][1][0], world)
+
+
+def _lift(places, count):
+    """Return the Model edit that raises the soft block of the worlds at ``places`` clear of the ground."""
+
+    def edit(model):
+        points = model.particle_q.numpy().copy()
+        size = len(points) // count
+        for place in places:
+            points[place * size : (place + 1) * size, 2] += 0.05
+        model.particle_q.assign(points)
+
+    return edit
+
+
+def test_contact_overflow_fails_its_world(test, device):
+    """A world whose contacts exceed its share of the capacity fails alone with CONTACT_OVERFLOW.
+
+    The capacity given to the solver is that of one world, whatever the number
+    of worlds: the worlds without contact step as they do alone, and a
+    capacity that suffices gives the states of the full one.
+    """
+    kind, worlds, steps, small = "basic", (0, 1, 2), 3, {"contact_factor_capacity": 64}
+    count = len(worlds)
+    for precision in PRECISIONS:
+        lifted = {
+            world: run(device, kind, [world], precision, steps, edit=_lift([0], 1), **small)[2] for world in worlds
+        }
+        resting = run(device, kind, [worlds[0]], precision, 1, **small)
+        with test.subTest(precision=precision, check="alone"):
+            # The fixture: a world resting on the ground does not fit the small capacity; a lifted one does.
+            stats = resting[2][0]["stats"]
+            test.assertEqual((stats.status, stats.rolled_back), (resting[0].Status.CONTACT_OVERFLOW, True))
+            test.assertEqual(stats.failure_reason, "Incomplete contact evaluation")
+            test.assertTrue(all(record["stats"].converged for records in lifted.values() for record in records))
+        for place in range(count):
+            others = [other for other in range(count) if other != place]
+            solver, _, records = run(device, kind, list(worlds), precision, steps, edit=_lift(others, count), **small)
+            with test.subTest(precision=precision, place=place):
+                for record in records:
+                    test.assertEqual(
+                        record["worlds"][place],
+                        {
+                            "status": "contact_overflow",
+                            "failure": "Incomplete contact evaluation",
+                            "phase": "evaluate",
+                            "published": False,
+                        },
+                    )
+                    test.assertEqual(record["stats"].status, solver.Status.CONTACT_OVERFLOW)
+                    for name, values in record["after"].items():
+                        test.assertTrue(values[place] == record["before"][name][place], name)
+                for other in others:
+                    label = f"{precision} overflow at {place}, world {other}"
+                    assert_as_alone(test, records, lifted[worlds[other]], other, label)
+            # The same world with a tet inverted from the start: as alone, the overflow is what it reports.
+
+            def both(model, place=place, others=others):
+                _lift(others, count)(model)
+                _invert(place, count)(model)
+
+            alone_both = run(device, kind, [worlds[place]], precision, 1, edit=_invert(0, 1), **small)[2][0]["stats"]
+            _, _, records = run(device, kind, list(worlds), precision, 1, edit=both, **small)
+            with test.subTest(precision=precision, place=place, check="inverted and over its share"):
+                test.assertEqual(alone_both.status.value, "contact_overflow")
+                outcome = records[0]["worlds"][place]
+                test.assertEqual(
+                    (outcome["status"], outcome["failure"]), ("contact_overflow", alone_both.failure_reason)
+                )
+        # A capacity that every world fits gives, bit for bit, the states of the full capacity. It is the
+        # capacity of one world: what suffices for one alone suffices for each of three.
+        single = run(device, kind, [worlds[0]], precision, 1, contact_factor_capacity=4096)[2][0]["stats"]
+        test.assertTrue(single.converged)
+        full = run(device, kind, list(worlds), precision, steps)[2]
+        enough = run(device, kind, list(worlds), precision, steps, contact_factor_capacity=4096)[2]
+        with test.subTest(precision=precision, check="capacity that suffices"):
+            test.assertTrue(all(record["stats"].converged for record in enough))
+            test.assertTrue(all(a["after"] == b["after"] for a, b in zip(full, enough, strict=True)))
+
+
+def test_dropped_candidates_fail_their_world(test, device):
+    """A world whose candidate query dropped candidates fails alone with CONTACT_OVERFLOW.
+
+    The ground of the scenes is a plane, which every face of every world is a
+    candidate for whatever the state, so no state makes one world of replicas
+    exceed its share of the candidates and not the others. The count the query
+    keeps for a world is therefore set by hand after every refresh, as the
+    query sets it for a world over its share.
+    """
+    kind, worlds, steps = "basic", (0, 1, 2), 2
+    count = len(worlds)
+    for precision in PRECISIONS:
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        for place in range(count):
+
+            def prepare(solver, place=place):
+                contact = solver._contact
+                original = contact.refresh
+
+                def refresh(*args, **kwargs):
+                    original(*args, **kwargs)
+                    dropped = contact._spatial.query.world_dropped
+                    values = dropped.numpy().copy()
+                    values[place] = 3
+                    dropped.assign(values)
+
+                contact.refresh = refresh
+
+            solver, _, records = run(device, kind, list(worlds), precision, steps, prepare=prepare)
+            with test.subTest(precision=precision, place=place):
+                for record in records:
+                    test.assertEqual(
+                        record["worlds"][place],
+                        {
+                            "status": "contact_overflow",
+                            "failure": "Incomplete contact evaluation",
+                            "phase": "evaluate",
+                            "published": False,
+                        },
+                    )
+                    test.assertEqual(record["stats"].status, solver.Status.CONTACT_OVERFLOW)
+                    for name, values in record["after"].items():
+                        test.assertTrue(values[place] == record["before"][name][place], name)
+                for other in range(count):
+                    if other != place:
+                        label = f"{precision} dropped candidates, world {other}"
+                        assert_as_alone(test, records, alone[worlds[other]], other, label)
+
+
+def test_solves_leave_concluded_worlds_out(test, device):
+    """A world takes part in the linear solves of its own Newton iterations and in no other."""
+    kind, worlds, precision = "floating", (0, 1), "fp64"
+    alone = [run(device, kind, [world], precision, 1)[2][0]["stats"] for world in worlds]
+    # The fixture: the worlds need different numbers of iterations, each with one solve and no retry.
+    test.assertEqual(len({stats.nonlinear_iterations for stats in alone}), len(worlds))
+    test.assertTrue(all(stats.regularization_retries == 0 for stats in alone))
+    model = mws.build_model(kind, list(worlds), device=device)
+    solver = mws.make_solver(model, kind, precision=precision)
+    state, control = solver.create_state(dt=mws.DT), solver.create_control()
+    mws.set_control(control, kind, list(worlds), 0)
+    masks, original = [], solver._problem.set_participation
+
+    def recorded(selected):
+        if selected is not None:
+            masks.append(tuple(bool(each) for each in selected))
+        return original(selected)
+
+    with patch.object(solver._problem, "set_participation", recorded):
+        solver.step(state, state, control, None, mws.DT)
+    for place, stats in enumerate(alone):
+        test.assertEqual(sum(mask[place] for mask in masks), stats.nonlinear_iterations, (place, masks))
+    # Once out, a world does not come back.
+    for place in range(len(worlds)):
+        taking = [mask[place] for mask in masks]
+        test.assertEqual(taking, sorted(taking, reverse=True), (place, masks))
+
+
+def _failing(places, entry, status_array, code, *, step, call=1):
+    """Return ``(prepare, spoil)`` that fail the worlds at ``places`` in one call of a linear entry point.
+
+    The call is the ``call``-th of the entry point (a method of the linear
+    workspace) in step ``step``. It runs as it does; then those worlds'
+    entries of the status the entry point keeps on the device are set to
+    ``code``, as the kernels set them for a block without a factor or a row
+    that cannot be scaled, and the call reports what it then reads. The
+    factors and the scaling themselves stay as computed: the injection
+    exercises the control flow, not the numerics of a failed factorization.
+    """
+    calls = [None]
+
+    def prepare(solver):
+        linear = solver._linear
+        original = getattr(linear, entry)
+
+        def failing(*args, **kwargs):
+            status = original(*args, **kwargs)
+            if calls[0] is None:
+                return status
+            calls[0] += 1
+            if calls[0] != call:
+                return status
+            array = getattr(linear, status_array)
+            values = array.numpy().copy()
+            values[list(places)] = int(code)
+            array.assign(values)
+            status = linear._read_status(array)
+            if entry == "factor_actor_preconditioner":
+                linear._factor_valid = linear._any_world()
+                linear._factor_binding = linear._factor_storage_binding() if linear._factor_valid else None
+            else:
+                linear._scaling_valid = linear._any_world()
+            return status
+
+        setattr(linear, entry, failing)
+
+    def spoil(index, control):
+        calls[0] = 0 if index == step else None
+
+    return prepare, spoil
+
+
+def test_linear_failures_by_world(test, device):
+    """A world whose blocks have no factor takes the next regularization alone; one that cannot be scaled fails alone.
+
+    The failures arise in the third step, after two published ones.
+    """
+    kind, worlds, steps, bad_step = "floating", (0, 1, 2), 4, 2
+    count = len(worlds)
+    pivot, diagonal = MonolithicLinearStatus.NON_POSITIVE_PIVOT, MonolithicLinearStatus.INVALID_DIAGONAL
+    factor = ("factor_actor_preconditioner", "_status", pivot)
+    scaling = ("build_scaling", "_scaling_status", diagonal)
+
+    def injected(worlds_of, places, entry):
+        prepare, spoil = _failing(places, *entry, step=bad_step)
+        return run(device, kind, list(worlds_of), precision, steps, prepare=prepare, spoil=spoil)
+
+    for precision in PRECISIONS:
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        retried = {world: injected([world], [0], factor)[2] for world in worlds}
+        unscaled = {world: injected([world], [0], scaling) for world in worlds}
+        for world in worlds:
+            with test.subTest(precision=precision, world=world, check="alone"):
+                # The fixture: alone, the world retries once in that step and still converges; and a world
+                # that cannot be scaled fails the step.
+                stats = retried[world][bad_step]["stats"]
+                test.assertEqual((stats.converged, stats.regularization_retries), (True, 1))
+                solver, _, records = unscaled[world]
+                stats = records[bad_step]["stats"]
+                test.assertEqual((stats.status, stats.rolled_back), (solver.Status.NONFINITE, True))
+                test.assertEqual(stats.failure_reason, "INVALID_DIAGONAL")
+        for places in ([0], [1], [2], [0, 1, 2]):
+            # The first factorization of the step fails for these worlds.
+            _, _, records = injected(worlds, places, factor)
+            with test.subTest(precision=precision, places=places, case="factorization"):
+                for other, world in enumerate(worlds):
+                    expected = retried[world] if other in places else alone[world]
+                    assert_as_alone(test, records, expected, other, f"{precision} factorization world {other}")
+                # Only those worlds went to the next regularization.
+                retries = records[bad_step]["entries"]["regularization_retries"].tolist()
+                test.assertEqual(retries, [int(other in places) for other in range(count)])
+        for place in range(count):
+            # The scaling of the step's first assembly fails for one world: it concludes there.
+            _, _, records = injected(worlds, [place], scaling)
+            with test.subTest(precision=precision, place=place, case="scaling"):
+                test.assertEqual(
+                    records[bad_step]["worlds"][place],
+                    {"status": "nonfinite", "failure": "INVALID_DIAGONAL", "phase": "assemble", "published": False},
+                )
+                for other, world in enumerate(worlds):
+                    expected = unscaled[world][2] if other == place else alone[world]
+                    assert_as_alone(test, records, expected, other, f"{precision} scaling world {other}")
+
+
+def test_last_searching_world_fails_its_solve(test, device):
+    """A linear solve that no world passes sends the worlds still searching to the next regularization.
+
+    The world that iterates longest loses its factors when it is the only one
+    still searching: no world enters that solve.
+    """
+    kind, worlds, precision, steps = "floating", (0, 1), "fp64", 3
+    alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+    counts = [[alone[world][step]["stats"].nonlinear_iterations for world in worlds] for step in range(steps)]
+    # The fixture: a step in which the second world iterates longer than the first.
+    step = next((index for index, (first, second) in enumerate(counts) if first < second), None)
+    test.assertIsNotNone(step, counts)
+    # The world's factorizations of the step: one per iteration but the converged one. This is the first
+    # that the other world, converged by then, takes no part in.
+    call = counts[step][0] + 1
+    entry = ("factor_actor_preconditioner", "_status", MonolithicLinearStatus.NON_POSITIVE_PIVOT)
+    prepare, spoil = _failing([0], *entry, step=step, call=call)
+    single = run(device, kind, [worlds[1]], precision, steps, prepare=prepare, spoil=spoil)[2]
+    test.assertEqual(single[step]["stats"].regularization_retries, 1)
+    fail, arm = _failing([1], *entry, step=step, call=call)
+    masks, recording = [], [False]
+
+    def prepare_batch(solver):
+        fail(solver)
+        original = solver._problem.set_participation
+
+        def recorded(selected):
+            if selected is not None and recording[0]:
+                masks.append(tuple(bool(each) for each in selected))
+            return original(selected)
+
+        solver._problem.set_participation = recorded
+
+    def spoil_batch(index, control):
+        recording[0] = index == step
+        arm(index, control)
+
+    _, _, records = run(device, kind, list(worlds), precision, steps, prepare=prepare_batch, spoil=spoil_batch)
+    assert_as_alone(test, records, alone[worlds[0]], 0, "world 0")
+    assert_as_alone(test, records, single, 1, "world 1")
+    test.assertEqual(records[step]["entries"]["regularization_retries"].tolist(), [0, 1])
+    # The solve that failed was asked for the second world alone.
+    test.assertEqual(masks[call - 1], (False, True), masks)
+
+
+def test_publication_reads_each_worlds_trials(test, device):
+    """Whether a stopped world may be published follows the trials that world accepted, not the batch's."""
+    kind, worlds, precision = "floating", (0, 1), "fp64"
+    options = {"publish_policy": "last_accepted", "newton_max_iterations": 1}
+    alone = [run(device, kind, [world], precision, 1, **options)[2][0]["stats"] for world in worlds]
+    expected = [(stats.status, stats.variational["accepted_count"]) for stats in alone]
+    # The fixture: every world accepted a trial, so the count of the batch is no world's own; and one of
+    # them stopped, so that the count decides its publication.
+    test.assertTrue(all(accepted > 0 for _, accepted in expected), expected)
+    test.assertIn("NONLINEAR_MAX_ITERATIONS", [status.name for status, _ in expected])
+    seen = []
+
+    def prepare(solver):
+        original = solver._can_publish_world
+
+        def recorded(status, accepted):
+            seen.append((status, accepted))
+            return original(status, accepted)
+
+        solver._can_publish_world = recorded
+
+    _, _, records = run(device, kind, list(worlds), precision, 1, prepare=prepare, **options)
+    test.assertEqual(seen, expected)
+    # The batch counts the accepted trials of all its worlds.
+    test.assertEqual(records[0]["stats"].variational["accepted_count"], sum(accepted for _, accepted in expected))
+
+
+def test_capture_takes_one_world(test, device):
+    """A state capture describes one world: a solver of several refuses, the world alone is captured."""
+    solver, state, _ = run(device, "capsule", [0, 1], "fp64", 1)
+    with test.assertRaisesRegex(ValueError, "capture describes one world; the solver holds 2"):
+        inspection.capture(solver, state)
+    solver, state, _ = run(device, "capsule", [1], "fp64", 1)
+    test.assertIn("arrays", inspection.capture(solver, state))
+
+
+class TestMonolithicSolverMultiWorld(unittest.TestCase):
+    pass
+
+
+for function in (
+    test_worlds_step_as_alone,
+    test_refused_world_is_rolled_back,
+    test_refused_state_is_rolled_back,
+    test_refused_output_state,
+    test_repaired_world_goes_on,
+    test_root_controls_are_reported_by_world,
+    test_publish_policies_by_world,
+    test_tet_inversion_fails_its_world,
+    test_two_tets_in_every_world,
+    test_contact_overflow_fails_its_world,
+    test_dropped_candidates_fail_their_world,
+    test_solves_leave_concluded_worlds_out,
+    test_linear_failures_by_world,
+    test_last_searching_world_fails_its_solve,
+    test_publication_reads_each_worlds_trials,
+    test_capture_takes_one_world,
+):
+    add_function_test(TestMonolithicSolverMultiWorld, function.__name__, function, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main()

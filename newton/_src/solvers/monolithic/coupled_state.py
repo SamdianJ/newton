@@ -49,7 +49,7 @@ class CoupledState(ArticulationState):
             "layout_digest": np.frombuffer(bytes.fromhex(actors.identity), dtype=np.uint8),
             "actor_layout": np.frombuffer(actors.layout_payload(), dtype=np.uint8),
         }
-        super().__init__(kinematics)
+        super().__init__(kinematics, actors.world_count)
         n, b, q = self.model.particle_count, self.model.body_count, self.model.joint_dof_count
         self.schema.update(
             bound_x=((n,), self.vector),
@@ -57,8 +57,8 @@ class CoupledState(ArticulationState):
             contact_particle_force=((n,), self.vector),
             contact_body_force=((b,), wp.spatial_vectord if self.dtype == wp.float64 else wp.spatial_vector),
             contact_joint_force=((q,), self.dtype),
-            force_generation=((1,), wp.int64),
-            force_valid=((1,), wp.int32),
+            force_generation=((self.worlds.count,), wp.int64),
+            force_valid=((self.worlds.count,), wp.int32),
             precision=((1,), wp.int32),
         )
         self.classes.update(
@@ -134,13 +134,22 @@ class CoupledState(ArticulationState):
         if undeclared:
             raise ValueError(f"State fields without an element class: {undeclared}")
         # The classes of this state's own fields, added to the partition of the articulation state.
+        several = self.worlds.count > 1
+        own = {}
+        if several:
+            # A rigid actor lies in the world of its body, a floating root in that of its tree's links.
+            bodies = self.worlds.world("body").numpy()
+            links = self.worlds.world("link").numpy()
+            own["rigid"] = bodies[np.asarray(rigid.body_indices, dtype=np.int64)] if count else np.zeros(0, np.int32)
+            if floating is not None and floating.count:
+                own["floating_root"] = links[floating.bodies.numpy()]
         for element_class, size in (
             ("rigid", count),
             ("floating_root", 0 if floating is None else floating.count),
             ("cable_theta", edges),
             ("cable_twist", twists),
         ):
-            self.worlds.declare(element_class, size)
+            self.worlds.declare(element_class, size, own.get(element_class) if several and size else None)
         # The checks of the native actors flag failures in the partition's worlds.
         if rigid is not None:
             rigid.bind_worlds(self.worlds)
@@ -292,6 +301,7 @@ class CoupledState(ArticulationState):
                 if result[index]:
                     raise ValueError(message)
 
+        report_particles.batch_messages = ("Incompatible state precision",)
         checks.append((self._particle_status, report_particles))
         if bound:
             if self.rigid is not None and self.rigid.count:
@@ -316,6 +326,8 @@ class CoupledState(ArticulationState):
                     if failed:
                         raise ValueError(f"Incompatible actor layout: {names[index]}")
 
+            # The layout is that of the whole batch: a mismatch is no single world's.
+            report_layout.batch = True
             checks.append((self._layout_status, report_layout))
         return history, checks
 

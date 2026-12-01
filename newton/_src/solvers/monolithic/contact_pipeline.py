@@ -89,6 +89,18 @@ def _pool_counts(records: Any, packet: wp.array[int]):
 
 
 @wp.kernel
+def _world_overflow(records: Any, query_dropped: wp.array[wp.int64], flags: wp.array[int]):
+    """Flag the worlds whose evaluation is incomplete: contacts dropped by the pool or candidates by the query."""
+    world = wp.tid()
+    code = int(0)
+    if records.dropped[world] != 0:
+        code = 1
+    if query_dropped.shape[0] != 0 and query_dropped[world] != wp.int64(0):
+        code = 1
+    flags[world] = code
+
+
+@wp.kernel
 def _publish_pool_joint_force(rows: wp.array[int], residual: wp.array[Any], result: wp.array[Any]):
     i = wp.tid()
     result[i] = type(result[0])(0)
@@ -113,6 +125,8 @@ class _PooledContactObjective(ContactObjective):
         self._last_assembly = None
         self._tainted = False
         self._warned = False
+        #: With several worlds, one flag per world: its last evaluation dropped contacts or candidates.
+        self.overflow = None
 
     def initialize_pool(self, factor_capacity, *, use_cuda_graph):
         actors = self.actor_samples.actors
@@ -180,6 +194,19 @@ class _PooledContactObjective(ContactObjective):
         self._evaluated = False
         self._assembled_generation = -1
         self._batch.evaluate(*state, **options)
+        if self.pool.world_count > 1:
+            # Per world, whether this evaluation is incomplete: a world over its share fails alone.
+            if self.overflow is None:
+                self.overflow = wp.zeros(self.pool.world_count, dtype=int, device=self.model.device)
+                self._no_query = wp.zeros(0, dtype=wp.int64, device=self.model.device)
+            spatial = getattr(self, "_spatial", None)
+            dropped = self._no_query if spatial is None else spatial.query.world_dropped
+            wp.launch(
+                _world_overflow,
+                self.pool.world_count,
+                [self.pool.records, dropped, self.overflow],
+                device=self.model.device,
+            )
         self.evaluation_generation += 1
         self._evaluated = True
 

@@ -45,6 +45,7 @@ def _particles(
     residual: wp.array[Any],
     absolute: wp.array[Any],
     parts: wp.array2d[Any],
+    particle_world: wp.array[int],
     flags: wp.array[int],
 ):
     dt = scalar_value(dt_arg)
@@ -67,7 +68,7 @@ def _particles(
     residual[i] = r
     absolute[i] = magnitude
     if not wp.isfinite(inertia) or not wp.isfinite(external) or not wp.isfinite(wp.length(r)):
-        wp.atomic_max(flags, 0, 2)
+        wp.atomic_max(flags, particle_world[i], 2)
     parts[0, i] = inertia
     parts[1, i] = external
 
@@ -112,12 +113,12 @@ def _elements(
     f = start + step
     det = wp.determinant(f)
     if not wp.isfinite(det):
-        wp.atomic_max(flags, 0, 2)
+        wp.atomic_max(flags, tet_world[e], 2)
         return
     # One minimum per world; a minimum does not depend on the order of its updates.
     wp.atomic_min(min_det, tet_world[e], det)
     if det < guard:
-        wp.atomic_max(flags, 0, 1)
+        wp.atomic_max(flags, tet_world[e], 1)
         return
     volume = type(dt)(1.0) / (type(dt)(6.0) * wp.determinant(pose))
     mu, lam = type(dt)(materials[e, 0]), type(dt)(materials[e, 1])
@@ -137,7 +138,7 @@ def _elements(
         for j in range(3):
             stress_bound[i, j] = scale * wp.abs(cofactor[i, j]) + volume * operands[i, j]
     if not wp.isfinite(energy) or not wp.isfinite(wp.ddot(stress, stress)):
-        wp.atomic_max(flags, 0, 2)
+        wp.atomic_max(flags, tet_world[e], 2)
         return
     inertia = type(dt)(0.0)
     for a in range(4):
@@ -168,7 +169,7 @@ def _elements(
             terms[4 * e + a] = r
             absolute_terms[4 * e + a] = magnitude
     if not wp.isfinite(inertia):
-        wp.atomic_max(flags, 0, 2)
+        wp.atomic_max(flags, tet_world[e], 2)
     parts[0, e] = inertia
     parts[1, e] = energy
 
@@ -183,9 +184,10 @@ def _combine_parts(particle: wp.array2d[Any], element: wp.array2d[Any], parts: w
 
 
 @wp.kernel
-def _finite(residual: wp.array[Any], flags: wp.array[int]):
-    if not wp.isfinite(wp.length(residual[wp.tid()])):
-        wp.atomic_max(flags, 0, 2)
+def _finite(residual: wp.array[Any], particle_world: wp.array[int], flags: wp.array[int]):
+    i = wp.tid()
+    if not wp.isfinite(wp.length(residual[i])):
+        wp.atomic_max(flags, particle_world[i], 2)
 
 
 def _particle_worlds(indices, tet_world, ids, particle_count, world_count):
@@ -314,7 +316,9 @@ class TetObjective:
                 setattr(self, f"{prefix}_{name}", array)
         # Smallest det F of each world.
         self.min_det_f = wp.zeros(self.world_count, dtype=self.dtype, device=model.device)
-        self.flags = wp.zeros(1, dtype=int, device=model.device)
+        # One failure flag per world, and the world of every dynamic particle for the kernels that flag by particle.
+        self.flags = wp.zeros(self.world_count, dtype=int, device=model.device)
+        self._particle_world = wp.array(particle_world, dtype=int, device=model.device)
         self._difference = wp.zeros(model.particle_count, dtype=self.vector, device=model.device)
         self.tet_min_det_f, self._element_runs = None, ()
         if element_tet is not None:
@@ -354,6 +358,11 @@ class TetObjective:
                             self._element_parts[:, start:end],
                             run_slot[start:end],
                             self.tet_min_det_f[k : k + 1],
+                            # A run indexes its outputs by slot 0 with several worlds: the failure flag it is
+                            # given is that of the tet's world. One world keeps the whole array.
+                            self.flags
+                            if self.world_count == 1
+                            else self.flags[int(world_of_tet[k]) : int(world_of_tet[k]) + 1],
                         )
                     )
                     start = end
@@ -413,7 +422,7 @@ class TetObjective:
         wp.launch(
             _validate_candidate_particles,
             (self.model.tet_count, 4),
-            [x, xn, vn, forces, physics.indices, self.mapping, self.flags],
+            [x, xn, vn, forces, physics.indices, self.mapping, self.tet_world, self.flags],
             device=self.model.device,
         )
         wp.launch(
@@ -433,6 +442,7 @@ class TetObjective:
                 self.residual,
                 self.absolute,
                 self._particle_parts,
+                self._particle_world,
                 self.flags,
             ],
             device=self.model.device,
@@ -476,6 +486,7 @@ class TetObjective:
                 parts,
                 worlds,
                 slot,
+                flags,
             ) in self._element_runs:
                 wp.launch(
                     _elements,
@@ -498,7 +509,7 @@ class TetObjective:
                         parts,
                         worlds,
                         slot,
-                        self.flags,
+                        flags,
                     ],
                     device=self.model.device,
                 )
@@ -529,4 +540,6 @@ class TetObjective:
             [self._particle_sums, self._element_sums, self.parts],
             device=self.model.device,
         )
-        wp.launch(_finite, self.residual.size, [self.residual, self.flags], device=self.model.device)
+        wp.launch(
+            _finite, self.residual.size, [self.residual, self._particle_world, self.flags], device=self.model.device
+        )

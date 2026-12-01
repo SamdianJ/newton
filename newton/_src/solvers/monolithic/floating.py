@@ -548,15 +548,20 @@ class FloatingRoots:
             device=self.device,
         )
 
-    def report_controls(self, flags):
+    def report_controls(self, flags, world=None):
         """Raise for the control flags of :meth:`check_controls`, read back; record the root torque.
 
-        A failure reads the per-root status once more to name the root and the field.
+        A failure reads the per-root status once more to name the root and the
+        field. With ``world``, ``flags`` holds that world's row and only its
+        roots are named.
         """
         if flags[:, 0].any():
             status = self.status.numpy()
             bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
-            for f in np.flatnonzero(status & bad):
+            roots = np.flatnonzero(status & bad)
+            if world is not None:
+                roots = roots[self.world.numpy()[roots] == world]
+            for f in roots:
                 bits, name = int(status[f]), self._root_name(int(f))
                 for bit, field in (
                     (_NONFINITE_TARGET_Q, "joint_target_q"),

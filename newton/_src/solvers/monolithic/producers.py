@@ -283,6 +283,7 @@ class _Producer:
         self.name, self.rows = name, np.asarray(rows, dtype=np.int32)
         self.energies, self.checks, self.finite_values, self.owners = (), (), (), ()
         self.assembly_checks = ()
+        self.urgent_checks = ()
 
     def scale(self, solver, diagonal, coordinate):
         """Write coordinate-policy unit scales for this producer's rows."""
@@ -588,8 +589,8 @@ class TetProducer(_Producer):
     """Dynamic tet particles with inertia, elasticity and frozen external forces."""
 
     energy_fields = ("parts",)
-    # One set of energy parts and one flag for all tets.
-    single_world = True
+    # Three energy parts and one flag for each world.
+    energy_classes: ClassVar[dict[str, str]] = {"parts": "world"}
 
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
@@ -597,15 +598,22 @@ class TetProducer(_Producer):
         message = "Invalid tet candidate"
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
 
-            def message(flags):
+            def message(flags, world=None):
                 # Several tets: on TET_INVERSION (flag 1) only, name each tet below the guard with its min det F
                 # (one read, failure path only). Nonfinite inputs (2) and moved fixed nodes (3) take precedence in
-                # the flag and get no det F attribution.
+                # the flag and get no det F attribution. With ``world``, the flag and the tets of that world.
                 code = flags.numpy().tolist()
+                if world is not None:
+                    code = code[world : world + 1]
                 if code != [1]:
                     return f"Invalid tet candidate: {code}"
-                values = tuple(float(value) for value in solver._tet.tet_min_det_f.numpy())
-                solver._variational["per_tet_min_det_f"] = values
+                values = solver._tet.tet_min_det_f.numpy()
+                if world is None:
+                    values = tuple(float(value) for value in values)
+                    solver._variational["per_tet_min_det_f"] = values
+                else:
+                    # One tuple in the step's statistics would be that of one world: not kept.
+                    values = tuple(float(value) for value in values.reshape(len(flags), -1)[world])
                 below = [f"tet {k} (min det F {value:.6g})" for k, value in enumerate(values) if value < solver._guard]
                 return (
                     f"Invalid tet candidate: {code}; det F below the guard {solver._guard:g} in "
@@ -943,11 +951,29 @@ class ContactProducer(_Producer):
         contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
 
-        def geometry_message(flags):
-            # The status of every world, then the smallest sample that failed.
-            return f"Invalid contact geometry: {[*flags.numpy().tolist(), int(contact._batch.flag_key.numpy()[0])]}"
+        def geometry_message(flags, world=None):
+            # The status of every world (of the one named, of several), then the smallest sample that failed.
+            codes = flags.numpy().tolist()
+            if world is not None:
+                # The smallest failed sample is kept for the batch, not for each world: left out.
+                return f"Invalid contact geometry: {codes[world : world + 1]}"
+            return f"Invalid contact geometry: {[*codes, int(contact._batch.flag_key.numpy()[0])]}"
 
         self.checks = ((contact, "flags", {}, geometry_message),)
+        # With several worlds an incomplete evaluation is the failure of the worlds it is incomplete for, read
+        # with the other checks and reported before all of them (a tet inversion of the same world included),
+        # as the exception of one world is raised before any flag is read.
+        self._several = contact.pool.world_count > 1
+        if self._several:
+            contact.overflow = wp.zeros(contact.pool.world_count, dtype=int, device=solver.model.device)
+            contact._no_query = wp.zeros(0, dtype=wp.int64, device=solver.model.device)
+            overflow = (
+                contact,
+                "overflow",
+                {1: solver.Status.CONTACT_OVERFLOW},
+                lambda flags, world=None: "Incomplete contact evaluation",
+            )
+            self.urgent_checks = (overflow,)
         self.assembly_checks = (
             (
                 contact,
@@ -1020,7 +1046,7 @@ class ContactProducer(_Producer):
         diagnostics = {} if reference_mode else contact.evaluation_diagnostics()
         if not reference_mode:
             solver._variational["contact_pool"] = diagnostics
-        if diagnostics.get("tainted", False):
+        if diagnostics.get("tainted", False) and not self._several:
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
 
         reactions = self._reactions.bind(self._reaction_views())

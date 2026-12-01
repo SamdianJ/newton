@@ -250,8 +250,10 @@ def _validate_candidate_particles(
     forces: wp.array[wp.vec3],
     indices: wp.array2d[int],
     mapping: wp.array[int],
+    tet_world: wp.array[int],
     failure_flags: wp.array[int],
 ):
+    # One flag per world: a bad node fails the world of its tet.
     tet, node = wp.tid()
     particle = indices[tet, node]
     for axis in range(3):
@@ -261,10 +263,10 @@ def _validate_candidate_particles(
             or not wp.isfinite(velocities[particle][axis])
             or not wp.isfinite(forces[particle][axis])
         ):
-            wp.atomic_max(failure_flags, 0, 2)
+            wp.atomic_max(failure_flags, tet_world[tet], 2)
         if mapping[particle] == -1:
             if velocities[particle][axis] != 0.0 or candidate[particle][axis] != positions[particle][axis]:
-                wp.atomic_max(failure_flags, 0, 3)
+                wp.atomic_max(failure_flags, tet_world[tet], 3)
 
 
 def _tet_worlds(tet_world, tet_count, world_count, device):
@@ -314,7 +316,7 @@ def _validate_evaluation(model, args):
     for array, dtype, shape in (
         (workspace.elastic_block_slots, wp.int32, (model.tet_count, 16)),
         (workspace.tet_energy, scalar, (model.tet_count,)),
-        (workspace.failure_flags, wp.int32, (1,)),
+        (workspace.failure_flags, wp.int32, (workspace.world_count,)),
         (workspace.tet_world, wp.int32, (model.tet_count,)),
     ):
         if not isinstance(array, wp.array) or (array.dtype, array.shape, array.device) != (dtype, shape, model.device):

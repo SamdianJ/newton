@@ -378,7 +378,8 @@ def _elastic_state(
     """Evaluate one element in the precision of its candidate positions.
 
     Energy and stress use the shared formula of the native objective; the
-    material functions supply only the tangent.
+    material functions supply only the tangent. A failure is flagged in the
+    world of the element.
     """
     origin = candidate_particle_q[tet_indices[tet, 0]]
     ds = wp.matrix_from_cols(
@@ -391,17 +392,17 @@ def _elastic_state(
     determinant = wp.determinant(f)
     valid = True
     if not wp.isfinite(determinant):
-        wp.atomic_max(failure_flags, 0, 2)
+        wp.atomic_max(failure_flags, tet_world[tet], 2)
         valid = False
     else:
         # One minimum per world; a minimum does not depend on the order of its updates.
         wp.atomic_min(min_det_f, tet_world[tet], determinant)
         if determinant < min_det_f_guard:
-            wp.atomic_max(failure_flags, 0, 1)
+            wp.atomic_max(failure_flags, tet_world[tet], 1)
             valid = False
     rest_volume = _compute_rest_volume(pose)
     if not wp.isfinite(rest_volume) or rest_volume <= type(min_det_f_guard)(0.0):
-        wp.atomic_max(failure_flags, 0, 2)
+        wp.atomic_max(failure_flags, tet_world[tet], 2)
         valid = False
     mu = type(min_det_f_guard)(tet_materials[tet, 0])
     lam = type(min_det_f_guard)(tet_materials[tet, 1])
@@ -412,16 +413,16 @@ def _elastic_state(
     if material_model == 1:
         _e, _s, projected = _evaluate_smith(f, rest_volume, mu, lam, tangent)
     if not wp.isfinite(energy):
-        wp.atomic_max(failure_flags, 0, 2)
+        wp.atomic_max(failure_flags, tet_world[tet], 2)
         valid = False
     for i in range(9):
         if not wp.isfinite(stress[i % 3, i // 3]):
-            wp.atomic_max(failure_flags, 0, 2)
+            wp.atomic_max(failure_flags, tet_world[tet], 2)
             valid = False
         if tangent:
             for j in range(9):
                 if not wp.isfinite(projected[i, j]):
-                    wp.atomic_max(failure_flags, 0, 2)
+                    wp.atomic_max(failure_flags, tet_world[tet], 2)
                     valid = False
     tet_energy[tet] = energy
     return valid, stress, projected

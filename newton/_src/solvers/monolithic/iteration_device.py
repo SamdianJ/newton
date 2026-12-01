@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
+from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding, world_group_data
 from .reductions import SegmentedReduction
 
 wp.set_module_options({"fuse_fp": False})
@@ -94,6 +94,7 @@ def _decide_assessment(
     limits: wp.array[Any],
     pcg_limits: wp.array[wp.float32],
     pcg_absolute: wp.array[wp.float32],
+    running: wp.array[int],
     conclusion: wp.array[int],
 ):
     """Conclude one world's iterate and set the limits of its next linear solve.
@@ -101,8 +102,11 @@ def _decide_assessment(
     ``evaluation`` is the packet of the accepted evaluation that precedes the
     assessment. Comparisons are written out so that they select as the host
     reference does (Python ``min`` and ``max`` keep their first argument on a tie).
+    A world that is not ``running`` has its conclusion: nothing of it is written.
     """
     w = wp.tid()
+    if running[w] == 0:
+        return
     bad = int(0)
     if not wp.isfinite(square_sum[w]):
         bad = 1
@@ -323,6 +327,7 @@ def _decide_trial(
     tiny: Any,
     armijo_fraction: Any,
     small: wp.array[int],
+    deciding: wp.array[int],
     accept: wp.array[int],
     packet: wp.array2d[wp.float64],
 ):
@@ -333,8 +338,13 @@ def _decide_trial(
     evaluation; ``energy``, ``absolute`` and ``merit`` describe the accepted
     iterate. The world's row of ``packet`` receives the decision (see
     ``TRIAL_COLUMNS``); ``accept`` and, on acceptance, ``small`` are updated.
+    A world that is not ``deciding`` has no trial to judge: it accepts
+    nothing, and its row and its ``small`` are left as they were.
     """
     w = wp.tid()
+    if deciding[w] == 0:
+        accept[w] = 0
+        return
     row = sums.shape[0] + w
     te = sums.dtype(evaluation[w, 0])
     ta = sums.dtype(evaluation[w, 1])
@@ -471,10 +481,18 @@ class _Decisions:
             if values.shape != (size,):
                 raise ValueError(f"{name} has shape {values.shape}, expected ({size},)")
             setattr(self, name, wp.array(values, dtype=int, device=device))
+            if name == "aggregate":
+                #: Host copy of ``aggregate``: the index of each world's group over all its rows.
+                self.aggregate_host = values.copy()
         for name in ("energy", "absolute", "merit", "best_energy", "best_merit"):
             setattr(self, name, wp.zeros(count, dtype=dtype, device=device))
         for name in ("small", "conclusion", "direction"):
             setattr(self, name, wp.zeros(count, dtype=int, device=device))
+        # Which worlds the next assessment concludes and which worlds' trial the next decision judges. The
+        # host loop owns both and writes them when they change; outside a step they hold every world.
+        self.running = wp.ones(count, dtype=int, device=device)
+        self.deciding = wp.ones(count, dtype=int, device=device)
+        self._masks = {"running": (1,) * count, "deciding": (1,) * count}
         self.iteration = wp.zeros(1, dtype=int, device=device)
         self.newton_max = wp.zeros(1, dtype=int, device=device)
         self.tolerance = wp.zeros(1, dtype=dtype, device=device)
@@ -484,8 +502,23 @@ class _Decisions:
         self.pcg_absolute = wp.zeros(count, dtype=wp.float32, device=device)
         self._bound = None
 
+    def set_mask(self, name, worlds):
+        """Write the mask ``running`` or ``deciding`` when it differs from what the device holds."""
+        values = tuple(int(bool(value)) for value in worlds)
+        if len(values) != self.world_count:
+            raise ValueError(f"The mask {name} has {len(values)} entries, expected one per world ({self.world_count})")
+        if values != self._masks[name]:
+            getattr(self, name).assign(np.array(values, dtype=np.int32))
+            self._masks[name] = values
+
+    def every_world(self):
+        """Let the assessment and the trial decision act on every world again, as outside a step."""
+        for name in self._masks:
+            self.set_mask(name, (1,) * self.world_count)
+
     def begin_step(self, newton_max, tolerance):
         """Reset the running bests and the stagnation flags, and bind the step's iteration budget."""
+        self.every_world()
         self.best_energy.fill_(float("inf"))
         self.best_merit.fill_(float("inf"))
         self.small.zero_()
@@ -514,6 +547,7 @@ class _Decisions:
             self.limits,
             self.pcg_limits,
             self.pcg_absolute,
+            self.running,
             self.conclusion,
         )
 
@@ -525,16 +559,32 @@ def initialize(solver):
     for name in ("_accepted_r", "_reference_device", "_effective_device", "_stats_residual"):
         setattr(self, name, wp.zeros(n, dtype=dtype, device=device))
     self._row_terms = wp.zeros((5, n), dtype=dtype, device=device)
+    # The row groups of every world, world after world; for one world these are the layout's groups.
+    groups = self._layout.world_groups
     self._group_reduction = SegmentedReduction(
         n,
-        [np.arange(start, start + count) for _, start, count in self._layout.groups],
+        [np.arange(start, start + count) for _, _, start, count in groups],
         5,
         dtype=dtype,
         device=device,
     )
-    group_count, worlds = len(self._layout.groups), self._states.worlds.count
-    criterion_count = len(self._criterion.rows.names)
-    self._decisions = _Decisions(worlds, group_count, criterion_count, n, dtype=dtype, device=device)
+    group_count, worlds = len(groups), self._states.worlds.count
+    rows = self._criterion.rows
+    criterion_count = len(rows.names)
+    group_world, group_start = world_group_data(self._layout)
+    self._decisions = _Decisions(
+        worlds,
+        group_count,
+        criterion_count,
+        n,
+        dtype=dtype,
+        device=device,
+        group_world=group_world,
+        criterion_world=np.zeros(criterion_count, dtype=np.int32) if rows.worlds is None else rows.worlds,
+        # A world's group over all its rows is its first.
+        aggregate=group_start[:-1],
+        rows=np.diff(self._layout.world_segments),
+    )
     # Six norms per group, then the limit, the rounding floor and the outcome of the posterior check.
     self._posterior_packet = wp.zeros((group_count, 9), dtype=dtype, device=device)
     self._assessment_packet = wp.zeros(
@@ -654,6 +704,7 @@ def trial_packet(solver, residual, effective, eps, domain_flags, alpha, accept):
             self._dtype(1e-30),
             self._dtype(1.0e-4),
             decisions.small,
+            decisions.deciding,
             accept,
             self._trial_packet,
         ],

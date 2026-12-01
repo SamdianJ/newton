@@ -680,8 +680,8 @@ def test_solver_refuses_several_worlds(test, device):
 
     with test.assertRaisesRegex(ValueError, "World 1 differs from world 0 in which particles are fixed"):
         mws.make_solver(_edited(mws.build_model("basic", [0, 1], device=device), "particle_inv_mass", fixed), "basic")
-    with test.assertRaisesRegex(ValueError, "does not solve several worlds yet: the Model has 2 worlds"):
-        mws.make_solver(model, "basic")
+    # Two replica worlds without any of these are solved.
+    test.assertEqual(mws.make_solver(model, "basic")._states.worlds.count, 2)
     # One world is asked nothing: the same options reach their own checks.
     world_admission.refuse_unsupported(mws.build_model("basic", [0], device=device), **dict.fromkeys(given, True))
 

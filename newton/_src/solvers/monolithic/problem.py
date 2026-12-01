@@ -52,7 +52,8 @@ def _pack_evaluation(
     packet: wp.array2d[wp.float64],
 ):
     # Per world: energy, absolute energy, smallest det F, then the finite flag and one flag per check. With
-    # several tets (one world), the smallest det F of each tet follows.
+    # several tets in a world, the smallest det F of each of its tets follows; ``tet_minimum`` holds them
+    # world by world.
     world, column = wp.tid()
     if column < 2:
         packet[world, column] = wp.float64(sums[world, column])
@@ -61,7 +62,8 @@ def _pack_evaluation(
     elif column < 3 + flags.shape[1]:
         packet[world, column] = wp.float64(flags[world, column - 3])
     else:
-        packet[world, column] = wp.float64(tet_minimum[column - 3 - flags.shape[1]])
+        tets = tet_minimum.shape[0] // packet.shape[0]
+        packet[world, column] = wp.float64(tet_minimum[world * tets + column - 3 - flags.shape[1]])
 
 
 @wp.kernel
@@ -88,6 +90,11 @@ class Assessment:
     """Residual limit of each group's next linear solve."""
     conclusion: int | None = None
     """One of the conclusions in ``iteration_device``; omitted, it follows ``converged``."""
+    conclusions: tuple = ()
+    """The conclusion of every world; ``converged``, ``merit`` and ``conclusion`` are those of world 0."""
+
+    merits: tuple = ()
+    """The merit of every world."""
 
     def __post_init__(self):
         expected = iteration_device.CONVERGED if self.converged else iteration_device.NEED_DIRECTION
@@ -96,6 +103,9 @@ class Assessment:
         elif bool(self.converged) != (self.conclusion == iteration_device.CONVERGED):
             # The loop reads the conclusion and the final check reads ``converged``; they must not disagree.
             raise ValueError(f"Assessment has converged={self.converged} with conclusion {self.conclusion}")
+        if not self.conclusions:
+            object.__setattr__(self, "conclusions", (self.conclusion,))
+            object.__setattr__(self, "merits", (self.merit,))
 
 
 class Trial(NamedTuple):
@@ -169,9 +179,14 @@ class _MonolithicProblem:
                 if not callable(getattr(producer, name, None)):
                     raise ValueError(f"Missing nonlinear phase {name}: {producer.name}")
         self._energy_bindings = tuple(binding for producer in self.producers for binding in producer.energies)
-        self._check_bindings = tuple(binding for producer in self.producers for binding in producer.checks)
+        # Urgent checks are reported before every other check, whichever producer they belong to.
+        urgent = tuple(binding for producer in self.producers for binding in producer.urgent_checks)
+        self._check_bindings = (*urgent, *(binding for producer in self.producers for binding in producer.checks))
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
-        self._check_single = tuple(p.single_world for p in self.producers for _ in p.checks)
+        self._check_single = (
+            *(p.single_world for p in self.producers for _ in p.urgent_checks),
+            *(p.single_world for p in self.producers for _ in p.checks),
+        )
         self._assembly_single = tuple(p.single_world for p in self.producers for _ in p.assembly_checks)
         self._finite_bindings = (
             (solver, "_complete_r"),
@@ -203,8 +218,13 @@ class _MonolithicProblem:
         # tets add the min det F of each tet (TetObjective keeps them for one world only).
         per_tet = getattr(solver._tet, "tet_min_det_f", None)
         self._tet_minimum = wp.zeros(0, dtype=solver._dtype, device=solver.model.device) if per_tet is None else per_tet
+        if self._tet_minimum.size % worlds.count:
+            raise ValueError(
+                f"The tet objective keeps {self._tet_minimum.size} per-tet minima, not a multiple of "
+                f"the {worlds.count} worlds"
+            )
         self.evaluation_packet = wp.zeros(
-            (worlds.count, 3 + self.flags.shape[1] + self._tet_minimum.size),
+            (worlds.count, 3 + self.flags.shape[1] + self._tet_minimum.size // worlds.count),
             dtype=wp.float64,
             device=solver.model.device,
         )
@@ -220,6 +240,10 @@ class _MonolithicProblem:
         # Worlds whose trial the next ``accept`` takes; the host loop accepts for all of them.
         self.accept_mask = wp.ones(worlds.count, dtype=int, device=solver.model.device)
         self._accept = None
+        #: The device's decision on the last trial, world by world (see :meth:`trial_packet`).
+        self.trials = []
+        self._participation = (1,) * worlds.count
+        self.min_det_f = np.full(worlds.count, np.nan)
         self.inv_dt_sq = wp.zeros_like(self.dt)
         self._dt_value = None
         self._dt_binding = None
@@ -337,7 +361,13 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.publish(solver, state)
 
-    def assemble(self, assembly, dt):
+    def assemble(self, assembly, dt, *, failures=None):
+        """Let every producer add its tangent to the assembly.
+
+        A producer's failed assembly check raises. With ``failures``, a list
+        with one entry per world, the failure of a world whose entry is still
+        ``None`` is stored there as ``(status, message)`` instead.
+        """
         solver = self.solver
         self._set_timestep(dt)
         if solver._has_tet and not self._inverse_valid:
@@ -369,7 +399,17 @@ class _MonolithicProblem:
                 [self._world_flags(getattr(owner, field), field, single), index, self.assembly_flags],
                 device=solver.model.device,
             )
-        flags = self._flagged(self.assembly_flags.numpy())
+        by_world = self.assembly_flags.numpy()
+        if failures is not None:
+            for world, codes in enumerate(by_world):
+                for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
+                    if codes[index] and failures[world] is None:
+                        failures[world] = (
+                            statuses.get(int(codes[index]), statuses.get(None, solver.Status.NONFINITE)),
+                            message,
+                        )
+            return
+        flags = self._flagged(by_world)
         for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
             if flags[index]:
                 raise _StepFailure(
@@ -410,8 +450,13 @@ class _MonolithicProblem:
         """Derive reporting and linear policy independently of physical row groups."""
         solver, rows = self.solver, self.solver._criterion.rows
         aliases = {"articulation": "q", "tet": "x"}
+        # The row groups of every world, world after world. One world names them as the layout does; several
+        # worlds repeat those names, so each is prefixed with its world.
+        groups = self.layout.world_groups
+        self._several = self.worlds.count > 1
         self.blocks = tuple(
-            (aliases.get(kind, kind), slice(start, start + count)) for kind, start, count in self.layout.groups
+            ((f"{world}/" if self._several else "") + aliases.get(kind, kind), slice(start, start + count))
+            for world, kind, start, count in groups
         )
         self.aggregate_name = self.blocks[0][0]
         owner_rows = np.empty(self.layout.scalar_dof_count, dtype=np.int32)
@@ -419,7 +464,7 @@ class _MonolithicProblem:
             owner_rows[actor.dof_start : actor.dof_start + actor.dof_count] = index
         self._categories, self._physical_groups = {}, []
         physical_steps, floors, sizes = [], [], []
-        for (kind, start, count), (name, part) in zip(self.layout.groups, self.blocks, strict=True):
+        for (_, kind, start, count), (name, part) in zip(groups, self.blocks, strict=True):
             sizes.append(count)
             self._physical_groups.append(np.unique(rows.groups[part]))
             actor = None if kind == "global" or not count else self.actors.actors[owner_rows[start]]
@@ -449,6 +494,9 @@ class _MonolithicProblem:
         self._true_residual_interval = 1 if self.layout.rigid_ranges else 10
 
     def record(self, name, key, value):
+        """Keep a group's value in the step's statistics; these describe one world and are not kept for several."""
+        if self._several:
+            return
         category = self._categories[name]
         if category is None:
             self.solver._metrics[key] = value
@@ -462,6 +510,8 @@ class _MonolithicProblem:
         return self.solver._variational[category][name][key]
 
     def record_initial_merit(self):
+        if self._several:
+            return
         for name, _ in self.blocks:
             key = "merit" + ("" if name == self.aggregate_name else "_" + name)
             self.record(name, key + "_initial", self.read(name, key + "_final"))
@@ -494,6 +544,76 @@ class _MonolithicProblem:
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
+    def evaluate_accepted_worlds(self, dt, relevant=None):
+        """Evaluate the accepted iterate with tangents and report world by world.
+
+        Returns ``(energies, residual, failures)``; ``failures`` holds ``None``
+        or ``(status, message)`` for each world. One world goes through
+        :meth:`evaluate_accepted`, the entry tools observe and tests wrap;
+        several worlds read the same packet world by world.
+        """
+        solver = self.solver
+        if not self._several:
+            evaluated = self.evaluate_accepted(dt)
+            if evaluated is None:
+                control = solver._control
+                return None, None, [(control.status, control.message)]
+            return (evaluated[0],), evaluated[1], [None]
+        energies, residual, _, failures = self.evaluate_worlds(
+            solver._accepted, dt, build_tangent=True, relevant=relevant
+        )
+        if not all(failures):
+            wp.copy(solver._accepted_r, residual)
+        return energies, solver._accepted_r, failures
+
+    def linearize_worlds(self, iteration):
+        """Assemble and scale the tangent; return the scale and each world's failure (``None`` without one)."""
+        solver = self.solver
+        if not self._several:
+            scale = self.linearize(iteration)
+            control = solver._control
+            return scale, [None if scale is not None else (control.status, control.message)]
+        failures = [None] * self.worlds.count
+        scale = solver._assemble(iteration, device_result=True, failures=failures)[1]
+        return scale, failures
+
+    def evaluate_trial_worlds(self, dt, relevant=None):
+        """Evaluate the trial without tangents and report world by world.
+
+        Returns the energies and, for each world, ``None`` or ``(status,
+        message, concludes)``: a failure that concludes ends its world's step
+        (a contact overflow), any other only rejects the world's trial at this
+        step length. One world goes through :meth:`evaluate_trial`.
+        """
+        solver = self.solver
+        if not self._several:
+            trial = self.evaluate_trial(dt)
+            control = solver._control
+            if control.failed:
+                return None, [(control.status, control.message, True)]
+            if trial is None:
+                # Rejected and recorded by ``trial_evaluation``.
+                return None, [(solver.Status.NONFINITE, "Trial evaluation failed", False)]
+            return (trial[0],), [None]
+        energies, _, _, failures = self.evaluate_worlds(solver._trial, dt, build_tangent=False, relevant=relevant)
+        overflow = solver.Status.CONTACT_OVERFLOW
+        return energies, [None if failure is None else (*failure, failure[0] == overflow) for failure in failures]
+
+    def searching_limits(self, limits, searching):
+        """Return the host copy of the group limits with those of worlds that do not search replaced.
+
+        The copy only names the limits in the records and must be
+        representable; a world that failed may hold limits that are not
+        finite. Its groups take the largest limit of the searching worlds. The
+        device keeps every world's own limits, and the solve leaves such a
+        world out.
+        """
+        if not self._several:
+            return limits
+        mine = {name: value for name, value in limits.items() if searching[int(name.split("/", 1)[0])]}
+        largest = max(mine.values())
+        return {name: mine.get(name, largest) for name in limits}
+
     def freeze_reference(self, residual):
         solver = self.solver
         solver._criterion.freeze_reference(residual)
@@ -503,7 +623,11 @@ class _MonolithicProblem:
     def record_residual(self, energy, residual):
         solver = self.solver
         wp.copy(solver._stats_residual, residual)
-        solver._variational.update(objective_total=energy, residual=solver._stats_residual)
+        if self._several:
+            # The residual holds every world's rows; one objective value would be that of one world.
+            solver._variational.update(residual=solver._stats_residual)
+        else:
+            solver._variational.update(objective_total=energy, residual=solver._stats_residual)
 
     def linearize(self, iteration):
         """Assemble and scale the tangent; ``None`` when the assembly failed."""
@@ -545,7 +669,9 @@ class _MonolithicProblem:
         worst = packet["worst"][: len(criterion.rows.names)].astype(native, copy=False)
         limited = packet["limited"][: len(criterion.rows.names)]
         merit_square = native(packet["merit_square"][0])
-        if not np.all(np.isfinite(worst)) or not np.isfinite(merit_square):
+        if not self._several and (not np.all(np.isfinite(worst)) or not np.isfinite(merit_square)):
+            # With several worlds each world's conclusion says so, and a world that is not assessed any
+            # more may hold anything.
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite convergence summary")
         solver._rhs_norms_host = np.sqrt(linear["rhs_square"].astype(native, copy=False))
         raw_norms = np.sqrt(linear["raw_square"].astype(native, copy=False))
@@ -562,16 +688,21 @@ class _MonolithicProblem:
             self.record(name, "merit" + suffix + "_reference", float(np.sqrt(reference_squares / size)))
             if name != "global":
                 self.record(name, "raw_residual_" + name + "_norm", float(raw_norms[index]))
-        solver._variational["convergence_groups"] = {
-            group: {"ratio": float(value), "rounding_limited": int(count)}
-            for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
-        }
+        if not self._several:
+            # Group names repeat in every world: one dictionary would keep the last world's.
+            solver._variational["convergence_groups"] = {
+                group: {"ratio": float(value), "rounding_limited": int(count)}
+                for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
+            }
         # The conclusion, the merit and the limits of the next linear solve are the device's; the values
         # above are reported, not fed back.
-        conclusion = int(packet["conclusion"][0])
+        count = self.worlds.count
+        conclusions = tuple(int(value) for value in packet["conclusion"][:count])
+        merits = tuple(native(value) for value in packet["merit"][:count])
         limits = {name: native(packet["limit"][index]) for index, (name, _) in enumerate(self.blocks)}
-        merit = native(packet["merit"][0])
-        return Assessment(conclusion == iteration_device.CONVERGED, merit, caps, limits, conclusion)
+        return Assessment(
+            conclusions[0] == iteration_device.CONVERGED, merits[0], caps, limits, conclusions[0], conclusions, merits
+        )
 
     def merit(self):
         solver, criterion = self.solver, self.solver._criterion
@@ -617,22 +748,30 @@ class _MonolithicProblem:
         # COM/rotation increments, as in the existing publication contract.
         squares = np.where(self._step_physical, values[:, 3], values[:, 2])
         moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
-        row = dict(zip(iteration_device.TRIAL_COLUMNS, packet[groups], strict=True))
-        return Trial(
-            status=int(row["status"]),
-            merit=native(row["merit"]),
-            slope=native(row["slope"]),
-            energy_noise=native(row["energy_noise"]),
-            residual_noise=native(row["residual_noise"]),
-            slope_noise=native(row["slope_noise"]),
-            armijo=bool(row["armijo"]),
-            resnorm=bool(row["resnorm"]),
-            improved=bool(row["improved"]),
-            moved=moved,
-            unrepresentable=not bool(row["unrepresentable"]),
-            slope_dot=values[0, 0],
-            weighted=values[0, 1],
-        )
+        aggregate = self.solver._decisions.aggregate_host
+        self.trials = []
+        for world in range(self.worlds.count):
+            row = dict(zip(iteration_device.TRIAL_COLUMNS, packet[groups + world], strict=True))
+            self.trials.append(
+                Trial(
+                    status=int(row["status"]),
+                    merit=native(row["merit"]),
+                    slope=native(row["slope"]),
+                    energy_noise=native(row["energy_noise"]),
+                    residual_noise=native(row["residual_noise"]),
+                    slope_noise=native(row["slope_noise"]),
+                    armijo=bool(row["armijo"]),
+                    resnorm=bool(row["resnorm"]),
+                    improved=bool(row["improved"]),
+                    moved=moved,
+                    unrepresentable=not bool(row["unrepresentable"]),
+                    slope_dot=values[aggregate[world], 0],
+                    weighted=values[aggregate[world], 1],
+                )
+            )
+        # The decision of world 0; ``trials`` keeps every world's. A world that is not deciding has a row
+        # the device did not write.
+        return self.trials[0]
 
     def force_limits(self, limits):
         """Replace the limits the next posterior check holds each group's direction to.
@@ -735,6 +874,19 @@ class _MonolithicProblem:
             "problem_accept", (), [*accept.buffers, self.accept_mask], lambda: accept.run(self.accept_mask)
         )
 
+    def set_participation(self, worlds):
+        """Let the next linear solves act on the given worlds only; ``None`` restores every world.
+
+        The mask is written when it differs from what the device holds.
+        """
+        count = self.worlds.count
+        values = (1,) * count if worlds is None else tuple(int(bool(value)) for value in worlds)
+        if len(values) != count:
+            raise ValueError(f"The participation has {len(values)} entries, expected one per world ({count})")
+        if values != self._participation:
+            self.solver._linear.participation.assign(np.array(values, dtype=np.int32))
+            self._participation = values
+
     def refresh(self):
         """Refresh contact candidates; ``False`` when the refresh failed."""
         if self.solver._contact_spatial:
@@ -806,6 +958,11 @@ class _MonolithicProblem:
         self._launch_domain(accepted, candidate)
         return not bool(self.domain_flags.numpy().any())
 
+    def domain_worlds(self, accepted, candidate):
+        """Check all local charts and trial paths; return whether each world stays inside (one status read)."""
+        self._launch_domain(accepted, candidate)
+        return [not bool(flag) for flag in self.domain_flags.numpy()]
+
     def _launch_domain(self, accepted, candidate):
         """Write the domain flag of every world without reading it."""
         solver = self.solver
@@ -863,7 +1020,8 @@ class _MonolithicProblem:
             buffers.append(value)
         return buffers
 
-    def evaluate(self, state, dt, *, build_tangent):
+    def _evaluate(self, state, dt, build_tangent):
+        """Run the evaluation on the device and return its packet, one row per world, unread."""
         solver = self.solver
         self._set_timestep(dt)
         self._bind_evaluation()
@@ -924,25 +1082,85 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        # The only read of an evaluation; a failure message reads the flagged check's own array as well.
-        packet = self.evaluation_packet.numpy()
-        native = solver._numpy_dtype
-        flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
+        return self.evaluation_packet
+
+    def _check_failure(self, flags, world=None, detail=True):
+        """Return ``(status, message)`` of the first failed check among ``flags`` (one code per check), or ``None``.
+
+        With ``world``, the flags are those of that world of several and the
+        message describes it alone, as the message of the world by itself
+        does. Without ``detail`` the message is left empty and nothing is read.
+        """
+        solver = self.solver
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
-                raise _StepFailure(
-                    statuses.get(int(flags[index]), solver.Status.NONFINITE),
-                    # A callable message reads its own failure detail (only on this failure path).
-                    message(source) if callable(message) else f"{message}: {source.numpy().tolist()}",
-                )
+                status = statuses.get(int(flags[index]), solver.Status.NONFINITE)
+                if not detail:
+                    return status, ""
+                if world is not None:
+                    # The world's own code, which the packet brought; a callable message reads its detail.
+                    text = message(source, world) if callable(message) else f"{message}: {[int(flags[index])]}"
+                    return status, text
+                # A callable message reads its own failure detail (only on this failure path).
+                return status, message(source) if callable(message) else f"{message}: {source.numpy().tolist()}"
+        return None
+
+    def evaluate(self, state, dt, *, build_tangent):
+        """Evaluate E, r and, with ``build_tangent``, the tangent data of ``state``.
+
+        Raises:
+            _StepFailure: A check failed or a value is not finite, in any world.
+        """
+        solver = self.solver
+        # The only read of an evaluation; a failure message reads the flagged check's own array as well.
+        packet = self._evaluate(state, dt, build_tangent).numpy()
+        native = solver._numpy_dtype
+        flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
+        failure = self._check_failure(flags)
+        if failure is not None:
+            raise _StepFailure(*failure)
         energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
+        self._finish_evaluation(state, packet)
+        return energy, solver._complete_r, absolute
+
+    def evaluate_worlds(self, state, dt, *, build_tangent, relevant=None):
+        """Evaluate as :meth:`evaluate` does and report world by world instead of raising.
+
+        Returns ``(energies, residual, absolutes, failures)``: each world's
+        energy and absolute energy, the residual of all rows, and ``None`` or
+        ``(status, message)`` for each world. ``relevant`` names the worlds
+        whose failure the caller acts on; the message of any other world is
+        left empty, so that a world that has its conclusion costs no read.
+        """
+        solver = self.solver
+        # The only read of an evaluation, as in :meth:`evaluate`.
+        packet = self._evaluate(state, dt, build_tangent).numpy()
+        # The smallest det F of every world in this evaluation, failed worlds included.
+        self.min_det_f = packet[:, 2].copy()
+        native = solver._numpy_dtype
+        energies, absolutes = packet[:, 0].astype(native), packet[:, 1].astype(native)
+        failures = []
+        for world in range(self.worlds.count):
+            flags = packet[world, 3 : 3 + self.flags.shape[1]].astype(np.int32)
+            failure = self._check_failure(flags, world, detail=relevant is None or bool(relevant[world]))
+            if failure is None and (flags[0] or not np.isfinite(energies[world]) or not np.isfinite(absolutes[world])):
+                failure = (solver.Status.NONFINITE, "Nonfinite coupled E/r")
+            failures.append(failure)
+        if not all(failures):
+            self._finish_evaluation(state, packet)
+        return energies, solver._complete_r, absolutes, failures
+
+    def _finish_evaluation(self, state, packet):
+        """Keep what a successful evaluation leaves for the step's records and the next phases."""
+        solver = self.solver
+        native = solver._numpy_dtype
         solver._metrics["min_det_f"] = float(packet[:, 2].min())
-        if self._tet_minimum.size:
-            # Several tets: the min det F of each tet k (diagnostic) came with the packet.
+        if self._tet_minimum.size and not self._several:
+            # Several tets: the min det F of each tet k (diagnostic) came with the packet. With several
+            # worlds it is not kept: one tuple would be that of one world.
             tets = native(packet[0, 3 + self.flags.shape[1] :])
             solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in tets)
         solver._current_state = state
         solver._settle_cable_gauges()
-        return energy, solver._complete_r, absolute

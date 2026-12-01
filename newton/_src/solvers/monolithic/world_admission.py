@@ -262,6 +262,19 @@ class WorldRanges:
                 self._differs(world, "Model.shape_contact_pairs")
 
 
+def element_worlds(model, element_class):
+    """World of every element of a class of an admitted Model of several worlds.
+
+    The class is one of those listed world by world (``WORLD_START``); every
+    element lies in a world, which the admission has checked for all classes
+    but shapes.
+    """
+    starts = getattr(model, WORLD_START[element_class]).numpy().astype(np.int64)
+    # World w holds the elements from starts[w] up to starts[w + 1]; the last entry is the total.
+    indices = np.arange(int(starts[-1]), dtype=np.int64)
+    return np.searchsorted(starts[1:-1], indices, side="right").astype(np.int32)
+
+
 def several_worlds(model):
     """Whether the bodies and particles of ``model`` lie in more than one world.
 

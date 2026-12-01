@@ -8,6 +8,7 @@ import os
 import tempfile
 import warnings
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 
@@ -42,7 +43,8 @@ from .linear_types import (
     MonolithicLinearStatus,
 )
 from .material_inputs import _MaterialInputs
-from .problem import _MonolithicProblem
+from .pcg_common import row_worlds
+from .problem import STEP_CLASSES, _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
 from .segment_graph import _SegmentGraphCache
@@ -60,7 +62,7 @@ from .solver_types import (
     _SolverMonolithicInternalConfig,
     _StepFailure,
 )
-from .step_control import _StepControl
+from .step_control import COUNTERS, _StepControl
 from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
@@ -80,15 +82,16 @@ def _diagnostic_snapshot(array):
 class _AbsentTet:
     """Stand in for a scene without a tet: no rows or energy, and an undeformed det F."""
 
-    def __init__(self, model, dtype):
+    def __init__(self, model, dtype, world_count=1):
         device = model.device
         self.ids = wp.zeros(0, dtype=int, device=device)
         self.mapping = wp.full(model.particle_count, -1, dtype=int, device=device)
         self.residual = wp.zeros(0, dtype=wp.vec3d if dtype == wp.float64 else wp.vec3, device=device)
         self.absolute = wp.zeros_like(self.residual)
         self.parts = wp.zeros(0, dtype=dtype, device=device)
-        self.min_det_f = wp.ones(1, dtype=dtype, device=device)  # one world
-        self.flags = wp.zeros(1, dtype=int, device=device)
+        # One entry per world.
+        self.min_det_f = wp.ones(world_count, dtype=dtype, device=device)
+        self.flags = wp.zeros(world_count, dtype=int, device=device)
         self.physics = SimpleNamespace(dynamic_mass_diagonal=wp.zeros(0, dtype=float, device=device))
 
     def evaluate(self, *args, **kwargs):
@@ -317,13 +320,6 @@ class SolverMonolithic(SolverBase):
         self._layout = layout
         # Where each world holds its tet rows (tet_rows.py); one block for one world.
         self._x_step = wp.vec2i(*layout.tet_row_step())
-        if self._actors.world_count > 1:
-            # The actor table, the layout, the tree packing and the contact sample table take several worlds;
-            # contact, the Newton loop and publication do not yet.
-            raise ValueError(
-                f"SolverMonolithic does not solve several worlds yet: the Model has {self._actors.world_count} "
-                "worlds. Build one solver per world"
-            )
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
         self._articulation_actor = articulation_view(self._articulation_actors)
         # Every tet actor (one per connected tet body, contiguous rows in k order) shares one tet objective.
@@ -359,6 +355,12 @@ class SolverMonolithic(SolverBase):
 
         # Physical term owners, in producer order.
         self._has_tet = tet_actor is not None
+        worlds = self._actors.world_count
+        tet_world = None
+        if self._has_tet and worlds > 1:
+            # Every tet element lies in one world (the tet objective checks it against all four nodes).
+            first = model.tet_indices.numpy().reshape(-1, 4)[:, 0]
+            tet_world = model.particle_world.numpy()[first].astype(np.int32)
         self._tet = (
             TetObjective(
                 model,
@@ -368,10 +370,12 @@ class SolverMonolithic(SolverBase):
                 dtype=self._dtype,
                 actor=tet_actor,
                 allow_cloth=bool(self._materials is not None and self._materials.cloth),
+                tet_world=tet_world,
+                world_count=worlds,
                 element_tet=self._actors.element_tet if self._actors.tet_count > 1 else None,
             )
             if self._has_tet
-            else _AbsentTet(model, self._dtype)
+            else _AbsentTet(model, self._dtype, worlds)
         )
         self._particle_mapping = self._tet.mapping
         self._dynamic_ids_host = self._tet.ids.numpy().copy()
@@ -410,7 +414,13 @@ class SolverMonolithic(SolverBase):
             global_columns.append(pattern.global_columns)
             internal_rows, internal_columns = pattern.ax_rows, pattern.ax_columns
             self._tet_assembly = create_tet_assembly_workspace(
-                pattern, tet_count=model.tet_count, device=device, physics=self._tet.physics, dtype=self._dtype
+                pattern,
+                tet_count=model.tet_count,
+                device=device,
+                physics=self._tet.physics,
+                dtype=self._dtype,
+                tet_world=tet_world,
+                world_count=worlds,
             )
         self._rigid_triplet_offset = sum(len(rows) for rows in global_rows)
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())
@@ -450,6 +460,7 @@ class SolverMonolithic(SolverBase):
             _materials=self._materials,
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
+            # The capacities given are those of one world: the objective and its pool give every world that share.
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -565,7 +576,9 @@ class SolverMonolithic(SolverBase):
         self._self_collision.bind(self._articulation_actors)
         self._self_collision.check()
         self._states = self._make_states()
-        self._states.worlds.declare("row", layout.scalar_dof_count)
+        self._states.worlds.declare(
+            "row", layout.scalar_dof_count, row_worlds(layout) if layout.world_count > 1 else None
+        )
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
         worlds = self._states.worlds
@@ -711,6 +724,11 @@ class SolverMonolithic(SolverBase):
         iteration_device.initialize(self)
         self._gauges = CableGauges(self)
         self._control = _StepControl(self._states.worlds.count, tuple(self.Status), device=device)
+        # Per world: a contact force of the candidate is not finite (joint, particle, body), and whether the
+        # world is selected by a publication or a rollback.
+        self._force_worlds = wp.zeros((self._states.worlds.count, 3), dtype=int, device=device)
+        self._publish_mask = wp.zeros(self._states.worlds.count, dtype=int, device=device)
+        self._publish_plan = self._restart_plan = self._parked = None
         self._problem = _MonolithicProblem(self)
 
     def create_control(self):
@@ -938,8 +956,9 @@ class SolverMonolithic(SolverBase):
             history.contact_particle_force.numpy(),
             history.contact_body_force.numpy(),
             history.contact_joint_force.numpy(),
-            bool(history.force_valid.numpy()[0]),
-            int(history.force_generation.numpy()[0]),
+            # One entry per world: the forces are valid when every world's are, as of the oldest publication.
+            bool(history.force_valid.numpy().all()),
+            int(history.force_generation.numpy().min()),
             cable_torque=None if torque is None else torque.numpy(),
         )
 
@@ -987,6 +1006,82 @@ class SolverMonolithic(SolverBase):
     def _failed_inputs(status):
         """Per input check, whether it failed in any world of the status read back."""
         return status.any(axis=0)
+
+    def _report_inputs(self, input_status, root_flags, targets, world=None):
+        """Raise the first failed input check, in the order the checks were made.
+
+        The flags are those read back, of every world or, with ``world``, the
+        rows of that world alone. ``targets`` reports the joint terms' targets
+        at its place among the checks.
+        """
+        input_failed = self._failed_inputs(input_status)
+        for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
+            if input_failed[index]:
+                raise ValueError(f"Invalid articulation control: {name}")
+        targets()
+        if self._floating.count:
+            self._floating.report_controls(root_flags, world)
+        if input_failed[3]:
+            raise ValueError("Articulation requires finite forces and zero spatial torque")
+
+    def _park(self, refused):
+        """Replace the refused worlds of the solver's own states by the Model's initial state.
+
+        A world refused at the start of the step takes no part in it and
+        nothing of it is published, but the kernels that run over every world
+        still read it: the candidate query, for one, bounds all worlds
+        together and would fail them all on a position that is not finite.
+        Parked at the Model's initial state, which is finite and valid, the
+        world's coordinates concern no other world. Its frozen forces, taken
+        before the park, may still be what was refused; they stay in its rows.
+        """
+        self._publish_mask.assign(np.array(refused, dtype=np.int32))
+        for state in (self._original, self._accepted, self._trial):
+            fields = self._states.copy_fields(self._parked, state)
+            plan = self._park_plans.get(id(state))
+            if plan is None or not plan.matches(fields):
+                plan = self._park_plans[id(state)] = self._states.worlds.plan(fields)
+            plan.run(self._publish_mask)
+
+    def _restart_outside_worlds(self):
+        """Put the worlds whose predicted point leaves a local chart back to the step start.
+
+        The fallback of one world, world by world: with native poses (rigid
+        actors, floating roots) the whole state and its step increments return
+        to the step start; otherwise the tree coordinates do, at rest.
+        """
+        outside = [not inside for inside in self._problem.domain_worlds(self._accepted, self._accepted)]
+        if not any(outside):
+            return
+        self._publish_mask.assign(np.array(outside, dtype=np.int32))
+        if self._rigid.count or self._floating.count:
+            fields = self._states.copy_fields(self._original, self._accepted)
+            fields.extend(
+                (f"step.{index}", source, target, element_class)
+                for index, (source, target, element_class) in enumerate(
+                    zip(self._steps[id(self._original)], self._steps[id(self._accepted)], STEP_CLASSES, strict=True)
+                )
+            )
+            if self._restart_plan is None or not self._restart_plan.matches(fields):
+                self._restart_plan = self._states.worlds.plan(fields)
+            self._restart_plan.run(self._publish_mask)
+            return
+        k, accepted = self._kinematics, self._accepted
+        if (accepted.joint_q.shape, accepted.joint_qd.shape) != ((k.count,), (k.count,)):
+            raise ValueError("Tree coordinates and rates must follow the tree DOFs to restart a world's predictor")
+        wp.launch(
+            kernels.restart_joints,
+            k.count,
+            [
+                self._objective.qn,
+                self._states.worlds.world("tree_dof"),
+                self._publish_mask,
+                accepted.joint_q,
+                accepted.joint_qd,
+                self._joint_step(accepted),
+            ],
+            device=self.model.device,
+        )
 
     def step(self, state_in, state_out, control, contacts=None, dt=0.0):
         if self._materials is not None:
@@ -1059,33 +1154,68 @@ class SolverMonolithic(SolverBase):
                 [self._input_status, terms.status, self._floating.control_flags, self._rigid._torque_flag]
             )
         values = packet.read()
-        report_in(values)
+        several = self._states.worlds.count > 1
+        # With several worlds: the first failed check of each world's state and inputs. Such a world
+        # ends the step with that failure and is rolled back; the others go on. One world raises.
+        refused = None
+        if several:
+            refused = report_in(values, by_world=True)
+        else:
+            report_in(values)
         if deferred is not None:
             raise deferred
         if report_out is not None:
-            report_out(values)
+            if several:
+                for world, message in enumerate(report_out(values, by_world=True)):
+                    refused[world] = refused[world] or message
+            else:
+                report_out(values)
         if invalid is not None:
             raise ValueError(f"Invalid articulation control: {invalid}")
         input_status, term_status, root_flags, rigid_torque = values[inputs]
-        input_failed = self._failed_inputs(input_status)
-        for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
-            if input_failed[index]:
-                raise ValueError(f"Invalid articulation control: {name}")
-        if terms_checked:
-            terms.report_targets(term_status)
-            terms.gather_targets(control)
+
+        def take_targets():
+            if terms_checked:
+                terms.gather_targets(control)
+            else:
+                # Without joint controls this returns; with an invalid array it raises for the array.
+                terms.snapshot_targets(control)
+
+        def report_targets(status=term_status):
+            if terms_checked:
+                terms.report_targets(status)
+            take_targets()
+
+        if several:
+            for world in range(len(refused)):
+                try:
+                    self._report_inputs(
+                        input_status[world : world + 1],
+                        root_flags[world : world + 1],
+                        partial(terms.report_targets, term_status[world : world + 1])
+                        if terms_checked
+                        else (lambda: None),
+                        world,
+                    )
+                except ValueError as error:
+                    refused[world] = refused[world] or str(error)
+            take_targets()
+            # One value for the batch: it enters diagnostics only.
+            self._floating.has_torque = bool(root_flags[:, 1].any()) if self._floating.count else False
         else:
-            # Without joint controls this returns; with an invalid array it raises for the array.
-            terms.snapshot_targets(control)
-        if self._floating.count:
-            self._floating.report_controls(root_flags)
-        if input_failed[3]:
-            raise ValueError("Articulation requires finite forces and zero spatial torque")
-        self._rigid.prepare(state_in, control, dt, torque=rigid_torque)
+            self._report_inputs(input_status, root_flags, report_targets)
+        if not several:
+            self._rigid.prepare(state_in, control, dt, torque=rigid_torque)
         if self._original is None:
-            self._original = self._states.copy(state_in)
-            self._accepted = self._states.copy(state_in)
-            self._trial = self._states.copy(state_in)
+            # The incoming state was checked above; with several worlds a world of it may have been refused.
+            copy = self._states._copy_unchecked if several else self._states.copy
+            self._original = copy(state_in)
+            self._accepted = copy(state_in)
+            self._trial = copy(state_in)
+            if several:
+                # Where a refused world is parked (see ``_park``): made once, with the solver's states.
+                self._parked = self._states.create(dt=dt)
+                self._park_plans = {}
             # Acceptance copies the trial into the accepted state, so each state keeps its increments.
             self._steps = {
                 id(state): tuple(wp.zeros_like(a) for a in self._external_steps)
@@ -1097,7 +1227,14 @@ class SolverMonolithic(SolverBase):
                 increment.zero_()
             self._steps[id(state)][4].fill_(wp.quat_identity(self._dtype))
             self._steps[id(state)][6].fill_(wp.quat_identity(self._dtype))
-        self._prepare_step(state_in, state_out, dt)
+        source = state_in
+        if several:
+            # The step starts from the solver's own copy, in which a refused world is parked.
+            if any(message is not None for message in refused):
+                self._park([message is not None for message in refused])
+            source = self._original
+            self._rigid.prepare(source, control, dt, torque=rigid_torque)
+        self._prepare_step(source, state_out, dt)
         self._step_generation += 1
         self._metrics = {
             "matrix_assembly_count": 0,
@@ -1117,7 +1254,12 @@ class SolverMonolithic(SolverBase):
             cable_preconditioner.step_shift_max.zero_()
         k, obj = self._kinematics, self._objective
         k.evaluate_state(self._accepted)
-        if not self._domain(self._accepted):
+        if several:
+            self._restart_outside_worlds()
+            for world, message in enumerate(refused):
+                if message is not None:
+                    self._control.conclude(world, self.Status.NONFINITE, message, "input")
+        elif not self._domain(self._accepted):
             # Native poses (rigid actors, floating roots) fall back to the whole step start.
             if self._rigid.count or self._floating.count:
                 self._accepted.assign(self._original)
@@ -1135,9 +1277,24 @@ class SolverMonolithic(SolverBase):
         # Not named ``control``: that is the step's control input.
         record = self._control
         publishing = concluded = False
+        # With several worlds: what became of each, ``(status, message, phase, published)``.
+        outcome = None
         try:
             status = self._iterate_articulation(dt)
-            if not record.failed and self._can_publish(status) and self._validate_final(dt, status):
+            if record.world_count > 1 and not record.failed:
+                # Every world is published or rolled back by its own conclusion.
+                publishing = True
+                outcome = self._publish_worlds(state_out, dt)
+                status, failure = self._batch_summary(outcome)
+                published = all(world[3] for world in outcome)
+                # The step's counters are the sums over the worlds; its scalars stay those of the batch.
+                tally = record.tally
+                for name in COUNTERS:
+                    if name in self._metrics or tally[name].any():
+                        self._metrics[name] = int(tally[name].sum())
+                if not np.isnan(tally["min_det_f"]).all():
+                    self._metrics["min_det_f"] = float(np.nanmin(tally["min_det_f"]))
+            elif not record.failed and self._can_publish(status) and self._validate_final(dt, status):
                 publishing = True
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
@@ -1172,7 +1329,8 @@ class SolverMonolithic(SolverBase):
         finally:
             try:
                 if not published:
-                    self._restore(state_out)
+                    if outcome is None:
+                        self._restore(state_out)
                     for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                         self._variational.pop(key, None)
                 if isinstance(self._variational.get("residual"), wp.array):
@@ -1204,7 +1362,11 @@ class SolverMonolithic(SolverBase):
                 # The record is written only for a step that concluded: while an exception propagates
                 # (any kind, an interrupt included) it keeps the previous step's entry and generation.
                 if concluded:
-                    record.publish(self._last_stats, published)
+                    record.publish(
+                        self._last_stats,
+                        published,
+                        None if outcome is None else [(world[0], world[2], world[3]) for world in outcome],
+                    )
             finally:
                 # Nothing stays pending between steps, so entries called outside a step see only
                 # their own failure.
@@ -1212,12 +1374,37 @@ class SolverMonolithic(SolverBase):
         stats = self._last_stats
         stopped = not stats.converged and not stats.rolled_back
         detail = dict(stats.variational)
+        if outcome is not None:
+            # The summary above names the batch; each world's own conclusion and whether it was published.
+            detail["worlds"] = tuple(
+                {"status": world[0].value, "failure": world[1], "phase": world[2], "published": world[3]}
+                for world in outcome
+            )
+            statuses = [world[0].value for world in outcome]
+            detail["world_status_counts"] = {name: statuses.count(name) for name in sorted(set(statuses))}
+        elif record.world_count > 1:
+            # The batch failed as a whole: no world was published, each with the batch's failure unless it
+            # had concluded on its own before.
+            detail["worlds"] = tuple(
+                {
+                    "status": (stats.status if world is None else world[0]).value,
+                    "failure": stats.failure_reason if world is None or world[1] is None else world[1],
+                    "phase": "exception" if world is None else world[2],
+                    "published": False,
+                }
+                for world in record.worlds
+            )
         detail.update(
             publication_status="STOPPED_ACCEPTED" if stopped else "CONVERGED" if stats.converged else "HARD_FAILURE",
             publish_policy=self._coupled_publish_policy,
             alignment_policy=self._contact.alignment_policy,
             energy_acceptance="variational" if self._conservative_energy() else "heuristic",
-            accepted_count=sum(bool(t.get("accepted")) for t in detail["trials"]),
+            # Trial records are kept for one world; several worlds count their accepted trials in the control.
+            accepted_count=(
+                sum(bool(t.get("accepted")) for t in detail["trials"])
+                if outcome is None
+                else sum(self._control.accepted)
+            ),
         )
         detail["zero_accepted_publication"] = stopped and detail["accepted_count"] == 0
         if stopped:
@@ -1260,6 +1447,127 @@ class SolverMonolithic(SolverBase):
             )
         )
 
+    def _can_publish_world(self, status, accepted):
+        """Whether a world that concluded with ``status`` after ``accepted`` accepted trials may be published."""
+        return status == self.Status.SUCCESS or (
+            self._coupled_publish_policy in ("last_accepted", "current_iterate")
+            and status
+            in (
+                self.Status.NONLINEAR_MAX_ITERATIONS,
+                self.Status.NONLINEAR_STAGNATION,
+                self.Status.REGULARIZATION_EXHAUSTED,
+            )
+            and (self._coupled_publish_policy == "current_iterate" or accepted > 0)
+        )
+
+    def _batch_status(self, statuses):
+        """The status that names a batch: of the first world that failed, else that stopped, else SUCCESS."""
+        stopped = (
+            self.Status.NONLINEAR_MAX_ITERATIONS,
+            self.Status.NONLINEAR_STAGNATION,
+            self.Status.REGULARIZATION_EXHAUSTED,
+        )
+        failed = next((status for status in statuses if status != self.Status.SUCCESS and status not in stopped), None)
+        if failed is not None:
+            return failed
+        return next((status for status in statuses if status != self.Status.SUCCESS), self.Status.SUCCESS)
+
+    def _batch_summary(self, outcome):
+        """The status and failure reason that name a batch of worlds: those of its most severe world.
+
+        A failed world comes before one that stopped without converging, and
+        that before a converged one; among equals the first world.
+        """
+        status = self._batch_status([world[0] for world in outcome])
+        first = next(world for world in outcome if world[0] == status)
+        return status, first[1]
+
+    def _publish_worlds(self, state_out, dt):
+        """Publish every world that may be published and roll the others back; return what became of each.
+
+        A world is a candidate when the publish policy admits its conclusion.
+        The candidates are checked as the single candidate of one world is:
+        re-evaluated and assessed, their inertia and contact forces checked,
+        bound and validated. A candidate that fails a check is rolled back
+        with that failure; the others are not affected. Published worlds are
+        copied to ``state_out``; the others keep what ``state_out`` held
+        before the step.
+
+        Returns one ``(status, message, phase, published)`` per world.
+        """
+        control, problem, k = self._control, self._problem, self._kinematics
+        count = control.world_count
+        final = list(control.worlds)
+        candidates = [self._can_publish_world(final[world][0], control.accepted[world]) for world in range(count)]
+
+        def reject(world, status, message, phase):
+            if candidates[world]:
+                candidates[world] = False
+                final[world] = (status, message, phase)
+
+        def reject_failures(failures, phase):
+            for world, failure in enumerate(failures):
+                if failure is not None:
+                    reject(world, failure[0], failure[1], phase)
+
+        nonfinite = self.Status.NONFINITE
+        if any(candidates):
+            energies, residual, failures = problem.evaluate_accepted_worlds(dt, candidates)
+            reject_failures(failures, "evaluate")
+            control.note("min_det_f", candidates, problem.min_det_f)
+        if any(candidates):
+            scale, failures = problem.linearize_worlds(self._metrics["nonlinear_iterations"])
+            reject_failures(failures, "assemble")
+            control.count("matrix_assembly_count", candidates)
+        if any(candidates):
+            assessment = measure(self, residual, self._reference_residual, scale)
+            problem.record_residual(energies[0], residual)
+            inside = problem.domain_worlds(self._accepted, self._accepted)
+            for world in range(count):
+                if assessment.conclusions[world] == iteration_device.NONFINITE:
+                    # As the assessment of one world raises before the gates below.
+                    reject(world, nonfinite, "Nonfinite convergence summary", "assess")
+                elif not np.isfinite(energies[world]):
+                    reject(world, nonfinite, "Final coupled candidate contains nonfinite E/r/scale", "final")
+                elif not inside[world]:
+                    reject(world, nonfinite, "Final coupled candidate left the local domain", "final")
+                elif (
+                    final[world][0] == self.Status.SUCCESS
+                    and assessment.conclusions[world] != iteration_device.CONVERGED
+                ):
+                    reject(
+                        world,
+                        self.Status.NONLINEAR_STAGNATION,
+                        "Final coupled candidate failed strict physical gates",
+                        "final",
+                    )
+        if any(candidates) and k.count:
+            # A PD-stabilized B cannot certify the candidate's physical inertia.
+            k.check_inertia()
+            for world, flag in enumerate(k.inertia_flags.numpy()):
+                if flag:
+                    reject(
+                        world, nonfinite, "Articulation inertia must be positive definite on every free DOF", "publish"
+                    )
+        if any(candidates):
+            failures = [None] * count
+            self._finish_candidate(self._accepted, dt, failures=failures)
+            reject_failures(failures, "publish")
+        if any(candidates):
+            self._states.bind(self._accepted, dt=dt)
+            for world, message in enumerate(self._states.validate(self._accepted, by_world=True)):
+                if message is not None:
+                    reject(world, nonfinite, message, "publish")
+        # Published worlds take the candidate. Nothing of the other worlds is written: they keep what the
+        # output state held before the step, which is their rollback.
+        if any(candidates):
+            fields = self._states.copy_fields(self._accepted, state_out)
+            if self._publish_plan is None or not self._publish_plan.matches(fields):
+                self._publish_plan = self._states.worlds.plan(fields)
+            self._publish_mask.assign(np.array(candidates, dtype=np.int32))
+            self._publish_plan.run(self._publish_mask)
+        return [(*final[world], candidates[world]) for world in range(count)]
+
     def _iterate_articulation(self, dt):
         """Run the Newton loop and return its status.
 
@@ -1281,13 +1589,17 @@ class SolverMonolithic(SolverBase):
 
     def _prepare_step(self, state_in, state_out, dt):
         self._dt = dt
+        # One generation per world; the step's counter passes them all.
         self._step_generation = max(
             self._step_generation,
-            int(state_in._monolithic_coupled.force_generation.numpy()[0]),
-            int(state_out._monolithic_coupled.force_generation.numpy()[0]),
+            int(state_in._monolithic_coupled.force_generation.numpy().max()),
+            int(state_out._monolithic_coupled.force_generation.numpy().max()),
         )
         if self._out_backup is None:
-            self._out_backup = self._states.copy(state_out)
+            # With several worlds the output state may hold a world that was refused; nothing of such a
+            # world is written, so its backup is never used.
+            several = self._states.worlds.count > 1
+            self._out_backup = (self._states._copy_unchecked if several else self._states.copy)(state_out)
         else:
             self._out_backup.assign(state_out)
         wp.copy(self._frozen_force, state_in.particle_f)
@@ -1432,7 +1744,13 @@ class SolverMonolithic(SolverBase):
         displacement = self._problem.difference(self._accepted, self._trial)
         return displacement if device_result else displacement.numpy().copy()
 
-    def _assemble(self, iteration, *, device_result=False):
+    def _assemble(self, iteration, *, device_result=False, failures=None):
+        """Assemble the tangent of the current evaluation and scale it; return ``(None, scale)``.
+
+        A failed assembly or scaling raises. With ``failures``, a list with one
+        entry per world, each world's failure is stored there as ``(status,
+        message)`` instead, and the scale is ``None`` when no world is left.
+        """
         k, linear, obj = self._kinematics, self._linear, self._objective
         self._assembly_sequence += 1
         self._generation = MonolithicLinearGeneration(
@@ -1443,8 +1761,12 @@ class SolverMonolithic(SolverBase):
             history_epoch=self._step_generation,
         )
         assembly = linear.begin_assembly(self._generation)
-        self._problem.assemble(assembly, self._dt)
-        self._require_linear(linear.finalize_assembly(generation=self._generation).status)
+        self._problem.assemble(assembly, self._dt, failures=failures)
+        status = linear.finalize_assembly(generation=self._generation).status
+        if failures is None:
+            self._require_linear(status)
+        elif not self._linear_worlds(failures, linear.assembly_statuses):
+            return None, None
         wp.launch(
             kernels.dynamic_diagonal,
             self._diagonal.size,
@@ -1480,7 +1802,10 @@ class SolverMonolithic(SolverBase):
             )
         else:
             status = linear.build_scaling(self._diagonal, epsilon_d=epsilon_d, generation=self._generation)
-        self._require_linear(status)
+        if failures is None:
+            self._require_linear(status)
+        elif not self._linear_worlds(failures, linear.world_statuses):
+            return None, None
         self._gauges.commit(linear._cable_preconditioner)
         self._metrics["matrix_assembly_count"] += 1
         return None, linear.scale if device_result else linear.scale.numpy().astype(self._numpy_dtype)
@@ -1562,7 +1887,13 @@ class SolverMonolithic(SolverBase):
             return False
         return True
 
-    def _finish_candidate(self, state, dt):
+    def _finish_candidate(self, state, dt, *, failures=None):
+        """Publish the contact forces of the candidate into its history and check that they are finite.
+
+        A force that is not finite raises. With ``failures``, a list with one
+        entry per world, the world of such a force gets ``(status, message)``
+        there instead.
+        """
         history = getattr(state, self._states.namespace)
         arrays = [history.contact_joint_force, history.contact_particle_force, history.contact_body_force]
         torque = getattr(history, "contact_cable_torque", None)
@@ -1576,18 +1907,37 @@ class SolverMonolithic(SolverBase):
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
         for pair in self._variational.get("actor_contact_pairs", ()):
             pair["force_generation"] = self._step_generation
-        self._force_status.zero_()
-        for index, array in enumerate(arrays):
-            values = state_checks.scalar_view(array)
-            if values.size:
-                wp.launch(
-                    state_checks.finite,
-                    values.size,
-                    [values, self._force_status, min(index, 2)],
-                    device=self.model.device,
-                )
-        if self._force_status.numpy().any():
-            raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
+        if failures is not None:
+            # By world: the forces follow the Model's DOFs, particles and bodies.
+            worlds = self._states.worlds
+            self._force_worlds.zero_()
+            for index, (array, element_class) in enumerate(
+                zip(arrays, ("joint_dof", "particle", "body"), strict=False)
+            ):
+                values = state_checks.scalar_view(array)
+                if values.size:
+                    wp.launch(
+                        state_checks.finite_in_world,
+                        values.size,
+                        [values, values.size // array.shape[0], worlds.world(element_class), self._force_worlds, index],
+                        device=self.model.device,
+                    )
+            for world, flags in enumerate(self._force_worlds.numpy()):
+                if flags.any():
+                    failures[world] = (self.Status.NONFINITE, "Final contact force is nonfinite")
+        else:
+            self._force_status.zero_()
+            for index, array in enumerate(arrays):
+                values = state_checks.scalar_view(array)
+                if values.size:
+                    wp.launch(
+                        state_checks.finite,
+                        values.size,
+                        [values, self._force_status, min(index, 2)],
+                        device=self.model.device,
+                    )
+            if self._force_status.numpy().any():
+                raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
         history.force_generation.fill_(self._step_generation)
         history.force_valid.fill_(1)
         self._variational["contact_model"] = self._contact.contact_model
@@ -1645,6 +1995,28 @@ class SolverMonolithic(SolverBase):
     @property
     def last_stats(self):
         return self._last_stats
+
+    @property
+    def world_results(self):
+        """The record of the last concluded step, one entry per world, on the solver's device.
+
+        Each entry holds the world's status (an index into :attr:`Status`),
+        whether it was published and converged, where a failure arose, and its
+        own counters of the step. It is written once when a step concludes;
+        a step that raises leaves the previous one. Treat it as read-only.
+        """
+        return self._control.record
+
+    def read_world_results(self):
+        """Return :attr:`world_results` as a NumPy structured array (one blocking read)."""
+        return self._control.read()
+
+    def _linear_worlds(self, failures, statuses) -> bool:
+        """Store the failed linear status of each world that has no failure yet; return whether a world is left."""
+        for world, status in enumerate(statuses):
+            if failures[world] is None:
+                failures[world] = self._linear_failure(status)
+        return not all(failures)
 
     def _require_linear(self, status: MonolithicLinearStatus) -> None:
         """Raise a failed linear status for callers outside the Newton loop."""
