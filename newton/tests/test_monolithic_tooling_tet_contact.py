@@ -27,6 +27,8 @@ from newton.examples.softbody.monolithic_soft_ball import DENSITY, POISSON_RATIO
 from scripts.monolithic_reference import tet_bitwise_trace, tet_contact_criteria, tet_contact_oracle
 from scripts.monolithic_reference.tet_contact_criteria import (
     FROZEN_GATES,
+    FROZEN_METHOD,
+    FROZEN_METHOD_SHA256,
     TET_CONSTANTS,
     Body,
     TetEnergy,
@@ -75,6 +77,8 @@ TOOL_SHA = hashlib.sha256(tet_bitwise_trace.TOOL.read_bytes()).hexdigest()
 # The ladder's first rung (draft gates) is exercised with an explicit draft copy.
 DRAFT_GATES = dict(GATES, status="draft")
 METHOD = FIXTURES / "tet_contact_method_draft_v1.json"
+# The recipes' solver normal_smoothing: what the solver's tet contact takes when the method omits it.
+SOLVER_SMOOTHING = json.loads(RECIPES["E1"].read_text())["solver"]["normal_smoothing"]
 
 
 def _current_constants():
@@ -94,7 +98,7 @@ def _tet_config(method=None, **changes):
         "normal_stiffness": float(tet["normal_stiffness"]),
         "thickness": float(tet["thickness"]),
         "candidate_padding": float(tet.get("candidate_padding", tet["thickness"])),
-        "normal_smoothing": float(tet.get("normal_smoothing", 0.0)),
+        "normal_smoothing": float(tet.get("normal_smoothing", SOLVER_SMOOTHING)),
     }
     config.update(changes)
     return config
@@ -403,6 +407,7 @@ class TestEnergyAndForce(unittest.TestCase):
         base = {
             "arguments": {"tet_contact": "method"},
             "method": json.loads(METHOD.read_text()),
+            "recipe": json.loads(RECIPES["E1"].read_text()),
             "source": str(ROOT),
             "source_sha": "HEAD",
         }
@@ -416,6 +421,8 @@ class TestEnergyAndForce(unittest.TestCase):
                 ({"tet_contact_config": {k: v for k, v in _tet_config().items() if k != "distance_window"}}, "lacks"),
                 ({"tet_contact_config": _tet_config(distance_window=41.0)}, "constants at the run's commit"),
                 ({"tet_contact_config": _tet_config(thickness=0.001)}, "method file"),
+                # The method omits normal_smoothing: the solver took the recipe's, and so must the record.
+                ({"tet_contact_config": _tet_config(normal_smoothing=2.0e-4)}, "recipe's solver normal_smoothing"),
             ):
                 with self.subTest(text=text):
                     config, reason = tet_contact_identity({**base, **manifest_change})
@@ -428,6 +435,12 @@ class TestEnergyAndForce(unittest.TestCase):
         committed, reason = tet_contact_criteria.committed_tet_constants({**base, "source_sha": "0" * 40})
         self.assertIsNone(committed)
         self.assertIn("cannot read", reason)
+        # A retired source worktree: the commit is read from the judge's repository (shared object store).
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        retired = {**base, "source": str(ROOT / "no-such-retired-worktree"), "source_sha": head}
+        committed, reason = tet_contact_criteria.committed_tet_constants(retired)
+        self.assertIsNone(reason)
+        self.assertEqual(set(committed), set(TET_CONSTANTS))
 
     def test_deep_samples_have_a_tet_penalty(self):
         """Samples deep inside the other body, with no target triangle within eps + padding of any of them, still
@@ -503,10 +516,52 @@ class TestEnergyAndForce(unittest.TestCase):
         moved[len(v) :, 2] -= 6.0e-4
         reach = 0.001
         previous = relative_approach(b, a, rest, rest, reach, np.empty(0, dtype=np.int64))[1]
-        self.assertEqual(len(previous), 0)
+        # Only the vertex sample over the raised corner (0.87 mm) is within reach before; the rest enter it.
+        self.assertEqual(len(previous), 1)
         value, near = relative_approach(b, a, rest, moved, reach, previous)
         self.assertGreater(len(near), 0)
         self.assertAlmostEqual(value, 6.0e-4, delta=1e-9)
+
+    def test_tet_penalty_covers_a_smoothing_wider_than_the_padding(self):
+        """With the method's smoothing wider than the candidate padding, samples beyond eps + padding but within the
+        loaded range eps + smoothing + kappa log M still carry the solver's penalty: the result equals a judge pad
+        that holds everything."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        rest = np.vstack([v, v + np.array([0.0, 0.0, 0.04 + 1.5e-3])])
+        tet_all = np.vstack([tets, tets + len(v)])
+        a = Body(0, (0, len(v)), (0, len(tets)), tet_all, rest)
+        b = Body(1, (len(v), 2 * len(v)), (len(tets), 2 * len(tets)), tet_all, rest)
+        config = _tet_config(json.loads(FROZEN_METHOD.read_text()), normal_smoothing=2.0e-3)
+        reach = config["thickness"] + config["candidate_padding"]
+        energy = tet_contact_criteria.tet_tet_penalty(b, a, rest, reach, config)
+        reference = tet_contact_criteria.tet_tet_penalty(b, a, rest, 0.05, config)
+        self.assertGreater(reference, 0.0)
+        self.assertAlmostEqual(energy, reference, delta=1e-12 * reference)
+
+    def test_relative_approach_includes_vertex_samples(self):
+        """A cube that comes down corner first: its corner vertex sample is the only sample within reach, and its
+        0.3 mm drop is the approach (the P1Q3 points near that corner stay beyond reach)."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        axis = np.ones(3) / np.sqrt(3.0)
+        down = np.array([0.0, 0.0, -1.0])
+        cross, cosine = np.cross(axis, down), float(axis @ down)
+        skew = np.array([[0.0, -cross[2], cross[1]], [cross[2], 0.0, -cross[0]], [-cross[1], cross[0], 0.0]])
+        rotation = np.eye(3) + skew + skew @ skew / (1.0 + cosine)
+        upper = (v - v.mean(axis=0)) @ rotation.T
+        corner = int(np.argmin(upper[:, 2]))
+        upper += np.array([0.0, 0.0, v[:, 2].max() + 8.0e-4]) - upper[corner]
+        rest = np.vstack([v, upper])
+        tet_all = np.vstack([tets, tets + len(v)])
+        a = Body(0, (0, len(v)), (0, len(tets)), tet_all, rest)
+        b = Body(1, (len(v), 2 * len(v)), (len(tets), 2 * len(tets)), tet_all, rest)
+        moved = rest.copy()
+        moved[len(v) :, 2] -= 3.0e-4
+        reach = 0.001
+        self.assertGreater(surface_signed_distance(b.samples(rest), a.tri_points(rest), reach)[0].min(), reach)
+        previous = relative_approach(b, a, rest, rest, reach, np.empty(0, dtype=np.int64))[1]
+        self.assertEqual(len(previous), 1)
+        value, _ = relative_approach(b, a, rest, moved, reach, previous)
+        self.assertAlmostEqual(value, 3.0e-4, delta=1e-9)
 
     def test_plate_energy(self):
         """Driven plates: kinetic m v^2 / 2 and PD spring ke (q - target)^2 / 2 against the recipe target."""
@@ -570,7 +625,7 @@ class TestQualification(unittest.TestCase):
 
     def manifest(self, scene="E1", recipe_file=None, *, tet_contact="method", method_file=None, **changes):
         recipe_file = recipe_file or RECIPES["E1"]
-        method_file = METHOD if method_file is None else method_file
+        method_file = FROZEN_METHOD if method_file is None else method_file
         manifest = {
             "tet_contact_config": _tet_config(json.loads(Path(method_file).read_text()))
             if tet_contact == "method"
@@ -595,10 +650,21 @@ class TestQualification(unittest.TestCase):
         self.assertEqual(json.loads(FROZEN_GATES.read_text()), GATES)
         with tempfile.TemporaryDirectory() as name:
             method = Path(name) / "method_frozen.json"
-            method.write_bytes(METHOD.read_bytes())
+            method.write_bytes(FROZEN_METHOD.read_bytes())
             failed, details = qualification("E1", GATES, self.manifest(), frozen_method=method)
         self.assertIsNone(failed, details)
         self.assertTrue(details["gates_frozen"])
+
+    def test_committed_method_is_frozen(self):
+        """The committed method file is the user's K12 freeze (k = 9.6e7 Pa/m, eps of the gates), pinned by sha256;
+        it qualifies a canonical record at its own path."""
+        method = json.loads(FROZEN_METHOD.read_text())
+        self.assertEqual(method["status"], "frozen")
+        self.assertEqual(method["tet_contact"]["normal_stiffness"], 9.6e7)
+        self.assertEqual(method["tet_contact"]["thickness"], GATES["eps_m"])
+        self.assertEqual(_sha(FROZEN_METHOD), FROZEN_METHOD_SHA256)
+        failed, details = qualification("E1", GATES, self.manifest())
+        self.assertIsNone(failed, details)
 
     def test_bind_verdict_requires_the_frozen_gates_path(self):
         """The frozen gates path keeps a PASS; an identical copy elsewhere demotes it to NON_CANONICAL_GATES."""
@@ -620,12 +686,18 @@ class TestQualification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
             canonical_method = directory / "method_frozen.json"
-            canonical_method.write_bytes(METHOD.read_bytes())
-            changed_method = json.loads(METHOD.read_text())
+            canonical_method.write_bytes(FROZEN_METHOD.read_bytes())
+            changed_method = json.loads(FROZEN_METHOD.read_text())
             changed_method["tet_contact"]["normal_stiffness"] = 1.2e7
             changed_method_file = directory / "method_changed.json"
             changed_method_file.write_text(json.dumps(changed_method))
-            thick = json.loads(METHOD.read_text())
+            # A same-named file that keeps "status": "frozen" and matches its record: the pinned sha256 rejects it.
+            edited_method = json.loads(FROZEN_METHOD.read_text())
+            edited_method["tet_contact"]["normal_stiffness"] = 2.4e7
+            edited_method_file = directory / "edited-method" / FROZEN_METHOD.name
+            edited_method_file.parent.mkdir()
+            edited_method_file.write_text(json.dumps(edited_method, indent=2) + "\n")
+            thick = json.loads(FROZEN_METHOD.read_text())
             thick["tet_contact"]["thickness"] = 0.001
             thick_file = directory / "method_thick.json"
             thick_file.write_text(json.dumps(thick))
@@ -652,14 +724,22 @@ class TestQualification(unittest.TestCase):
                 # Canonical hash but altered content in the record.
                 (frozen, self.manifest(recipe=recipe), canonical_method, "NON_CANONICAL_RECIPE"),
                 (frozen, self.manifest(tet_contact="off"), canonical_method, "METHOD_OFF"),
-                (frozen, self.manifest(), None, "NOT_FROZEN_METHOD"),  # the frozen method file does not exist yet
+                (frozen, self.manifest(), None, "NOT_FROZEN_METHOD"),  # no method file at the frozen path
                 (frozen, self.manifest(method_file=changed_method_file), canonical_method, "NOT_FROZEN_METHOD"),
-                (frozen, self.manifest(method_file=thick_file), thick_file, "EPS_MISMATCH"),
+                (frozen, self.manifest(method_file=edited_method_file), edited_method_file, "NOT_FROZEN_METHOD"),
                 # The tet-tet law the judge recomputes must be recorded and match the commit and the method file.
                 (frozen, self.manifest(tet_contact_config=None), canonical_method, "TET_IDENTITY_MISMATCH"),
                 (
                     frozen,
                     self.manifest(tet_contact_config=_tet_config(distance_taper=100.0)),
+                    canonical_method,
+                    "TET_IDENTITY_MISMATCH",
+                ),
+                (
+                    frozen,
+                    self.manifest(
+                        tet_contact_config=_tet_config(json.loads(FROZEN_METHOD.read_text()), normal_smoothing=2e-4)
+                    ),
                     canonical_method,
                     "TET_IDENTITY_MISMATCH",
                 ),
@@ -694,6 +774,12 @@ class TestQualification(unittest.TestCase):
                         fixtures=fixtures[0] if fixtures else None,
                     )
                     self.assertEqual(failed, expected, details)
+            # EPS_MISMATCH lies past the method rung: a thicker method that the pin would accept.
+            with mock.patch.object(tet_contact_criteria, "FROZEN_METHOD_SHA256", _sha(thick_file)):
+                failed, details = qualification(
+                    "E1", frozen, self.manifest(method_file=thick_file), frozen_method=thick_file
+                )
+            self.assertEqual(failed, "EPS_MISMATCH", details)
 
     def test_modified_recipe_record_is_not_pass(self):
         """The synthetic stack changes the E1 phases: even with frozen gates its verdict is not PASS."""
@@ -851,35 +937,74 @@ class TestJudgeIntegrity(unittest.TestCase):
             self.assertEqual(criteria["verdict"], "DIRTY_JUDGE")
 
     def test_negative_control(self):
-        """A tet-contact-off run is the negative control of an acceptance run only at the same commit and recipe,
-        both clean, and only when its bodies strictly intersect."""
+        """A tet-contact-off run is the negative control of an acceptance run only at the same commit, recipe and
+        configuration, both trees clean and importing newton from their source, judged by a clean judge on the
+        canonical gates with an intact record, and only when its bodies strictly intersect. A demoted verdict of the
+        control stays (never replaced by NEGATIVE_CONTROL_*)."""
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
             accepted = _write_stack(directory / "accepted", gap=0.0003, tet_contact="method")
             control = _write_stack(directory / "control", gap=-0.002, shift=(0.003, 0.002))
             separated = _write_stack(directory / "separated", gap=0.0003)
-            criteria = evaluate(load_run(control), GATES)[0]
-            record = tet_contact_criteria.negative_control(criteria, load_run(control).manifest, accepted)
+
+            def judged(run):
+                criteria = bind_verdict(evaluate(load_run(run), GATES)[0], FROZEN_GATES)
+                # A clean judge: the tree under test may carry uncommitted changes.
+                criteria["evaluator"]["file_status"] = ""
+                return criteria
+
+            record = tet_contact_criteria.negative_control(judged(control), load_run(control).manifest, accepted)
             self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_CONFIRMED", record)
             self.assertEqual(record["acceptance_run"], str(accepted.resolve()))
-            criteria = evaluate(load_run(separated), GATES)[0]
-            record = tet_contact_criteria.negative_control(criteria, load_run(separated).manifest, accepted)
+            record = tet_contact_criteria.negative_control(judged(separated), load_run(separated).manifest, accepted)
             self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
             self.assertFalse(record["conditions"]["strict_intersections"])
-            criteria = evaluate(load_run(control), GATES)[0]
+            base = load_run(control).manifest
             for change, condition in (
                 ({"source_sha": "other"}, "same_source_sha"),
                 ({"git_status": " M x.py"}, "clean_trees"),
-                (
-                    {"arguments": {**load_run(control).manifest["arguments"], "tet_contact": "method"}},
-                    "tet_contact_off",
-                ),
+                ({"arguments": {**base["arguments"], "tet_contact": "method"}}, "tet_contact_off"),
+                ({"arguments": {**base["arguments"], "precision": "fp32"}}, "same_configuration"),
+                ({"environment": {"newton": "/elsewhere/newton/__init__.py"}}, "newton_from_source"),
             ):
                 with self.subTest(condition=condition):
-                    manifest = {**load_run(control).manifest, **change}
-                    record = tet_contact_criteria.negative_control(criteria, manifest, accepted)
+                    record = tet_contact_criteria.negative_control(judged(control), {**base, **change}, accepted)
                     self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
                     self.assertFalse(record["conditions"][condition])
+            for change, condition in (
+                ({"evaluator": {"file_status": " M tet_contact_criteria.py"}}, "clean_judge"),
+                ({"gates_canonical": False}, "canonical_gates"),
+                ({"record_problems": ["3 step rows for 4 attempted requests"]}, "intact_record"),
+            ):
+                with self.subTest(condition=condition):
+                    record = tet_contact_criteria.negative_control({**judged(control), **change}, base, accepted)
+                    self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
+                    self.assertFalse(record["conditions"][condition])
+            # The command line: a broken control record keeps BROKEN_RECORD.
+            rows = (control / "steps.jsonl").read_text().splitlines()
+            (control / "steps.jsonl").write_text("\n".join(rows[:-1]) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                tet_contact_criteria.main([str(control), "--negative-control-of", str(accepted)])
+            criteria = json.loads((control / "criteria.json").read_text())
+            self.assertEqual(criteria["verdict"], "BROKEN_RECORD")
+            self.assertEqual(criteria["negative_control"]["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
+            self.assertFalse(criteria["negative_control"]["conditions"]["intact_record"])
+
+    def test_record_checks_cover_the_summary_and_the_body_count(self):
+        """A summary without attempted_requests, and a gated scene whose topology decodes to fewer bodies than its
+        recipe lists, are record problems (BROKEN_RECORD), not silently skipped."""
+        with tempfile.TemporaryDirectory() as name:
+            run = _write_stack(Path(name) / "run", gap=0.0003)
+            summary = json.loads((run / "summary.json").read_text())
+            del summary["attempted_requests"]
+            (run / "summary.json").write_text(json.dumps(summary))
+            manifest = json.loads((run / "manifest.json").read_text())
+            manifest["recipe"]["bodies"].append(dict(manifest["recipe"]["bodies"][-1]))
+            (run / "manifest.json").write_text(json.dumps(manifest))
+            criteria = evaluate(load_run(run), GATES)[0]
+        self.assertEqual(criteria["verdict"], "BROKEN_RECORD")
+        self.assertIn("summary records no attempted_requests", criteria["record_problems"])
+        self.assertIn("the topology decodes to 3 bodies for the recipe's 4", criteria["record_problems"])
 
 
 class TestRender(unittest.TestCase):
@@ -931,6 +1056,17 @@ class TestRender(unittest.TestCase):
             tet_contact_criteria.main([str(control), "--gates", str(FROZEN_GATES), "--negative-control-of", str(run)])
             self.assertIn("NEGATIVE_CONTROL_NOT_CONFIRMED", tet_contact_readme.readme(control))
             self.assertIn(str(control.resolve()), tet_contact_readme.readme(run, negative_control=control))
+            # The control of another run is refused.
+            other = _write_stack(Path(directory) / "other", gap=0.0003)
+            foreign = _write_stack(Path(directory) / "foreign", gap=-0.002, shift=(0.003, 0.002))
+            tet_contact_criteria.main([str(foreign), "--negative-control-of", str(other)])
+            with self.assertRaisesRegex(ValueError, "not of"):
+                tet_contact_readme.readme(run, negative_control=foreign)
+            # A record rewritten after it was judged is refused.
+            summary = json.loads((run / "summary.json").read_text())
+            (run / "summary.json").write_text(json.dumps({**summary, "status": "PARTIAL"}))
+            with self.assertRaisesRegex(ValueError, "judge the record again"):
+                tet_contact_readme.readme(run)
 
 
 def _topology(vertex_sets, tet_sets, *, density=DENSITY, ground=0.0, radius=0.0002):
@@ -1372,6 +1508,43 @@ class TestRunnerReceipt(unittest.TestCase):
             criteria, _ = evaluate(load_run(output), GATES)
             self.assertEqual(criteria["diagnostics"]["predictor_fallbacks"], 1)
             self.assertEqual(criteria["diagnostics"]["predictor_fallback_steps"], [2])
+
+    def test_runner_refuses_a_state_without_the_split_fields(self):
+        """--tet-contact method refuses a solver state that publishes no tet_contact_* fields (the judge's force
+        balance needs the split force) instead of falling back to the total contact force; the failure is
+        recorded."""
+        from newton._src.solvers.monolithic import solver_monolithic  # noqa: PLC0415
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+
+        original = solver_monolithic.CoupledState
+
+        def without_split_fields(*args, **kwargs):
+            return original(*args, **{**kwargs, "tet_contact": False})
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            with mock.patch.object(solver_monolithic, "CoupledState", without_split_fields):
+                code = run_main(
+                    [
+                        "E1",
+                        "--recipe",
+                        str(RECIPES["E1"]),
+                        "--method",
+                        str(METHOD),
+                        "--tet-contact",
+                        "method",
+                        "--precision",
+                        "fp64",
+                        "--max-steps",
+                        "1",
+                        "--output",
+                        str(output),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            summary = json.loads((output / "summary.json").read_text())
+        self.assertNotEqual(summary["status"], "COMPLETE")
+        self.assertIn("publishes no tet_contact_* fields", summary["error"])
 
     def test_receipt_records_the_tet_contact_configuration(self):
         """With tet contact on, the manifest records the solver's resolved configuration, and it binds to the

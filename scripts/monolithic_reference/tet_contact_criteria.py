@@ -69,6 +69,8 @@ FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
 # The frozen gates' bytes (user approval 2026-11-23): a canonical verdict needs this content at the frozen path.
 FROZEN_GATES_SHA256 = "3aa28c24a17143870f723ca571ebf76f3a52c138dd7554fddaf4e1c978f6906f"
+# The frozen method's bytes (user approval 2026-11-30, K12: k = 9.6e7): a canonical method needs this content.
+FROZEN_METHOD_SHA256 = "6db855506788b563637d3160db2c6af0180c13552a22b7be953477746d10b7b7"
 # Fields of a gates file the judge understands; any other field is an error, not ignored.
 GATE_FIELDS = {
     "schema_version": None,
@@ -247,6 +249,10 @@ class Body:
         tri = x[self.triangles][self.sample_triangle]
         return np.einsum("si,sij->sj", self.sample_bary, tri)
 
+    def dcd_samples(self, x):
+        """The solver's sample points of both kinds (P1Q3 points, then boundary vertices) for the DCD approach."""
+        return np.vstack([self.samples(x), x[self.vertices]])
+
     def tet_samples(self, x, fraction):
         """The solver's tet-tet samples and weights under the alpha rule: {"p1q3": (points, weights), "vertex":
         (points, weights)}, weights (1 - alpha) A_t / 3 per P1Q3 point and alpha sum_{t at v} A_t / 3 per vertex
@@ -334,12 +340,13 @@ def surface_signed_distance(points, tri_points, reach):
     return np.where(inside, -best, best), best_tri, best_bary, inside, deep
 
 
-def sample_distances(body_a, body_b, x, reach):
-    """Signed distances of body_a's samples within ``reach`` of body_b's box to body_b's closed surface.
+def sample_distances(body_a, body_b, x, reach, points=None):
+    """Signed distances of body_a's samples (``points``, default its P1Q3 points) within ``reach`` of body_b's box
+    to body_b's closed surface.
 
     Returns (sample ids, signed d [m], nearest triangle, barycentrics, inside flags, deep flags).
     """
-    samples = body_a.samples(x)
+    samples = body_a.samples(x) if points is None else points
     tb = body_b.tri_points(x)
     near = np.flatnonzero(_overlap(samples, samples, *_aabb(tb), pad=reach))
     if not len(near):
@@ -526,14 +533,16 @@ def committed_tet_constants(manifest):
     if not source or not sha:
         return None, "the manifest records no source tree or commit"
     values = {}
+    # A retired source worktree is gone; the commit still lives in the object store shared with the judge's tree.
+    repository = source if Path(source).is_dir() else str(Path(__file__).resolve().parents[2])
     for path in sorted({path for path, _ in TET_CONSTANTS.values()}):
         try:
             text = subprocess.check_output(
-                ["git", "show", f"{sha}:{path}"], cwd=source, text=True, stderr=subprocess.PIPE
+                ["git", "show", f"{sha}:{path}"], cwd=repository, text=True, stderr=subprocess.PIPE
             )
         except (OSError, subprocess.CalledProcessError) as failure:
             detail = getattr(failure, "stderr", None) or str(failure)
-            return None, f"cannot read {path} at {sha} in {source}: {detail.strip()}"
+            return None, f"cannot read {path} at {sha} in {repository}: {detail.strip()}"
         values[path] = _constant_values(text)
     missing = [f"{path}:{name}" for path, name in TET_CONSTANTS.values() if name not in values[path]]
     if missing:
@@ -568,6 +577,14 @@ def tet_contact_identity(manifest):
     }
     if differing:
         return None, f"recorded tet_contact_config differs from the method file: {differing}"
+    if "normal_smoothing" not in method:
+        # The solver then takes the recipe's solver normal_smoothing (the runner passes it to SolverMonolithic).
+        smoothing = ((manifest.get("recipe") or {}).get("solver") or {}).get("normal_smoothing")
+        if smoothing is None or float(smoothing) != config["normal_smoothing"]:
+            return None, (
+                f"recorded tet_contact normal_smoothing {config['normal_smoothing']} is not the recipe's solver "
+                f"normal_smoothing {smoothing} (the method omits it)"
+            )
     return config, None
 
 
@@ -580,21 +597,27 @@ def tet_tet_penalty(src, dst, x, reach, config):
     kappa, window = config["distance_smoothing"], config["distance_window"]
     terms, taper = int(config["distance_terms"]), config["distance_taper"]
     reach_loaded = eps + smoothing + kappa * np.log(terms)
+    # Every triangle of a loaded sample's soft-min window lies within reach_loaded + window kappa of it, so boxes
+    # inflated by this pad hold them all, also when the method's smoothing exceeds the candidate padding.
+    pad = max(reach, reach_loaded + window * kappa)
     tb = dst.tri_points(x)
     lo, hi = tb.min(axis=1), tb.max(axis=1)
     energy = 0.0
     for points, weights in src.tet_samples(x, config["vertex_fraction"]).values():
-        near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=reach))
+        near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=pad))
         if not len(near):
             continue
-        d, _, _, inside, _ = surface_signed_distance(points[near], tb, reach)
+        d, _, _, inside, _ = surface_signed_distance(points[near], tb, pad)
         loaded = near[inside | (np.abs(d) < reach_loaded)]
         if not len(loaded):
             continue
-        candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=reach))
+        candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=pad))
         if not len(candidates):
-            # Samples deep inside, farther than the reach from every triangle: every triangle is a candidate (as in
-            # surface_signed_distance), so the depth is exact rather than undefined.
+            # Samples deep inside, farther than the pad from every triangle: every triangle is a candidate (as in
+            # surface_signed_distance), so the result is defined. A deep sample mixed with shallow ones gets a
+            # soft-min over the shallow ones' candidates instead. Neither is the solver's value (the solver uses its
+            # frozen candidates and gives a sample without any no force), but a frame with such a sample already
+            # fails the intrusion gate (depth > pad > 0.5 eps), so the energy of deep samples never decides a PASS.
             candidates = np.arange(len(tb))
         result = tet_contact_oracle.soft_min_batch(
             points[loaded], tb[candidates], kappa=kappa, window=window, terms=terms, taper=taper
@@ -720,7 +743,8 @@ def plate_energy(recipe, frames, dt, plate_bodies):
 
 
 def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=None):
-    """Largest normal approach [m] of src samples toward dst between two frames, and the near samples now.
+    """Largest normal approach [m] of src samples (both kinds, ``Body.dcd_samples``) toward dst between two
+    frames, and the near samples now.
 
     Samples within ``reach`` of dst's surface in either frame are compared; the approach is the decrease
     of their signed distance (positive = moving toward or into dst), so a sample that tunnels from just
@@ -730,12 +754,12 @@ def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=Non
     by ``reach`` alone, a sample beyond reach in one frame kept an upper-bound distance there.)
     """
     if near_now is None:
-        ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach)
+        ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach, points=src.dcd_samples(x_now))
         near_now = ids_now[np.abs(d_now) <= reach]
     union = np.union1d(near_now, previous_ids).astype(np.int64)
     if not len(union):
         return 0.0, near_now
-    before, after = src.samples(x_prev)[union], src.samples(x_now)[union]
+    before, after = src.dcd_samples(x_prev)[union], src.dcd_samples(x_now)[union]
     tri_before, tri_after = dst.tri_points(x_prev), dst.tri_points(x_now)
     motion = float(np.max(np.linalg.norm(after - before, axis=1))) + float(
         np.max(np.linalg.norm(tri_after - tri_before, axis=2))
@@ -809,16 +833,25 @@ def check_gates(gates):
 
 
 def step_record_problems(run):
-    """Integrity of the step rows against the summary: one row per attempted request, and the published rows'
-    steps exactly 1 .. published_steps in order (a deleted, duplicated or reordered row is named)."""
+    """Integrity of the record: one step row per attempted request, the published rows' steps exactly
+    1 .. published_steps in order (a deleted, duplicated or reordered row is named), one frame per published step,
+    and for a gated scene (E1-E3) a topology with the recipe's number of bodies."""
     summary, rows = run.summary, run.steps
     problems = []
     published = summary.get("published_steps")
     if published is None:
         return ["summary records no published_steps"]
     attempted = summary.get("attempted_requests")
-    if attempted is not None and len(rows) != attempted:
+    if attempted is None:
+        problems.append("summary records no attempted_requests")
+    elif len(rows) != attempted:
         problems.append(f"{len(rows)} step rows for {attempted} attempted requests")
+    scene = (run.manifest.get("arguments") or {}).get("scene")
+    if scene in GATED_SCENES and run.topology is not None:
+        expected = len((run.manifest.get("recipe") or {}).get("bodies") or [])
+        decoded = len(run.topology["particle_ranges"])
+        if decoded != expected:
+            problems.append(f"the topology decodes to {decoded} bodies for the recipe's {expected}")
     steps = [r.get("step") for r in rows if r.get("publication_status") in ("CONVERGED", "STOPPED_ACCEPTED")]
     if steps != list(range(1, published + 1)):
         problems.append(f"published step rows {steps[:5]}... ({len(steps)}) are not steps 1..{published}")
@@ -837,9 +870,11 @@ def newton_from_source(manifest):
 
 
 def negative_control(criteria, manifest, acceptance_dir):
-    """Judge a tet-contact-off run as the negative control of an acceptance run: same source commit and recipe
-    bytes, both trees clean and unchanged during the run, this run with tet contact off; confirmed when its
-    bodies strictly intersect (what the acceptance run's contact prevents). Returns the record to store."""
+    """Judge a tet-contact-off run as the negative control of an acceptance run: same source commit, recipe bytes and
+    configuration (scene, precision, device, graph), both trees clean and unchanged during the run, both runs
+    importing newton from their source tree, this run with tet contact off and judged by a clean judge on the
+    canonical gates (``bind_verdict`` first) with an intact record; confirmed when its bodies strictly intersect
+    (what the acceptance run's contact prevents). Returns the record to store."""
     acceptance_dir = Path(acceptance_dir)
     accepted = json.loads((acceptance_dir / "manifest.json").read_text())
 
@@ -850,13 +885,21 @@ def negative_control(criteria, manifest, acceptance_dir):
             and m.get("source_files_changed_during_run") == []
         )
 
+    configuration = ("scene", "precision", "device", "graph")
     conditions = {
         "tet_contact_off": manifest["arguments"].get("tet_contact") == "off",
         "acceptance_tet_contact_on": accepted["arguments"].get("tet_contact") == "method",
         "same_source_sha": manifest.get("source_sha") == accepted.get("source_sha"),
         "same_recipe_sha256": manifest.get("recipe_sha256") == accepted.get("recipe_sha256"),
         "same_scene": manifest["arguments"].get("scene") == accepted["arguments"].get("scene"),
+        "same_configuration": all(
+            manifest["arguments"].get(key) == accepted["arguments"].get(key) for key in configuration
+        ),
         "clean_trees": clean(manifest) and clean(accepted),
+        "newton_from_source": newton_from_source(manifest) and newton_from_source(accepted),
+        "clean_judge": (criteria.get("evaluator") or {}).get("file_status") == "",
+        "canonical_gates": criteria.get("gates_canonical") is True,
+        "intact_record": criteria.get("record_problems") == [],
         "strict_intersections": int(criteria.get("diagnostics", {}).get("strict_intersection_pairs_max") or 0) > 0,
     }
     confirmed = all(conditions.values())
@@ -889,7 +932,8 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     method_canonical = (
         method_on
         and frozen_method.is_file()
-        and manifest.get("method_sha256") == _sha256(frozen_method)
+        and _sha256(frozen_method) == FROZEN_METHOD_SHA256
+        and manifest.get("method_sha256") == FROZEN_METHOD_SHA256
         and method == json.loads(frozen_method.read_text())
     )
     eps_consistent = method is None or float(method["tet_contact"]["thickness"]) == float(gates["eps_m"])
@@ -1023,7 +1067,7 @@ def evaluate(run, gates):
                 )
             near_now = {}
             for src, dst in ((a, b), (b, a)):
-                ids, d, _, _, _, _ = sample_distances(src, dst, x, reach)
+                ids, d, _, _, _, _ = sample_distances(src, dst, x, reach, points=src.dcd_samples(x))
                 near_now[(src.index, dst.index)] = ids[np.abs(d) <= reach]
                 # Intrusion on the solver's two sample kinds (exact distance), reported apart.
                 tb = dst.tri_points(x)
@@ -1244,7 +1288,8 @@ def evaluate(run, gates):
         "min_det_f_per_body": body_min_det_f.min(axis=0).tolist(),
         "relative_approach_max_m": float(approach.max()),
         "relative_approach_definition": "largest decrease of a sample's signed distance to another body between "
-        "consecutive frames, over samples within eps + padding of it in either frame (normal approach)",
+        "consecutive frames, over the P1Q3 and vertex samples within eps + padding of it in either frame (normal "
+        "approach; exact distances in both frames)",
         "relative_approach_step": int(steps[int(np.argmax(approach))]),
         "shape_penetration_max_m": float(shape_depth.max()) if np.isfinite(shape_depth).any() else None,
         "lateral_slip_max_m": slip,
@@ -1324,6 +1369,19 @@ def evaluate(run, gates):
     return base, series
 
 
+# Verdicts that name a defect of the record or of the judging; nothing replaces them.
+DEMOTIONS = ("BROKEN_RECORD", "NON_CANONICAL_GATES", "DIRTY_JUDGE")
+
+
+def record_digests(directory):
+    """sha256 of the record files a verdict is computed from (manifest, summary, step rows, topology, frames), so a
+    criteria file next to a rewritten record is detected."""
+    directory = Path(directory)
+    summary = json.loads((directory / "summary.json").read_text())
+    names = ["manifest.json", "summary.json", "steps.jsonl", "topology.npz", "initial.npz", *summary.get("chunks", [])]
+    return {name: _sha256(directory / name) for name in names if (directory / name).is_file()}
+
+
 def bind_verdict(criteria, gates_path):
     """Record the gates file and demote a PASS (or PASS_DIAGNOSTIC) judged by non-canonical gates or a modified judge."""
     gates_path = Path(gates_path)
@@ -1357,9 +1415,12 @@ def main(argv=None):
     run = load_run(args.run)
     criteria, series = evaluate(run, gates)
     bind_verdict(criteria, args.gates)
+    criteria["record_sha256"] = record_digests(args.run)
     if args.negative_control_of is not None:
         criteria["negative_control"] = negative_control(criteria, run.manifest, args.negative_control_of)
-        criteria["verdict"] = criteria["negative_control"]["verdict"]
+        # A demotion stays: the control's own verdict never replaces it.
+        if criteria["verdict"] not in DEMOTIONS:
+            criteria["verdict"] = criteria["negative_control"]["verdict"]
     output = args.output or args.run / "criteria.json"
     write_json(output, criteria)
     if series:

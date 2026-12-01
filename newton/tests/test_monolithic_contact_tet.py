@@ -1674,6 +1674,24 @@ def test_summary_matches_the_reference(test, device):
                     test.assertGreater(summary[3], contact.thickness)
 
 
+def test_failed_evaluation_leaves_the_summary_zero(test, device):
+    """An evaluation that sets a flag publishes nothing: the first four summary values are zero (the fifth is written
+    at publication only), the ordered load reduction reduces none of the stale slots, and its flags stay clear. The
+    flag here is the query's (a nonfinite coordinate would set the same flag)."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver, state, _ranges = contact_solver(device, plates(2.0e-4), precision=precision)
+            contact = evaluate_at(solver, state)
+            before = contact.summary.numpy().astype(np.float64)
+            test.assertGreater(before[1], 0.0)
+            test.assertGreater(before[2], 0.0)
+            contact.query_flags.fill_(1)
+            contact.evaluate(wp.zeros_like(state.particle_q), DT)
+            test.assertNotEqual(int(contact.flags.numpy()[0]), 0)
+            np.testing.assert_array_equal(contact.summary.numpy()[:4], np.zeros(4))
+            test.assertEqual(int(contact.summary_flags.numpy()[0]), 0)
+
+
 def test_reset_and_failed_step_keep_the_published_fields(test, device):
     """``reset_state`` zeroes the tet contact fields; a failed step leaves them at the last published values."""
     from newton._src.solvers.monolithic.solver_types import _StepFailure  # noqa: PLC0415
@@ -2405,6 +2423,7 @@ for _test in (
     test_state_schema_and_fields,
     test_publication_adds_the_split_force,
     test_summary_matches_the_reference,
+    test_failed_evaluation_leaves_the_summary_zero,
     test_reset_and_failed_step_keep_the_published_fields,
     test_tet_contact_diagnostics,
     test_support_width_and_truncation,

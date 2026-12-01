@@ -16,6 +16,8 @@ import argparse
 import json
 from pathlib import Path
 
+from .tet_contact_criteria import record_digests
+
 ANALYSIS = """## Analysis
 
 Write this section by hand; do not leave the prompts in a published record.
@@ -46,6 +48,8 @@ def readme(directory, *, negative_control=None):
     manifest, summary, criteria = (
         _load(directory / name) for name in ("manifest.json", "summary.json", "criteria.json")
     )
+    if criteria.get("record_sha256") != record_digests(directory):
+        raise ValueError(f"{directory}/criteria.json was not computed from these record files: judge the record again")
     arguments = manifest["arguments"]
     command = " ".join(
         [
@@ -139,6 +143,10 @@ def readme(directory, *, negative_control=None):
         ]
     elif negative_control is not None:
         control = _load(Path(negative_control) / "criteria.json").get("negative_control") or {}
+        if control.get("acceptance_run") != str(directory.resolve()):
+            raise ValueError(
+                f"{negative_control} is the negative control of {control.get('acceptance_run')}, not of {directory}"
+            )
         lines.append(
             f"Negative control: `{Path(negative_control).resolve()}`, verdict {control.get('verdict', 'NOT_JUDGED')}."
         )
