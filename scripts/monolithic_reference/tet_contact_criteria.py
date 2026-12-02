@@ -597,8 +597,8 @@ def tet_tet_penalty(src, dst, x, reach, config):
     kappa, window = config["distance_smoothing"], config["distance_window"]
     terms, taper = int(config["distance_terms"]), config["distance_taper"]
     reach_loaded = eps + smoothing + kappa * np.log(terms)
-    # Every triangle of a loaded sample's soft-min window lies within reach_loaded + window kappa of it, so boxes
-    # inflated by this pad hold them all, also when the method's smoothing exceeds the candidate padding.
+    # A loaded outside sample (|d| < reach_loaded) has every triangle of its soft-min window within reach_loaded +
+    # window kappa, so boxes inflated by this pad hold them all, also when the method's smoothing exceeds the padding.
     pad = max(reach, reach_loaded + window * kappa)
     tb = dst.tri_points(x)
     lo, hi = tb.min(axis=1), tb.max(axis=1)
@@ -613,11 +613,12 @@ def tet_tet_penalty(src, dst, x, reach, config):
             continue
         candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=pad))
         if not len(candidates):
-            # Samples deep inside, farther than the pad from every triangle: every triangle is a candidate (as in
-            # surface_signed_distance), so the result is defined. A deep sample mixed with shallow ones gets a
-            # soft-min over the shallow ones' candidates instead. Neither is the solver's value (the solver uses its
-            # frozen candidates and gives a sample without any no force), but a frame with such a sample already
-            # fails the intrusion gate (depth > pad > 0.5 eps), so the energy of deep samples never decides a PASS.
+            # No triangle near any loaded sample: only samples deep inside are left, and every triangle becomes a
+            # candidate (as in surface_signed_distance), so the result is defined. An inside sample deeper than pad -
+            # window kappa can also have an incomplete window when shallow samples bring candidates. Neither is the
+            # solver's value (the solver uses its frozen candidates and puts no force on a sample that has none), but
+            # every inside sample has intrusion eps + depth > 0.5 eps, so its frame already fails the intrusion gate
+            # and the energy of inside samples never decides a PASS.
             candidates = np.arange(len(tb))
         result = tet_contact_oracle.soft_min_batch(
             points[loaded], tb[candidates], kappa=kappa, window=window, terms=terms, taper=taper

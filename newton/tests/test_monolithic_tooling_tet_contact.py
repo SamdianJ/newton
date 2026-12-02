@@ -538,6 +538,30 @@ class TestEnergyAndForce(unittest.TestCase):
         self.assertGreater(reference, 0.0)
         self.assertAlmostEqual(energy, reference, delta=1e-12 * reference)
 
+    def test_tet_penalty_pad_covers_the_soft_minimum_window(self):
+        """The pad also covers the soft-min window beyond the loaded range: a target triangle whose box lies farther
+        than eps + smoothing + kappa log M (but within the window of the nearest one) stays a candidate. Two target
+        cubes side by side, the right one 0.3 mm lower, a small sample cube 2.4 mm over the left one near the joint;
+        kappa raised to 0.1 mm so the right top lies 3 kappa beyond the nearest term and at box distance 2.70 mm, beyond
+        the loaded range 2.68 mm. A pad without the window term drops it and changes the energy."""
+        v, tets = _asset("soft_cube_40mm/cube_r1.npz")
+        right = v + np.array([0.04, 0.0, -3.0e-4])
+        tiny = (v - v.mean(axis=0)) * 1.0e-3
+        # Over the middle of a grid edge (y = 5 mm), so the left cube contributes a few near-tied terms only and the
+        # right cube's terms are kept in the window of at most DISTANCE_TERMS.
+        tiny += np.array([0.02 - 5.0e-5, 5.0e-3, v[:, 2].max() + 2.4e-3]) - np.array([0.0, 0.0, tiny[:, 2].min()])
+        rest = np.vstack([v, right, tiny])
+        n = len(v)
+        tet_all = np.vstack([tets, tets + n, tets + 2 * n])
+        target = Body(0, (0, 2 * n), (0, 2 * len(tets)), tet_all, rest)
+        source = Body(1, (2 * n, 3 * n), (2 * len(tets), 3 * len(tets)), tet_all, rest)
+        config = _tet_config(json.loads(FROZEN_METHOD.read_text()), normal_smoothing=2.0e-3, distance_smoothing=1.0e-4)
+        reach = config["thickness"] + config["candidate_padding"]
+        energy = tet_contact_criteria.tet_tet_penalty(source, target, rest, reach, config)
+        reference = tet_contact_criteria.tet_tet_penalty(source, target, rest, 0.05, config)
+        self.assertGreater(reference, 0.0)
+        self.assertAlmostEqual(energy, reference, delta=1e-12 * reference)
+
     def test_relative_approach_includes_vertex_samples(self):
         """A cube that comes down corner first: its corner vertex sample is the only sample within reach, and its
         0.3 mm drop is the approach (the P1Q3 points near that corner stay beyond reach)."""
@@ -1055,6 +1079,20 @@ class TestRender(unittest.TestCase):
             control = _write_stack(Path(directory) / "control", gap=-0.002, shift=(0.003, 0.002))
             tet_contact_criteria.main([str(control), "--gates", str(FROZEN_GATES), "--negative-control-of", str(run)])
             self.assertIn("NEGATIVE_CONTROL_NOT_CONFIRMED", tet_contact_readme.readme(control))
+            self.assertIn(str(control.resolve()), tet_contact_readme.readme(run, negative_control=control))
+            # A control judged against another commit of this directory, or rewritten after judging, is refused.
+            control_criteria = json.loads((control / "criteria.json").read_text())
+            moved = copy.deepcopy(control_criteria)
+            moved["negative_control"]["acceptance_source_sha"] = "an earlier commit"
+            (control / "criteria.json").write_text(json.dumps(moved))
+            with self.assertRaisesRegex(ValueError, "judged against commit"):
+                tet_contact_readme.readme(run, negative_control=control)
+            (control / "criteria.json").write_text(json.dumps(control_criteria))
+            control_summary = (control / "summary.json").read_text()
+            (control / "summary.json").write_text(json.dumps({**json.loads(control_summary), "status": "PARTIAL"}))
+            with self.assertRaisesRegex(ValueError, "judge the negative control again"):
+                tet_contact_readme.readme(run, negative_control=control)
+            (control / "summary.json").write_text(control_summary)
             self.assertIn(str(control.resolve()), tet_contact_readme.readme(run, negative_control=control))
             # The control of another run is refused.
             other = _write_stack(Path(directory) / "other", gap=0.0003)

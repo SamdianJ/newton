@@ -142,10 +142,21 @@ def readme(directory, *, negative_control=None):
             f"It proves: {control['proves']}.",
         ]
     elif negative_control is not None:
-        control = _load(Path(negative_control) / "criteria.json").get("negative_control") or {}
+        control_criteria = _load(Path(negative_control) / "criteria.json")
+        control = control_criteria.get("negative_control") or {}
         if control.get("acceptance_run") != str(directory.resolve()):
             raise ValueError(
                 f"{negative_control} is the negative control of {control.get('acceptance_run')}, not of {directory}"
+            )
+        if control.get("acceptance_source_sha") != manifest.get("source_sha"):
+            raise ValueError(
+                f"{negative_control} was judged against commit {control.get('acceptance_source_sha')}, this run is at "
+                f"{manifest.get('source_sha')}: judge the negative control again"
+            )
+        if control_criteria.get("record_sha256") != record_digests(negative_control):
+            raise ValueError(
+                f"{negative_control}/criteria.json was not computed from these record files: judge the negative "
+                "control again"
             )
         lines.append(
             f"Negative control: `{Path(negative_control).resolve()}`, verdict {control.get('verdict', 'NOT_JUDGED')}."
