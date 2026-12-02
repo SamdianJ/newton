@@ -885,9 +885,20 @@ def newton_from_source(manifest):
     return Path(imported).resolve() == (Path(source) / "newton/__init__.py").resolve()
 
 
+def configuration_bound(manifest):
+    """What ran, not only what was asked: the solver's precision and the model's device recorded by the runner equal
+    the arguments."""
+    arguments = manifest.get("arguments") or {}
+    return bool(
+        manifest.get("solver_precision") == arguments.get("precision")
+        and str(manifest.get("device")) == str(arguments.get("device"))
+    )
+
+
 def negative_control(criteria, manifest, acceptance_dir):
     """Judge a tet-contact-off run as the negative control of an acceptance run: same source commit, recipe bytes and
-    configuration (scene, precision, device, graph), both trees clean and unchanged during the run, both runs
+    configuration (scene, precision, device, graph), both runs' recorded solver precision and device equal their
+    arguments, both trees clean and unchanged during the run, both runs
     importing newton from their source tree, this run with tet contact off and judged by a clean judge on the
     canonical gates (``bind_verdict`` first) with an intact record; confirmed when its bodies strictly intersect
     (what the acceptance run's contact prevents). Returns the record to store."""
@@ -911,6 +922,7 @@ def negative_control(criteria, manifest, acceptance_dir):
         "same_configuration": all(
             manifest["arguments"].get(key) == accepted["arguments"].get(key) for key in configuration
         ),
+        "configuration_bound": configuration_bound(manifest) and configuration_bound(accepted),
         "clean_trees": clean(manifest) and clean(accepted),
         "newton_from_source": newton_from_source(manifest) and newton_from_source(accepted),
         "clean_judge": (criteria.get("evaluator") or {}).get("file_status") == "",
@@ -959,10 +971,6 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         and manifest.get("source_files_changed_during_run") == []
     )
     _config, identity_reason = tet_contact_identity(manifest)
-    # What ran, not only what was asked: the solver's precision and the model's device recorded by the runner.
-    configuration_bound = manifest.get("solver_precision") == arguments.get("precision") and str(
-        manifest.get("device")
-    ) == str(arguments.get("device"))
     details = {
         "gates_frozen": gates.get("status") == "frozen",
         "recipe_frozen": recipe.get("status") == "frozen",
@@ -976,7 +984,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "tet_identity_bound": identity_reason is None,
         "source_clean": bool(source_clean),
         "newton_from_source": newton_from_source(manifest),
-        "configuration_bound": bool(configuration_bound),
+        "configuration_bound": configuration_bound(manifest),
     }
     if identity_reason is not None:
         details["tet_identity_reason"] = identity_reason

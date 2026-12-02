@@ -385,8 +385,14 @@ message names the counts. Raise ``candidate_capacity`` to enlarge the buffers.
 The 7 target vertices are a full ring of six triangles around one vertex: a
 loaded contact near a boundary vertex with more than six triangles exceeds them
 and always overflows, so such meshes cannot rest in contact there. Construction
-warns and names those vertices; meshes whose boundary vertices have at most six
-triangles (for example the Kuhn-cell grids of the examples) are not affected.
+warns and names those vertices. The soft minimum keeps the triangles within
+40 kappa (kappa = 1e-6 m) of the nearest one, which reaches about
+``sqrt(2 * d * 40 kappa)`` sideways at distance ``d``; boundary edges shorter
+than about ``2 * sqrt(2 * thickness * 40 kappa)`` (0.4 mm for a 0.5 mm
+thickness) let one window span two vertex rings and overflow the same way,
+without a construction warning. Meshes with at most six triangles per boundary
+vertex and longer edges (for example the millimetre Kuhn-cell grids of the
+examples) are not affected.
 
 With tet contact the published state carries ``tet_contact_particle_force``
 (native precision, also included in the contact particle force) and a summary

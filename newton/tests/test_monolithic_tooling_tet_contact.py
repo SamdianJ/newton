@@ -1027,7 +1027,8 @@ class TestJudgeIntegrity(unittest.TestCase):
 
     def test_negative_control(self):
         """A tet-contact-off run is the negative control of an acceptance run only at the same commit, recipe and
-        configuration, both trees clean and importing newton from their source, judged by a clean judge on the
+        configuration, with each run's recorded solver precision and device equal to its arguments, both trees clean
+        and importing newton from their source, judged by a clean judge on the
         canonical gates with an intact record, and only when its bodies strictly intersect. A demoted verdict of the
         control stays (never replaced by NEGATIVE_CONTROL_*)."""
         with tempfile.TemporaryDirectory() as name:
@@ -1055,6 +1056,9 @@ class TestJudgeIntegrity(unittest.TestCase):
                 ({"arguments": {**base["arguments"], "tet_contact": "method"}}, "tet_contact_off"),
                 ({"arguments": {**base["arguments"], "precision": "fp32"}}, "same_configuration"),
                 ({"environment": {"newton": "/elsewhere/newton/__init__.py"}}, "newton_from_source"),
+                ({"solver_precision": "fp32"}, "configuration_bound"),
+                ({"solver_precision": None}, "configuration_bound"),
+                ({"device": "cuda:0"}, "configuration_bound"),
             ):
                 with self.subTest(condition=condition):
                     record = tet_contact_criteria.negative_control(judged(control), {**base, **change}, accepted)
@@ -1069,6 +1073,14 @@ class TestJudgeIntegrity(unittest.TestCase):
                     record = tet_contact_criteria.negative_control({**judged(control), **change}, base, accepted)
                     self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
                     self.assertFalse(record["conditions"][condition])
+            # The acceptance run's recorded configuration is bound too.
+            manifest_path = accepted / "manifest.json"
+            original = manifest_path.read_text()
+            manifest_path.write_text(json.dumps(dict(json.loads(original), solver_precision="fp32")))
+            record = tet_contact_criteria.negative_control(judged(control), base, accepted)
+            self.assertEqual(record["verdict"], "NEGATIVE_CONTROL_NOT_CONFIRMED")
+            self.assertFalse(record["conditions"]["configuration_bound"])
+            manifest_path.write_text(original)
             # The command line: a broken control record keeps BROKEN_RECORD.
             rows = (control / "steps.jsonl").read_text().splitlines()
             (control / "steps.jsonl").write_text("\n".join(rows[:-1]) + "\n")
@@ -1133,6 +1145,8 @@ class TestRender(unittest.TestCase):
             for needle in (
                 f"# E1 fp64 cpu: {criteria['verdict']}",
                 "| source commit | `synthetic` |",
+                "| solver precision and device as run | fp64 on cpu (equal to the arguments: True) |",
+                f"newton `{criteria['evaluator']['newton']}`",
                 f"sha256 `{criteria['gates_sha256']}`",
                 "| hard_failures | 0 | 0 | True |",
                 "STOPPED steps (step, reason): []",

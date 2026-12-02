@@ -85,8 +85,11 @@ def readme(directory, *, negative_control=None):
         f"changed during run {manifest.get('source_files_changed_during_run')}) |",
         f"| runner newton import | `{criteria.get('runner_newton')}` (from the source tree: "
         f"{qualification.get('newton_from_source')}) |",
+        f"| solver precision and device as run | {manifest.get('solver_precision')} on {manifest.get('device')} "
+        f"(equal to the arguments: {qualification.get('configuration_bound')}) |",
         f"| judge | `{evaluator.get('file')}` sha256 `{evaluator.get('sha256')}` at `{evaluator.get('source_sha')}`, "
-        f"file status {evaluator.get('file_status')!r}, imported modules {evaluator.get('inputs_sha256')} |",
+        f"file status {evaluator.get('file_status')!r}, newton `{evaluator.get('newton')}`, "
+        f"imported modules {evaluator.get('inputs_sha256')} |",
         f"| gates | `{criteria.get('gates_file')}` sha256 `{criteria.get('gates_sha256')}` "
         f"(canonical: {criteria.get('gates_canonical')}, status {criteria.get('gates_status')}) |",
         f"| recipe | sha256 `{manifest.get('recipe_sha256')}` (status {manifest.get('recipe_status')}) |",
