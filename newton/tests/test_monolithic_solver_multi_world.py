@@ -612,6 +612,80 @@ def test_tet_inversion_fails_its_world(test, device):
                 test.assertEqual(records[0]["stats"].min_det_f, min(others))
 
 
+def _mirror_tets(place, at, box):
+    """Return the disturbance that reflects one world's tet particles through their centre at one step."""
+
+    def disturb(step, state):
+        if step != at:
+            return
+        model = box["model"]
+        points = state.particle_q.numpy().copy()
+        tets = model.tet_indices.numpy().reshape(-1, 4)
+        world_of_tet = model.particle_world.numpy()[tets[:, 0]]
+        selected = np.zeros(len(points), dtype=bool)
+        selected[tets[world_of_tet == box["worlds"][place]].reshape(-1)] = True
+        centre = points[selected].mean(axis=0)
+        points[selected] = centre + 1.5 * (centre - points[selected])
+        state.particle_q.assign(points)
+        # A legal state: the bound positions follow, as they would after an explicit reset.
+        history = state._monolithic_coupled
+        bound = history.bound_x.numpy().copy()
+        bound[selected] = points[selected]
+        history.bound_x.assign(bound)
+
+    return disturb
+
+
+def test_inversion_after_published_steps(test, device):
+    """A world that inverts after published steps fails alone at that step and steps on afterwards."""
+    kind, worlds, steps, failed = "basic", (0, 1, 2), 4, 2
+    count = len(worlds)
+    for precision in PRECISIONS:
+        box = {"worlds": list(worlds)}
+
+        def prepare(solver, box=box):
+            box["model"] = solver.model
+
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        for place in range(count):
+            solver, _, records = run(
+                device,
+                kind,
+                list(worlds),
+                precision,
+                steps,
+                prepare=prepare,
+                disturb=_mirror_tets(place, failed, box),
+            )
+            with test.subTest(precision=precision, place=place):
+                # The published steps are those of the batch; the failure comes after them.
+                for step in range(failed):
+                    for other, world in enumerate(worlds):
+                        for name, values in records[step]["after"].items():
+                            test.assertTrue(values[other] == alone[world][step]["after"][name][0], (step, name, other))
+                outcome = records[failed]["worlds"][place]
+                test.assertEqual(
+                    (outcome["status"], outcome["phase"], outcome["published"]), ("tet_inversion", "evaluate", False)
+                )
+                # The failed world is rolled back to what its state held at the step's start (the inverted
+                # state the caller gave); the others step as alone.
+                for name, values in records[failed]["after"].items():
+                    test.assertTrue(values[place] == records[failed]["before"][name][place], name)
+                    for other, world in enumerate(worlds):
+                        if other != place:
+                            test.assertTrue(values[other] == alone[world][failed]["after"][name][0], (name, other))
+                # The inverted world keeps failing at the next step; the others step as alone throughout.
+                outcome = records[failed + 1]["worlds"][place]
+                test.assertEqual(
+                    (outcome["status"], outcome["phase"], outcome["published"]), ("tet_inversion", "evaluate", False)
+                )
+                for other, world in enumerate(worlds):
+                    for name, values in records[failed + 1]["after"].items():
+                        if other != place:
+                            test.assertTrue(records[failed + 1]["worlds"][other]["published"], other)
+                            test.assertTrue(values[other] == alone[world][failed + 1]["after"][name][0], (name, other))
+
+
 def _two_tets(device, worlds, precision, steps, *, invert=None, graph=False):
     """Step worlds that hold two soft grids each; return the solver and, per step, Stats and particle bytes by world.
 
@@ -1070,6 +1144,7 @@ for function in (
     test_root_controls_are_reported_by_world,
     test_publish_policies_by_world,
     test_tet_inversion_fails_its_world,
+    test_inversion_after_published_steps,
     test_two_tets_in_every_world,
     test_contact_overflow_fails_its_world,
     test_dropped_candidates_fail_their_world,
