@@ -971,7 +971,9 @@ def test_reads_per_evaluation_and_trial(test, device):
     test.assertEqual(sites[("iteration_device.py", "assessment")], stats.matrix_assembly_count)
     attempts = stats.variational["linear_direction_attempts"]
     test.assertEqual(sites[("iteration_device.py", "posterior")], sum(a["failure_reason"] is None for a in attempts))
-    # The whole step of this scene: 110 reads on CPU before the packets were merged. The count follows
+    # The whole step of this scene: 110 reads on CPU before the packets were merged, 71 after the
+    # publication and the step's generation joined the packets (the inertia check, the candidate's
+    # contact forces and the preparation's two generation reads are no longer reads of their own). The count follows
     # the step's work and the device (the CPU sparse build reads its status once per build), so it is
     # pinned per device for the step this fixture takes; a new blocking read anywhere in the step fails here.
     work = (stats.nonlinear_iterations, stats.matrix_assembly_count, stats.line_search_iterations)
@@ -982,13 +984,16 @@ def test_reads_per_evaluation_and_trial(test, device):
     # builders do not wait for the triplet validation, whose outcome comes with the result.
     test.assertEqual(sites[("linear.py", "finalize_assembly")], 2 * stats.matrix_assembly_count)
     # The state and input checks run on the device. A step reads their outcome twice: once before it
-    # starts (the incoming state and the inputs, in one packet) and once for the published state. The
-    # candidate's inertia is checked once more before publication (one read). No check reads a payload.
+    # starts (the incoming state and the inputs, in one packet) and once for the publication, which
+    # holds the candidate's inertia, its contact forces and the published state's checks. The step's
+    # generation comes with the first packet. No check reads a payload.
     test.assertEqual(sites[("state_checks.py", "read")], 2)
-    test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
+    test.assertEqual(sites[("articulation.py", "validate_inertia")], 0)
+    test.assertEqual(sites[("solver_monolithic.py", "_prepare_step")], 0)
+    test.assertEqual(sites[("solver_monolithic.py", "_finish_candidate")], 0)
     for site in sites:
         test.assertNotIn(site[0], ("rigid.py", "floating.py", "articulation_state.py", "coupled_state.py"), site)
-    test.assertEqual(sum(sites.values()), 71 + builds, sorted(sites.items()))
+    test.assertEqual(sum(sites.values()), 67 + builds, sorted(sites.items()))
 
 
 def test_validation_reads_with_native_actors(test, device):
@@ -1007,7 +1012,8 @@ def test_validation_reads_with_native_actors(test, device):
         sites = reads.sites
         with test.subTest(step=step):
             test.assertEqual(sites[("state_checks.py", "read")], 2, sorted(sites.items()))
-            test.assertEqual(sites[("articulation.py", "validate_inertia")], 1)
+            # The publication's packet holds the candidate's inertia with the rest; nothing else reads.
+            test.assertEqual(sites[("articulation.py", "validate_inertia")], 0)
             # The roots' validation, snapshot and saturation bits and the rigid bodies' validation and
             # torque flag are in those packets: 43 reads of these two files in a step before.
             for site in sites:

@@ -121,8 +121,8 @@ def test_failure_snapshots(test, device):
         test.assertEqual(serial(old), before)
         finish = run._finish_candidate
 
-        def fail_after_finish(candidate, dt, finish=finish, run=run):
-            finish(candidate, dt)
+        def fail_after_finish(candidate, dt, *, packet=None, finish=finish, run=run):
+            finish(candidate, dt, packet=packet)
             raise _StepFailure(run.Status.NONFINITE, "injected publication failure")
 
         for method, failure, has_vectors in (

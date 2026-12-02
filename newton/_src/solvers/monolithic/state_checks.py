@@ -210,3 +210,20 @@ def equal_in_batch(values: wp.array[Any], expected: wp.array[Any], flags: wp.arr
     if values[i] != expected[i]:
         for w in range(flags.shape[0]):
             wp.atomic_max(flags, w, slot, 1)
+
+
+@wp.kernel
+def generation_ceiling(first: wp.array[wp.int64], second: wp.array[wp.int64], out: wp.array[int]):
+    """Write the largest force generation of two states for the step's input packet.
+
+    The generation arrays stay int64; the step's start continues from one value,
+    so the packet (int32) carries it. ``out[1]`` is set when the largest value
+    does not fit the packet, instead of a silently wrapped one.
+    """
+    highest = wp.int64(0)
+    for i in range(first.shape[0]):
+        highest = wp.max(highest, first[i])
+    for i in range(second.shape[0]):
+        highest = wp.max(highest, second[i])
+    out[0] = wp.int32(wp.min(highest, wp.int64(2147483647)))
+    out[1] = wp.int32(highest > wp.int64(2147483647))

@@ -594,6 +594,10 @@ class SolverMonolithic(SolverBase):
             )
         self._target_world = worlds.world("joint_coord" if targets == model.joint_coord_count else "joint_dof")
         self._input_packet = state_checks.FlagPacket(device)
+        self._publication_packet = state_checks.FlagPacket(device)
+        # The largest force generation of the step's states (int32 for the input packet) and whether it
+        # exceeded that: staged with the step's input read.
+        self._generation_flags = wp.zeros(2, dtype=int, device=device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
             regularization_values=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0),
@@ -1098,7 +1102,7 @@ class SolverMonolithic(SolverBase):
         packet = self._input_packet
         packet.begin()
         report_in = self._states.stage(state_in, packet)
-        report_out = deferred = invalid = inputs = None
+        report_out = deferred = invalid = inputs = generation = None
         if state_out is not state_in:
             try:
                 report_out = self._states.stage(state_out, packet)
@@ -1153,6 +1157,20 @@ class SolverMonolithic(SolverBase):
             inputs = packet.stage(
                 [self._input_status, terms.status, self._floating.control_flags, self._rigid._torque_flag]
             )
+            # The step's generation continues from the largest one either state carries; it comes with
+            # the step's input read instead of two reads of its own.
+            self._generation_flags.zero_()
+            wp.launch(
+                state_checks.generation_ceiling,
+                1,
+                [
+                    state_in._monolithic_coupled.force_generation,
+                    state_out._monolithic_coupled.force_generation,
+                    self._generation_flags,
+                ],
+                device=self.model.device,
+            )
+            generation = packet.stage([self._generation_flags])
         values = packet.read()
         several = self._states.worlds.count > 1
         # With several worlds: the first failed check of each world's state and inputs. Such a world
@@ -1241,7 +1259,7 @@ class SolverMonolithic(SolverBase):
                 self._park([message is not None for message in refused])
             source = self._original
             self._rigid.prepare(source, control, dt, torque=rigid_torque)
-        self._prepare_step(source, state_out, dt)
+        self._prepare_step(source, state_out, dt, generation=None if generation is None else values[generation][0])
         self._step_generation += 1
         self._metrics = {
             "matrix_assembly_count": 0,
@@ -1303,19 +1321,33 @@ class SolverMonolithic(SolverBase):
                     self._metrics["min_det_f"] = float(np.nanmin(tally["min_det_f"]))
             elif not record.failed and self._can_publish(status) and self._validate_final(dt, status):
                 publishing = True
-                # A PD-stabilized B cannot certify the candidate's physical inertia.
-                try:
-                    k.validate_inertia()
-                except ValueError as error:
-                    raise _StepFailure(self.Status.NONFINITE, str(error)) from error
-                self._finish_candidate(self._accepted, dt)
+                # The candidate's inertia, the contact forces it publishes and the checks of the state
+                # it publishes are read once, in the order one world reports them.
+                packet = self._publication_packet
+                packet.begin()
+                inertia = None
+                if k.count:
+                    k.check_inertia()
+                    inertia = packet.stage([k.inertia_flags])
+                forces = self._finish_candidate(self._accepted, dt, packet=packet)
                 self._states.bind(self._accepted, dt=dt)
                 # The roots' saturation bits of the final evaluation come with the validation's read.
                 saturation = []
-                self._states.validate(
-                    self._accepted,
-                    extra=[(self._floating.saturation, saturation.append)] if self._floating.count else (),
-                )
+                extra = [(self._floating.saturation, saturation.append)] if self._floating.count else ()
+                report = self._states.stage(self._accepted, packet)
+                group = packet.stage([array for array, _ in extra])
+                values = packet.read()
+                if inertia is not None:
+                    try:
+                        k.report_inertia(values[inertia][0])
+                    except ValueError as error:
+                        raise _StepFailure(self.Status.NONFINITE, str(error)) from error
+                if values[forces][0].any():
+                    raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
+                self._candidate_diagnostics()
+                report(values)
+                for (_, handler), value in zip(extra, values[group], strict=True):
+                    handler(value)
                 state_out.assign(self._accepted)
                 self._metrics.update(self._joint_force_metrics(state_out))
                 self._publish_diagnostics(saturation[0] if saturation else None)
@@ -1552,26 +1584,43 @@ class SolverMonolithic(SolverBase):
                         "Final coupled candidate failed strict physical gates",
                         "final",
                     )
-        if any(candidates) and k.count:
-            # A PD-stabilized B cannot certify the candidate's physical inertia.
-            k.check_inertia()
-            for world, flag in enumerate(k.inertia_flags.numpy()):
-                if flag:
-                    reject(
-                        world, nonfinite, "Articulation inertia must be positive definite on every free DOF", "publish"
-                    )
+        packet = self._publication_packet
+        packet.begin()
+        inertia = forces = report = group = failures = extra = saturation = None
         if any(candidates):
+            if k.count:
+                # A PD-stabilized B cannot certify the candidate's physical inertia.
+                k.check_inertia()
+                inertia = packet.stage([k.inertia_flags])
             failures = [None] * count
-            self._finish_candidate(self._accepted, dt, failures=failures)
-            reject_failures(failures, "publish")
-        if any(candidates):
+            forces = self._finish_candidate(self._accepted, dt, failures=failures, packet=packet)
             self._states.bind(self._accepted, dt=dt)
             # The roots' saturation bits of the final evaluation come with the validation's read.
             saturation = []
             extra = [(self._floating.saturation, saturation.append)] if self._floating.count else ()
-            for world, message in enumerate(self._states.validate(self._accepted, by_world=True, extra=extra)):
+            report = self._states.stage(self._accepted, packet)
+            group = packet.stage([array for array, _ in extra])
+        values = packet.read()
+        # The checks report in the order one world makes them: the candidate's inertia, the contact forces
+        # it published, then the state itself.
+        if inertia is not None:
+            for world, flag in enumerate(values[inertia][0]):
+                if flag:
+                    reject(
+                        world, nonfinite, "Articulation inertia must be positive definite on every free DOF", "publish"
+                    )
+        if forces is not None:
+            for world, flags in enumerate(values[forces][0]):
+                if flags.any():
+                    failures[world] = (self.Status.NONFINITE, "Final contact force is nonfinite")
+            reject_failures(failures, "publish")
+            self._candidate_diagnostics()
+        if report is not None:
+            for world, message in enumerate(report(values, by_world=True)):
                 if message is not None:
                     reject(world, nonfinite, message, "publish")
+            for (_, handler), value in zip(extra, values[group], strict=True):
+                handler(value)
             if saturation:
                 control.note("root_saturation", candidates, self._floating.world_saturation(saturation[0]))
         # Published worlds take the candidate. Nothing of the other worlds is written: they keep what the
@@ -1607,14 +1656,21 @@ class SolverMonolithic(SolverBase):
                 self._stopped_failure = control.stop()
         return status
 
-    def _prepare_step(self, state_in, state_out, dt):
+    def _prepare_step(self, state_in, state_out, dt, *, generation=None):
         self._dt = dt
-        # One generation per world; the step's counter passes them all.
-        self._step_generation = max(
-            self._step_generation,
-            int(state_in._monolithic_coupled.force_generation.numpy().max()),
-            int(state_out._monolithic_coupled.force_generation.numpy().max()),
-        )
+        # One generation per world; the step's counter passes them all. The step's input read brings
+        # the largest one either state carries, staged as int32; a state edited beyond that range is
+        # refused rather than continued from a wrapped value.
+        if generation is None:
+            generation = max(
+                int(state_in._monolithic_coupled.force_generation.numpy().max()),
+                int(state_out._monolithic_coupled.force_generation.numpy().max()),
+            )
+        elif generation[1]:
+            raise ValueError("Force generation exceeds the range staged with the step's checks (int32)")
+        else:
+            generation = int(generation[0])
+        self._step_generation = max(self._step_generation, generation)
         if self._out_backup is None:
             # With several worlds the output state may hold a world that was refused; nothing of such a
             # world is written, so its backup is never used.
@@ -1907,12 +1963,15 @@ class SolverMonolithic(SolverBase):
             return False
         return True
 
-    def _finish_candidate(self, state, dt, *, failures=None):
+    def _finish_candidate(self, state, dt, *, failures=None, packet=None):
         """Publish the contact forces of the candidate into its history and check that they are finite.
 
         A force that is not finite raises. With ``failures``, a list with one
         entry per world, the world of such a force gets ``(status, message)``
-        there instead.
+        there instead. With ``packet`` the flags are staged in it and returned
+        as their group: the caller reads them with the state validation that
+        follows. The history's force bookkeeping is written either way, before
+        a caller stages that validation.
         """
         history = getattr(state, self._states.namespace)
         arrays = [history.contact_joint_force, history.contact_particle_force, history.contact_body_force]
@@ -1927,6 +1986,7 @@ class SolverMonolithic(SolverBase):
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
         for pair in self._variational.get("actor_contact_pairs", ()):
             pair["force_generation"] = self._step_generation
+        flags = None
         if failures is not None:
             # By world: the forces follow the Model's DOFs, particles and bodies.
             worlds = self._states.worlds
@@ -1942,9 +2002,12 @@ class SolverMonolithic(SolverBase):
                         [values, values.size // array.shape[0], worlds.world(element_class), self._force_worlds, index],
                         device=self.model.device,
                     )
-            for world, flags in enumerate(self._force_worlds.numpy()):
-                if flags.any():
-                    failures[world] = (self.Status.NONFINITE, "Final contact force is nonfinite")
+            if packet is not None:
+                flags = packet.stage([self._force_worlds])
+            else:
+                for world, world_flags in enumerate(self._force_worlds.numpy()):
+                    if world_flags.any():
+                        failures[world] = (self.Status.NONFINITE, "Final contact force is nonfinite")
         else:
             self._force_status.zero_()
             for index, array in enumerate(arrays):
@@ -1956,10 +2019,17 @@ class SolverMonolithic(SolverBase):
                         [values, self._force_status, min(index, 2)],
                         device=self.model.device,
                     )
-            if self._force_status.numpy().any():
+            if packet is not None:
+                flags = packet.stage([self._force_status])
+            elif self._force_status.numpy().any():
                 raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
+        # The published forces are current; a validation staged after this reads that.
         history.force_generation.fill_(self._step_generation)
         history.force_valid.fill_(1)
+        return flags
+
+    def _candidate_diagnostics(self):
+        """Record the published candidate's contact diagnostics; after the publication's checks."""
         self._variational["contact_model"] = self._contact.contact_model
         self._variational["contact_force_generation"] = self._step_generation
         self._variational["contact_keys"] = self._contact.count

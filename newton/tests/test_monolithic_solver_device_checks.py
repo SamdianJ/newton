@@ -4,6 +4,7 @@
 """Check device validation of mutable continuation state."""
 
 import itertools
+import os
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -1981,6 +1982,56 @@ def test_reports_read_every_world(test, device):
         test.assertTrue(owner.has_torque)
 
 
+def test_step_reads_each_layer_once(test, device):
+    """A step's input checks and its publication each read one packet; preparation reads none."""
+    import traceback  # noqa: PLC0415
+
+    _model, run, control, state, dt = _checked_run(device, "fp32", "floating", steps=2)
+    reads, numpy = [], wp.array.numpy
+
+    def read(array, *args, **kwargs):
+        frame = traceback.extract_stack()[-2]
+        reads.append((os.path.basename(frame.filename), frame.name))
+        return numpy(array, *args, **kwargs)
+
+    with patch.object(wp.array, "numpy", read):
+        mws.set_control(control, "floating", [0], 2)
+        run.step(state, state, control, dt=dt)
+
+    def count(reason):
+        return sum(1 for where in reads if where == reason)
+
+    with test.subTest(check="packets"):
+        # The step-start packet (input state, output state and the inputs) and the publication's.
+        test.assertEqual(count(("state_checks.py", "read")), 2, reads)
+    # The layer's own readers no longer read: the values come with a packet above.
+    for reason in (
+        ("solver_monolithic.py", "_prepare_step"),
+        ("articulation.py", "validate_inertia"),
+        ("solver_monolithic.py", "_finish_candidate"),
+        ("articulation_state.py", "validate"),
+    ):
+        with test.subTest(reader=reason[1]):
+            test.assertEqual(count(reason), 0, reads)
+
+
+def test_step_generation_continues_from_both_states(test, device):
+    """The step's generation passes the largest one either state carries; beyond int32 it is refused."""
+    _model, run, control, state, dt = _checked_run(device, "fp32", "basic", steps=1)
+    out = run.create_state(dt=dt)
+    out.assign(state)
+    history = out._monolithic_coupled
+    history.force_generation.fill_(77)
+    run.step(state, out, control, dt=dt)
+    with test.subTest(check="max"):
+        test.assertGreater(run.last_stats.step_generation, 77)
+    # A generation beyond the range the step's input packet carries is refused, not continued from wrapped.
+    history.force_generation.fill_(2**31)
+    with test.subTest(check="range"):
+        raised = _message(run.step, out, state, control, dt=dt)
+        test.assertEqual(raised, "Force generation exceeds the range staged with the step's checks (int32)")
+
+
 class TestDeviceChecks(unittest.TestCase):
     pass
 
@@ -2020,6 +2071,8 @@ for _function in (
     test_material_history_after_device_checks,
     test_close_is_isclose,
     test_reports_read_every_world,
+    test_step_reads_each_layer_once,
+    test_step_generation_continues_from_both_states,
 ):
     add_function_test(TestDeviceChecks, _function.__name__, _function, devices=get_test_devices())
 
