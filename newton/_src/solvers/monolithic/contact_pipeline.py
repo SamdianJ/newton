@@ -163,6 +163,7 @@ class _PooledContactObjective(ContactObjective):
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
         self._packet = wp.zeros(7 + 4 * self.pool.world_count, dtype=int, device=self.model.device)
         self._no_candidates = wp.zeros(0, dtype=int, device=self.model.device)
+        self._identity_world_host = None
         self._world_candidates = wp.zeros(self.pool.world_count, dtype=int, device=self.model.device)
         #: Of the last evaluation whose diagnostics were taken, per world: contacts used, requested and
         #: dropped, and the candidates of the query (-1 without a count by world). ``None`` before that.
@@ -298,7 +299,14 @@ class _PooledContactObjective(ContactObjective):
         self._assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
 
-    def publish(self, state):
+    def publish(self, state, *, diagnostics=True):
+        """Write the contact forces of the assembled evaluation into the state's history.
+
+        Returns the contact-pair diagnostics of the published contacts, or
+        ``None`` without ``diagnostics`` (they are read on the host, record by
+        record; a solver of several worlds leaves them to :meth:`pair_diagnostics`
+        on request).
+        """
         if not self._evaluated or self._assembled_generation != self.evaluation_generation:
             raise ValueError("Contact forces require the finally assembled evaluation")
         history = state._monolithic_coupled
@@ -318,15 +326,50 @@ class _PooledContactObjective(ContactObjective):
                 [self._model_rows, self.residual, history.contact_joint_force],
                 device=self.model.device,
             )
-        return self.pair_diagnostics()
+        return self.pair_diagnostics() if diagnostics else None
 
-    def pair_diagnostics(self):
-        if not self.actor_samples.pair_kinds:
-            return []
+    def published_records(self, world=None):
+        """Return the sample identities and the pair wrenches of the published contacts, in record order.
+
+        With one world these are all the records: an evaluation that failed
+        keeps none. With several worlds the records of a world that failed or
+        exceeded its share stay in the dense arrays beside those of the other
+        worlds; only the accepted ones are returned, and those of ``world``
+        alone when it is given.
+        """
         records = self.pool.records
         count = int(records.count.numpy()[0])
-        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.int64)
-        values = records.pairs[:count].numpy() if count else np.empty((0, 2, 6), dtype=self.numpy_dtype)
+        if not count:
+            return np.empty(0, dtype=np.int64), np.empty((0, 2, 6), dtype=self.numpy_dtype)
+        identities, values = records.identities[:count].numpy(), records.pairs[:count].numpy()
+        if self.pool.world_count > 1:
+            keep = records.accepted.numpy()[records.source_slots[:count].numpy()] != 0
+            if world is not None:
+                keep &= self._identity_worlds()[identities.astype(np.int64)] == world
+            identities, values = identities[keep], values[keep]
+        return identities, values
+
+    def _identity_worlds(self):
+        """Host copy of the world of every sample identity (several worlds)."""
+        if self._identity_world_host is None:
+            self._identity_world_host = self._batch._identity_world.numpy().copy()
+        return self._identity_world_host
+
+    def pair_diagnostics(self, world=None):
+        """Sum the wrenches of the published contacts of every shape pair.
+
+        With several worlds ``world`` names the world to report: its pairs and
+        its published contacts. A world that failed or exceeded its share has
+        no published contact.
+        """
+        if not self.actor_samples.pair_kinds:
+            return []
+        several = self.pool.world_count > 1
+        if several and (world is None or not 0 <= int(world) < self.pool.world_count):
+            raise ValueError(
+                f"Contact pairs are reported for one world: name a world in 0..{self.pool.world_count - 1}"
+            )
+        identities, values = self.published_records(world)
         samples = self._batch.all_samples
         sources, targets = samples.sources.numpy(), samples.targets.numpy()
         # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face (face_tet); the
@@ -337,9 +380,16 @@ class _PooledContactObjective(ContactObjective):
         faces = samples.faces.numpy() if face_tet is not None else None
         grouped = {}
         for pair in self.actor_samples.pair_kinds:
+            # A pair belongs to the worlds of its shapes; a shape of no world is shared by all.
+            owners = {actors.shape_world(shape) for shape in pair if shape >= 0} - {-1}
+            if several and owners and owners != {int(world)}:
+                continue
             if face_tet is not None and pair[0] == -1:
-                # The tets that can touch the target are those of its world.
-                grouped.update({(*pair, k): [] for k in actors.world_tets(max(actors.shape_world(pair[1]), 0))})
+                # The tets that can touch the target are those of its world (of the world reported, for a
+                # target of no world).
+                home = actors.shape_world(pair[1])
+                home = (int(world) if several else 0) if home < 0 else home
+                grouped.update({(*pair, k): [] for k in actors.world_tets(home)})
             else:
                 grouped[pair] = []
         for i in np.argsort(identities, kind="stable"):

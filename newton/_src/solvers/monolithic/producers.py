@@ -1103,7 +1103,11 @@ class ContactProducer(_Producer):
         solver._contact.assemble_tangent(assembly)
 
     def publish(self, solver, state):
-        solver._variational["actor_contact_pairs"] = solver._contact.publish(state)
+        # The pair diagnostics are read on the host, record by record: one world keeps them in its Stats;
+        # several worlds publish the forces only, and a caller asks ``pair_diagnostics(world)`` for a world.
+        pairs = solver._contact.publish(state, diagnostics=not self._several)
+        if pairs is not None:
+            solver._variational["actor_contact_pairs"] = pairs
 
 
 class _ClothContactProducer(_Producer):

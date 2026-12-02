@@ -824,6 +824,29 @@ def test_dropped_candidates_fail_their_world(test, device):
                         assert_as_alone(test, records, alone[worlds[other]], other, label)
 
 
+def _pair_wrenches(pairs):
+    """Kind and wrench of every contact pair, in the order reported (shape indices differ between Models)."""
+    return [(pair["kind"], pair.get("tet"), pair["world_wrench"]) for pair in pairs]
+
+
+def test_contact_pairs_by_world(test, device):
+    """The contact pairs of a world, asked for, are those of the world alone; a batch keeps none in its Stats."""
+    kind, worlds, steps = "floating", (2, 0, 1), 8
+    for precision in PRECISIONS:
+        alone = {world: run(device, kind, [world], precision, steps) for world in worlds}
+        solver, _, records = run(device, kind, list(worlds), precision, steps)
+        with test.subTest(precision=precision):
+            test.assertNotIn("actor_contact_pairs", records[-1]["stats"].variational)
+            with test.assertRaisesRegex(ValueError, "Contact pairs are reported for one world"):
+                solver._contact.pair_diagnostics()
+            for place, world in enumerate(worlds):
+                expected = alone[world][2][-1]["stats"].variational["actor_contact_pairs"]
+                # The fixture: the world has a pair that carries force.
+                test.assertTrue(any(np.any(np.asarray(pair["world_wrench"])) for pair in expected), world)
+                found = solver._contact.pair_diagnostics(place)
+                test.assertEqual(_pair_wrenches(found), _pair_wrenches(expected), world)
+
+
 def test_solves_leave_concluded_worlds_out(test, device):
     """A world takes part in the linear solves of its own Newton iterations and in no other."""
     kind, worlds, precision = "floating", (0, 1), "fp64"
@@ -1050,6 +1073,7 @@ for function in (
     test_two_tets_in_every_world,
     test_contact_overflow_fails_its_world,
     test_dropped_candidates_fail_their_world,
+    test_contact_pairs_by_world,
     test_solves_leave_concluded_worlds_out,
     test_linear_failures_by_world,
     test_last_searching_world_fails_its_solve,

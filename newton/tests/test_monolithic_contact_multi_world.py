@@ -508,6 +508,64 @@ def test_pairs_of_different_trees_share_no_column(test, device):
             broken.initialize_pool(3 * broken.count, use_cuda_graph=False)
 
 
+def test_published_records_by_world(test, device):
+    """Host readers of the pool take the published contacts: a world whose contact failed has none.
+
+    The other worlds' published contacts are what they are when no world
+    fails. A world the pool voids at the end of an evaluation (a row sum that
+    is not finite) keeps its records in the dense arrays with their accepted
+    marks cleared; that state is made by hand here, by clearing the marks.
+    """
+    worlds = [3, 0, 5]
+    count = len(worlds)
+    for dtype in (wp.float64, wp.float32):
+        batch = _Contact(worlds, device, dtype)
+        contact = batch.evaluate()
+        k, good = batch.kinematics, batch.x.numpy()
+        identity_world = contact._identity_worlds()
+
+        def published(world, contact=contact):
+            identities, values = contact.published_records(world)
+            order = np.argsort(identities, kind="stable")
+            return identities[order].tolist(), values[order].tobytes()
+
+        whole = [published(world) for world in range(count)]
+        every = contact.published_records()[0].astype(np.int64)
+        with test.subTest(dtype=dtype.__name__, check="whole"):
+            # The fixture: every world has published contacts, and together they are all the records.
+            test.assertTrue(all(identities for identities, _ in whole))
+            test.assertEqual(sorted(every.tolist()), sorted(key for identities, _ in whole for key in identities))
+            test.assertEqual(len(every), int(contact.pool.records.count.numpy()[0]))
+        # Voided after admission: the records stay, their accepted marks are cleared.
+        records = contact.pool.records
+        accepted, slots = records.accepted.numpy().copy(), records.source_slots.numpy()[: len(every)]
+        raw = records.identities.numpy()[: len(every)].astype(np.int64)
+        for place in range(count):
+            marks = accepted.copy()
+            marks[slots[identity_world[raw] == place]] = 0
+            records.accepted.assign(marks)
+            with test.subTest(dtype=dtype.__name__, place=place, check="voided"):
+                test.assertEqual(published(place)[0], [])
+                test.assertFalse(np.any(identity_world[contact.published_records()[0].astype(np.int64)] == place))
+                for other in range(count):
+                    if other != place:
+                        test.assertEqual(published(other), whole[other], other)
+            records.accepted.assign(accepted)
+        # Failed before admission: a particle that is not finite.
+        particles = batch.model.particle_count // count
+        for place in range(count):
+            own = np.arange(place * particles, (place + 1) * particles)
+            bad = good.copy()
+            bad[int(own[np.argmax(good[own, 2])]), 2] = np.inf
+            contact.evaluate(wp.array(bad, dtype=contact.vector, device=device), k.poses, k.com, k.jt, k.jw, dt=mws.DT)
+            with test.subTest(dtype=dtype.__name__, place=place, check="failed"):
+                test.assertNotEqual(int(contact.flags.numpy()[place]), 0)
+                test.assertEqual(published(place)[0], [])
+                for other in range(count):
+                    if other != place:
+                        test.assertEqual(published(other), whole[other], other)
+
+
 def test_contact_tangent_by_world(test, device):
     """The contact tangent is appended for the worlds that have one, whatever became of the others."""
     worlds = [3, 0, 5]
@@ -1155,6 +1213,7 @@ for function in (
     test_contact_rows_by_world,
     test_rigid_shapes_by_world,
     test_geometry_failures_stay_in_their_world,
+    test_published_records_by_world,
     test_contact_tangent_by_world,
     test_candidate_shares,
     test_pairs_of_different_trees_share_no_column,
