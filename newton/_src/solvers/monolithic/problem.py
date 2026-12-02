@@ -244,6 +244,19 @@ class _MonolithicProblem:
         self.trials = []
         self._participation = (1,) * worlds.count
         self.min_det_f = np.full(worlds.count, np.nan)
+        # The check that reports an inverted tet, as its column among the flags of the evaluation packet.
+        self._tet_check = next(
+            (
+                index
+                for index, (owner, name, _, _) in enumerate(self._check_bindings, 1)
+                if owner is solver._tet and name == "flags"
+            ),
+            None,
+        )
+        #: Per world, the tet with the smallest det F when the last evaluation found the world's tet
+        #: inverted, else -1; and the largest |r| / tau of the world at the last assessment.
+        self.inverted_tet = np.full(worlds.count, -1, dtype=np.int64)
+        self.world_ratios = np.full(worlds.count, np.nan)
         self.inv_dt_sq = wp.zeros_like(self.dt)
         self._dt_value = None
         self._dt_binding = None
@@ -688,6 +701,12 @@ class _MonolithicProblem:
             self.record(name, "merit" + suffix + "_reference", float(np.sqrt(reference_squares / size)))
             if name != "global":
                 self.record(name, "raw_residual_" + name + "_norm", float(raw_norms[index]))
+        if self._several:
+            # Each world's largest ratio, as the one world's ``convergence_ratio``.
+            groups = criterion.rows.worlds
+            self.world_ratios = np.array(
+                [float(native(worst[groups == world].max(initial=0))) for world in range(self.worlds.count)]
+            )
         if not self._several:
             # Group names repeat in every world: one dictionary would keep the last world's.
             solver._variational["convergence_groups"] = {
@@ -1084,6 +1103,25 @@ class _MonolithicProblem:
         )
         return self.evaluation_packet
 
+    def _inverted_tets(self, packet):
+        """Per world: the tet with the smallest det F if the evaluation flagged an inverted tet, else -1."""
+        result = np.full(self.worlds.count, -1, dtype=np.int64)
+        if self._tet_check is not None:
+            tets = packet[:, 3 + self.flags.shape[1] :]
+            for world in range(self.worlds.count):
+                if int(packet[world, 3 + self._tet_check]) == 1:
+                    result[world] = int(np.argmin(tets[world])) if tets.shape[1] else 0
+        return result
+
+    def note_contacts(self, worlds):
+        """Keep the contact counts of the last evaluation in the step's tally, for the worlds flagged."""
+        counts = getattr(self.solver._contact, "world_counts", None)
+        if counts is None:
+            return
+        control = self.solver._control
+        for column, name in enumerate(("contact_used", "contact_requested", "contact_dropped", "contact_candidates")):
+            control.note(name, worlds, counts[:, column])
+
     def _check_failure(self, flags, world=None, detail=True):
         """Return ``(status, message)`` of the first failed check among ``flags`` (one code per check), or ``None``.
 
@@ -1114,6 +1152,7 @@ class _MonolithicProblem:
         solver = self.solver
         # The only read of an evaluation; a failure message reads the flagged check's own array as well.
         packet = self._evaluate(state, dt, build_tangent).numpy()
+        self.inverted_tet = self._inverted_tets(packet)
         native = solver._numpy_dtype
         flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
         failure = self._check_failure(flags)
@@ -1139,6 +1178,7 @@ class _MonolithicProblem:
         packet = self._evaluate(state, dt, build_tangent).numpy()
         # The smallest det F of every world in this evaluation, failed worlds included.
         self.min_det_f = packet[:, 2].copy()
+        self.inverted_tet = self._inverted_tets(packet)
         native = solver._numpy_dtype
         energies, absolutes = packet[:, 0].astype(native), packet[:, 1].astype(native)
         failures = []

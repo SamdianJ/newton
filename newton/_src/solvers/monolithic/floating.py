@@ -455,6 +455,8 @@ class FloatingRoots:
             if partition.sizes.get("floating_root") != self.count:
                 raise ValueError(f"World partition does not hold the {self.count} floating roots")
             self.world_count, self.world = partition.count, partition.world("floating_root")
+        # Host copy of the roots' worlds, for the reports made on the host (read once, here).
+        self._world_host = self.world.numpy().copy()
         worlds = self.world_count
         # Per world: the outcome of every check of the state validation;
         # [invalid coordinates, nonunit quaternion] of ``initialize``;
@@ -560,7 +562,7 @@ class FloatingRoots:
             bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
             roots = np.flatnonzero(status & bad)
             if world is not None:
-                roots = roots[self.world.numpy()[roots] == world]
+                roots = roots[self._world_host[roots] == world]
             for f in roots:
                 bits, name = int(status[f]), self._root_name(int(f))
                 for bit, field in (
@@ -648,6 +650,24 @@ class FloatingRoots:
             }
             for f in range(self.count)
         )
+
+    def world_saturation(self, bits):
+        """Pack the saturation bits read back into one word per world: two bits for each root of the world.
+
+        Root ``r`` of a world, in the order of the roots, takes bits ``2 r``
+        (force limited) and ``2 r + 1`` (torque limited).
+        """
+        worlds = self._world_host
+        packed = np.zeros(self.world_count, dtype=np.int64)
+        seen = np.zeros(self.world_count, dtype=np.int64)
+        for root in range(self.count):
+            world = int(worlds[root])
+            if seen[world] >= 15:
+                raise ValueError(f"World {world} holds more than 15 floating roots; their saturation bits do not fit")
+            limited = int(bool(bits[root] & int(_FORCE_LIMITED))) | (int(bool(bits[root] & int(_TORQUE_LIMITED))) << 1)
+            packed[world] |= limited << (2 * seen[world])
+            seen[world] += 1
+        return packed
 
     def bind_rows(self, local_rows):
         """Bind each root's six global rows from the tree-local row map."""

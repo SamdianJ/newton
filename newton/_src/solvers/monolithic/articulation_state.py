@@ -350,8 +350,9 @@ class ArticulationState:
         failure, in the order the checks are made, is raised.
 
         ``extra`` holds ``(int32 array, handler)`` pairs: the arrays are read
-        with the flags and, once every check has passed, each handler receives
-        its array's values.
+        with the flags and, once every check has passed (with ``by_world``:
+        once the checks of the batch have), each handler receives its array's
+        values.
 
         With ``by_world`` the failed value checks are not raised: the message of
         each world's first failed check is returned, ``None`` for a world whose
@@ -363,7 +364,10 @@ class ArticulationState:
         group = packet.stage([array for array, _ in extra])
         values = packet.read()
         if by_world:
-            return report(values, by_world=True)
+            failures = report(values, by_world=True)
+            for (_, handler), value in zip(extra, values[group], strict=True):
+                handler(value)
+            return failures
         history = report(values)
         for (_, handler), value in zip(extra, values[group], strict=True):
             handler(value)

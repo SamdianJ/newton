@@ -24,7 +24,24 @@ COUNTERS = (
     "linear_iterations",
     "linear_scheduled_slots",
 )
-SCALARS = ("accepted_alpha", "lambda_value", "min_det_f")
+SCALARS = ("accepted_alpha", "lambda_value", "min_det_f", "convergence_ratio")
+
+#: Fields of the record that no Stats field carries; they are written from the step's tally for any number
+#: of worlds. ``inverted_tet``: the tet (numbered within its world) with the smallest det F when the world
+#: failed with an inverted tet, else -1. The contact counts are those of the world's last accepted
+#: evaluation, or of the trial that overflowed: the candidates selected for the world (-1 without a
+#: selection), and what the world used, requested and dropped in its contact pool, in the pool's units
+#: (the request is what its share of the capacity must hold). ``root_saturation``: two bits for each
+#: floating root of the world in its order, force limited (bit 0) and torque limited (bit 1), of the
+#: published step.
+WORLD_FIELDS = (
+    "inverted_tet",
+    "contact_candidates",
+    "contact_used",
+    "contact_requested",
+    "contact_dropped",
+    "root_saturation",
+)
 
 
 @wp.struct
@@ -43,6 +60,13 @@ class _ControlRecord:
     accepted_alpha: wp.float64
     lambda_value: wp.float64
     min_det_f: wp.float64
+    convergence_ratio: wp.float64  # largest |r| / tau over the world's rows at its last assessment
+    inverted_tet: int
+    contact_candidates: int
+    contact_used: int
+    contact_requested: int
+    contact_dropped: int
+    root_saturation: int
 
 
 class _StepControl:
@@ -86,10 +110,14 @@ class _StepControl:
     def _empty_tally(self):
         tally = np.zeros(
             self.world_count,
-            dtype=[*((name, np.int64) for name in COUNTERS), *((name, np.float64) for name in SCALARS)],
+            dtype=[
+                *((name, np.int64) for name in (*COUNTERS, *WORLD_FIELDS)),
+                *((name, np.float64) for name in SCALARS),
+            ],
         )
         for name in SCALARS:
             tally[name] = np.nan
+        tally["inverted_tet"] = -1
         return tally
 
     def count(self, name, worlds, amounts=1):
@@ -182,6 +210,8 @@ class _StepControl:
                 host["converged"][world] = int(out and status.name == "SUCCESS")
         for name in (*COUNTERS, *SCALARS):
             host[name] = getattr(stats, name) if worlds is None else self.tally[name]
+        for name in WORLD_FIELDS:
+            host[name] = self.tally[name]
         self.record.assign(host)
 
     def read(self):

@@ -73,19 +73,38 @@ def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], worker
 
 
 @wp.kernel
-def _pool_counts(records: Any, packet: wp.array[int]):
+def _pool_counts(records: Any, candidates: wp.array[int], packet: wp.array[int]):
+    # Seven totals, then four counts of every world: used, requested and dropped in the pool's own units
+    # (what a world requests is compared with its share of the capacity; what it drops are contacts), and
+    # the candidates selected for the world (-1 without a selection).
     packet[0] = records.count[0]
     used, requested, dropped = int(0), int(0), int(0)
     for world in range(records.flags.shape[0]):
         used += records.used[world]
         requested += records.requested[world]
         dropped += records.dropped[world]
+        packet[7 + 4 * world] = records.used[world]
+        packet[8 + 4 * world] = records.requested[world]
+        packet[9 + 4 * world] = records.dropped[world]
+        packet[10 + 4 * world] = -1
+        if world < candidates.shape[0]:
+            packet[10 + 4 * world] = candidates[world]
     packet[1] = used
     packet[2] = requested
     packet[3] = dropped
     packet[4] = records.support_count[0]
     packet[5] = records.factor_count[0]
     packet[6] = records.triplet_count[0]
+
+
+@wp.kernel
+def _world_candidates(
+    identities: wp.array[wp.uint64], count: wp.array[int], identity_world: wp.array[int], counts: wp.array[int]
+):
+    """Count the selected candidates of every world (integer sums, whatever the order of the threads)."""
+    i = wp.tid()
+    if i < count[0]:
+        wp.atomic_add(counts, identity_world[int(identities[i])], 1)
 
 
 @wp.kernel
@@ -142,7 +161,12 @@ class _PooledContactObjective(ContactObjective):
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
-        self._packet = wp.zeros(7, dtype=int, device=self.model.device)
+        self._packet = wp.zeros(7 + 4 * self.pool.world_count, dtype=int, device=self.model.device)
+        self._no_candidates = wp.zeros(0, dtype=int, device=self.model.device)
+        self._world_candidates = wp.zeros(self.pool.world_count, dtype=int, device=self.model.device)
+        #: Of the last evaluation whose diagnostics were taken, per world: contacts used, requested and
+        #: dropped, and the candidates of the query (-1 without a count by world). ``None`` before that.
+        self.world_counts = None
         self._model_rows = wp.array(actors.maps["joint_dof_to_global"], dtype=int, device=self.model.device)
         self.dataflow_identity = np.frombuffer(b"complete-pool/fixed-tree/v1", dtype=np.uint8)
         self.resource_identity = np.asarray(
@@ -193,6 +217,7 @@ class _PooledContactObjective(ContactObjective):
     def evaluate(self, *state, **options):
         self._evaluated = False
         self._assembled_generation = -1
+        self.world_counts = None
         self._batch.evaluate(*state, **options)
         if self.pool.world_count > 1:
             # Per world, whether this evaluation is incomplete: a world over its share fails alone.
@@ -211,8 +236,15 @@ class _PooledContactObjective(ContactObjective):
         self._evaluated = True
 
     def evaluation_diagnostics(self):
-        wp.launch(_pool_counts, 1, [self.pool.records, self._packet], device=self.model.device)
+        # Candidates of every world: counted at the last refresh for several worlds, the selection's count
+        # for one; none without a spatial selection.
+        spatial = getattr(self, "_spatial", None)
+        candidates = self._no_candidates
+        if spatial is not None:
+            candidates = spatial.count if self.pool.world_count == 1 else self._world_candidates
+        wp.launch(_pool_counts, 1, [self.pool.records, candidates, self._packet], device=self.model.device)
         counts = self._packet.numpy()
+        self.world_counts = counts[7:].reshape(self.pool.world_count, 4).copy()
         self._tainted |= bool(counts[3])
         if counts[3] and not self._warned:
             warnings.warn(
@@ -222,7 +254,7 @@ class _PooledContactObjective(ContactObjective):
         return dict(
             zip(
                 ("admitted", "used", "requested", "dropped", "support_count", "factor_count", "triplet_count"),
-                map(int, counts),
+                map(int, counts[:7]),
                 strict=True,
             ),
             candidate_generation=self.candidate_generation,
@@ -431,6 +463,15 @@ class _SpatialContactObjective(_PooledContactObjective):
             raise ValueError("Invalid spatial candidate count")
         span = min(selection.capacity, 1 << (max(1, count) - 1).bit_length())
         self.query_graphs.run("contact_candidate_order", (span,), selection.buffers(), lambda: selection._order(span))
+        if self.pool.world_count > 1:
+            # Per world, for the step's record: once per refresh, not per evaluation.
+            self._world_candidates.zero_()
+            wp.launch(
+                _world_candidates,
+                selection.capacity,
+                [selection.identities, selection.count, self._batch._identity_world, self._world_candidates],
+                device=self.model.device,
+            )
         dropped = selection.check(warn=False)
         self._query_dropped += dropped
         if dropped and not self._query_warned:

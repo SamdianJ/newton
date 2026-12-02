@@ -1209,13 +1209,20 @@ class SolverMonolithic(SolverBase):
         if self._original is None:
             # The incoming state was checked above; with several worlds a world of it may have been refused.
             copy = self._states._copy_unchecked if several else self._states.copy
+            if several:
+                # Where a refused world is parked (see ``_park``): made once, before the solver's own states,
+                # so that a failure here leaves the solver as it was.
+                try:
+                    parked = self._states.create(dt=dt)
+                except ValueError as error:
+                    raise ValueError(
+                        f"A solver of several worlds parks refused worlds at the Model's initial state, which "
+                        f"is not a valid solver state at dt = {dt}: {error}"
+                    ) from error
+                self._parked, self._park_plans = parked, {}
             self._original = copy(state_in)
             self._accepted = copy(state_in)
             self._trial = copy(state_in)
-            if several:
-                # Where a refused world is parked (see ``_park``): made once, with the solver's states.
-                self._parked = self._states.create(dt=dt)
-                self._park_plans = {}
             # Acceptance copies the trial into the accepted state, so each state keeps its increments.
             self._steps = {
                 id(state): tuple(wp.zeros_like(a) for a in self._external_steps)
@@ -1312,6 +1319,8 @@ class SolverMonolithic(SolverBase):
                 state_out.assign(self._accepted)
                 self._metrics.update(self._joint_force_metrics(state_out))
                 self._publish_diagnostics(saturation[0] if saturation else None)
+                if saturation:
+                    record.tally["root_saturation"][:] = self._floating.world_saturation(saturation[0])
                 published = True
             if record.failed:
                 # A failure the loop recorded concludes the step as the same failure raised did.
@@ -1362,6 +1371,16 @@ class SolverMonolithic(SolverBase):
                 # The record is written only for a step that concluded: while an exception propagates
                 # (any kind, an interrupt included) it keeps the previous step's entry and generation.
                 if concluded:
+                    if outcome is None and record.world_count > 1:
+                        # The batch failed as a whole: no world is published. A world that had failed on
+                        # its own before keeps that failure; every other takes the batch's.
+                        phase = record.phase if record.failed else "exception"
+                        outcome = [
+                            (*world, False)
+                            if world is not None and world[1] is not None
+                            else (status, failure, phase, False)
+                            for world in record.worlds
+                        ]
                     record.publish(
                         self._last_stats,
                         published,
@@ -1382,18 +1401,6 @@ class SolverMonolithic(SolverBase):
             )
             statuses = [world[0].value for world in outcome]
             detail["world_status_counts"] = {name: statuses.count(name) for name in sorted(set(statuses))}
-        elif record.world_count > 1:
-            # The batch failed as a whole: no world was published, each with the batch's failure unless it
-            # had concluded on its own before.
-            detail["worlds"] = tuple(
-                {
-                    "status": (stats.status if world is None else world[0]).value,
-                    "failure": stats.failure_reason if world is None or world[1] is None else world[1],
-                    "phase": "exception" if world is None else world[2],
-                    "published": False,
-                }
-                for world in record.worlds
-            )
         detail.update(
             publication_status="STOPPED_ACCEPTED" if stopped else "CONVERGED" if stats.converged else "HARD_FAILURE",
             publish_policy=self._coupled_publish_policy,
@@ -1513,6 +1520,8 @@ class SolverMonolithic(SolverBase):
         nonfinite = self.Status.NONFINITE
         if any(candidates):
             energies, residual, failures = problem.evaluate_accepted_worlds(dt, candidates)
+            control.note("inverted_tet", candidates, problem.inverted_tet)
+            problem.note_contacts(candidates)
             reject_failures(failures, "evaluate")
             control.note("min_det_f", candidates, problem.min_det_f)
         if any(candidates):
@@ -1524,6 +1533,8 @@ class SolverMonolithic(SolverBase):
             problem.record_residual(energies[0], residual)
             inside = problem.domain_worlds(self._accepted, self._accepted)
             for world in range(count):
+                if candidates[world] and assessment.conclusions[world] != iteration_device.NONFINITE:
+                    control.tally["convergence_ratio"][world] = problem.world_ratios[world]
                 if assessment.conclusions[world] == iteration_device.NONFINITE:
                     # As the assessment of one world raises before the gates below.
                     reject(world, nonfinite, "Nonfinite convergence summary", "assess")
@@ -1555,9 +1566,14 @@ class SolverMonolithic(SolverBase):
             reject_failures(failures, "publish")
         if any(candidates):
             self._states.bind(self._accepted, dt=dt)
-            for world, message in enumerate(self._states.validate(self._accepted, by_world=True)):
+            # The roots' saturation bits of the final evaluation come with the validation's read.
+            saturation = []
+            extra = [(self._floating.saturation, saturation.append)] if self._floating.count else ()
+            for world, message in enumerate(self._states.validate(self._accepted, by_world=True, extra=extra)):
                 if message is not None:
                     reject(world, nonfinite, message, "publish")
+            if saturation:
+                control.note("root_saturation", candidates, self._floating.world_saturation(saturation[0]))
         # Published worlds take the candidate. Nothing of the other worlds is written: they keep what the
         # output state held before the step, which is their rollback.
         if any(candidates):
@@ -1583,6 +1599,10 @@ class SolverMonolithic(SolverBase):
             control.fail(error.status, str(error), "exception")
         if control.failed:
             status = control.status
+            # With several worlds the failure is that of every world that had no conclusion yet.
+            for world, conclusion in enumerate(control.worlds if control.world_count > 1 else ()):
+                if conclusion is None:
+                    control.conclude(world, control.status, control.message, control.phase)
             if self._can_publish(status):
                 self._stopped_failure = control.stop()
         return status

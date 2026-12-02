@@ -260,6 +260,9 @@ def _iterate(solver, dt):
             pending()
             return finish()
         energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
+        # What a failure is read from: the tet that inverted, and the contacts the world asked for.
+        control.note("inverted_tet", control.running, problem.inverted_tet)
+        problem.note_contacts(control.running)
         if not fail(failures, "evaluate"):
             return finish()
         # As alone, a world's counters and scalars are taken once the phase has succeeded for it.
@@ -302,6 +305,8 @@ def _iterate(solver, dt):
                 iteration_device.NEED_DIRECTION,
             ):
                 control.tally["nonlinear_iterations"][world] = iteration
+                if several:
+                    control.tally["convergence_ratio"][world] = problem.world_ratios[world]
             if conclusion == iteration_device.CONVERGED:
                 control.conclude(world, self.Status.SUCCESS)
             elif conclusion == iteration_device.STAGNATED:
@@ -367,6 +372,8 @@ def _iterate(solver, dt):
                 # A contact overflow concludes its world; any other failure rejects its trial at this step.
                 for world, failure in enumerate(failures):
                     if failure is not None and line[world] and failure[2]:
+                        # The contacts of the trial that overflowed.
+                        problem.note_contacts([other == world for other in worlds])
                         control.conclude(world, failure[0], failure[1], "evaluate")
                         line[world] = searching[world] = False
                 if control.failed:
