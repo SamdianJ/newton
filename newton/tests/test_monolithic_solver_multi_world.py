@@ -1501,6 +1501,59 @@ def test_publication_reads_each_worlds_trials(test, device):
     test.assertEqual(records[0]["stats"].variational["accepted_count"], sum(accepted for _, accepted in expected))
 
 
+def test_problem_binds_contact_storage_once(test, device):
+    """With two worlds the Problem binds the contact's energy and flags in place, the same storage every time.
+
+    The contact's energy of several worlds is a slice of the pool's rows: two
+    rows of every world, then their absolute rows. A view that were made anew
+    and not contiguous at every access would be copied by every evaluation and
+    change the key of the evaluation graph.
+    """
+    kind, worlds, steps = "basic", (0, 1), 3
+    count = len(worlds)
+
+    def pointers(problem):
+        """Where the bound energies (an energy without absolute rows has ``None``) and flags lie."""
+        energies = tuple((e.ptr, None if a is None else a.ptr) for e, a in problem.energies)
+        return energies, tuple(flags.ptr for flags, _, _ in problem.checks)
+
+    def recording(seen):
+        def prepare(solver):
+            problem = solver._problem
+            original = problem._bind_evaluation
+
+            def bound():
+                original()
+                seen.append((len(problem._evaluation_copies), *pointers(problem)))
+
+            problem._bind_evaluation = bound
+
+        return prepare
+
+    for precision in PRECISIONS:
+        seen = []
+        solver, _, records = run(device, kind, list(worlds), precision, steps, prepare=recording(seen))
+        problem, contact = solver._problem, solver._contact
+        with test.subTest(precision=precision):
+            # The fixture: the steps evaluate many times, with contact in use.
+            test.assertGreater(len(seen), 3 * steps)
+            test.assertTrue(any(min(record["entries"]["contact_used"].tolist()) > 0 for record in records))
+            # Nothing is copied, and every evaluation binds the same arrays.
+            test.assertEqual({copies for copies, _, _ in seen}, {0})
+            test.assertEqual(len(set(seen)), 1)
+            # The contact's rows: two of each world, the absolute rows behind them, in the pool's storage.
+            rows = contact.pool.energy.result
+            energy, absolute = contact.energy, contact.absolute_energy
+            test.assertEqual((energy.shape[0], absolute.shape[0]), (2 * count, 2 * count))
+            test.assertTrue(energy.is_contiguous and absolute.is_contiguous)
+            test.assertEqual(energy.ptr, rows.ptr)
+            test.assertEqual(absolute.ptr, rows[2 * count : 4 * count].ptr)
+            test.assertIn((energy.ptr, absolute.ptr), pointers(problem)[0])
+            # The contact's flags are bound as they are: one entry per world.
+            test.assertEqual(contact.flags.shape[0], count)
+            test.assertIn(contact.flags.ptr, pointers(problem)[1])
+
+
 def test_capture_takes_one_world(test, device):
     """A state capture describes one world: a solver of several refuses, the world alone is captured."""
     solver, state, _ = run(device, "capsule", [0, 1], "fp64", 1)
@@ -1538,6 +1591,7 @@ for function in (
     test_worlds_leave_the_line_search_at_different_steps,
     test_last_searching_world_fails_its_solve,
     test_publication_reads_each_worlds_trials,
+    test_problem_binds_contact_storage_once,
     test_capture_takes_one_world,
 ):
     add_function_test(TestMonolithicSolverMultiWorld, function.__name__, function, devices=get_test_devices())
