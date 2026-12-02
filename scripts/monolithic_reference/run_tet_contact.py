@@ -293,6 +293,7 @@ def execute(args):
             dt_s=scene.dt,
             construction_seconds=time.perf_counter() - construction_start,
             device=str(scene.model.device),
+            solver_precision=scene.solver._precision.value,
             timing_scope="cold construction and rollout; lazy JIT and graph capture included; per-step step_seconds "
             "covers the solver step and device sync only, control_seconds the host control preparation",
         )

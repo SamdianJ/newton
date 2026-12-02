@@ -53,6 +53,7 @@ that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 import argparse
 import ast
 import hashlib
+import importlib
 import itertools
 import json
 import subprocess
@@ -65,10 +66,11 @@ from . import tet_contact_oracle
 from .cloth_contact_run import write_json
 
 FIXTURES = Path(__file__).with_name("fixtures")
-FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
+FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v2.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
-# The frozen gates' bytes (user approval 2026-11-23): a canonical verdict needs this content at the frozen path.
-FROZEN_GATES_SHA256 = "3aa28c24a17143870f723ca571ebf76f3a52c138dd7554fddaf4e1c978f6906f"
+# The frozen gates' bytes (v2, user approval 2026-12-03: the energy allowance without the gravity origin, plus the
+# phase's net change; v1 of 2026-11-23 stays for history): a canonical verdict needs this content at the frozen path.
+FROZEN_GATES_SHA256 = "e862128748d5f1edb4e7b62b9ceb8dbd010c5ffe40913af01fad378a3bc780cd"
 # The frozen method's bytes (user approval 2026-11-30, K12: k = 9.6e7): a canonical method needs this content.
 FROZEN_METHOD_SHA256 = "6db855506788b563637d3160db2c6af0180c13552a22b7be953477746d10b7b7"
 # Fields of a gates file the judge understands; any other field is an error, not ignored.
@@ -82,7 +84,14 @@ GATE_FIELDS = {
     "envelope_intrusion": {"scenes", "peak_max_eps_fraction", "definition"},
     "min_det_f": {"min", "definition"},
     "force_balance": {"scenes", "delta", "definition"},
-    "energy": {"phases", "frame_increment_abs_J", "frame_increment_rel", "definition"},
+    "energy": {
+        "phases",
+        "frame_increment_abs_J",
+        "frame_increment_rel",
+        "relative_basis",
+        "net_increase",
+        "definition",
+    },
     "dcd": {"scenes", "definition"},
     "diagnostics": None,
 }
@@ -647,6 +656,8 @@ def evaluator_identity():
         "inputs_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files[1:]},
         "source_sha": git("rev-parse", "HEAD"),
         "file_status": git("status", "--porcelain", "--", *(str(path) for path in files)),
+        # The newton package the judge itself imports (through tet_contact_scenes and cloth_contact_run).
+        "newton": str(Path(importlib.import_module("newton").__file__).resolve()),
     }
 
 
@@ -831,6 +842,10 @@ def check_gates(gates):
             unknown += [f"{key}.{field}" for field in gates[key] if field not in fields]
     if unknown:
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
+    energy = gates.get("energy") or {}
+    for field, allowed in (("relative_basis", ("without_gravity",)), ("net_increase", ("frame_tolerance",))):
+        if field in energy and energy[field] not in allowed:
+            raise ValueError(f"Gates file energy.{field} is {energy[field]!r}; the judge understands {list(allowed)}")
 
 
 def step_record_problems(run):
@@ -944,6 +959,10 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         and manifest.get("source_files_changed_during_run") == []
     )
     _config, identity_reason = tet_contact_identity(manifest)
+    # What ran, not only what was asked: the solver's precision and the model's device recorded by the runner.
+    configuration_bound = manifest.get("solver_precision") == arguments.get("precision") and str(
+        manifest.get("device")
+    ) == str(arguments.get("device"))
     details = {
         "gates_frozen": gates.get("status") == "frozen",
         "recipe_frozen": recipe.get("status") == "frozen",
@@ -957,6 +976,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "tet_identity_bound": identity_reason is None,
         "source_clean": bool(source_clean),
         "newton_from_source": newton_from_source(manifest),
+        "configuration_bound": bool(configuration_bound),
     }
     if identity_reason is not None:
         details["tet_identity_reason"] = identity_reason
@@ -970,6 +990,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         ("tet_identity_bound", "TET_IDENTITY_MISMATCH"),
         ("source_clean", "DIRTY_SOURCE"),
         ("newton_from_source", "FOREIGN_NEWTON"),
+        ("configuration_bound", "CONFIGURATION_MISMATCH"),
     )
     failed = next((label for key, label in ladder if not details[key]), None)
     return failed, details
@@ -1157,11 +1178,30 @@ def evaluate(run, gates):
                     [np.arange(bodies[i].particles.start, bodies[i].particles.stop) for i in roles["supported"]]
                 )
                 weight = float(mass[supported].sum() * np.linalg.norm(gravity))
-                ratios, reactions = [], []
+                ratios, reactions, momentum = [], [], []
                 for n in window:
                     if split:
                         f_bottom = frames["tet_contact_particle_force"][n][bottom].sum(axis=0)
                         f_upper = frames["tet_contact_particle_force"][n][supported].sum(axis=0)
+                        # Independent of the published split: the supported bodies' momentum balance minus the
+                        # published shape-contact part (contact_particle_force includes the tet-tet force).
+                        shape = (
+                            frames["contact_particle_force"][n][supported]
+                            - frames["tet_contact_particle_force"][n][supported]
+                        ).sum(axis=0)
+                        momentum.append(
+                            (
+                                momentum_contact_force(
+                                    mass[supported],
+                                    frames["v"][n - 1][supported],
+                                    frames["v"][n][supported],
+                                    dt,
+                                    gravity,
+                                )
+                                - shape
+                            )[2]
+                            / weight
+                        )
                     else:
                         f_bottom = momentum_contact_force(
                             mass[bottom], frames["v"][n - 1][bottom], frames["v"][n][bottom], dt, gravity
@@ -1183,6 +1223,11 @@ def evaluate(run, gates):
                     else "momentum balance minus published shape-contact force",
                     "max_frame_deviation": float(np.max(np.abs(ratios - 1))),
                     "supported_reaction_ratio_mean": float(np.mean(reactions)),
+                    # Diagnostic, not gated: the momentum balance of the supported bodies (frame velocities) against
+                    # the published split field; how close they must agree has no measured basis yet (E1 is the
+                    # known failure P9e-STACK-01).
+                    "momentum_reaction_ratio_mean": float(np.mean(momentum)) if momentum else None,
+                    "momentum_minus_split_ratio": float(np.mean(momentum) - np.mean(reactions)) if momentum else None,
                     "weight_N": weight,
                     "frames": len(window),
                 }
@@ -1204,14 +1249,23 @@ def evaluate(run, gates):
             continue
         series = total[window]
         increments = np.diff(series)
-        tolerance = max(
-            gates["energy"]["frame_increment_abs_J"], gates["energy"]["frame_increment_rel"] * abs(series[0])
-        )
+        # Gates v1: the relative term scales |E| at the phase start, gravity potential included (its zero is the
+        # world origin). Gates v2 ("relative_basis": "without_gravity"): E minus the gravity potential, so the
+        # allowance does not depend on where the scene sits; v2 also gates the phase's net change ("net_increase").
+        basis = abs(series[0])
+        if gates["energy"].get("relative_basis") == "without_gravity":
+            basis = abs(float(total[window[0]] - potential[window[0]]))
+        tolerance = max(gates["energy"]["frame_increment_abs_J"], gates["energy"]["frame_increment_rel"] * basis)
+        net_change = float(series[-1] - series[0])
+        passed = bool(increments.max() <= tolerance)
+        if gates["energy"].get("net_increase") == "frame_tolerance":
+            passed = passed and net_change <= tolerance
         energy_report[name] = {
             "max_frame_increment_J": float(increments.max()),
             "tolerance_J": tolerance,
-            "pass": bool(increments.max() <= tolerance),
-            "net_change_J": float(series[-1] - series[0]),
+            "relative_basis_J": basis,
+            "pass": passed,
+            "net_change_J": net_change,
         }
     if energy_phases:
         measured = [r for r in energy_report.values() if "pass" in r]

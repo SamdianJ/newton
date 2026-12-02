@@ -1733,6 +1733,11 @@ def test_tet_contact_diagnostics(test, device):
         diagnostics["particle_force_N"], state._monolithic_coupled.tet_contact_particle_force.numpy()
     )
     test.assertEqual(diagnostics["configuration"], solver._tet_contact.config)
+    # The Stats report the tet contact segment and pool graph caches (captures, replays, evictions).
+    graphs = solver.last_stats.variational["tet_contact_graphs"]
+    test.assertEqual(set(graphs), {"query_response", "pool"})
+    off_variational = (off.last_stats.variational if off.last_stats is not None else None) or {}
+    test.assertNotIn("tet_contact_graphs", off_variational)
 
 
 def apex_path(device, slope, displacements):
@@ -1982,6 +1987,38 @@ def test_support_width_and_truncation(test, device):
                 test.assertIn(f"beyond the support width {SUPPORT_WIDTH}", solver.last_stats.failure_reason)
                 for key, value in before.items():
                     np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
+
+
+def test_dense_vertex_warns_and_overflows(test, device):
+    """A target boundary vertex with seven triangles (more than ``TARGET_VERTICES - 1``) is named in a warning at
+    construction, and a loaded contact above it overflows the support width (``DISTANCE_TERMS`` of its triangles
+    touch eight target vertices); with six triangles there is no warning and no overflow."""
+    for ring in (6, 7):
+        with test.subTest(ring=ring):
+            lower = bipyramid(ring=ring)
+            apex = lower[0][0] + np.array([0.0, 0.0, 2.0e-4])
+            corners = [np.array([3.0e-3 * np.cos(a), 3.0e-3 * np.sin(a), 5.0e-3]) for a in (0.0, 2.1, 4.2)]
+            upper = np.array([apex, *[apex + corner for corner in corners]])
+            tets = np.array([[0, 1, 2, 3]], dtype=np.int64)
+            if np.dot(upper[1] - upper[0], np.cross(upper[2] - upper[0], upper[3] - upper[0])) < 0:
+                tets = np.array([[0, 1, 3, 2]], dtype=np.int64)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                solver, state, ranges = contact_solver(device, [lower, (upper, tets)], quiet=False)
+            dense = [str(w.message) for w in caught if "more than 6 triangles" in str(w.message)]
+            contact = evaluate_at(solver, state)
+            overflow = int(contact.pool.status.numpy()[0])
+            if ring == 6:
+                test.assertEqual(dense, [])
+                test.assertEqual(contact.dense_vertices, ())
+                test.assertEqual(overflow, 0)
+                continue
+            # Both apexes of the bipyramid have seven triangles: particles 0 and ring + 1 of the lower body.
+            test.assertEqual(len(dense), 1)
+            test.assertIn("tet 0 particle 0 (7 triangles)", dense[0])
+            test.assertEqual(sorted(p for _t, p, _n in contact.dense_vertices), [ranges[0][0], ranges[0][0] + ring + 1])
+            test.assertEqual(overflow, 1)
+            test.assertEqual(tuple(int(v) for v in contact.excess.numpy()), (0, 0, 1))
 
 
 #: FP32 bound on the sample Jacobian against the FP64 oracle in the coplanar sweeps: FP32 directions and softmax
@@ -2427,6 +2464,7 @@ for _test in (
     test_reset_and_failed_step_keep_the_published_fields,
     test_tet_contact_diagnostics,
     test_support_width_and_truncation,
+    test_dense_vertex_warns_and_overflows,
     test_coplanar_neighbour_tilts_the_force_boundedly,
     test_truncated_curvature_matches_reference,
     test_zero_distance_with_tied_triangles,

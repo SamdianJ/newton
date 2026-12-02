@@ -36,6 +36,7 @@ from scripts.monolithic_reference.tet_contact_criteria import (
     bind_verdict,
     boundary_triangles,
     box_signed_distance,
+    check_gates,
     closest_point_triangle,
     elastic_energy_density,
     evaluate,
@@ -71,7 +72,9 @@ RECIPES = {
     "E3": FIXTURES / "tet_contact_e3_bin_frozen_v2.json",
     "single": FIXTURES / "tet_contact_single_frozen_v1.json",
 }
-GATES = json.loads((FIXTURES / "tet_contact_gates_frozen_v1.json").read_text())
+GATES = json.loads((FIXTURES / "tet_contact_gates_frozen_v2.json").read_text())
+# v1 (frozen 2026-11-23, superseded by v2 on 2026-12-03): its energy allowance scales |E| with the gravity potential.
+GATES_V1 = json.loads((FIXTURES / "tet_contact_gates_frozen_v1.json").read_text())
 # Synthetic trace reports for compare: written by this tool, with an empty end-of-trace identity drift.
 TOOL_SHA = hashlib.sha256(tet_bitwise_trace.TOOL.read_bytes()).hexdigest()
 # The ladder's first rung (draft gates) is exercised with an explicit draft copy.
@@ -332,6 +335,54 @@ class TestEnergyAndForce(unittest.TestCase):
             gates = evaluate(load_run(hot), GATES)[0]["gates"]
             self.assertFalse(gates["energy_nonincrease"]["pass"])
 
+    def test_energy_gate_ignores_the_gravity_origin(self):
+        """Gates v2: a 5e-5 J kick in the rest phase fails wherever the scene sits. Under v1 the allowance scales
+        |E| with the gravity potential, so the same record passes once the scene (ground included) is 1 m higher."""
+        with tempfile.TemporaryDirectory() as directory:
+            probe = _write_stack(Path(directory) / "probe", gap=0.0003)
+            top_mass = np.load(probe / "topology.npz")["particle_mass"][250:].sum()
+            kick = float(np.sqrt(2.0 * 5e-5 / top_mass))
+            reports = {}
+            for lift in (0.0, 1.0):
+                run = _write_stack(Path(directory) / f"lift{lift}", gap=0.0003, kick=kick, lift=lift)
+                for name, gates in (("v1", GATES_V1), ("v2", GATES)):
+                    criteria = evaluate(load_run(run), gates)[0]
+                    reports[name, lift] = criteria["gates"]["energy_nonincrease"]["phases"]["rest"]
+            for lift in (0.0, 1.0):
+                self.assertAlmostEqual(reports["v2", lift]["max_frame_increment_J"], 5e-5, delta=1e-12)
+                self.assertFalse(reports["v2", lift]["pass"])
+            self.assertAlmostEqual(reports["v2", 0.0]["tolerance_J"], reports["v2", 1.0]["tolerance_J"], delta=1e-15)
+            self.assertAlmostEqual(
+                reports["v2", 0.0]["relative_basis_J"], reports["v2", 1.0]["relative_basis_J"], delta=1e-12
+            )
+            self.assertFalse(reports["v1", 0.0]["pass"])
+            self.assertTrue(reports["v1", 1.0]["pass"])
+
+    def test_energy_gate_bounds_the_net_change(self):
+        """Gates v2: a steady gain of 0.6e-6 J per frame stays under the 1e-6 J frame allowance but adds 1.8e-6 J
+        over the rest phase, which v2 fails and v1 (frame increments only) passes."""
+        with tempfile.TemporaryDirectory() as directory:
+            probe = _write_stack(Path(directory) / "probe", gap=0.0003)
+            top_mass = np.load(probe / "topology.npz")["particle_mass"][250:].sum()
+            speeds = {step: float(np.sqrt(2.0 * 0.6e-6 * (step - 1) / top_mass)) for step in (2, 3, 4)}
+            run = _write_stack(Path(directory) / "ramp", gap=0.0003, kick=speeds)
+            v1 = evaluate(load_run(run), GATES_V1)[0]["gates"]["energy_nonincrease"]["phases"]["rest"]
+            v2 = evaluate(load_run(run), GATES)[0]["gates"]["energy_nonincrease"]["phases"]["rest"]
+            self.assertAlmostEqual(v2["max_frame_increment_J"], 0.6e-6, delta=1e-12)
+            self.assertAlmostEqual(v2["net_change_J"], 1.8e-6, delta=1e-12)
+            self.assertEqual(v2["tolerance_J"], 1e-6)
+            self.assertFalse(v2["pass"])
+            self.assertTrue(v1["pass"])
+
+    def test_gates_energy_options_are_checked(self):
+        """An energy option value the judge does not implement is an error, not ignored."""
+        for field in ("relative_basis", "net_increase"):
+            with self.subTest(field=field):
+                gates = json.loads(json.dumps(GATES))
+                gates["energy"][field] = "something_else"
+                with self.assertRaisesRegex(ValueError, f"energy.{field}"):
+                    check_gates(gates)
+
     def test_split_force_field_and_sign(self):
         """The published tet-contact split field decides the balance, with its sign: down on the bottom body."""
         with tempfile.TemporaryDirectory() as directory:
@@ -342,6 +393,10 @@ class TestEnergyAndForce(unittest.TestCase):
                 self.assertEqual(balance["source"], "tet_contact_particle_force")
                 self.assertAlmostEqual(balance["value"], ratio, places=12)
                 self.assertAlmostEqual(balance["supported_reaction_ratio_mean"], ratio, places=12)
+                # The supported blocks rest, so their momentum balance carries their weight: it agrees with the
+                # published split when its sign is right and shows the discrepancy when it is not.
+                self.assertAlmostEqual(balance["momentum_reaction_ratio_mean"], 1.0, places=9)
+                self.assertAlmostEqual(balance["momentum_minus_split_ratio"], 1.0 - ratio, places=9)
                 self.assertEqual(balance["pass"], sign > 0)
 
     def test_tet_penalty_law_must_be_bound(self):
@@ -655,6 +710,8 @@ class TestQualification(unittest.TestCase):
             if tet_contact == "method"
             else None,
             "arguments": {"scene": scene, "tet_contact": tet_contact, "precision": "fp32", "device": "cuda:0"},
+            "device": "cuda:0",
+            "solver_precision": "fp32",
             "recipe": json.loads(Path(recipe_file).read_text()),
             "recipe_sha256": _sha(recipe_file),
             "method": json.loads(Path(method_file).read_text()),
@@ -777,6 +834,10 @@ class TestQualification(unittest.TestCase):
                     "FOREIGN_NEWTON",
                 ),
                 (frozen, self.manifest(environment={}), canonical_method, "FOREIGN_NEWTON"),
+                # What ran must be what was asked: the solver's precision and the model's device.
+                (frozen, self.manifest(solver_precision="fp64"), canonical_method, "CONFIGURATION_MISMATCH"),
+                (frozen, self.manifest(device="cpu"), canonical_method, "CONFIGURATION_MISMATCH"),
+                (frozen, self.manifest(solver_precision=None), canonical_method, "CONFIGURATION_MISMATCH"),
                 (frozen, self.manifest(), canonical_method, None),
                 # A committed content change that keeps "status": "frozen": the pinned sha256 rejects it.
                 (frozen, self.manifest(recipe_file=edited_recipe), canonical_method, "NON_CANONICAL_RECIPE", edited),
@@ -934,6 +995,10 @@ class TestJudgeIntegrity(unittest.TestCase):
         imported = set(re.findall(r"from \.(\w+) import", source)) | set(re.findall(r"from \. import (\w+)", source))
         names = {path.stem for path in tet_contact_criteria.judge_files()}
         self.assertEqual(imported - names, set())
+        # The newton package the judge process itself imports is recorded with its identity.
+        self.assertEqual(
+            tet_contact_criteria.evaluator_identity()["newton"], str((ROOT / "newton/__init__.py").resolve())
+        )
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             target = root / "scripts/monolithic_reference"
@@ -1149,23 +1214,27 @@ def _write_stack(
     split=None,
     method=None,
     config=None,
+    lift=0.0,
 ):
     """A record of three resting cube_r1 blocks (E1 roles) over four published steps.
+
+    ``kick`` is the top block's x speed at step 3, or a {step: speed} map. ``lift`` raises the whole scene,
+    ground plane included, so only the gravity origin moves.
 
     ``split`` adds a tet_contact_particle_force field: the weight W of the upper blocks pushes down on the
     bottom block's top face and up on the middle block's bottom face (times ``split``, so -1 flips the sign).
     """
     v, tets = _asset("soft_cube_40mm/cube_r1.npz")
     radius = 0.0002
-    z0 = 0.02 + radius
+    z0 = 0.02 + radius + lift
     offsets = [np.array([*(shift if k == 1 else (0.0, 0.0)), z0 + k * (0.04 + gap)]) for k in range(3)]
     bodies = [v + offset for offset in offsets]
-    topology = _topology(bodies, [tets] * 3, radius=radius)
+    topology = _topology(bodies, [tets] * 3, radius=radius, ground=lift)
     # The rest geometry is each block's own asset shape; only the placement differs.
     x = np.vstack(bodies)
     mass = topology["particle_mass"]
     force = np.zeros_like(x)
-    bottom = np.flatnonzero(np.isclose(x[:125, 2], radius))
+    bottom = np.flatnonzero(np.isclose(x[:125, 2], radius + lift))
     carried = mass.sum() if ground_carries == "all" else mass[:125].sum()
     force[bottom, 2] = carried * 9.81 / len(bottom)
     split_force = None
@@ -1179,15 +1248,18 @@ def _write_stack(
     recipe = load_recipe(RECIPES["E1"])
     recipe["phases"] = [{"name": "settle", "steps": 1, "driven": False}, {"name": "rest", "steps": 3, "driven": False}]
     recipe["bodies"] = [{"asset": "cube_r1", "position_m": [0, 0, z0 + k * (0.04 + gap)]} for k in range(3)]
+    recipe["ground"] = dict(recipe["ground"], height_m=lift)
     directory.mkdir(parents=True)
     frames = {"step": [], "x": [], "v": [], "contact_particle_force": []}
     if split_force is not None:
         frames["tet_contact_particle_force"] = []
+    speeds = kick if isinstance(kick, dict) else ({3: kick} if kick else {})
     for step in range(5):
         velocity = np.zeros_like(x)
-        if kick and step == 3:
-            velocity[250:] = [kick, 0, 0]
-        for key, value in (("step", step), ("x", x), ("v", velocity), ("contact_particle_force", force)):
+        velocity[250:] = [speeds.get(step, 0.0), 0, 0]
+        # As the solver publishes since PR3b: the contact particle force includes the tet-tet split.
+        published = force if split_force is None else force + split_force
+        for key, value in (("step", step), ("x", x), ("v", velocity), ("contact_particle_force", published)):
             frames[key].append(np.asarray(value))
         if split_force is not None:
             frames["tet_contact_particle_force"].append(split_force)
@@ -1199,6 +1271,8 @@ def _write_stack(
     manifest = {
         "recipe": recipe,
         "arguments": {"scene": "E1", "precision": "fp64", "device": "cpu", "graph": False, "tet_contact": tet_contact},
+        "device": "cpu",
+        "solver_precision": "fp64",
         "source": str(ROOT),
         "source_sha": "synthetic",
         "environment": {"newton": str(ROOT / "newton/__init__.py")},
@@ -1271,6 +1345,8 @@ def _write_single(directory, *, replays, captures=None):
             "graph": True,
             "tet_contact": "off",
         },
+        "device": "cuda:0",
+        "solver_precision": "fp32",
         "source": str(ROOT),
         "source_sha": "synthetic",
         "environment": {"newton": str(ROOT / "newton/__init__.py")},

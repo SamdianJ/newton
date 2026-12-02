@@ -64,6 +64,7 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
+from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
 
@@ -493,6 +494,16 @@ class SolverMonolithic(SolverBase):
             warnings.warn(
                 f"tet_contact: {len(self._tet_contact.report)} sample(s) start pre-compressed "
                 "(0 <= distance < thickness); see tet_contact_report",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if self._tet_contact is not None and self._tet_contact.dense_vertices:
+            dense = self._tet_contact.dense_vertices
+            shown = ", ".join(f"tet {t} particle {p} ({n} triangles)" for t, p, n in dense[:5])
+            warnings.warn(
+                f"tet_contact: {len(dense)} boundary vertex(es) have more than {TET_TARGET_VERTICES - 1} triangles "
+                f"({shown}{', ...' if len(dense) > 5 else ''}); a loaded contact near such a vertex touches more than "
+                f"{TET_TARGET_VERTICES} target vertices and fails the step as CONTACT_OVERFLOW",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -1126,6 +1137,11 @@ class SolverMonolithic(SolverBase):
                     "pool": self._contact.pool.graphs.summary(),
                     "bsr": self._linear._fixed_bsr[0].graphs.summary(),
                     "internal": self._linear._fixed_bsr[1].graphs.summary(),
+                }
+            if self._tet_contact is not None:
+                self._variational["tet_contact_graphs"] = {
+                    "query_response": self._tet_contact.graphs.summary(),
+                    "pool": self._tet_contact.pool.graphs.summary(),
                 }
             if self._contact_spatial:
                 self._variational["contact_spatial"] = self._contact.spatial_diagnostics()

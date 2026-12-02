@@ -382,6 +382,11 @@ in ``tet_contact_report``. Contacts beyond ``candidate_capacity``, triangle pair
 beyond ``16 * candidate_capacity`` or a loaded contact touching more than 7
 target vertices fail the step as ``CONTACT_OVERFLOW`` and roll it back; the
 message names the counts. Raise ``candidate_capacity`` to enlarge the buffers.
+The 7 target vertices are a full ring of six triangles around one vertex: a
+loaded contact near a boundary vertex with more than six triangles exceeds them
+and always overflows, so such meshes cannot rest in contact there. Construction
+warns and names those vertices; meshes whose boundary vertices have at most six
+triangles (for example the Kuhn-cell grids of the examples) are not affected.
 
 With tet contact the published state carries ``tet_contact_particle_force``
 (native precision, also included in the contact particle force) and a summary

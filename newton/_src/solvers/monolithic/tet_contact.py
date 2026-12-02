@@ -67,6 +67,10 @@ state within that range sets a flag: a sample deep inside another tet keeps its 
 and is pushed out while its candidates last, a sample without candidates carries no force, and a
 contact whose frozen triangles all have an exactly zero normal is inert.
 
+Support limit. ``TARGET_VERTICES`` is a full ring of ``DISTANCE_TERMS`` triangles around one vertex, so a loaded contact
+near a target boundary vertex with more than ``TARGET_VERTICES - 1`` triangles fails as CONTACT_OVERFLOW;
+construction lists such vertices (``dense_vertices``, warned by the solver).
+
 Diagnostics (P9e PR3b, plan K3). Each evaluation writes a summary [frozen candidates, loaded contacts,
 compressive load [N], largest envelope intrusion ``thickness - d`` [m] over the contacts (d the signed
 soft-minimum distance), samples inside other tets]: the loads are summed in candidate-identity order and the
@@ -1321,6 +1325,13 @@ class _TetContact:
             dtype=np.int32,
         )
         vertex_tet = tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
+        # Boundary vertices with more boundary triangles than a window holds: a loaded contact near one keeps
+        # DISTANCE_TERMS of its triangles, which touch more than TARGET_VERTICES target particles (CONTACT_OVERFLOW).
+        triangles_at = np.diff(tables.ring_start)
+        self.dense_vertices = tuple(
+            (int(vertex_tet[v]), int(tables.vertex_particle[v]), int(triangles_at[v]))
+            for v in np.flatnonzero(triangles_at > TARGET_VERTICES - 1)
+        )
         self.growth = self.thickness + self.smoothing + self.padding
 
         def array(data, dtype):
