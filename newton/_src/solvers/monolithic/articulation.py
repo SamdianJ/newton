@@ -804,6 +804,10 @@ class _TreeKinematics:
         states stand alone in one world, also when their trees lie in several
         worlds of the Model: until a partition is bound, a failed inertia
         check is reported for world 0 whichever tree it is.
+
+        Raises:
+            ValueError: The partition does not hold the trees' elements, or puts
+                one of them in another world than :meth:`element_worlds` does.
         """
         if partition is None:
             self.world_count = 1
@@ -814,6 +818,19 @@ class _TreeKinematics:
             for element_class, size in (("tree", self.tree_count), ("link", self.bodies), ("tree_dof", self.count)):
                 if partition.sizes.get(element_class) != size:
                     raise ValueError(f"World partition does not hold the {size} {element_class} elements of the trees")
+            # A tree lies in the world of its bodies: a partition that says otherwise would flag one
+            # world's failed check, and mask one world's writes, in another. Checked once, at binding.
+            expected = self.element_worlds(partition.count)
+            for element_class in ("tree", "link", "tree_dof"):
+                found = partition.world(element_class).numpy()
+                wrong = np.flatnonzero(found != expected[element_class])
+                if wrong.size:
+                    index = int(wrong[0])
+                    raise ValueError(
+                        f"World partition puts a {element_class} element of the trees in another world than its "
+                        f"bodies: element {index} is in world {int(found[index])}, its tree's bodies in world "
+                        f"{int(expected[element_class][index])}"
+                    )
             self.world_count = partition.count
             self.tree_world = partition.world("tree")
             self.link_world = partition.world("link")

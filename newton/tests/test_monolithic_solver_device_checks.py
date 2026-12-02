@@ -1267,9 +1267,12 @@ def test_checks_take_worlds_from_the_partition(test, device):
         "floating_root": roots.count,
         "joint_dof": run.model.joint_dof_count,
     }
+    # The trees stay in the world of their bodies (world 0 of the three): the kinematics refuse another
+    # (``test_tree_partition_follows_the_bodies``). The other classes are spread over the worlds.
+    trees = k.element_worlds(3)
     partition = WorldPartition(3, device=device)
     for element_class, size in sizes.items():
-        partition.declare(element_class, size, np.arange(size) % 3)
+        partition.declare(element_class, size, trees.get(element_class, np.arange(size) % 3))
     bound = [(k, ("inertia_flags",)), (rigid, ("state_flags", "_torque_flag")), (terms, ("status",))]
     bound.append((roots, ("state_flags", "coordinate_flags", "control_flags")))
     try:
@@ -1296,6 +1299,48 @@ def test_checks_take_worlds_from_the_partition(test, device):
         for owner, _ in bound:
             owner.bind_worlds(worlds)
     test.assertIs(k.tree_world, worlds.world("tree"))
+
+
+def test_tree_partition_follows_the_bodies(test, device):
+    """The partition bound to the tree kinematics puts every tree in the world of its bodies, or is refused."""
+    from newton._src.solvers.monolithic.world_fields import WorldPartition  # noqa: PLC0415
+
+    batch = [2, 0, 1]
+    model = mws.build_model("floating", batch, device=device)
+    run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=False)
+    k, worlds = run._kinematics, run._states.worlds
+    expected = k.element_worlds(len(batch))
+    # The fixture: one tree in each world, and the solver's partition is the one of the bodies.
+    test.assertEqual(sorted(expected["tree"].tolist()), list(range(len(batch))))
+    for element_class in ("tree", "link", "tree_dof"):
+        np.testing.assert_array_equal(worlds.world(element_class).numpy(), expected[element_class])
+
+    def partition(changed=None):
+        """A partition of the trees' elements, with one class moved to the next world."""
+        result = WorldPartition(len(batch), device=device)
+        for element_class, values in expected.items():
+            if element_class != "tree_joint":
+                moved = (values + 1) % len(batch) if element_class == changed else values
+                result.declare(element_class, len(values), moved)
+        return result
+
+    try:
+        # A partition that names the same worlds is taken, whoever made it.
+        same = partition()
+        k.bind_worlds(same)
+        test.assertIs(k.tree_world, same.world("tree"))
+        for element_class in ("tree", "link", "tree_dof"):
+            with test.subTest(moved=element_class):
+                message = f"World partition puts a {element_class} element of the trees in another world"
+                with test.assertRaisesRegex(ValueError, message):
+                    k.bind_worlds(partition(element_class))
+                # A refused partition leaves the bound one in place.
+                test.assertIs(k.tree_world, same.world("tree"))
+    finally:
+        k.bind_worlds(worlds)
+    # One world holds every tree, whatever worlds the Model gives its bodies.
+    single = mws.make_solver(mws.build_model("floating", [2], device=device), "floating", precision="fp32")
+    np.testing.assert_array_equal(single._kinematics.tree_world.numpy(), 0)
 
 
 def test_check_launches_use_class_worlds(test, device):
@@ -2070,6 +2115,7 @@ for _function in (
     test_step_input_checks,
     test_driven_root_input_checks,
     test_checks_take_worlds_from_the_partition,
+    test_tree_partition_follows_the_bodies,
     test_check_launches_use_class_worlds,
     test_state_checks_flag_their_world,
     test_step_start_checks,
