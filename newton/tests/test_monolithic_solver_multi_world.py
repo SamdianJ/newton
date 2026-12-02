@@ -648,7 +648,7 @@ def test_inversion_after_published_steps(test, device):
 
         alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
         for place in range(count):
-            solver, _, records = run(
+            _, _, records = run(
                 device,
                 kind,
                 list(worlds),
@@ -896,6 +896,112 @@ def test_dropped_candidates_fail_their_world(test, device):
                     if other != place:
                         label = f"{precision} dropped candidates, world {other}"
                         assert_as_alone(test, records, alone[worlds[other]], other, label)
+
+
+def _lower(place, count, at):
+    """Return the disturbance that sets one world's lifted soft block back on the ground at one step.
+
+    The bound positions follow, as they would after an explicit reset: the
+    state stays one the step's checks accept.
+    """
+
+    def disturb(step, state):
+        if step != at:
+            return
+        points = state.particle_q.numpy().copy()
+        size = len(points) // count
+        rows = slice(place * size, (place + 1) * size)
+        points[rows, 2] -= 0.05
+        state.particle_q.assign(points)
+        history = state._monolithic_coupled
+        bound = history.bound_x.numpy().copy()
+        bound[rows] = points[rows]
+        history.bound_x.assign(bound)
+
+    return disturb
+
+
+def test_contact_failures_after_published_steps(test, device):
+    """A world whose contact fails after published steps fails alone from that step on.
+
+    Both failures of a world's contact arise at the third step, after two
+    published ones: its contacts exceed its share of the capacity, or its
+    candidate query drops candidates. The other worlds step as alone, and the
+    failed world keeps the state it had when the step started.
+    """
+    kind, worlds, steps, at, small = "basic", (0, 1, 2), 4, 2, {"contact_factor_capacity": 64}
+    count = len(worlds)
+    failed = {"status": "contact_overflow", "failure": "Incomplete contact evaluation", "phase": "evaluate"}
+    for precision in PRECISIONS:
+        # Over its share: every world starts lifted clear of the ground, which fits the small capacity.
+        lifted = {
+            world: run(device, kind, [world], precision, steps, edit=_lift([0], 1), **small)[2] for world in worlds
+        }
+        for place in range(count):
+            lowered = run(
+                device, kind, [worlds[place]], precision, steps, edit=_lift([0], 1), disturb=_lower(0, 1, at), **small
+            )[2]
+            _, _, records = run(
+                device,
+                kind,
+                list(worlds),
+                precision,
+                steps,
+                edit=_lift(range(count), count),
+                disturb=_lower(place, count, at),
+                **small,
+            )
+            with test.subTest(precision=precision, place=place, failure="over its share"):
+                # The fixture: alone, the world publishes until it is set down and overflows from then on.
+                statuses = [(record["stats"].status.value, record["stats"].rolled_back) for record in lowered]
+                test.assertEqual(statuses, [("success", False)] * at + [("contact_overflow", True)] * (steps - at))
+                for step in range(at, steps):
+                    test.assertEqual(records[step]["worlds"][place], {**failed, "published": False}, step)
+                    test.assertGreater(int(records[step]["entries"]["contact_dropped"][place]), 0)
+                    for name, values in records[step]["after"].items():
+                        test.assertTrue(values[place] == records[step]["before"][name][place], (step, name))
+                # With the same history the world is, at every step, the world alone; so are the others.
+                for other, world in enumerate(worlds):
+                    expected = lowered if other == place else lifted[world]
+                    assert_as_alone(test, records, expected, other, f"{precision} late overflow at {place}: {other}")
+        # Dropped candidates: the count the query keeps for a world is set by hand from that step on (see
+        # ``test_dropped_candidates_fail_their_world``).
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+        for place in range(count):
+            current = {}
+
+            def note(step, control, current=current):
+                current["step"] = step
+
+            def prepare(solver, place=place, current=current):
+                contact = solver._contact
+                original = contact.refresh
+
+                def refresh(*args, **kwargs):
+                    original(*args, **kwargs)
+                    if current["step"] >= at:
+                        dropped = contact._spatial.query.world_dropped
+                        values = dropped.numpy().copy()
+                        values[place] = 3
+                        dropped.assign(values)
+
+                contact.refresh = refresh
+
+            _, _, records = run(device, kind, list(worlds), precision, steps, prepare=prepare, spoil=note)
+            with test.subTest(precision=precision, place=place, failure="dropped candidates"):
+                for step in range(at):
+                    outcome = records[step]["worlds"][place]
+                    test.assertEqual((outcome["status"], outcome["published"]), ("success", True), step)
+                for step in range(at, steps):
+                    test.assertEqual(records[step]["worlds"][place], {**failed, "published": False}, step)
+                    # The world keeps what it published last, which is what it publishes alone at that step.
+                    for name, values in records[step]["after"].items():
+                        test.assertTrue(values[place] == alone[worlds[place]][at - 1]["after"][name][0], (step, name))
+                for other, world in enumerate(worlds):
+                    if other != place:
+                        assert_as_alone(
+                            test, records, alone[world], other, f"{precision} late drop at {place}: {other}"
+                        )
 
 
 def _pair_wrenches(pairs):
@@ -1148,6 +1254,7 @@ for function in (
     test_two_tets_in_every_world,
     test_contact_overflow_fails_its_world,
     test_dropped_candidates_fail_their_world,
+    test_contact_failures_after_published_steps,
     test_contact_pairs_by_world,
     test_solves_leave_concluded_worlds_out,
     test_linear_failures_by_world,

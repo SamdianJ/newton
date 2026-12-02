@@ -1324,57 +1324,62 @@ def test_check_launches_use_class_worlds(test, device):
         test.assertTrue(found, kernel.key)
         return found
 
-    # Without graphs every validation launches its kernels (a captured graph replays them).
-    model = mws.build_model("floating", [0], device=device)
-    run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=False)
-    control, state = run.create_control(), run.create_state(dt=mws.DT)
-    mws.set_control(control, "floating", [0], 0)
-    run.step(state, state, control, dt=mws.DT)
-    states, worlds, history = run._states, run._states.worlds, state._monolithic_coupled
-    launches = recorded(lambda: states.validate(state))
-    arrays = {name: value for name, value in vars(history).items() if isinstance(value, wp.array)}
-    arrays.update({name: getattr(state, name) for name in STANDARD if getattr(state, name, None) is not None})
-    fields = {array.ptr: (name, array) for name, array in arrays.items() if array.size}
-    seen = set()
-    for values, width, world, _flags, _slot in of(launches, state_checks.finite_in_world):
-        name, array = fields[values.ptr]
-        element_class = states.classes.get(name) or STANDARD[name]
-        with test.subTest(field=name):
-            test.assertIs(world, worlds.world(element_class))
-            # The values of one element: the scalars of its type, times the columns of a 2-D field.
-            test.assertEqual(width * array.shape[0], values.size)
-            test.assertEqual(world.shape[0], array.shape[0])
-        seen.add(element_class)
-    test.assertLessEqual(
-        {"joint_coord", "joint_dof", "body", "tree_joint", "link", "rigid", "floating_root", "world"}, seen
-    )
-    (inputs,) = of(launches, state_checks.history_check)
-    test.assertIs(inputs[6], state.joint_q)
-    test.assertIs(inputs[7], state.joint_qd)
-    test.assertIs(inputs[10], worlds.world("joint_coord"))
-    test.assertIs(inputs[11], worlds.world("joint_dof"))
-    (inputs,) = of(launches, state_checks.particle_check)
-    test.assertIs(inputs[11], worlds.world("particle"))
-    (inputs,) = of(launches, articulation._tree_inertia_positive)
-    test.assertIs(inputs[2], worlds.world("tree"))
-    (inputs,) = of(launches, rigid._validate_state)
-    test.assertIs(inputs[16], worlds.world("rigid"))
-    (inputs,) = of(launches, floating._validate_roots)
-    test.assertIs(inputs[8], worlds.world("floating_root"))
-    # The checks before a step starts.
-    launches = recorded(lambda: run.step(state, state, control, dt=mws.DT))
-    (inputs,) = of(launches, coupled_kernels.freeze_step_forces)
-    test.assertIs(inputs[6], control.joint_f)
-    test.assertIs(inputs[7], control.joint_target_q)
-    test.assertIs(inputs[11], worlds.world("joint_dof"))
-    test.assertEqual(control.joint_target_q.size, model.joint_coord_count)
-    test.assertNotEqual(model.joint_coord_count, model.joint_dof_count)
-    test.assertIs(inputs[12], worlds.world("joint_coord"))
-    test.assertIs(inputs[13], worlds.world("body"))
-    (inputs,) = of(launches, floating._snapshot_controls)
-    test.assertIs(inputs[13], worlds.world("floating_root"))
-    (inputs,) = of(launches, rigid._freeze_forces)
-    test.assertIs(inputs[9], worlds.world("rigid"))
+    # One world, and three in an order that is not that of their indices: the same launches, each with
+    # the map of its class over all the worlds.
+    for batch in ([0], [2, 0, 1]):
+        # Without graphs every validation launches its kernels (a captured graph replays them).
+        model = mws.build_model("floating", batch, device=device)
+        run = mws.make_solver(model, "floating", precision="fp32", use_cuda_graph=False)
+        control, state = run.create_control(), run.create_state(dt=mws.DT)
+        mws.set_control(control, "floating", batch, 0)
+        run.step(state, state, control, dt=mws.DT)
+        states, worlds, history = run._states, run._states.worlds, state._monolithic_coupled
+        launches = recorded(lambda states=states, state=state: states.validate(state))
+        arrays = {name: value for name, value in vars(history).items() if isinstance(value, wp.array)}
+        arrays.update({name: getattr(state, name) for name in STANDARD if getattr(state, name, None) is not None})
+        fields = {array.ptr: (name, array) for name, array in arrays.items() if array.size}
+        seen = set()
+        for values, width, world, _flags, _slot in of(launches, state_checks.finite_in_world):
+            name, array = fields[values.ptr]
+            element_class = states.classes.get(name) or STANDARD[name]
+            with test.subTest(worlds=len(batch), field=name):
+                test.assertIs(world, worlds.world(element_class))
+                # The map names every world of the batch: no class is left on one world.
+                test.assertEqual(sorted(set(world.numpy().tolist())), list(range(len(batch))))
+                # The values of one element: the scalars of its type, times the columns of a 2-D field.
+                test.assertEqual(width * array.shape[0], values.size)
+                test.assertEqual(world.shape[0], array.shape[0])
+            seen.add(element_class)
+        test.assertLessEqual(
+            {"joint_coord", "joint_dof", "body", "tree_joint", "link", "rigid", "floating_root", "world"}, seen
+        )
+        (inputs,) = of(launches, state_checks.history_check)
+        test.assertIs(inputs[6], state.joint_q)
+        test.assertIs(inputs[7], state.joint_qd)
+        test.assertIs(inputs[10], worlds.world("joint_coord"))
+        test.assertIs(inputs[11], worlds.world("joint_dof"))
+        (inputs,) = of(launches, state_checks.particle_check)
+        test.assertIs(inputs[11], worlds.world("particle"))
+        (inputs,) = of(launches, articulation._tree_inertia_positive)
+        test.assertIs(inputs[2], worlds.world("tree"))
+        (inputs,) = of(launches, rigid._validate_state)
+        test.assertIs(inputs[16], worlds.world("rigid"))
+        (inputs,) = of(launches, floating._validate_roots)
+        test.assertIs(inputs[8], worlds.world("floating_root"))
+        # The checks before a step starts.
+        launches = recorded(lambda run=run, state=state, control=control: run.step(state, state, control, dt=mws.DT))
+        (inputs,) = of(launches, coupled_kernels.freeze_step_forces)
+        test.assertIs(inputs[6], control.joint_f)
+        test.assertIs(inputs[7], control.joint_target_q)
+        test.assertIs(inputs[11], worlds.world("joint_dof"))
+        test.assertEqual(control.joint_target_q.size, model.joint_coord_count)
+        test.assertNotEqual(model.joint_coord_count, model.joint_dof_count)
+        test.assertIs(inputs[12], worlds.world("joint_coord"))
+        test.assertIs(inputs[13], worlds.world("body"))
+        (inputs,) = of(launches, floating._snapshot_controls)
+        test.assertIs(inputs[13], worlds.world("floating_root"))
+        (inputs,) = of(launches, rigid._freeze_forces)
+        test.assertIs(inputs[9], worlds.world("rigid"))
     # Joint terms, on a chain with driven joints; and the checks of a reset.
     driven = make_solver(driven_chain(device), precision="fp32", use_cuda_graph=False, **_drive_terms_options())
     control, state = driven.create_control(), driven.create_state(dt=H)
