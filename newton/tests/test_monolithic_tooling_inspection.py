@@ -340,8 +340,8 @@ def check_binding_roles(test, device, precision):
     failed.step(failed_state, failed_state, failed_control, dt=0.001)
     finish = failed._finish_candidate
 
-    def fail_after_finish(candidate, dt, finish=finish, run=failed):
-        finish(candidate, dt)
+    def fail_after_finish(candidate, dt, *, packet=None, finish=finish, run=failed):
+        finish(candidate, dt, packet=packet)
         raise _StepFailure(run.Status.NONFINITE, "injected publication failure")
 
     with patch.object(failed, "_finish_candidate", side_effect=fail_after_finish):
