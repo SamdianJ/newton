@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 import newton
-from newton._src.solvers.monolithic import floating, inspection
+from newton._src.solvers.monolithic import floating, inspection, iteration, iteration_device
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton._src.solvers.monolithic.step_control import PHASES
@@ -558,6 +558,119 @@ def test_publish_policies_by_world(test, device):
                 test.assertEqual(stats.rolled_back, policy == "strict")
                 test.assertEqual(records[step]["worlds"][late]["published"], policy != "strict")
                 test.assertTrue(records[step]["worlds"][1 - late]["published"])
+
+
+def test_batch_statistics_summarize_the_worlds(test, device):
+    """The Stats of a batch name its most severe world, sum the worlds' counters and count their statuses.
+
+    A world that failed comes before one that stopped without converging, and
+    that before a converged one, wherever they stand in the batch; among
+    equals the first world names the batch.
+    """
+    kind, worlds, steps = "floating", (0, 1, 2), 5
+    count = len(worlds)
+    halted = ("nonlinear_max_iterations", "nonlinear_stagnation", "regularization_exhausted")
+    counters = (
+        "nonlinear_iterations",
+        "matrix_assembly_count",
+        "regularization_retries",
+        "line_search_iterations",
+        "linear_iterations",
+        "linear_scheduled_slots",
+    )
+
+    def poison(fields, bad_step):
+        """Return the disturbance that makes the first value of a field not finite, for ``{place: field}``."""
+
+        def disturb(step, state):
+            if step != bad_step:
+                return
+            for place, field in fields.items():
+                array = getattr(state, field)
+                values = array.numpy().copy()
+                values[place * (len(values) // count)] = np.nan
+                array.assign(values)
+
+        return disturb
+
+    for precision in PRECISIONS:
+        for policy in ("strict", "last_accepted"):
+            options = {"publish_policy": policy, "newton_max_iterations": 1}
+            alone = [run(device, kind, [world], precision, steps, **options)[2] for world in worlds]
+            statuses = [[each[step]["stats"].status.value for each in alone] for step in range(steps)]
+            # The steps at which a converged world stands before one that stopped. The refusals come at the
+            # last of them (the second step in FP64 and the fourth in FP32, on CPU), after published steps.
+            mixed = [
+                step
+                for step, row in enumerate(statuses)
+                if "success" in row and any(name in halted for name in row[row.index("success") :])
+            ]
+            with test.subTest(precision=precision, policy=policy, check="fixture"):
+                test.assertTrue(mixed and 1 <= mixed[-1] < steps - 1, statuses)
+                # At that step a world that stopped stands before the last world.
+                test.assertTrue(any(name in halted for name in statuses[mixed[-1]][:-1]), statuses)
+            bad_step = mixed[-1]
+            # No world refused; the last world refused; the first and the last refused for different fields.
+            for refused in ({}, {count - 1: "joint_q"}, {0: "joint_qd", count - 1: "joint_q"}):
+                _, _, records = run(
+                    device,
+                    kind,
+                    list(worlds),
+                    precision,
+                    steps,
+                    disturb=poison(refused, bad_step) if refused else None,
+                    **options,
+                )
+                for step, record in enumerate(records):
+                    stats, outcome, entries = record["stats"], record["worlds"], record["entries"]
+                    names = [world["status"] for world in outcome]
+                    out = step >= bad_step and refused
+                    with test.subTest(precision=precision, policy=policy, refused=tuple(refused), step=step):
+                        for place in range(count):
+                            expected = "nonfinite" if out and place in refused else statuses[step][place]
+                            test.assertEqual(names[place], expected, place)
+                        # The most severe world, and among equals the first.
+                        failed = [
+                            place for place in range(count) if names[place] != "success" and names[place] not in halted
+                        ]
+                        stopped = [place for place in range(count) if names[place] in halted]
+                        lead = (failed or stopped or [0])[0]
+                        test.assertEqual(stats.status.value, names[lead])
+                        if out:
+                            message = f"Nonfinite articulation state: {refused[min(refused)]}"
+                            test.assertEqual((lead, outcome[lead]["failure"]), (min(refused), message))
+                            test.assertEqual(stats.failure_reason, message)
+                        else:
+                            test.assertEqual(stats.failure_reason, alone[lead][step]["stats"].failure_reason)
+                        published = [world["published"] for world in outcome]
+                        test.assertEqual(stats.converged, all(published) and set(names) == {"success"})
+                        test.assertEqual(stats.rolled_back, not all(published))
+                        # The counters are the sums of the worlds' own; a refused world has none.
+                        for name in counters:
+                            test.assertEqual(getattr(stats, name), int(entries[name].sum()), name)
+                            single = sum(
+                                getattr(alone[place][step]["stats"], name)
+                                for place in range(count)
+                                if not (out and place in refused)
+                            )
+                            test.assertEqual(getattr(stats, name), single, name)
+                        detail = stats.variational
+                        test.assertEqual(
+                            detail["world_status_counts"], {name: names.count(name) for name in set(names)}
+                        )
+                        test.assertEqual(
+                            detail["accepted_count"],
+                            sum(
+                                alone[place][step]["stats"].variational["accepted_count"]
+                                for place in range(count)
+                                if not (out and place in refused)
+                            ),
+                        )
+                        kinds = {True: "CONVERGED", False: "HARD_FAILURE" if stats.rolled_back else "STOPPED_ACCEPTED"}
+                        test.assertEqual(detail["publication_status"], kinds[stats.converged])
+                        # What belongs to one world is in that world's record, not in the summary.
+                        test.assertTrue(np.isnan(stats.convergence_ratio))
+                        test.assertNotIn("convergence_groups", detail)
 
 
 def _invert(place, count):
@@ -1151,6 +1264,168 @@ def test_linear_failures_by_world(test, device):
                     assert_as_alone(test, records, expected, other, f"{precision} scaling world {other}")
 
 
+def _unfactored(places, at):
+    """Return ``(prepare, spoil)``: every factorization of step ``at`` fails for the worlds at ``places``.
+
+    As :func:`_failing` does for one call, the status the factorization keeps
+    on the device is set after it ran: the worlds find no direction at any
+    regularization of that step and accept no trial.
+    """
+    current = {}
+
+    def prepare(solver):
+        linear = solver._linear
+        original = linear.factor_actor_preconditioner
+
+        def failing(*args, **kwargs):
+            status = original(*args, **kwargs)
+            if current.get("step") != at:
+                return status
+            values = linear._status.numpy().copy()
+            values[list(places)] = int(MonolithicLinearStatus.NON_POSITIVE_PIVOT)
+            linear._status.assign(values)
+            status = linear._read_status(linear._status)
+            linear._factor_valid = linear._any_world()
+            linear._factor_binding = linear._factor_storage_binding() if linear._factor_valid else None
+            return status
+
+        linear.factor_actor_preconditioner = failing
+
+    def spoil(step, control):
+        current["step"] = step
+
+    return prepare, spoil
+
+
+def test_world_without_an_accepted_trial(test, device):
+    """A world that stops having accepted no trial is published or rolled back by the policy, as alone.
+
+    In the third step no factorization succeeds for one world: it exhausts the
+    regularizations without a trial. ``last_accepted`` has nothing of it to
+    publish and rolls it back; ``current_iterate`` publishes the iterate it
+    stopped at. The other worlds accept their trials and publish theirs.
+    """
+    kind, worlds, steps, at = "floating", (0, 1, 2), 4, 2
+    count = len(worlds)
+    for precision in PRECISIONS:
+        for policy in ("strict", "last_accepted", "current_iterate"):
+            options = {"publish_policy": policy}
+            alone = {world: run(device, kind, [world], precision, steps, **options)[2] for world in worlds}
+            for place in range(count):
+                prepare, spoil = _unfactored([0], at)
+                starved = run(device, kind, [worlds[place]], precision, steps, prepare=prepare, spoil=spoil, **options)[
+                    2
+                ]
+                prepare, spoil = _unfactored([place], at)
+                _, _, records = run(
+                    device, kind, list(worlds), precision, steps, prepare=prepare, spoil=spoil, **options
+                )
+                with test.subTest(precision=precision, policy=policy, place=place):
+                    # The fixture: alone, the world stops in that step without an accepted trial, and only
+                    # ``current_iterate`` publishes it.
+                    stats = starved[at]["stats"]
+                    test.assertEqual(stats.status.value, "regularization_exhausted")
+                    test.assertEqual(stats.variational["accepted_count"], 0)
+                    test.assertEqual(stats.rolled_back, policy != "current_iterate")
+                    test.assertEqual(stats.variational["zero_accepted_publication"], policy == "current_iterate")
+                    outcome = records[at]["worlds"][place]
+                    test.assertEqual(
+                        (outcome["status"], outcome["published"]),
+                        ("regularization_exhausted", policy == "current_iterate"),
+                    )
+                    # The other worlds accepted trials in that step: the policy looks at each world's own.
+                    others = [other for other in range(count) if other != place]
+                    test.assertTrue(
+                        all(alone[worlds[other]][at]["stats"].variational["accepted_count"] for other in others)
+                    )
+                    for other, world in enumerate(worlds):
+                        expected = starved if other == place else alone[world]
+                        assert_as_alone(
+                            test, records, expected, other, f"{precision} {policy} starved {place}: {other}"
+                        )
+                    # The summary: the batch stopped, and is rolled back when its stopped world is.
+                    stats = records[at]["stats"]
+                    test.assertEqual(stats.status.value, "regularization_exhausted")
+                    test.assertEqual(stats.rolled_back, policy != "current_iterate")
+                    test.assertEqual(
+                        stats.variational["accepted_count"],
+                        sum(alone[worlds[other]][at]["stats"].variational["accepted_count"] for other in others),
+                    )
+
+
+def _halved(places, at):
+    """Return ``(decided, spoil)``: the full-step trials of step ``at`` are rejected for the worlds at ``places``.
+
+    ``decided`` replaces ``iteration.decide_trial``. The device decides every
+    trial as it does; for those worlds the decision on a trial at the full
+    step is then overwritten on the device and in the decisions the loop
+    reads, as a rejection the merit did not earn. They go on to half the
+    step, whose trial the device decides alone.
+    """
+    current, original = {}, iteration.decide_trial
+
+    def decided(solver, residual, eps):
+        trial = original(solver, residual, eps)
+        problem = solver._problem
+        if current.get("step") != at or float(problem.alpha.numpy()[0]) != 1.0:
+            return trial
+        mask = problem.accept_mask.numpy().copy()
+        rejected = iteration_device.TRIAL_REJECTED
+        for place in places:
+            if problem.trials[place].inside:
+                mask[place] = 0
+                problem.trials[place] = problem.trials[place]._replace(
+                    status=rejected, armijo=False, resnorm=False, improved=False
+                )
+        problem.accept_mask.assign(mask)
+        return problem.trials[0]
+
+    def spoil(step, control):
+        current["step"] = step
+
+    return decided, spoil
+
+
+def test_worlds_leave_the_line_search_at_different_steps(test, device):
+    """Worlds that accept trials at different step lengths of one line search each take their own.
+
+    The small scenes accept every trial at the full step (measured on all
+    three worlds of each, 12 to 30 steps, both precisions), so the shorter
+    step is forced: in the third step of the batch one world's full-step
+    trials are rejected by hand and it accepts at half the step, while the
+    others accept the full step in the same searches.
+    """
+    kind, worlds, steps, at = "floating", (0, 1, 2), 4, 2
+    count = len(worlds)
+    for precision in PRECISIONS:
+        for graph in modes(device):
+            alone = {world: run(device, kind, [world], precision, steps, graph=graph)[2] for world in worlds}
+            for place in range(count):
+                decided, spoil = _halved([0], at)
+                with patch.object(iteration, "decide_trial", decided):
+                    halved = run(device, kind, [worlds[place]], precision, steps, graph=graph, spoil=spoil)[2]
+                decided, spoil = _halved([place], at)
+                with patch.object(iteration, "decide_trial", decided):
+                    _, _, records = run(device, kind, list(worlds), precision, steps, graph=graph, spoil=spoil)
+                with test.subTest(precision=precision, graph=graph, place=place):
+                    # The fixture: alone, the world accepts at half the step in that step and takes another
+                    # path than it does unforced; the others accept the full step.
+                    entry = halved[at]["entries"][0]
+                    test.assertEqual(float(entry["accepted_alpha"]), 0.5)
+                    test.assertTrue(halved[at]["after"] != alone[worlds[place]][at]["after"])
+                    alphas = records[at]["entries"]["accepted_alpha"].tolist()
+                    test.assertEqual(alphas, [0.5 if other == place else 1.0 for other in range(count)])
+                    searches = records[at]["entries"]["line_search_iterations"].tolist()
+                    test.assertGreater(
+                        searches[place], max(searches[other] for other in range(count) if other != place)
+                    )
+                    for other, world in enumerate(worlds):
+                        expected = halved if other == place else alone[world]
+                        assert_as_alone(
+                            test, records, expected, other, f"{precision} graph={graph} halved {place}: {other}"
+                        )
+
+
 def test_last_searching_world_fails_its_solve(test, device):
     """A linear solve that no world passes sends the worlds still searching to the next regularization.
 
@@ -1249,6 +1524,7 @@ for function in (
     test_repaired_world_goes_on,
     test_root_controls_are_reported_by_world,
     test_publish_policies_by_world,
+    test_batch_statistics_summarize_the_worlds,
     test_tet_inversion_fails_its_world,
     test_inversion_after_published_steps,
     test_two_tets_in_every_world,
@@ -1258,6 +1534,8 @@ for function in (
     test_contact_pairs_by_world,
     test_solves_leave_concluded_worlds_out,
     test_linear_failures_by_world,
+    test_world_without_an_accepted_trial,
+    test_worlds_leave_the_line_search_at_different_steps,
     test_last_searching_world_fails_its_solve,
     test_publication_reads_each_worlds_trials,
     test_capture_takes_one_world,
