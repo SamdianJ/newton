@@ -69,9 +69,10 @@ contact whose frozen triangles all have an exactly zero normal is inert.
 
 Support limit. ``TARGET_VERTICES`` is a full ring of ``DISTANCE_TERMS`` triangles around one vertex, so a loaded contact
 near a target boundary vertex with more than ``TARGET_VERTICES - 1`` triangles fails as CONTACT_OVERFLOW;
-construction lists such vertices (``dense_vertices``, warned by the solver). Boundary edges shorter than about
-2 sqrt(2 thickness ``DISTANCE_WINDOW`` kappa) let one window span two vertex rings and overflow the same way; they are
-not listed.
+construction lists such vertices (``dense_vertices``, warned by the solver). A boundary triangle narrower than about
+2 sqrt(2 (thickness + normal_smoothing) ``DISTANCE_WINDOW`` kappa) (a short edge, or a vertex that close to its
+opposite edge; loads reach d = thickness + normal_smoothing) lets one window span two vertex rings and overflow the
+same way; such triangles are not listed.
 
 Diagnostics (P9e PR3b, plan K3). Each evaluation writes a summary [frozen candidates, loaded contacts,
 compressive load [N], largest envelope intrusion ``thickness - d`` [m] over the contacts (d the signed

@@ -387,12 +387,14 @@ loaded contact near a boundary vertex with more than six triangles exceeds them
 and always overflows, so such meshes cannot rest in contact there. Construction
 warns and names those vertices. The soft minimum keeps the triangles within
 40 kappa (kappa = 1e-6 m) of the nearest one, which reaches about
-``sqrt(2 * d * 40 kappa)`` sideways at distance ``d``; boundary edges shorter
-than about ``2 * sqrt(2 * thickness * 40 kappa)`` (0.4 mm for a 0.5 mm
-thickness) let one window span two vertex rings and overflow the same way,
-without a construction warning. Meshes with at most six triangles per boundary
-vertex and longer edges (for example the millimetre Kuhn-cell grids of the
-examples) are not affected.
+``sqrt(2 * d * 40 kappa)`` sideways at distance ``d``; a contact is loaded up
+to ``d = thickness + normal_smoothing``. A boundary triangle narrower than
+about ``2 * sqrt(2 * (thickness + normal_smoothing) * 40 kappa)`` (0.44 mm for
+a 0.5 mm thickness and 0.1 mm smoothing) - a short edge, or a vertex that
+close to its opposite edge - lets one window span two vertex rings and
+overflow the same way, without a construction warning. Meshes with at most six
+triangles per boundary vertex and no narrower boundary triangle (for example
+the millimetre Kuhn-cell grids of the examples) are not affected.
 
 With tet contact the published state carries ``tet_contact_particle_force``
 (native precision, also included in the contact particle force) and a summary
