@@ -169,7 +169,9 @@ alpha and beta [N m]), ``thickness`` (double [m]) and ``surfaceDensity``
 ``GJ`` (double [N m²]), ``radius`` (double [m]), ``linearDensity``
 (double [kg/m]), ``restTheta`` (double array [rad]), ``restDirector``
 (vector3d array of unit perpendicular directions) and ``fixedTheta``
-(bool array). The last three cable attributes have one entry per edge.
+(bool array). The last three cable attributes have one entry per edge. Both
+kinds may carry ``frictionCoefficient`` (double), the input's own contact
+friction coefficient; without it the solver's ``friction_coefficient`` applies.
 
 Import bakes world transforms and converts points using ``metersPerUnit``;
 other physical values remain SI. Directors rotate, and angles remain unwrapped.

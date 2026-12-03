@@ -6,7 +6,7 @@
 import importlib.util
 import tempfile
 import unittest
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -19,12 +19,14 @@ from scripts.monolithic_reference.material_scene import MaterialScene
 
 
 def inputs(solver):
+    """Rebuild the input objects from their frozen fields; an optional field that was not given keeps its default."""
     return {
         kind + "_inputs": tuple(
             cls(
                 **{
                     field.name: item[field.name].item() if item[field.name].ndim == 0 else item[field.name]
                     for field in fields(cls)
+                    if field.name in item
                 }
             )
             for item in objects
@@ -85,6 +87,22 @@ class TestMaterialUSD(unittest.TestCase):
                 run.step(state, state, run.create_control(), dt=0.001)
                 self.assertTrue(run.last_stats.converged)
                 np.testing.assert_allclose(state.particle_q.numpy(), model.particle_q.numpy(), atol=1e-10)
+
+    def test_round_trip_keeps_input_friction(self):
+        """An input's own friction coefficient survives export and import; an input without one stays without."""
+        model, solver = scene()
+        given = inputs(solver)
+        given["cloth_inputs"] = (replace(given["cloth_inputs"][0], friction_coefficient=0.25),)
+        given["cable_inputs"] = (
+            replace(given["cable_inputs"][0], friction_coefficient=0.4),
+            *given["cable_inputs"][1:],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rest.usda"
+            export_materials_usd(path, model, **given)
+            imported = import_materials_usd(newton.ModelBuilder(gravity=(0, 0, 0)), path)
+        coefficients = [item.friction_coefficient for item in (*imported["cloth_inputs"], *imported["cable_inputs"])]
+        self.assertEqual(coefficients, [0.25, 0.4, *([None] * (len(imported["cable_inputs"]) - 1))])
 
     def test_units_transform_and_builder_offsets(self):
         """Bake world transform and stage units once, preserving SI coefficients and ID offsets."""

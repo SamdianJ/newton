@@ -83,6 +83,10 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
             raise ValueError(f"Material attribute {name} requires USD type {expected}")
         return value
 
+    def optional(prim, name):
+        """An optional attribute: ``None`` when absent, otherwise read and type-checked like the others."""
+        return read(prim, name) if prim.HasAttribute(_PREFIX + name) else None
+
     for prim in stage.Traverse():
         if not prim.HasAttribute(_PREFIX + "kind"):
             continue
@@ -152,6 +156,7 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
                 bending=tuple(read(prim, "bending")),
                 thickness=read(prim, "thickness"),
                 surface_density=density,
+                friction_coefficient=optional(prim, "frictionCoefficient"),
             )
             cloth.append(item)
         elif kind == "cable" and prim.IsA(UsdGeom.BasisCurves):
@@ -178,6 +183,7 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
                     rest_theta=np.asarray(read(prim, "restTheta")),
                     rest_director=director @ (linear / scale),
                     fixed_theta=np.asarray(read(prim, "fixedTheta")),
+                    friction_coefficient=optional(prim, "frictionCoefficient"),
                 )
             )
         else:
@@ -269,6 +275,9 @@ def export_materials_usd(path: str | Path, model: Model, *, cloth_inputs: tuple 
                 fixedTheta=(Sdf.ValueTypeNames.BoolArray, Vt.BoolArray(item["fixed_theta"].tolist())),
             )
         geometry.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(item["positions"].astype(np.float32)))
+        if "friction_coefficient" in item:
+            # Optional in version 1: absent means the solver's friction_coefficient (P9f PR2).
+            attributes["frictionCoefficient"] = (Sdf.ValueTypeNames.Double, float(item["friction_coefficient"]))
         attributes.update(
             kind=(Sdf.ValueTypeNames.Token, kind),
             version=(Sdf.ValueTypeNames.Int, 1),
