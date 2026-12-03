@@ -626,8 +626,33 @@ class TestInclineScene(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertAlmostEqual(scene.downhill_m()[column], box_m, delta=1e-7)
                 self.assertAlmostEqual(scene.carrier_downhill_m()[column], plate_m, delta=1e-7)
-        with self.assertRaisesRegex(NotImplementedError, "PR2"):
-            FrictionInclineScene(_recipe("E2"), method, case="material", device="cpu")
+
+    def test_material_mode_sets_every_group_pair(self):
+        """Material mode: each group's contact pairs carry the recipe coefficients (P9f PR2), angular friction off."""
+        from scripts.monolithic_reference.friction_incline_scene import FrictionInclineScene  # noqa: PLC0415
+
+        method = json.loads((FIXTURES / fc.METHOD).read_text())["scenes"]["E2"]
+        recipe = _recipe("E2")
+        for case in ("material", "material_tet_stick"):
+            scene = FrictionInclineScene(recipe, method, case=case, device="cpu", precision="fp64")
+            batch = scene.solver._contact._batch
+            sources, targets = batch.all_samples.sources.numpy(), batch.all_samples.targets.numpy()
+            mu = batch.all_samples.mu.numpy()
+            groups = {g["name"]: g for g in recipe["groups"]}
+            expected = set()
+            for name in recipe["cases"][case]["groups"]:
+                group = groups[name]
+                expected.add(group["mu"])
+                if "plate" in group:
+                    expected.add(group["plate"]["mu"])
+            with self.subTest(case=case):
+                np.testing.assert_array_equal(scene.model.shape_material_mu_torsional.numpy(), 0.0)
+                np.testing.assert_array_equal(scene.model.shape_material_mu_rolling.numpy(), 0.0)
+                # Samples on the incline (shape 0) or on a plate carry a recipe coefficient; the rest are frictionless.
+                loaded = mu[mu > 0]
+                self.assertEqual(set(np.round(loaded, 12).tolist()), expected)
+                if case == "material_tet_stick":
+                    np.testing.assert_array_equal(mu[(sources == -1) & (targets == 0)], groups["tet_stick"]["mu"])
 
 
 class TestTraceReplay(unittest.TestCase):

@@ -13,9 +13,12 @@ so ``d = (cos t, 0, -sin t)`` points downhill. Group kinds:
 
 A recipe case lists its groups in column order and its mode. ``global`` gives
 every contact pair the recipe's ``global_mu`` (the trunk behaviour; used as an
-X2 bitwise scene). ``material`` needs the per-pair friction coefficients of P9f
-PR2 and is not available yet. An R-R group reports its box relative to its
-plate, so the plate's own creep does not enter the box-on-plate measurement.
+X2 bitwise scene). ``material`` reads the Model materials (every shape at zero
+friction, no torsional or rolling friction, P9f U16) and sets each touching pair
+through ``contact_friction`` overrides: a group body on the incline, a plate on
+the incline and its box on the plate, and the tet block on the incline. An R-R
+group reports its box relative to its plate, so the plate's own creep does not
+enter the box-on-plate measurement.
 """
 
 import numpy as np
@@ -50,16 +53,21 @@ class FrictionInclineScene:
         mode = spec["mode"]
         if mode not in ("global", "material"):
             raise ValueError(f"E2 case {case}: mode must be 'global' or 'material', got {mode!r}")
-        if mode == "material":
-            raise NotImplementedError("E2 material mode needs the per-pair friction coefficients of P9f PR2")
         self.recipe, self.dt = recipe, float(recipe["dt_s"])
         self.normal, self.downhill, rotation = _frames(recipe["incline"]["angle_deg"])
         incline = np.asarray(recipe["incline"]["half_extents_m"], dtype=float)
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -recipe["gravity_m_per_s2"]))
         cfg = builder.ShapeConfig(density=0.0, margin=0.0)
-        builder.add_shape_box(
+        if mode == "material":
+            cfg = builder.ShapeConfig(density=0.0, margin=0.0, mu=0.0, mu_torsional=0.0, mu_rolling=0.0)
+        ground = builder.add_shape_box(
             -1, xform=wp.transform(wp.vec3(0.0), rotation), hx=incline[0], hy=incline[1], hz=incline[2], cfg=cfg
         )
+        overrides = []
+
+        def pair(a, b, mu):
+            overrides.append({"pair": (a, b), "mu": float(mu), "mu_torsional": 0.0, "mu_rolling": 0.0})
+
         surface = self.normal * incline[2]
         self.tracked = []  # per group: ("body", index) or ("particles", indices)
         by_name = {g["name"]: g for g in recipe["groups"]}
@@ -69,16 +77,21 @@ class FrictionInclineScene:
             base = surface + self.downhill * SLIDE_START_M + np.array([0.0, lane, 0.0])
             kind, h = group["kind"], group["half_extent_m"]
             if kind == "rigid-static":
-                body = self._free_box(builder, base + self.normal * h, rotation, group["mass_kg"], (h, h, h), cfg)
+                body, shape = self._free_box(
+                    builder, base + self.normal * h, rotation, group["mass_kg"], (h, h, h), cfg
+                )
+                pair(shape, ground, group["mu"])
                 self.tracked.append(("body", body))
             elif kind == "R-R":
                 plate = group["plate"]
                 ph = np.asarray(plate["half_extents_m"], dtype=float)
                 center = base + self.downhill * (ph[0] - h) + self.normal * ph[2]
-                carrier = self._free_box(builder, center, rotation, plate["mass_kg"], ph, cfg)
-                body = self._free_box(
+                carrier, plate_shape = self._free_box(builder, center, rotation, plate["mass_kg"], ph, cfg)
+                body, shape = self._free_box(
                     builder, base + self.normal * (2 * ph[2] + h), rotation, group["mass_kg"], (h,) * 3, cfg
                 )
+                pair(plate_shape, ground, plate["mu"])
+                pair(shape, plate_shape, group["mu"])
                 self.tracked.append(("relative", (body, carrier)))
             elif kind == "A-static":
                 child = group["child"]
@@ -89,7 +102,7 @@ class FrictionInclineScene:
                     inertia=_box_inertia(group["mass_kg"], (h, h, h)),
                     label=f"{group['name']}_base",
                 )
-                builder.add_shape_box(body, hx=h, hy=h, hz=h, cfg=cfg)
+                pair(builder.add_shape_box(body, hx=h, hy=h, hz=h, cfg=cfg), ground, group["mu"])
                 ch = child["half_extent_m"]
                 top = builder.add_link(
                     xform=wp.transform(wp.vec3(*(center + self.normal * (h + ch))), rotation),
@@ -128,6 +141,7 @@ class FrictionInclineScene:
                     add_surface_mesh_edges=False,
                     particle_radius=0.0,
                 )
+                pair("tet", ground, group["mu"])
                 self.tracked.append(("particles", np.arange(first, len(builder.particle_q))))
             else:
                 raise ValueError(f"E2 group {group['name']}: unknown kind {kind!r}")
@@ -147,6 +161,7 @@ class FrictionInclineScene:
                 if method.get("newton_max_iterations") is None
                 else {"newton_max_iterations": method["newton_max_iterations"]}
             ),
+            **({} if mode == "global" else {"contact_friction": self._material_friction(overrides)}),
         )
         self.state = self.solver.create_state(dt=self.dt)
         self.control = self.solver.create_control()
@@ -155,14 +170,21 @@ class FrictionInclineScene:
         body_q = self.state.body_q.numpy().astype(float)
         self.carrier_origin = [body_q[index[1], :3] if kind == "relative" else None for kind, index in self.tracked]
 
+    def _material_friction(self, overrides):
+        """Every shape and the tet side at zero friction, so only the listed pairs carry a coefficient."""
+        option = {"source": "model", "overrides": overrides}
+        if any(group["kind"] == "tet-shape" for group in self.groups):
+            option["tet"] = {"mu": 0.0}
+        return option
+
     @staticmethod
     def _free_box(builder, center, rotation, mass, h, cfg):
         body = builder.add_link(
             xform=wp.transform(wp.vec3(*center), rotation), mass=mass, inertia=_box_inertia(mass, h)
         )
-        builder.add_shape_box(body, hx=h[0], hy=h[1], hz=h[2], cfg=cfg)
+        shape = builder.add_shape_box(body, hx=h[0], hy=h[1], hz=h[2], cfg=cfg)
         builder.add_articulation([builder.add_joint_free(body)])
-        return body
+        return body, shape
 
     def positions(self):
         """Per group: its body origin, its box minus its plate (R-R), or the mean of its particles."""
