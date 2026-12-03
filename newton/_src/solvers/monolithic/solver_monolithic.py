@@ -28,6 +28,7 @@ from .cloth_contact_point_cloud import _PointCloudContact
 from .cloth_system import ClothBlock
 from .config import GLOBALIZATION, MonolithicConfig
 from .contact_forces import MonolithicContactForces
+from .contact_friction import ContactFriction
 from .contact_pipeline import _PooledContactObjective, _SpatialContactObjective
 from .contact_pipeline import _SpatialContactObjective as ContactObjective
 from .coupled_state import CoupledState
@@ -158,6 +159,25 @@ class SolverMonolithic(SolverBase):
     slip is that of the friction energy's quadratic upper bound. Rolling and
     twist friction are outside this centerline model.
 
+    Experimental ``contact_friction`` sets friction coefficients per shape and
+    per contact pair for shape contact and cloth point-cloud contact; without it
+    every pair uses ``friction_coefficient``. ``source`` is ``"global"``
+    (default; every shape uses ``friction_coefficient``) or ``"model"`` (each
+    shape uses ``Model.shape_material_mu``; the solver then warns once about
+    other Model contact material fields it ignores). Cloth and cable inputs use
+    their own ``friction_coefficient`` (default the solver's), the tet input the
+    option's ``tet`` entry ``{"mu": value}``. Two sides combine by ``combine``:
+    ``"max"`` (default), ``"min"``, ``"mean"`` or ``"geometric"``. ``overrides``
+    is a list of ``{"pair": (a, b), "mu": value}`` entries that replace the
+    combination for one unordered pair; a side is a shape index, a unique
+    ``shape_label`` (full or last segment), ``("cloth", i)``, ``("cable", i)``
+    or ``"tet"``. Optional ``mu_torsional`` and ``mu_rolling`` entries [m] are
+    stored for torsional and rolling friction and not used yet. Coefficients
+    are resolved once per contact sample and must be finite and nonnegative; an
+    override that matches no contact sample or point-cloud pair, a repeated
+    pair and cable-cable pairs (``cable_contact`` owns them) are errors. The
+    resolved coefficients are part of the checkpoint identity.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -243,6 +263,7 @@ class SolverMonolithic(SolverBase):
         cable_inputs=(),
         cable_contact=None,
         self_collision=None,
+        contact_friction=None,
     ):
         # Reject invalid options before building actors or allocating storage.
         options = MonolithicConfig(
@@ -380,6 +401,15 @@ class SolverMonolithic(SolverBase):
         mapping = np.full(model.particle_count, -1, dtype=np.int32)
         dynamic = model.particle_inv_mass.numpy() > 0
         mapping[dynamic] = np.arange(np.count_nonzero(dynamic))
+        # Per-shape and per-pair friction coefficients (P9f PR2); a disabled resolver changes nothing.
+        self._friction = ContactFriction(
+            model,
+            contact_friction,
+            materials=self._materials,
+            global_mu=friction_coefficient,
+            has_tet=tet_actor is not None,
+        )
+        friction = self._friction if self._friction.enabled else None
         self._contact = ContactObjective(
             model,
             mapping,
@@ -401,6 +431,7 @@ class SolverMonolithic(SolverBase):
             _materials=self._materials,
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
+            _friction=friction,
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -428,8 +459,11 @@ class SolverMonolithic(SolverBase):
                 smoothing=normal_smoothing,
                 velocity_scale=friction_velocity_scale,
                 use_cuda_graph=use_cuda_graph,
+                mu_table=None if friction is None else friction.cloth_table(),
             )
         )
+        if friction is not None:
+            friction.check_overrides()
         self._cable_contact = (
             None
             if cable_contact is None
@@ -487,6 +521,11 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["cable_contact"] = self._cable_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
+        if friction is not None:
+            self._coupled_config["contact_friction"] = friction.identity(
+                np.concatenate((self._contact.legacy_mu, self._contact.sample_mu)),
+                None if self._cloth_contact is None else self._cloth_contact.mu_values.numpy(),
+            )
         self._kinematics = self._make_kinematics(
             model,
             extra_config={
@@ -1211,7 +1250,7 @@ class SolverMonolithic(SolverBase):
             self._contact.conservative_energy
             and not self._rigid.has_torque
             and not self._floating.has_torque
-            and (self._cloth_contact is None or self._cloth_contact.mu == 0.0)
+            and (self._cloth_contact is None or not self._cloth_contact.friction_active)
             # Cable friction freezes its load, normal and material points at the step start, so within a
             # step it is a potential of the positions and keeps the energy variational.
         )

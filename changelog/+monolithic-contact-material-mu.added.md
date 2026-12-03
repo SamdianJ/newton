@@ -1,0 +1,1 @@
+Add per-shape and per-pair friction coefficients to the experimental `SolverMonolithic` through the `contact_friction` option: shapes can read `Model.shape_material_mu`, cloth and cable inputs carry their own `friction_coefficient`, two sides combine by max (default), min, mean or geometric mean, and overrides set single pairs.

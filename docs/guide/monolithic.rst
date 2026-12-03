@@ -103,6 +103,36 @@ point in the same direction. Robot surface contact can instead explicitly use
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
 
+Every contact pair uses ``friction_coefficient`` unless the experimental
+``contact_friction`` option resolves coefficients per shape and pair. With
+``"source": "model"`` each shape uses its ``Model.shape_material_mu``; cloth and
+cable inputs use their own ``friction_coefficient`` and the tet input the
+option's ``tet`` entry, each defaulting to the solver's coefficient. Two sides
+combine by ``combine`` (``"max"`` by default, as MuJoCo treats MJCF assets;
+``"min"``, ``"mean"`` or ``"geometric"``), and ``overrides`` replace the result
+for single unordered pairs:
+
+.. code-block:: python
+
+   solver = SolverMonolithic(
+       model,
+       friction_velocity_scale=0.01,
+       contact_friction={
+           "source": "model",
+           "combine": "max",
+           "overrides": [{"pair": ("box", "plate"), "mu": 0.5}, {"pair": ("tet", 0), "mu": 0.3}],
+       },
+   )
+
+A side is a shape index, a unique shape label (full or its last segment),
+``("cloth", i)``, ``("cable", i)`` or ``"tet"``. Cable-cable friction keeps its
+own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
+combination like any side: under ``"max"`` an input at 0.2 against a shape at
+0.5 slides at 0.5. Overrides that match no contact sample of the scene are
+rejected. With ``"source": "model"`` the solver warns once about other Model
+contact material fields it does not read (``shape_material_ke``, ``kd``, ``kf``,
+``ka``, ``restitution``, ``kh`` and ``shape_gap``).
+
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable
 path, or when its first evaluation fails only the shape-contact geometry checks
