@@ -241,9 +241,6 @@ class ContactFriction:
                 n = int(np.flatnonzero(cable)[np.flatnonzero(owner[particles] < 0)[0]])
                 raise ValueError(f"Contact sample {n}: cable edge {int(faces[n])} belongs to no cable input")
             side[cable] = n_shapes + 1 + n_cloth + owner[particles]
-        if np.any(side < 0):
-            n = int(np.flatnonzero(side < 0)[0])
-            raise ValueError(f"Contact sample {n} has an unknown source code {int(sources[n])}")
 
         def key(index):
             if index < n_shapes:

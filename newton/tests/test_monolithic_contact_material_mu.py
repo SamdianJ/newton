@@ -528,6 +528,9 @@ class TestContactFrictionResolverChecks(unittest.TestCase):
             (([0], [shapes], [0]), "target"),
             (([-4], [0], [0]), "source"),
             (([-2], [0], [-1]), "negative face"),
+            # A valid face beside a negative one, and a negative cable edge: indexing would wrap to another input.
+            (([-2, -2], [0, 0], [3, -1]), "negative face"),
+            (([-3], [0], [-1]), "negative face"),
             (([-2], [0], [5]), "belongs to no cloth input"),
             (([-3], [0], [0]), "cable edge table"),
             (([-3], [0], [2]), "outside the 1 edges"),
