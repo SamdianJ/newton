@@ -20,6 +20,25 @@ if TYPE_CHECKING:
     from ...sim.model import Model
 
 _PREFIX = "newton:monolithic:"
+# Attribute names per kind; version 2 adds the optional frictionCoefficient (P9f PR2), so a reader that knows only
+# version 1 refuses such a file instead of dropping the coefficient.
+_COMMON = frozenset(("kind", "version", "fixedVertices"))
+_KNOWN = {
+    "cloth": _COMMON | {"membrane", "bending", "thickness", "surfaceDensity", "frictionCoefficient"},
+    "cable": _COMMON
+    | {
+        "EA",
+        "bending",
+        "GJ",
+        "radius",
+        "linearDensity",
+        "restTheta",
+        "restDirector",
+        "fixedTheta",
+        "frictionCoefficient",
+    },
+}
+_VERSIONS = (1, 2)
 
 
 def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
@@ -27,8 +46,9 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
 
     .. experimental::
 
-        This callable implements version 1 of the project-specific attribute
-        convention, not a registered USD schema. It may change without notice.
+        This callable implements versions 1 and 2 of the project-specific attribute
+        convention, not a registered USD schema (version 2 adds the optional
+        ``frictionCoefficient``). It may change without notice.
 
     Args:
         builder: Destination builder; imported objects use its current world.
@@ -39,9 +59,9 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
         :class:`SolverMonolithic`, with IDs in the destination builder.
 
     Raises:
-        ValueError: Missing/invalid attributes, topology, animated material data,
-            or nonuniform, reflected or sheared transforms. Validation finishes
-            before modifying the destination builder.
+        ValueError: Missing, unknown or invalid attributes, topology, animated
+            material data, or nonuniform, reflected or sheared transforms.
+            Validation finishes before modifying the destination builder.
 
     Points and translations are converted using stage metersPerUnit. Other
     material values are SI, independent of stage units. World coordinates retain
@@ -95,9 +115,16 @@ def import_materials_usd(builder: ModelBuilder, source: str | Path) -> dict:
             if any(attribute.GetNumTimeSamples() for attribute in ancestor.GetAttributes()):
                 raise ValueError("Material USD requires static rest data and transforms")
             ancestor = ancestor.GetParent()
-        if read(prim, "version") != 1:
+        version = read(prim, "version")
+        if version not in _VERSIONS:
             raise ValueError("Unsupported material USD version")
         kind = read(prim, "kind")
+        names = {a.GetName()[len(_PREFIX) :] for a in prim.GetAttributes() if a.GetName().startswith(_PREFIX)}
+        unknown = sorted(names - _KNOWN.get(kind, frozenset()))
+        if unknown:
+            raise ValueError(f"Unknown material attributes on {prim.GetPath()} ({kind}): {unknown}")
+        if version == 1 and "frictionCoefficient" in names:
+            raise ValueError(f"Material USD version 1 has no frictionCoefficient: {prim.GetPath()}")
         geometry = UsdGeom.PointBased(prim)
         if not geometry:
             raise ValueError("Material USD requires point-based geometry")
@@ -217,7 +244,8 @@ def export_materials_usd(path: str | Path, model: Model, *, cloth_inputs: tuple 
 
     .. experimental::
 
-        This callable writes project-specific version 1 attributes; it may change
+        This callable writes project-specific version 1 attributes, or version 2
+        for an object with its own ``friction_coefficient``; it may change
         without notice. The output represents rest geometry, not a checkpoint.
 
     Args:
@@ -275,12 +303,14 @@ def export_materials_usd(path: str | Path, model: Model, *, cloth_inputs: tuple 
                 fixedTheta=(Sdf.ValueTypeNames.BoolArray, Vt.BoolArray(item["fixed_theta"].tolist())),
             )
         geometry.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(item["positions"].astype(np.float32)))
+        version = 1
         if "friction_coefficient" in item:
-            # Optional in version 1: absent means the solver's friction_coefficient (P9f PR2).
+            # Version 2: an input's own coefficient (absent: the solver's friction_coefficient, P9f PR2).
             attributes["frictionCoefficient"] = (Sdf.ValueTypeNames.Double, float(item["friction_coefficient"]))
+            version = 2
         attributes.update(
             kind=(Sdf.ValueTypeNames.Token, kind),
-            version=(Sdf.ValueTypeNames.Int, 1),
+            version=(Sdf.ValueTypeNames.Int, version),
             fixedVertices=(Sdf.ValueTypeNames.IntArray, Vt.IntArray(np.flatnonzero(item["fixed"]).tolist())),
         )
         for name, (value_type, value) in attributes.items():

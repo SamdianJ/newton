@@ -97,12 +97,25 @@ class TestMaterialUSD(unittest.TestCase):
             replace(given["cable_inputs"][0], friction_coefficient=0.4),
             *given["cable_inputs"][1:],
         )
+        from pxr import Usd
+
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "rest.usda"
             export_materials_usd(path, model, **given)
-            imported = import_materials_usd(newton.ModelBuilder(gravity=(0, 0, 0)), path)
+            builder = newton.ModelBuilder(gravity=(0, 0, 0))
+            imported = import_materials_usd(builder, path)
+            stage = Usd.Stage.Open(str(path))
+            versions = [
+                prim.GetAttribute("newton:monolithic:version").Get()
+                for prim in stage.Traverse()
+                if prim.HasAttribute("newton:monolithic:kind")
+            ]
         coefficients = [item.friction_coefficient for item in (*imported["cloth_inputs"], *imported["cable_inputs"])]
         self.assertEqual(coefficients, [0.25, 0.4, *([None] * (len(imported["cable_inputs"]) - 1))])
+        # Version 2 only where an object carries its own coefficient, so older readers refuse what they cannot keep.
+        self.assertEqual(sorted(versions), sorted([2, 2, *([1] * (len(imported["cable_inputs"]) - 1))]))
+        expected, actual = _MaterialInputs(model, **given), _MaterialInputs(builder.finalize(device="cpu"), **imported)
+        self.assertEqual(actual.identity, expected.identity)
 
     def test_units_transform_and_builder_offsets(self):
         """Bake world transform and stage units once, preserving SI coefficients and ID offsets."""
@@ -140,7 +153,7 @@ class TestMaterialUSD(unittest.TestCase):
         from pxr import Gf, Sdf, Usd, UsdGeom
 
         model, solver = scene(cloth=False, cables=1)
-        for invalid in ("missing", "tensor", "closed", "scale", "animated", "version_type"):
+        for invalid in ("missing", "tensor", "closed", "scale", "animated", "version_type", "misspelled", "version_1"):
             with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "invalid.usda"
                 export_materials_usd(path, model, **inputs(solver))
@@ -156,6 +169,10 @@ class TestMaterialUSD(unittest.TestCase):
                     UsdGeom.Xformable(prim).AddScaleOp().Set(Gf.Vec3f(2, 1, 1))
                 elif invalid == "animated":
                     prim.CreateAttribute("newton:monolithic:EA", Sdf.ValueTypeNames.Double).Set(20.0, 1.0)
+                elif invalid == "misspelled":
+                    prim.CreateAttribute("newton:monolithic:frictionCoefficients", Sdf.ValueTypeNames.Double).Set(0.3)
+                elif invalid == "version_1":
+                    prim.CreateAttribute("newton:monolithic:frictionCoefficient", Sdf.ValueTypeNames.Double).Set(0.3)
                 else:
                     prim.RemoveProperty("newton:monolithic:version")
                     prim.CreateAttribute("newton:monolithic:version", Sdf.ValueTypeNames.Bool).Set(True)
