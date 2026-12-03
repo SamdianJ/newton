@@ -195,6 +195,22 @@ class ContactFriction:
         sources, targets, faces = (np.asarray(a, dtype=np.int64) for a in (sources, targets, faces))
         if not len(sources):
             return np.empty(0)
+        # Producers validate these; a changed producer must fail here instead of resolving another side.
+        bad = np.flatnonzero(
+            (sources >= self._shape_count) | (sources < -3) | (targets < 0) | (targets >= self._shape_count)
+        )
+        if bad.size:
+            n = int(bad[0])
+            raise ValueError(
+                f"Contact sample {n} has source {int(sources[n])} and target {int(targets[n])}; "
+                f"shapes are [0, {self._shape_count}) and sources -1, -2, -3"
+            )
+        deformable = sources <= -2
+        if np.any(faces[deformable] < 0):
+            n = int(np.flatnonzero(deformable & (faces < 0))[0])
+            raise ValueError(f"Contact sample {n} has a negative face {int(faces[n])}")
+        if np.any(sources == -3) and cable_edges is None:
+            raise ValueError("Cable contact samples need their cable edge table")
         # One side id per sample: shapes keep their index, then tet, cloth inputs and cable inputs follow.
         n_shapes, n_cloth = self._shape_count, len(self._cloth)
         side = np.full(len(sources), -1, dtype=np.int64)
@@ -212,7 +228,11 @@ class ContactFriction:
             side[cloth] = n_shapes + 1 + owner[faces[cloth]]
         cable = sources == -3
         if cable.any():
-            particles = np.asarray(cable_edges, dtype=np.int64)[faces[cable], 0]
+            edges = np.asarray(cable_edges, dtype=np.int64).reshape(-1, 3)
+            if np.any(faces[cable] >= len(edges)):
+                n = int(np.flatnonzero(cable & (faces >= len(edges)))[0])
+                raise ValueError(f"Contact sample {n}: cable edge {int(faces[n])} is outside the {len(edges)} edges")
+            particles = edges[faces[cable], 0]
             owner = np.full(int(particles.max()) + 1, -1, dtype=np.int64)
             for i, fields in enumerate(self._cable):
                 ids = np.asarray(fields["particle_ids"], dtype=np.int64)

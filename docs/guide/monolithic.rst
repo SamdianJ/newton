@@ -129,7 +129,8 @@ A side is a shape index, a unique shape label (full or its last segment),
 own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
 combination like any side: under ``"max"`` an input at 0.2 against a shape at
 0.5 slides at 0.5. Overrides that match no contact sample of the scene are
-rejected. The coefficients are read once at construction; a changed
+rejected; an override between two cloth inputs needs ``cloth_contact`` with
+``inter`` on and the two inputs in compatible worlds (either -1 or equal). The coefficients are read once at construction; a changed
 ``Model.shape_material_mu`` needs a new solver. With ``"source": "model"`` the
 solver warns about other Model contact material fields it does not read
 (``shape_material_ke``, ``kd``, ``kf``, ``ka``, ``restitution``, ``kh`` and

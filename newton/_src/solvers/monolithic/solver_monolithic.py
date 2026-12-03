@@ -163,8 +163,8 @@ class SolverMonolithic(SolverBase):
     per contact pair for shape contact and cloth point-cloud contact; without it
     every pair uses ``friction_coefficient``. ``source`` is ``"global"``
     (default; every shape uses ``friction_coefficient``) or ``"model"`` (each
-    shape uses ``Model.shape_material_mu``; the solver then warns once about
-    other Model contact material fields it ignores). Cloth and cable inputs use
+    shape uses ``Model.shape_material_mu``; the solver then warns about other
+    Model contact material fields it ignores). Cloth and cable inputs use
     their own ``friction_coefficient`` (default the solver's), the tet input the
     option's ``tet`` entry ``{"mu": value}``. Two sides combine by ``combine``:
     ``"max"`` (default), ``"min"``, ``"mean"`` or ``"geometric"``. ``overrides``
@@ -174,7 +174,8 @@ class SolverMonolithic(SolverBase):
     or ``"tet"``. Optional ``mu_torsional`` and ``mu_rolling`` entries [m] are
     stored for torsional and rolling friction and not used yet. Coefficients
     are resolved once per contact sample and must be finite and nonnegative; an
-    override that matches no contact sample or point-cloud pair, a repeated
+    override that matches no contact sample or point-cloud pair (two cloth
+    inputs touch only with ``inter`` on and in compatible worlds), a repeated
     pair and cable-cable pairs (``cable_contact`` owns them) are errors. The
     coefficients are read once at construction and are part of the checkpoint
     identity. The Model warning follows Python's default filter: once per

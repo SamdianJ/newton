@@ -426,6 +426,53 @@ class TestContactFrictionCoverage(unittest.TestCase):
             owner = 0 if int(edges[faces[n]][0]) in cables[0].particle_ids else 1
             self.assertEqual(mu[n], (0.1, 0.3)[owner])
 
+    def test_two_cloth_inputs_against_a_shape(self):
+        """Cloth-shape samples take their own input's coefficient; input 0 owns the later triangle."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_shape_box(-1, hx=4.0, hy=4.0, hz=H, cfg=builder.ShapeConfig(mu=0.0), label="ground")
+        faces = []
+        for sheet in range(2):
+            first, face = builder.particle_count, builder.tri_count
+            for position, mass in zip(((0, 0, 0.1), (1, 0, 0.1), (0, 1, 0.1)), (0, 1 / 6, 1 / 6), strict=True):
+                builder.add_particle(wp.vec3(position) + wp.vec3(0, 2 * sheet, 0), wp.vec3(0.0), mass)
+            builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0, tri_drag=0, tri_lift=0)
+            faces.append(face)
+        shells = [
+            SolverMonolithic.ClothInput(
+                triangle_ids=(faces[1 - i],), bending=(1, 2), thickness=0.01, surface_density=1, friction_coefficient=mu
+            )
+            for i, mu in enumerate((0.1, 0.3))
+        ]
+        run = solver_for(builder.finalize(device="cpu"), cloth_inputs=shells, contact_friction={"source": "model"})
+        sources, _targets, mu = sample_pairs(run)
+        triangles = run._contact._batch.all_samples.faces.numpy()
+        cloth = np.flatnonzero(sources == -2)
+        self.assertEqual(set(triangles[cloth].tolist()), set(faces))
+        for n in cloth:
+            self.assertEqual(mu[n], 0.1 if triangles[n] == faces[1] else 0.3)
+
+    def test_fp32_rejects_an_unrepresentable_cloth_coefficient(self):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        shells = []
+        for z in (0.0, 0.005):
+            first, face = builder.particle_count, builder.tri_count
+            for x, y in ((0, 0), (0.03, 0), (0, 0.03)):
+                builder.add_particle(wp.vec3(x, y, z), wp.vec3(0), 0.00015)
+            builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0)
+            shells.append(
+                SolverMonolithic.ClothInput(
+                    triangle_ids=(face,), bending=(0.01, 0.01), thickness=0.01, surface_density=1
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "Unrepresentable cloth contact friction coefficient in float32"):
+            solver_for(
+                builder.finalize(device="cpu"),
+                precision=SolverMonolithic.Precision.FP32,
+                cloth_inputs=shells,
+                cloth_contact={"radius": 0.02, "normal_stiffness": 1e3, "candidate_capacity": 64},
+                contact_friction={"overrides": [{"pair": (("cloth", 0), ("cloth", 1)), "mu": 1e39}]},
+            )
+
     def test_fp32_rejects_unrepresentable_coefficients(self):
         model, _shapes = rigid_scene()
         with self.assertRaisesRegex(ValueError, "Unrepresentable contact friction coefficient in float32"):
@@ -454,6 +501,61 @@ class TestContactFrictionCoverage(unittest.TestCase):
         solver_for(model, cloth_inputs=shells, cloth_contact=config, contact_friction=option)
         with self.assertRaisesRegex(ValueError, "matches no contact sample or point-cloud pair"):
             solver_for(model, cloth_inputs=shells, cloth_contact={**config, "inter": False}, contact_friction=option)
+
+
+class TestContactFrictionResolverChecks(unittest.TestCase):
+    """Direct resolver checks: bad sample tables and the point-cloud reachability rule."""
+
+    @staticmethod
+    def resolver(option=None, *, cloth=(), cable=()):
+        from newton._src.solvers.monolithic.contact_friction import ContactFriction  # noqa: PLC0415
+
+        model, _shapes = rigid_scene()
+
+        class Inputs:
+            pass
+
+        Inputs.cloth, Inputs.cable = tuple(cloth), tuple(cable)
+        return ContactFriction(model, option, materials=Inputs, global_mu=0.5, has_tet=True), model.shape_count
+
+    def test_bad_sample_tables_name_the_sample(self):
+        friction, shapes = self.resolver(
+            cloth=({"triangle_ids": [3], "world": -1},), cable=({"particle_ids": [7, 8], "world": -1},)
+        )
+        edges = np.array([[7, 8, 0]])
+        cases = (
+            (([shapes], [0], [0]), "source"),
+            (([0], [shapes], [0]), "target"),
+            (([-4], [0], [0]), "source"),
+            (([-2], [0], [-1]), "negative face"),
+            (([-2], [0], [5]), "belongs to no cloth input"),
+            (([-3], [0], [0]), "cable edge table"),
+            (([-3], [0], [2]), "outside the 1 edges"),
+        )
+        for (sources, targets, faces), message in cases:
+            with self.subTest(sources=sources, faces=faces), self.assertRaisesRegex(ValueError, message):
+                friction.sample_mu(sources, targets, faces, None if message == "cable edge table" else edges)
+        np.testing.assert_array_equal(friction.sample_mu([-2, -3, 0], [0, 0, 1], [3, 0, 0], edges), 0.5)
+
+    def test_cloth_override_needs_inter_contact_and_shared_worlds(self):
+        for worlds, inter, reachable in (
+            ((0, 1), True, False),
+            ((0, 0), True, True),
+            ((-1, 3), True, True),
+            ((0, 0), False, False),
+        ):
+            friction, _shapes = self.resolver(
+                {"overrides": [{"pair": (("cloth", 0), ("cloth", 1)), "mu": 0.2}]},
+                cloth=({"triangle_ids": [0], "world": worlds[0]}, {"triangle_ids": [1], "world": worlds[1]}),
+            )
+            table = friction.cloth_table(inter=inter)
+            with self.subTest(worlds=worlds, inter=inter):
+                np.testing.assert_array_equal(table, [0.5, 0.2, 0.2, 0.5])
+                if reachable:
+                    friction.check_overrides()
+                else:
+                    with self.assertRaisesRegex(ValueError, "matches no contact sample or point-cloud pair"):
+                        friction.check_overrides()
 
 
 class TestContactFrictionIdentity(unittest.TestCase):
@@ -535,12 +637,27 @@ class TestContactFrictionNumerics(unittest.TestCase):
 
         The batch is cut into many small chunks, so every coefficient reaches the law through the sparse chunk copy.
         """
-        model, shapes, angle = boxes_on_ground()
+        self.per_pair_motion("cpu", SolverMonolithic.Precision.FP64, False)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_each_pair_moves_with_its_own_coefficient_cuda(self):
+        self.per_pair_motion("cuda:0", SolverMonolithic.Precision.FP32, True)
+
+    def per_pair_motion(self, device, precision, graph):
+        model, shapes, angle = boxes_on_ground(device)
         mus = (0.2, 0.6, 0.3)
         option = {"overrides": [{"pair": (f"box_{i}", "ground"), "mu": mu} for i, mu in enumerate(mus)]}
         vs, dt, steps = 0.001, 0.002, 100
         with patch.object(contact_pipeline, "CONTACT_BATCH_CAPACITY", 16):
-            run = solver_for(model, friction_coefficient=0.5, friction_velocity_scale=vs, contact_friction=option)
+            run = solver_for(
+                model,
+                device,
+                friction_coefficient=0.5,
+                friction_velocity_scale=vs,
+                contact_friction=option,
+                precision=precision,
+                use_cuda_graph=graph,
+            )
         self.assertLess(run._contact._batch.batch_capacity, run._contact.count)
         state, control = run.create_state(dt=dt), run.create_control()
         bodies = [int(model.shape_body.numpy()[shapes[f"box_{i}"]]) for i in range(3)]

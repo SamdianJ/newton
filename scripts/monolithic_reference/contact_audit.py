@@ -433,12 +433,20 @@ def _check_contact_sparse(actual, full):
     return errors
 
 
+def _single_coefficient(run):
+    """The full oracle evaluates one friction coefficient; a per-pair table is outside its law (P9f PR2)."""
+    friction = getattr(run, "_friction", None)
+    if friction is not None and friction.enabled:
+        raise ValueError("The contact audit oracle uses one friction coefficient; contact_friction is not supported")
+
+
 def audit_contact_state(run, frame, start, dt, *, mesh_fields=None):
     """Audit one complete native contact state, not nonlinear convergence or a trajectory.
 
     The caller supplies a separate audit solver and true physical-step start.
     No checkpoint/history is transferred; scratch is never passed to step.
     """
+    _single_coefficient(run)
     c = run._contact
     stiffness, mu, velocity, width, radius = c.parameters
     full = evaluate_stream(
@@ -482,6 +490,7 @@ def audit_spatial_contact_state(run, frame, start, dt, *, frozen=None, mesh_fiel
     """
     if not run._contact_spatial or run.precision.value != "fp64":
         raise ValueError("Spatial audit requires the native FP64 experimental path")
+    _single_coefficient(run)
     actual = _contact_at(run, frame, start, dt, sparse=True, frozen=frozen, allow_tainted=True)
     c, selection, records = run._contact, run._contact._spatial, run._contact.pool.records
     samples = c._batch.all_samples
