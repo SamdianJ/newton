@@ -758,6 +758,19 @@ def test_signed_contact_diagonal(test, device):
     test.assertTrue(np.all(np.isfinite(oracle.scale)))
 
 
+def test_missing_scaling_diagonal(test, device):
+    """An absent sparse entry is still an assembly error."""
+    workspace, generation = _ready_system(device, contact=False)
+    matrix = workspace.k_global_scalar_bsr
+    cols = matrix.columns.numpy()
+    cols[0] = 1
+    matrix.columns.assign(cols)
+    mass = wp.ones(11, dtype=wp.float32, device=device)
+    test.assertEqual(
+        workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation), MonolithicLinearStatus.INVALID_DIAGONAL
+    )
+
+
 def test_lambda_and_warm_start(test, device):
     """Invalidate factors after lambda changes and reject stale solution generations."""
     workspace, generation = _ready_system(device)
@@ -1090,6 +1103,7 @@ for device in get_test_devices():
         test_pcg_plan_survives_absolute_tolerance,
         test_scaling_guards,
         test_signed_contact_diagonal,
+        test_missing_scaling_diagonal,
         test_lambda_and_warm_start,
         test_pcg_curvature_guards,
         test_pcg_true_block_gate_and_replacement,
