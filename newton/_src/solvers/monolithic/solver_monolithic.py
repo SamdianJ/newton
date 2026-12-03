@@ -176,7 +176,9 @@ class SolverMonolithic(SolverBase):
     are resolved once per contact sample and must be finite and nonnegative; an
     override that matches no contact sample or point-cloud pair, a repeated
     pair and cable-cable pairs (``cable_contact`` owns them) are errors. The
-    resolved coefficients are part of the checkpoint identity.
+    coefficients are read once at construction and are part of the checkpoint
+    identity. The Model warning follows Python's default filter: once per
+    message text and calling line in a process.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -459,7 +461,11 @@ class SolverMonolithic(SolverBase):
                 smoothing=normal_smoothing,
                 velocity_scale=friction_velocity_scale,
                 use_cuda_graph=use_cuda_graph,
-                mu_table=None if friction is None else friction.cloth_table(),
+                mu_table=None
+                if friction is None
+                else friction.cloth_table(
+                    inter=not isinstance(cloth_contact, dict) or cloth_contact.get("inter", True)
+                ),
             )
         )
         if friction is not None:

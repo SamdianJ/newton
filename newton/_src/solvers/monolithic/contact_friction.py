@@ -9,7 +9,8 @@ A shape takes them from the Model's ``shape_material_*`` arrays (``source="model
 their own ``friction_coefficient`` or the global one; the tet input uses the option's ``tet`` entry or the global
 one; deformable inputs have no angular friction. A pair uses its override when one is given, otherwise the
 combination rule applied to its two sides. Contact samples and point-cloud pairs never change their sides, so
-every coefficient is resolved once at construction.
+every coefficient is resolved once at construction; changing ``Model.shape_material_mu`` or an input afterwards
+needs a new solver (like every Model input, runtime changes are not checked).
 """
 
 import hashlib
@@ -17,6 +18,8 @@ import math
 import warnings
 
 import numpy as np
+
+from .self_collision import _short
 
 FIELDS = ("mu", "mu_torsional", "mu_rolling")
 COMBINE = {
@@ -36,10 +39,6 @@ UNREAD_DEFAULTS = (
     ("shape_material_kh", 1.0e10),
     ("shape_gap", 0.1),
 )
-
-
-def _short(label):
-    return label.rsplit("/", 1)[-1]
 
 
 def _coefficient(value, what):
@@ -178,49 +177,80 @@ class ContactFriction:
     def side(self, key):
         return self._shapes[key[1]] if key[0] == "shape" else self._sides[key]
 
-    def pair(self, a, b):
-        """Coefficients ``(mu, mu_torsional, mu_rolling)`` of the pair of sides ``a`` and ``b``."""
+    def pair(self, a, b, *, reachable=True):
+        """Coefficients ``(mu, mu_torsional, mu_rolling)`` of the pair of sides ``a`` and ``b``.
+
+        Only a ``reachable`` pair (one the scene can form) counts as a use of its override.
+        """
         combined = COMBINE[self.combine](self.side(a), self.side(b)) if a != b else self.side(a).copy()
         override = self._overrides.get(frozenset((a, b)))
         if override is None:
             return combined
-        self.used.add(override[1])
+        if reachable:
+            self.used.add(override[1])
         return np.array([c if v is None else v for v, c in zip(override[0], combined, strict=True)])
 
     def sample_mu(self, sources, targets, faces, cable_edges=None):
         """Friction coefficient of each contact sample: source -1 tet, -2 cloth (global triangle), -3 cable (edge)."""
-        cloth_of = {}
-        for i, fields in enumerate(self._cloth):
-            for t in fields["triangle_ids"]:
-                cloth_of[int(t)] = i
-        cable_of = {}
-        for i, fields in enumerate(self._cable):
-            for p in fields["particle_ids"]:
-                cable_of[int(p)] = i
-        cache = {}
-        values = np.empty(len(sources))
-        for n, (source_code, target_code, face_code) in enumerate(zip(sources, targets, faces, strict=True)):
-            source, target, face = int(source_code), int(target_code), int(face_code)
-            if source >= 0:
-                a = ("shape", source)
-            elif source == -1:
-                a = ("tet",)
-            elif source == -2:
-                a = ("cloth", cloth_of[face])
-            elif source == -3:
-                a = ("cable", cable_of[int(cable_edges[face][0])])
-            else:
-                raise ValueError(f"Contact sample {n} has an unknown source code {source}")
-            pair = (a, ("shape", target))
-            if pair not in cache:
-                cache[pair] = self.pair(*pair)[0]
-            values[n] = cache[pair]
-        return values
+        sources, targets, faces = (np.asarray(a, dtype=np.int64) for a in (sources, targets, faces))
+        if not len(sources):
+            return np.empty(0)
+        # One side id per sample: shapes keep their index, then tet, cloth inputs and cable inputs follow.
+        n_shapes, n_cloth = self._shape_count, len(self._cloth)
+        side = np.full(len(sources), -1, dtype=np.int64)
+        side[sources >= 0] = sources[sources >= 0]
+        side[sources == -1] = n_shapes
+        cloth = sources == -2
+        if cloth.any():
+            owner = np.full(int(faces[cloth].max()) + 1, -1, dtype=np.int64)
+            for i, fields in enumerate(self._cloth):
+                ids = np.asarray(fields["triangle_ids"], dtype=np.int64)
+                owner[ids[ids < len(owner)]] = i
+            if np.any(owner[faces[cloth]] < 0):
+                n = int(np.flatnonzero(cloth)[np.flatnonzero(owner[faces[cloth]] < 0)[0]])
+                raise ValueError(f"Contact sample {n}: triangle {int(faces[n])} belongs to no cloth input")
+            side[cloth] = n_shapes + 1 + owner[faces[cloth]]
+        cable = sources == -3
+        if cable.any():
+            particles = np.asarray(cable_edges, dtype=np.int64)[faces[cable], 0]
+            owner = np.full(int(particles.max()) + 1, -1, dtype=np.int64)
+            for i, fields in enumerate(self._cable):
+                ids = np.asarray(fields["particle_ids"], dtype=np.int64)
+                owner[ids[ids < len(owner)]] = i
+            if np.any(owner[particles] < 0):
+                n = int(np.flatnonzero(cable)[np.flatnonzero(owner[particles] < 0)[0]])
+                raise ValueError(f"Contact sample {n}: cable edge {int(faces[n])} belongs to no cable input")
+            side[cable] = n_shapes + 1 + n_cloth + owner[particles]
+        if np.any(side < 0):
+            n = int(np.flatnonzero(side < 0)[0])
+            raise ValueError(f"Contact sample {n} has an unknown source code {int(sources[n])}")
 
-    def cloth_table(self):
-        """Point-cloud friction coefficient of each (cloth input, cloth input) pair, row-major."""
+        def key(index):
+            if index < n_shapes:
+                return ("shape", int(index))
+            if index == n_shapes:
+                return ("tet",)
+            if index <= n_shapes + n_cloth:
+                return ("cloth", int(index - n_shapes - 1))
+            return ("cable", int(index - n_shapes - 1 - n_cloth))
+
+        pairs, inverse = np.unique(np.stack((side, targets), axis=1), axis=0, return_inverse=True)
+        values = np.array([self.pair(key(a), ("shape", int(t)))[0] for a, t in pairs])
+        return values[inverse.reshape(-1)]
+
+    def cloth_table(self, *, inter=True):
+        """Point-cloud friction coefficient of each (cloth input, cloth input) pair, row-major.
+
+        Two different inputs touch only with inter contact on and in compatible worlds (either is -1 or both equal).
+        """
         n = len(self._cloth)
-        return np.array([self.pair(("cloth", i), ("cloth", j))[0] for i in range(n) for j in range(n)])
+        worlds = [int(fields["world"]) for fields in self._cloth]
+        table = []
+        for i in range(n):
+            for j in range(n):
+                reachable = i == j or (inter and (worlds[i] == -1 or worlds[j] == -1 or worlds[i] == worlds[j]))
+                table.append(self.pair(("cloth", i), ("cloth", j), reachable=reachable)[0])
+        return np.array(table)
 
     def check_overrides(self):
         """Every override must reach a contact sample or a point-cloud pair of the scene."""
@@ -255,7 +285,7 @@ class ContactFriction:
             if count:
                 changed.append(f"{name} ({count} shapes)")
         if changed:
-            # The warnings module's default filter shows one message once per process.
+            # The warnings module's default filter shows a message once per text and calling line per process.
             warnings.warn(
                 "contact_friction source 'model' reads only shape_material_mu, shape_material_mu_torsional and "
                 "shape_material_mu_rolling; these Model fields differ from the ModelBuilder defaults and are "

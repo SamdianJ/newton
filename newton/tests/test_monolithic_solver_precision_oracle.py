@@ -80,6 +80,12 @@ class TestSceneAudit(unittest.TestCase):
             self.assertTrue(result["linear"])
             self.assertFalse(result["accepted_but_independent_rejects"])
 
+    def test_observer_refuses_per_pair_friction(self):
+        """The oracle evaluates one global friction coefficient, so a per-pair table cannot be recorded (P9f PR2)."""
+        run = solver(scene("cpu"), contact_friction={"combine": "max"})
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError, "contact_friction"):
+            Observer(run, Path(folder))
+
     def test_goals_use_native_relative_tolerance(self):
         """Judge an FP32 step against the FP32 relative tolerance the solver applied."""
         model = scene("cpu")

@@ -129,9 +129,13 @@ A side is a shape index, a unique shape label (full or its last segment),
 own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
 combination like any side: under ``"max"`` an input at 0.2 against a shape at
 0.5 slides at 0.5. Overrides that match no contact sample of the scene are
-rejected. With ``"source": "model"`` the solver warns once about other Model
-contact material fields it does not read (``shape_material_ke``, ``kd``, ``kf``,
-``ka``, ``restitution``, ``kh`` and ``shape_gap``).
+rejected. The coefficients are read once at construction; a changed
+``Model.shape_material_mu`` needs a new solver. With ``"source": "model"`` the
+solver warns about other Model contact material fields it does not read
+(``shape_material_ke``, ``kd``, ``kf``, ``ka``, ``restitution``, ``kh`` and
+``shape_gap``, compared with the ``ModelBuilder`` defaults, ``rigid_gap`` 0.1
+for the gap); Python's default warning filter shows it once per message text
+and calling line in a process.
 
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable

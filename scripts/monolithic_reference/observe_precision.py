@@ -34,6 +34,13 @@ class Observer:
     """Record the native evaluator, trial, scale and physical posterior boundaries."""
 
     def __init__(self, run, output):
+        friction = getattr(run, "_friction", None)
+        if friction is not None and friction.enabled:
+            # The scene oracle evaluates one global friction coefficient (contact_parameters); per-pair
+            # coefficients are not recorded (P9f U11), so such a recording would be audited with the wrong law.
+            raise ValueError(
+                "The precision observer cannot record a solver with contact_friction or input coefficients"
+            )
         self.run, self.output = run, output
         self.rows = []
         self.alpha = None

@@ -7,11 +7,13 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import contact_pipeline
 from newton.solvers.experimental.monolithic import SolverMonolithic
 
 H = 0.05  # [m] box half extent
@@ -124,6 +126,53 @@ def material_scene(device="cpu", *, ground_mu=0.4, cloth_mu=0.25, cable_mu=None)
     return builder.finalize(device=device), ground, (cloth,), (cable,)
 
 
+def boxes_on_ground(device="cpu", count=3):
+    """Ground and ``count`` free boxes side by side under the 20-degree leaning gravity of ``rigid_scene``."""
+    angle = np.radians(20.0)
+    builder = newton.ModelBuilder(gravity=(9.81 * np.sin(angle), 0.0, -9.81 * np.cos(angle)))
+    shapes = {"ground": builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=H, label="ground")}
+    for i in range(count):
+        shapes[f"box_{i}"] = _box(builder, (0.0, 0.2 * (i - (count - 1) / 2), 2 * H), builder.ShapeConfig(), f"box_{i}")
+    return builder.finalize(device=device), shapes, angle
+
+
+def tet_scene(device="cpu", *, rigid=False):
+    """A tet block between two static boxes of different coefficients (legacy samples), or on a free box (R-T)."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    shapes = {
+        "low": builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=H, cfg=builder.ShapeConfig(mu=0.2), label="low"),
+        "side": builder.add_shape_box(
+            -1,
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.5), wp.quat_identity()),
+            hx=0.1,
+            hy=0.1,
+            hz=H,
+            cfg=builder.ShapeConfig(mu=0.7),
+            label="side",
+        ),
+    }
+    if rigid:
+        shapes["free"] = _box(builder, (0.5, 0.0, 2 * H), builder.ShapeConfig(mu=0.45), "free")
+    builder.add_soft_grid(
+        pos=wp.vec3(-0.05, -0.05, H + 0.01),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=1,
+        dim_y=1,
+        dim_z=1,
+        cell_x=0.05,
+        cell_y=0.05,
+        cell_z=0.05,
+        density=1000.0,
+        k_mu=1e4,
+        k_lambda=1e4,
+        k_damp=0.0,
+        add_surface_mesh_edges=False,
+        particle_radius=0.0,
+    )
+    return builder.finalize(device=device), shapes
+
+
 def solver_for(model, device="cpu", **options):
     options.setdefault("friction_velocity_scale", 0.01)
     options.setdefault("mass_mode", "lumped")
@@ -219,7 +268,10 @@ class TestContactFrictionResolution(unittest.TestCase):
         model, _shapes = rigid_scene()
 
         class Inputs:
-            cloth = ({"friction_coefficient": np.float64(0.2), "triangle_ids": [0]}, {"triangle_ids": [1]})
+            cloth = (
+                {"friction_coefficient": np.float64(0.2), "triangle_ids": [0], "world": -1},
+                {"triangle_ids": [1], "world": -1},
+            )
             cable = ()
 
         for rule, override, expected in (
@@ -305,6 +357,105 @@ class TestContactFrictionResolution(unittest.TestCase):
         solver_for(model, friction_coefficient=0.0, friction_velocity_scale=0.0)  # frictionless stays valid
 
 
+class TestContactFrictionCoverage(unittest.TestCase):
+    """Sample categories and side lookups the rigid and material scenes do not reach."""
+
+    def test_self_collision_pairs(self):
+        """Samples between two shapes of one tree (A-self) take the pair's override."""
+        from newton.tests.test_monolithic_contact_self_collision import make_solver, two_branch_tree  # noqa: PLC0415
+
+        model = two_branch_tree("cpu")
+        kinds = make_solver(model)._contact.actor_samples.pair_kinds
+        own = next(pair for pair, kind in kinds.items() if kind == "A-self")
+        # make_solver keeps the global coefficient at zero: only the overridden pair has friction.
+        run = make_solver(model, contact_friction={"overrides": [{"pair": tuple(int(s) for s in own), "mu": 0.05}]})
+        sources, targets, mu = sample_pairs(run)
+        selected = np.array([{int(s), int(t)} == set(own) for s, t in zip(sources, targets, strict=True)])
+        self.assertGreater(int(selected.sum()), 0)
+        np.testing.assert_array_equal(mu[selected], 0.05)
+        np.testing.assert_array_equal(mu[~selected], 0.0)
+
+    def test_legacy_tet_samples_take_their_target(self):
+        """Legacy tet samples tile the target shapes; each takes its own target's coefficient."""
+        model, shapes = tet_scene()
+        run = solver_for(model, contact_friction={"source": "model", "tet": {"mu": 0.1}})
+        self.assertGreater(run._contact.legacy_count, 0)
+        sources, targets, mu = sample_pairs(run)
+        legacy = slice(0, run._contact.legacy_count)
+        self.assertTrue(np.all(sources[legacy] == -1))
+        expected = {shapes["low"]: float(np.float32(0.2)), shapes["side"]: float(np.float32(0.7))}
+        np.testing.assert_array_equal(mu[legacy], [expected[int(t)] for t in targets[legacy]])
+        self.assertEqual(set(targets[legacy].tolist()), set(expected))
+
+    def test_tet_against_a_rigid_actor(self):
+        model, shapes = tet_scene(rigid=True)
+        run = solver_for(model, contact_friction={"source": "model", "combine": "min", "tet": {"mu": 0.6}})
+        sources, targets, mu = sample_pairs(run)
+        selected = (sources == -1) & (targets == shapes["free"])
+        self.assertGreater(int(selected.sum()), 0)
+        self.assertEqual(run._contact.actor_samples.pair_kinds[-1, shapes["free"]], "R-T")
+        np.testing.assert_array_equal(mu[selected], float(np.float32(0.45)))
+
+    def test_two_cables_take_their_own_coefficient(self):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_shape_box(-1, hx=4.0, hy=4.0, hz=H, cfg=builder.ShapeConfig(mu=0.0), label="ground")
+        cables = []
+        for index, mu in enumerate((0.1, 0.3)):
+            ids = tuple(builder.add_particle((v, index, 0.1), (0, 0, 0), m) for v, m in enumerate((0, 1, 0.5)))
+            cables.append(
+                SolverMonolithic.CableInput(
+                    particle_ids=ids,
+                    EA=10,
+                    bending=((2, 0.2), (0.2, 1)),
+                    GJ=1,
+                    radius=0.01,
+                    linear_density=1,
+                    rest_theta=(7.0, 7.2),
+                    rest_director=((0, 1, 0), (0, 1, 0)),
+                    fixed_theta=(False, True),
+                    friction_coefficient=mu,
+                )
+            )
+        run = solver_for(builder.finalize(device="cpu"), cable_inputs=cables, contact_friction={"source": "model"})
+        sources, _targets, mu = sample_pairs(run)
+        edges = run._contact.actor_samples.cable_edges
+        faces = run._contact._batch.all_samples.faces.numpy()
+        selected = np.flatnonzero(sources == -3)
+        self.assertGreater(len(selected), 0)
+        for n in selected:
+            owner = 0 if int(edges[faces[n]][0]) in cables[0].particle_ids else 1
+            self.assertEqual(mu[n], (0.1, 0.3)[owner])
+
+    def test_fp32_rejects_unrepresentable_coefficients(self):
+        model, _shapes = rigid_scene()
+        with self.assertRaisesRegex(ValueError, "Unrepresentable contact friction coefficient in float32"):
+            solver_for(
+                model,
+                precision=SolverMonolithic.Precision.FP32,
+                contact_friction={"overrides": [{"pair": ("box_low", "ground"), "mu": 1e39}]},
+            )
+
+    def test_unreachable_cloth_override_is_rejected(self):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        shells = []
+        for z in (0.0, 0.005):
+            first, face = builder.particle_count, builder.tri_count
+            for x, y in ((0, 0), (0.03, 0), (0, 0.03)):
+                builder.add_particle(wp.vec3(x, y, z), wp.vec3(0), 0.00015)
+            builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0)
+            shells.append(
+                SolverMonolithic.ClothInput(
+                    triangle_ids=(face,), bending=(0.01, 0.01), thickness=0.01, surface_density=1
+                )
+            )
+        model = builder.finalize(device="cpu")
+        option = {"overrides": [{"pair": (("cloth", 0), ("cloth", 1)), "mu": 0.2}]}
+        config = {"radius": 0.02, "normal_stiffness": 1e3, "candidate_capacity": 64}
+        solver_for(model, cloth_inputs=shells, cloth_contact=config, contact_friction=option)
+        with self.assertRaisesRegex(ValueError, "matches no contact sample or point-cloud pair"):
+            solver_for(model, cloth_inputs=shells, cloth_contact={**config, "inter": False}, contact_friction=option)
+
+
 class TestContactFrictionIdentity(unittest.TestCase):
     def test_the_table_binds_states_and_checkpoints(self):
         model, _shapes = rigid_scene()
@@ -378,6 +529,83 @@ class TestContactFrictionNumerics(unittest.TestCase):
             with self.subTest(quantity=label):
                 np.testing.assert_array_equal(results["override"][index], results["global_0.8"][index])
                 self.assertFalse(np.array_equal(results["override"][index], results["global_0.5"][index]))
+
+    def test_each_pair_moves_with_its_own_coefficient(self):
+        """Three boxes on one ground with 0.2, 0.6 and 0.3: two slide at g(sin t - mu cos t), one is held.
+
+        The batch is cut into many small chunks, so every coefficient reaches the law through the sparse chunk copy.
+        """
+        model, shapes, angle = boxes_on_ground()
+        mus = (0.2, 0.6, 0.3)
+        option = {"overrides": [{"pair": (f"box_{i}", "ground"), "mu": mu} for i, mu in enumerate(mus)]}
+        vs, dt, steps = 0.001, 0.002, 100
+        with patch.object(contact_pipeline, "CONTACT_BATCH_CAPACITY", 16):
+            run = solver_for(model, friction_coefficient=0.5, friction_velocity_scale=vs, contact_friction=option)
+        self.assertLess(run._contact._batch.batch_capacity, run._contact.count)
+        state, control = run.create_state(dt=dt), run.create_control()
+        bodies = [int(model.shape_body.numpy()[shapes[f"box_{i}"]]) for i in range(3)]
+        x = []
+        for _ in range(steps):
+            run.step(state, state, control, dt=dt)
+            self.assertFalse(run.last_stats.rolled_back, run.last_stats.failure_reason)
+            x.append(state.body_q.numpy().astype(np.float64)[bodies, 0])
+        x, t = np.asarray(x), dt * np.arange(1, steps + 1)
+        half = slice(steps // 2, steps)
+        for i, mu in enumerate(mus):
+            with self.subTest(mu=mu):
+                if mu < np.tan(angle):
+                    accel = 2 * np.polyfit(t[half], x[half, i], 2)[0]
+                    expected = 9.81 * (np.sin(angle) - mu * np.cos(angle))
+                    self.assertAlmostEqual(accel, expected, delta=0.01 * expected)
+                else:
+                    # Held: the box rocks while it settles (about 0.3 mm/s either way), far from the sliding boxes.
+                    self.assertLess(np.abs(x[:, i] - x[0, i]).max(), 5e-4)
+
+    def test_cloth_pairs_take_their_table_entry(self):
+        """Two cloth inputs at 0.2 and 0.6 step bit for bit like a global 0.6 (max) or a global 0.2 (min)."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        triangles = []
+        for z in (0.0, 0.005):
+            first, face = builder.particle_count, builder.tri_count
+            for x, y in ((0, 0), (0.03, 0), (0, 0.03)):
+                builder.add_particle(wp.vec3(x, y, z), wp.vec3(0.05 if z else 0.0, 0.0, 0.0), 0 if z == 0 else 0.00015)
+            builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0)
+            triangles.append(face)
+        model = builder.finalize(device="cpu")
+        config = {"radius": 0.02, "normal_stiffness": 1e3, "candidate_capacity": 64, "self": False}
+
+        def run_with(mus, global_mu, combine=None):
+            shells = [
+                SolverMonolithic.ClothInput(
+                    triangle_ids=(face,),
+                    bending=(0.01, 0.01),
+                    thickness=0.01,
+                    surface_density=1,
+                    friction_coefficient=mu,
+                )
+                for face, mu in zip(triangles, mus, strict=True)
+            ]
+            run = solver_for(
+                model,
+                cloth_inputs=shells,
+                cloth_contact=config,
+                friction_coefficient=global_mu,
+                friction_velocity_scale=0.1,
+                newton_max_iterations=40,
+                **({} if combine is None else {"contact_friction": {"combine": combine}}),
+            )
+            state = run.create_state(dt=0.001)
+            for _ in range(3):
+                run.step(state, state, run.create_control(), dt=0.001)
+                self.assertFalse(run.last_stats.rolled_back, run.last_stats.failure_reason)
+            return state.particle_q.numpy().copy(), state.particle_qd.numpy().copy()
+
+        for combine, value in (("max", 0.6), ("min", 0.2)):
+            with self.subTest(combine=combine):
+                table = run_with((0.2, 0.6), 0.5, combine)
+                reference = run_with((None, None), value)
+                for a, b in zip(table, reference, strict=True):
+                    np.testing.assert_array_equal(a, b)
 
     @staticmethod
     def _touching():

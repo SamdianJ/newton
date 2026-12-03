@@ -427,8 +427,9 @@ class _PointCloudContact:
         table = np.full(inputs * inputs, float(mu)) if mu_table is None else np.asarray(mu_table, dtype=np.float64)
         if table.shape != (inputs * inputs,):
             raise ValueError(f"Cloth contact friction table needs {inputs * inputs} entries, got {table.shape}")
-        if np.any((table != 0) & (table.astype(self.numpy_dtype) == 0)):
-            raise ValueError("Unrepresentable cloth contact friction coefficient")
+        native_table = table.astype(self.numpy_dtype)
+        if np.any((table != 0) & (native_table == 0)) or not np.isfinite(native_table).all():
+            raise ValueError(f"Unrepresentable cloth contact friction coefficient in {self.numpy_dtype.__name__}")
         self.mu_values = array(table, self.dtype)
         self.friction_active = bool(table.size and table.max() > 0)
         if self.friction_active and not velocity_scale > 0:

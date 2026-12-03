@@ -728,8 +728,9 @@ class ContactObjective:
                 )
             )
         resolved = np.concatenate((self.legacy_mu, self.sample_mu))
-        if np.any((resolved != 0) & (resolved.astype(self.numpy_dtype) == 0)):
-            raise ValueError("Unrepresentable contact friction coefficient")
+        native_mu = resolved.astype(self.numpy_dtype)
+        if np.any((resolved != 0) & (native_mu == 0)) or not np.isfinite(native_mu).all():
+            raise ValueError(f"Unrepresentable contact friction coefficient in {self.numpy_dtype.__name__}")
         self.friction_active = (
             bool(resolved.size and resolved.max() > 0) if _friction is not None else friction_coefficient > 0
         )
