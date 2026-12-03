@@ -83,6 +83,9 @@ def test_surface_area(test, device):
     """Freeze box face keys, spherical projection and original mesh area without law kernels."""
     half = np.array([0.02, 0.03, 0.04])
     p, normals, weights = _surface_samples(GeoType.BOX, half)
+    for kind in (GeoType.CYLINDER, GeoType.CONE):
+        with test.assertRaisesRegex(ValueError, f"Unsupported contact source shape: {kind.name}"):
+            _surface_samples(kind, np.array([0.01, 0.02, 0.0]))
     expected, area = box_face_samples(half)
     np.testing.assert_allclose(p, expected, atol=1e-17)
     np.testing.assert_allclose(weights, area, atol=1e-17)

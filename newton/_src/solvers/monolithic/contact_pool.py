@@ -357,6 +357,7 @@ def _pool_types(dtype):
         force_counts: wp.array[int]
         force_rows: wp.array2d[int]
         forces: wp.array2d[dtype]
+        gap_and_force: wp.array2d[dtype]
         pairs: wp.array3d[dtype]
 
     @wp.struct
@@ -400,6 +401,7 @@ def _pool_types(dtype):
         triplet_rows: wp.array[int]
         triplet_columns: wp.array[int]
         triplet_values: wp.array[dtype]
+        gap_and_force: wp.array2d[dtype]
         pairs: wp.array3d[dtype]
 
     return Candidates, Records
@@ -578,6 +580,9 @@ def _write_contacts(
     contact, r_begin, f_begin = offset[0], offset[1], offset[3]
     identity = candidates.identities[i]
     k = candidates.support_counts[i]
+    if records.gap_and_force.shape[0] > 0:
+        records.gap_and_force[contact, 0] = candidates.gap_and_force[i, 0]
+        records.gap_and_force[contact, 1] = candidates.gap_and_force[i, 1]
     records.identities[contact] = identity
     records.source_slots[contact] = i
     records.support_offsets[contact] = r_begin
@@ -787,6 +792,7 @@ class _ContactPool:
         contact_triplet_capacity=None,
         use_cuda_graph=False,
         batch_capacity=None,
+        record_gap_and_force=False,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -854,6 +860,7 @@ class _ContactPool:
             "force_counts": ((b,), wp.int32),
             "force_rows": ((b, f), wp.int32),
             "forces": ((b, f), dtype),
+            "gap_and_force": ((b if record_gap_and_force else 0, 2), dtype),
             "pairs": ((b, 2, 6), dtype),
         }
         record_spec = dict.fromkeys(
@@ -890,6 +897,7 @@ class _ContactPool:
                 "triplet_rows": ((t,), wp.int32),
                 "triplet_columns": ((t,), wp.int32),
                 "triplet_values": ((t,), dtype),
+                "gap_and_force": ((n if record_gap_and_force else 0, 2), dtype),
                 "pairs": ((n, 2, 6), dtype),
             }
         )

@@ -88,7 +88,10 @@ also records every checkpoint's true residual norms and cannot be captured in a
 CUDA graph. PCG has no stagnation exit: it iterates until its tolerance or
 ``linear_max_iterations``. Constructor options are validated before the Model is
 inspected. Regularized direction retries use the same schedule for every scene,
-starting without regularization.
+starting without regularization. A finite nonpositive tangent diagonal can
+arise on a curved contact. Its positive scaling metric uses the inertial
+diagonal minus the signed tangent diagonal, subject to the usual floor. The
+assembled operator retains its signed curvature for PCG and its posterior check.
 
 FREE rigid actors predict translation and rotation from their current velocities;
 this changes the Newton starting point, not the discrete inertial equation.
@@ -102,6 +105,26 @@ point in the same direction. Robot surface contact can instead explicitly use
 ``"mask"`` to exclude each such complete contact term, including both endpoint
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
+
+On a box target the nearest face can change at an interior medial plane.
+Even nearly perpendicular normals can trigger the guard there. If a restart
+accepts no trial, retrying the same state, controls and time step repeats the
+rollback. The frozen orientation option below is an alternative physical model.
+
+For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
+face-grid cell edge length. The default uses three interior points on each of
+12 triangles. Smaller cells resolve narrower loaded patches at a higher sample
+and memory cost. For example, a 5 mm grid resolves a tilted 60 × 40 × 30 mm
+box with one edge 1 mm below a plane. Same-tree pairs use their own
+``self_collision["box_sample_spacing"]``. Both rules integrate surface area.
+Finite samples can still miss an edge or corner between points.
+
+The inspection capture (schema 2) includes ``contact_gap`` [m] and
+``contact_normal_force`` [N] for each published shape-contact pool record,
+in ``contact_identity`` order. The gap includes the contact offsets. The force
+is the magnitude of the applied normal component after orientation weighting.
+Separate cloth point-cloud and cable self-contact pools have their own diagnostics.
+``load_capture`` also reads version 1 captures with their original fields.
 
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable
