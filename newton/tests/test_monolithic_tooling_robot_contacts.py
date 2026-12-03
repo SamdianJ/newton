@@ -165,6 +165,15 @@ class TestRobotContacts(unittest.TestCase):
         for name, value in snapshot(state).items():
             np.testing.assert_array_equal(value, before[name], err_msg=name)
 
+    def test_several_tets_are_rejected(self):
+        """The robot contact recorder serves single-tet scenes; two tet actors are rejected (P9e K15)."""
+        from newton.tests.test_monolithic_tet_multibody import tet_solver  # noqa: PLC0415
+        from scripts.monolithic_reference.robot_contact_acceptance import RobotContactRecorder  # noqa: PLC0415
+
+        run = tet_solver("cpu")
+        with self.assertRaisesRegex(ValueError, "robot contact recorder supports at most one tet actor; .* has 2"):
+            RobotContactRecorder(run, None)
+
     def test_original_box_gap_keeps_penetration_gate(self):
         """Keep original face/corner geometry and sample gaps when smoothing could hide a gate violation."""
         points = np.array([[0.022, 0, 0], [0.022, 0.023, 0], [0.019, 0, 0]])

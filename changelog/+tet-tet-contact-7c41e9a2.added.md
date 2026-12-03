@@ -1,0 +1,1 @@
+Add experimental frictionless contact between different tet bodies to `SolverMonolithic` (`tet_contact`), with discrete sampling of boundary-triangle points and vertices, a soft-minimum distance signed by the winding number, a zero-tolerance initial intersection check, published split forces and diagnostics (`get_tet_contact_diagnostics`) and checkpoint schemas offset by 200.

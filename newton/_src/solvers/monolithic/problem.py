@@ -244,6 +244,7 @@ class _MonolithicProblem:
                     "rigid": "rigid_blocks",
                     "cloth": "material_blocks",
                     "cable": "material_blocks",
+                    "tet": "tet_blocks",
                 }[actor.kind]
             if actor is None:
                 floor = solver._config.residual_floor_global
@@ -617,7 +618,8 @@ class _MonolithicProblem:
                 values = tuple(int(value) for value in source.numpy())
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
-                    f"{message}: {list(values)}",
+                    # A callable message reads its own failure detail (only on this failure path).
+                    message(source) if callable(message) else f"{message}: {list(values)}",
                     check=self._check_bindings[index - 1],
                     code=code,
                     values=values,
@@ -627,7 +629,15 @@ class _MonolithicProblem:
         energy, absolute = self.energy_reduction.result.numpy()[0]
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
-        solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
+        per_tet = getattr(solver._tet, "tet_min_det_f", None)
+        if per_tet is None:
+            solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
+        else:
+            # Several tets: one read of the min det F of each tet k (diagnostic); the global value is their exact
+            # minimum (the tet evaluation does not write min_det_f then).
+            values = per_tet.numpy()
+            solver._metrics["min_det_f"] = float(values.min())
+            solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in values)
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute
