@@ -522,7 +522,9 @@ class _SpatialContactObjective(_PooledContactObjective):
                 [selection.identities, selection.count, self._batch._identity_world, self._world_candidates],
                 device=self.model.device,
             )
-        dropped = selection.check(warn=False)
+        # Several worlds: a world whose envelopes are invalid is left to the caller (``invalid_worlds``);
+        # the refresh raises when no world is valid, as it does for one world.
+        dropped = selection.check(warn=False, by_world=self.pool.world_count > 1)
         self._query_dropped += dropped
         if dropped and not self._query_warned:
             warnings.warn(
@@ -534,6 +536,13 @@ class _SpatialContactObjective(_PooledContactObjective):
         self._selection_ready = True
         self._evaluated = False
         self._assembled_generation = -1
+
+    @property
+    def invalid_worlds(self):
+        """Whether each world's contact envelopes or identities were invalid at the last refresh."""
+        if self._spatial is None:
+            return (False,) * self.pool.world_count
+        return self._spatial.world_invalid
 
     def evaluate(self, *state, **options):
         if self._reference_mode:

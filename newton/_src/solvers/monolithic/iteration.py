@@ -255,9 +255,13 @@ def _iterate(solver, dt):
         return self._batch_status([conclusion[0] for conclusion in control.worlds])
 
     for iteration in range(self.newton_max_iterations + 1):
-        if not problem.refresh():
-            # Candidate queries are not laid out by world: their failure concludes every world.
+        failures = problem.refresh_worlds()
+        if failures is None:
+            # The refresh failed as a whole: one world, or no world of several has valid envelopes.
             pending()
+            return finish()
+        # A world whose contact envelopes are invalid has no candidates and concludes alone.
+        if not fail(failures, "refresh"):
             return finish()
         energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
         # What a failure is read from: the tet that inverted, and the contacts the world asked for.

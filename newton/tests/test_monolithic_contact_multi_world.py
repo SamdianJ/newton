@@ -425,6 +425,133 @@ def test_candidate_shares(test, device):
         _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=3, device=device, face_world=[0])
 
 
+def test_invalid_envelopes_stay_in_their_world(test, device):
+    """A world whose contact envelopes cannot be formed has no candidates; the other worlds keep theirs.
+
+    The block of one world is set beyond the range of the single precision
+    the query keeps its boxes in. The check of the whole batch raises, as it
+    does for one world; asked world by world it names that world, and the
+    selection holds exactly the candidates the other worlds have when no
+    world is invalid. Both query routes are taken: the one that reserves every
+    candidate and the one that clips each world to its share.
+    """
+    worlds = [3, 0, 5]
+    count = len(worlds)
+    table = _Contact(worlds, device, wp.float64).contact._batch._identity_world.numpy()
+
+    def selected(batch, x):
+        """Each world's candidates for the particle positions ``x``, asked world by world."""
+        spatial = batch.spatial
+        spatial.update(batch.q, x)
+        spatial.check(warn=False, by_world=True)
+        found = spatial.identities.numpy()[: int(spatial.count.numpy()[0])].astype(np.int64)
+        # The selection is ascending, as the batches that follow require.
+        test.assertTrue(np.all(np.diff(found) > 0))
+        return [found[table[found] == world].tolist() for world in range(count)]
+
+    full = _Contact(worlds, device, wp.float64)
+    whole = selected(full, full.x)
+    # The fixture: every world has candidates and none is invalid.
+    test.assertTrue(all(whole))
+    test.assertEqual(full.spatial.world_invalid, (False,) * count)
+    test.assertTrue(full.spatial.query._full_capacity)
+    # A share that does not hold every potential candidate of a world: the query clips each world as it finds.
+    limited = _Contact(worlds, device, wp.float64, candidate_capacity=max(len(w) for w in whole) - 3)
+    clipped = selected(limited, limited.x)
+    test.assertFalse(limited.spatial.query._full_capacity)
+    # A world over its share drops all it found: the fixture needs one that does not.
+    test.assertTrue(any(clipped))
+    particles = full.model.particle_count // count
+    for batch, reference in ((full, whole), (limited, clipped)):
+        spatial = batch.spatial
+        for place in range(count):
+            x = batch.x.numpy().copy()
+            x[place * particles : (place + 1) * particles, 0] += 1e39
+            far = wp.array(x, dtype=batch.contact.vector, device=device)
+            with test.subTest(capacity=spatial.query.capacity, place=place):
+                spatial.update(batch.q, far)
+                with test.assertRaisesRegex(ValueError, "Invalid spatial contact envelope or identity"):
+                    spatial.check(warn=False)
+                found = selected(batch, far)
+                test.assertEqual(spatial.world_invalid, tuple(world == place for world in range(count)))
+                test.assertEqual(spatial.status.numpy().tolist(), [int(world == place) for world in range(count)])
+                test.assertEqual(found[place], [])
+                for other in range(count):
+                    if other != place:
+                        test.assertTrue(found[other] == reference[other], other)
+    # Every world invalid: nothing is left to go on with, and the check raises also world by world.
+    x = full.x.numpy().copy()
+    x[:, 0] += 1e39
+    full.spatial.update(full.q, wp.array(x, dtype=full.contact.vector, device=device))
+    with test.assertRaisesRegex(ValueError, "Invalid spatial contact envelope or identity"):
+        full.spatial.check(warn=False, by_world=True)
+    test.assertEqual(full.spatial.world_invalid, (True,) * count)
+    # The valid state again: the flags are cleared by the next update.
+    test.assertEqual(selected(full, full.x), whole)
+    test.assertEqual(full.spatial.world_invalid, (False,) * count)
+    # The query needs the world of each target of several worlds, and takes none for one.
+    with test.assertRaisesRegex(ValueError, "A contact query of 2 worlds needs the world of each of 1 targets"):
+        _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=4, device=device, world_count=2, face_world=[1])
+    with test.assertRaisesRegex(ValueError, "A contact query of one world takes no target worlds"):
+        _ContactQuery([[0, 0]], [1], [[0, 1]], capacity=3, device=device, target_world=[0])
+
+
+def test_sweep_failures_stay_in_their_world(test, device):
+    """An invalid link bound is flagged in the world of its link, whose bounds alone are cleared."""
+    batch = _Contact([0, 1], device, wp.float64)
+    k, sweep = batch.kinematics, batch.spatial.sweep
+    test.assertEqual(sweep.world_count, 2)
+    # One joint of every world moves: each world's links have a bound to sweep.
+    q1 = batch.q.numpy().copy()
+    for world in range(2):
+        q1[np.flatnonzero(k.element_worlds(2)["tree_dof"] == world)[0]] += 0.01
+    q1 = wp.array(q1, dtype=k.dtype, device=device)
+    sweep.update(batch.q, q1)
+    test.assertEqual(sweep.status.numpy().tolist(), [0, 0])
+    good = sweep.displacement.numpy().copy()
+    links = k.element_worlds(2)["link"]
+    # The fixture: both worlds sweep a bound.
+    test.assertTrue(np.any(good[links == 0]) and np.any(good[links == 1]))
+    original = k.parents.numpy().copy()
+    parents = original.copy()
+    # One joint of world 1's tree gets a parent that is no joint: every link under it is invalid.
+    parents[np.flatnonzero(k.element_worlds(2)["tree_joint"] == 1)[-1]] = -2
+    k.parents.assign(parents)
+    try:
+        sweep.update(batch.q, q1)
+        test.assertEqual(sweep.status.numpy().tolist(), [0, 1])
+        moved = sweep.displacement.numpy()
+        np.testing.assert_array_equal(moved[links == 1], 0.0)
+        # The other world keeps its bounds: the failure is that world's.
+        np.testing.assert_array_equal(moved[links == 0], good[links == 0])
+    finally:
+        k.parents.assign(original)
+    sweep.update(batch.q, q1)
+    test.assertEqual(sweep.status.numpy().tolist(), [0, 0])
+    np.testing.assert_array_equal(sweep.displacement.numpy(), good)
+
+
+def test_missing_candidate_identity_fails_every_world(test, device):
+    """A candidate key that is no sampling identity belongs to no world: it fails every world.
+
+    The query's keys are store-owned; a key outside the sampling dictionary can
+    only come from corrupt storage, and no world can be named for it. The
+    selection is emptied and the check raises also when asked world by world.
+    """
+    batch = _Contact([3, 0, 5], device, wp.float64)
+    spatial = batch.spatial
+    spatial._query(batch.q, batch.x, rigid_com=None)
+    keys = spatial.query.keys.numpy().copy()
+    test.assertGreater(int(spatial.query.count.numpy()[0]), 0)
+    keys[0] = np.iinfo(np.uint64).max
+    spatial.query.keys.assign(keys)
+    spatial._order(spatial.capacity)
+    with test.assertRaisesRegex(ValueError, "Invalid spatial contact envelope or identity"):
+        spatial.check(warn=False, by_world=True)
+    test.assertEqual(spatial.world_invalid, (True, True, True))
+    test.assertEqual(int(spatial.count.numpy()[0]), 0)
+
+
 def test_pairs_of_different_trees_share_no_column(test, device):
     """Only a same-tree pair may share support columns between its ends; any other pair that does is refused."""
     if device.is_cuda:
@@ -1216,6 +1343,9 @@ for function in (
     test_published_records_by_world,
     test_contact_tangent_by_world,
     test_candidate_shares,
+    test_invalid_envelopes_stay_in_their_world,
+    test_sweep_failures_stay_in_their_world,
+    test_missing_candidate_identity_fails_every_world,
     test_pairs_of_different_trees_share_no_column,
     test_rows_fail_by_world,
     test_pool_worlds_as_alone,

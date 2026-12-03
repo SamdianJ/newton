@@ -32,6 +32,24 @@ from .contact_sweep import _ArticulationSweep, _length_upper, _product_upper, _s
 def _lower(x: wp.float64) -> wp.float64: ...
 
 
+@wp.func
+def _flag(status: wp.array[int], element_world: wp.array[int], element: int):
+    """Mark an invalid envelope in the world of an element.
+
+    One world keeps no table and one entry. With several worlds an element of
+    no world (a target every world may meet) marks them all.
+    """
+    if element_world.shape[0] == 0:
+        wp.atomic_or(status, 0, 1)
+    else:
+        world = element_world[element]
+        if world < 0:
+            for w in range(status.shape[0]):
+                wp.atomic_or(status, w, 1)
+        else:
+            wp.atomic_or(status, world, 1)
+
+
 @wp.kernel(enable_backward=False)
 def _material_reach(
     samples: wp.array[int],
@@ -52,6 +70,7 @@ def _material_reach(
     old = wp.normalize(x0[b] - x0[a])
     tangent = wp.normalize(x1[b] - x1[a])
     if type(old[0])(1.0) + wp.dot(old, tangent) <= type(old[0])(1e-10):
+        # Cable material faces exist in one world only (several worlds refuse them): entry 0 is that world.
         wp.atomic_or(status, 0, 1)
         return
     d = _transport(old, tangent, directors[angle])
@@ -91,51 +110,52 @@ def _patch_bounds(
     lower: wp.array[wp.vec3d],
     upper: wp.array[wp.vec3d],
     status: wp.array[int],
+    element_world: wp.array[int],
 ):
     i = wp.tid()
     shape = shapes[i]
     if shape < -1 or shape >= bodies.shape[0]:
-        wp.atomic_or(status, 0, 1)
+        _flag(status, element_world, i)
         return
     lo, hi = wp.vec3d(wp.inf), wp.vec3d(-wp.inf)
     magnitude, motion = wp.float64(0.0), wp.float64(0.0)
     if shape < 0:
         if faces[i] < 0 or faces[i] >= triangles.shape[0]:
-            wp.atomic_or(status, 0, 1)
+            _flag(status, element_world, i)
             return
         for node in range(3):
             particle = triangles[faces[i], node]
             if particle < 0 or particle >= x0.shape[0]:
-                wp.atomic_or(status, 0, 1)
+                _flag(status, element_world, i)
                 return
             a, b = wp.vec3d(x0[particle]), wp.vec3d(x1[particle])
             if not wp.isfinite(a) or not wp.isfinite(b):
-                wp.atomic_or(status, 0, 1)
+                _flag(status, element_world, i)
                 return
             lo, hi = wp.min(lo, wp.min(a, b)), wp.max(hi, wp.max(a, b))
             magnitude = wp.max(magnitude, wp.max(wp.length(a), wp.length(b)))
     else:
         body = bodies[shape]
         if body < -1 or body >= kinds.shape[0]:
-            wp.atomic_or(status, 0, 1)
+            _flag(status, element_world, i)
             return
         local = int(-1)
         kind = int(-1)
         if body >= 0:
             if body >= kinds.shape[0]:
-                wp.atomic_or(status, 0, 1)
+                _flag(status, element_world, i)
                 return
             kind, local = kinds[body] + 0, indices[body] + 0
             limit = poses0.shape[0]
             if kind == 1:
                 limit = com0.shape[0]
             if local < 0 or local >= limit or (kind != 0 and kind != 1):
-                wp.atomic_or(status, 0, 1)
+                _flag(status, element_world, i)
                 return
         if kind == 1:
             a, b = wp.vec3d(com0[local]), wp.vec3d(com1[local])
             if not wp.isfinite(a) or not wp.isfinite(b):
-                wp.atomic_or(status, 0, 1)
+                _flag(status, element_world, i)
                 return
             lo, hi = wp.min(a, b) - wp.vec3d(radii[i]), wp.max(a, b) + wp.vec3d(radii[i])
             magnitude = wp.max(wp.length(a), wp.length(b)) + radii[i]
@@ -166,29 +186,39 @@ def _patch_bounds(
         lo[axis] = _lower(lo[axis] - padding)
         hi[axis] = -_lower(-hi[axis] - padding)
     if not wp.isfinite(lo) or not wp.isfinite(hi):
-        wp.atomic_or(status, 0, 1)
+        _flag(status, element_world, i)
         lo, hi = wp.vec3d(), wp.vec3d()
     lower[i] = lo
     upper[i] = hi
 
 
 @wp.kernel(enable_backward=False)
+def _join_status(query_status: wp.array[int], sweep_status: wp.array[int], status: wp.array[int]):
+    """Each world's envelopes are invalid when its query bounds or its links' sweep bounds are."""
+    world = wp.tid()
+    if query_status[world] != 0 or sweep_status[world] != 0:
+        wp.atomic_or(status, world, 1)
+
+
+@wp.kernel(enable_backward=False)
 def _map_query_keys(
     keys: wp.array[wp.uint64],
     count: wp.array[int],
-    query_status: wp.array[int],
-    sweep_status: wp.array[int],
     dictionary: wp.array[wp.uint64],
     original: wp.array[wp.uint64],
     identities: wp.array[wp.uint64],
     indices: wp.array[int],
     status: wp.array[int],
+    missing: wp.array[int],
 ):
+    """Map each candidate key to its sampling identity.
+
+    A key that is no sampling identity belongs to no world that could be
+    named: it sets ``missing`` and the status of every world, and the
+    selection is emptied.
+    """
     i = wp.tid()
-    if query_status[0] != 0 or sweep_status[0] != 0:
-        wp.atomic_or(status, 0, 1)
-        return
-    if i < count[0] and status[0] == 0:
+    if i < count[0]:
         lo, hi = int(0), dictionary.shape[0]
         key = keys[i]
         while lo < hi:
@@ -198,16 +228,21 @@ def _map_query_keys(
             else:
                 hi = mid
         if lo == dictionary.shape[0] or dictionary[lo] != key:
-            wp.atomic_or(status, 0, 1)
+            # The check fails every world for it; the selection is emptied, so no world is served a key.
+            wp.atomic_or(missing, 0, 1)
+            identities[i] = wp.uint64(dictionary.shape[0])
         else:
             identities[i] = original[lo]
-            indices[i] = i
+        indices[i] = i
 
 
 @wp.kernel(enable_backward=False)
-def _selection_count(source: wp.array[int], status: wp.array[int], count: wp.array[int]):
+def _selection_count(
+    source: wp.array[int], status: wp.array[int], missing: wp.array[int], single: int, count: wp.array[int]
+):
+    """Take the query's count; clear it when a key was no identity or, with one world, its envelopes are invalid."""
     count[0] = source[0]
-    if status[0] != 0:
+    if missing[0] != 0 or (single != 0 and status[0] != 0):
         count[0] = 0
 
 
@@ -217,16 +252,29 @@ def _selection_packet(
     count: wp.array[int],
     status: wp.array[int],
     query_status: wp.array[int],
+    missing: wp.array[int],
     dropped: wp.array[wp.int64],
     legacy: int,
     material: int,
     packet: wp.array[wp.int64],
 ):
+    """Pack the selection's flags and mode counts for one read.
+
+    ``packet[0]`` is nonzero when any world's envelopes are invalid or the
+    selection itself is (a key that is no identity, a count out of range);
+    ``packet[5 + world]`` holds each world's own flag, and the selection's
+    failure is every world's.
+    """
     n = count[0]
-    flag = status[0] | query_status[0]
+    whole = missing[0] + 0
     if n < 0 or n > ids.shape[0]:
-        flag = flag | 1
+        whole = whole | 1
         n = 0
+    flag = whole + 0
+    for world in range(status.shape[0]):
+        mine = status[world] | query_status[world] | whole
+        packet[5 + world] = wp.int64(mine)
+        flag = flag | mine
     lo, hi = int(0), n + 0
     while lo < hi:
         mid = lo + (hi - lo) // 2
@@ -269,6 +317,7 @@ def _mark_cloth_target(
 ):
     i = wp.tid()
     prefix[i] = 0
+    # Cloth groups exist in one world only (several worlds refuse them): entry 0 is that world.
     if i > 0 and status[0] == 0:
         face = 6 * (i - 1)
         overlap = True
@@ -287,6 +336,10 @@ def _write_cloth_target(prefix: wp.array[int], keys: wp.array[wp.uint64], count:
     elif prefix[i] > prefix[i - 1]:
         for slot in range(6):
             keys[prefix[i - 1] + slot] = wp.uint64(6 * (i - 1) + slot)
+
+
+#: What a refresh reports for envelopes or identities that cannot be used, of the batch or of one world.
+INVALID_ENVELOPE = "Invalid spatial contact envelope or identity"
 
 
 class _ContactSpatial:
@@ -368,8 +421,14 @@ class _ContactSpatial:
             raise ValueError("Spatial contact requires exactly the native floating-root start poses")
         # Floating-root start poses; their sweep runs from here to the current roots.
         self.root_com0, self.root_rotation0 = (wp.clone(a) for a in (roots0 or k._empty_roots))
-        self.status, self.count = (wp.zeros(1, dtype=int, device=self.device) for _ in range(2))
-        self.packet = wp.zeros(5, dtype=wp.int64, device=self.device)
+        self.world_count = c.world_count
+        #: Invalid envelopes, one entry per world; ``_missing`` is set when a candidate key is no sampling
+        #: identity, which no world can be named for.
+        self.status = wp.zeros(self.world_count, dtype=int, device=self.device)
+        self._missing, self.count = (wp.zeros(1, dtype=int, device=self.device) for _ in range(2))
+        self.packet = wp.zeros(5 + self.world_count, dtype=wp.int64, device=self.device)
+        #: Whether each world's envelopes or identities were invalid at the last check.
+        self.world_invalid = (False,) * self.world_count
         self.mode_counts = None
         kinds, indices, body_com = (getattr(batch.support, n).numpy() for n in ("kinds", "indices", "com"))
         transforms, bodies, types, scales = (getattr(c, n).numpy() for n in ("transforms", "bodies", "types", "scales"))
@@ -498,22 +557,27 @@ class _ContactSpatial:
         gaps = batch.all_samples.gaps.numpy().astype(float)
         reach = [float(gaps[targets == target].max()) + c.parameters[3] for target in unique_targets]
         geometry("target", unique_targets, np.zeros(len(unique_targets), np.int32), target_lo, target_hi, reach)
-        self.sweep = _ArticulationSweep(k, arm_radii)
-        self._bounds(q0, x0, self.com0, self._roots(None))
-        if self.status.numpy()[0] or self.sweep.status.numpy()[0]:
-            raise ValueError("Invalid initial contact envelopes")
-        query_faces = unique_faces
-        if material:
-            query_faces = [(i, 0) for i in range(len(unique_faces))]
-            allowed = sorted({(self.face_index[s, f], int(t)) for s, t, f in zip(sources, targets, faces, strict=True)})
-        face_world = None
+        face_world = target_world = None
         if c.world_count > 1:
-            # World of every face: of its tet's particles, or of its source shape.
+            # World of every face: of its tet's particles, or of its source shape. World of every target: of
+            # its shape, -1 for a shape of no world (the ground), which every world may meet.
             shape_world = m.shape_world.numpy()
             face_world = [
                 key - 2 * virtual if key >= 2 * virtual else int(shape_world[key - virtual if key >= virtual else key])
                 for key, _ in unique_faces
             ]
+            target_world = [int(shape_world[target]) for target in unique_targets]
+        # One world keeps no tables: every envelope is that world's.
+        self._face_world = wp.array(face_world or [], dtype=int, device=self.device)
+        self._target_world = wp.array(target_world or [], dtype=int, device=self.device)
+        self.sweep = _ArticulationSweep(k, arm_radii, world_count=self.world_count)
+        self._bounds(q0, x0, self.com0, self._roots(None))
+        if self.status.numpy().any() or self.sweep.status.numpy().any():
+            raise ValueError("Invalid initial contact envelopes")
+        query_faces = unique_faces
+        if material:
+            query_faces = [(i, 0) for i in range(len(unique_faces))]
+            allowed = sorted({(self.face_index[s, f], int(t)) for s, t, f in zip(sources, targets, faces, strict=True)})
         self.query = _ContactQuery(
             query_faces,
             unique_targets,
@@ -525,6 +589,7 @@ class _ContactSpatial:
             _samples_per_patch=slots_per_patch,
             world_count=c.world_count,
             face_world=face_world,
+            target_world=target_world,
         )
         # Only complete cloth groups with one fixed sphere/mesh share all six boxes
         # and permissions. Keep capacity clipping on the original admission path.
@@ -605,6 +670,7 @@ class _ContactSpatial:
             wp.copy(target, source)
         self.count.zero_()
         self.status.zero_()
+        self._missing.zero_()
         self.mode_counts = None
 
     def _bounds(self, q, x, com, roots):
@@ -656,6 +722,7 @@ class _ContactSpatial:
                     getattr(self, prefix + "_lo"),
                     getattr(self, prefix + "_hi"),
                     self.status,
+                    self._face_world if prefix == "face" else self._target_world,
                 ],
                 device=self.device,
             )
@@ -716,23 +783,31 @@ class _ContactSpatial:
             self.query.update(self.face_lo, self.face_hi, self.target_lo, self.target_hi, sort=False)
 
     def _order(self, span):
+        self._missing.zero_()
+        wp.launch(
+            _join_status, self.world_count, [self.query.status, self.sweep.status, self.status], device=self.device
+        )
         wp.launch(
             _map_query_keys,
             max(1, span),
             [
                 self.query.keys,
                 self.query.count,
-                self.query.status,
-                self.sweep.status,
                 self.dictionary,
                 self.original,
                 self._ids,
                 self._indices,
                 self.status,
+                self._missing,
             ],
             device=self.device,
         )
-        wp.launch(_selection_count, 1, [self.query.count, self.status, self.count], device=self.device)
+        wp.launch(
+            _selection_count,
+            1,
+            [self.query.count, self.status, self._missing, int(self.world_count == 1), self.count],
+            device=self.device,
+        )
         ids, scratch, indices, scratch_indices = self._ids, self._scratch_ids, self._indices, self._scratch_indices
         run, workers = 1, min(span, _CONTACT_WORKERS)
         while run < span:
@@ -747,8 +822,14 @@ class _ContactSpatial:
         if span and ids is not self.identities:
             wp.copy(self.identities, ids, count=span)
 
-    def check(self, *, warn=True):
-        """Freeze host batch counts once with the existing Newton status readback."""
+    def check(self, *, warn=True, by_world=False):
+        """Freeze host batch counts once with the existing Newton status readback.
+
+        Invalid envelopes or identities raise. With ``by_world`` they raise
+        only when no world is valid; otherwise :attr:`world_invalid` names the
+        worlds that are, whose candidates the query did not produce, and the
+        selection holds those of the other worlds.
+        """
         wp.launch(
             _selection_packet,
             1,
@@ -757,6 +838,7 @@ class _ContactSpatial:
                 self.count,
                 self.status,
                 self.query.status,
+                self._missing,
                 self.query.dropped,
                 self.batch.contact.legacy_count,
                 self.batch.contact.legacy_count + self.batch.contact.actor_samples.material_start
@@ -766,12 +848,17 @@ class _ContactSpatial:
             ],
             device=self.device,
         )
-        flags, left, right, dropped, middle = map(int, self.packet.numpy())
-        self.mode_counts = (left, right) if flags == 0 else (0, 0)
+        values = self.packet.numpy()
+        flags, left, right, dropped, middle = map(int, values[:5])
+        self.world_invalid = tuple(bool(value) for value in values[5:])
+        # Some world is valid and the caller takes the others' failure world by world.
+        partial = by_world and not all(self.world_invalid)
+        valid = flags == 0 or partial
+        self.mode_counts = (left, right) if valid else (0, 0)
         if self.batch.material_surface is not None:
-            self.mode_counts = (left, middle - left, left + right - middle) if flags == 0 else (0, 0, 0)
-        if flags:
-            raise ValueError("Invalid spatial contact envelope or identity")
+            self.mode_counts = (left, middle - left, left + right - middle) if valid else (0, 0, 0)
+        if not valid:
+            raise ValueError(INVALID_ENVELOPE)
         if dropped and warn:
             warnings.warn(f"Contact query capacity dropped {dropped} candidates", RuntimeWarning, stacklevel=2)
         return dropped

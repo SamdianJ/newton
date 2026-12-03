@@ -1117,6 +1117,66 @@ def test_contact_failures_after_published_steps(test, device):
                         )
 
 
+def _far(place, count, at, distance):
+    """Return the disturbance that moves one world's soft block far away at one step.
+
+    The bound positions follow, as they would after an explicit reset: the
+    coordinates are finite and the state is one the step's checks accept.
+    """
+
+    def disturb(step, state):
+        if step != at:
+            return
+        points = state.particle_q.numpy().copy()
+        size = len(points) // count
+        rows = slice(place * size, (place + 1) * size)
+        points[rows, 0] += distance
+        state.particle_q.assign(points)
+        history = state._monolithic_coupled
+        bound = history.bound_x.numpy().copy()
+        bound[rows] = points[rows]
+        history.bound_x.assign(bound)
+
+    return disturb
+
+
+def test_invalid_contact_envelope_fails_its_world(test, device):
+    """A world whose contact envelopes cannot be formed fails alone at the candidate refresh.
+
+    The soft block of one world is set beyond the range of the single
+    precision the candidate query keeps its boxes in. Its coordinates are
+    finite, so the step's checks accept the state; its envelopes are not, and
+    the refresh fails that world. The others refresh their candidates and
+    step as they do alone.
+    """
+    kind, worlds, steps, at, distance = "basic", (0, 1, 2), 4, 2, 1e39
+    count = len(worlds)
+    message = "Invalid spatial contact envelope or identity"
+    # The boxes of the query are single precision whatever the solver's: the distance needs FP64 coordinates.
+    precision = "fp64"
+    alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+    for place in range(count):
+        lost = run(device, kind, [worlds[place]], precision, steps, disturb=_far(0, 1, at, distance))[2]
+        _, _, records = run(device, kind, list(worlds), precision, steps, disturb=_far(place, count, at, distance))
+        with test.subTest(place=place):
+            # The fixture: alone, the world fails at the refresh from that step on, having published before.
+            for step, record in enumerate(lost):
+                stats = record["stats"]
+                expected = ("success", None) if step < at else ("nonfinite", message)
+                test.assertEqual((stats.status.value, stats.failure_reason), expected, step)
+            for step in range(at, steps):
+                test.assertEqual(
+                    records[step]["worlds"][place],
+                    {"status": "nonfinite", "failure": message, "phase": "refresh", "published": False},
+                    step,
+                )
+                for name, values in records[step]["after"].items():
+                    test.assertTrue(values[place] == records[step]["before"][name][place], (step, name))
+            for other, world in enumerate(worlds):
+                expected = lost if other == place else alone[world]
+                assert_as_alone(test, records, expected, other, f"envelope of {place}: world {other}")
+
+
 def _pair_wrenches(pairs):
     """Kind and wrench of every contact pair, in the order reported (shape indices differ between Models)."""
     return [(pair["kind"], pair.get("tet"), pair["world_wrench"]) for pair in pairs]
@@ -1584,6 +1644,7 @@ for function in (
     test_contact_overflow_fails_its_world,
     test_dropped_candidates_fail_their_world,
     test_contact_failures_after_published_steps,
+    test_invalid_contact_envelope_fails_its_world,
     test_contact_pairs_by_world,
     test_solves_leave_concluded_worlds_out,
     test_linear_failures_by_world,

@@ -127,6 +127,46 @@ def test_query_bounds_and_storage(test, device):
         query.update(query.face_lo, *bounds[1:])
 
 
+def test_query_bounds_by_world(test, device):
+    """Invalid bounds are flagged in the world of the element; a target of no world fails every world.
+
+    The single-precision copy of the boxes is what the query keeps: a bound
+    that does not fit it is invalid. A face or a target belongs to a world; a
+    target of no world, such as the ground of a scene, may be met by every
+    world and invalidates them all.
+    """
+    query = _ContactQuery(
+        [[0, 0], [1, 0]],
+        [1, 2],
+        [[0, 1], [0, 2], [1, 1], [1, 2]],
+        capacity=4,
+        device=device,
+        world_count=2,
+        face_world=[0, 1],
+        target_world=[0, -1],
+    )
+
+    def bounds(target):
+        """Valid boxes, with the target at ``target`` out of the single-precision range."""
+        face_lo = wp.zeros(2, dtype=wp.vec3, device=device)
+        face_hi = wp.ones(2, dtype=wp.vec3, device=device)
+        target_lo = wp.zeros(2, dtype=wp.vec3, device=device)
+        target_hi = wp.ones(2, dtype=wp.vec3, device=device)
+        if target is not None:
+            values = target_lo.numpy().copy()
+            values[target] = [np.inf, 0.0, 0.0]
+            target_lo.assign(values)
+        query._prepare_bounds(face_lo, face_hi, target_lo, target_hi)
+        return query.status.numpy().tolist()
+
+    # Two worlds, each with valid boxes.
+    test.assertEqual(bounds(None), [0, 0])
+    # A target of world 0 fails world 0 alone (the query sorts its targets; here 1 comes first).
+    test.assertEqual(bounds(0), [1, 0])
+    # A target of no world fails every world.
+    test.assertEqual(bounds(1), [1, 1])
+
+
 def test_query_graph(test, device):
     """Refit and query changing boxes in one graph, including hard failure and recovery."""
     if not device.is_cuda:
@@ -251,6 +291,7 @@ for _test in (
     test_allowed_candidates,
     test_query_capacity,
     test_query_bounds_and_storage,
+    test_query_bounds_by_world,
     test_query_graph,
     test_query_rounding,
     test_query_full_capacity,

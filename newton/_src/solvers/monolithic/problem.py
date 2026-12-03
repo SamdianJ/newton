@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 from . import iteration_device, state_checks
+from .contact_spatial import INVALID_ENVELOPE
 from .convergence import Unit
 from .linear_types import MonolithicPcgConfig
 from .producers import validate_row_partition
@@ -908,14 +909,28 @@ class _MonolithicProblem:
 
     def refresh(self):
         """Refresh contact candidates; ``False`` when the refresh failed."""
-        if self.solver._contact_spatial:
-            try:
-                self.solver._refresh_candidates()
-            except _StepFailure as error:
-                # Candidate queries are not laid out by world: their failure concludes the step.
-                self._fail(error.status, str(error), "refresh")
-                return False
-        return True
+        return self.refresh_worlds() is not None
+
+    def refresh_worlds(self):
+        """Refresh contact candidates and report world by world.
+
+        Returns ``None`` when the refresh failed as a whole (the failure is
+        recorded for the step, as :meth:`refresh` leaves it): for one world,
+        or when no world of several is left with valid envelopes. Otherwise
+        each world's failure, ``None`` or ``(status, message)``: a world
+        whose contact envelopes or identities are invalid has no candidates,
+        and its failure concludes it alone.
+        """
+        solver, count = self.solver, self.worlds.count
+        if not solver._contact_spatial:
+            return [None] * count
+        try:
+            solver._refresh_candidates()
+        except _StepFailure as error:
+            self._fail(error.status, str(error), "refresh")
+            return None
+        invalid = solver._contact.invalid_worlds if self._several else (False,) * count
+        return [(solver.Status.NONFINITE, INVALID_ENVELOPE) if flag else None for flag in invalid]
 
     def conservative_energy(self):
         return self.solver._conservative_energy()

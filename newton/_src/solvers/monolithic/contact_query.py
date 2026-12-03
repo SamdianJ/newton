@@ -28,6 +28,24 @@ from .contact_pool import _CONTACT_WORKERS, _merge_contact_keys
 def _lower_float(x: wp.float64) -> float: ...
 
 
+@wp.func
+def _flag_world(status: wp.array[int], element_world: wp.array[int], element: int):
+    """Mark invalid bounds in the world of an element.
+
+    One world keeps no table and one entry. With several worlds an element of
+    no world (a target every world may meet, such as the ground) marks them all.
+    """
+    if element_world.shape[0] == 0:
+        wp.atomic_or(status, 0, 1)
+    else:
+        world = element_world[element]
+        if world < 0:
+            for w in range(status.shape[0]):
+                wp.atomic_or(status, w, 1)
+        else:
+            wp.atomic_or(status, world, 1)
+
+
 @wp.kernel(enable_backward=False)
 def _copy_bounds(
     lower: wp.array[Any],
@@ -35,6 +53,7 @@ def _copy_bounds(
     out_lower: wp.array[wp.vec3],
     out_upper: wp.array[wp.vec3],
     status: wp.array[int],
+    element_world: wp.array[int],
 ):
     i = wp.tid()
     lo, hi = wp.vec3(), wp.vec3()
@@ -45,7 +64,7 @@ def _copy_bounds(
         hi[axis] = -_lower_float(-b)
         valid = valid and wp.isfinite(a) and wp.isfinite(b) and a <= b
     if not valid or not wp.isfinite(lo) or not wp.isfinite(hi):
-        wp.atomic_or(status, 0, 1)
+        _flag_world(status, element_world, i)
         lo, hi = wp.vec3(), wp.vec3()
     out_lower[i] = lo
     out_upper[i] = hi
@@ -184,9 +203,9 @@ def _query_faces(
     share: int,
 ):
     face = wp.tid()
-    if status[0] != 0:
-        return
     world = _face_world(face_world, face)
+    if status[world] != 0:
+        return
     query = wp.bvh_query_aabb(bvh, lower[face], upper[face])
     item = int(0)
     while wp.bvh_query_next(query, item):
@@ -214,8 +233,8 @@ def _query_planes(
     face, plane = wp.tid()
     target = planes[plane]
     # Keep allowed plane patches, parallel across faces instead of one long loop.
-    if status[0] == 0 and _allowed(face_sources[face], target, offsets, sources):
-        world = _face_world(face_world, face)
+    world = _face_world(face_world, face)
+    if status[world] == 0 and _allowed(face_sources[face], target, offsets, sources):
         _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped, world, share)
 
 
@@ -246,9 +265,11 @@ def _query_faces_reserved(
     keys: wp.array[wp.uint64],
     prefix: wp.array[int],
     status: wp.array[int],
+    face_world: wp.array[int],
 ):
     face = wp.tid()
-    if status[0] != 0:
+    if status[_face_world(face_world, face)] != 0:
+        # The faces of a world whose bounds are invalid stage nothing: their count stays zero.
         return
     slot = starts[face] + 0
     if bvh != wp.uint64(0):
@@ -273,11 +294,9 @@ def _compact_candidates(
     keys: wp.array[wp.uint64],
     indices: wp.array[int],
     count: wp.array[int],
-    status: wp.array[int],
 ):
     face = wp.tid()
-    if status[0] != 0:
-        return
+    # A world whose bounds are invalid staged nothing; the prefix holds the candidates of the others.
     if face == starts.shape[0] - 1:
         count[0] = prefix[face]
     else:
@@ -315,6 +334,7 @@ class _ContactQuery:
         _samples_per_patch=3,
         world_count=1,
         face_world=None,
+        target_world=None,
     ):
         def integers(values, columns):
             a = np.asarray(values)
@@ -352,7 +372,10 @@ class _ContactQuery:
         if self.world_count == 1:
             if face_world is not None:
                 raise ValueError("A contact query of one world takes no face worlds")
+            if target_world is not None:
+                raise ValueError("A contact query of one world takes no target worlds")
             worlds = np.zeros(len(self.faces), dtype=np.int32)
+            target_worlds = np.zeros(0, dtype=np.int32)
         else:
             worlds = np.asarray(() if face_world is None else face_world, dtype=np.int32)
             if worlds.shape != (len(self.faces),) or np.any(worlds < 0) or np.any(worlds >= self.world_count):
@@ -362,6 +385,23 @@ class _ContactQuery:
             worlds = worlds[order]
             if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity % self.world_count:
                 raise ValueError(f"{self.world_count} worlds cannot share a query capacity of {capacity} equally")
+            # World of every target, in the order given; -1 for a target of no world, which every world may meet.
+            target_worlds = np.asarray(() if target_world is None else target_world, dtype=np.int32)
+            given = np.asarray(targets).reshape(-1)
+            if (
+                target_worlds.shape != given.shape
+                or np.any(target_worlds < -1)
+                or np.any(target_worlds >= self.world_count)
+            ):
+                raise ValueError(
+                    f"A contact query of {self.world_count} worlds needs the world of each of {given.size} targets "
+                    "(-1 for a target of no world)"
+                )
+            # ``self.targets`` is sorted and unique; the worlds follow it.
+            by_target = dict(zip(given.tolist(), target_worlds.tolist(), strict=True))
+            if len(by_target) != len(self.targets):
+                raise ValueError("A contact query of several worlds takes each target once")
+            target_worlds = np.array([by_target[int(target)] for target in self.targets], dtype=np.int32)
         if (
             not isinstance(capacity, int)
             or isinstance(capacity, bool)
@@ -396,7 +436,9 @@ class _ContactQuery:
         self._scratch_indices = wp.empty_like(self._indices)
         self.count = wp.zeros(1, dtype=int, device=self.device)
         self.dropped = wp.zeros(1, dtype=wp.int64, device=self.device)
-        self.status = wp.zeros(1, dtype=int, device=self.device)
+        #: Invalid bounds, one entry per world: nonzero when a face of the world, a target of the world or
+        #: a target of no world has bounds that are not finite, ordered or representable in single precision.
+        self.status = wp.zeros(self.world_count, dtype=int, device=self.device)
         # Candidates found and dropped by each world while the shares limit them. One world: the totals
         # themselves. Several worlds whose every potential candidate has its reserved place: left at zero, as
         # nothing can drop there and the total is counted at once.
@@ -405,6 +447,7 @@ class _ContactQuery:
         self.world_counts = wp.zeros(self.world_count, dtype=int, device=self.device) if several else self.count
         self.world_dropped = wp.zeros(self.world_count, dtype=wp.int64, device=self.device) if several else self.dropped
         self._face_world = wp.array(worlds if several else [], dtype=int, device=self.device)
+        self._target_world = wp.array(target_worlds if several else [], dtype=int, device=self.device)
         # Static permissions bound every patch's output, including planes. Only
         # complete capacity can change reservation order without changing clipping.
         source_ids, target_counts = np.unique(self.allowed[:, 0], return_counts=True)
@@ -427,14 +470,16 @@ class _ContactQuery:
         )
         self._candidate_prefix = wp.zeros(len(starts) if self._full_capacity else 0, dtype=int, device=self.device)
         if initial_bounds is not None:
-            for lo, hi, out_lo, out_hi in (
-                (*initial_bounds[:2], self.face_lo, self.face_hi),
-                (*initial_bounds[2:], self.target_lo, self.target_hi),
+            for lo, hi, out_lo, out_hi, element_world in (
+                (*initial_bounds[:2], self.face_lo, self.face_hi, self._face_world),
+                (*initial_bounds[2:], self.target_lo, self.target_hi, self._target_world),
             ):
                 if len(lo) != len(out_lo) or len(hi) != len(out_hi):
                     raise ValueError("Invalid initial contact query bounds")
-                wp.launch(_copy_bounds, len(lo), [lo, hi, out_lo, out_hi, self.status], device=self.device)
-            if self.status.numpy()[0]:
+                wp.launch(
+                    _copy_bounds, len(lo), [lo, hi, out_lo, out_hi, self.status, element_world], device=self.device
+                )
+            if self.status.numpy().any():
                 raise ValueError("Invalid initial contact query bounds")
         # Query faces in parallel against a fixed finite-target BVH. Plane
         # patches use their separate path; original global target ordinals stay stable.
@@ -498,13 +543,13 @@ class _ContactQuery:
         wp.launch(
             _copy_bounds,
             len(self.faces),
-            [face_lo, face_hi, self.face_lo, self.face_hi, self.status],
+            [face_lo, face_hi, self.face_lo, self.face_hi, self.status, self._face_world],
             device=self.device,
         )
         wp.launch(
             _copy_bounds,
             len(self.targets),
-            [target_lo, target_hi, self.target_lo, self.target_hi, self.status],
+            [target_lo, target_hi, self.target_lo, self.target_hi, self.status, self._target_world],
             device=self.device,
         )
 
@@ -537,6 +582,7 @@ class _ContactQuery:
                     self._candidate_keys,
                     self._candidate_prefix,
                     self.status,
+                    self._face_world,
                 ],
                 device=self.device,
             )
@@ -551,7 +597,6 @@ class _ContactQuery:
                     output_keys,
                     self._indices,
                     self.count,
-                    self.status,
                 ],
                 device=self.device,
             )
@@ -641,7 +686,7 @@ class _ContactQuery:
 
     def check(self, *, warn=True):
         """Report hard errors separately from the permitted capacity warning."""
-        if self.status.numpy()[0] != 0:
+        if self.status.numpy().any():
             raise ValueError("Invalid contact query bounds")
         dropped = int(self.dropped.numpy()[0])
         if dropped and warn:

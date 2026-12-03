@@ -68,9 +68,15 @@ def _validate_selection(
 ):
     i = wp.tid()
     n = count[0]
-    if status[0] != 0 or n < 0 or n > ids.shape[0]:
+    if n < 0 or n > ids.shape[0]:
         _flag_worlds(records.flags, 2)
         return
+    if i == 0:
+        # The selection's status holds one entry per world: a world whose envelopes are invalid is flagged
+        # alone; a selection that is invalid as a whole set every entry.
+        for world in range(wp.min(status.shape[0], records.flags.shape[0])):
+            if status[world] != 0:
+                wp.atomic_or(records.flags, world, 2)
     while i < n:
         if ids[i] >= wp.uint64(limit) or (i > 0 and ids[i] <= ids[i - 1]):
             _flag_worlds(records.flags, 2)

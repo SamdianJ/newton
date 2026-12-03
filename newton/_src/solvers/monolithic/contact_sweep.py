@@ -64,6 +64,7 @@ def _ancestor_displacement(
     unit_roundoff: wp.float64,
     tiny: wp.float64,
     status: wp.array[int],
+    link_world: wp.array[int],
 ):
     body = wp.tid()
     cursor = body
@@ -177,7 +178,11 @@ def _ancestor_displacement(
         or not wp.isfinite(angle)
         or nu >= wp.float64(0.125)
     ):
-        wp.atomic_or(status, 0, 1)
+        # In the world of the link; one world keeps no table.
+        if link_world.shape[0] == 0:
+            wp.atomic_or(status, 0, 1)
+        else:
+            wp.atomic_or(status, link_world[body], 1)
         distance = wp.float64(0.0)
         error = wp.float64(0.0)
     displacement[body] = distance
@@ -186,11 +191,19 @@ def _ancestor_displacement(
 
 @wp.kernel(enable_backward=False)
 def _invalidate_displacement(
-    displacement: wp.array[wp.float64], numerical: wp.array[wp.float64], status: wp.array[int]
+    displacement: wp.array[wp.float64],
+    numerical: wp.array[wp.float64],
+    status: wp.array[int],
+    link_world: wp.array[int],
 ):
-    if status[0] != 0:
-        displacement[wp.tid()] = wp.float64(0.0)
-        numerical[wp.tid()] = wp.float64(0.0)
+    """Zero the bounds of every link of a world in which one link's bound is invalid."""
+    body = wp.tid()
+    world = int(0)
+    if link_world.shape[0] != 0:
+        world = link_world[body]
+    if status[world] != 0:
+        displacement[body] = wp.float64(0.0)
+        numerical[body] = wp.float64(0.0)
 
 
 def _length_upper(vectors):
@@ -215,7 +228,7 @@ class _ArticulationSweep:
     an arbitrary trial outside the defined linear joint path.
     """
 
-    def __init__(self, kinematics, radii):
+    def __init__(self, kinematics, radii, *, world_count=1):
         kinematics.validate_identity()
         if wp.get_module_options(_forward.module).get("fast_math", False):
             raise ValueError("Native articulation sweep requires fast_math disabled")
@@ -250,7 +263,18 @@ class _ArticulationSweep:
         self.radii = wp.array(value.astype(np.float64), dtype=wp.float64, device=self.device)
         self.displacement = wp.zeros(kinematics.bodies, dtype=wp.float64, device=self.device)
         self.numerical = wp.zeros_like(self.displacement)
-        self.status = wp.zeros(1, dtype=int, device=self.device)
+        # Several worlds: an invalid bound is flagged in the world of its link, which is the world of its
+        # tree's bodies whether or not a partition is bound to the kinematics.
+        if isinstance(world_count, bool) or not isinstance(world_count, (int, np.integer)) or world_count < 1:
+            raise ValueError(f"Invalid articulation sweep world count: {world_count!r}")
+        self.world_count = int(world_count)
+        several = self.world_count > 1
+        links = kinematics.element_worlds(self.world_count)["link"] if several else np.zeros(0, dtype=np.int32)
+        if several and len(links) and (links.min() < 0 or links.max() >= self.world_count):
+            raise ValueError(f"A link of the trees lies outside the {self.world_count} worlds of the sweep")
+        #: Invalid displacement bounds, one entry per world.
+        self.status = wp.zeros(self.world_count, dtype=int, device=self.device)
+        self.link_world = wp.array(links, dtype=int, device=self.device)
         self._owned = {
             name: getattr(self, name)
             for name in (
@@ -264,6 +288,7 @@ class _ArticulationSweep:
                 "displacement",
                 "numerical",
                 "status",
+                "link_world",
             )
         }
         self._borrowed = {name: getattr(kinematics, name) for name in ("parents", "types", "starts")}
@@ -326,9 +351,13 @@ class _ArticulationSweep:
                 wp.float64(np.finfo(k.numpy_dtype).eps / 2),
                 wp.float64(np.finfo(k.numpy_dtype).tiny),
                 self.status,
+                self.link_world,
             ],
             device=self.device,
         )
         wp.launch(
-            _invalidate_displacement, k.bodies, [self.displacement, self.numerical, self.status], device=self.device
+            _invalidate_displacement,
+            k.bodies,
+            [self.displacement, self.numerical, self.status, self.link_world],
+            device=self.device,
         )
