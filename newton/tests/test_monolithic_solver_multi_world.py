@@ -532,6 +532,129 @@ def test_root_controls_are_reported_by_world(test, device):
         roots.report_controls(flags[0:1], 0)
 
 
+def _driven_roots(limits):
+    """Return the Model edit that gives every tree root a position-velocity drive.
+
+    ``limits`` holds each world's ``(force [N], torque [N m])`` effort limit,
+    in the order of the Model's worlds. The free rigid bodies of the scene
+    take no drive.
+    """
+
+    def edit(model):
+        starts = model.joint_qd_start.numpy()
+        names = ("joint_target_ke", "joint_target_kd", "joint_effort_limit", "joint_target_mode")
+        ke, kd, limit, modes = (getattr(model, name).numpy() for name in names)
+        roots = [joint for joint, label in enumerate(model.joint_label) if label.split("/")[-1] == "free"]
+        for (force, torque), joint in zip(limits, roots, strict=True):
+            d = int(starts[joint])
+            ke[d : d + 6], kd[d : d + 6] = (400, 400, 400, 2, 2, 2), (40, 40, 40, 0.3, 0.3, 0.3)
+            limit[d : d + 6] = (force, force, force, torque, torque, torque)
+            modes[d : d + 6] = int(newton.JointTargetMode.POSITION_VELOCITY)
+        for name, values in zip(names, (ke, kd, limit, modes), strict=True):
+            getattr(model, name).assign(values)
+
+    return edit
+
+
+def _root_targets(box, offsets, *, bad=None):
+    """Return the control edit that targets every root at its initial pose raised by its world's offset [m].
+
+    ``bad`` is ``(step, place, values)``: at that step the root target of the
+    world at ``place`` takes those seven values instead.
+    """
+
+    def spoil(step, control):
+        model = box["solver"].model
+        values = model.joint_q.numpy().astype(np.float32).copy()
+        size = len(values) // len(offsets)
+        for place, offset in enumerate(offsets):
+            values[place * size + 2] += offset
+        if bad is not None and step == bad[0]:
+            values[bad[1] * size : bad[1] * size + 7] = bad[2]
+        control.joint_target_q.assign(values)
+
+    return spoil
+
+
+def _driven(device, worlds, precision, steps, limits, offsets, *, bad=None):
+    """Step worlds whose roots are driven; return the solver and the records of :func:`run`."""
+    box = {}
+
+    def prepare(solver):
+        box["solver"] = solver
+
+    solver, _, records = run(
+        device,
+        "floating",
+        list(worlds),
+        precision,
+        steps,
+        edit=_driven_roots([limits[world] for world in worlds]),
+        prepare=prepare,
+        spoil=_root_targets(box, [offsets[world] for world in worlds], bad=bad),
+        joint_terms=newton.solvers.experimental.monolithic.SolverMonolithic.JointTerms(implicit_pd=True),
+    )
+    return solver, records
+
+
+def test_driven_roots_by_world(test, device):
+    """A driven floating root's invalid target refuses its world alone; its saturation is its world's.
+
+    Every world's root is driven towards its initial pose raised by the
+    world's own offset. One world's force limit is too small for its offset:
+    its drive is clipped, and the record of that world says so wherever it
+    stands in the batch. A target that is not finite, or a target quaternion
+    that is not unit, refuses the world it belongs to at the step's input
+    checks; the others step as alone.
+    """
+    steps, bad_step = 4, 2
+    limits = {0: (1e6, 1e6), 1: (0.05, 1e6), 2: (1e6, 1e6)}
+    offsets = {0: 0.0, 1: 0.01, 2: 0.01}
+    for precision in PRECISIONS:
+        alone = {world: _driven(device, [world], precision, steps, limits, offsets) for world in limits}
+        with test.subTest(precision=precision, check="fixture"):
+            # Alone, world 1 is force limited at every step and the others are not: bit 0 of its root.
+            for world, (_, records) in alone.items():
+                bits = [int(record["entries"]["root_saturation"][0]) for record in records]
+                test.assertEqual(bits, [int(world == 1)] * steps, world)
+                limited = records[-1]["stats"].variational["floating_root_saturation"][0]
+                test.assertEqual((limited["force_limited"], limited["torque_limited"]), (world == 1, False))
+        for worlds in ((0, 1, 2), (2, 0, 1)):
+            _, records = _driven(device, worlds, precision, steps, limits, offsets)
+            with test.subTest(precision=precision, worlds=worlds, check="saturation"):
+                for place, world in enumerate(worlds):
+                    assert_as_alone(test, records, alone[world][1], place, f"{precision} driven {worlds}: {world}")
+                for record in records:
+                    test.assertEqual(
+                        record["entries"]["root_saturation"].tolist(), [int(world == 1) for world in worlds]
+                    )
+        worlds = (0, 1, 2)
+        # A target that is not finite is caught by the articulation's input check, a quaternion that is not
+        # unit by the root's: whichever check it is, the world of a batch reports what the world alone raises.
+        for name, values, check in (
+            ("not finite", (np.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), "Invalid articulation control: joint_target_q"),
+            ("not unit", (0.0, 0.0, 0.0102, 0.0, 0.0, 0.0, 2.0), "target quaternion must be unit"),
+        ):
+            for place in range(len(worlds)):
+                _, records = _driven(device, worlds, precision, steps, limits, offsets, bad=(bad_step, place, values))
+                with test.assertRaises(ValueError) as raised:
+                    _driven(device, [worlds[place]], precision, steps, limits, offsets, bad=(bad_step, 0, values))
+                message = str(raised.exception)
+                with test.subTest(precision=precision, target=name, place=place):
+                    test.assertIn(check, message)
+                    test.assertEqual(
+                        records[bad_step]["worlds"][place],
+                        {"status": "nonfinite", "failure": message, "phase": "input", "published": False},
+                    )
+                    for field, slices in records[bad_step]["after"].items():
+                        test.assertTrue(slices[place] == records[bad_step]["before"][field][place], field)
+                    # The refused world is parked for that step; the others step as alone throughout.
+                    for other, world in enumerate(worlds):
+                        if other != place:
+                            label = f"{precision} {name} target at {place}: {world}"
+                            assert_as_alone(test, records, alone[world][1], other, label)
+
+
 def test_publish_policies_by_world(test, device):
     """Each publish policy decides world by world: a world that stops is published or rolled back alone."""
     kind, worlds, steps = "floating", (0, 1), 6
@@ -1177,6 +1300,113 @@ def test_invalid_contact_envelope_fails_its_world(test, device):
                 assert_as_alone(test, records, expected, other, f"envelope of {place}: world {other}")
 
 
+def _steered(places, count, at, what):
+    """Return ``(directed, spoil)``: the first direction of step ``at`` is changed for the worlds at ``places``.
+
+    ``directed`` replaces ``iteration.solve_direction``. After the solve, the
+    particle rows of those worlds' direction are edited: ``"lower"`` adds a
+    drop of 5 cm, which sets a lifted block on the ground at the full step;
+    ``"invert"`` pushes the first node of the world's first tet through the
+    opposite face; ``"both"`` does both. The trial is formed from the
+    direction as usual, so its positions and its step increments agree.
+    """
+    current, original = {}, iteration.solve_direction
+
+    def directed(solver, *args, **kwargs):
+        qualified = original(solver, *args, **kwargs)
+        if current.get("step") != at or current["done"]:
+            return qualified
+        current["done"] = True
+        model, ids = solver.model, solver._dynamic_ids_host
+        delta = solver._delta.numpy().copy()
+        # The scalar row of each dynamic particle's x: with several worlds a world's particle rows are
+        # followed by the other rows of that world, so the particles of the batch are not one run.
+        start, (block, gap) = int(solver._layout.x_scalar_offset), (int(v) for v in solver._x_step)
+        order = np.arange(len(ids))
+        first = start + 3 * order + gap * (order // block)
+        points = solver._accepted.particle_q.numpy()
+        particle_world = model.particle_world.numpy()
+        tets = model.tet_indices.numpy().reshape(-1, 4)
+        for place in places:
+            world = place if count > 1 else int(particle_world[ids[0]])
+            if what in ("lower", "both"):
+                delta[first[particle_world[ids] == world] + 2] -= 0.05
+            if what in ("invert", "both"):
+                tet = tets[np.flatnonzero(particle_world[tets[:, 0]] == world)[0]]
+                centre = points[tet[1:]].mean(axis=0)
+                row = int(first[np.flatnonzero(ids == tet[0])[0]])
+                delta[row : row + 3] += 2.5 * (centre - points[tet[0]])
+        solver._delta.assign(delta)
+        return qualified
+
+    def spoil(step, control):
+        current["step"], current["done"] = step, False
+
+    return directed, spoil
+
+
+def test_trial_failures_by_world(test, device):
+    """A trial that inverts a tet is rejected at its step length; one that overflows concludes its world.
+
+    In the third step one world's first direction is steered so that its
+    full-step trial inverts a tet, exceeds its share of the contact capacity,
+    or both. An inversion rejects that step length alone: the world halves
+    and goes on. An overflow concludes the world's step, and a trial that does
+    both reports the overflow. The other worlds, whose trials are evaluated in
+    the same launches, step as alone.
+    """
+    kind, worlds, steps, at, small = "basic", (0, 1, 2), 4, 2, {"contact_factor_capacity": 64}
+    count = len(worlds)
+    for precision in PRECISIONS:
+        lifted = {
+            world: run(device, kind, [world], precision, steps, edit=_lift([0], 1), **small)[2] for world in worlds
+        }
+        for what in ("invert", "lower", "both"):
+            for place in range(count):
+                directed, spoil = _steered([0], 1, at, what)
+                with patch.object(iteration, "solve_direction", directed):
+                    steered = run(
+                        device, kind, [worlds[place]], precision, steps, edit=_lift([0], 1), spoil=spoil, **small
+                    )[2]
+                directed, spoil = _steered([place], count, at, what)
+                with patch.object(iteration, "solve_direction", directed):
+                    _, _, records = run(
+                        device,
+                        kind,
+                        list(worlds),
+                        precision,
+                        steps,
+                        edit=_lift(range(count), count),
+                        spoil=spoil,
+                        **small,
+                    )
+                with test.subTest(precision=precision, trial=what, place=place):
+                    # The fixture: what the world alone does with that trial.
+                    stats, entry = steered[at]["stats"], steered[at]["entries"][0]
+                    if what == "invert":
+                        # Rejected at the full step, accepted at a shorter one: the step still publishes.
+                        test.assertFalse(stats.rolled_back)
+                        test.assertGreater(
+                            stats.line_search_iterations, lifted[worlds[place]][at]["stats"].line_search_iterations
+                        )
+                        test.assertEqual(int(entry["contact_dropped"]), 0)
+                    else:
+                        test.assertEqual((stats.status.value, stats.rolled_back), ("contact_overflow", True))
+                        test.assertEqual(stats.failure_reason, "Incomplete contact evaluation")
+                        test.assertGreater(int(entry["contact_dropped"]), 0)
+                        outcome = records[at]["worlds"][place]
+                        test.assertEqual(
+                            (outcome["status"], outcome["failure"], outcome["phase"], outcome["published"]),
+                            ("contact_overflow", "Incomplete contact evaluation", "evaluate", False),
+                        )
+                    # The steered path is not the unsteered one.
+                    test.assertTrue(steered[at]["after"] != lifted[worlds[place]][at]["after"])
+                    for other, world in enumerate(worlds):
+                        expected = steered if other == place else lifted[world]
+                        label = f"{precision} {what} trial at {place}: {other}"
+                        assert_as_alone(test, records, expected, other, label)
+
+
 def _pair_wrenches(pairs):
     """Kind and wrench of every contact pair, in the order reported (shape indices differ between Models)."""
     return [(pair["kind"], pair.get("tet"), pair["world_wrench"]) for pair in pairs]
@@ -1636,6 +1866,7 @@ for function in (
     test_refused_output_state,
     test_repaired_world_goes_on,
     test_root_controls_are_reported_by_world,
+    test_driven_roots_by_world,
     test_publish_policies_by_world,
     test_batch_statistics_summarize_the_worlds,
     test_tet_inversion_fails_its_world,
@@ -1644,6 +1875,7 @@ for function in (
     test_contact_overflow_fails_its_world,
     test_dropped_candidates_fail_their_world,
     test_contact_failures_after_published_steps,
+    test_trial_failures_by_world,
     test_invalid_contact_envelope_fails_its_world,
     test_contact_pairs_by_world,
     test_solves_leave_concluded_worlds_out,
