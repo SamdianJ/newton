@@ -205,6 +205,7 @@ def _law(
     batch_count: wp.array[int],
     response: Any,
     energy_magnitude: wp.array2d[Any],
+    gap_and_force: wp.array2d[Any],
     eps: Any,
 ):
     falloff = scalar_value(falloff_arg)
@@ -227,6 +228,8 @@ def _law(
             k /= type(radius)(3.0)
             gap = current.distance[key] - radius - margins[shape]
     output_key = key + key_offset
+    gap_and_force[output_key, 0] = gap
+    gap_and_force[output_key, 1] = type(gap)(0.0)
     g = current.gradient[key]
     response.orientation[output_key] = type(radius)(1.0)
     response.residual_magnitude[output_key] = type(g)(0.0)
@@ -382,6 +385,8 @@ def _law(
     # (zero for a distance field) and the friction derivatives through the
     # turning normal stay out of the tangent.
     geometric = normal_weight * load_normal
+    if geometric > type(radius)(0.0):
+        gap_and_force[output_key, 1] = geometric * wp.length(g)
     if geometric > type(radius)(0.0) and current.hessian.shape[0] > 0 and wp.length(n) > type(radius)(0.0):
         basis = t
         if wp.length(basis) == type(radius)(0.0):
@@ -486,6 +491,7 @@ class ContactObjective:
         _materials=None,
         _self_pairs=frozenset(),
         _self_box_spacing=None,
+        box_sample_spacing=None,
     ):
         self._materials = _materials
         if dtype not in (wp.float64, wp.float32):
@@ -575,6 +581,7 @@ class ContactObjective:
                 _materials=_materials,
                 _self_pairs=_self_pairs,
                 _self_box_spacing=_self_box_spacing,
+                box_sample_spacing=box_sample_spacing,
             )
         )
         shapes = np.flatnonzero(v["shape_flags"] & int(ShapeFlags.COLLIDE_PARTICLES)).astype(np.int32)

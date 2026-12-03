@@ -280,12 +280,17 @@ def _diagonal_scale(
 ):
     zero = type(raw)(0.0)
     floor = epsilon_d * dynamic
-    if not wp.isfinite(raw) or not wp.isfinite(dynamic) or not wp.isfinite(floor) or raw <= zero or dynamic <= zero:
+    if not wp.isfinite(raw) or not wp.isfinite(dynamic) or not wp.isfinite(floor) or dynamic <= zero:
         wp.atomic_max(status, 0, 10)
         return
+    # Signed contact curvature can cancel or exceed the positive inertial
+    # diagonal. Give regularization a positive metric in the same units.
+    # At lambda=1 the shifted row then has at least its inertial diagonal.
     d = wp.max(raw, floor)
+    if raw <= zero:
+        d = wp.max(dynamic - raw, floor)
     s = type(raw)(1.0) / wp.sqrt(d)
-    if not wp.isfinite(s):
+    if not wp.isfinite(d) or not wp.isfinite(s) or s <= zero:
         wp.atomic_max(status, 0, 10)
         return
     diagonal[i] = d

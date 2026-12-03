@@ -43,7 +43,7 @@ from .numeric_parameters import scalar_value
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
 wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -261,6 +261,22 @@ _FIELDS = {
         "none",
         "target Newton shape index of each contact record",
         "solver._contact._batch.all_samples.targets",
+        "role == published",
+    ),
+    "contact_gap": (
+        "last_evaluation",
+        "m",
+        "none",
+        "signed sample gap after subtracting contact offsets",
+        "solver._contact.pool.records.gap_and_force",
+        "role == published",
+    ),
+    "contact_normal_force": (
+        "last_evaluation",
+        "N",
+        "none",
+        "magnitude of the applied normal force, including the orientation weight and field gradient norm",
+        "solver._contact.pool.records.gap_and_force",
         "role == published",
     ),
     "contact_wrench": (
@@ -572,7 +588,14 @@ def capture(solver, state, fields=None):
             )
             arrays["tet_det_f"] = read("derived tet det F", det)
 
-    contact_names = ("contact_identity", "contact_source", "contact_target", "contact_wrench")
+    contact_names = (
+        "contact_identity",
+        "contact_source",
+        "contact_target",
+        "contact_wrench",
+        "contact_gap",
+        "contact_normal_force",
+    )
     if any(want(n) for n in contact_names):
         if not evaluated:
             for name in contact_names:
@@ -587,6 +610,15 @@ def capture(solver, state, fields=None):
             else:
                 identities = np.empty(0, dtype=np.uint64)
                 wrenches = np.empty((0, 2, 6), dtype=solver._numpy_dtype)
+            if want("contact_gap") or want("contact_normal_force"):
+                values = (
+                    read("solver._contact.pool.records.gap_and_force[:count]", records.gap_and_force[:count])
+                    if count
+                    else np.empty((0, 2), dtype=solver._numpy_dtype)
+                )
+                for column, name in enumerate(("contact_gap", "contact_normal_force")):
+                    if want(name):
+                        arrays[name] = values[:, column].copy()
             samples = solver._contact._batch.all_samples
             sources = read("solver._contact._batch.all_samples.sources", samples.sources)
             targets = read("solver._contact._batch.all_samples.targets", samples.targets)
@@ -705,7 +737,7 @@ def load_capture(directory):
     """Read a capture written by :func:`save_capture`.
 
     Raises:
-        ValueError: On a schema version other than :data:`SCHEMA_VERSION`, or
+        ValueError: On an unsupported schema version, or
             arrays that do not match the schema's fields.
     """
     directory = Path(directory)
@@ -714,7 +746,7 @@ def load_capture(directory):
         raise ValueError(f"Non-finite JSON constant in schema.json: {value}")
 
     document = json.loads((directory / "schema.json").read_text(), parse_constant=reject)
-    if document.get("schema_version") != SCHEMA_VERSION:
+    if document.get("schema_version") not in (1, SCHEMA_VERSION):
         raise ValueError(f"Unsupported capture schema version: {document.get('schema_version')}")
     with np.load(directory / "state.npz") as data:
         arrays = {name: data[name] for name in data.files}

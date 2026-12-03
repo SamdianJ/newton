@@ -15,7 +15,7 @@ from .aabb import _CandidateBounds
 from .cable import _transport
 from .contact_pool import _CONTACT_WORKERS, _merge_contact_keys
 from .contact_query import _ContactQuery
-from .contact_sampling import BOX_TRIANGLES, _surface_samples
+from .contact_sampling import _surface_samples
 from .contact_sweep import _ArticulationSweep, _length_upper, _product_upper, _sum_upper
 
 
@@ -322,12 +322,13 @@ class _ContactSpatial:
                 raise ValueError("Invalid native spatial contact start")
         fields = [getattr(batch.all_samples, n).numpy() for n in ("sources", "targets", "faces", "slots")]
         sources, targets, faces, _slots = fields
-        # Face-grid faces of a box (same-tree pairs) meet only that pair's targets, its 12 triangles only
-        # the others': give the grid faces their own permission key, shape_count + shape.
+        # A same-tree box grid and its ordinary surface have separate target permissions.
         grid = c.actor_samples.grid_sources if c.actor_samples is not None else {}
         virtual = m.shape_count
         if grid:
-            sources = np.where((faces >= BOX_TRIANGLES) & np.isin(sources, list(grid)), sources + virtual, sources)
+            sources = np.where(
+                (faces >= c.actor_samples.self_face_offset) & np.isin(sources, list(grid)), sources + virtual, sources
+            )
             fields[0] = sources
         material = c._materials is not None
         slots_per_patch = 1 if material else 3
@@ -386,19 +387,20 @@ class _ContactSpatial:
             if source < 0:
                 lo, hi = np.zeros(3), np.zeros(3)
             else:
-                if source not in surface:
+                is_self = key >= virtual
+                if key not in surface:
+                    spacing = grid[source] if is_self else c.actor_samples.box_spacing
                     p, _, _, tri = _surface_samples(
-                        types[source], scales[source].astype(float), m.shape_source[source], _return_triangles=True
+                        types[source],
+                        scales[source].astype(float),
+                        m.shape_source[source],
+                        box_spacing=spacing,
+                        _return_triangles=True,
                     )
-                    spacing = c.actor_samples.grid_sources.get(source)
-                    if spacing is not None:
-                        # Face-grid faces follow the box's 12 triangles (see ContactSamples.grid_sources).
-                        grid, _, _, grid_tri = _surface_samples(
-                            types[source], scales[source].astype(float), box_spacing=spacing, _return_triangles=True
-                        )
-                        p, tri = np.concatenate((p, grid)), np.concatenate((tri, grid_tri))
-                    surface[source] = (p.reshape(-1, 3, 3), tri)
-                p, tri = surface[source]
+                    surface[key] = (p.reshape(-1, 3, 3), tri)
+                p, tri = surface[key]
+                if is_self:
+                    face -= c.actor_samples.self_face_offset
                 # Include both chord vertices and the actual native projected
                 # samples; sphere barycentres lie outside their chord triangle.
                 native = p[face].astype(c.numpy_dtype).astype(float)

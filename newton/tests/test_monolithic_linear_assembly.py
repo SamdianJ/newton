@@ -721,9 +721,9 @@ def test_pcg_plan_survives_absolute_tolerance(test, device):
 
 
 def test_scaling_guards(test, device):
-    """Reject nonpositive or nonfinite raw and dynamic diagonals before applying floors."""
+    """Reject invalid mass and nonfinite assembled entries before applying floors."""
     for source in ["raw", "dynamic"]:
-        for value in [0.0, -1.0, float("nan"), float("inf")]:
+        for value in ([0.0, -1.0] if source == "dynamic" else []) + [float("nan"), float("inf")]:
             workspace, generation = _ready_system(device, contact=False)
             dynamic = np.ones(11, dtype=np.float32)
             if source == "dynamic":
@@ -739,6 +739,23 @@ def test_scaling_guards(test, device):
             scratch = wp.zeros_like(workspace.scale)
             with test.assertRaises(ValueError):
                 workspace.operator.matvec(workspace.scale, scratch, scratch, 1.0, 0.0)
+
+
+def test_signed_contact_diagonal(test, device):
+    """A finite negative tangent can be scaled and shifted while preserving the physical matrix."""
+    workspace, generation = _ready_system(device, contact=False)
+    values = workspace.k_global_scalar_bsr.values.numpy()
+    values[0] = -12.0
+    workspace.k_global_scalar_bsr.values.assign(values)
+    mass = wp.full(11, 8.0, dtype=wp.float32, device=device)
+    test.assertEqual(
+        workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation), MonolithicLinearStatus.SUCCESS
+    )
+    test.assertEqual(workspace.densify_for_test(generation=generation).raw_matrix[0, 0], -12.0)
+    test.assertEqual(workspace.set_regularization(1.0, generation=generation), MonolithicLinearStatus.SUCCESS)
+    oracle = workspace.densify_for_test(generation=generation)
+    test.assertGreater(oracle.scaled_matrix[0, 0], 0)
+    test.assertTrue(np.all(np.isfinite(oracle.scale)))
 
 
 def test_lambda_and_warm_start(test, device):
@@ -1072,6 +1089,7 @@ for device in get_test_devices():
         test_pcg_dense_and_allocations,
         test_pcg_plan_survives_absolute_tolerance,
         test_scaling_guards,
+        test_signed_contact_diagonal,
         test_lambda_and_warm_start,
         test_pcg_curvature_guards,
         test_pcg_true_block_gate_and_replacement,

@@ -96,6 +96,7 @@ def local_law(device, alignment, current_alignment=None):
             wp.array([1], dtype=int, device=device),
             _response(wp.float64, 1, device),
             wp.zeros((1, 2), dtype=wp.float64, device=device),
+            wp.zeros((1, 2), dtype=wp.float64, device=device),
             wp.float64(np.finfo(float).eps),
         ],
         device=device,
