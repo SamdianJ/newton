@@ -14,8 +14,8 @@ overloads are first created at launch gives the same source several module hashe
 built in full. ``run`` executes the workload items for one device, each in a fresh
 interpreter with ``WARP_CACHE_PATH`` set to ``--cache`` (``CUDA_VISIBLE_DEVICES`` empty for
 ``cpu``), and lists the cache after every item: an entry ``wp_<module>_<hash>`` is one
-build of one module content hash (a CUDA build is a directory, a CPU build the
-``.cpp``/``.o``/``.meta`` files). Build times come from Warp's ``Module ... load on device
+build of one module content hash (its ``.o`` is the CPU build, its ``.cubin`` or ``.ptx`` the
+CUDA build). Build times come from Warp's ``Module ... load on device
 ... (compiled)`` lines in the item logs. An item whose ``requires`` path is absent from
 the checkout is NOT_PRESENT (a baseline before the item existed); a non-zero exit is FAILED.
 ``census.json`` records the checkout HEAD and ``git status`` before and after the run,
@@ -68,24 +68,31 @@ def device_class(device):
 
 
 def inventory(cache):
-    """{(device class, module, hash)} of the builds in a Warp kernel cache (any version subdirectory)."""
+    """{(device class, module, hash)} of the finished builds in a Warp kernel cache (any version subdirectory).
+
+    A build is a directory ``wp_<module>_<hash>``; it holds a CPU object (``.o``) and/or a CUDA binary (``.cubin``
+    or ``.ptx``) of that module content, one entry per device class. A directory without either is not a finished
+    build."""
     cache = Path(cache)
     found = set()
     if not cache.exists():
         return found
     for path in (*cache.glob("wp_*"), *cache.glob("*/wp_*")):
         match = ENTRY.match(path.name)
-        if match:
-            found.add(("cuda" if path.is_dir() else "cpu", match["module"], match["hash"]))
+        if not match or not path.is_dir():
+            continue
+        suffixes = {child.suffix for child in path.iterdir()}
+        if ".o" in suffixes:
+            found.add(("cpu", match["module"], match["hash"]))
+        if suffixes & {".cubin", ".ptx"}:
+            found.add(("cuda", match["module"], match["hash"]))
     return found
 
 
 def parse_log(text):
     """Warp module load lines of a log as dicts (module, hash, device, ms, kind)."""
     return [
-        {**match.groupdict(), "ms": float(match["ms"])}
-        for line in text.splitlines()
-        if (match := LOAD.search(line))
+        {**match.groupdict(), "ms": float(match["ms"])} for line in text.splitlines() if (match := LOAD.search(line))
     ]
 
 
@@ -159,7 +166,9 @@ def execute_items(items, *, device, cache, output, root=ROOT, env=None):
         before = inventory(cache)
         start = time.monotonic()
         with log.open("w") as handle:
-            returncode = subprocess.run(argv, cwd=root, env=base, stdout=handle, stderr=subprocess.STDOUT, check=False).returncode
+            returncode = subprocess.run(
+                argv, cwd=root, env=base, stdout=handle, stderr=subprocess.STDOUT, check=False
+            ).returncode
         wall = time.monotonic() - start
         loads = parse_log(log.read_text(errors="replace"))
         all_loads += loads
@@ -263,7 +272,9 @@ def verdict(first, second, negative, *, workload):
         if missing:
             fail.append(f"{name}: workload items not run or failed: {missing}")
         if census.get("warp_version") != workload.get("warp_version"):
-            diagnostic.append(f"{name}: Warp {census.get('warp_version')}, workload expects {workload.get('warp_version')}")
+            diagnostic.append(
+                f"{name}: Warp {census.get('warp_version')}, workload expects {workload.get('warp_version')}"
+            )
     if second["source"]["start"]["head"] != first["source"]["start"]["head"]:
         fail.append("second run is on another commit")
     if (second["device"], second["cache"]) != (device, first["cache"]):
@@ -301,7 +312,10 @@ def verdict(first, second, negative, *, workload):
         "gate_compile_s_first": round(sum(r["compile_s"] for r in gate.values()), 1),
         "negative_control": None
         if negative is None
-        else {"head": negative["source"]["start"]["head"], "multi_hash": negative.get("gate_summary", {}).get("multi_hash")},
+        else {
+            "head": negative["source"]["start"]["head"],
+            "multi_hash": negative.get("gate_summary", {}).get("multi_hash"),
+        },
         "tool": str(TOOL),
         "tool_sha256": sha256(TOOL),
         "workload_sha256": first["workload"]["sha256"],
@@ -328,8 +342,14 @@ def main(argv=None):
     v.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run":
-        census = run(workload_path=args.workload, device=args.device, cache=args.cache, output=args.output, only=set(args.items))
-        print(json.dumps({"gate_summary": census["gate_summary"], "items": [(i["id"], i["status"]) for i in census["items"]]}))
+        census = run(
+            workload_path=args.workload, device=args.device, cache=args.cache, output=args.output, only=set(args.items)
+        )
+        print(
+            json.dumps(
+                {"gate_summary": census["gate_summary"], "items": [(i["id"], i["status"]) for i in census["items"]]}
+            )
+        )
         return 0 if all(i["status"] in ("PASS", "NOT_PRESENT") for i in census["items"]) else 1
     if args.command == "logs":
         args.output.write_text(json.dumps(logs(args.paths), indent=2) + "\n")

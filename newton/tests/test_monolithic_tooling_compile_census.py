@@ -26,13 +26,13 @@ import warp as wp
 
 
 @wp.kernel
-def fill(a: wp.array(dtype=Any)):
+def fill(a: wp.array[Any]):
     i = wp.tid()
     a[i] = a.dtype(2.0)
 """
 DECLARE = """
-wp.overload(fill, {"a": wp.array(dtype=wp.float32)})
-wp.overload(fill, {"a": wp.array(dtype=wp.float64)})
+wp.overload(fill, {"a": wp.array[wp.float32]})
+wp.overload(fill, {"a": wp.array[wp.float64]})
 """
 PROBE_RUN = """
 import sys
@@ -84,15 +84,23 @@ def _judge(first=None, second=None, negative="default"):
 
 
 class TestCensusInventory(unittest.TestCase):
-    def test_inventory_classifies_cpu_files_and_cuda_directories(self):
-        """A CUDA build is a directory, a CPU build the files of one hash; any version subdirectory counts."""
+    def test_inventory_classifies_builds_by_their_binaries(self):
+        """A build directory counts for the CPU with an ``.o``, for CUDA with a ``.cubin``/``.ptx``; any version
+        subdirectory counts; a directory without a binary or with another name is not a build."""
+
+        def build(name, *suffixes):
+            path = root / name
+            path.mkdir(parents=True)
+            for suffix in suffixes:
+                (path / f"{name}{suffix}").touch()
+
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "1.17.0"
-            (root / "wp_newton._src.solvers.monolithic.tet_assembly_07084da").mkdir(parents=True)
-            for suffix in (".cpp", ".cpu2a6e475d.o", ".meta"):
-                (root / f"wp_newton._src.solvers.monolithic.tet_assembly_1234567{suffix}").touch()
-            (root / "wp_freeze_step_forces_56e3b027_2173bdf").mkdir()
-            (root / "wp_newton._src.solvers.monolithic.bsr_abcdef0_p4242").mkdir()  # not a finished build
+            build("wp_newton._src.solvers.monolithic.tet_assembly_07084da", ".cu", ".meta", ".sm120.cubin")
+            build("wp_newton._src.solvers.monolithic.tet_assembly_1234567", ".cpp", ".cpu2a6e475d.o", ".meta")
+            build("wp_freeze_step_forces_56e3b027_2173bdf", ".cu", ".meta", ".sm120.ptx")
+            build("wp_newton._src.solvers.monolithic.bsr_abcdef0", ".cpp", ".meta")  # compile not finished
+            build("wp_newton._src.solvers.monolithic.bsr_abcdef0_p4242", ".cpp", ".o")  # not a build name
             found = census_tool.inventory(folder)
         self.assertEqual(
             found,
@@ -139,8 +147,8 @@ class TestCensusProbe(unittest.TestCase):
     """A real CPU build: lazily created overloads give the module two hashes, declared overloads one."""
 
     def _hashes(self, declare):
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
             (folder / "census_probe.py").write_text(PROBE_MODULE + (DECLARE if declare else ""))
             script = folder / "probe_run.py"
             script.write_text(PROBE_RUN)
@@ -151,6 +159,10 @@ class TestCensusProbe(unittest.TestCase):
             )
             self.assertEqual(records[0]["status"], "PASS", (folder / "probe.log").read_text()[-2000:])
             counts = census_tool.module_counts(census_tool.inventory(folder / "cache"), loads, "cpu")
+            cached = census_tool.module_counts(census_tool.inventory(folder / "cache"), [], "cpu")
+            # The cache listing alone finds the builds the load lines report.
+            self.assertEqual(cached["census_probe"]["hashes"], counts["census_probe"]["hashes"])
+            self.assertEqual(counts["census_probe"]["compiled"], len(counts["census_probe"]["hashes"]))
             return counts["census_probe"]["hashes"]
 
     def test_lazy_overloads_build_two_hashes(self):
