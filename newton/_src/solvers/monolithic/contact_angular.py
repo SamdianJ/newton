@@ -17,14 +17,17 @@ part. For each pair (a, b), in the canonical shape order of the contact samples:
   ``lambda_s`` the C-IE normal load at the step-start geometry and ``c_s`` the weight the friction of that
   sample carries (1 under ``"guard"``, 0 for a masked sample under ``"mask"``, ``w |g|`` under ``"frozen"``,
   0 for an uncertified sample); the pair normal is the load-weighted mean of the world sample normals,
-  oriented from b to a, and the coherence ``|sum c lambda sigma n| / N`` lies in [0, 1].
+  oriented from b to a, and the coherence ``kappa = |sum c lambda sigma n| / N`` lies in [0, 1].
 
-Separate contact patches of one pair merge into one load and one normal. When the loads cancel exactly (a
-shape held from two opposite sides) the normal is zero and the pair carries no angular term that step.
+Separate contact patches of one pair merge into one load and one normal. Loads on opposite sides of a shape
+cancel in the normal sum; the angular term is to carry ``N kappa = |sum c lambda sigma n|`` (P9f plan U21), so a
+nearly cancelling pair contributes little about its rounding-defined axis, and an exactly cancelling one (zero
+normal, counted in ``cancelled``) contributes nothing.
 
 This module builds the table and the kinematics only; the friction law and its producer come later (P9f PR3b).
 """
 
+import math
 from typing import Any
 
 import numpy as np
@@ -68,8 +71,8 @@ def _rotation_of(
 def relative_rotation(ea: Any, eb: Any):
     """Rotation vector ``Log((I + E_b)^T (I + E_a))`` from the two world left rotation steps.
 
-    ``Q - I = E_a + E_b^T + E_b^T E_a`` keeps the steps' own precision. Bounded and smooth for relative angles
-    below pi; a relative half turn returns a finite vector of length at most pi.
+    ``Q - I = E_a + E_b^T + E_b^T E_a`` keeps the steps' own precision. Smooth for relative angles below pi
+    (each end turns less than pi/2 in the step domain); at an exact half turn it returns zero.
     """
     m = ea + wp.transpose(eb) + wp.transpose(eb) * ea
     s = type(ea[0])(
@@ -82,6 +85,9 @@ def relative_rotation(ea: Any, eb: Any):
     result = type(s)(0.0)
     if sine > type(sine)(0.0):
         result = s * (wp.atan2(sine, cosine) / sine)
+    elif not wp.isfinite(sine) or not wp.isfinite(cosine):
+        # Propagate a nonfinite step instead of returning a zero rotation; callers flag it.
+        result = s * cosine
     return result
 
 
@@ -155,26 +161,37 @@ def _angular_samples(
 @wp.kernel
 def _angular_pairs(
     sums: wp.array2d[Any],
+    contact_flags: wp.array[int],
     load: wp.array[Any],
     normal: wp.array[Any],
     coherence: wp.array[Any],
+    cancelled: wp.array[int],
     flags: wp.array[int],
 ):
-    """Pair load, unit normal (zero when the loads cancel) and coherence from the ordered sums."""
+    """Pair load, unit normal (zero when the loads cancel) and coherence from the ordered sums.
+
+    A failed contact step start leaves stale geometry in some samples: every pair is then zero and flagged.
+    """
     p = wp.tid()
     total = sums[p, 0]
     vector = type(normal[0])(sums[p, 1], sums[p, 2], sums[p, 3])
     size = wp.length(vector)
     zero = type(total)(0.0)
+    load[p] = zero
+    normal[p] = type(vector)(0.0)
+    coherence[p] = zero
+    if contact_flags[0] != 0:
+        _failure(flags, p, 2)
+        return
     if not wp.isfinite(total) or not wp.isfinite(size):
         _failure(flags, p, 1)
         return
     load[p] = total
-    normal[p] = type(vector)(0.0)
-    coherence[p] = zero
     if total > zero and size > zero:
         normal[p] = vector / size
         coherence[p] = wp.min(size / total, type(total)(1.0))
+    elif total > zero:
+        wp.atomic_add(cancelled, 0, 1)
 
 
 @wp.kernel
@@ -199,10 +216,12 @@ def _angular_kinematics(
     ea = _rotation_of(pair_bodies[p, 0], kinds, indices, link_rotation_steps, rigid_rotation_steps, zero_matrix)
     eb = _rotation_of(pair_bodies[p, 1], kinds, indices, link_rotation_steps, rigid_rotation_steps, zero_matrix)
     phi = relative_rotation(ea, eb)
+    rotation[p] = zero
+    for c in range(support_offsets[p], support_offsets[p + 1]):
+        jacobian[c] = zero
     if not wp.isfinite(wp.length(phi)):
         _failure(flags, p, 1)
         return
-    rotation[p] = phi
     lift = _left_jacobian_inverse(phi) * wp.transpose(wp.identity(n=3, dtype=type(phi[0])) + eb)
     for c in range(support_offsets[p], support_offsets[p + 1]):
         end = support_end[c]
@@ -212,17 +231,22 @@ def _angular_kinematics(
             value = -value
         if not wp.isfinite(wp.length(value)):
             _failure(flags, p, 1)
+            for k in range(support_offsets[p], support_offsets[p + 1]):
+                jacobian[k] = zero
+            return
         jacobian[c] = value
+    rotation[p] = phi
 
 
 def angular_velocity_scale(value, numpy_dtype):
     """Validate the angular friction velocity scale [rad/s]: finite, positive and representable."""
-    if (
-        isinstance(value, (bool, np.bool_))
-        or not isinstance(value, (int, float, np.integer, np.floating))
-        or not np.isfinite(value)
-        or value <= 0
-    ):
+    finite = False
+    if not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            finite = math.isfinite(float(value))
+        except OverflowError:
+            finite = False
+    if not finite or value <= 0:
         raise ValueError(f"angular_friction_velocity_scale must be finite and positive [rad/s], got {value!r}")
     with np.errstate(over="ignore", under="ignore"):
         native = numpy_dtype(value)
@@ -285,16 +309,11 @@ class _AngularFriction:
                 if source < 0:
                     continue
                 key = tuple(sorted((source, target)))
-                first, end = ranges.get(key, (i, i))
-                if end != i:
-                    # The samples of a pair must be one run; a gap would split its fixed-order sums.
-                    raise ValueError(
-                        f"Contact samples of the shape pair ({name(key[0])}, {name(key[1])}) are not contiguous"
-                    )
-                ranges[key] = (first, i + 1)
+                first, _end, count = ranges.get(key, (i, i, 0))
+                ranges[key] = (first, i + 1, count + 1)
         pairs, mus, sample_ranges, columns = [], [], [], []
         with np.errstate(over="ignore", under="ignore"):
-            for key, (first, end) in ranges.items():
+            for key, (first, end, count) in ranges.items():
                 if samples.pair_kinds.get(key) not in ANGULAR_KINDS:
                     continue
                 a, b = sorted(key, key=rank.get)
@@ -304,6 +323,12 @@ class _AngularFriction:
                 _mu, torsional, rolling = friction.pair(("shape", a), ("shape", b), reachable=False)
                 if torsional == 0 and rolling == 0:
                     continue
+                if count != end - first:
+                    # A pair's samples must be one run of the actor samples; a gap would split its ordered sums.
+                    raise ValueError(
+                        f"Contact samples of the shape pair ({name(a)}, {name(b)}) are not contiguous; angular "
+                        "friction needs each pair's samples in one run"
+                    )
                 native = np.asarray((torsional, rolling), dtype=self.numpy_dtype)
                 if not np.isfinite(native).all() or np.any((native == 0) & (np.asarray((torsional, rolling)) != 0)):
                     raise ValueError(
@@ -358,7 +383,10 @@ class _AngularFriction:
         self.coherence = wp.zeros(self.count, dtype=dtype, device=device)
         self.rotation = wp.zeros(self.count, dtype=self.vector, device=device)
         self.jacobian = wp.zeros(len(flat), dtype=self.vector, device=device)
+        # Step-start failures (begin_step) and kinematics failures (each kinematics call) are reported apart.
+        self.start_flags = wp.zeros(3, dtype=int, device=device)
         self.flags = wp.zeros(3, dtype=int, device=device)
+        self.cancelled = wp.zeros(1, dtype=int, device=device)
         self._terms = wp.zeros((4, len(keys)), dtype=dtype, device=device)
         self._sums = SegmentedReduction(len(keys), groups, 4, dtype=dtype, device=device)
         self._alignment = {"guard": 0, "mask": 1, "frozen": 2}[contact._alignment_policy]
@@ -373,12 +401,15 @@ class _AngularFriction:
     def begin_step(self):
         """Write each pair's step-start load, normal and coherence from the contact batch's step start.
 
-        Runs after the contact's own ``begin_step``; reads its frozen geometry and step-start poses only.
+        Runs after the contact's own ``begin_step``; reads its frozen geometry and step-start poses only. A
+        failed contact step start zeroes every pair and sets ``start_flags``; exactly cancelling pairs are counted
+        in ``cancelled``.
         """
         batch, contact = self.contact._batch, self.contact
         if not batch._started:
             raise ValueError("Angular friction needs the contact step start")
-        wp.launch(_reset_flags, 1, [self.flags], device=self.device)
+        wp.launch(_reset_flags, 1, [self.start_flags], device=self.device)
+        self.cancelled.zero_()
         if not self.count:
             return
         wp.launch(
@@ -404,7 +435,10 @@ class _AngularFriction:
         )
         sums = self._sums.reduce(self._terms)
         wp.launch(
-            _angular_pairs, self.count, [sums, self.load, self.normal, self.coherence, self.flags], device=self.device
+            _angular_pairs,
+            self.count,
+            [sums, batch.start_flags, self.load, self.normal, self.coherence, self.cancelled, self.start_flags],
+            device=self.device,
         )
 
     def kinematics(self, jw, link_rotation_steps, rigid_rotation_steps):
@@ -415,6 +449,7 @@ class _AngularFriction:
         them.
         """
         batch = self.contact._batch
+        wp.launch(_reset_flags, 1, [self.flags], device=self.device)
         if not self.count:
             return
         wp.launch(

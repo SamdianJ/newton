@@ -21,6 +21,9 @@ from newton._src.solvers.monolithic.contact_angular import (
 )
 from newton.solvers.experimental.monolithic import SolverMonolithic
 
+# Like the module under test: the antisymmetry check of the relative rotation is bit for bit.
+wp.set_module_options({"fuse_fp": False})
+
 CUDA = wp.is_cuda_available()
 MU = 0.4, 0.01, 0.002  # sliding, torsional [m], rolling [m]
 
@@ -117,6 +120,101 @@ def resting_scene(device="cpu", *, stack=False, mu=MU):
         )
         shapes[name] = builder.add_shape_box(body, hx=h, hy=h, hz=h, cfg=cfg, label=name)
         builder.add_articulation([builder.add_joint_free(body)])
+    return builder.finalize(device=device), shapes
+
+
+def rotated_scene(device="cpu"):
+    """Frames that differ from the world: the static ground's shape transform turns it 90 degrees about x (its
+    thin axis is local y), the lower cube starts turned 90 degrees about x and the upper one 90 degrees about y."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _cfg(builder)
+    h = 0.05
+    turn_x = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)
+    turn_y = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi)
+    shapes = {
+        "ground": builder.add_shape_box(
+            -1, xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), turn_x), hx=1.0, hy=0.05, hz=1.0, cfg=cfg, label="ground"
+        )
+    }
+    for i, (name, turn) in enumerate((("low", turn_x), ("high", turn_y))):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.05 + h + 2 * h * i - 2e-4 * (i + 1)), turn),
+            mass=1.0,
+            inertia=wp.diag(wp.vec3(2 * h * h / 3)),
+            label=name,
+        )
+        shapes[name] = builder.add_shape_box(body, hx=h, hy=h, hz=h, cfg=cfg, label=name)
+        builder.add_articulation([builder.add_joint_free(body)])
+    return builder.finalize(device=device), shapes
+
+
+def link_target_scene(device="cpu"):
+    """A link as a contact target: a fixed-base revolute link at 90 degrees about x carries a cube, and a free cube
+    turned 30 degrees about z rests on it (A-R, with samples on the link as target)."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    cfg = _cfg(builder)
+    h = 0.05
+    turn_x = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)
+    arm = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.0), turn_x), mass=1.0, inertia=wp.diag(wp.vec3(0.01)), label="arm"
+    )
+    shapes = {"arm": builder.add_shape_box(arm, hx=h, hy=h, hz=h, cfg=cfg, label="arm")}
+    joint = builder.add_joint_revolute(
+        -1,
+        arm,
+        axis=(1, 0, 0),
+        parent_xform=wp.transform_identity(),
+        child_xform=wp.transform_identity(),
+        limit_ke=0.0,
+        limit_kd=0.0,
+    )
+    builder.joint_q[-1] = 0.5 * np.pi
+    builder.add_articulation([joint])
+    free = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 2 * h - 2e-4), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 6)),
+        mass=1.0,
+        inertia=wp.diag(wp.vec3(2 * h * h / 3)),
+        label="free",
+    )
+    shapes["free"] = builder.add_shape_box(free, hx=h, hy=h, hz=h, cfg=cfg, label="free")
+    builder.add_articulation([builder.add_joint_free(free)])
+    return builder.finalize(device=device), shapes
+
+
+def two_patch_scene(device="cpu"):
+    """One free mesh of two disjoint cubes (0.4 m apart) resting on static ground: one pair, two contact patches."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    h, x = 0.05, 0.2
+    cube = np.array([[sx, sy, sz] for sx in (-h, h) for sy in (-h, h) for sz in (-h, h)])
+    faces = np.array(
+        [
+            (0, 1, 3),
+            (0, 3, 2),
+            (4, 6, 7),
+            (4, 7, 5),
+            (0, 4, 5),
+            (0, 5, 1),
+            (2, 3, 7),
+            (2, 7, 6),
+            (0, 2, 6),
+            (0, 6, 4),
+            (1, 5, 7),
+            (1, 7, 3),
+        ]
+    )
+    offset = np.array([x, 0.0, 0.0])
+    mesh = newton.Mesh(np.concatenate((cube - offset, cube + offset)), np.concatenate((faces, faces + 8)).ravel())
+    shapes = {"ground": builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.05, cfg=_cfg(builder), label="ground")}
+    body = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.05 + h - 2e-4), wp.quat_identity()),
+        mass=1.0,
+        inertia=wp.diag(wp.vec3(0.01)),
+        label="pair",
+    )
+    # Not a particle target: a mesh target needs CUDA SDF textures.
+    cfg = builder.ShapeConfig(mu=MU[0], mu_torsional=MU[1], mu_rolling=MU[2], has_particle_collision=False)
+    shapes["pair"] = builder.add_shape_mesh(body, mesh=mesh, cfg=cfg, label="pair")
+    builder.add_articulation([builder.add_joint_free(body)])
     return builder.finalize(device=device), shapes
 
 
@@ -309,6 +407,32 @@ class TestAngularPairTable(unittest.TestCase):
         angular = _AngularFriction(run._contact, run._friction)
         self.assertEqual(angular.count, 1)
         np.testing.assert_array_equal(angular.pair_mu.numpy(), [[0.0, 0.003]])
+        # In global mode the shape sides have no angular coefficients; an explicit override still gives its pair
+        # angular friction (P9f plan U22).
+        run = solver_for(
+            model,
+            contact_friction={"overrides": [{"pair": ("low", "ground"), "mu": 0.4, "mu_torsional": 0.01}]},
+        )
+        angular = _AngularFriction(run._contact, run._friction)
+        self.assertEqual(angular.count, 1)
+        np.testing.assert_array_equal(angular.pair_mu.numpy(), [[0.01, 0.0]])
+
+    def test_split_pair_samples_are_rejected(self):
+        """A pair whose samples are not one run of the actor samples is rejected with its shapes."""
+        model, _ = resting_scene(stack=True)
+        run = solver_for(model)
+        samples = run._contact.actor_samples
+        first = _AngularFriction(run._contact, run._friction)
+        offsets = first.sample_offsets.numpy() - first.sample_offsets.numpy()[0]
+        legacy = run._contact.legacy_count
+        boundary = int(first.sample_keys.numpy()[offsets[1] - 1]) - legacy
+        # Swap the last sample of the first pair with the first sample of the next run.
+        for name in ("source_shapes", "targets"):
+            values = getattr(samples, name).copy()
+            values[[boundary, boundary + 1]] = values[[boundary + 1, boundary]]
+            setattr(samples, name, values)
+        with self.assertRaisesRegex(ValueError, r"shape pair \(.*\) are not contiguous"):
+            _AngularFriction(run._contact, run._friction)
 
     def test_unrepresentable_coefficients_name_the_pair(self):
         """T12: an override coefficient that overflows or rounds to zero in FP32 is rejected with its shape pair
@@ -346,6 +470,8 @@ class TestAngularPairTable(unittest.TestCase):
             angular_velocity_scale(1e39, np.float32)
         with self.assertRaisesRegex(ValueError, "not representable in float32"):
             angular_velocity_scale(1e-50, np.float32)
+        with self.assertRaisesRegex(ValueError, "angular_friction_velocity_scale"):
+            angular_velocity_scale(10**400, np.float64)
         self.assertEqual(angular_velocity_scale(0.1, np.float32), np.float32(0.1))
         self.assertEqual(angular_falloff(0.1, 0.002, np.float64), np.float64(0.1) * np.float64(0.002))
         with self.assertRaisesRegex(ValueError, "falloff angle"):
@@ -391,6 +517,18 @@ def _check_jacobian(test, run, *, h=1e-6, seed=0, shared_rows=()):
     test.assertEqual(checked, len(columns))
 
 
+def _random_configuration(config, seed):
+    rng = np.random.default_rng(seed)
+    q = config.q0 + 0.3 * rng.standard_normal(config.q0.shape)
+    roots = (
+        None
+        if config.roots0 is None
+        else np.asarray([_quat_mul(_quat_exp(0.4 * rng.standard_normal(3)), r) for r in config.roots0])
+    )
+    rigid = np.asarray([_quat_mul(_quat_exp(0.4 * rng.standard_normal(3)), r) for r in config.rigid0])
+    return q, roots, rigid
+
+
 class TestAngularKinematics(unittest.TestCase):
     def test_jacobian_matches_finite_differences(self):
         """T1: free rigid body, fixed-base chain with a prismatic joint, floating root (six columns), A-A, A-R and
@@ -420,6 +558,52 @@ class TestAngularKinematics(unittest.TestCase):
                 shared = set(range(hub.dof_start, hub.dof_start + (6 if root == "free" else 1)))
                 self.assertFalse(shared & set(angular.support_columns.numpy().tolist()))
                 _check_jacobian(self, run, shared_rows=shared)
+                # FP32: moving the common path changes phi only by FP32 rounding.
+                run = make_solver(model, "fp32", contact_friction={"source": "model"})
+                angular = _AngularFriction(run._contact, run._friction)
+                config = _Configuration(run)
+                q, roots, rigid = _random_configuration(config, 1)
+                angular.kinematics(*_ordered(config.steps(q, roots, rigid)))
+                phi = angular.rotation.numpy().astype(np.float64)
+                for row in sorted(shared):
+                    for sign in (1, -1):
+                        angular.kinematics(*_ordered(config.steps(*config.perturb(row, sign * 0.05, q, roots, rigid))))
+                        np.testing.assert_allclose(angular.rotation.numpy(), phi, atol=4e-6, err_msg=f"row {row}")
+
+    def test_fp32_kinematics_follow_fp64(self):
+        """The FP32 kernel instance: phi and every Jacobian column agree with FP64 to FP32 rounding."""
+        model, _ = mixed_scene()
+        results = []
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            run = solver_for(model, precision=precision)
+            angular = _AngularFriction(run._contact, run._friction)
+            config = _Configuration(run)
+            angular.kinematics(*_ordered(config.steps(*_random_configuration(config, 2))))
+            self.assertEqual(int(angular.flags.numpy()[0]), 0)
+            results.append((angular.rotation.numpy().astype(np.float64), angular.jacobian.numpy().astype(np.float64)))
+        np.testing.assert_allclose(results[1][0], results[0][0], atol=2e-5)
+        np.testing.assert_allclose(results[1][1], results[0][1], atol=2e-5)
+
+    def test_kinematics_failure_is_reported_per_call(self):
+        """A nonfinite rotation step flags its call and zeroes the pair; the next finite call starts clean."""
+        model, shapes = mixed_scene()
+        run = solver_for(model)
+        angular = _AngularFriction(run._contact, run._friction)
+        config = _Configuration(run)
+        q, roots, rigid = _random_configuration(config, 4)
+        bad = rigid.copy()
+        bad[0] = np.nan
+        angular.kinematics(*_ordered(config.steps(q, roots, bad)))
+        self.assertEqual(int(angular.flags.numpy()[0]), 1)
+        ball = [p for p, pair in enumerate(angular.pairs) if shapes["ball"] in pair]
+        self.assertTrue(ball)
+        np.testing.assert_array_equal(angular.rotation.numpy()[ball], 0.0)
+        offsets = angular.support_offsets.numpy()
+        for p in ball:
+            np.testing.assert_array_equal(angular.jacobian.numpy()[offsets[p] : offsets[p + 1]], 0.0)
+        angular.kinematics(*_ordered(config.steps(q, roots, rigid)))
+        self.assertEqual(int(angular.flags.numpy()[0]), 0)
+        self.assertTrue(np.isfinite(angular.rotation.numpy()).all())
 
     def _check_relative_rotation(self, device):
         """T3: against a quaternion reference; antisymmetric bit for bit; zero for a common rotation; finite and
@@ -466,6 +650,12 @@ def _relative_kernel(ea: wp.array[Any], eb: wp.array[Any], out: wp.array[Any], s
     swapped[i] = relative_rotation(eb[i], ea[i])
 
 
+def _ordered(steps):
+    """(E, rigid steps, jw) from ``_Configuration.steps`` in the order ``kinematics`` takes them."""
+    e, rigid, jw = steps
+    return jw, e, rigid
+
+
 def _evaluate_relative(ea, eb, dtype, device):
     matrix, vector = (wp.mat33d, wp.vec3d) if dtype == wp.float64 else (wp.mat33, wp.vec3)
     a = wp.array(ea, dtype=matrix, device=device)
@@ -475,8 +665,9 @@ def _evaluate_relative(ea, eb, dtype, device):
     return out.numpy().astype(np.float64), swapped.numpy().astype(np.float64)
 
 
-def _reference_loads(run, angular):
-    """Independent pair loads and normals from the contact batch's step-start arrays and the documented rules."""
+def _reference_samples(run, angular):
+    """Independent per-sample weighted loads and world normals (sigma n), from the contact batch's step-start arrays
+    and the documented rules, in the order of ``angular.sample_keys``."""
     batch, contact = run._contact._batch, run._contact
     start, samples = batch.start, batch.all_samples
     distance, gaps, area = start.distance.numpy(), samples.gaps.numpy(), samples.area.numpy()
@@ -496,38 +687,44 @@ def _reference_loads(run, angular):
             q = rigid_rotation[indices[body]] if kinds[body] == 1 else poses[indices[body]][3:]
         return _quat_matrix(_quat_mul(np.asarray(q, float), transforms[shape][3:].astype(float)))
 
-    keys, signs, offsets = angular.sample_keys.numpy(), angular.sample_signs.numpy(), angular.sample_offsets.numpy()
+    keys, signs = angular.sample_keys.numpy(), angular.sample_signs.numpy()
+    values, normals = np.zeros(len(keys)), np.zeros((len(keys), 3))
+    for i, key in enumerate(keys):
+        g = gradient[key].astype(float)
+        length = np.linalg.norm(g)
+        if uncertified[key] or length == 0:
+            continue
+        u = -(float(distance[key]) - float(gaps[key]))
+        if u >= smoothing:
+            penalty, slope = u, 1.0
+        elif u > -smoothing:
+            t = (u + smoothing) / (2 * smoothing)
+            penalty, slope = smoothing * t**3 * (2 - t), t * t * (3 - 2 * t)
+        else:
+            penalty, slope = 0.0, 0.0
+        weight = 1.0
+        if policy == "mask" and soft_normal[key] @ g > 0:
+            weight = 0.0
+        elif policy == "frozen":
+            weight = max(float(orientation[key]), 0.0) * length
+        value = weight * stiffness * float(area[key]) * penalty * slope
+        if value > 0:
+            values[i] = value
+            normals[i] = signs[i] * (target_rotation(int(targets[key])) @ (g / length))
+    return values, normals
+
+
+def _reference_loads(run, angular):
+    """Pair loads and normals from the per-sample reference."""
+    values, sample_normals = _reference_samples(run, angular)
+    offsets = angular.sample_offsets.numpy()
     loads, normals = np.zeros(angular.count), np.zeros((angular.count, 3))
     for p in range(angular.count):
-        total, vector = 0.0, np.zeros(3)
-        for i in range(offsets[p], offsets[p + 1]):
-            key = keys[i]
-            g = gradient[key].astype(float)
-            length = np.linalg.norm(g)
-            if uncertified[key] or length == 0:
-                continue
-            u = -(float(distance[key]) - float(gaps[key]))
-            if u >= smoothing:
-                penalty, slope = u, 1.0
-            elif u > -smoothing:
-                t = (u + smoothing) / (2 * smoothing)
-                penalty, slope = smoothing * t**3 * (2 - t), t * t * (3 - 2 * t)
-            else:
-                penalty, slope = 0.0, 0.0
-            load = stiffness * float(area[key]) * penalty * slope
-            weight = 1.0
-            if policy == "mask" and soft_normal[key] @ g > 0:
-                weight = 0.0
-            elif policy == "frozen":
-                weight = max(float(orientation[key]), 0.0) * length
-            value = weight * load
-            if value <= 0:
-                continue
-            total += value
-            vector += value * signs[i] * (target_rotation(int(targets[key])) @ (g / length))
-        loads[p] = total
+        group = slice(offsets[p], offsets[p + 1])
+        loads[p] = values[group].sum()
+        vector = (values[group, None] * sample_normals[group]).sum(axis=0)
         size = np.linalg.norm(vector)
-        if total > 0 and size > 0:
+        if loads[p] > 0 and size > 0:
             normals[p] = vector / size
     return loads, normals
 
@@ -558,7 +755,7 @@ class TestAngularPairLoad(unittest.TestCase):
         run = solver_for(model, precision=precision, alignment_policy=policy)
         angular = _AngularFriction(run._contact, run._friction)
         written = _step_and_load(run, angular)
-        self.assertEqual(int(angular.flags.numpy()[0]), 0)
+        self.assertEqual(int(angular.start_flags.numpy()[0]), 0)
         loads, normals = _reference_loads(run, angular)
         tolerance = 1e-12 if precision == SolverMonolithic.Precision.FP64 else 2e-5
         np.testing.assert_allclose(written["load"], loads, rtol=tolerance)
@@ -602,6 +799,87 @@ class TestAngularPairLoad(unittest.TestCase):
             with self.subTest(precision=precision.value):
                 self._check("cuda:0", precision, "guard", True)
 
+    def _check_vertical(self, run, angular, model, precision):
+        """Loaded pairs: the reference load, a vertical normal from b to a and coherence one."""
+        written = _step_and_load(run, angular)
+        self.assertEqual(int(angular.start_flags.numpy()[0]), 0)
+        loads, normals = _reference_loads(run, angular)
+        tolerance = 1e-12 if precision == SolverMonolithic.Precision.FP64 else 2e-5
+        np.testing.assert_allclose(written["load"], loads, rtol=tolerance)
+        np.testing.assert_allclose(written["normal"], normals, atol=tolerance)
+        heights = _shape_heights(model)
+        touching = written["load"] > 0
+        self.assertTrue(touching.any())
+        expected = np.array([[0.0, 0.0, np.sign(heights[a] - heights[b])] for a, b in angular.pairs])
+        # Model joint coordinates are FP32: a link at 90 degrees is turned by float32(pi / 2), off by 4e-8 rad.
+        np.testing.assert_allclose(written["normal"][touching], expected[touching], atol=max(tolerance, 1e-7))
+        np.testing.assert_allclose(written["coherence"][touching], 1.0, atol=tolerance)
+        return written
+
+    def test_rotated_frames(self):
+        """The world normal uses the step-start target pose and shape transform: rotated static ground, rotated
+        rigid bodies and a rotated link target all give the vertical normal."""
+        for name, build in (("rotated", rotated_scene), ("link", link_target_scene)):
+            for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+                with self.subTest(scene=name, precision=precision.value):
+                    model, shapes = build()
+                    run = solver_for(model, precision=precision)
+                    angular = _AngularFriction(run._contact, run._friction)
+                    written = self._check_vertical(run, angular, model, precision)
+                    # The local gradients are not the world normal: the frames are used, not assumed identity.
+                    keys = angular.sample_keys.numpy()
+                    gradients = run._contact._batch.start.gradient.numpy()[keys][
+                        _reference_samples(run, angular)[0] > 0
+                    ]
+                    self.assertTrue(np.any(np.abs(gradients[:, 2]) < 0.5))
+                    if name == "link":
+                        self.assertEqual(angular.kinds, ("A-R",))
+                        # Samples on the link as target and on the free cube as target.
+                        signs = angular.sample_signs.numpy()
+                        self.assertTrue((signs > 0).any() and (signs < 0).any())
+                    del written, shapes
+
+    @unittest.skipUnless(CUDA, "CUDA unavailable")
+    def test_rotated_frames_cuda(self):
+        for build in (rotated_scene, link_target_scene):
+            with self.subTest(scene=build.__name__):
+                model, _ = build("cuda:0")
+                run = solver_for(model, precision=SolverMonolithic.Precision.FP32)
+                self._check_vertical(run, _AngularFriction(run._contact, run._friction), model, run._precision)
+
+    def test_two_patches_of_one_pair_merge(self):
+        """Two disjoint contact patches of one shape pair add into one load with one normal (D5)."""
+        model, shapes = two_patch_scene()
+        run = solver_for(model)
+        angular = _AngularFriction(run._contact, run._friction)
+        self.assertEqual(angular.pairs, ((shapes["pair"], shapes["ground"]),))
+        written = self._check_vertical(run, angular, model, SolverMonolithic.Precision.FP64)
+        values, _normals = _reference_samples(run, angular)
+        points = run._contact._batch.all_samples.points.numpy()[angular.sample_keys.numpy()]
+        left, right = values[points[:, 0] < 0].sum(), values[points[:, 0] > 0].sum()
+        self.assertGreater(left, 0.0)
+        self.assertGreater(right, 0.0)
+        np.testing.assert_allclose(written["load"][0], left + right, rtol=1e-12)
+
+    def test_failed_contact_start_zeroes_every_pair(self):
+        """A failed contact step start leaves stale geometry: every pair is zero and the start is flagged."""
+        model, _ = resting_scene(stack=True)
+        run = solver_for(model)
+        angular = _AngularFriction(run._contact, run._friction)
+        written = _step_and_load(run, angular)
+        self.assertTrue((written["load"] > 0).any())
+        flags = run._contact._batch.start_flags
+        saved = flags.numpy().copy()
+        flags.assign(np.array([2, 7, 1 << 2], dtype=np.int32))
+        angular.begin_step()
+        self.assertEqual(int(angular.start_flags.numpy()[0]), 2)
+        np.testing.assert_array_equal(angular.load.numpy(), 0.0)
+        np.testing.assert_array_equal(angular.normal.numpy(), 0.0)
+        flags.assign(saved)
+        angular.begin_step()
+        self.assertEqual(int(angular.start_flags.numpy()[0]), 0)
+        np.testing.assert_array_equal(angular.load.numpy(), written["load"])
+
     def test_sample_weights_and_cancelling_normals(self):
         """Masked, uncertified and frozen-sentinel samples carry no load; frozen weights scale it by w |g|;
         loads of opposite normals cancel to a zero normal with the load kept."""
@@ -617,6 +895,11 @@ class TestAngularPairLoad(unittest.TestCase):
                 # Copies: on the CPU numpy() shares the device memory.
                 distance, gradient = start.distance.numpy().copy(), start.gradient.numpy().copy()
                 loaded = keys[np.argsort(distance[keys])[:6]]
+                position = {int(k): i for i, k in enumerate(keys)}
+                base = _reference_samples(run, angular)[0]
+                altered = [position[int(k)] for k in loaded[:5]]
+                # Every altered sample carries load before it is altered.
+                self.assertTrue(np.all(base[altered] > 0))
                 soft_normal, orientation = start.soft_normal.numpy().copy(), start.orientation.numpy().copy()
                 uncertified = start.uncertified.numpy().copy()
                 uncertified[loaded[0]] = 1
@@ -635,6 +918,13 @@ class TestAngularPairLoad(unittest.TestCase):
                 loads, normals = _reference_loads(run, angular)
                 np.testing.assert_allclose(angular.load.numpy(), loads, rtol=1e-12)
                 np.testing.assert_allclose(angular.normal.numpy(), normals, atol=1e-12)
+                # Each alteration's effect under this policy, from the unaltered per-sample loads.
+                frozen, masked = policy == "frozen", policy == "mask"
+                factors = [0.0, 0.0 if masked else 1.0, 0.0 if frozen else 1.0, 0.25 if frozen else 1.0]
+                factors.append(2.0 if frozen else 1.0)
+                expected = base.copy()
+                expected[altered] *= factors
+                np.testing.assert_allclose(angular.load.numpy()[0], expected.sum(), rtol=1e-12)
                 # Two loaded samples of equal load and opposite normals, every other sample far away.
                 first, second = loaded[5], keys[np.argsort(distance[keys])[6]]
                 depth = distance[first]
@@ -660,6 +950,7 @@ class TestAngularPairLoad(unittest.TestCase):
                 self.assertGreater(float(angular.load.numpy()[0]), 0.0)
                 np.testing.assert_array_equal(angular.normal.numpy()[0], 0.0)
                 self.assertEqual(float(angular.coherence.numpy()[0]), 0.0)
+                self.assertEqual(int(angular.cancelled.numpy()[0]), 1)
 
 
 if __name__ == "__main__":
