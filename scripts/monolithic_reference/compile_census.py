@@ -26,14 +26,30 @@ starting cache entries, the ``WARP_*`` environment and the tool's sha256.
 reports the same per-module counts from the load lines; it cannot separate processes.
 
 ``verdict`` judges stage TT E2E E1 from a cold census (``--first``, empty starting cache)
-and a second census of the same checkout, device and cache: PASS when every gate module
-(``gate_prefixes``/``gate_patterns`` of the workload) has one content hash on the device,
-the second run built nothing, every workload item for the device ran and exited 0, and a
-negative control (a census of an earlier checkout with a gate module built under several
-hashes on the same device) is supplied. A refused binding (dirty or changed source, a
-``newton`` import outside the checkout, a workload copy that differs from the committed
-file, another tool) or a failed gate is FAIL; a non-empty starting cache or a Warp
+and a second census of the same checkout, device, cache and environment. PASS needs:
+
+* the workload the user approved (D1, sha256 ``WORKLOAD_V1_SHA256``), equal to the
+  committed file, used by both runs and passed to the verdict, every one of its items for
+  the device run in order and exited 0;
+* every Monolithic solver module that defines kernels (an import scan of the judged
+  checkout) built on the device, and every gate module (``gate_prefixes``/
+  ``gate_patterns``) with one content hash there;
+* nothing compiled or added to the cache by the second run;
+* a negative control: an unfiltered census from an empty cache, of a commit whose solver
+  tree is the trunk's (``REFERENCE_SOLVER_TREE``), with a gate module built under several
+  hashes on the same device.
+
+A refused binding (dirty or changed source, a ``newton`` import outside the checkout,
+another census tool, another device name or architecture) or a failed gate is FAIL; a
+non-empty starting cache, ``WARP_*`` variables other than ``WARP_CACHE_PATH``, or a Warp
 version other than the workload's is DIAGNOSTIC (outside the acceptance configuration).
+The verdict records the sha256 of the three census files. ``compiled`` counts compile
+events: parallel workers can compile the same hash at once, so ``duplicate_compiles``
+is reported apart from the distinct builds.
+
+``logs`` cannot separate the processes of interleaved logs; its counts are per log.
+The source binding is the HEAD and ``git status`` at the start and end of a run: an edit
+made and reverted while it runs is not detected.
 """
 
 import argparse
@@ -49,7 +65,12 @@ from pathlib import Path
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 WORKLOAD = TOOL.with_name("fixtures") / "compile_census_workload_v1.json"
-SCHEMA = 1
+# The workload approved by the user (D1, 2026-12-04; committed in dabad225).
+WORKLOAD_V1_SHA256 = "d74006cd1ad348a38788caa05bf7d1d26f38788162b7f59ee3726d59b4249db3"
+# Git tree of newton/_src/solvers/monolithic at trunk 765ac1e1: the negative control's solver code.
+REFERENCE_SOLVER_TREE = "9969c5f7f00bbf75edccc188a68537f08255d982"
+SOLVER_PACKAGE = "newton._src.solvers.monolithic"
+SCHEMA = 2
 
 ENTRY = re.compile(r"^wp_(?P<module>.+)_(?P<hash>[0-9a-f]{7})(?:\..+)?$")
 LOAD = re.compile(
@@ -97,7 +118,7 @@ def parse_log(text):
 
 
 def module_counts(entries, loads, device):
-    """Per module on one device class: sorted content hashes in the cache, compiled loads and compile seconds."""
+    """Per module on one device class: sorted content hashes in the cache, compile events and compile seconds."""
     cls = device_class(device)
     modules = {}
     for kind, module, digest in entries:
@@ -110,7 +131,12 @@ def module_counts(entries, loads, device):
             record["compiled"] += 1
             record["compile_s"] += load["ms"] / 1000.0
     return {
-        name: {"hashes": sorted(r["hashes"]), "compiled": r["compiled"], "compile_s": round(r["compile_s"], 3)}
+        name: {
+            "hashes": sorted(r["hashes"]),
+            "compiled": r["compiled"],
+            "duplicate_compiles": max(0, r["compiled"] - len(r["hashes"])),
+            "compile_s": round(r["compile_s"], 3),
+        }
         for name, r in sorted(modules.items())
     }
 
@@ -127,6 +153,41 @@ def _git(*command):
 
 def source_identity():
     return {"head": _git("rev-parse", "HEAD").strip(), "status": _git("status", "--porcelain").splitlines()}
+
+
+def solver_tree(head):
+    """Git tree of the solver package at ``head`` of this checkout, or None."""
+    done = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", f"{head}:newton/_src/solvers/monolithic"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def expected_gate_modules():
+    """Warp modules of every solver submodule that defines kernels, by importing the package of this checkout."""
+    import importlib  # noqa: PLC0415
+    import pkgutil  # noqa: PLC0415
+
+    import warp as wp  # noqa: PLC0415
+
+    package = importlib.import_module(SOLVER_PACKAGE)
+    names = []
+    for info in pkgutil.iter_modules(package.__path__, SOLVER_PACKAGE + "."):
+        importlib.import_module(info.name)
+        if wp.get_module(info.name).kernels:
+            names.append(info.name)
+    return sorted(names)
+
+
+def device_identity(device):
+    """Device name and architecture as the census process sees them."""
+    import warp as wp  # noqa: PLC0415
+
+    found = wp.get_device(device)
+    return {"name": found.name, "arch": getattr(found, "arch", None) if found.is_cuda else "cpu"}
 
 
 def workload_identity(path):
@@ -216,9 +277,11 @@ def run(*, workload_path, device, cache, output, only=()):
         "python": sys.executable,
         "warp_version": wp.config.version,
         "device": device,
+        "device_identity": device_identity(device),
         "cache": str(cache),
         "start_cache_entries": len(start_entries),
         "workload": {**workload_identity(workload_path), "version": workload.get("version")},
+        "workload_json_sha256": hashlib.sha256(json.dumps(workload, sort_keys=True).encode()).hexdigest(),
         "filtered": bool(only),
         "source": {"start": start, "end": source_identity()},
         "env": {k: v for k, v in os.environ.items() if k.startswith("WARP_") or k == "CUDA_VISIBLE_DEVICES"},
@@ -230,7 +293,9 @@ def run(*, workload_path, device, cache, output, only=()):
     census["gate_summary"] = {
         "modules": len(gate),
         "multi_hash": {name: len(r["hashes"]) for name, r in gate.items() if len(r["hashes"]) > 1},
+        "distinct_builds": sum(len(r["hashes"]) for r in gate.values()),
         "compiled": sum(r["compiled"] for r in gate.values()),
+        "duplicate_compiles": sum(r["duplicate_compiles"] for r in gate.values()),
         "compile_s": round(sum(r["compile_s"] for r in gate.values()), 1),
     }
     (output / "census.json").write_text(json.dumps(census, indent=2) + "\n")
@@ -248,10 +313,12 @@ def logs(paths):
     }
 
 
-def verdict(first, second, negative, *, workload):
+def verdict(first, second, negative, *, workload, expected_modules, tree_of=solver_tree):
     """Stage TT E1 conclusion (PASS, FAIL or DIAGNOSTIC) with its reasons."""
     fail, diagnostic = [], []
     device = first["device"]
+    workload_sha = hashlib.sha256(json.dumps(workload, sort_keys=True).encode()).hexdigest()
+    wanted = [i["id"] for i in workload.get("items", []) if device in i["devices"]]
     for name, census in (("first", first), ("second", second)):
         start, end = census["source"]["start"], census["source"]["end"]
         if start["status"] or end["status"]:
@@ -262,12 +329,17 @@ def verdict(first, second, negative, *, workload):
             fail.append(f"{name}: newton imported from {census['newton_file']}, outside {census['worktree']}")
         if not census["workload"]["frozen"]:
             fail.append(f"{name}: workload {census['workload']['path']} differs from the committed file")
-        if census["workload"]["sha256"] != first["workload"]["sha256"]:
-            fail.append(f"{name}: workload differs from the first run's")
+        if census["workload"]["sha256"] != WORKLOAD_V1_SHA256:
+            fail.append(f"{name}: workload is not the approved v1 file (D1)")
+        if census.get("workload_json_sha256") != workload_sha:
+            fail.append(f"{name}: the verdict's workload is not the one the run used")
         if census["tool_sha256"] != sha256(TOOL):
             fail.append(f"{name}: written by another census tool")
         if census.get("filtered"):
             fail.append(f"{name}: filtered workload")
+        ran = [i["id"] for i in census["items"]]
+        if ran != wanted:
+            fail.append(f"{name}: items {ran} are not the workload's items for {device}: {wanted}")
         missing = [i["id"] for i in census["items"] if i["status"] != "PASS"]
         if missing:
             fail.append(f"{name}: workload items not run or failed: {missing}")
@@ -275,15 +347,25 @@ def verdict(first, second, negative, *, workload):
             diagnostic.append(
                 f"{name}: Warp {census.get('warp_version')}, workload expects {workload.get('warp_version')}"
             )
+        overrides = sorted(k for k in census.get("env", {}) if k.startswith("WARP_") and k != "WARP_CACHE_PATH")
+        if overrides:
+            diagnostic.append(f"{name}: Warp environment overrides {overrides}")
     if second["source"]["start"]["head"] != first["source"]["start"]["head"]:
         fail.append("second run is on another commit")
     if (second["device"], second["cache"]) != (device, first["cache"]):
         fail.append("second run used another device or cache")
+    if second.get("device_identity") != first.get("device_identity") or not first.get("device_identity"):
+        fail.append(
+            f"device identity differs or is missing: {first.get('device_identity')} / {second.get('device_identity')}"
+        )
     if first["start_cache_entries"]:
         diagnostic.append(f"first run started with {first['start_cache_entries']} cache entries")
     gate = {name: r for name, r in first["modules"].items() if is_gate(name, workload)}
     if not gate:
         fail.append("no gate module was built")
+    absent = sorted(set(expected_modules) - set(gate))
+    if not expected_modules or absent:
+        fail.append(f"solver modules with kernels not built on {device}: {absent or 'empty import scan'}")
     multi = {name: r["hashes"] for name, r in gate.items() if len(r["hashes"]) > 1}
     if multi:
         fail.append(f"gate modules with several hashes on {device}: {sorted(multi)}")
@@ -294,11 +376,18 @@ def verdict(first, second, negative, *, workload):
     if negative is None:
         fail.append("negative control missing")
     else:
+        neg_head = negative["source"]["start"]["head"]
         neg_multi = [n for n, r in negative["modules"].items() if is_gate(n, workload) and len(r["hashes"]) > 1]
         if negative["device"] != device or not neg_multi:
             fail.append("negative control has no gate module with several hashes on this device")
-        elif negative["source"]["start"]["head"] == first["source"]["start"]["head"]:
+        if neg_head == first["source"]["start"]["head"]:
             fail.append("negative control was run on the judged commit")
+        if tree_of(neg_head) != REFERENCE_SOLVER_TREE:
+            fail.append(f"negative control {neg_head[:8]} does not have the trunk 765ac1e1 solver tree")
+        if negative.get("filtered") or negative.get("start_cache_entries"):
+            fail.append("negative control is filtered or did not start from an empty cache")
+        if any(i["status"] not in ("PASS", "NOT_PRESENT") for i in negative["items"]):
+            fail.append("negative control has failed workload items")
     conclusion = "FAIL" if fail else "DIAGNOSTIC" if diagnostic else "PASS"
     return {
         "e2e": "E1",
@@ -306,9 +395,13 @@ def verdict(first, second, negative, *, workload):
         "fail": fail,
         "diagnostic": diagnostic,
         "device": device,
+        "device_identity": first.get("device_identity"),
         "source_head": first["source"]["start"]["head"],
+        "newton_file": first["newton_file"],
+        "warp_version": first.get("warp_version"),
         "gate_modules": len(gate),
-        "gate_compiled_first": sum(r["compiled"] for r in gate.values()),
+        "expected_modules": len(expected_modules),
+        "gate_distinct_builds_first": sum(len(r["hashes"]) for r in gate.values()),
         "gate_compile_s_first": round(sum(r["compile_s"] for r in gate.values()), 1),
         "negative_control": None
         if negative is None
@@ -360,7 +453,11 @@ def main(argv=None):
         load(args.second),
         load(args.negative_control) if args.negative_control else None,
         workload=load(args.workload),
+        expected_modules=expected_gate_modules(),
     )
+    result["inputs"] = {
+        str(p): sha256(p) for p in (args.first, args.second, args.negative_control, args.workload) if p is not None
+    }
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(f"E1 {result['conclusion']}: " + "; ".join(result["fail"] + result["diagnostic"]))
     return 0 if result["conclusion"] == "PASS" else 1

@@ -4,6 +4,7 @@
 """Compile census: cache inventory, Warp load-line parsing, module hash counting and the stage TT E1 verdict."""
 
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -15,9 +16,13 @@ from pathlib import Path
 from scripts.monolithic_reference import compile_census as census_tool
 
 WORKLOAD = json.loads(census_tool.WORKLOAD.read_text())
+WORKLOAD_JSON = hashlib.sha256(json.dumps(WORKLOAD, sort_keys=True).encode()).hexdigest()
 GATE = "newton._src.solvers.monolithic.tet_assembly"
+OTHER_GATE = "newton._src.solvers.monolithic.contact_batch"
+EXPECTED = [GATE, OTHER_GATE]
 HEAD = "a" * 40
 OLD_HEAD = "b" * 40
+CUDA_ITEMS = [i["id"] for i in WORKLOAD["items"] if "cuda:0" in i["devices"]]
 
 PROBE_MODULE = """
 from typing import Any
@@ -49,9 +54,16 @@ for dtype in (wp.float64, wp.float32):
 """
 
 
+def _tree(head):
+    return census_tool.REFERENCE_SOLVER_TREE if head == OLD_HEAD else "f" * 40
+
+
 def _census(head=HEAD, *, hashes=1, items=None, start_entries=0, device="cuda:0"):
     """A census record as ``run`` writes it, with one gate module built under ``hashes`` content hashes."""
     worktree = "/w/Monolithic-tt"
+    if items is None:
+        ids = CUDA_ITEMS if device == "cuda:0" else [i["id"] for i in WORKLOAD["items"] if "cpu" in i["devices"]]
+        items = [{"id": i, "status": "PASS", "returncode": 0, "compiled": 0, "new_builds": 0} for i in ids]
     return {
         "schema": census_tool.SCHEMA,
         "tool": str(census_tool.TOOL),
@@ -60,27 +72,38 @@ def _census(head=HEAD, *, hashes=1, items=None, start_entries=0, device="cuda:0"
         "newton_file": worktree + "/newton/__init__.py",
         "warp_version": WORKLOAD["warp_version"],
         "device": device,
+        "device_identity": {"name": "NVIDIA GeForce RTX 5070 Ti Laptop GPU", "arch": 120},
         "cache": "/cache/e1",
         "start_cache_entries": start_entries,
-        "workload": {"path": "w.json", "sha256": "c" * 64, "frozen": True, "version": 1},
+        "workload": {"path": "w.json", "sha256": census_tool.WORKLOAD_V1_SHA256, "frozen": True, "version": 1},
+        "workload_json_sha256": WORKLOAD_JSON,
         "filtered": False,
         "source": {"start": {"head": head, "status": []}, "end": {"head": head, "status": []}},
-        "items": items
-        if items is not None
-        else [{"id": "quick-fp64", "status": "PASS", "returncode": 0, "compiled": 0, "new_builds": 0}],
+        "env": {"WARP_CACHE_PATH": "/cache/e1"},
+        "items": items,
         "modules": {
             GATE: {"hashes": [f"{i:07x}" for i in range(hashes)], "compiled": hashes, "compile_s": 1.0 * hashes},
+            OTHER_GATE: {"hashes": ["abcdef0"], "compiled": 1, "compile_s": 1.0},
             "warp._src.utils": {"hashes": ["1111111", "2222222"], "compiled": 2, "compile_s": 0.1},
         },
         "gate_summary": {"multi_hash": {GATE: hashes} if hashes > 1 else {}},
     }
 
 
-def _judge(first=None, second=None, negative="default"):
+def _judge(first=None, second=None, negative="default", workload=None, expected=None):
     first = first or _census()
     second = second or _census()
-    negative = _census(OLD_HEAD, hashes=49) if negative == "default" else negative
-    return census_tool.verdict(first, second, negative, workload=WORKLOAD)
+    if negative == "default":
+        negative = _census(OLD_HEAD, hashes=49)
+        negative["items"][0]["status"] = "NOT_PRESENT"  # the baseline predates warm
+    return census_tool.verdict(
+        first,
+        second,
+        negative,
+        workload=WORKLOAD if workload is None else workload,
+        expected_modules=EXPECTED if expected is None else expected,
+        tree_of=_tree,
+    )
 
 
 class TestCensusInventory(unittest.TestCase):
@@ -111,19 +134,21 @@ class TestCensusInventory(unittest.TestCase):
             },
         )
 
-    def test_load_lines_and_gate_scope(self):
-        """Parse compiled and cached loads per device; gate modules are the solver, reference scripts and unique kernels."""
+    def test_load_lines_duplicates_and_gate_scope(self):
+        """Parse compiled and cached loads per device; a hash compiled twice is one build and one duplicate; gate
+        modules are the solver, reference scripts, Monolithic examples and the two unique kernels."""
         text = textwrap.dedent(
             """\
             Module newton._src.solvers.monolithic.contact_batch 5f22d31 load on device 'cuda:0' took 1539.50 ms  (compiled)
+            Module newton._src.solvers.monolithic.contact_batch 5f22d31 load on device 'cuda:0' took 1500.00 ms  (compiled)
             noise Module test_x f6f3f8d load on device 'cpu' took 29.42 ms  (cached)
             """
         )
         loads = census_tool.parse_log(text)
-        self.assertEqual([(x["device"], x["kind"]) for x in loads], [("cuda:0", "compiled"), ("cpu", "cached")])
-        counts = census_tool.module_counts(set(), loads, "cuda:0")
-        self.assertEqual(counts["newton._src.solvers.monolithic.contact_batch"]["compiled"], 1)
-        self.assertNotIn("test_x", counts)
+        self.assertEqual([(x["device"], x["kind"]) for x in loads], [("cuda:0", "compiled")] * 2 + [("cpu", "cached")])
+        record = census_tool.module_counts(set(), loads, "cuda:0")["newton._src.solvers.monolithic.contact_batch"]
+        self.assertEqual((record["hashes"], record["compiled"], record["duplicate_compiles"]), (["5f22d31"], 2, 1))
+        self.assertNotIn("test_x", census_tool.module_counts(set(), loads, "cuda:0"))
         for name, gate in (
             ("newton._src.solvers.monolithic.producers", True),
             ("scripts.monolithic_reference.quick_scenes", True),
@@ -136,11 +161,20 @@ class TestCensusInventory(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(census_tool.is_gate(name, WORKLOAD), gate)
 
-    def test_workload_copy_outside_checkout_is_not_frozen(self):
+    def test_pinned_workload_is_the_committed_file(self):
+        """The approved workload sha256 is the file's; a copy outside the checkout is not 'frozen'."""
+        self.assertEqual(census_tool.sha256(census_tool.WORKLOAD), census_tool.WORKLOAD_V1_SHA256)
         with tempfile.TemporaryDirectory() as folder:
             copy_path = Path(folder) / "workload.json"
             copy_path.write_bytes(census_tool.WORKLOAD.read_bytes())
             self.assertFalse(census_tool.workload_identity(copy_path)["frozen"])
+
+    def test_import_scan_lists_solver_modules_with_kernels(self):
+        expected = census_tool.expected_gate_modules()
+        self.assertIn(GATE, expected)
+        self.assertIn("newton._src.solvers.monolithic.contact_pool", expected)
+        self.assertNotIn("newton._src.solvers.monolithic.config", expected)  # no kernel there
+        self.assertEqual(census_tool.solver_tree("765ac1e1"), census_tool.REFERENCE_SOLVER_TREE)
 
 
 class TestCensusProbe(unittest.TestCase):
@@ -187,6 +221,7 @@ class TestCensusVerdict(unittest.TestCase):
         result = _judge()
         self.assertEqual(result["conclusion"], "PASS", result)
         self.assertEqual(result["negative_control"]["head"], OLD_HEAD)
+        self.assertEqual(result["device_identity"]["arch"], 120)
 
     def test_verdict_records_tool_identity(self):
         """The verdict names its tool and sha256; a census written by another tool is refused."""
@@ -206,11 +241,14 @@ class TestCensusVerdict(unittest.TestCase):
         moved["source"]["end"]["head"] = OLD_HEAD
         self.assertFails(_judge(first=moved), "source changed")
 
-    def test_second_run_on_another_commit_or_cache_is_refused(self):
+    def test_second_run_on_another_commit_cache_or_device_is_refused(self):
         self.assertFails(_judge(second=_census(OLD_HEAD)), "another commit")
         other = _census()
         other["cache"] = "/cache/other"
         self.assertFails(_judge(second=other), "another device or cache")
+        gpu = _census()
+        gpu["device_identity"] = {"name": "NVIDIA RTX 5880 Ada Generation", "arch": 89}
+        self.assertFails(_judge(second=gpu), "device identity")
 
     def test_newton_import_outside_worktree_is_refused(self):
         outside = _census()
@@ -222,11 +260,30 @@ class TestCensusVerdict(unittest.TestCase):
         copied["workload"]["frozen"] = False
         self.assertFails(_judge(first=copied), "differs from the committed file")
 
+    def test_workload_not_d1_frozen_is_refused(self):
+        """A committed edit of the workload (another sha256 than the approved v1) is refused."""
+        edited = _census()
+        edited["workload"]["sha256"] = "e" * 64
+        self.assertFails(_judge(first=edited), "not the approved v1")
+
+    def test_verdict_workload_differs_from_census_is_refused(self):
+        """Judging with a narrowed workload than the run used is refused, even if it would hide a multi-hash."""
+        narrowed = copy.deepcopy(WORKLOAD)
+        narrowed["gate_prefixes"] = ["scripts.monolithic_reference."]
+        result = _judge(first=_census(hashes=3), workload=narrowed)
+        self.assertFails(result, "not the one the run used")
+
+    def test_census_items_differ_from_workload_is_fail(self):
+        for items in ([], [{"id": "quick-fp64", "status": "PASS"}]):
+            with self.subTest(items=len(items)):
+                self.assertFails(_judge(first=_census(items=items)), "not the workload's items")
+
     def test_missing_workload_item_is_fail(self):
         for status in ("NOT_PRESENT", "FAILED"):
             with self.subTest(status):
-                items = [{"id": "warm", "status": status}]
-                self.assertFails(_judge(first=_census(items=items)), "not run or failed")
+                census = _census()
+                census["items"][0]["status"] = status
+                self.assertFails(_judge(first=census), "not run or failed")
         filtered = _census()
         filtered["filtered"] = True
         self.assertFails(_judge(first=filtered), "filtered")
@@ -235,17 +292,27 @@ class TestCensusVerdict(unittest.TestCase):
         empty = _census()
         empty["modules"] = {"warp._src.utils": {"hashes": ["1111111"], "compiled": 1, "compile_s": 0.1}}
         self.assertFails(_judge(first=empty), "no gate module")
+        self.assertFails(_judge(expected=[*EXPECTED, "newton._src.solvers.monolithic.cloth"]), "not built")
+        self.assertFails(_judge(expected=[]), "empty import scan")
 
     def test_several_hashes_or_second_run_builds_fail(self):
         self.assertFails(_judge(first=_census(hashes=2)), "several hashes")
-        items = [{"id": "quick-fp64", "status": "PASS", "returncode": 0, "compiled": 3, "new_builds": 1}]
-        self.assertFails(_judge(second=_census(items=items)), "second run compiled 3")
+        second = _census()
+        second["items"][1].update(compiled=3, new_builds=1)
+        self.assertFails(_judge(second=second), "second run compiled 3")
 
     def test_negative_control_without_provenance_is_refused(self):
         self.assertFails(_judge(negative=None), "negative control missing")
         self.assertFails(_judge(negative=_census(OLD_HEAD, hashes=1)), "negative control has no gate module")
         self.assertFails(_judge(negative=_census(HEAD, hashes=49)), "on the judged commit")
         self.assertFails(_judge(negative=_census(OLD_HEAD, hashes=49, device="cpu")), "negative control has no gate")
+        other_tree = _census("c" * 40, hashes=49)
+        self.assertFails(_judge(negative=other_tree), "trunk 765ac1e1 solver tree")
+        warm = _census(OLD_HEAD, hashes=49, start_entries=5)
+        self.assertFails(_judge(negative=warm), "empty cache")
+        broken = _census(OLD_HEAD, hashes=49)
+        broken["items"][1]["status"] = "FAILED"
+        self.assertFails(_judge(negative=broken), "failed workload items")
 
     def test_nonempty_start_cache_is_diagnostic(self):
         result = _judge(first=_census(start_entries=12))
@@ -256,6 +323,9 @@ class TestCensusVerdict(unittest.TestCase):
         other["warp_version"] = "1.18.0"
         result = _judge(first=other, second=copy.deepcopy(other))
         self.assertEqual(result["conclusion"], "DIAGNOSTIC", result)
+        tuned = _census()
+        tuned["env"]["WARP_OPTIMIZATION_LEVEL"] = "1"
+        self.assertEqual(_judge(first=tuned)["conclusion"], "DIAGNOSTIC")
 
 
 if __name__ == "__main__":
