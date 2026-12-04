@@ -114,6 +114,16 @@ class TestContactFields(unittest.TestCase):
                 self.assertLessEqual(mask["max_masked_penetration"], mask["max_all_penetration"])
                 self.assertEqual(mask["masked_active_count"], len(mask["masked_active_keys"]))
 
+    def test_several_tets_are_rejected(self):
+        """contact_fields serves single-tet scenes; two tet actors are rejected (P9e K15)."""
+        from newton.examples.softbody.monolithic_recording import contact_fields  # noqa: PLC0415
+        from newton.tests.test_monolithic_tet_multibody import tet_solver  # noqa: PLC0415
+
+        run = tet_solver("cpu")
+        state = run.create_state(dt=0.001)
+        with self.assertRaisesRegex(ValueError, "Contact fields support at most one tet actor; the scene has 2"):
+            contact_fields(run, state)
+
 
 class TestGraspMetrics(unittest.TestCase):
     def test_frozen_definition(self):

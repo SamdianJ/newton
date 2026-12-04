@@ -20,6 +20,7 @@ to a state without such samples.
 
 import itertools
 import unittest
+import warnings
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -91,6 +92,48 @@ def impact_solver(device, precision, *, graph=False, **options):
         **settings,
     )
     return model, run
+
+
+def stacked_impact_solver(device, precision, *, graph=False):
+    """The impact cube with a second cube_r2 0.3 mm above it (inside the 0.5 mm tet contact thickness, so the
+    tet-tet contact carries load from the start), both falling at the impact speed, with tet contact on (P9e)."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_plane(width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    for z in (BOTTOM_Z + 0.5 * EDGE, BOTTOM_Z + 1.5 * EDGE + 3.0e-4):
+        builder.add_soft_mesh(
+            pos=wp.vec3(0.0, 0.0, z),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vel=wp.vec3(0.0, 0.0, -SPEED),
+            mesh=generate_cube(2),
+            particle_radius=RADIUS,
+            add_surface_mesh_edges=False,
+        )
+    model = builder.finalize(device=device)
+    with warnings.catch_warnings():
+        # The pre-compressed tet contact samples warn at construction and create_state.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        run = SolverMonolithic(
+            model,
+            precision=SolverMonolithic.Precision(precision),
+            pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+            use_cuda_graph=graph,
+            tet_rest_density=wp.full(model.tet_count, DENSITY, dtype=float, device=model.device),
+            contact_stiffness=1e7,
+            friction_coefficient=0.5,
+            friction_velocity_scale=0.01,
+            normal_smoothing=1e-4,
+            material_model="smith_log_stabilized",
+            mass_mode="consistent",
+            min_det_f_guard=0.2,
+            newton_max_iterations=20,
+            line_search_max_iterations=8,
+            linear_max_iterations=300,
+            publish_policy="current_iterate",
+            tet_contact={"normal_stiffness": 6.0e6, "thickness": 5.0e-4},
+        )
+        state = run.create_state(dt=DT)
+    return model, run, state
 
 
 def impact_configurations(device):
@@ -895,15 +938,52 @@ def test_restart_keeps_prescribed_cable_targets(test, device):
                     assert_zero_step_rates(test, x, state.particle_qd.numpy(), xn, CABLE_DT, precision, "rates")
 
 
+def test_restart_with_tet_contact(test, device):
+    """P9e: with two tet bodies and tet-tet contact, a shape-contact geometry restart at the second step's prediction
+    refreshes the tet contact at x_n, publishes the final assembled evaluation of the restarted iterate and its
+    diagnostics, and the tet contact itself never triggers it."""
+    for precision, graph in impact_configurations(device):
+        with test.subTest(precision=precision, graph=graph):
+            _model, run, state = stacked_impact_solver(device, precision, graph=graph)
+            control = run.create_control()
+            run.step(state, state, control, dt=DT)
+            test.assertEqual(run.last_stats.status, SolverMonolithic.Status.SUCCESS, run.last_stats.failure_reason)
+            test.assertEqual(run.last_stats.predictor_fallbacks, 0)
+            xn = state.particle_q.numpy().copy()
+            run.step(state, state, control, dt=DT)
+            stats, contact = run.last_stats, run._tet_contact
+            test.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS, stats.failure_reason)
+            test.assertEqual(stats.predictor_fallbacks, 1)
+            test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "contact_geometry")
+            test.assertTrue(stats.variational["predictor_fallback"]["reason"].startswith("Invalid contact geometry"))
+            # The tet contact's step start is x_n and its last evaluation is the published, assembled one.
+            np.testing.assert_array_equal(contact.start.numpy(), xn)
+            test.assertEqual(contact.assembled_generation, contact.evaluation_generation)
+            published = run.get_tet_contact_diagnostics(state)
+            test.assertGreater(published["active"], 0)
+            test.assertEqual(published["inside_samples"], 0)
+            # The published summary is the restarted iterate's: re-evaluated at the published state, the loaded
+            # contacts and their summed load agree (the candidate set is refreshed from the published state here).
+            loads = (published["active"], published["compressive_load_n"])
+            contact.begin_step(state)
+            contact.evaluate(wp.zeros_like(state.particle_q), DT)
+            summary = contact.summary.numpy().astype(np.float64)
+            test.assertEqual(int(summary[1]), loads[0])
+            tolerance = 1e-12 if precision == "fp64" else 1e-5
+            test.assertAlmostEqual(summary[2], loads[1], delta=tolerance * loads[1])
+
+
 def test_restart_trigger_table(test, device):
     """Only the shape-contact geometry guard, with code 2 or 5, restarts a failed predictor evaluation."""
     _, impact = impact_solver(device, "fp64")
     cloth_cable, _ = cloth_and_cable_solver(device=device)
     points, chains = strands()
     grounded, _ = cable_contact_solver(points, chains, ground=-0.01, device=device)
+    # P9e: several tets (the tet check's message is a callable) and the tet-tet contact checks.
+    _, stacked, _ = stacked_impact_solver(device, "fp64")
     restart = {int(ContactStatus.INVALID_GEOMETRY), int(ContactStatus.UNCERTIFIED_BOUNDARY)}
     seen = set()
-    for run in (impact, cloth_cable, grounded):
+    for run in (impact, cloth_cable, grounded, stacked):
         problem = run._problem
         for producer in problem.producers:
             for index, binding in enumerate(producer.checks):
@@ -958,8 +1038,12 @@ def test_restart_trigger_table(test, device):
         ("cloth_contact", 1),
         ("cable_contact", 0),
         ("cable_contact", 1),
+        ("tet_contact", 0),
+        ("tet_contact", 1),
     }
     test.assertLessEqual(required, seen)
+    multi_tet = next(p for p in stacked._problem.producers if p.name == "tet").checks[0]
+    test.assertTrue(callable(multi_tet[3]), "several tets report through a callable message")
     test.assertTrue(any(name.startswith("cloth_") and name != "cloth_contact" for name, _ in seen), seen)
     test.assertTrue(any(name.startswith("cable_") and name != "cable_contact" for name, _ in seen), seen)
     tet = next(p for p in impact._problem.producers if p.name == "tet").checks[0]
@@ -981,6 +1065,7 @@ for _test in (
     test_restart_paths_agree_with_joints_and_cable_contact,
     test_restart_paths_agree_with_cable_friction,
     test_restart_keeps_prescribed_cable_targets,
+    test_restart_with_tet_contact,
     test_restart_trigger_table,
 ):
     add_function_test(TestMonolithicSolverPredictorFallback, _test.__name__, _test, devices=get_test_devices())

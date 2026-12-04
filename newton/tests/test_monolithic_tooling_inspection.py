@@ -28,8 +28,10 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 1: name -> (binding, unit, frame). A change here needs a new schema version.
-FIELDS_V1 = {
+# Frozen schema version 3: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields. The
+# P9d-INSP-01 trunk change also targets 2, so the stage merged later keeps the next number (user 2026-11-29).
+FIELDS_V3 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -40,6 +42,8 @@ FIELDS_V1 = {
     "rigid_omega": ("state", "rad/s", "world"),
     "cable_theta": ("state", "rad", "material"),
     "contact_particle_force": ("state", "N", "world"),
+    "tet_contact_particle_force": ("state", "N", "world"),
+    "tet_contact_summary": ("state", "1|1|N|m|1", "none"),
     "contact_body_force": ("state", "N|N m", "world"),
     "contact_joint_force": ("state", "joint_force", "joint"),
     "contact_cable_torque": ("state", "N m", "material"),
@@ -55,15 +59,17 @@ FIELDS_V1 = {
     "producer_energy": ("last_evaluation", "J", "none"),
     "tet_min_det_f": ("last_evaluation", "1", "none"),
     "tet_det_f": ("derived", "1", "element"),
+    "tet_element_tet": ("static", "1", "element"),
     "contact_identity": ("last_evaluation", "1", "none"),
     "contact_source": ("last_evaluation", "1", "none"),
     "contact_target": ("last_evaluation", "1", "none"),
     "contact_wrench": ("last_evaluation", "N|N m", "world"),
     "pair_source": ("last_evaluation", "1", "none"),
     "pair_target": ("last_evaluation", "1", "none"),
+    "pair_tet": ("last_evaluation", "1", "none"),
     "pair_wrench": ("last_evaluation", "N|N m", "world"),
 }
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V1.items() if binding in ("last_evaluation", "derived")}
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V3.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -85,7 +91,8 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 1 and round-trip it through disk."""
+    """Freeze schema version 3 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields) and
+    round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -93,13 +100,15 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 1)
-            test.assertEqual(inspection.SCHEMA_VERSION, 1)
+            test.assertEqual(schema["schema_version"], 3)
+            test.assertEqual(inspection.SCHEMA_VERSION, 3)
+            for name in ("tet_contact_particle_force", "tet_contact_summary"):
+                test.assertEqual(schema["absent"][name], "tet contact not enabled")
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V1))
+            test.assertEqual(names, set(FIELDS_V3))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V1[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -107,7 +116,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V1[name][0]
+                binding = FIELDS_V3[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):
@@ -594,6 +603,110 @@ def check_guards(test, device, precision):
     test.assertTrue(run.last_stats.converged)
 
 
+def test_predictor_fallback_scalar(test, device):
+    """The capture's scalars record the S-003 restart from the step start: 0 for an ordinary step, 1 for a step
+    whose prediction was forced out of the local domain."""
+    from unittest import mock  # noqa: PLC0415
+
+    run, state, control = chain(device, "fp64")
+    step_chain(run, state, control, 0)
+    test.assertEqual(inspection.capture(run, state)["schema"]["scalars"]["predictor_fallbacks"], 0)
+    domain, forced = type(run)._domain, []
+
+    def outside_once(solver, accepted):
+        if not forced:
+            forced.append(accepted)
+            return False
+        return domain(solver, accepted)
+
+    with mock.patch.object(type(run), "_domain", outside_once):
+        step_chain(run, state, control, 1)
+    test.assertEqual(len(forced), 1)
+    test.assertEqual(run.last_stats.predictor_fallbacks, 1, run.last_stats.failure_reason)
+    test.assertEqual(inspection.capture(run, state)["schema"]["scalars"]["predictor_fallbacks"], 1)
+
+
+def test_tet_contact_capture(test, device):
+    """With tet contact the capture exports the published split force and summary as state fields with their
+    units and meanings, equal to the state, and the contact force meaning names the tet contact share; they
+    round-trip through disk."""
+    from newton.tests.test_monolithic_contact_tet import contact_solver, plates  # noqa: PLC0415
+
+    run, state, _ranges = contact_solver(device, plates(2.0e-4), fixed=(0,))
+    run.step(state, state, run.create_control(), dt=0.001)
+    result = inspection.capture(run, state)
+    schema, arrays = result["schema"], result["arrays"]
+    history = state._monolithic_coupled
+    for name in ("tet_contact_particle_force", "tet_contact_summary"):
+        test.assertNotIn(name, schema["absent"])
+        spec = schema["fields"][name]
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name])
+        test.assertIn("tet_contact enabled", spec["valid_when"])
+        np.testing.assert_array_equal(arrays[name], getattr(history, name).numpy())
+    test.assertIn("tet-tet", schema["fields"]["tet_contact_summary"]["meaning"])
+    test.assertIn("tet_contact_particle_force", schema["fields"]["contact_particle_force"]["meaning"])
+    test.assertGreater(arrays["tet_contact_summary"][1], 0)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "capture"
+        inspection.save_capture(result, path)
+        loaded = inspection.load_capture(path)
+        np.testing.assert_array_equal(loaded["arrays"]["tet_contact_summary"], arrays["tet_contact_summary"])
+
+
+def test_several_tets_capture(test, device):
+    """Schema 3 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
+    from newton.tests.test_monolithic_tet_multibody import (  # noqa: PLC0415
+        face_tet_by_position,
+        make_solver,
+        tet_builder,
+    )
+
+    builder, cables = tet_builder(ground=True, cable=True)
+    model = builder.finalize(device=device)
+    run = make_solver(model, cable_inputs=cables)
+    state = run.create_state(dt=0.001)
+    run.step(state, state, run.create_control(), dt=0.001)
+    test.assertTrue(run.last_stats.converged, run.last_stats)
+    result = inspection.capture(run, state)
+    schema, arrays = result["schema"], result["arrays"]
+    test.assertEqual(schema["schema_version"], 3)
+    # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
+    centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
+    element_tet = np.where(centers < 0.05, 0, 1)
+    np.testing.assert_array_equal(arrays["tet_element_tet"], element_tet)
+    # min det F checked independently of the solver's per-tet slots: the capture's per-element det F (its own
+    # kernel on the published step) grouped by the rest-position element -> tet map. The capture field
+    # tet_min_det_f is the global scalar; the per-tet tuple is Stats.variational["per_tet_min_det_f"].
+    stats = run.last_stats
+    per_tet = stats.variational["per_tet_min_det_f"]
+    test.assertNotIn("tet_min_det_f", stats.variational)
+    test.assertEqual(len(per_tet), 2)
+    for k in (0, 1):
+        test.assertEqual(per_tet[k], float(arrays["tet_det_f"][element_tet == k].min()), f"tet {k}")
+    test.assertEqual(stats.min_det_f, float(arrays["tet_det_f"].min()))
+    test.assertEqual(arrays["tet_min_det_f"].shape, (1,))
+    test.assertEqual(arrays["tet_min_det_f"].item(), stats.min_det_f)
+    pairs = run.last_stats.variational["actor_contact_pairs"]
+    expected = [p["tet"] if p["source"] == -1 else -1 for p in pairs]
+    test.assertEqual(sorted(t for t in expected if t >= 0), [0, 1])
+    np.testing.assert_array_equal(arrays["pair_tet"], expected)
+    test.assertTrue((arrays["pair_tet"][arrays["pair_source"] != -1] == -1).all())
+    # Each tet-shape pair wrench is the sum of the records of its tet's faces.
+    faces = run._contact._batch.all_samples.faces.numpy()[arrays["contact_identity"].astype(np.int64)]
+    face_tet = face_tet_by_position(model)
+    for index in np.flatnonzero(arrays["pair_source"] == -1):
+        mask = (arrays["contact_source"] == -1) & (face_tet[faces] == arrays["pair_tet"][index])
+        mask &= arrays["contact_identity"].astype(np.int64) >= run._contact.legacy_count
+        wrench = arrays["pair_wrench"][index]
+        # The summation order differs (fixed tree vs. sequential): components that cancel to ~1e-20 differ there.
+        np.testing.assert_allclose(
+            wrench,
+            arrays["contact_wrench"][mask].astype(np.float64).sum(axis=0),
+            rtol=1e-12,
+            atol=1e-12 * np.abs(wrench).max(),
+        )
+
+
 class TestToolingInspection(unittest.TestCase):
     pass
 
@@ -610,6 +723,9 @@ for function in (
     test_cable_contact_capture,
     test_self_collision_capture,
     test_guards,
+    test_several_tets_capture,
+    test_tet_contact_capture,
+    test_predictor_fallback_scalar,
 ):
     add_function_test(TestToolingInspection, function.__name__, function, devices=get_test_devices())
 

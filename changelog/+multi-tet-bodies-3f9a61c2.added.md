@@ -1,0 +1,1 @@
+Accept several disjoint tetrahedral bodies in the experimental monolithic solver: each connected tet component is its own actor and convergence group (``tet_<k>_x``), sharing one tet objective, with per-tet min det F, inversion attribution and per-tet tet-shape contact pair diagnostics.

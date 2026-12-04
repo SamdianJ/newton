@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "description": "DRAFT tet-tet contact method parameters (plan K3, K12), AWAITING USER APPROVAL; initial values only. The stiffness follows the K12 estimate (E1 bottom interface pressure about 785 Pa from two 64 g blocks on 40 mm x 40 mm, intrusion <= 0.25 eps -> about 6e6 Pa/m). Values are frozen into tet_contact_method_frozen_v1.json only after the PR3b stiffness sweep. Capacities are omitted, so the solver defaults of K3 apply; see tet_contact_survey for a capacity suggestion. The runner passes only the tet_contact object to SolverMonolithic. TODO(P9e PR3a): the tet-tet penalty law must be defined by a solver key, tet_contact.normal_smoothing (smoothing width of the tet-tet penalty), added here when PR3a fixes it; tet_contact_criteria reads only that key and reports the energy criterion of tet-contact runs as NOT_AVAILABLE while it is absent.",
+  "tet_contact": {
+    "normal_stiffness": 6000000.0,
+    "thickness": 0.0005,
+    "candidate_padding": 0.0005
+  }
+}

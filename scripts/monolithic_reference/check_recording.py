@@ -120,6 +120,14 @@ _RIGID_FIELDS = {
 }
 
 
+def require_single_tet(actors, tool):
+    """Reject an actor table with several tet actors (one per connected tet body): ``tool`` serves single-tet
+    robot recordings only (P9e K15)."""
+    count = sum(actor.kind == "tet" for actor in actors.actors)
+    if count > 1:
+        raise ValueError(f"{tool} supports at most one tet actor; the actor table has {count} tet actors")
+
+
 def _recording_layout(reference, actual, *, native=False):
     """Authenticate canonical ownership from matching saved Model arrays."""
     import warp as wp  # noqa: PLC0415
@@ -190,6 +198,7 @@ def _recording_layout(reference, actual, *, native=False):
     model.world_count = max(0, int(model.body_world.array.max()) + 1)
     model.device = wp.get_device("cpu")
     table = ActorTable.from_model(model)
+    require_single_tet(table, "Recording migration")
     if tuple(actor.kind for actor in table.actors) != ("articulation", "tet"):
         raise ValueError("Recording migration requires canonical A+T without rigid actors")
     return table

@@ -259,8 +259,43 @@ def test_actor_contact_trajectories(test, device):
                 compare_actor_contact_recordings(*paths, **options)
 
 
+def test_full_system_several_tets(test, device):
+    """The complete-system audit reads the whole tet row range: two tets on the ground pass per tet block."""
+    from newton.tests.test_monolithic_tet_multibody import make_solver, tet_builder  # noqa: PLC0415
+    from scripts.monolithic_reference.contact_routes import pooled_audit_route  # noqa: PLC0415
+
+    options = {
+        "contact_stiffness": 1e7,
+        "friction_coefficient": 0.5,
+        "normal_smoothing": 1e-4,
+        "pcg_mode": "production",
+        "use_cuda_graph": device.is_cuda,
+    }
+
+    def build():
+        return tet_builder(ground=True)[0].finalize(device=device)
+
+    run = make_solver(build(), contact_candidate_capacity=4096, **options)
+    with pooled_audit_route():
+        complete = make_solver(build(), contact_factor_capacity=0, **options)
+    audit = ContactSystemAudit(run, complete)
+    state = run.create_state(dt=0.001)
+    for _ in range(2):
+        run.step(state, state, run.create_control(), dt=0.001)
+        test.assertTrue(run.last_stats.converged, run.last_stats)
+        result = audit.evaluate()
+        test.assertEqual(result["status"], "PASS_FULL_RESIDUAL", result)
+        test.assertEqual(list(result["blocks"]), ["global", "tet_0_x", "tet_1_x"])
+
+
 class TestContactSystemAudit(unittest.TestCase):
-    pass
+    def test_actor_coupling_roles_reject_several_tets(self):
+        """Actor coupling roles serve one tet; an actor table with two tet actors is rejected (P9e K15)."""
+        from newton.tests.test_monolithic_tet_multibody import tet_solver  # noqa: PLC0415
+
+        run = tet_solver("cpu")
+        with self.assertRaisesRegex(ValueError, "Actor coupling supports at most one tet actor; .* has 2"):
+            coupling.roles(run.model, run._actors)
 
 
 for device in get_test_devices():
@@ -271,6 +306,7 @@ for device in get_test_devices():
         "test_full_system_detects_miss",
         "test_actor_system_report",
         "test_actor_contact_trajectories",
+        "test_full_system_several_tets",
     ):
         add_function_test(TestContactSystemAudit, name, globals()[name], devices=[device])
 
