@@ -14,7 +14,7 @@ from .material_batch import _DeviceRecords
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @cache
@@ -255,3 +255,19 @@ class CableGauges:
         solver._graphs.run(
             "cable_gauge_project", (), [*buffers, self.direction_terms, *reduction.buffers()], execute, warmup=False
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        cable = _record_type(dtype)
+        wp.overload(_gauge_terms, {"cables": wp.array[cable], "terms": scalars2d})
+        wp.overload(_factor_modes, {"values": scalars, "weights": scalars})
+        wp.overload(_qualify, {"sums": scalars2d, "tolerance": dtype, "summary": scalars2d})
+        wp.overload(_direction_terms, {"delta": scalars})
+        wp.overload(_project, {"delta": scalars})
+
+
+_declare_overloads()

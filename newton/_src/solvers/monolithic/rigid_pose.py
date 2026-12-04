@@ -16,6 +16,8 @@ from .articulation import _rotation_step
 from .articulation_state import _store_rates
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _predict_pose(
@@ -141,3 +143,68 @@ def _pose_coordinates(com: wp.array[Any], rotation: wp.array[Any], rows: wp.arra
     if j < 3:
         value = type(output[0])(wp.abs(com[i][j]))
     output[rows[i, j]] = value
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, quat in ((wp.float32, wp.vec3f, wp.quatf), (wp.float64, wp.vec3d, wp.quatd)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        quats = wp.array[quat]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(
+            _predict_pose,
+            {
+                "predicted_com": vectors,
+                "predicted_step": vectors,
+                "quat_n": quats,
+                "omega": vectors,
+                "h_arg": scalars,
+                "com": vectors,
+                "rotation": quats,
+                "step": vectors,
+                "rotation_step": quats,
+            },
+        )
+        wp.overload(
+            _derive_steps,
+            {
+                "com": vectors,
+                "rotation": quats,
+                "tn": vectors,
+                "quat_n": quats,
+                "step": vectors,
+                "rotation_step": quats,
+            },
+        )
+        wp.overload(
+            _recover,
+            {
+                "step": vectors,
+                "rotation_step": quats,
+                "h_arg": scalars,
+                "v": vectors,
+                "omega": vectors,
+                "sym": scalars2d,
+            },
+        )
+        wp.overload(_pose_difference, {"ta": vectors, "qa": quats, "tb": vectors, "qb": quats, "out": scalars})
+        wp.overload(_pose_coordinates, {"com": vectors, "rotation": quats, "output": scalars})
+        trial = {
+            "step": vectors,
+            "rotation_step": quats,
+            "direction": scalars,
+            "alpha_arg": scalars,
+            "tn": vectors,
+            "quat_n": quats,
+            "out_step": vectors,
+            "out_rotation_step": quats,
+            "out_com": vectors,
+            "out_rotation": quats,
+        }
+        wp.overload(_trial, trial)
+        if dtype == wp.float64:  # an FP32 direction with a host-scalar step size on FP64 poses
+            wp.overload(_trial, trial | {"direction": wp.array[wp.float32], "alpha_arg": dtype})
+
+
+_declare_overloads()

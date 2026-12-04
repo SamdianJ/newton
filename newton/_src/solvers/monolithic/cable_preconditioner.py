@@ -977,3 +977,45 @@ class CablePreconditioner:
                         dense[BLOCK * b : BLOCK * b + BLOCK, columns] = right[o]
             factors.append(dense[: end - start])
         return factors
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(_assemble_rows, {"values": scalars, "scale": scalars, "band": scalars, "assembled": scalars2d})
+        wp.overload(
+            _load_blocks,
+            {"assembled": scalars2d, "shifts": scalars, "regularization": dtype, "d": scalars3d, "coupling": scalars3d},
+        )
+        wp.overload(
+            _factor_odd,
+            {"d": scalars3d, "coupling": scalars3d, "left_w": scalars3d, "right_w": scalars3d, "tolerance": dtype},
+        )
+        wp.overload(_factor_even, {"d": scalars3d, "coupling": scalars3d, "left_w": scalars3d, "right_w": scalars3d})
+        wp.overload(_factor_root, {"d": scalars3d, "tolerance": dtype})
+        wp.overload(_select_shift, {"shifts": scalars, "used": scalars, "step_max": scalars})
+        wp.overload(
+            _adopt_retry,
+            {
+                "retry_d": scalars3d,
+                "retry_left": scalars3d,
+                "retry_right": scalars3d,
+                "d": scalars3d,
+                "left_w": scalars3d,
+                "right_w": scalars3d,
+            },
+        )
+        wp.overload(_gather, {"rhs": scalars, "r": scalars2d})
+        wp.overload(_forward_odd, {"lower": scalars3d, "r": scalars2d})
+        wp.overload(_forward_even, {"left_w": scalars3d, "right_w": scalars3d, "r": scalars2d})
+        wp.overload(_solve_root, {"lower": scalars3d, "r": scalars2d})
+        wp.overload(_backward_odd, {"lower": scalars3d, "left_w": scalars3d, "right_w": scalars3d, "r": scalars2d})
+        wp.overload(_scatter, {"r": scalars2d, "result": scalars})
+        # cable_operator._band reads this module's Band records; cable_operator cannot import this module.
+        wp.overload(_band, {"batches": wp.array[_record_type(dtype)], "scale": scalars, "band": scalars})
+
+
+_declare_overloads()

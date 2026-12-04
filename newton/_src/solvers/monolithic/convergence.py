@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 class Unit(enum.IntEnum):
@@ -342,3 +342,32 @@ class Criterion:
             device=self.groups.device,
         )
         wp.utils.array_sum(self.squares, out=self.square_sum)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        wp.overload(_group_reference, {"reference": scalars, "block": scalars})
+        wp.overload(
+            _row_tolerance,
+            {
+                "magnitude": scalars,
+                "block": scalars,
+                "absolute": scalars,
+                "relative": scalars,
+                "noise": scalars,
+                "tau": scalars,
+                "physical": scalars,
+            },
+        )
+        wp.overload(
+            _rounding, {"values": scalars, "coordinates": scalars, "contributions": scalars, "magnitude": scalars}
+        )
+        wp.overload(
+            _assess_rows,
+            {"residual": scalars, "tau": scalars, "physical": scalars, "worst": scalars, "squares": scalars},
+        )
+
+
+_declare_overloads()

@@ -17,7 +17,7 @@ from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.kernel
@@ -641,3 +641,14 @@ class _MonolithicProblem:
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(_energy_terms, {"values": scalars, "absolute": scalars, "terms": scalars2d})
+
+
+_declare_overloads()

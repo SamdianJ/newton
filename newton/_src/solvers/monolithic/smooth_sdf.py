@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 
 @cache
 def _sdf_type(dtype):
@@ -275,3 +277,17 @@ class SmoothSDFSet:
             wp.launch(_check_coefficients, actual.size, [actual, frozen, self._flag], device=actual.device)
         if self._flag.numpy()[0]:
             raise ValueError("Smooth SDF coefficients changed; rebuild the solver")
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        sdf = _sdf_type(dtype)
+        wp.overload(sample_smooth, {"sdf": sdf, "points": vectors, "output": scalars2d})
+        wp.overload(_check_coefficients, {"actual": scalars, "frozen": scalars})
+
+
+_declare_overloads()

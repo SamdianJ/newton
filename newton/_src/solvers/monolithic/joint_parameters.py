@@ -11,6 +11,8 @@ import warp as wp
 from ...sim import JointTargetMode, JointType, Model
 from .actors import _joint_layout
 
+wp.set_module_options({"enable_backward": False})
+
 
 def _floating_roots(model: Model, joints) -> np.ndarray:
     """Return the FREE world-root joints among ``joints``: the floating bases of their trees."""

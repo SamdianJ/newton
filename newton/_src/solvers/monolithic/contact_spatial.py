@@ -18,6 +18,8 @@ from .contact_query import _ContactQuery
 from .contact_sampling import BOX_TRIANGLES, _surface_samples
 from .contact_sweep import _ArticulationSweep, _length_upper, _product_upper, _sum_upper
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.func_native("""
     wp::uint64 bits;
@@ -756,3 +758,25 @@ class _ContactSpatial:
         if dropped and warn:
             warnings.warn(f"Contact query capacity dropped {dropped} candidates", RuntimeWarning, stacklevel=2)
         return dropped
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for vector, transform in ((wp.vec3f, wp.transformf), (wp.vec3d, wp.transformd)):
+        vectors = wp.array[vector]
+        transforms = wp.array[transform]
+        wp.overload(_material_reach, {"x0": vectors, "x1": vectors, "directors": vectors})
+        wp.overload(
+            _patch_bounds,
+            {
+                "transforms": transforms,
+                "x0": vectors,
+                "x1": vectors,
+                "poses0": transforms,
+                "com0": vectors,
+                "com1": vectors,
+            },
+        )
+
+
+_declare_overloads()

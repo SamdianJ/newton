@@ -36,8 +36,10 @@ from .cable_contact_geometry import (
 )
 from .cloth_contact_point_cloud import _bucket, _cell, _finish_query
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool, _ContactRows
+from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .segment_graph import _SegmentGraphCache
+
+wp.set_module_options({"enable_backward": False})
 
 #: Longest current segment over its rest length that the candidate grid covers; a longer one fails the refresh.
 MAX_STRETCH = 1.5
@@ -731,3 +733,32 @@ class _CableContact:
             )
         self.assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        candidates = _pool_types(dtype)[0]
+        tables = _table_type(dtype)
+        wp.overload(_check_segments, {"tables": tables, "x": vectors, "width": dtype})
+        wp.overload(_build_segment_grid, {"tables": tables, "x": vectors, "width": dtype})
+        wp.overload(_query_samples, {"tables": tables, "x": vectors, "start": vectors, "width": dtype, "margin": dtype})
+        wp.overload(
+            _respond,
+            {
+                "tables": tables,
+                "start": vectors,
+                "steps": vectors,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "candidates": candidates,
+                "overlaps": scalars,
+                "loads": scalars,
+            },
+        )
+        wp.overload(_finish_summary, {"loads": scalars, "overlaps": scalars, "summary": scalars})
+
+
+_declare_overloads()

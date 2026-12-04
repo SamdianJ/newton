@@ -9,10 +9,13 @@ import numpy as np
 import warp as wp
 
 from .cable import _transport, _transport_differential
-from .contact import _failure, _reset_flags
+from .contact import _failure, _geometry_type, _reset_flags, _response_type
 from .contact_actor import _absolute_matrix, _center, _point_column, _point_column_magnitude
-from .contact_batch import _project_contact_column
+from .contact_batch import _batch_types, _project_contact_column
+from .contact_pool import _pool_types
 from .contact_roundoff import _abs_vector
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.kernel
@@ -320,3 +323,58 @@ class _MaterialSurface:
 
     def buffers(self):
         return tuple(getattr(self, name) for name in self._buffer_fields)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        vectors2d = wp.array2d[vector]
+        candidates = _pool_types(dtype)[0]
+        samples, support = _batch_types(dtype)
+        geometry = _geometry_type(dtype)
+        response = _response_type(dtype)
+        wp.overload(
+            _surface,
+            {
+                "coordinates": vectors,
+                "normals": vectors,
+                "x": vectors,
+                "anchor_x": vectors,
+                "anchor_d": vectors,
+                "theta": scalars,
+                "points": vectors,
+                "directions": vectors,
+                "jacobian": vectors2d,
+                "x_steps": vectors,
+                "start_offsets": vectors,
+                "point_steps": vectors,
+            },
+        )
+        wp.overload(_difference, {"a": vectors, "b": vectors, "out": vectors})
+        wp.overload(_copy_surface, {"samples": samples, "points": vectors, "normals": vectors})
+        wp.overload(
+            _project_surface,
+            {
+                "samples": samples,
+                "support": support,
+                "geometry": geometry,
+                "points": vectors,
+                "jacobian": vectors2d,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rigid_com": vectors,
+                "normal": vectors,
+                "tangent": vectors,
+                "weights": scalars2d,
+                "local_r": vectors,
+                "candidates": candidates,
+                "response": response,
+            },
+        )
+
+
+_declare_overloads()

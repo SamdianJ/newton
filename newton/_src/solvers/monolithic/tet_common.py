@@ -17,6 +17,8 @@ from .tet_material import (
     _evaluate_rest_volumes,
 )
 
+wp.set_module_options({"enable_backward": False})
+
 
 class TetEvaluationStatus(enum.IntEnum):
     SUCCESS = 0
@@ -246,3 +248,13 @@ def _validate_evaluation(model, args):
         if array.dtype != dtype or array.shape != shape or array.device != model.device:
             raise ValueError("tet workspace has incompatible dtype, shape or device")
     return native
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for vector in (wp.vec3f, wp.vec3d):
+        vectors = wp.array[vector]
+        wp.overload(_validate_candidate_particles, {"candidate": vectors, "positions": vectors, "velocities": vectors})
+
+
+_declare_overloads()

@@ -11,8 +11,10 @@ import warp as wp
 
 from .contact import _penalty64
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool, _ContactRows
+from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .segment_graph import _SegmentGraphCache
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
@@ -651,3 +653,68 @@ class _PointCloudContact:
             )
         self.assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        scalars2d = wp.array2d[dtype]
+        candidates = _pool_types(dtype)[0]
+        wp.overload(
+            _evaluate_local,
+            {
+                "separation": vectors,
+                "slip": vectors,
+                "thickness": scalars2d,
+                "areas": scalars2d,
+                "length": dtype,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "mu": dtype,
+                "falloff": dtype,
+                "energy": scalars2d,
+                "residual": vectors,
+                "tangent": matrices,
+                "loads": scalars2d,
+            },
+        )
+        wp.overload(_check_grid_coordinates, {"x": vectors, "width": dtype})
+        wp.overload(_build_grid, {"x": vectors, "width": dtype})
+        wp.overload(
+            _query_points,
+            {
+                "x": vectors,
+                "start": vectors,
+                "reference": vectors,
+                "thickness": scalars,
+                "width": dtype,
+                "length": dtype,
+                "padding": dtype,
+                "smoothing": dtype,
+                "self_exclusion_ratio": dtype,
+            },
+        )
+        wp.overload(
+            _point_candidates,
+            {
+                "start": vectors,
+                "steps": vectors,
+                "sample_area": scalars,
+                "node_area": scalars,
+                "thickness": scalars,
+                "length": dtype,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "mu": dtype,
+                "falloff": dtype,
+                "candidates": candidates,
+                "loads": scalars,
+            },
+        )
+        wp.overload(_finish_summary, {"loads": scalars, "summary": scalars})
+
+
+_declare_overloads()

@@ -12,6 +12,8 @@ from ...geometry.sdf_texture import TextureSDFData, _read_cell_corners
 from ...geometry.soft_contacts_sdf import _shape_frames
 from ...geometry.types import GeoType
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel(enable_backward=False)
 def _sdf_boundary_lower(

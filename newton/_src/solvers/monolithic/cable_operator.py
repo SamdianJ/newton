@@ -327,3 +327,17 @@ class CableOperator:
             for kind, element, a, b, row_a, row_b in cable.entries():
                 result[row_a, row_b] += values[kind][element, a, b]
         return result
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        elements, gather = _record_types(dtype)
+        wp.overload(_element_apply, {"batches": wp.array[elements], "x": scalars, "scale": scalars})
+        wp.overload(_element_abs, {"batches": wp.array[elements], "coordinates": scalars})
+        wp.overload(_gather, {"batches": wp.array[gather], "scale": scalars, "out": scalars})
+        # _band reads cable_preconditioner's Band records; that module, which imports this one, declares it.
+
+
+_declare_overloads()

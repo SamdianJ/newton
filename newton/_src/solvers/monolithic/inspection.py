@@ -41,7 +41,9 @@ from .numeric_parameters import scalar_value
 
 # det F must round like tet_precision._elements, so compile with that module's arithmetic options.
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
-wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
+wp.set_module_options(
+    {"enable_backward": False} | {k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS}
+)
 
 SCHEMA_VERSION = 3
 
@@ -775,3 +777,14 @@ def load_capture(directory):
     records = document.pop("records")
     document.pop("metadata", None)
     return {"schema": document, "arrays": arrays, "records": records}
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        wp.overload(_det_f, {"xn": vectors, "dx": vectors, "like": scalars, "det": scalars})
+
+
+_declare_overloads()

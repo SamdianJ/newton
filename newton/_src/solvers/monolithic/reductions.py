@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.kernel
@@ -109,3 +109,14 @@ class SegmentedReduction:
         )
         wp.launch(_groups, self.result.shape, [self.partials, self.offsets, minimum, self.result], device=device)
         return self.result
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars2d = wp.array2d[dtype]
+        wp.overload(_chunks, {"terms": scalars2d, "partials": scalars2d})
+        wp.overload(_groups, {"partials": scalars2d, "result": scalars2d})
+
+
+_declare_overloads()
