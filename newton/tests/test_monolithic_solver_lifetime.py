@@ -9,6 +9,10 @@ another (tests, runners, RL environments rebuilt per episode) then accumulates d
 of the quick windows grew to 11.6 GB on a 12 GB GPU and ran out, while with a collection between cases it peaked at
 5.5 GB. Each case below builds a scene, steps it, drops it with the cyclic collector disabled, and requires every
 Warp array created for it to be gone.
+
+Each scene is built and dropped once before it is measured. A first build runs first-use imports, and Warp's kernel
+and function decorators keep the frame they run in (it refers to itself), with every caller frame and its locals,
+until a collection; that happens once per import, not per solver.
 """
 
 import gc
@@ -63,6 +67,9 @@ def leftovers(device, graph):
     """{scene: number of Warp arrays created for it that outlive it without the cyclic collector}."""
     result = {}
     for name, build in _scenes(device, graph).items():
+        holder, advance = build()
+        advance()
+        del holder, advance
         gc.collect()
         gc.disable()
         try:
