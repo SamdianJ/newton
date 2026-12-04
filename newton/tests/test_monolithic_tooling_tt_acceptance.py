@@ -655,6 +655,7 @@ class TestE2(unittest.TestCase):
             {"git_head": "f" * 40},
             {"newton_import": WORKTREE + "/newton/../../elsewhere/newton/__init__.py"},
             {"remote_tree": False},
+            {"task": "other"},
         ):
             with self.subTest(manifest=changes):
                 files = _files()

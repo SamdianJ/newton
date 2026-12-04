@@ -5,9 +5,11 @@
 
     python -m scripts.monolithic_reference.warm_modules --device cpu|cuda:0
 
-Imports every ``newton._src.solvers.monolithic`` submodule (their generic kernels declare the FP32 and FP64
-overloads at import) and loads each Warp module that has kernels on the device at its default block size, as the
-solver launches them; kernels in their own ("unique") Warp modules are loaded too. Run with ``WARP_CACHE_PATH`` set
+Imports every ``newton._src.solvers.monolithic`` submodule first (their generic kernels declare the FP32 and FP64
+overloads at import), then loads each Warp module that has kernels on the device at its default block size, as the
+solver launches them; kernels in their own ("unique") Warp modules are loaded too. Not warmed: the PCG tile
+products kernels, which ``pcg_production`` creates per tile size and precision at run time (one unique module each,
+launched with ``block_dim=128``). Run with ``WARP_CACHE_PATH`` set
 to the stage cache (``ci.py warm`` does), after creating a worktree or syncing the trunk, so later tests and quick
 runs start from a warm cache. It is the ``warm`` item of the compile census workload (stage TT, E1). A module that
 fails to load is reported by name and the exit status is 1.
@@ -29,10 +31,12 @@ def warm(device):
     import newton._src.solvers.monolithic as package  # noqa: PLC0415
 
     loaded, failed, seen = [], {}, set()
-    for info in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
-        module = importlib.import_module(info.name)
-        warp_module = wp.get_module(info.name)
-        targets = [(info.name, warp_module)] if warp_module.kernels else []
+    names = [info.name for info in pkgutil.iter_modules(package.__path__, package.__name__ + ".")]
+    modules = [importlib.import_module(name) for name in names]  # all imports first: one may declare for another
+    for module in modules:
+        name = module.__name__
+        warp_module = wp.get_module(name)
+        targets = [(name, warp_module)] if warp_module.kernels else []
         # Kernels in their own ("unique") Warp modules; kernels imported from sibling modules are loaded with those.
         targets += [
             (value.module.name, value.module)
@@ -44,7 +48,8 @@ def warm(device):
                 continue
             seen.add(name)
             try:
-                wp.load_module(module=target, device=device)
+                # CPU launches always use one thread per block; CUDA launches the module's default block size.
+                wp.load_module(module=target, device=device, block_dim=1 if wp.get_device(device).is_cpu else None)
                 loaded.append(name)
             except Exception as error:
                 failed[name] = f"{type(error).__name__}: {error}"

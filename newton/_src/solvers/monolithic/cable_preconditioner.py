@@ -17,13 +17,13 @@ in a second round of the same level kernels; the first shift that factors is kep
 always launches and returns at once for every other cable, so no host read decides it.
 """
 
-from functools import cache
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from .cable_operator import _band
+from .cable_operator import _band_type as _record_type
 from .material_batch import _DeviceRecords
 
 # Rolled block loops and no adjoints: unrolled 10x10x10 block loops made NVRTC take minutes.
@@ -37,24 +37,6 @@ _PIVOT = wp.constant(1)
 _NONFINITE = wp.constant(2)
 _INVALID = wp.constant(3)
 _SKIPPED = wp.constant(4)  # a retry slot of a cable whose first attempt did not fail a pivot
-
-
-@cache
-def _record_type(dtype):
-    @wp.struct
-    class Band:
-        targets: wp.array[int]
-        offsets: wp.array[int]
-        kinds: wp.array[int]
-        elements: wp.array[int]
-        first: wp.array[int]
-        second: wp.array[int]
-        row_a: wp.array[int]
-        row_b: wp.array[int]
-        stretch: wp.array3d[dtype]
-        bend: wp.array3d[dtype]
-
-    return Band
 
 
 @wp.kernel
@@ -1014,8 +996,6 @@ def _declare_overloads():
         wp.overload(_solve_root, {"lower": scalars3d, "r": scalars2d})
         wp.overload(_backward_odd, {"lower": scalars3d, "left_w": scalars3d, "right_w": scalars3d, "r": scalars2d})
         wp.overload(_scatter, {"r": scalars2d, "result": scalars})
-        # cable_operator._band reads this module's Band records; cable_operator cannot import this module.
-        wp.overload(_band, {"batches": wp.array[_record_type(dtype)], "scale": scalars, "band": scalars})
 
 
 _declare_overloads()

@@ -155,6 +155,24 @@ def _gather(
         wp.atomic_max(error, 0, code)
 
 
+@cache
+def _band_type(dtype):
+    @wp.struct
+    class Band:
+        targets: wp.array[int]
+        offsets: wp.array[int]
+        kinds: wp.array[int]
+        elements: wp.array[int]
+        first: wp.array[int]
+        second: wp.array[int]
+        row_a: wp.array[int]
+        row_b: wp.array[int]
+        stretch: wp.array3d[dtype]
+        bend: wp.array3d[dtype]
+
+    return Band
+
+
 @wp.kernel
 def _band(
     batches: wp.array[Any],
@@ -337,7 +355,7 @@ def _declare_overloads():
         wp.overload(_element_apply, {"batches": wp.array[elements], "x": scalars, "scale": scalars})
         wp.overload(_element_abs, {"batches": wp.array[elements], "coordinates": scalars})
         wp.overload(_gather, {"batches": wp.array[gather], "scale": scalars, "out": scalars})
-        # _band reads cable_preconditioner's Band records; that module, which imports this one, declares it.
+        wp.overload(_band, {"batches": wp.array[_band_type(dtype)], "scale": scalars, "band": scalars})
 
 
 _declare_overloads()

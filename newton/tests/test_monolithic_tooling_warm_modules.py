@@ -12,10 +12,24 @@ from scripts.monolithic_reference import warm_modules
 
 
 class TestWarmModules(unittest.TestCase):
+    def test_modules_are_loaded_with_their_final_hash(self):
+        """Every module is loaded after all imports, so its hash at load is the one solver runs build."""
+        hashes = {}
+
+        def record(module=None, device=None, block_dim=None, **kwargs):
+            self.assertEqual(block_dim, 1)  # as a CPU launch builds it
+            hashes[module.name] = module.hash_module()
+
+        with mock.patch.object(wp, "load_module", record):
+            warm_modules.warm("cpu")
+        for name, digest in hashes.items():
+            with self.subTest(name):
+                self.assertEqual(wp.get_module(name).hash_module(), digest)
+
     def test_every_kernel_module_once_and_failures_named(self):
         calls = []
 
-        def fake_load(module=None, device=None, **kwargs):
+        def fake_load(module=None, device=None, block_dim=None, **kwargs):
             calls.append(module.name)
             if module.name.endswith(".tet_assembly"):
                 raise RuntimeError("compile error")

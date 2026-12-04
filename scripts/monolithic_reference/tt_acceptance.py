@@ -87,6 +87,7 @@ import importlib
 import json
 import math
 import operator
+import os
 import re
 import subprocess
 import sys
@@ -399,10 +400,14 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
 
 
 def _inside(path, worktree):
-    """Whether ``path`` resolves into ``<worktree>/newton`` (``..`` and links are resolved first)."""
+    """Whether ``path`` lies in ``<worktree>/newton`` after removing ``..`` lexically (a record may come from another
+    host, so links are not resolved here); a ``<worktree>/newton`` that is a symlink on this host is refused."""
     if not path or not worktree:
         return False
-    return Path(path).resolve().is_relative_to((Path(worktree) / "newton").resolve())
+    package = Path(os.path.normpath(Path(worktree) / "newton"))
+    if package.is_symlink():
+        return False
+    return Path(os.path.normpath(path)).is_relative_to(package)
 
 
 def stage_job_problems(jobs, run_dir, read, worktree, head=None):
