@@ -413,11 +413,15 @@ class TestContactFrictionCoverage(unittest.TestCase):
         """
         model, _ = tet_scene(bodies=2)
         tet_contact = {"normal_stiffness": 1e6, "thickness": 1e-3}
-        run = solver_for(model, tet_contact=tet_contact, contact_friction={"source": "model", "tet": {"mu": 0.4}})
+        # Only the table's tet entry gives friction: the global coefficient and so every shape side are zero.
+        run = solver_for(
+            model, tet_contact=tet_contact, friction_coefficient=0.0, contact_friction={"tet": {"mu": 0.4}}
+        )
         self.assertIn("tet_contact", run._coupled_config)
         self.assertIn("contact_friction", run._coupled_config)
         sources, _, mu = sample_pairs(run)
-        self.assertTrue(np.all(mu[sources == -1] >= 0.4))
+        self.assertGreater(int((sources == -1).sum()), 0)
+        np.testing.assert_array_equal(mu, 0.4)
         self.assertFalse(run._conservative_energy())
         for name, options in (
             ("table at zero", {"friction_coefficient": 0.0, "contact_friction": {"tet": {"mu": 0.0}}}),
@@ -525,7 +529,9 @@ class TestContactFrictionCoverage(unittest.TestCase):
                 contact_friction={"overrides": [{"pair": ("box_low", "ground"), "mu": 1e39}]},
             )
 
-    def test_unreachable_cloth_override_is_rejected(self):
+    @staticmethod
+    def _two_shells(mu=None):
+        """Two parallel cloth triangles 5 mm apart and no shapes; ``mu`` is each input's own coefficient."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         shells = []
         for z in (0.0, 0.005):
@@ -535,12 +541,31 @@ class TestContactFrictionCoverage(unittest.TestCase):
             builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0)
             shells.append(
                 SolverMonolithic.ClothInput(
-                    triangle_ids=(face,), bending=(0.01, 0.01), thickness=0.01, surface_density=1
+                    triangle_ids=(face,),
+                    bending=(0.01, 0.01),
+                    thickness=0.01,
+                    surface_density=1,
+                    friction_coefficient=mu,
                 )
             )
-        model = builder.finalize(device="cpu")
-        option = {"overrides": [{"pair": (("cloth", 0), ("cloth", 1)), "mu": 0.2}]}
         config = {"radius": 0.02, "normal_stiffness": 1e3, "candidate_capacity": 64}
+        return builder.finalize(device="cpu"), shells, config
+
+    def test_cloth_friction_from_the_table_decides_energy_acceptance(self):
+        """Point-cloud friction from the inputs' own coefficients, not the global one, makes the acceptance heuristic."""
+        for name, own, global_mu, conservative in (
+            ("inputs only", 0.3, 0.0, False),
+            ("global only", 0.0, 0.3, True),
+        ):
+            with self.subTest(name):
+                model, shells, config = self._two_shells(own)
+                run = solver_for(model, cloth_inputs=shells, cloth_contact=config, friction_coefficient=global_mu)
+                self.assertEqual(run._cloth_contact.friction_active, not conservative)
+                self.assertEqual(run._conservative_energy(), conservative)
+
+    def test_unreachable_cloth_override_is_rejected(self):
+        model, shells, config = self._two_shells()
+        option = {"overrides": [{"pair": (("cloth", 0), ("cloth", 1)), "mu": 0.2}]}
         solver_for(model, cloth_inputs=shells, cloth_contact=config, contact_friction=option)
         with self.assertRaisesRegex(ValueError, "matches no contact sample or point-cloud pair"):
             solver_for(model, cloth_inputs=shells, cloth_contact={**config, "inter": False}, contact_friction=option)
