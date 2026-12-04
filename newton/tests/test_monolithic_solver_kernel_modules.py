@@ -171,7 +171,7 @@ def mesh_contact(device, precision):
     from newton.tests import test_monolithic_contact_mesh as mesh  # noqa: PLC0415
 
     data = mesh.synthetic()
-    descriptor, _coarse, _fine = mesh.create_sparse_sdf_textures(data, device=device)
+    descriptor, coarse, fine = mesh.create_sparse_sdf_textures(data, device=device)  # the textures must outlive the batch
     model, xn = mesh.fixture(device, "plane")
     model.shape_type.assign(np.array([int(mesh.GeoType.MESH)], dtype=np.int32))
     model.shape_scale.assign(np.ones((1, 3), dtype=np.float32))
@@ -182,7 +182,13 @@ def mesh_contact(device, precision):
     batch = mesh.native(mesh.contact(model))
     batch.begin_step(*mesh.state(model, xn, q))
     x = xn + np.array([1e-6, 2e-6, 1e-6])
-    return lambda: batch.evaluate(*mesh.state(model, x, q), dt=0.001)
+    textures = (coarse, fine)
+
+    def advance():
+        assert textures
+        batch.evaluate(*mesh.state(model, x, q), dt=0.001)
+
+    return advance
 
 
 def bench(cls, *args, **kwargs):
