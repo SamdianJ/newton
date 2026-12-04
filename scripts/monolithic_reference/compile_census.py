@@ -397,7 +397,9 @@ def verdict(first, second, negative, *, workload, expected_modules, scan, tree_o
             diagnostic.append(
                 f"{name}: Warp {census.get('warp_version')}, workload expects {workload.get('warp_version')}"
             )
-        overrides = sorted(k for k in census.get("env", {}) if k.startswith("WARP_") and k != "WARP_CACHE_PATH")
+        if not isinstance(census.get("env"), dict):
+            fail.append(f"{name}: environment not recorded")
+        overrides = sorted(k for k in census.get("env") or {} if k.startswith("WARP_") and k != "WARP_CACHE_PATH")
         if overrides:
             diagnostic.append(f"{name}: Warp environment overrides {overrides}")
     if second["source"]["start"]["head"] != first["source"]["start"]["head"]:
@@ -425,10 +427,14 @@ def verdict(first, second, negative, *, workload, expected_modules, scan, tree_o
     multi = {name: r["hashes"] for name, r in gate.items() if len(r["hashes"]) > 1}
     if multi:
         fail.append(f"gate modules with several hashes on {device}: {sorted(multi)}")
-    if any(i.get("compiled") is None or i.get("new_builds") is None for i in second["items"]):
-        fail.append("second run lacks build counters")
-    compiled = sum(i.get("compiled") or 0 for i in second["items"])
-    added = sum(i.get("new_builds") or 0 for i in second["items"])
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    if not all(count(i.get("compiled")) and count(i.get("new_builds")) for i in second["items"]):
+        fail.append("second run lacks non-negative build counters")
+    compiled = sum(i.get("compiled") if count(i.get("compiled")) else 0 for i in second["items"])
+    added = sum(i.get("new_builds") if count(i.get("new_builds")) else 0 for i in second["items"])
     if compiled or added:
         fail.append(f"second run compiled {compiled} module load(s) and added {added} cache build(s)")
     if negative is None:
@@ -464,7 +470,9 @@ def verdict(first, second, negative, *, workload, expected_modules, scan, tree_o
             fail.append(f"negative control imported newton from {negative.get('newton_file')}, outside its checkout")
         if [i["id"] for i in negative["items"]] != wanted:
             fail.append(f"negative control items are not the workload's items for {device}")
-        if any(k.startswith("WARP_") and k != "WARP_CACHE_PATH" for k in negative.get("env", {})):
+        if not isinstance(negative.get("env"), dict):
+            fail.append("negative control environment not recorded")
+        elif any(k.startswith("WARP_") and k != "WARP_CACHE_PATH" for k in negative["env"]):
             fail.append("negative control ran with WARP_* overrides")
     conclusion = "FAIL" if fail else "DIAGNOSTIC" if diagnostic else "PASS"
     return {
@@ -539,7 +547,7 @@ def main(argv=None):
             expected_modules=expected_gate_modules(),
             scan=scan_identity(Path(newton.__file__).resolve()),
         )
-    except (KeyError, TypeError, AttributeError) as error:
+    except (KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError) as error:
         result = {"e2e": "E1", "conclusion": "FAIL", "fail": [f"census field missing or malformed: {error!r}"]}
         result.update(diagnostic=[], tool=str(TOOL), tool_sha256=sha256(TOOL))
     result["inputs"] = {

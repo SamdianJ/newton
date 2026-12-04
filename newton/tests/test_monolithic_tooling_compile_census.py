@@ -330,9 +330,18 @@ class TestCensusVerdict(unittest.TestCase):
             census_tool.run, census_tool.verdict = original_run, original_verdict
 
     def test_second_run_without_counters_is_fail(self):
-        second = _census()
-        del second["items"][1]["compiled"]
-        self.assertFails(_judge(second=second), "lacks build counters")
+        for compiled, new_builds in ((None, 0), (False, 0), (-1, 1), (0, "0")):
+            with self.subTest(compiled=compiled, new_builds=new_builds):
+                second = _census()
+                second["items"][1].update(compiled=compiled, new_builds=new_builds)
+                self.assertFails(_judge(second=second), "lacks non-negative build counters")
+
+    def test_missing_environment_is_fail(self):
+        for target in ("first", "negative"):
+            with self.subTest(target):
+                census = _census() if target == "first" else _census(OLD_HEAD, hashes=49)
+                del census["env"]
+                self.assertFails(_judge(**{target: census}), "environment not recorded")
 
     def test_several_hashes_or_second_run_builds_fail(self):
         self.assertFails(_judge(first=_census(hashes=2)), "several hashes")

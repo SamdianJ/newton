@@ -26,14 +26,14 @@ PR_E2E = {
             "precision": "fp32",
             "steps": 300,
             "inputs": {"fixtures/tet_stack.json": "a" * 64},
-            "gates": ["penetration", "stopped"],
+            "gates": {"penetration": {"limit": 0.002, "op": "le"}, "stopped": {"limit": 5, "op": "le"}},
         },
         {
             "id": "fist-self",
             "precision": "fp32",
             "steps": 200,
             "inputs": {"fixtures/fist.json": "b" * 64},
-            "gates": ["penetration"],
+            "gates": {"penetration": {"limit": 0.002, "op": "le"}},
         },
     ],
 }
@@ -95,9 +95,21 @@ def _files():
     return files
 
 
+def _passing(limit, op):
+    """A gate record that passes ``op limit`` as the runners report it."""
+    if op == "grasp":
+        return {"value": 0.0, "limit": limit["ground_weight_fraction_max"] * 2.0, "weight": 2.0, "passed": True}
+    value = {"eq": limit, "le": 0, "lt": 0, "gt": limit + 0.5, "ge": limit}[op]
+    return {"value": value, "limit": limit, "passed": True}
+
+
 def _part_cases(expectations):
     return {
-        key: {"steps": steps, "inputs": dict(inputs), "gates": {g: {"passed": True} for g in gates}}
+        key: {
+            "steps": steps,
+            "inputs": dict(inputs),
+            "gates": {name: _passing(limit, op) for name, (limit, op) in gates.items()},
+        }
         for key, (steps, inputs, gates) in expectations.items()
     }
 
@@ -314,7 +326,8 @@ class TestE2(unittest.TestCase):
                 self.assertFails(result, "is not the stage cache")
 
     def test_manifest_absent_at_the_judged_commit_is_fail(self):
-        self.assertFails(_pr_result(), "pr_e2e_cases_v1.json absent", pr=None)
+        self.assertFails(_pr_result(), "pr_e2e_cases_frozen_v1.json absent", pr=None)
+        self.assertFails(_pr_result(), "pr_e2e_cases_frozen_v1.json lists no case", pr={"version": 1, "cases": []})
 
     def test_missing_part_is_fail(self):
         for part in tt.PR_PARTS:
@@ -367,10 +380,20 @@ class TestE2(unittest.TestCase):
 
     def test_junit_outside_the_run_directory_is_refused(self):
         files = _files()
-        files["/old/cpu.xml"] = files["/r/cpu.xml"]
-        result = _pr_result(files)
-        result["parts"]["cpu-unit"]["junit"]["path"] = "/old/cpu.xml"
-        self.assertFails(result, "not in the run directory", files=files)
+        for path in ("/old/cpu.xml", "/r/../old/cpu.xml"):
+            with self.subTest(path):
+                files[path] = files["/r/cpu.xml"]
+                result = _pr_result(files)
+                result["parts"]["cpu-unit"]["junit"]["path"] = path
+                self.assertFails(result, "not in the run directory", files=files)
+
+    def test_duplicate_test_ids_are_refused(self):
+        """newton's junit names the class only; a failing test followed by a passing one of the same id is refused."""
+        files = _files()
+        ids = SELECTION["cuda-affected"]["tests"]
+        failing = _junit(ids, failing=ids).replace(b"</testsuite>", b"")
+        files["/r/cuda.xml"] = failing + _junit(ids).replace(b"<testsuite>", b"")
+        self.assertFails(_pr_result(files), "duplicated test ids in the junit", files=files)
 
     def test_all_skipped_unit_part_is_fail(self):
         """A skip the selection does not expect is not coverage."""
@@ -391,16 +414,39 @@ class TestE2(unittest.TestCase):
         self.assertFails(result, "not in the manifest")
 
     def test_missing_gate_is_fail(self):
-        """Every gate of a case in the manifest must be reported as passed."""
+        """Every gate of a case must be reported and pass the manifest limit, recomputed by the judge."""
         result = _pr_result()
-        del result["parts"]["quick"]["cases"]["sharpa-lift/fp64"]["gates"]["det_f_min"]
-        self.assertFails(result, "gate det_f_min missing or not passed")
+        del result["parts"]["quick"]["cases"]["sharpa-lift/fp64"]["gates"]["det_f"]
+        self.assertFails(result, "gate det_f None")
         result = _pr_result()
         result["parts"]["pr-e2e"]["cases"]["tet-stack/fp32"]["gates"]["stopped"]["passed"] = False
-        self.assertFails(result, "gate stopped missing or not passed")
+        self.assertFails(result, "gate stopped")
         bare = copy.deepcopy(PR_E2E)
         del bare["cases"][0]["gates"]
         self.assertFails(_pr_result(), "lists no gate", pr=bare)
+
+    def test_gate_limit_is_the_manifests(self):
+        """A runner that applies another limit or comparison, or reports passed for a failing value, is refused."""
+        gate = lambda result: result["parts"]["quick"]["cases"]["franka-grasp/fp64"]["gates"]  # noqa: E731
+        result = _pr_result()
+        gate(result)["penetration"] = {"value": 0.5, "limit": 1.0, "passed": True}
+        self.assertFails(result, "gate penetration 0.5 against 1.0")
+        result = _pr_result()
+        gate(result)["penetration"]["value"] = 0.5
+        self.assertFails(result, "gate penetration 0.5")
+        result = _pr_result()
+        gate(result)["det_f"]["value"] = gate(result)["det_f"]["limit"]  # det F must exceed the limit
+        self.assertFails(result, "gate det_f")
+        result = _pr_result()
+        gate(result)["complete"]["value"] = 499
+        self.assertFails(result, "gate complete 499")
+        result = _pr_result()
+        grasp = result["parts"]["quick"]["cases"]["franka-grasp/fp32"]["gates"]["grasp"]
+        grasp["limit"] = grasp["limit"] * 10
+        self.assertFails(result, "gate grasp")
+        result = _pr_result()
+        gate(result)["stopped_steps"]["value"] = float("nan")
+        self.assertFails(result, "gate stopped_steps nan")
 
     def test_wrong_precision_is_refused(self):
         """A case run in another precision than the manifest's is a missing case plus an unknown one."""
@@ -471,8 +517,10 @@ class TestE2(unittest.TestCase):
         result = _pr_result()
         result["wall_s"] = 1900.0
         self.assertFails(result, "over 1800")
-        result["wall_s"] = True
-        self.assertFails(result, "wall clock not recorded")
+        for wall in (True, float("nan"), -5.0, None):
+            with self.subTest(wall=wall):
+                result["wall_s"] = wall
+                self.assertFails(result, "wall clock not recorded")
 
     def test_outside_acceptance_configuration_is_diagnostic(self):
         """A run that compiled modules or shared the GPU gives no usable wall clock: DIAGNOSTIC, never PASS."""
@@ -686,7 +734,7 @@ class TestE4(unittest.TestCase):
 
     def test_e4_missing_gate_item_or_demoted_role_is_fail(self):
         """Every reference gate item (FP32 stage, suite) must be present as a gate, no weaker than in the reference."""
-        self.assertFails("reference gate item(s) missing or weaker", nightly=_record("nightly", gates=[]))
+        self.assertFails("gate item(s) missing, weaker or not passing", nightly=_record("nightly", gates=[]))
         demoted = _record("nightly")
         gate = next(i for i in demoted["items"] if i["id"] == STAGE_GATES[0])
         gate.update(role="diagnostic", outcome="FAIL", classification="FAIL")
@@ -731,10 +779,77 @@ class TestE4(unittest.TestCase):
         self.assertFails("approved_by=user", nightly=new, approved={"items": ["stage::fp32::tet-e3-extra"]})
 
     def test_approval_outside_the_frozen_location_is_refused(self):
-        self.assertTrue(tt.APPROVAL_NAME.search("/ws/dev/monolithic/TT/e4_approvals_frozen_v1.json"))
-        for path in ("/tmp/e4_approvals_frozen_v1.json", "/ws/dev/monolithic/TT/e4_approvals.json"):
-            with self.subTest(path):
-                self.assertIsNone(tt.APPROVAL_NAME.search(path))
+        """Only a regular <workspace>/dev/monolithic/TT/e4_approvals_frozen_v<N>.json is read."""
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "ws"
+            folder = workspace / "dev" / "monolithic" / "TT"
+            folder.mkdir(parents=True)
+            good = folder / "e4_approvals_frozen_v1.json"
+            good.write_text(json.dumps(APPROVAL))
+            self.assertEqual(tt.approval_problems(good, workspace), [])
+            elsewhere = Path(temporary) / "x" / "dev" / "monolithic" / "TT"
+            elsewhere.mkdir(parents=True)
+            (elsewhere / good.name).write_text(json.dumps(APPROVAL))
+            (folder / "e4_approvals.json").write_text(json.dumps(APPROVAL))
+            (folder / "e4_approvals_frozen_v2.json").symlink_to(good)
+            for path in (elsewhere / good.name, folder / "e4_approvals.json", folder / "e4_approvals_frozen_v2.json"):
+                with self.subTest(path):
+                    self.assertTrue(tt.approval_problems(path, workspace))
+
+    def test_registry_and_added_jobs_must_pass_as_gates(self):
+        """A required job (registry daily job or approved addition) skipped, demoted or failing is refused."""
+        for update in (
+            {"outcome": "SKIPPED", "classification": "SKIPPED"},
+            {"role": "diagnostic", "outcome": "FAIL", "classification": "FAIL"},
+            {"outcome": "FAIL", "classification": "FAIL"},
+        ):
+            with self.subTest(update):
+                nightly = _record("nightly")
+                next(i for i in nightly["items"] if i["id"] == "stage::fp32::tet-e3").update(update)
+                self.assertFails("required job", nightly=nightly)
+        nightly = _record("nightly")
+        nightly["planned"].append("stage::fp32::cable-contact-e1")
+        nightly["items"].append(
+            {"id": "stage::fp32::cable-contact-e1", "role": "gate", "outcome": "SKIPPED", "classification": "SKIPPED"}
+        )
+        self.assertFails(
+            "required job", nightly=nightly, approved={**APPROVAL, "planned_added": ["stage::fp32::cable-contact-e1"]}
+        )
+
+    def test_item_classification_is_checked_whatever_the_verdict(self):
+        """A failing gate item under an overall CLEAN or KNOWN_ONLY verdict, or a gate item NOT_RUN, is refused."""
+        suite = _record("suite", "CLEAN", known=())
+        suite["planned"].append("cuda::TestN.test_new_cuda_0")
+        suite["items"].append(
+            {"id": "cuda::TestN.test_new_cuda_0", "role": "gate", "outcome": "FAIL", "classification": "FAIL"}
+        )
+        self.assertFails("classification FAIL", suite=suite)
+        nightly = _record("nightly")
+        gate = next(i for i in nightly["items"] if i["id"] == STAGE_GATES[0])
+        gate.update(outcome="NOT_RUN")
+        self.assertFails("outcome NOT_RUN", nightly=nightly)
+
+    def test_new_skips_need_approval(self):
+        suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
+        suite["planned"].append("cpu::TestN.test_new")
+        suite["items"].append(
+            {"id": "cpu::TestN.test_new", "role": "gate", "outcome": "SKIPPED", "classification": "SKIPPED"}
+        )
+        self.assertFails("new gate item(s) SKIPPED without approval", suite=suite)
+        conclusion, fail, details = self.judge(
+            suite=suite, approved={**APPROVAL, "skips_allowed": ["cpu::TestN.test_new"]}
+        )
+        self.assertEqual(conclusion, "PASS", fail)
+        self.assertEqual(details["approved_changes"]["skips_allowed"], ["cpu::TestN.test_new"])
+
+    def test_duplicate_items_are_refused(self):
+        nightly = _record("nightly")
+        failing = {"id": STAGE_GATES[0], "kind": "gate", "role": "gate", "outcome": "FAIL", "classification": "FAIL"}
+        nightly["items"].insert(0, failing)
+        self.assertFails("duplicated item ids", nightly=nightly)
+
+    def test_empty_registry_is_fail(self):
+        self.assertFails("lists no daily job", registry={"features": []})
 
     def test_daily_must_be_fp32_stage(self):
         nightly = _record("nightly")
@@ -749,6 +864,125 @@ class TestE4(unittest.TestCase):
         conclusion, _, details = self.judge(suite=suite)
         self.assertEqual(conclusion, "PASS")
         self.assertEqual(details["needs_user_disposition"], ["cuda::test_spatial_workload_cuda_0"])
+
+
+def _git(repo, *command):
+    import subprocess  # noqa: PLC0415
+
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *command],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+class TestCommandLine(unittest.TestCase):
+    """main() against a temporary checkout: the refusals and wiring that only the command line performs."""
+
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._temporary.name) / "ws"
+        self.repo = self.workspace / "worktrees" / "Monolithic-tt"
+        self.repo.mkdir(parents=True)
+        _git(self.repo, "init", "-q", "-b", "main")
+        files = {
+            tt.QUICK_MANIFEST: (tt.ROOT / tt.QUICK_MANIFEST).read_bytes(),
+            tt.PR_E2E_MANIFEST: json.dumps(PR_E2E).encode(),
+            tt.FEATURE_REGISTRY: json.dumps(REGISTRY).encode(),
+            "fixtures/e3.json": b"e3 gates",
+            tt.ASSET_MANIFEST: b"assets\n",
+            tt.TOOL_PATH: tt.TOOL.read_bytes(),
+        }
+        for path, data in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_bytes(data)
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "fixture")
+        _git(self.repo, "branch", tt.TRUNK_BRANCH)
+        self.head = _git(self.repo, "rev-parse", "HEAD")
+        self._root, tt.ROOT = tt.ROOT, self.repo
+
+    def tearDown(self):
+        tt.ROOT = self._root
+        self._temporary.cleanup()
+
+    def run_main(self, argv):
+        out = Path(self._temporary.name) / "verdict.json"
+        tt.main([*argv, "--head", self.head, "--output", str(out)])
+        return json.loads(out.read_text())
+
+    def write(self, name, payload):
+        path = Path(self._temporary.name) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload))
+        return path
+
+    def test_e2_selection_refusals_and_base(self):
+        """The judge computes the merge base itself and refuses a selection from a dirty or other checkout; the
+        test_tiers module does not exist yet (TT-2), which is a refusal too."""
+        run = Path(self._temporary.name) / "run"
+        files = {}
+        for name, data in _files().items():  # junit files into the run directory, control records beside it
+            path = (
+                (run / Path(name).name)
+                if name.startswith("/r/")
+                else Path(self._temporary.name) / "c" / Path(name).name
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            files[name] = data
+        payload = _pr_result(files)
+        payload["source"] = {"start": {"head": self.head, "status": []}, "end": {"head": self.head, "status": []}}
+        payload["worktree"], payload["newton_file"] = str(self.repo), str(self.repo / "newton" / "__init__.py")
+        payload["assets"]["manifest_sha256"] = _digest(b"assets\n")
+        cache = self.workspace / "dev" / "monolithic" / "test" / "cache"
+        payload["cache"] = {"cpu": str(cache / "tt-cpu"), "cuda": str(cache / "tt-cuda")}
+        for part in ("cpu-unit", "cuda-unit"):
+            payload["parts"][part]["junit"]["path"] = str(run / Path(payload["parts"][part]["junit"]["path"]).name)
+        result = self.write("run/result.json", payload)
+        controls_payload = _controls(files)
+        for case_id, control in controls_payload["cases"].items():
+            control["record"] = str(Path(self._temporary.name) / "c" / f"{case_id}-off.json")
+            control["commit"] = self.head
+            record = json.loads((Path(control["record"])).read_text())
+            record["source_head"] = self.head
+            Path(control["record"]).write_text(json.dumps(record))
+            control["sha256"] = _digest(Path(control["record"]).read_bytes())
+        controls = self.write("controls.json", controls_payload)
+        verdict = self.run_main(["e2", "--result", str(result), "--negative-controls", str(controls)])
+        self.assertEqual(verdict["base"], self.head)
+        # Everything else binds; only the selection, whose module TT-2 adds, cannot be recomputed.
+        self.assertEqual(len(verdict["fail"]), 2, verdict["fail"])
+        self.assertTrue(all("selection cannot be recomputed" in f for f in verdict["fail"]), verdict["fail"])
+        self.assertEqual(verdict["read_at_head"][tt.ASSET_MANIFEST], _digest(b"assets\n"))
+        self.assertTrue(verdict["tool_committed_at_head"])
+        (self.repo / "dirty.txt").write_text("x")
+        verdict = self.run_main(["e2", "--result", str(result), "--negative-controls", str(controls)])
+        self.assertTrue(any("the judging checkout is at" in f for f in verdict["fail"]), verdict["fail"])
+        (self.repo / "dirty.txt").unlink()
+        _git(self.repo, "branch", "-D", tt.TRUNK_BRANCH)
+        verdict = self.run_main(["e2", "--result", str(result), "--negative-controls", str(controls)])
+        self.assertTrue(any("no merge base" in f for f in verdict["fail"]), verdict["fail"])
+
+    def test_e4_reads_the_registry_and_refuses_other_approval_paths(self):
+        nightly = _record("nightly", sha=self.head)
+        next(i for i in nightly["items"] if i["id"] == "stage::fp32::tet-e3")["inputs"] = {
+            "fixtures/e3.json": _digest(b"e3 gates")
+        }
+        paths = {
+            "suite": self.write("suite.json", _record("suite", "CLEAN_WITH_RETRIES", known=(), sha=self.head)),
+            "nightly": self.write("nightly.json", nightly),
+        }
+        approval = self.write("elsewhere/e4_approvals_frozen_v1.json", APPROVAL)
+        argv = ["e4", "--suite", str(paths["suite"]), "--nightly", str(paths["nightly"]), "--ci-sha", CI_SHA]
+        argv += ["--reference-suite", str(paths["suite"]), "--reference-stage", str(paths["nightly"])]
+        verdict = self.run_main([*argv, "--approved", str(approval)])
+        self.assertTrue(any("is not run 47052287356" in f for f in verdict["fail"]), verdict["fail"])
+        self.assertTrue(any("e4_approvals_frozen_v<N>.json" in f for f in verdict["fail"]), verdict["fail"])
+        self.assertEqual(verdict["registry_jobs"], ["stage::fp32::tet-e3"])
+        self.assertFalse(any("registry job" in f for f in verdict["fail"]), verdict["fail"])
+        self.assertEqual(verdict["read_at_head"][tt.FEATURE_REGISTRY], _digest(json.dumps(REGISTRY).encode()))
 
 
 class TestVerdictFile(unittest.TestCase):
