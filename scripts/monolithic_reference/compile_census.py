@@ -38,10 +38,12 @@ and a second census of the same checkout, device, cache and environment. PASS ne
 * a negative control: an unfiltered census from an empty cache and a clean checkout, of a
   commit whose solver tree is the trunk's (``REFERENCE_SOLVER_TREE``), counted by the same
   counter (``counter_sha256``: the source of the cache listing, log parsing, counting and
-  item execution), with the approved workload, the same Warp version and device, and a
-  gate module built under several hashes;
+  item execution and every identity the record carries), with its ``newton`` import in its
+  own checkout, the approved workload and its items for the device, no ``WARP_*``
+  override, the same Warp version and device, and a gate module built under several
+  hashes;
 * the import scan made by this verdict process from the judged checkout at the judged
-  commit (its ``newton`` import and HEAD are checked and recorded).
+  commit, clean (its ``newton`` import, HEAD and status are checked and recorded).
 
 A refused binding (dirty or changed source, a ``newton`` import outside the checkout,
 another census tool, another device name or architecture) or a failed gate is FAIL; a
@@ -87,12 +89,31 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+# The measuring code: everything that produces a census record (items run, cache listing, counts, identities),
+# apart from the verdict that judges records.
+COUNTER_FUNCTIONS = (
+    "device_class",
+    "inventory",
+    "parse_log",
+    "module_counts",
+    "is_gate",
+    "_git",
+    "source_identity",
+    "workload_identity",
+    "device_identity",
+    "expand",
+    "execute_items",
+    "run",
+)
+
+
 def counter_sha256():
-    """sha256 of the counting code: what a census measures, apart from how a verdict judges it."""
+    """sha256 of the measuring code (``COUNTER_FUNCTIONS`` as now defined in this module and the two patterns)."""
     import inspect  # noqa: PLC0415
 
-    parts = [ENTRY.pattern, LOAD.pattern]
-    parts += [inspect.getsource(f) for f in (device_class, inventory, parse_log, module_counts, expand, execute_items)]
+    module = sys.modules[__name__]
+    parts = [ENTRY.pattern, LOAD.pattern, str(SCHEMA)]
+    parts += [inspect.getsource(getattr(module, name)) for name in COUNTER_FUNCTIONS]
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
@@ -193,6 +214,20 @@ def expected_gate_modules():
         if wp.get_module(info.name).kernels:
             names.append(info.name)
     return sorted(names)
+
+
+def scan_identity(newton_file):
+    """The ``newton`` import of the scanning process with the HEAD and status of the checkout it comes from."""
+    checkout = newton_file.parents[1]
+
+    def git(*command):
+        return subprocess.check_output(["git", "-C", str(checkout), *command], text=True)
+
+    return {
+        "newton_file": str(newton_file),
+        "head": git("rev-parse", "HEAD").strip(),
+        "status": git("status", "--porcelain").splitlines(),
+    }
 
 
 def device_identity(device):
@@ -382,6 +417,8 @@ def verdict(first, second, negative, *, workload, expected_modules, scan, tree_o
         fail.append(f"import scan used newton from {scan.get('newton_file')}, not the judged checkout")
     if scan.get("head") != first["source"]["start"]["head"]:
         fail.append(f"import scan at {scan.get('head')}, judged commit {first['source']['start']['head']}")
+    if scan.get("status") != []:
+        fail.append(f"import scan from a dirty or unrecorded checkout: {scan.get('status')}")
     absent = sorted(set(expected_modules) - set(gate))
     if not expected_modules or absent:
         fail.append(f"solver modules with kernels not built on {device}: {absent or 'empty import scan'}")
@@ -421,6 +458,14 @@ def verdict(first, second, negative, *, workload, expected_modules, scan, tree_o
             fail.append("negative control ran another Warp version")
         if negative.get("device_identity") != first.get("device_identity"):
             fail.append("negative control ran on another device")
+        if not Path(negative.get("newton_file") or "/").is_relative_to(
+            Path(negative.get("worktree") or "/x") / "newton"
+        ):
+            fail.append(f"negative control imported newton from {negative.get('newton_file')}, outside its checkout")
+        if [i["id"] for i in negative["items"]] != wanted:
+            fail.append(f"negative control items are not the workload's items for {device}")
+        if any(k.startswith("WARP_") and k != "WARP_CACHE_PATH" for k in negative.get("env", {})):
+            fail.append("negative control ran with WARP_* overrides")
     conclusion = "FAIL" if fail else "DIAGNOSTIC" if diagnostic else "PASS"
     return {
         "e2e": "E1",
@@ -492,7 +537,7 @@ def main(argv=None):
             load(args.negative_control) if args.negative_control else None,
             workload=load(args.workload),
             expected_modules=expected_gate_modules(),
-            scan={"newton_file": str(Path(newton.__file__).resolve()), "head": source_identity()["head"]},
+            scan=scan_identity(Path(newton.__file__).resolve()),
         )
     except (KeyError, TypeError, AttributeError) as error:
         result = {"e2e": "E1", "conclusion": "FAIL", "fail": [f"census field missing or malformed: {error!r}"]}

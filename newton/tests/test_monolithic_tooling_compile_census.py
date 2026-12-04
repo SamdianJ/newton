@@ -91,7 +91,7 @@ def _census(head=HEAD, *, hashes=1, items=None, start_entries=0, device="cuda:0"
     }
 
 
-SCAN = {"newton_file": "/w/Monolithic-tt/newton/__init__.py", "head": HEAD}
+SCAN = {"newton_file": "/w/Monolithic-tt/newton/__init__.py", "head": HEAD, "status": []}
 
 
 def _judge(first=None, second=None, negative="default", workload=None, expected=None, scan=None):
@@ -306,6 +306,28 @@ class TestCensusVerdict(unittest.TestCase):
             _judge(scan={**SCAN, "newton_file": "/w/Monolithic-refactor/newton/__init__.py"}), "import scan used"
         )
         self.assertFails(_judge(scan={**SCAN, "head": OLD_HEAD}), "import scan at")
+        self.assertFails(_judge(scan={**SCAN, "status": [" D newton/_src/solvers/monolithic/aabb.py"]}), "dirty")
+        self.assertFails(_judge(scan={"newton_file": SCAN["newton_file"], "head": HEAD}), "dirty or unrecorded")
+
+    def test_counter_covers_census_fields(self):
+        """The counter hash changes with the code that writes a census record (run and its helpers), not with the
+        verdict."""
+        before = census_tool.counter_sha256()
+        original_run, original_verdict = census_tool.run, census_tool.verdict
+
+        def run(**kwargs):  # a census that would count the whole cache
+            return original_run(**kwargs)
+
+        def verdict(*args, **kwargs):
+            return original_verdict(*args, **kwargs)
+
+        try:
+            census_tool.verdict = verdict
+            self.assertEqual(census_tool.counter_sha256(), before)
+            census_tool.run = run
+            self.assertNotEqual(census_tool.counter_sha256(), before)
+        finally:
+            census_tool.run, census_tool.verdict = original_run, original_verdict
 
     def test_second_run_without_counters_is_fail(self):
         second = _census()
@@ -337,6 +359,11 @@ class TestCensusVerdict(unittest.TestCase):
             (lambda c: c["workload"].update(sha256="e" * 64), "another workload"),
             (lambda c: c.update(warp_version="1.16.0"), "another Warp version"),
             (lambda c: c.update(device_identity={"name": "other", "arch": 89}), "another device"),
+            (lambda c: c["source"]["end"].update(head="c" * 40), "source changed during its run"),
+            (lambda c: c["workload"].update(frozen=False), "another workload"),
+            (lambda c: c.update(newton_file="/elsewhere/newton/__init__.py"), "outside its checkout"),
+            (lambda c: c.update(items=[]), "negative control items"),
+            (lambda c: c["env"].update(WARP_MODE="debug"), "WARP_* overrides"),
         ):
             with self.subTest(text):
                 negative = _census(OLD_HEAD, hashes=49)

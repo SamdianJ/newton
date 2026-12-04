@@ -3,37 +3,40 @@
 
 """Verdicts of stage TT E2E tests E2 (pr tier), E3 (bitwise quick windows) and E4 (daily) from their records.
 
-    python -m scripts.monolithic_reference.tt_acceptance e2 --result <pr-local result.json> --head <SHA> \\
+    python -m scripts.monolithic_reference.tt_acceptance e2 --result <run dir>/result.json --head <SHA> \\
         --negative-controls <json> --output <verdict.json>
     python -m scripts.monolithic_reference.tt_acceptance e3 --reference-trace <a.json> --judged-trace <b.json> \\
         --perturbed-trace <p.json> --head <SHA> --output <verdict.json>
     python -m scripts.monolithic_reference.tt_acceptance e4 --suite <result.json> --nightly <result.json> \\
         --reference-suite <result.json> --reference-stage <result.json> --ci-sha <SHA> --head <SHA> \\
-        [--approved <json>] --output <verdict.json>
+        [--approved dev/monolithic/TT/e4_approvals_frozen_v1.json] --output <verdict.json>
 
 Each verdict is PASS, FAIL or DIAGNOSTIC with its reasons, the judged commit (a full SHA,
 compared exactly), this tool's path and sha256, the sha256 of every file it read, and the
 ``newton`` import and Warp version of the judging process. A missing record field, part,
-case, configuration, step, count or job is FAIL, never a pass by omission. Expectations are
-read from the judged commit itself (``git show <head>:<path>`` in this checkout), never from
-the record being judged.
+case, gate, configuration, step, count or job is FAIL, never a pass by omission; a test that
+was skipped is not coverage. Expectations are read from the judged commit itself (``git show
+<head>:<path>`` in this checkout), never from the record being judged. Formats:
+``dev/monolithic/TT/interfaces.md``.
 
 E2 reads the ``pr-local`` result of ``ci.py pr`` (schema ``PR_LOCAL_SCHEMA``). The four parts
 (CPU unit, affected CUDA unit, quick, pr-e2e) must each be complete, CLEAN and carry their
 build count; the run must bind the judged commit, a clean unchanged checkout whose
 ``newton`` import is inside it, the retained asset manifest committed at the judged commit
 and the stage's own Warp caches (``dev/monolithic/test/cache/<stage>-cpu|cuda``). Each unit
-part names its junit file (at its sha256): the junit test ids must equal the selection that
-``scripts.monolithic_reference.test_tiers.selection`` computes at the judged commit, with no
-failure or error. The quick and pr-e2e cases are those of ``quick_cases_v1.json`` and
-``pr_e2e_cases_v1.json`` at the judged commit, case by case and precision by precision, each
-with the manifest's step count and every manifest input (snapshot, recipe, gate and method
-files) at the manifest's sha256; a pr-e2e case that lists no input is refused. Both run in
-the ``production`` graph mode. Every pr-e2e case needs a feature-off negative control: a
-``pr-e2e-case/1`` record at its sha256 of that case and precision with the feature off, run
-on the stated commit, in which the listed gates failed. The wall clock must be at most
-``E2_BUDGET_S``; a part that compiled modules or a GPU shared with another process makes it
-DIAGNOSTIC.
+part's junit must sit in the run directory, at its recorded sha256, and hold exactly the
+selection that ``scripts.monolithic_reference.test_tiers.selection`` computes at the judged
+commit (from a clean checkout at that commit) for the part's fixed kind and the base this
+judge computes (the merge base with the trunk), with no failure or error and no skip the
+selection does not expect. The quick and pr-e2e cases are those of ``quick_cases_v1.json``
+and ``pr_e2e_cases_v1.json`` at the judged commit, case by case and precision by precision,
+each with the manifest's steps, every manifest input at its sha256, and every manifest gate
+reported as passed. Both run in the ``production`` graph mode. Every pr-e2e case needs a
+feature-off negative control: a ``pr-e2e-case/1`` record (at its stated sha256) of that case,
+precision, steps and inputs with the feature off, from a clean checkout of an ancestor of the
+judged commit, in which the listed gates (gates of that case) failed. The wall clock must be
+at most ``E2_BUDGET_S``; a part that compiled modules or a GPU shared with another process
+makes it DIAGNOSTIC.
 
 E3 compares the traces itself with ``tet_bitwise_trace``: the reference trace of trunk
 ``REFERENCE_SHA`` and the trace of the judged commit, both written by the current trace
@@ -49,13 +52,16 @@ reference must differ first at the perturbed step.
 
 E4 reads the two records one manual nightly writes for one SHA (``suite`` and ``nightly``):
 both COMPLETE, bound to the judged commit and to the given CI commit, no worse than
-KNOWN_ONLY, every planned item with a result and none NOT_RUN, nothing skipped, the
-nightly an FP32 stage set. Their plans must contain the reference plans (the suite's tests,
-the stage record's FP32 jobs) of the trunk records pinned by sha256 in
-``REFERENCE_RECORDS``, less the removals and plus the additions of the user's approval file;
-their KNOWN_FAIL sets must equal the reference's (the suite's, the stage record's FP32
-items) plus the approved additions. The approval file is self-attested (``approved_by``,
-``date``, ``source``); its sha256 is recorded with the other inputs.
+KNOWN_ONLY, every planned item with a result and none NOT_RUN, nothing skipped by option,
+the nightly an FP32 stage set. Against the trunk records pinned by sha256 in
+``REFERENCE_RECORDS`` (the suite; the stage record's FP32 items): every reference job is
+planned, and every reference gate item is present as a gate with an outcome at least as good
+(a reference PASS may not become SKIPPED, FAIL or diagnostic); the KNOWN_FAIL sets are equal.
+Every daily job of the feature registry committed at the judged commit is planned, ran, and
+read its gate and method files at their committed sha256. Plan removals and additions and
+KNOWN_FAIL additions come only from the user's frozen approval file
+(``dev/monolithic/TT/e4_approvals_frozen_v<N>.json``, which the workspace guard hook asks
+before writing); the verdict lists every one of them.
 """
 
 import argparse
@@ -71,15 +77,19 @@ from pathlib import Path
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 REFERENCE_SHA = "765ac1e11869895bbc6edffdb6605846aaac964e"
+TRUNK_BRANCH = "SamiulJ/monolithic-refactor"
 E2_BUDGET_S = 1800.0
 PR_LOCAL_SCHEMA = "pr-local/1"
 PR_CASE_SCHEMA = "pr-e2e-case/1"
 PR_PARTS = ("cpu-unit", "cuda-unit", "quick", "pr-e2e")
-UNIT_PARTS = ("cpu-unit", "cuda-unit")
+# Selection kind of each unit part, fixed by the judge (never read from the record).
+UNIT_KINDS = {"cpu-unit": "cpu-unit", "cuda-unit": "cuda-affected"}
 PART_GRAPH = {"quick": "production", "pr-e2e": "production"}
 QUICK_MANIFEST = "scripts/monolithic_reference/fixtures/quick_cases_v1.json"
 PR_E2E_MANIFEST = "scripts/monolithic_reference/fixtures/pr_e2e_cases_v1.json"
+FEATURE_REGISTRY = "scripts/monolithic_reference/fixtures/feature_guards.json"
 ASSET_MANIFEST = "asset/monolithic/files.sha256"
+APPROVAL_NAME = re.compile(r"(?:^|/)dev/monolithic/TT/e4_approvals_frozen_v\d+\.json$")
 # Quick window scene of the trace tool -> quick case id (an FP32-only case carries the "-fp32" suffix).
 QUICK_WINDOWS = {
     "quick-franka-grasp": "franka-grasp",
@@ -92,8 +102,9 @@ CPU_CONFIGURATIONS = tuple(
     f"{scene}/cpu/{precision}" for scene in ("actor-coupling", "single-cube-r2") for precision in ("fp64", "fp32")
 )
 ACCEPTABLE = ("CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY")
-# Trunk records whose plans and KNOWN_FAIL sets are the E4 reference (P9e acceptance of 0b0a5a16; DOC_ONLY to
-# 765ac1e1).
+PASSED = ("PASS", "PASS_AFTER_RETRY")
+# Trunk records whose plans, gate items and KNOWN_FAIL sets are the E4 reference (P9e acceptance of 0b0a5a16;
+# DOC_ONLY to 765ac1e1).
 REFERENCE_RECORDS = {
     "stage": {
         "run_id": "47052560153",
@@ -113,10 +124,22 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _git(*command, root=ROOT):
+    done = subprocess.run(["git", "-C", str(root), *command], capture_output=True, check=False)
+    return done.stdout if done.returncode == 0 else None
+
+
 def committed(head, path, root=ROOT):
     """The bytes of ``path`` at commit ``head`` of this checkout, or None when absent there."""
-    done = subprocess.run(["git", "-C", str(root), "show", f"{head}:{path}"], capture_output=True, check=False)
-    return done.stdout if done.returncode == 0 else None
+    return _git("show", f"{head}:{path}", root=root)
+
+
+def is_ancestor(commit, head, root=ROOT):
+    """Whether ``commit`` is ``head`` or one of its ancestors in this checkout."""
+    done = subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", commit, head], capture_output=True, check=False
+    )
+    return done.returncode == 0
 
 
 def _conclusion(fail, diagnostic):
@@ -131,65 +154,93 @@ def _read(path):
     return Path(path).read_bytes()
 
 
+def _count(value):
+    """An integer count (a bool is not a count)."""
+    return type(value) is int
+
+
 # --------------------------------------------------------------------------- E2
 
 
 def quick_expectations(manifest):
-    """{case/precision: (steps, {snapshot path: sha256})} of the quick manifest."""
+    """{case/precision: (steps, {snapshot path: sha256}, [gate names])} of the quick manifest."""
     expected = {}
     for case in manifest["cases"]:
-        for precision in case["gates"]:
+        for precision, gates in case["gates"].items():
             snapshot = case["snapshot"]
-            expected[f"{case['id']}/{precision}"] = (case["steps"], {snapshot["path"]: snapshot["sha256"]})
+            expected[f"{case['id']}/{precision}"] = (
+                case["steps"],
+                {snapshot["path"]: snapshot["sha256"]},
+                sorted(gates),
+            )
     return expected
 
 
 def pr_e2e_expectations(manifest):
-    """{case/precision: (steps, {input path: sha256})}; a case without inputs maps to an empty dict."""
+    """{case/precision: (steps, {input path: sha256}, [gate names])}; missing inputs or gates map to empty."""
     return {
-        f"{case['id']}/{case['precision']}": (case["steps"], dict(case.get("inputs", {}))) for case in manifest["cases"]
+        f"{case['id']}/{case['precision']}": (
+            case["steps"],
+            dict(case.get("inputs", {})),
+            sorted(case.get("gates", [])),
+        )
+        for case in manifest["cases"]
     }
 
 
-def junit_ids(data):
-    """(test ids ``Class.test`` of a junit file's bytes, number of failures and errors)."""
-    ids, bad = [], 0
+def junit_cases(data):
+    """{test id ``Class.test``: "pass" | "skipped" | "failed"} of a junit file's bytes."""
+    found = {}
     for case in ET.fromstring(data).iter("testcase"):
-        ids.append(f"{case.get('classname')}.{case.get('name')}")
-        bad += len(case.findall("failure")) + len(case.findall("error"))
-    return ids, bad
+        key = f"{case.get('classname')}.{case.get('name')}"
+        if case.findall("failure") or case.findall("error"):
+            found[key] = "failed"
+        elif case.findall("skipped"):
+            found[key] = "skipped"
+        else:
+            found[key] = "pass"
+    return found
 
 
-def unit_part_problems(name, part, select, read):
-    """Why a unit part's junit (at its sha256) does not hold exactly the recomputed selection, cleanly."""
-    junit, selection = part.get("junit") or {}, part.get("selection") or {}
+def unit_part_problems(name, part, select, read, run_dir, base):
+    """Why a unit part's junit does not hold exactly the recomputed selection, run cleanly."""
+    junit = part.get("junit") or {}
     try:
-        data = read(junit["path"])
-    except (OSError, KeyError) as error:
+        path = Path(junit["path"])
+        if run_dir is None or not path.is_relative_to(run_dir):
+            return [f"part {name}: junit {path} is not in the run directory {run_dir}"]
+        data = read(path)
+    except (OSError, KeyError, TypeError) as error:
         return [f"part {name}: junit missing: {error!r}"]
     if hashlib.sha256(data).hexdigest() != junit.get("sha256"):
-        return [f"part {name}: junit {junit['path']} is not at its recorded sha256"]
+        return [f"part {name}: junit {path} is not at its recorded sha256"]
     try:
-        ids, bad = junit_ids(data)
+        cases = junit_cases(data)
     except ET.ParseError as error:
         return [f"part {name}: junit unreadable: {error!r}"]
     try:
-        expected = select(selection["kind"], base=selection.get("base"))
+        selection = select(UNIT_KINDS[name], base=None if name == "cpu-unit" else base)
+        expected, allowed_skips = list(selection["tests"]), set(selection.get("expected_skips", []))
     except Exception as error:
         return [f"part {name}: selection cannot be recomputed at the judged commit: {error!r}"]
     problems = []
     if not expected:
         problems.append(f"part {name}: the recomputed selection is empty")
-    missing, extra = sorted(set(expected) - set(ids)), sorted(set(ids) - set(expected))
+    missing, extra = sorted(set(expected) - set(cases)), sorted(set(cases) - set(expected))
     if missing or extra:
         problems.append(f"part {name}: junit ids differ from the selection: missing {missing[:5]}, extra {extra[:5]}")
-    if bad:
-        problems.append(f"part {name}: {bad} failure(s) or error(s) in the junit")
+    failed = sorted(k for k, v in cases.items() if v == "failed")
+    if failed:
+        problems.append(f"part {name}: {len(failed)} failure(s) or error(s) in the junit: {failed[:5]}")
+    skipped = sorted(k for k, v in cases.items() if v == "skipped" and k not in allowed_skips)
+    if skipped:
+        problems.append(f"part {name}: {len(skipped)} unexpected skip(s): {skipped[:5]}")
     return problems
 
 
-def control_problems(control, case_id, precision, read):
+def control_problems(control, case_id, precision, expectation, read, ancestor):
     """Why a feature-off negative control does not show that its case's gates detect the missing feature."""
+    steps, inputs, gates = expectation
     try:
         data = read(control["record"])
     except (OSError, KeyError) as error:
@@ -205,19 +256,45 @@ def control_problems(control, case_id, precision, read):
         problems.append(f"record is not a {PR_CASE_SCHEMA} result of {case_id}/{precision}")
     if record.get("feature_off") is not True:
         problems.append("record was not run with the feature off")
-    if not control.get("commit") or record.get("source_head") != control.get("commit"):
-        problems.append("record commit differs from the stated commit")
-    gates = record.get("gates") or {}
+    if record.get("steps") != steps or record.get("inputs") != inputs:
+        problems.append("record did not run the manifest case (steps or inputs differ)")
+    commit = control.get("commit") or ""
+    if not FULL_SHA.match(commit) or record.get("source_head") != commit or not ancestor(commit):
+        problems.append(f"record commit {commit!r} is not the stated commit or not an ancestor of the judged commit")
+    if record.get("checkout_status") != [] or not Path(record.get("newton_file") or "/").is_relative_to(
+        Path(record.get("worktree") or "/nonexistent") / "newton"
+    ):
+        problems.append("record is not from a clean checkout with its own newton import")
     listed = control.get("failed_gates") or []
-    if not listed or any((gates.get(gate) or {}).get("passed") is not False for gate in listed):
+    record_gates = record.get("gates") or {}
+    if not listed or not set(listed) <= set(gates):
+        problems.append(f"listed gates {listed} are not gates of the case {gates}")
+    elif any((record_gates.get(gate) or {}).get("passed") is not False for gate in listed):
         problems.append(f"listed gates {listed} did not all fail in the record")
     return problems
 
 
-def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, *, asset_manifest_sha, select, read=_read):
-    """E2 from a ``pr-local`` result dict and the expectations at ``head``: (fail, diagnostic). ``select(kind,
-    base=...)`` recomputes a unit part's test ids at ``head``; ``asset_manifest_sha`` is the sha256 of the asset
-    manifest committed at ``head`` (None when absent)."""
+def judge_e2(
+    result,
+    head,
+    quick_manifest,
+    pr_manifest,
+    negative_controls,
+    *,
+    asset_manifest_sha,
+    select,
+    run_dir,
+    base,
+    read=_read,
+    ancestor=None,
+):
+    """E2 from a ``pr-local`` result dict and the expectations at ``head``: (fail, diagnostic).
+
+    ``select(kind, base=...)`` recomputes a unit part's selection at ``head``; ``run_dir`` is the directory of the
+    result file; ``base`` is the merge base the judge computed; ``asset_manifest_sha`` is the sha256 of the asset
+    manifest committed at ``head`` (None when absent); ``ancestor(commit)`` tells whether ``commit`` is an ancestor of
+    ``head``."""
+    ancestor = ancestor or (lambda commit: is_ancestor(commit, head))
     fail, diagnostic = _head_fail(head), []
     if result.get("schema") != PR_LOCAL_SCHEMA or result.get("tier") != "pr-local":
         return [*fail, f"not a {PR_LOCAL_SCHEMA} result"], []
@@ -247,13 +324,17 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, *, as
         fail.append(f"{QUICK_MANIFEST} absent at the judged commit")
     if pr_manifest is None:
         fail.append(f"{PR_E2E_MANIFEST} absent at the judged commit")
+    if not base or not FULL_SHA.match(base):
+        fail.append(f"no merge base with the trunk for the affected CUDA selection: {base!r}")
     expected = {
         "quick": quick_expectations(quick_manifest) if quick_manifest else {},
         "pr-e2e": pr_e2e_expectations(pr_manifest) if pr_manifest else {},
     }
-    for key, (_, inputs) in expected["pr-e2e"].items():
+    for key, (_, inputs, gates) in expected["pr-e2e"].items():
         if not inputs:
             fail.append(f"pr-e2e case {key} lists no input (recipe, gate or method file) in the manifest")
+        if not gates:
+            fail.append(f"pr-e2e case {key} lists no gate in the manifest")
     parts = result.get("parts", {})
     for name in PR_PARTS:
         part = parts.get(name)
@@ -262,10 +343,10 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, *, as
             continue
         if part.get("conclusion") != "CLEAN":
             fail.append(f"part {name}: {part.get('conclusion')}")
-        if not part.get("complete"):
+        if part.get("complete") is not True:
             fail.append(f"part {name} incomplete: {part.get('incomplete')}")
-        if name in UNIT_PARTS:
-            fail += unit_part_problems(name, part, select, read)
+        if name in UNIT_KINDS:
+            fail += unit_part_problems(name, part, select, read, run_dir, base)
         if name in PART_GRAPH and part.get("graph") != PART_GRAPH[name]:
             fail.append(f"part {name} graph mode {part.get('graph')}, expected {PART_GRAPH[name]}")
         if name in expected:
@@ -276,32 +357,38 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, *, as
             if extra:
                 fail.append(f"{name} cases not in the manifest: {extra}")
             for key in sorted(set(expected[name]) & set(cases)):
-                steps, inputs = expected[name][key]
+                steps, inputs, gates = expected[name][key]
                 case = cases[key]
                 if case.get("steps") != steps:
                     fail.append(f"{name} {key}: {case.get('steps')} of {steps} steps")
                 for path, digest in sorted(inputs.items()):
-                    if case.get("inputs", {}).get(path) != digest:
+                    if (case.get("inputs") or {}).get(path) != digest:
                         fail.append(f"{name} {key}: input {path} missing or not at the manifest sha256")
-        if not isinstance(part.get("compiled"), int):
+                for gate in gates:
+                    if ((case.get("gates") or {}).get(gate) or {}).get("passed") is not True:
+                        fail.append(f"{name} {key}: gate {gate} missing or not passed")
+        if not _count(part.get("compiled")):
             fail.append(f"part {name} lacks its build count")
         elif part["compiled"]:
             diagnostic.append(f"part {name} compiled {part['compiled']} module(s): not a warm-cache wall clock")
     controls = (negative_controls or {}).get("cases", {})
-    for key in sorted(expected["pr-e2e"]):
+    for key, expectation in sorted(expected["pr-e2e"].items()):
         case_id, precision = key.split("/")
         control = controls.get(case_id)
         if control is None:
             fail.append(f"pr-e2e {case_id}: no feature-off negative control")
             continue
-        fail += [f"pr-e2e {case_id}: negative control {p}" for p in control_problems(control, case_id, precision, read)]
+        fail += [
+            f"pr-e2e {case_id}: negative control {problem}"
+            for problem in control_problems(control, case_id, precision, expectation, read, ancestor)
+        ]
     if result.get("conclusion") != "CLEAN":
         fail.append(f"overall conclusion {result.get('conclusion')}")
     gpu = result.get("gpu", {})
     if gpu.get("exclusive") is not True:
         diagnostic.append(f"GPU shared with {gpu.get('other_processes')}: wall clock not usable")
     wall = result.get("wall_s")
-    if wall is None:
+    if not isinstance(wall, (int, float)) or isinstance(wall, bool):
         fail.append("wall clock not recorded")
     elif wall > E2_BUDGET_S:
         (diagnostic if diagnostic else fail).append(f"wall clock {wall:.0f} s over {E2_BUDGET_S:.0f} s")
@@ -438,10 +525,23 @@ def reference_problems(paths):
     ]
 
 
-def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, ci_sha, reference_refusals):
-    """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details). ``approved`` is the
-    user's file or None: ``items`` (added KNOWN_FAIL ids), ``planned_added`` and ``planned_removed`` (plan changes
-    against the reference, e.g. feature E2E jobs and retired tests), ``approved_by``, ``date`` and ``source``."""
+def _gate_items(record, precision=None):
+    return {
+        item["id"]: item
+        for item in record.get("items", [])
+        if item.get("role") == "gate" and (precision is None or f"::{precision}::" in item["id"])
+    }
+
+
+def judge_e4(
+    suite, nightly, reference_suite, reference_stage, approved, head, ci_sha, reference_refusals, registry, show_sha
+):
+    """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details).
+
+    ``approved`` is the user's frozen approval file (or None): ``items`` (added KNOWN_FAIL ids), ``planned_added`` and
+    ``planned_removed`` (plan and gate-item changes against the reference), ``approved_by``, ``date`` and ``source``;
+    its path is checked by the caller. ``registry`` is the feature registry committed at ``head`` (None when absent);
+    ``show_sha(path)`` is the sha256 of ``path`` committed at ``head`` (None when absent)."""
     fail = _head_fail(head) + list(reference_refusals)
     if not ci_sha or not FULL_SHA.match(ci_sha):
         fail.append(f"--ci-sha must be a full 40-hex SHA, got {ci_sha!r}")
@@ -452,13 +552,31 @@ def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, c
     approved = approved or {}
     added = set(approved.get("items", []))
     removed = set(approved.get("planned_removed", []))
-    reference_plans = {
-        "suite": set(reference_suite.get("planned") or []),
-        "nightly": {i for i in reference_stage.get("planned") or [] if "::fp32::" in i},
+    registry_jobs = {}
+    if registry is None:
+        fail.append(f"{FEATURE_REGISTRY} absent at the judged commit")
+    else:
+        for feature in registry.get("features", []):
+            daily = feature.get("daily")
+            if daily:
+                registry_jobs[daily["job"]] = list(daily.get("inputs") or [])
+    reference = {
+        "suite": (set(reference_suite.get("planned") or []), _gate_items(reference_suite), known_set(reference_suite)),
+        "nightly": (
+            {i for i in reference_stage.get("planned") or [] if "::fp32::" in i},
+            _gate_items(reference_stage, "fp32"),
+            known_set(reference_stage, "fp32"),
+        ),
     }
-    reference_known = {"suite": known_set(reference_suite), "nightly": known_set(reference_stage, "fp32")}
-    details = {"needs_user_disposition": [], "known_fail": {}, "ci_sha": ci_sha}
+    details = {
+        "needs_user_disposition": [],
+        "known_fail": {},
+        "ci_sha": ci_sha,
+        "approved_changes": {k: sorted(approved.get(k, [])) for k in ("items", "planned_added", "planned_removed")},
+        "registry_jobs": sorted(registry_jobs),
+    }
     for name, record, tier in (("suite", suite, "suite"), ("nightly", nightly, "nightly")):
+        ref_plan, ref_gates, ref_known = reference[name]
         identity = record.get("identity", {})
         if record.get("tier") != tier or identity.get("tier") != tier:
             fail.append(f"{name} record tier {record.get('tier')}, expected {tier}")
@@ -473,7 +591,8 @@ def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, c
         planned = record.get("planned") or []
         if not planned:
             fail.append(f"{name} record lists no planned item")
-        with_result = {i["id"] for i in record.get("items", []) if i.get("outcome") not in (None, "NOT_RUN")}
+        items = {i["id"]: i for i in record.get("items", [])}
+        with_result = {k for k, i in items.items() if i.get("outcome") not in (None, "NOT_RUN")}
         if set(planned) - with_result:
             fail.append(f"{name}: {len(set(planned) - with_result)} planned item(s) without a result")
         if record.get("run_errors"):
@@ -481,23 +600,60 @@ def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, c
         if (record.get("options") or {}).get("skip"):
             fail.append(f"{name}: run skipped {record['options']['skip']}")
         in_scope = {i for i in approved.get("planned_added", []) if i.startswith("stage::") == (name == "nightly")}
-        lacking = ((reference_plans[name] - removed) | in_scope) - set(planned)
+        if name == "nightly":
+            in_scope |= set(registry_jobs)
+        lacking = ((ref_plan - removed) | in_scope) - set(planned)
         if lacking:
-            fail.append(f"{name} plan lacks {len(lacking)} reference or approved item(s): {sorted(lacking)[:5]}")
-        got = known_set(record)
-        want = reference_known[name] | {i for i in added if i.startswith("stage::") == (name == "nightly")}
-        details["known_fail"][name] = sorted(got)
-        if got != want:
-            fail.append(f"{name} KNOWN_FAIL set differs: new {sorted(got - want)}, absent {sorted(want - got)}")
+            fail.append(
+                f"{name} plan lacks {len(lacking)} reference, registry or approved item(s): {sorted(lacking)[:5]}"
+            )
+        weaker = []
+        for key, ref_item in sorted(ref_gates.items()):
+            if key in removed:
+                continue
+            got = items.get(key)
+            if got is None or got.get("role") != "gate":
+                weaker.append(f"{key}: {'absent' if got is None else 'role ' + str(got.get('role'))}")
+                continue
+            was, now = ref_item.get("classification"), got.get("classification")
+            if was in PASSED and now not in PASSED and not (now == "KNOWN_FAIL" and key in added):
+                weaker.append(f"{key}: {was} -> {now}")
+            elif was == "SKIPPED" and now not in (*PASSED, "SKIPPED"):
+                weaker.append(f"{key}: {was} -> {now}")
+        if weaker:
+            fail.append(f"{name}: {len(weaker)} reference gate item(s) missing or weaker: {weaker[:5]}")
+        got_known = known_set(record)
+        want = ref_known | {i for i in added if i.startswith("stage::") == (name == "nightly")}
+        details["known_fail"][name] = sorted(got_known)
+        if got_known != want:
+            fail.append(
+                f"{name} KNOWN_FAIL set differs: new {sorted(got_known - want)}, absent {sorted(want - got_known)}"
+            )
         details["needs_user_disposition"] += [
-            i["id"] for i in record.get("items", []) if i.get("classification") == "PASS_AFTER_RETRY"
+            k for k, i in items.items() if i.get("classification") == "PASS_AFTER_RETRY"
         ]
+    nightly_items = {i["id"]: i for i in nightly.get("items", [])}
+    for job, paths in sorted(registry_jobs.items()):
+        read = (nightly_items.get(job) or {}).get("inputs") or {}
+        for path in paths:
+            committed_sha = show_sha(path)
+            if committed_sha is None or read.get(path) != committed_sha:
+                fail.append(f"registry job {job}: {path} not read at its sha256 committed at the judged commit")
+        if not paths:
+            fail.append(f"registry job {job} lists no gate or method file")
     if (nightly.get("options") or {}).get("precisions") != ["fp32"]:
         fail.append(f"nightly stage precisions {(nightly.get('options') or {}).get('precisions')}, expected ['fp32']")
     return fail, [], details
 
 
 # --------------------------------------------------------------------------- CLI
+
+
+def checkout_identity(root=ROOT):
+    """HEAD and ``git status`` of a checkout."""
+    head = _git("rev-parse", "HEAD", root=root)
+    status = _git("status", "--porcelain", root=root)
+    return {"head": head.decode().strip() if head else None, "status": status.decode().splitlines() if status else []}
 
 
 def main(argv=None):
@@ -515,7 +671,7 @@ def main(argv=None):
     e4.add_argument("--nightly", type=Path, required=True)
     e4.add_argument("--reference-suite", type=Path, required=True)
     e4.add_argument("--reference-stage", type=Path, required=True)
-    e4.add_argument("--approved", type=Path, help="the user's approval file (KNOWN_FAIL additions, plan changes)")
+    e4.add_argument("--approved", type=Path, help="dev/monolithic/TT/e4_approvals_frozen_v<N>.json (user-written)")
     e4.add_argument("--ci-sha", required=True)
     for p in (e2, e3, e4):
         p.add_argument("--head", required=True)
@@ -529,8 +685,17 @@ def main(argv=None):
         data = committed(args.head, path)
         return None if data is None else json.loads(data)
 
+    selection_module = {}
+
     def select(kind, *, base):
+        here = checkout_identity()
+        if here["head"] != args.head or here["status"]:
+            raise RuntimeError(f"the judging checkout is at {here['head']} with status {here['status'][:3]}")
         tiers = importlib.import_module("scripts.monolithic_reference.test_tiers")
+        path = Path(tiers.__file__).resolve()
+        if not path.is_relative_to(ROOT):
+            raise RuntimeError(f"test_tiers imported from {path}, outside {ROOT}")
+        selection_module.update(path=str(path), sha256=sha256(path))
         return tiers.selection(kind, base=base, head=args.head)
 
     def existing(paths):
@@ -543,6 +708,8 @@ def main(argv=None):
             inputs += existing(c.get("record") for c in controls.get("cases", {}).values())
             inputs += existing((p.get("junit") or {}).get("path") for p in result.get("parts", {}).values())
             assets = committed(args.head, ASSET_MANIFEST)
+            base = _git("merge-base", args.head, TRUNK_BRANCH)
+            base = base.decode().strip() if base else None
             fail, diagnostic = judge_e2(
                 result,
                 args.head,
@@ -551,7 +718,10 @@ def main(argv=None):
                 controls,
                 asset_manifest_sha=None if assets is None else hashlib.sha256(assets).hexdigest(),
                 select=select,
+                run_dir=args.result.resolve().parent,
+                base=base,
             )
+            details = {"base": base, "selection_module": selection_module}
         elif args.command == "e3":
             fail, diagnostic, details = judge_e3(
                 load(args.reference_trace),
@@ -562,6 +732,13 @@ def main(argv=None):
             )
         else:
             refusals = reference_problems({"suite": args.reference_suite, "stage": args.reference_stage})
+            if args.approved is not None and not APPROVAL_NAME.search(args.approved.resolve().as_posix()):
+                refusals.append(f"approval file {args.approved} is not dev/monolithic/TT/e4_approvals_frozen_v<N>.json")
+
+            def show_sha(path):
+                data = committed(args.head, path)
+                return None if data is None else hashlib.sha256(data).hexdigest()
+
             fail, diagnostic, details = judge_e4(
                 load(args.suite),
                 load(args.nightly),
@@ -571,6 +748,8 @@ def main(argv=None):
                 args.head,
                 args.ci_sha,
                 refusals,
+                manifest(FEATURE_REGISTRY),
+                show_sha,
             )
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         fail, diagnostic = [f"record field missing or malformed: {error!r}"], []
