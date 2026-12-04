@@ -104,6 +104,7 @@ class _PooledContactObjective(ContactObjective):
             capacity=None,
             contact_factor_capacity=factor_capacity,
             use_cuda_graph=use_cuda_graph,
+            owned=True,
         )
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity

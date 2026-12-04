@@ -564,10 +564,11 @@ class TetProducer(_Producer):
         message = "Invalid tet candidate"
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
 
-            def message(flags):
+            def message(solver, flags):
                 # Several tets: on TET_INVERSION (flag 1) only, name each tet below the guard with its min det F
                 # (one read, failure path only). Nonfinite inputs (2) and moved fixed nodes (3) take precedence in
-                # the flag and get no det F attribution.
+                # the flag and get no det F attribution. The solver is an argument: a closure over it would hold
+                # the solver in a reference cycle through its problem's check bindings.
                 code = flags.numpy().tolist()
                 if code != [1]:
                     return f"Invalid tet candidate: {code}"

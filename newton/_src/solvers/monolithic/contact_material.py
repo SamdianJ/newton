@@ -3,6 +3,7 @@
 
 """Analytic circular-rod surface kinematics for the shared bounded contact producer."""
 
+import weakref
 from typing import Any
 
 import numpy as np
@@ -225,11 +226,14 @@ def _project_surface(
 
 
 class _MaterialSurface:
-    """Own cable surface points and exact chart derivatives shared by all target queries."""
+    """Own cable surface points and exact chart derivatives shared by all target queries.
+
+    The contact batch owns its surface; the surface refers back to it weakly, so the pair is not a reference cycle.
+    """
 
     def __init__(self, batch):
         c, a = batch.contact, batch.contact.actor_samples
-        self.batch = batch
+        self._batch = weakref.ref(batch)
         self.edges = wp.array(a.cable_edges, dtype=wp.vec3i, device=batch.device)
         self.coordinates = wp.array(a.cable_coordinates, dtype=batch.vector, device=batch.device)
         self.normals = wp.array(a.cable_normals, dtype=batch.vector, device=batch.device)
@@ -244,6 +248,13 @@ class _MaterialSurface:
         self.anchor_d = wp.zeros(c._materials.theta_count, dtype=batch.vector, device=batch.device)
         self.flags = wp.zeros(3, dtype=int, device=batch.device)
         self._buffer_fields = tuple(name for name, value in vars(self).items() if isinstance(value, wp.array))
+
+    @property
+    def batch(self):
+        batch = self._batch()
+        if batch is None:
+            raise RuntimeError("The contact batch that owns this material surface no longer exists")
+        return batch
 
     def update(self, state, x_steps=None, *, begin=False, check=True):
         """Form the cable surface points and their steps from the particle steps ``x_steps``.

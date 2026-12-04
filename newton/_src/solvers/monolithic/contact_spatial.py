@@ -535,8 +535,10 @@ class _ContactSpatial:
         self._metadata = (batch.all_samples, batch.support)
         if batch.material_surface is not None:
             self._metadata += (batch.material_surface,)
-        self._borrowed = tuple((c, name, getattr(c, name)) for name in batch.METADATA_ARRAYS)
-        self._borrowed += tuple(
+        # The contact objective's metadata is read through the batch: holding the objective here would close a
+        # reference cycle (the objective owns this selection).
+        self._borrowed_contact = tuple((name, getattr(c, name)) for name in batch.METADATA_ARRAYS)
+        self._borrowed = tuple(
             (owner, name, a) for owner in self._metadata for name, a in vars(owner).items() if isinstance(a, wp.array)
         )
 
@@ -550,6 +552,7 @@ class _ContactSpatial:
         if (
             metadata != self._metadata
             or any(getattr(self, name) is not a for name, a in self._owned.items())
+            or any(getattr(self.batch.contact, name) is not a for name, a in self._borrowed_contact)
             or any(getattr(owner, name) is not a for owner, name, a in self._borrowed)
         ):
             raise ValueError("Spatial contact storage changed")

@@ -4,6 +4,7 @@
 """Bounded native contact generation; solver publication stays with its owner."""
 
 import math
+import weakref
 from functools import cache, partial
 from typing import Any
 
@@ -500,6 +501,9 @@ class _ContactBatch:
     is batch x max_support; the complete physical-step reference is O(M).
     This generator does not publish physical state. A private spatial selection
     can restrict evaluation while preserving original physical-step references.
+    A batch the metadata owner holds itself (``owned``) refers back to it
+    weakly, so the pair is not a reference cycle; a standalone batch keeps its
+    owner alive.
     """
 
     METADATA_ARRAYS = (
@@ -514,8 +518,11 @@ class _ContactBatch:
         "margins",
     )
 
-    def __init__(self, contact, *, batch_capacity, capacity, contact_factor_capacity=None, use_cuda_graph=False):
-        self.contact, self.device = contact, contact.model.device
+    def __init__(
+        self, contact, *, batch_capacity, capacity, contact_factor_capacity=None, use_cuda_graph=False, owned=False
+    ):
+        self._contact_ref, self._contact_hold = weakref.ref(contact), None if owned else contact
+        self.device = contact.model.device
         self.dtype, self.vector, self.matrix = contact.dtype, contact.vector, contact.matrix
         self._falloff_value = None
         self._falloff_binding = None
@@ -697,6 +704,13 @@ class _ContactBatch:
             self.material_surface = _MaterialSurface(self)
         self._storage_bindings = None
         self._storage_intervals = ()
+
+    @property
+    def contact(self):
+        contact = self._contact_ref()
+        if contact is None:
+            raise RuntimeError("The contact objective that owns this contact batch no longer exists")
+        return contact
 
     def _geometry(self, count, *, rotation):
         geometry = _geometry_type(self.dtype)()
