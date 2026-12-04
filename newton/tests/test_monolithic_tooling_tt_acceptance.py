@@ -75,7 +75,10 @@ def _control_record(spec, **changes):
         "worktree": WORKTREE,
         "newton_file": WORKTREE + "/newton/__init__.py",
         "checkout_status": [],
-        "gates": {gate: {"passed": False} for gate in spec["gates"]},
+        "gates": {
+            "complete": {"value": spec["steps"], "limit": spec["steps"], "passed": True},
+            **{name: {"value": 1.0, "limit": gate["limit"], "passed": False} for name, gate in spec["gates"].items()},
+        },
     }
     return json.dumps({**record, **changes}).encode()
 
@@ -92,6 +95,8 @@ def _files():
     }
     for case in PR_E2E["cases"]:
         files[f"/c/{case['id']}-off.json"] = _control_record(case)
+    for job in tt.QUICK_STAGE_JOBS:
+        files[f"/r/{job.replace('/', '_')}.json"] = b'{"status": "PASS"}'
     return files
 
 
@@ -127,10 +132,38 @@ def _pr_result(files=None):
         "cache": {"cpu": CACHE + "cpu", "cuda": CACHE + "cuda"},
         "gpu": {"exclusive": True, "other_processes": []},
         "parts": {
-            "cpu-unit": {**part, "junit": {"path": "/r/cpu.xml", "sha256": _digest(files["/r/cpu.xml"])}},
-            "cuda-unit": {**part, "junit": {"path": "/r/cuda.xml", "sha256": _digest(files["/r/cuda.xml"])}},
-            "quick": {**part, "graph": "production", "cases": _part_cases(tt.quick_expectations(QUICK))},
-            "pr-e2e": {**part, "graph": "production", "cases": _part_cases(tt.pr_e2e_expectations(PR_E2E))},
+            "cpu-unit": {
+                **part,
+                "device": "cpu",
+                "junit": {"path": "/r/cpu.xml", "sha256": _digest(files["/r/cpu.xml"])},
+            },
+            "cuda-unit": {
+                **part,
+                "device": "cuda:0",
+                "junit": {"path": "/r/cuda.xml", "sha256": _digest(files["/r/cuda.xml"])},
+            },
+            "quick": {
+                **part,
+                "device": "cuda:0",
+                "graph": "production",
+                "cases": _part_cases(tt.quick_expectations(QUICK)),
+                "stage_jobs": {
+                    job: {
+                        "exit_code": 0,
+                        "status_file": {
+                            "path": f"/r/{job.replace('/', '_')}.json",
+                            "sha256": _digest(files[f"/r/{job.replace('/', '_')}.json"]),
+                        },
+                    }
+                    for job in tt.QUICK_STAGE_JOBS
+                },
+            },
+            "pr-e2e": {
+                **part,
+                "device": "cuda:0",
+                "graph": "production",
+                "cases": _part_cases(tt.pr_e2e_expectations(PR_E2E)),
+            },
         },
         "conclusion": "CLEAN",
         "wall_s": 1500.0,
@@ -237,6 +270,8 @@ def _record(tier, verdict="KNOWN_ONLY", known=("stage::fp32::cable-cantilever",)
             item["inputs"] = dict(REGISTRY_INPUTS)
         items.append(item)
     items += [{"id": g, "kind": "gate", "role": "gate", "outcome": "PASS", "classification": "PASS"} for g in gates]
+    if tier != "suite":
+        items.append({"id": "stage::fp32::nightly::sharpa::grasp", "role": "diagnostic", "outcome": "FAIL"})
     items += [
         {"id": k, "kind": "gate", "role": "gate", "outcome": "FAIL", "classification": "KNOWN_FAIL"} for k in known
     ]
@@ -498,7 +533,7 @@ class TestE2(unittest.TestCase):
             ({"inputs": {"fixtures/other.json": "c" * 64}}, "did not run the manifest case"),
             ({"checkout_status": [" M x.py"]}, "not from a clean checkout"),
             ({"newton_file": "/elsewhere/newton/__init__.py"}, "not from a clean checkout"),
-            ({"gates": {"penetration": {"passed": True}}}, "did not all fail"),
+            ({"gates": {"penetration": {"passed": True}}}, "does not fail"),
         ):
             with self.subTest(text):
                 files = _files()
@@ -536,6 +571,71 @@ class TestE2(unittest.TestCase):
         result = _pr_result()
         result["schema"] = "pr-local/0"
         self.assertFails(result, "not a pr-local/1 result")
+
+    def test_negative_control_gate_must_fail_the_manifest_limit(self):
+        """A control's failed gate is recomputed: a missing value, a passing value or another limit is refused."""
+        tet = _case("tet-stack")
+        for gate, text in (
+            ({"value": None, "limit": 0.002, "passed": False}, "does not fail"),
+            ({"value": 0.0, "limit": 0.002, "passed": False}, "does not fail"),
+            ({"value": 1.0, "limit": 5.0, "passed": False}, "does not fail"),
+        ):
+            with self.subTest(gate=gate):
+                files = _files()
+                record = json.loads(_control_record(tet))
+                record["gates"]["penetration"] = gate
+                files["/c/tet-stack-off.json"] = json.dumps(record).encode()
+                self.assertFails(_pr_result(files), text, files=files)
+        files = _files()
+        record = json.loads(_control_record(tet))
+        record["gates"]["complete"]["value"] = 12  # the feature-off run crashed early
+        files["/c/tet-stack-off.json"] = json.dumps(record).encode()
+        self.assertFails(_pr_result(files), "did not complete its steps", files=files)
+
+    def test_quick_stage_jobs_are_required(self):
+        """The tet cantilevers and the remote tree that ci.py quick runs stay in the pr tier (PRD 4)."""
+        result = _pr_result()
+        del result["parts"]["quick"]["stage_jobs"]["remote-tree/fp64"]
+        self.assertFails(result, "missing ['remote-tree/fp64']")
+        result = _pr_result()
+        result["parts"]["quick"]["stage_jobs"]["tet/cantilever-4/fp32"]["exit_code"] = 1
+        self.assertFails(result, "tet/cantilever-4/fp32: exit 1")
+        files = _files()
+        files["/r/tet_cantilever-2_fp64.json"] = b'{"status": "FAIL"}'
+        result = _pr_result(files)
+        self.assertFails(result, "tet/cantilever-2/fp64: exit 0, status file not PASS", files=files)
+
+    def test_part_device_is_bound(self):
+        result = _pr_result()
+        result["parts"]["pr-e2e"]["device"] = "cpu"
+        self.assertFails(result, "part pr-e2e ran on cpu")
+
+    def test_manifest_duplicates_and_pr_e2e_completion(self):
+        twice = copy.deepcopy(PR_E2E)
+        twice["cases"].append(copy.deepcopy(twice["cases"][0]))
+        self.assertFails(_pr_result(), "lists cases twice", pr=twice)
+        result = _pr_result()
+        del result["parts"]["pr-e2e"]["cases"]["tet-stack/fp32"]["gates"]["complete"]
+        self.assertFails(result, "gate complete None")
+
+    def test_duplicated_selection_is_refused(self):
+        files = _files()
+        result = _pr_result(files)
+        SELECTION["cuda-affected"]["tests"].append("TestB.test_z_cuda_0")
+        try:
+            self.assertFails(result, "duplicated test ids in the selection", files=files)
+        finally:
+            SELECTION["cuda-affected"]["tests"].pop()
+
+    def test_symlinked_file_is_not_read(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "cpu.xml"
+            target.write_bytes(b"<testsuite/>")
+            link = Path(temporary) / "link.xml"
+            link.symlink_to(target)
+            self.assertEqual(tt._read(target), b"<testsuite/>")
+            with self.assertRaises(OSError):
+                tt._read(link)
 
 
 class TestE3(unittest.TestCase):
@@ -856,10 +956,49 @@ class TestE4(unittest.TestCase):
         nightly["options"]["precisions"] = ["fp64", "fp32"]
         self.assertFails("expected ['fp32']", nightly=nightly)
 
-    def test_retries_need_a_user_disposition(self):
+    def test_items_need_a_role_and_diagnostic_needs_a_reason(self):
+        suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
+        suite["planned"].append("cpu::TestN.test_new")
+        suite["items"].append({"id": "cpu::TestN.test_new", "outcome": "FAIL", "classification": "FAIL"})
+        self.assertFails("role None", suite=suite)
+        suite["items"][-1]["role"] = "diagnostic"
+        self.assertFails("diagnostic without the reference or an approval", suite=suite)
+        conclusion, fail, _ = self.judge(
+            suite=suite, approved={**APPROVAL, "diagnostic_allowed": ["cpu::TestN.test_new"]}
+        )
+        self.assertEqual(conclusion, "PASS", fail)
+        nightly = _record("nightly")
+        nightly["items"].append(
+            {
+                "id": "stage::fp32::tet-e3::penetration",
+                "role": "diagnostic",
+                "outcome": "FAIL",
+                "classification": "FAIL",
+            }
+        )
+        approval = {**APPROVAL, "diagnostic_allowed": ["stage::fp32::tet-e3::penetration"]}
+        self.assertFails("diagnostic without the reference or an approval", nightly=nightly, approved=approval)
+
+    def test_outcome_and_classification_agree(self):
+        nightly = _record("nightly")
+        next(i for i in nightly["items"] if i["id"] == STAGE_GATES[0]).update(outcome="FAIL")
+        self.assertFails("outcome FAIL with classification PASS", nightly=nightly)
+
+    def test_every_registry_feature_needs_a_daily_job(self):
+        registry = {"features": [*REGISTRY["features"], {"id": "capsule", "daily": None}]}
+        self.assertFails("registry feature capsule has no daily job", registry=registry)
+        conclusion, fail, _ = self.judge(registry=registry, approved={**APPROVAL, "daily_exempt": ["capsule"]})
+        self.assertEqual(conclusion, "PASS", fail)
+
+    def test_retries_are_listed_for_user_disposition(self):
         suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
         suite["items"].append(
-            {"id": "cuda::test_spatial_workload_cuda_0", "outcome": "PASS", "classification": "PASS_AFTER_RETRY"}
+            {
+                "id": "cuda::test_spatial_workload_cuda_0",
+                "role": "gate",
+                "outcome": "PASS",
+                "classification": "PASS_AFTER_RETRY",
+            }
         )
         conclusion, _, details = self.judge(suite=suite)
         self.assertEqual(conclusion, "PASS")
@@ -940,6 +1079,8 @@ class TestCommandLine(unittest.TestCase):
         payload["cache"] = {"cpu": str(cache / "tt-cpu"), "cuda": str(cache / "tt-cuda")}
         for part in ("cpu-unit", "cuda-unit"):
             payload["parts"][part]["junit"]["path"] = str(run / Path(payload["parts"][part]["junit"]["path"]).name)
+        for job in payload["parts"]["quick"]["stage_jobs"].values():
+            job["status_file"]["path"] = str(run / Path(job["status_file"]["path"]).name)
         result = self.write("run/result.json", payload)
         controls_payload = _controls(files)
         for case_id, control in controls_payload["cases"].items():
@@ -983,6 +1124,16 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual(verdict["registry_jobs"], ["stage::fp32::tet-e3"])
         self.assertFalse(any("registry job" in f for f in verdict["fail"]), verdict["fail"])
         self.assertEqual(verdict["read_at_head"][tt.FEATURE_REGISTRY], _digest(json.dumps(REGISTRY).encode()))
+        self.assertEqual(verdict["diagnostic"], [])
+        (self.repo / tt.TOOL_PATH).write_text("# another judge\n")
+        _git(self.repo, "commit", "-q", "-am", "other tool")
+        self.head = _git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "dirty.txt").write_text("x")
+        verdict = self.run_main([*argv, "--approved", str(approval)])
+        self.assertTrue(
+            any("is not the" in d and "committed" in d for d in verdict["diagnostic"]), verdict["diagnostic"]
+        )
+        self.assertTrue(any("judging checkout" in d for d in verdict["diagnostic"]), verdict["diagnostic"])
 
 
 class TestVerdictFile(unittest.TestCase):

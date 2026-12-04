@@ -17,7 +17,8 @@ plan, a duplicated id), not against a forged record.
 
 Each verdict is PASS, FAIL or DIAGNOSTIC with its reasons, the judged commit (a full SHA,
 compared exactly), this tool's path and sha256 and whether it equals the tool committed at
-the judged commit, the sha256 of every file it read (records, and the manifests read at the
+the judged commit (if not, or if the judging checkout is not clean at the judged commit,
+the verdict is at best DIAGNOSTIC), the sha256 of every file it read (records, and the manifests read at the
 judged commit), and the ``newton`` import and Warp version of the judging process. A
 missing record field, part, case, gate, configuration, step, count or job is FAIL, never a
 pass by omission; a duplicated test or item id is FAIL; a test that was skipped is not
@@ -99,6 +100,16 @@ PR_PARTS = ("cpu-unit", "cuda-unit", "quick", "pr-e2e")
 # Selection kind of each unit part, fixed by the judge (never read from the record).
 UNIT_KINDS = {"cpu-unit": "cpu-unit", "cuda-unit": "cuda-affected"}
 PART_GRAPH = {"quick": "production", "pr-e2e": "production"}
+PART_DEVICE = {"cpu-unit": "cpu", "cuda-unit": "cuda:0", "quick": "cuda:0", "pr-e2e": "cuda:0"}
+# Stage jobs that `ci.py quick` runs beside the snapshot windows (CI quick.py QUICK_STAGE_JOBS; remote-tree is FP64
+# only in stage.py), kept unchanged in the pr tier (PRD 4).
+QUICK_STAGE_JOBS = (
+    "tet/cantilever-2/fp64",
+    "tet/cantilever-2/fp32",
+    "tet/cantilever-4/fp64",
+    "tet/cantilever-4/fp32",
+    "remote-tree/fp64",
+)
 QUICK_MANIFEST = "scripts/monolithic_reference/fixtures/quick_cases_v1.json"
 PR_E2E_MANIFEST = "scripts/monolithic_reference/fixtures/pr_e2e_cases_frozen_v1.json"
 FEATURE_REGISTRY = "scripts/monolithic_reference/fixtures/feature_guards.json"
@@ -125,6 +136,8 @@ CPU_CONFIGURATIONS = tuple(
 )
 ACCEPTABLE = ("CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY")
 PASSED = ("PASS", "PASS_AFTER_RETRY")
+# Outcomes a CI item may have for each classification (ci_results: classification follows the outcome).
+OUTCOMES = {"PASS": ("PASS",), "PASS_AFTER_RETRY": ("PASS",), "KNOWN_FAIL": ("FAIL", "ERROR"), "SKIPPED": ("SKIPPED",)}
 # Trunk records whose plans, gate items and KNOWN_FAIL sets are the E4 reference (P9e acceptance of 0b0a5a16;
 # DOC_ONLY to 765ac1e1).
 REFERENCE_RECORDS = {
@@ -225,16 +238,26 @@ def quick_expectations(manifest):
 
 
 def pr_e2e_expectations(manifest):
-    """{case/precision: (steps, {input path: sha256}, {gate: (limit, comparison)})}; missing inputs or gates map to
-    empty dicts."""
+    """{case/precision: (steps, {input path: sha256}, {gate: (limit, comparison)})}; every case also requires the
+    ``complete`` gate (value = steps), as quick does; missing inputs map to an empty dict."""
     return {
         f"{case['id']}/{case['precision']}": (
             case["steps"],
             dict(case.get("inputs", {})),
-            {name: (gate["limit"], gate["op"]) for name, gate in (case.get("gates") or {}).items()},
+            {
+                "complete": (case["steps"], "eq"),
+                **{name: (gate["limit"], gate["op"]) for name, gate in (case.get("gates") or {}).items()},
+            },
         )
         for case in manifest["cases"]
     }
+
+
+def manifest_keys(manifest, quick):
+    """Case/precision keys of a manifest in file order (duplicates kept, so they can be refused)."""
+    if quick:
+        return [f"{case['id']}/{precision}" for case in manifest["cases"] for precision in case["gates"]]
+    return [f"{case['id']}/{case['precision']}" for case in manifest["cases"]]
 
 
 def gate_problems(label, reported, expected):
@@ -344,10 +367,43 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
         problems.append("record is not from a clean checkout with its own newton import")
     listed = control.get("failed_gates") or []
     record_gates = record.get("gates") or {}
-    if not listed or not set(listed) <= set(gates):
-        problems.append(f"listed gates {listed} are not gates of the case {sorted(gates)}")
-    elif any((record_gates.get(gate) or {}).get("passed") is not False for gate in listed):
-        problems.append(f"listed gates {listed} did not all fail in the record")
+    if not listed or not set(listed) <= set(gates) - {"complete"}:
+        problems.append(f"listed gates {listed} are not gates of the case {sorted(set(gates) - {'complete'})}")
+        return problems
+    for gate in listed:
+        limit, op = gates[gate]
+        reported = record_gates.get(gate) or {}
+        value = reported.get("value")
+        failing = _number(value) and reported.get("limit") == limit and op in COMPARE and not COMPARE[op](value, limit)
+        if not failing or reported.get("passed") is not False:
+            problems.append(f"listed gate {gate} {value} against {reported.get('limit')} does not fail {op} {limit}")
+    if (record_gates.get("complete") or {}).get("value") != steps:
+        problems.append("the feature-off run did not complete its steps")
+    return problems
+
+
+def stage_job_problems(jobs, run_dir, read):
+    """Why the quick stage jobs of a pr-local result are not exactly ``QUICK_STAGE_JOBS``, each exited 0 with a PASS
+    status file in the run directory at its recorded sha256."""
+    jobs = jobs or {}
+    problems = []
+    missing, extra = sorted(set(QUICK_STAGE_JOBS) - set(jobs)), sorted(set(jobs) - set(QUICK_STAGE_JOBS))
+    if missing or extra:
+        problems.append(f"quick stage jobs differ: missing {missing}, extra {extra}")
+    for key in sorted(set(QUICK_STAGE_JOBS) & set(jobs)):
+        job = jobs[key] or {}
+        status = job.get("status_file") or {}
+        try:
+            path = Path(status["path"])
+            if run_dir is None or not path.resolve().is_relative_to(Path(run_dir).resolve()):
+                raise OSError(f"{path} is not in the run directory {run_dir}")
+            data = read(path)
+            ok = hashlib.sha256(data).hexdigest() == status.get("sha256") and json.loads(data).get("status") == "PASS"
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+            problems.append(f"quick stage job {key}: status file unusable: {error!r}")
+            continue
+        if not ok or job.get("exit_code") != 0:
+            problems.append(f"quick stage job {key}: exit {job.get('exit_code')}, status file not PASS at its sha256")
     return problems
 
 
@@ -399,22 +455,25 @@ def judge_e2(
     for side in ("cpu", "cuda"):
         if cache.get(side) != str(cache_root / f"{stage}-{side}"):
             fail.append(f"{side} Warp cache {cache.get(side)} is not the stage cache {cache_root / f'{stage}-{side}'}")
-    for path, manifest in ((QUICK_MANIFEST, quick_manifest), (PR_E2E_MANIFEST, pr_manifest)):
+    for path, manifest, quick in ((QUICK_MANIFEST, quick_manifest, True), (PR_E2E_MANIFEST, pr_manifest, False)):
         if manifest is None:
             fail.append(f"{path} absent at the judged commit")
         elif not manifest.get("cases"):
             fail.append(f"{path} lists no case")
+        elif _duplicates(manifest_keys(manifest, quick)):
+            fail.append(f"{path} lists cases twice: {_duplicates(manifest_keys(manifest, quick))}")
+    for case in (pr_manifest or {}).get("cases", []):
+        if not case.get("gates"):
+            fail.append(f"pr-e2e case {case.get('id')}/{case.get('precision')} lists no gate in the manifest")
     if not base or not FULL_SHA.match(base):
         fail.append(f"no merge base with the trunk for the affected CUDA selection: {base!r}")
     expected = {
         "quick": quick_expectations(quick_manifest) if quick_manifest else {},
         "pr-e2e": pr_e2e_expectations(pr_manifest) if pr_manifest else {},
     }
-    for key, (_, inputs, gates) in expected["pr-e2e"].items():
+    for key, (_, inputs, _) in expected["pr-e2e"].items():
         if not inputs:
             fail.append(f"pr-e2e case {key} lists no input (recipe, gate or method file) in the manifest")
-        if not gates:
-            fail.append(f"pr-e2e case {key} lists no gate in the manifest")
     parts = result.get("parts", {})
     for name in PR_PARTS:
         part = parts.get(name)
@@ -425,8 +484,12 @@ def judge_e2(
             fail.append(f"part {name}: {part.get('conclusion')}")
         if part.get("complete") is not True:
             fail.append(f"part {name} incomplete: {part.get('incomplete')}")
+        if part.get("device") != PART_DEVICE[name]:
+            fail.append(f"part {name} ran on {part.get('device')}, expected {PART_DEVICE[name]}")
         if name in UNIT_KINDS:
             fail += unit_part_problems(name, part, select, read, run_dir, base, notes)
+        if name == "quick":
+            fail += stage_job_problems(part.get("stage_jobs"), run_dir, read)
         if name in PART_GRAPH and part.get("graph") != PART_GRAPH[name]:
             fail.append(f"part {name} graph mode {part.get('graph')}, expected {PART_GRAPH[name]}")
         if name in expected:
@@ -643,14 +706,18 @@ def judge_e4(
     added = set(approved.get("items", []))
     removed = set(approved.get("planned_removed", []))
     skips_allowed = set(approved.get("skips_allowed", []))
+    diagnostic_allowed = set(approved.get("diagnostic_allowed", []))
+    daily_exempt = set(approved.get("daily_exempt", []))
     registry_jobs = {}
     if registry is None:
         fail.append(f"{FEATURE_REGISTRY} absent at the judged commit")
     else:
         for feature in registry.get("features", []):
             daily = feature.get("daily")
-            if daily:
+            if isinstance(daily, dict) and daily.get("job"):
                 registry_jobs[daily["job"]] = list(daily.get("inputs") or [])
+            elif feature.get("id") not in daily_exempt:
+                fail.append(f"registry feature {feature.get('id')} has no daily job and no approved exemption")
         if not registry_jobs:
             fail.append(f"{FEATURE_REGISTRY} lists no daily job")
     required_pass = set(registry_jobs) | set(approved.get("planned_added", []))
@@ -667,7 +734,15 @@ def judge_e4(
         "known_fail": {},
         "ci_sha": ci_sha,
         "approved_changes": {
-            k: sorted(approved.get(k, [])) for k in ("items", "planned_added", "planned_removed", "skips_allowed")
+            k: sorted(approved.get(k, []))
+            for k in (
+                "items",
+                "planned_added",
+                "planned_removed",
+                "skips_allowed",
+                "diagnostic_allowed",
+                "daily_exempt",
+            )
         },
         "registry_jobs": sorted(registry_jobs),
         "new_skips": {},
@@ -707,12 +782,22 @@ def judge_e4(
             )
         bad = []
         new_skips = []
+        ref_roles = {i["id"]: i.get("role") for i in (reference_suite if name == "suite" else reference_stage)["items"]}
         for key, item in sorted(items.items()):
-            if item.get("role") != "gate":
+            role = item.get("role")
+            if role not in ("gate", "diagnostic"):
+                bad.append(f"{key}: role {role}")
+                continue
+            under_required = any(key.startswith(job + "::") for job in in_scope)
+            if role == "diagnostic":
+                if under_required or (ref_roles.get(key) != "diagnostic" and key not in diagnostic_allowed):
+                    bad.append(f"{key}: diagnostic without the reference or an approval")
                 continue
             outcome, classification = item.get("outcome"), item.get("classification")
             if outcome in (None, "NOT_RUN"):
                 bad.append(f"{key}: outcome {outcome}")
+            elif outcome not in OUTCOMES.get(classification, (outcome,)):
+                bad.append(f"{key}: outcome {outcome} with classification {classification}")
             elif classification == "SKIPPED":
                 ref_item = ref_gates.get(key)
                 if ref_item is None and key not in skips_allowed:
@@ -882,6 +967,12 @@ def main(argv=None):
     import newton  # noqa: PLC0415
 
     tool_at_head = committed(args.head, TOOL_PATH, root=root)
+    tool_committed = tool_at_head is not None and hashlib.sha256(tool_at_head).hexdigest() == sha256(TOOL)
+    judging = checkout_identity(root)
+    if not tool_committed:
+        diagnostic.append(f"this tool is not the {TOOL_PATH} committed at the judged commit")
+    if judging["head"] != args.head or judging["status"]:
+        diagnostic.append(f"the judging checkout is at {judging['head']} with status {judging['status'][:3]}")
     verdict = {
         "e2e": args.command.upper(),
         "conclusion": _conclusion(fail, diagnostic),
@@ -893,7 +984,8 @@ def main(argv=None):
         "read_at_head": read_at_head,
         "tool": str(TOOL),
         "tool_sha256": sha256(TOOL),
-        "tool_committed_at_head": tool_at_head is not None and hashlib.sha256(tool_at_head).hexdigest() == sha256(TOOL),
+        "tool_committed_at_head": tool_committed,
+        "judging_checkout": judging,
         "newton_file": newton.__file__,
         "warp_version": wp.config.version,
     }

@@ -309,6 +309,30 @@ class TestCensusVerdict(unittest.TestCase):
         self.assertFails(_judge(scan={**SCAN, "status": [" D newton/_src/solvers/monolithic/aabb.py"]}), "dirty")
         self.assertFails(_judge(scan={"newton_file": SCAN["newton_file"], "head": HEAD}), "dirty or unrecorded")
 
+    def test_scan_error_writes_a_fail_verdict(self):
+        import subprocess  # noqa: PLC0415
+
+        def broken(newton_file):
+            raise subprocess.CalledProcessError(128, ["git", "rev-parse"])
+
+        original = census_tool.scan_identity
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = {}
+            for label in ("first", "second", "negative"):
+                paths[label] = Path(temporary) / f"{label}.json"
+                paths[label].write_text(json.dumps(_census()))
+            out = Path(temporary) / "verdict.json"
+            try:
+                census_tool.scan_identity = broken
+                argv = ["verdict", "--first", str(paths["first"]), "--second", str(paths["second"])]
+                code = census_tool.main([*argv, "--negative-control", str(paths["negative"]), "--output", str(out)])
+            finally:
+                census_tool.scan_identity = original
+            verdict = json.loads(out.read_text())
+        self.assertEqual(code, 1)
+        self.assertEqual(verdict["conclusion"], "FAIL")
+        self.assertIn("CalledProcessError", verdict["fail"][0])
+
     def test_counter_covers_census_fields(self):
         """The counter hash changes with the code that writes a census record (run and its helpers), not with the
         verdict."""
