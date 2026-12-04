@@ -7,8 +7,8 @@ Every contact side has three coefficients: ``mu`` (dimensionless), ``mu_torsiona
 A shape takes them from the Model's ``shape_material_*`` arrays (``source="model"``) or uses the global
 ``friction_coefficient`` with no angular friction (``source="global"``, the default). Cloth and cable inputs use
 their own ``friction_coefficient`` or the global one; every tet body uses the option's one ``tet`` entry or the
-global one (tet-tet contact is frictionless and not resolved here); deformable inputs have no angular friction. A pair uses its override when one is given, otherwise the
-combination rule applied to its two sides. Contact samples and point-cloud pairs never change their sides, so
+global one (tet-tet contact is frictionless and not resolved here); deformable inputs have no angular friction.
+A pair uses its override when one is given, otherwise the combination rule applied to its two sides. Contact samples and point-cloud pairs never change their sides, so
 every coefficient is resolved once at construction; changing ``Model.shape_material_mu`` or an input afterwards
 needs a new solver (like every Model input, runtime changes are not checked).
 """
@@ -162,6 +162,11 @@ class ContactFriction:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError(f"{where}: pair must be two keys, got {pair!r}")
         a, b = self._key(pair[0], where), self._key(pair[1], where)
+        if a == b == ("tet",):
+            raise ValueError(
+                f"{where}: contact between tet bodies (tet_contact) is frictionless; the 'tet' side covers only "
+                "tet-shape contact"
+            )
         if a == b:
             raise ValueError(f"{where}: a side cannot be paired with itself ({pair!r})")
         if a[0] == "cable" and b[0] == "cable":

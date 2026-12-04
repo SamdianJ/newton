@@ -208,20 +208,21 @@ class SolverMonolithic(SolverBase):
     Model contact material fields it ignores). Cloth and cable inputs use
     their own ``friction_coefficient`` (default the solver's); every tet body
     shares the option's ``tet`` entry ``{"mu": value}``, which covers tet-shape
-    contact only (``tet_contact`` is frictionless). Two sides combine by ``combine``:
-    ``"max"`` (default), ``"min"``, ``"mean"`` or ``"geometric"``. ``overrides``
-    is a list of ``{"pair": (a, b), "mu": value}`` entries that replace the
-    combination for one unordered pair; a side is a shape index, a unique
-    ``shape_label`` (full or last segment), ``("cloth", i)``, ``("cable", i)``
-    or ``"tet"`` (every tet body). Optional ``mu_torsional`` and ``mu_rolling`` entries [m] are
-    stored for torsional and rolling friction and not used yet. Coefficients
-    are resolved once per contact sample and must be finite and nonnegative; an
-    override that matches no contact sample or point-cloud pair (two cloth
-    inputs touch only with ``inter`` on and in compatible worlds), a repeated
-    pair and cable-cable pairs (``cable_contact`` owns them) are errors. The
-    coefficients are read once at construction and are part of the checkpoint
-    identity. The Model warning follows Python's default filter: once per
-    message text and calling line in a process.
+    contact only (``tet_contact`` is frictionless). Two sides combine by
+    ``combine``: ``"max"`` (default), ``"min"``, ``"mean"`` or ``"geometric"``.
+    ``overrides`` is a list of ``{"pair": (a, b), "mu": value}`` entries that
+    replace the combination for one unordered pair; a side is a shape index, a
+    unique ``shape_label`` (full or last segment), ``("cloth", i)``,
+    ``("cable", i)`` or ``"tet"`` (every tet body). Optional ``mu_torsional``
+    and ``mu_rolling`` entries [m] are stored for torsional and rolling
+    friction and not used yet. Coefficients are resolved once per contact
+    sample and must be finite and nonnegative; an override that matches no
+    contact sample or point-cloud pair (two cloth inputs touch only with
+    ``inter`` on and in compatible worlds), a repeated pair and cable-cable
+    pairs (``cable_contact`` owns them) are errors. The coefficients are read
+    once at construction and are part of the checkpoint identity. The Model
+    warning follows Python's default filter: once per message text and calling
+    line in a process.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

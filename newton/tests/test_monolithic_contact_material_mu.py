@@ -407,18 +407,28 @@ class TestContactFrictionCoverage(unittest.TestCase):
         np.testing.assert_array_equal(mu[legacy], [expected[int(t)] for t in targets[legacy]])
 
     def test_tet_contact_stays_frictionless(self):
-        """The table resolves tet-shape samples only; contact between tet bodies keeps its zero coefficient."""
+        """The table resolves tet-shape samples only; tet contact is frictionless and keeps the energy variational.
+
+        With tet contact on, the energy acceptance is variational exactly when no tet-shape sample has friction.
+        """
         model, _ = tet_scene(bodies=2)
-        run = solver_for(
-            model,
-            tet_contact={"normal_stiffness": 1e6, "thickness": 1e-3},
-            contact_friction={"source": "model", "tet": {"mu": 0.4}},
-        )
+        tet_contact = {"normal_stiffness": 1e6, "thickness": 1e-3}
+        run = solver_for(model, tet_contact=tet_contact, contact_friction={"source": "model", "tet": {"mu": 0.4}})
         self.assertIn("tet_contact", run._coupled_config)
         self.assertIn("contact_friction", run._coupled_config)
-        self.assertEqual(run._tet_contact.mu, 0.0)
         sources, _, mu = sample_pairs(run)
         self.assertTrue(np.all(mu[sources == -1] >= 0.4))
+        self.assertFalse(run._conservative_energy())
+        for name, options in (
+            ("table at zero", {"friction_coefficient": 0.0, "contact_friction": {"tet": {"mu": 0.0}}}),
+            ("global zero", {"friction_coefficient": 0.0}),
+        ):
+            with self.subTest(name):
+                run = solver_for(model, tet_contact=tet_contact, **options)
+                np.testing.assert_array_equal(sample_pairs(run)[2], 0.0)
+                self.assertTrue(run._conservative_energy())
+        with self.assertRaisesRegex(ValueError, r"between tet bodies \(tet_contact\) is frictionless"):
+            solver_for(model, contact_friction={"overrides": [{"pair": ("tet", "tet"), "mu": 0.2}]})
 
     def test_tet_against_a_rigid_actor(self):
         model, shapes = tet_scene(rigid=True)

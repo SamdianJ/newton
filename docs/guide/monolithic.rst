@@ -131,7 +131,8 @@ A side is a shape index, a unique shape label (full or its last segment),
 ``("cloth", i)``, ``("cable", i)`` or ``"tet"``. All tet bodies share the one
 ``"tet"`` side and its coefficient; it covers contact between a tet body and a
 shape, while contact between tet bodies (``tet_contact``) is frictionless.
-Cable-cable friction keeps its own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
+Cable-cable friction keeps its own
+``cable_contact["friction_coefficient"]``. An input's coefficient enters the
 combination like any side: under ``"max"`` an input at 0.2 against a shape at
 0.5 slides at 0.5. Overrides that match no contact sample of the scene are
 rejected; an override between two cloth inputs needs ``cloth_contact`` with
