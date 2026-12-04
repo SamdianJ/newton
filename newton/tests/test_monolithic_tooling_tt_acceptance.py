@@ -34,7 +34,12 @@ def _pr_result():
         "parts": {
             "cpu-unit": dict(part),
             "cuda-unit": dict(part),
-            "quick": {**part, "precisions": ["fp64", "fp32"], "graph": "production", "cases": {"sharpa-close": _case()}},
+            "quick": {
+                **part,
+                "precisions": ["fp64", "fp32"],
+                "graph": "production",
+                "cases": {"sharpa-close": _case()},
+            },
             "pr-e2e": {**part, "precisions": ["fp32"], "graph": "production", "cases": {"tet-stack": _case()}},
         },
         "conclusion": "CLEAN",
@@ -258,10 +263,13 @@ class TestE4(unittest.TestCase):
         nightly["options"]["precisions"] = ["fp64", "fp32"]
         conclusion, fail, _ = self.judge(nightly=nightly)
         self.assertEqual(conclusion, "FAIL")
+        self.assertTrue(any("expected ['fp32']" in f for f in fail), fail)
 
     def test_retries_need_a_user_disposition(self):
         suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
-        suite["items"].append({"id": "test_spatial_workload_cuda_0", "outcome": "PASS", "classification": "PASS_AFTER_RETRY"})
+        suite["items"].append(
+            {"id": "test_spatial_workload_cuda_0", "outcome": "PASS", "classification": "PASS_AFTER_RETRY"}
+        )
         conclusion, _, details = self.judge(suite=suite)
         self.assertEqual(conclusion, "PASS")
         self.assertEqual(details["needs_user_disposition"], ["test_spatial_workload_cuda_0"])
@@ -279,7 +287,6 @@ class TestVerdictFile(unittest.TestCase):
         self.assertEqual(verdict["conclusion"], "PASS")
         self.assertEqual(verdict["tool_sha256"], tt.sha256(tt.TOOL))
         self.assertEqual(list(verdict["inputs"]), [str(result_path)])
-
 
 
 if __name__ == "__main__":

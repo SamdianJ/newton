@@ -198,7 +198,9 @@ def judge_e4(suite, nightly, reference, approved, head):
     got = known_set(nightly)
     if got != expected:
         fail.append(f"KNOWN_FAIL set differs: new {sorted(got - expected)}, absent {sorted(expected - got)}")
-    retries = [i["id"] for r in (suite, nightly) for i in r.get("items", []) if i.get("classification") == "PASS_AFTER_RETRY"]
+    retries = [
+        i["id"] for r in (suite, nightly) for i in r.get("items", []) if i.get("classification") == "PASS_AFTER_RETRY"
+    ]
     details = {"known_fail": sorted(got), "needs_user_disposition": retries}
     return fail, [], details
 
@@ -235,7 +237,9 @@ def main(argv=None):
         result = _verdict("E3", fail, diagnostic, inputs, head=args.head, reference=REFERENCE_SHA)
     else:
         approved = load(args.approved_known)["items"] if args.approved_known else []
-        fail, diagnostic, details = judge_e4(load(args.suite), load(args.nightly), load(args.reference), approved, args.head)
+        fail, diagnostic, details = judge_e4(
+            load(args.suite), load(args.nightly), load(args.reference), approved, args.head
+        )
         inputs = [args.suite, args.nightly, args.reference] + ([args.approved_known] if args.approved_known else [])
         result = _verdict("E4", fail, diagnostic, inputs, head=args.head, **details)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
