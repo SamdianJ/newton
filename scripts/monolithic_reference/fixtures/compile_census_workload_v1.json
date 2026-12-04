@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "description": "Stage TT E1 compile census workload (user decision D1, 2026-12-04). CPU: warm, then the full Monolithic component set on CPU. CUDA: warm, quick v1 windows in FP64 and FP32, then the CUDA part of the kernel-module guard test. Items whose 'requires' path is absent are NOT_PRESENT (the TT-0 baseline predates warm and the guard test).",
+  "warp_version": "1.17.0",
+  "gate_prefixes": ["newton._src.solvers.monolithic.", "scripts.monolithic_reference."],
+  "gate_patterns": [
+    "^newton\\.examples\\.[a-z]+\\.(example_)?monolithic",
+    "^freeze_step_forces_[0-9a-f]{8}$",
+    "^_make_products_kernel__locals__products_kernel_[0-9a-f]{8}$"
+  ],
+  "items": [
+    {
+      "id": "warm",
+      "devices": ["cpu", "cuda:0"],
+      "requires": "scripts/monolithic_reference/warm_modules.py",
+      "argv": ["{python}", "-B", "-m", "scripts.monolithic_reference.warm_modules", "--device", "{device}"]
+    },
+    {
+      "id": "cpu-components",
+      "devices": ["cpu"],
+      "argv": ["{python}", "-B", "-m", "newton.tests", "-p", "test_monolithic_*.py", "-j", "8", "-m", "8",
+               "--no-cache-clear", "--parallel-timeout", "7200", "--junit-report-xml", "{item_output}/junit.xml"]
+    },
+    {
+      "id": "quick-fp64",
+      "devices": ["cuda:0"],
+      "argv": ["{python}", "-B", "-m", "scripts.monolithic_reference.run_quick_regression", "--precision", "fp64",
+               "--device", "cuda:0", "--output", "{item_output}/quick"]
+    },
+    {
+      "id": "quick-fp32",
+      "devices": ["cuda:0"],
+      "argv": ["{python}", "-B", "-m", "scripts.monolithic_reference.run_quick_regression", "--precision", "fp32",
+               "--device", "cuda:0", "--output", "{item_output}/quick"]
+    },
+    {
+      "id": "guard-cuda",
+      "devices": ["cuda:0"],
+      "requires": "newton/tests/test_monolithic_solver_kernel_modules.py",
+      "argv": ["{python}", "-B", "-m", "newton.tests", "-p", "test_monolithic_solver_kernel_modules.py", "-k", "cuda",
+               "-k", "CUDA", "-j", "1", "--no-cache-clear", "--parallel-timeout", "7200"]
+    }
+  ]
+}
