@@ -35,11 +35,16 @@ import warp as wp
 
 from .articulation import _packed_column
 from .contact import _failure, _penalty64, _reset_flags
-from .contact_actor import _body_pose
+from .contact_actor import _absolute_matrix, _body_pose
+from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
+from .contact_pool import _ContactPool
+from .contact_roundoff import _abs_vector, angular_friction_magnitude
 from .contact_sampling import _canonical_shapes
 from .floating import _left_jacobian_inverse
 from .reductions import SegmentedReduction
 from .rigid_pose import _rotation_step
+from .segment_graph import _SegmentGraphCache
+from .state_checks import scalar_view
 
 wp.set_module_options({"fuse_fp": False})
 
@@ -196,6 +201,43 @@ def _angular_pairs(
         wp.atomic_add(cancelled, 0, 1)
 
 
+@wp.func
+def _relative_rotation_magnitude(ea: Any, eb: Any, phi: Any):
+    """Operation magnitude of ``relative_rotation`` (units of phi, no machine epsilon).
+
+    The rotation steps are inputs here, as the step and Jacobian inputs of the shape contact are; their own
+    kinematic rounding is not bounded. Two bodies turning together give a small phi with a magnitude of the order
+    of their common turn: that cancellation is real.
+    """
+    absolute_a, absolute_b = _absolute_matrix(ea), wp.transpose(_absolute_matrix(eb))
+    m = ea + wp.transpose(eb) + wp.transpose(eb) * ea
+    am = (
+        absolute_a
+        + absolute_b
+        + type(ea[0, 0])(4.0) * (absolute_b * absolute_a)
+        + type(ea[0, 0])(2.0) * (_absolute_matrix(m))
+    )
+    half = type(ea[0, 0])(0.5)
+    s = type(phi)(half * (m[2, 1] - m[1, 2]), half * (m[0, 2] - m[2, 0]), half * (m[1, 0] - m[0, 1]))
+    absolute_s = type(phi)(wp.abs(s[0]), wp.abs(s[1]), wp.abs(s[2]))
+    a_s = half * type(phi)(am[2, 1] + am[1, 2], am[0, 2] + am[2, 0], am[1, 0] + am[0, 1]) + absolute_s
+    cosine = type(ea[0, 0])(1.0) + half * (m[0, 0] + m[1, 1] + m[2, 2])
+    a_c = half * (am[0, 0] + am[1, 1] + am[2, 2]) + type(ea[0, 0])(2.0) * wp.abs(cosine)
+    sine = wp.length(s)
+    result = a_s
+    if sine > type(sine)(0.0):
+        a_sine = wp.dot(absolute_s, a_s) / sine + type(sine)(2.0) * sine
+        theta = wp.atan2(sine, cosine)
+        a_theta = wp.abs(cosine) * a_sine + sine * a_c + type(sine)(4.0) * theta
+        ratio = theta / sine
+        result = (
+            ratio * a_s
+            + absolute_s * (a_theta / sine + ratio * a_sine / sine)
+            + type(sine)(2.0) * type(phi)(wp.abs(phi[0]), wp.abs(phi[1]), wp.abs(phi[2]))
+        )
+    return result
+
+
 @wp.kernel
 def _angular_kinematics(
     pair_bodies: wp.array2d[int],
@@ -208,10 +250,14 @@ def _angular_kinematics(
     link_rotation_steps: wp.array[Any],
     rigid_rotation_steps: wp.array[Any],
     rotation: wp.array[Any],
+    rotation_magnitude: wp.array[Any],
+    lift: wp.array[Any],
     jacobian: wp.array[Any],
+    jacobian_magnitude: wp.array[Any],
     flags: wp.array[int],
 ):
-    """Relative rotation ``phi`` of every pair and its derivative along each support column."""
+    """Relative rotation ``phi`` of every pair, ``lift = J_l^-1(phi) (I + E_b)^T``, the derivative of phi along
+    each support column and their operation magnitudes."""
     p = wp.tid()
     zero = type(rotation[0])(0.0)
     zero_matrix = wp.outer(zero, zero)
@@ -219,25 +265,208 @@ def _angular_kinematics(
     eb = _rotation_of(pair_bodies[p, 1], kinds, indices, link_rotation_steps, rigid_rotation_steps, zero_matrix)
     phi = relative_rotation(ea, eb)
     rotation[p] = zero
+    rotation_magnitude[p] = zero
+    lift[p] = zero_matrix
     for c in range(support_offsets[p], support_offsets[p + 1]):
         jacobian[c] = zero
+        jacobian_magnitude[c] = zero
     if not wp.isfinite(wp.length(phi)):
         _failure(flags, p, 1)
         return
-    lift = _left_jacobian_inverse(phi) * wp.transpose(wp.identity(n=3, dtype=type(phi[0])) + eb)
+    step_b = wp.transpose(wp.identity(n=3, dtype=type(phi[0])) + eb)
+    inverse = _left_jacobian_inverse(phi)
+    lifted = inverse * step_b
+    a_phi = _relative_rotation_magnitude(ea, eb, phi)
+    # J_l^-1 = I - [phi]/2 + c [phi]^2 with c <= 1/pi^2 below a half turn: its derivative is at most 1/2 + |phi|/4.
+    a_inverse = type(phi[0])(0.5) + type(phi[0])(0.25) * wp.length(phi)
+    absolute_inverse, absolute_step = _absolute_matrix(inverse), _absolute_matrix(step_b)
     for c in range(support_offsets[p], support_offsets[p + 1]):
         end = support_end[c]
         omega = _angular_column(pair_bodies[p, end], support_local[c], kinds, indices, jw, zero)
-        value = lift * omega
+        value = lifted * omega
         if end == 1:
             value = -value
         if not wp.isfinite(wp.length(value)):
             _failure(flags, p, 1)
             for k in range(support_offsets[p], support_offsets[p + 1]):
                 jacobian[k] = zero
+                jacobian_magnitude[k] = zero
             return
+        stepped = absolute_step * _abs_vector(omega)
         jacobian[c] = value
+        jacobian_magnitude[c] = (
+            type(phi[0])(8.0) * (absolute_inverse * stepped) + a_inverse * wp.length(a_phi) * stepped
+        )
     rotation[p] = phi
+    rotation_magnitude[p] = a_phi
+    lift[p] = lifted
+
+
+@wp.func
+def _mollifier(x: Any, falloff: Any):
+    """psi'(x) / x, psi(x) and psi''(x) of the C-IE mollifier for x >= 0 (psi'(x) / x = 2 / falloff at 0)."""
+    if x < falloff:
+        r = x / falloff
+        return (
+            (type(x)(2.0) - r) / falloff,
+            x * r * (type(x)(1.0) - r / type(x)(3.0)),
+            (type(x)(2.0) / falloff) * (type(x)(1.0) - r),
+        )
+    return type(x)(1.0) / x, x - falloff / type(x)(3.0), type(x)(0.0)
+
+
+@wp.kernel
+def _angular_response(
+    pair_bodies: wp.array2d[int],
+    pair_mu: wp.array2d[Any],
+    load: wp.array[Any],
+    normal: wp.array[Any],
+    coherence: wp.array[Any],
+    rotation: wp.array[Any],
+    rotation_magnitude: wp.array[Any],
+    lift: wp.array[Any],
+    jacobian: wp.array[Any],
+    jacobian_magnitude: wp.array[Any],
+    previous: wp.array[Any],
+    support_offsets: wp.array[int],
+    support_columns: wp.array[int],
+    falloff_arg: wp.array[Any],
+    eps: Any,
+    candidates: Any,
+    kinematics_flags: wp.array[int],
+    flags: wp.array[int],
+):
+    """Write each pair's torsional and rolling friction energy, residual, three nonnegative tangent factors and
+    body torques into its pool candidate (identity p). An unloaded pair writes zeros and is not admitted."""
+    p = wp.tid()
+    zero = eps * type(eps)(0.0)
+    begin, end = support_offsets[p], support_offsets[p + 1]
+    candidates.identities[p] = wp.uint64(p)
+    candidates.support_counts[p] = end - begin
+    candidates.force_counts[p] = 0
+    candidates.rounding[p] = zero
+    for c in range(2):
+        candidates.energy[p, c] = zero
+        candidates.energy_magnitude[p, c] = zero
+        for axis in range(6):
+            candidates.pairs[p, c, axis] = zero
+    for c in range(3):
+        candidates.weights[p, c] = zero
+    for j in range(end - begin):
+        candidates.columns[p, j] = support_columns[begin + j]
+        candidates.residual[p, j] = zero
+        candidates.magnitude[p, j] = zero
+        for c in range(3):
+            candidates.factors[p, c, j] = zero
+    for j in range(candidates.force_rows.shape[1]):
+        candidates.force_rows[p, j] = 0
+        candidates.forces[p, j] = zero
+    if kinematics_flags[0] != 0:
+        return
+    # The pair carries N kappa = |sum c lambda sigma n| (plan U21): zero for cancelling and unloaded pairs.
+    amplitude = load[p] * coherence[p]
+    n = normal[p]
+    if not (amplitude > zero) or wp.length(n) == zero:
+        return
+    falloff = falloff_arg[0]
+    mu_t, mu_r = pair_mu[p, 0], pair_mu[p, 1]
+    phi = rotation[p]
+    twist = wp.dot(n, phi)
+    h_t, psi_t, d_t = _mollifier(wp.abs(twist), falloff)
+    v = phi - twist * n
+    rho = wp.length(v)
+    h_r, psi_r, d_r = _mollifier(rho, falloff)
+    torsion, rolling = mu_t * amplitude, mu_r * amplitude
+    g = (torsion * h_t * twist) * n + (rolling * h_r) * v
+    energy = torsion * psi_t + rolling * psi_r
+    # Gauss-Newton weights; a component whose sign reversed against the previous Newton iterate takes the
+    # curvature of the quadratic upper bound instead (plan U17, as cable friction).
+    before = previous[p]
+    twist_before = wp.dot(n, before)
+    w0 = torsion * d_t
+    if twist * twist_before < zero:
+        w0 = torsion * h_t
+    w2 = rolling * h_r
+    w1 = rolling * d_r
+    if rho > zero and wp.dot(v, before - twist_before * n) < zero:
+        w1 = w2
+    t = type(n)(0.0)
+    if rho > zero:
+        t = v / rho
+    else:
+        reference = type(n)(type(zero)(1.0), zero, zero)
+        if wp.abs(n[1]) < wp.abs(n[0]) and wp.abs(n[1]) <= wp.abs(n[2]):
+            reference = type(n)(zero, type(zero)(1.0), zero)
+        elif wp.abs(n[2]) < wp.abs(n[0]):
+            reference = type(n)(zero, zero, type(zero)(1.0))
+        t = wp.normalize(wp.cross(n, reference))
+    across = wp.cross(n, t)
+    a_e, a_g = angular_friction_magnitude(phi, rotation_magnitude[p], n, mu_t, mu_r, amplitude, falloff, eps)
+    absolute_g = _abs_vector(g)
+    largest, first = zero, zero
+    for j in range(end - begin):
+        column = jacobian[begin + j]
+        absolute_column = _abs_vector(column)
+        candidates.residual[p, j] = wp.dot(column, g)
+        candidates.magnitude[p, j] = (
+            wp.dot(absolute_column, a_g)
+            + wp.dot(absolute_g, jacobian_magnitude[begin + j])
+            + type(zero)(8.0) * wp.dot(absolute_column, absolute_g)
+        )
+        f0, f1, f2 = wp.dot(n, column), wp.dot(t, column), wp.dot(across, column)
+        candidates.factors[p, 0, j] = f0
+        candidates.factors[p, 1, j] = f1
+        candidates.factors[p, 2, j] = f2
+        first = wp.max(first, wp.abs(f0))
+        largest = wp.max(largest, wp.max(wp.abs(f0), wp.max(wp.abs(f1), wp.abs(f2))))
+    candidates.weights[p, 0] = w0
+    candidates.weights[p, 1] = w1
+    candidates.weights[p, 2] = w2
+    candidates.energy[p, 1] = energy
+    candidates.energy_magnitude[p, 1] = a_e
+    # The pool divides the rounding by the largest first-factor value; the coordinate size whose rounding moves
+    # phi by its magnitude is that magnitude over the largest factor value. A pair without a torsion factor
+    # (every column perpendicular to n) does not raise coordinates.
+    if largest > zero:
+        candidates.rounding[p] = wp.length(rotation_magnitude[p]) * first / largest
+    # Torque on a: -(I + E_b) J_l^-T g (minus the gradient with respect to a's world rotation); b takes the opposite.
+    torque = -(wp.transpose(lift[p]) * g)
+    f = int(0)
+    for side in range(2):
+        body = pair_bodies[p, side]
+        value = torque
+        if side == 1:
+            value = -torque
+        for axis in range(3):
+            candidates.pairs[p, side, axis + 3] = value[axis]
+        if body >= 0:
+            for axis in range(3):
+                candidates.force_rows[p, f] = 6 * body + 3 + axis
+                candidates.forces[p, f] = value[axis]
+                f += 1
+    candidates.force_counts[p] = f
+    if (
+        not wp.isfinite(energy)
+        or not wp.isfinite(wp.length(g))
+        or not wp.isfinite(w0)
+        or not wp.isfinite(w1)
+        or not wp.isfinite(w2)
+    ):
+        _failure(flags, p, 1)
+
+
+@wp.kernel
+def _add_joint_force(rows: wp.array[int], residual: wp.array[Any], result: wp.array[Any]):
+    """Add the generalized force -r of the pair torques to the joint force rows."""
+    i = wp.tid()
+    if rows[i] >= 0:
+        result[i] = result[i] - type(result[0])(residual[rows[i]])
+
+
+@wp.kernel
+def _add_body_torques(forces: wp.array[Any], result: wp.array[Any]):
+    i = wp.tid()
+    result[i] = result[i] + type(result[0])(forces[i])
 
 
 def angular_velocity_scale(value, numpy_dtype):
@@ -272,15 +501,17 @@ def angular_falloff(scale, dt, numpy_dtype):
 
 
 class _AngularFriction:
-    """Friction pair table, step-start pair loads and pair rotation kinematics.
+    """Friction pair table, step-start pair loads, pair rotation kinematics and the angular friction law.
 
     Built from a contact objective with actor samples and the solver's resolved friction coefficients. All
     arrays are allocated once here and are direct attributes. The step-start load and normal are written by
     :meth:`begin_step` from the contact batch's step-start geometry, after the contact's own ``begin_step``,
-    and do not change within the step.
+    and do not change within the step. :meth:`evaluate` writes every pair's energy, residual, tangent and torques
+    into its own pool (one candidate per pair, identity = pair index); ``velocity_scale`` [rad/s] sets the falloff
+    angle ``velocity_scale * dt`` of the regularization.
     """
 
-    def __init__(self, contact, friction):
+    def __init__(self, contact, friction, *, velocity_scale=0.1, use_cuda_graph=False):
         samples = contact.actor_samples
         self.contact, self.device = contact, contact.model.device
         self.dtype, self.numpy_dtype, self.vector = contact.dtype, contact.numpy_dtype, contact.vector
@@ -394,24 +625,81 @@ class _AngularFriction:
         self._terms = wp.zeros((4, len(keys)), dtype=dtype, device=device)
         self._sums = SegmentedReduction(len(keys), groups, 4, dtype=dtype, device=device)
         self._alignment = {"guard": 0, "mask": 1, "frozen": 2}[contact._alignment_policy]
+        self.velocity_scale = angular_velocity_scale(velocity_scale, self.numpy_dtype)
+        # Law inputs and outputs: magnitudes and lift of the kinematics, the iterate history of the tangent rule
+        # (the current and the previous Newton iterate's phi) and the falloff angle.
+        self.rotation_magnitude = wp.zeros(self.count, dtype=self.vector, device=device)
+        self.lift = wp.zeros(self.count, dtype=contact.matrix, device=device)
+        self.jacobian_magnitude = wp.zeros(len(flat), dtype=self.vector, device=device)
+        self.iterate_rotation = wp.zeros(self.count, dtype=self.vector, device=device)
+        self.previous_rotation = wp.zeros(self.count, dtype=self.vector, device=device)
+        self._falloff = wp.zeros(1, dtype=dtype, device=device)
+        self._falloff_value = None
+        self._append_base = wp.zeros(1, dtype=int, device=device)
+        width = max((len(c) for c in columns), default=0)
+        self.pool = None
+        if self.count:
+            self.pool = _ContactPool(
+                contact.layout.scalar_dof_count,
+                6 * model.body_count,
+                self.count,
+                self.count * width,
+                max(1, width),
+                self.count,
+                dtype,
+                device,
+                use_cuda_graph=use_cuda_graph,
+                force_terms=6,
+            )
+            self.pool.candidates.count.fill_(self.count)
+            for rows in (self.pool._identity, self.pool.energy, self.pool.residual, self.pool.force):
+                for buffer in rows.buffers():
+                    buffer.zero_()
+        self.triplet_capacity = 0 if self.pool is None else self.pool.triplet_capacity
+        self.graphs = _SegmentGraphCache(device, enabled=use_cuda_graph and device.is_cuda)
+        self.evaluation_generation = 0
+        self.assembled_generation = -1
+        self._last_assembly = None
+        self.config = {
+            "rule": "pair-lumped/step-start-load-times-coherence/log-relative/gn-previous-iterate/v1",
+            "normal": "load-weighted-signed-mean",
+            "angular_friction_velocity_scale": float(self.velocity_scale),
+            "pairs": [[int(a), int(b)] for a, b in pairs],
+            "pair_mu": np.asarray(mus, dtype=np.float64).reshape(-1, 2).tolist(),
+        }
 
     def buffers(self):
         """Every owned device array, for graph bindings."""
         return (
             *(value for value in vars(self).values() if isinstance(value, wp.array)),
             *self._sums.buffers(),
+            *(() if self.pool is None else self.pool.buffers()),
         )
 
+    @property
+    def energy(self):
+        return self.pool.energy.result[:2]
+
+    @property
+    def absolute_energy(self):
+        return self.pool.energy.result[2:]
+
     def begin_step(self):
-        """Write each pair's step-start load, normal and coherence from the contact batch's step start.
+        """Write each pair's step-start load, normal and coherence from the contact batch's step start, and start
+        the iterate history over.
 
         Runs after the contact's own ``begin_step``; reads its frozen geometry and step-start poses only. A
         failed contact step start zeroes every pair and sets ``start_flags``; exactly cancelling pairs are counted
         in ``cancelled``.
         """
-        batch, contact = self.contact._batch, self.contact
+        batch = self.contact._batch
         if not batch._started:
             raise ValueError("Angular friction needs the contact step start")
+        self.reset_step_history()
+        self.graphs.run("angular_start", (), (*self.buffers(), *batch.buffers()), self._begin_step, warmup=False)
+
+    def _begin_step(self):
+        batch, contact = self.contact._batch, self.contact
         wp.launch(_reset_flags, 1, [self.start_flags], device=self.device)
         self.cancelled.zero_()
         if not self.count:
@@ -445,17 +733,30 @@ class _AngularFriction:
             device=self.device,
         )
 
+    def reset_step_history(self):
+        """Start the iterate history over (step start, and the restart from the step start)."""
+        self.iterate_rotation.zero_()
+        self.previous_rotation.zero_()
+
+    def accept_iterate(self):
+        """A candidate became the next iterate: the current iterate's phi becomes the previous one."""
+        wp.copy(self.previous_rotation, self.iterate_rotation)
+
     def kinematics(self, jw, link_rotation_steps, rigid_rotation_steps):
-        """Write each pair's relative rotation ``phi`` and its derivative along each support column.
+        """Write each pair's relative rotation ``phi``, its derivative along each support column and their
+        magnitudes.
 
         ``jw`` is the articulation angular Jacobian, ``link_rotation_steps`` the links' world left rotation steps
         ``E`` and ``rigid_rotation_steps`` the rigid bodies' rotation step quaternions, as the contact receives
         them.
         """
-        batch = self.contact._batch
         wp.launch(_reset_flags, 1, [self.flags], device=self.device)
         if not self.count:
             return
+        self._kinematics(jw, link_rotation_steps, rigid_rotation_steps)
+
+    def _kinematics(self, jw, link_rotation_steps, rigid_rotation_steps):
+        batch = self.contact._batch
         wp.launch(
             _angular_kinematics,
             self.count,
@@ -470,8 +771,117 @@ class _AngularFriction:
                 link_rotation_steps,
                 rigid_rotation_steps,
                 self.rotation,
+                self.rotation_magnitude,
+                self.lift,
                 self.jacobian,
+                self.jacobian_magnitude,
                 self.flags,
             ],
             device=self.device,
         )
+
+    def evaluate(self, jw, link_rotation_steps, rigid_rotation_steps, dt, *, build_tangent=True):
+        """Evaluate every pair's friction at the given rotation steps into the pool.
+
+        ``build_tangent`` marks an evaluation of the current Newton iterate (the default) rather than of a
+        line-search trial; it records that iterate's phi. The tangent compares each pair's phi with the previous
+        iterate's, which only :meth:`accept_iterate` advances, so trials leave the history alone.
+        """
+        if not self.count:
+            return
+        falloff = angular_falloff(self.velocity_scale, dt, self.numpy_dtype)
+        if falloff != self._falloff_value:
+            self._falloff.fill_(self.dtype(falloff))
+            self._falloff_value = falloff
+        batch = self.contact._batch
+        buffers = (
+            *self.buffers(),
+            batch.support.kinds,
+            batch.support.indices,
+            jw,
+            link_rotation_steps,
+            rigid_rotation_steps,
+        )
+        self.graphs.run(
+            "angular_response",
+            (),
+            buffers,
+            lambda: self._evaluate(jw, link_rotation_steps, rigid_rotation_steps),
+            warmup=False,
+        )
+        self.pool.evaluate()
+        if build_tangent:
+            wp.copy(self.iterate_rotation, self.rotation)
+        self.evaluation_generation += 1
+        self.assembled_generation = -1
+
+    def _evaluate(self, jw, link_rotation_steps, rigid_rotation_steps):
+        wp.launch(_reset_flags, 1, [self.flags], device=self.device)
+        self._kinematics(jw, link_rotation_steps, rigid_rotation_steps)
+        wp.launch(
+            _angular_response,
+            self.count,
+            [
+                self.pair_bodies,
+                self.pair_mu,
+                self.load,
+                self.normal,
+                self.coherence,
+                self.rotation,
+                self.rotation_magnitude,
+                self.lift,
+                self.jacobian,
+                self.jacobian_magnitude,
+                self.previous_rotation,
+                self.support_offsets,
+                self.support_columns,
+                self._falloff,
+                self.dtype(np.finfo(self.numpy_dtype).eps),
+                self.pool.candidates,
+                self.flags,
+                self.flags,
+            ],
+            device=self.device,
+        )
+
+    def assemble(self, assembly):
+        """Append the pool's tangent triplets once per assembly."""
+        if self._last_assembly == assembly.generation:
+            raise ValueError("Angular friction COO may be appended only once per assembly")
+        if self.pool is not None:
+            wp.launch(
+                _reserve_pool_triplets,
+                1,
+                [self.pool.records, self.flags, assembly.global_scalar_triplets, self._append_base],
+                device=self.device,
+            )
+            if self.pool.triplet_capacity:
+                workers = min(self.pool.triplet_capacity, 65536)
+                wp.launch(
+                    _copy_pool_triplets,
+                    workers,
+                    [self.pool.records, assembly.global_scalar_triplets, self._append_base, workers],
+                    device=self.device,
+                )
+        self.assembled_generation = self.evaluation_generation
+        self._last_assembly = assembly.generation
+
+    def publish(self, history, joint_rows):
+        """Add the final evaluation's pair torques to the published contact body and joint forces.
+
+        The shape contact writes these fields first (producer order); angular friction adds to them.
+        """
+        if self.pool is None:
+            return
+        if self.assembled_generation != self.evaluation_generation:
+            raise ValueError("Angular friction torques require the final assembled evaluation")
+        body_force = scalar_view(history.contact_body_force)
+        if body_force.size:
+            wp.launch(_add_body_torques, body_force.size, [self.pool.force.result, body_force], device=self.device)
+        if joint_rows.size:
+            wp.launch(
+                _add_joint_force,
+                joint_rows.size,
+                [joint_rows, self.pool.residual.result, history.contact_joint_force],
+                device=self.device,
+            )
