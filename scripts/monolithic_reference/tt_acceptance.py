@@ -9,50 +9,63 @@
         --perturbed-trace <p.json> --head <SHA> --output <verdict.json>
     python -m scripts.monolithic_reference.tt_acceptance e4 --suite <result.json> --nightly <result.json> \\
         --reference-suite <result.json> --reference-stage <result.json> --ci-sha <SHA> --head <SHA> \\
-        [--approved-known <json>] --output <verdict.json>
+        [--approved <json>] --output <verdict.json>
 
 Each verdict is PASS, FAIL or DIAGNOSTIC with its reasons, the judged commit (a full SHA,
 compared exactly), this tool's path and sha256, the sha256 of every file it read, and the
 ``newton`` import and Warp version of the judging process. A missing record field, part,
-case, configuration, step or job is FAIL, never a pass by omission. Expectations are read
-from the judged commit itself (``git show <head>:<path>`` in this checkout), never from the
-record being judged.
+case, configuration, step, count or job is FAIL, never a pass by omission. Expectations are
+read from the judged commit itself (``git show <head>:<path>`` in this checkout), never from
+the record being judged.
 
 E2 reads the ``pr-local`` result of ``ci.py pr`` (schema ``PR_LOCAL_SCHEMA``). The four parts
-(CPU unit, affected CUDA unit, quick, pr-e2e) must each be complete and CLEAN; the run must
-bind the judged commit, a clean unchanged checkout whose ``newton`` import is inside it,
-the verified retained assets and the stage's own Warp caches. The quick and pr-e2e cases
-are those of ``quick_cases_v1.json`` and ``pr_e2e_cases_v1.json`` at the judged commit,
-case by case and precision by precision, each with the manifest's step count and every
-manifest input (snapshot, recipe, gate and method files) at the manifest's sha256; a pr-e2e
-case that lists no input is refused. Quick runs in the ``production`` graph mode, as does
-pr-e2e. Every pr-e2e case needs a feature-off negative control: a record file at its
-sha256 whose listed gates failed. The wall clock must be at most ``E2_BUDGET_S``; a part
-that compiled modules or a GPU shared with another process makes it DIAGNOSTIC.
+(CPU unit, affected CUDA unit, quick, pr-e2e) must each be complete, CLEAN and carry their
+build count; the run must bind the judged commit, a clean unchanged checkout whose
+``newton`` import is inside it, the retained asset manifest committed at the judged commit
+and the stage's own Warp caches (``dev/monolithic/test/cache/<stage>-cpu|cuda``). Each unit
+part names its junit file (at its sha256): the junit test ids must equal the selection that
+``scripts.monolithic_reference.test_tiers.selection`` computes at the judged commit, with no
+failure or error. The quick and pr-e2e cases are those of ``quick_cases_v1.json`` and
+``pr_e2e_cases_v1.json`` at the judged commit, case by case and precision by precision, each
+with the manifest's step count and every manifest input (snapshot, recipe, gate and method
+files) at the manifest's sha256; a pr-e2e case that lists no input is refused. Both run in
+the ``production`` graph mode. Every pr-e2e case needs a feature-off negative control: a
+``pr-e2e-case/1`` record at its sha256 of that case and precision with the feature off, run
+on the stated commit, in which the listed gates failed. The wall clock must be at most
+``E2_BUDGET_S``; a part that compiled modules or a GPU shared with another process makes it
+DIAGNOSTIC.
 
 E3 compares the traces itself with ``tet_bitwise_trace``: the reference trace of trunk
 ``REFERENCE_SHA`` and the trace of the judged commit, both written by the current trace
 tool, with equal assets and inputs, no scene-builder module difference (no allowance),
-clean ``newton/`` trees and no identity drift. Every quick window must be IDENTICAL in FP64
-and FP32 for its full length in ``quick_cases_v1.json``; at least one CPU diagnostic
-configuration must be traced, and any CPU difference blocks too (PRD 2.4). The negative
-control is a ``--perturb`` trace of the reference on a quick window: its perturbation must
-be applied, and its comparison with the reference must differ first at the perturbed step.
+clean ``newton/`` trees and no identity drift; every traced input and scene-builder module
+must equal its bytes committed at the traced side's HEAD. Every quick window must be
+IDENTICAL in FP64 and FP32 for its full length in ``quick_cases_v1.json``; the CPU
+diagnostic configurations ``CPU_CONFIGURATIONS`` must be IDENTICAL, and a difference in any
+other traced configuration blocks too (PRD 2.4). The negative control is a ``--perturb``
+trace of the reference on a quick window after its first step, with the reference's inputs,
+modules and assets: its perturbation must be applied, and its comparison with the
+reference must differ first at the perturbed step.
 
 E4 reads the two records one manual nightly writes for one SHA (``suite`` and ``nightly``):
 both COMPLETE, bound to the judged commit and to the given CI commit, no worse than
-KNOWN_ONLY, every planned item with a result and none NOT_RUN, the nightly an FP32 stage
-set. The KNOWN_FAIL sets must equal the reference: the trunk records pinned by sha256 in
-``REFERENCE_RECORDS`` (FP32 KNOWN_FAIL items of the stage record, those of the suite) plus
-the user-approved additions file.
+KNOWN_ONLY, every planned item with a result and none NOT_RUN, nothing skipped, the
+nightly an FP32 stage set. Their plans must contain the reference plans (the suite's tests,
+the stage record's FP32 jobs) of the trunk records pinned by sha256 in
+``REFERENCE_RECORDS``, less the removals and plus the additions of the user's approval file;
+their KNOWN_FAIL sets must equal the reference's (the suite's, the stage record's FP32
+items) plus the approved additions. The approval file is self-attested (``approved_by``,
+``date``, ``source``); its sha256 is recorded with the other inputs.
 """
 
 import argparse
 import hashlib
+import importlib
 import json
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 TOOL = Path(__file__).resolve()
@@ -60,10 +73,13 @@ ROOT = TOOL.parents[2]
 REFERENCE_SHA = "765ac1e11869895bbc6edffdb6605846aaac964e"
 E2_BUDGET_S = 1800.0
 PR_LOCAL_SCHEMA = "pr-local/1"
+PR_CASE_SCHEMA = "pr-e2e-case/1"
 PR_PARTS = ("cpu-unit", "cuda-unit", "quick", "pr-e2e")
+UNIT_PARTS = ("cpu-unit", "cuda-unit")
 PART_GRAPH = {"quick": "production", "pr-e2e": "production"}
 QUICK_MANIFEST = "scripts/monolithic_reference/fixtures/quick_cases_v1.json"
 PR_E2E_MANIFEST = "scripts/monolithic_reference/fixtures/pr_e2e_cases_v1.json"
+ASSET_MANIFEST = "asset/monolithic/files.sha256"
 # Quick window scene of the trace tool -> quick case id (an FP32-only case carries the "-fp32" suffix).
 QUICK_WINDOWS = {
     "quick-franka-grasp": "franka-grasp",
@@ -71,8 +87,13 @@ QUICK_WINDOWS = {
     "quick-sharpa-close": "sharpa-close",
     "quick-sharpa-lift": "sharpa-lift",
 }
+# CPU configurations of the E3 trace: single tet and actor coupling in both precisions (plan TT-0).
+CPU_CONFIGURATIONS = tuple(
+    f"{scene}/cpu/{precision}" for scene in ("actor-coupling", "single-cube-r2") for precision in ("fp64", "fp32")
+)
 ACCEPTABLE = ("CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY")
-# Trunk records whose KNOWN_FAIL sets are the E4 reference (P9e acceptance of 0b0a5a16; DOC_ONLY to 765ac1e1).
+# Trunk records whose plans and KNOWN_FAIL sets are the E4 reference (P9e acceptance of 0b0a5a16; DOC_ONLY to
+# 765ac1e1).
 REFERENCE_RECORDS = {
     "stage": {
         "run_id": "47052560153",
@@ -106,6 +127,13 @@ def _head_fail(head):
     return [] if head and FULL_SHA.match(head) else [f"--head must be a full 40-hex SHA, got {head!r}"]
 
 
+def _read(path):
+    return Path(path).read_bytes()
+
+
+# --------------------------------------------------------------------------- E2
+
+
 def quick_expectations(manifest):
     """{case/precision: (steps, {snapshot path: sha256})} of the quick manifest."""
     expected = {}
@@ -123,8 +151,73 @@ def pr_e2e_expectations(manifest):
     }
 
 
-def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, read=lambda p: Path(p).read_bytes()):
-    """E2 from a ``pr-local`` result dict and the manifests at ``head``: (fail, diagnostic)."""
+def junit_ids(data):
+    """(test ids ``Class.test`` of a junit file's bytes, number of failures and errors)."""
+    ids, bad = [], 0
+    for case in ET.fromstring(data).iter("testcase"):
+        ids.append(f"{case.get('classname')}.{case.get('name')}")
+        bad += len(case.findall("failure")) + len(case.findall("error"))
+    return ids, bad
+
+
+def unit_part_problems(name, part, select, read):
+    """Why a unit part's junit (at its sha256) does not hold exactly the recomputed selection, cleanly."""
+    junit, selection = part.get("junit") or {}, part.get("selection") or {}
+    try:
+        data = read(junit["path"])
+    except (OSError, KeyError) as error:
+        return [f"part {name}: junit missing: {error!r}"]
+    if hashlib.sha256(data).hexdigest() != junit.get("sha256"):
+        return [f"part {name}: junit {junit['path']} is not at its recorded sha256"]
+    try:
+        ids, bad = junit_ids(data)
+    except ET.ParseError as error:
+        return [f"part {name}: junit unreadable: {error!r}"]
+    try:
+        expected = select(selection["kind"], base=selection.get("base"))
+    except Exception as error:
+        return [f"part {name}: selection cannot be recomputed at the judged commit: {error!r}"]
+    problems = []
+    if not expected:
+        problems.append(f"part {name}: the recomputed selection is empty")
+    missing, extra = sorted(set(expected) - set(ids)), sorted(set(ids) - set(expected))
+    if missing or extra:
+        problems.append(f"part {name}: junit ids differ from the selection: missing {missing[:5]}, extra {extra[:5]}")
+    if bad:
+        problems.append(f"part {name}: {bad} failure(s) or error(s) in the junit")
+    return problems
+
+
+def control_problems(control, case_id, precision, read):
+    """Why a feature-off negative control does not show that its case's gates detect the missing feature."""
+    try:
+        data = read(control["record"])
+    except (OSError, KeyError) as error:
+        return [f"record missing: {error!r}"]
+    if hashlib.sha256(data).hexdigest() != control.get("sha256"):
+        return ["record not at its stated sha256"]
+    try:
+        record = json.loads(data)
+    except ValueError:
+        return ["record is not JSON"]
+    problems = []
+    if record.get("schema") != PR_CASE_SCHEMA or record.get("case") != case_id or record.get("precision") != precision:
+        problems.append(f"record is not a {PR_CASE_SCHEMA} result of {case_id}/{precision}")
+    if record.get("feature_off") is not True:
+        problems.append("record was not run with the feature off")
+    if not control.get("commit") or record.get("source_head") != control.get("commit"):
+        problems.append("record commit differs from the stated commit")
+    gates = record.get("gates") or {}
+    listed = control.get("failed_gates") or []
+    if not listed or any((gates.get(gate) or {}).get("passed") is not False for gate in listed):
+        problems.append(f"listed gates {listed} did not all fail in the record")
+    return problems
+
+
+def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, *, asset_manifest_sha, select, read=_read):
+    """E2 from a ``pr-local`` result dict and the expectations at ``head``: (fail, diagnostic). ``select(kind,
+    base=...)`` recomputes a unit part's test ids at ``head``; ``asset_manifest_sha`` is the sha256 of the asset
+    manifest committed at ``head`` (None when absent)."""
     fail, diagnostic = _head_fail(head), []
     if result.get("schema") != PR_LOCAL_SCHEMA or result.get("tier") != "pr-local":
         return [*fail, f"not a {PR_LOCAL_SCHEMA} result"], []
@@ -138,13 +231,18 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, read=
     if not worktree or not newton_file or not Path(newton_file).is_relative_to(Path(worktree) / "newton"):
         fail.append(f"newton imported from {newton_file}, outside {worktree}")
     assets = result.get("assets", {})
-    if not assets.get("verified") or not assets.get("manifest_sha256"):
-        fail.append("retained assets not verified against asset/monolithic/files.sha256")
+    if (
+        assets.get("verified") is not True
+        or not asset_manifest_sha
+        or assets.get("manifest_sha256") != asset_manifest_sha
+    ):
+        fail.append(f"retained assets not verified against {ASSET_MANIFEST} at the judged commit")
     cache = result.get("cache", {})
+    stage = Path(worktree or "/").name.removeprefix("Monolithic-").lower()
+    cache_root = Path(worktree or "/").parent.parent / "dev" / "monolithic" / "test" / "cache"
     for side in ("cpu", "cuda"):
-        path = Path(cache.get(side) or "/")
-        if path.parent.name != "cache" or not path.name.endswith(f"-{side}"):
-            fail.append(f"{side} Warp cache {cache.get(side)} is not a stage cache test/cache/<id>-{side}")
+        if cache.get(side) != str(cache_root / f"{stage}-{side}"):
+            fail.append(f"{side} Warp cache {cache.get(side)} is not the stage cache {cache_root / f'{stage}-{side}'}")
     if quick_manifest is None:
         fail.append(f"{QUICK_MANIFEST} absent at the judged commit")
     if pr_manifest is None:
@@ -166,6 +264,8 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, read=
             fail.append(f"part {name}: {part.get('conclusion')}")
         if not part.get("complete"):
             fail.append(f"part {name} incomplete: {part.get('incomplete')}")
+        if name in UNIT_PARTS:
+            fail += unit_part_problems(name, part, select, read)
         if name in PART_GRAPH and part.get("graph") != PART_GRAPH[name]:
             fail.append(f"part {name} graph mode {part.get('graph')}, expected {PART_GRAPH[name]}")
         if name in expected:
@@ -183,25 +283,22 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, read=
                 for path, digest in sorted(inputs.items()):
                     if case.get("inputs", {}).get(path) != digest:
                         fail.append(f"{name} {key}: input {path} missing or not at the manifest sha256")
-        if part.get("compiled", 0):
+        if not isinstance(part.get("compiled"), int):
+            fail.append(f"part {name} lacks its build count")
+        elif part["compiled"]:
             diagnostic.append(f"part {name} compiled {part['compiled']} module(s): not a warm-cache wall clock")
     controls = (negative_controls or {}).get("cases", {})
     for key in sorted(expected["pr-e2e"]):
-        case_id = key.split("/")[0]
+        case_id, precision = key.split("/")
         control = controls.get(case_id)
         if control is None:
             fail.append(f"pr-e2e {case_id}: no feature-off negative control")
             continue
-        try:
-            ok = hashlib.sha256(read(control["record"])).hexdigest() == control["sha256"]
-        except (OSError, KeyError):
-            ok = False
-        if not ok or not control.get("failed_gates") or not control.get("commit"):
-            fail.append(f"pr-e2e {case_id}: negative control record missing, changed or without failed gates")
+        fail += [f"pr-e2e {case_id}: negative control {p}" for p in control_problems(control, case_id, precision, read)]
     if result.get("conclusion") != "CLEAN":
         fail.append(f"overall conclusion {result.get('conclusion')}")
     gpu = result.get("gpu", {})
-    if not gpu.get("exclusive"):
+    if gpu.get("exclusive") is not True:
         diagnostic.append(f"GPU shared with {gpu.get('other_processes')}: wall clock not usable")
     wall = result.get("wall_s")
     if wall is None:
@@ -209,6 +306,9 @@ def judge_e2(result, head, quick_manifest, pr_manifest, negative_controls, read=
     elif wall > E2_BUDGET_S:
         (diagnostic if diagnostic else fail).append(f"wall clock {wall:.0f} s over {E2_BUDGET_S:.0f} s")
     return fail, diagnostic
+
+
+# --------------------------------------------------------------------------- E3
 
 
 def _trace_tool():
@@ -231,7 +331,25 @@ def window_steps(manifest):
     return steps
 
 
-def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None):
+def committed_mismatches(report, show=committed):
+    """Traced inputs and scene-builder modules whose recorded sha256 is not that of their bytes at the traced HEAD:
+    a file under the traced checkout is read at ``checkout_head``, one under the tool's checkout at ``tool_head``."""
+    identity = report["identity"]
+    roots = {
+        Path(identity["checkout"]): identity["checkout_head"],
+        Path(identity["tool"]).parents[2]: identity["tool_head"],
+    }
+    bad = []
+    for name, entry in [*identity["input_sha256"].items(), *identity["scene_modules"].items()]:
+        path = Path(entry.get("path") or "/")
+        root = next((r for r in roots if path.is_relative_to(r)), None)
+        data = None if root is None else show(roots[root], path.relative_to(root).as_posix())
+        if data is None or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+            bad.append(name)
+    return sorted(bad)
+
+
+def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show=committed):
     """E3 from three ``tet_bitwise_trace`` reports: (fail, diagnostic, details)."""
     tool = trace_tool or _trace_tool()
     fail = _head_fail(head)
@@ -243,6 +361,9 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None):
             fail.append(f"{name} trace identity drifted or was not checked: {report.get('identity_drift')}")
         if not tool.newton_clean(report):
             fail.append(f"{name} trace of a dirty newton/ tree")
+        uncommitted = committed_mismatches(report, show)
+        if uncommitted:
+            fail.append(f"{name} trace read inputs or modules not as committed at its HEAD: {uncommitted}")
     if reference["identity"]["checkout_head"] != REFERENCE_SHA:
         fail.append(f"reference trace is of {reference['identity']['checkout_head']}, expected {REFERENCE_SHA}")
     if judged["identity"]["checkout_head"] != head:
@@ -265,23 +386,39 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None):
             fail.append(f"{key}: {entry.get('verdict')}")
         elif steps is None or entry.get("steps") != steps:
             fail.append(f"{key}: {entry.get('steps')} traced steps, the quick window has {steps}")
-    cpu = {key: entry["verdict"] for key, entry in scenes.items() if key.split("/")[1] == "cpu"}
-    for key, verdict in sorted(cpu.items()):
-        if verdict not in ("IDENTICAL", "NOT_APPLICABLE", "NOT_RUN"):
+    cpu = {key: scenes.get(key, {}).get("verdict") for key in CPU_CONFIGURATIONS}
+    for key, verdict in cpu.items():
+        if verdict != "IDENTICAL":
             fail.append(f"CPU diagnostic configuration {key}: {verdict}")
-    if "IDENTICAL" not in cpu.values():
-        fail.append("no CPU diagnostic configuration was traced")
+    for key, entry in sorted(scenes.items()):
+        if (
+            key not in expected
+            and key not in cpu
+            and entry["verdict"] not in ("IDENTICAL", "NOT_APPLICABLE", "NOT_RUN")
+        ):
+            fail.append(f"traced configuration {key}: {entry['verdict']}")
     marker = perturbed.get("perturb") or {}
     if perturbed["identity"]["checkout_head"] != REFERENCE_SHA:
         fail.append("negative control is not a perturbed trace of the reference commit")
-    if not marker.get("applied") or marker.get("key") not in expected:
-        fail.append(f"negative control perturbation not applied on a quick window: {marker}")
+    if tool.inputs_differ(reference, perturbed) or tool.modules_differ(reference, perturbed):
+        fail.append("negative control traced other inputs or scene-builder modules than the reference")
+    if not tool.assets_equal(reference, perturbed):
+        fail.append("negative control used other retained assets than the reference")
+    if not marker.get("applied") or marker.get("key") not in expected or not marker.get("step", 0) > 1:
+        fail.append(f"negative control perturbation not applied on a quick window after step 1: {marker}")
     else:
         found = tool.compare(reference, perturbed).get(marker["key"], {})
         if found.get("verdict") != "DIFFERENT" or found.get("first_step") != marker["step"]:
             fail.append(f"negative control: {marker['key']} {found}, expected DIFFERENT first at step {marker['step']}")
-    details = {"cpu_configurations": cpu, "quick_windows": {k: scenes.get(k, {}).get("verdict") for k in expected}}
+    details = {
+        "cpu_configurations": cpu,
+        "quick_windows": {key: scenes.get(key, {}).get("verdict") for key in expected},
+        "trace_tool_sha256": current,
+    }
     return fail, [], details
+
+
+# --------------------------------------------------------------------------- E4
 
 
 def known_set(record, precision=None):
@@ -292,16 +429,35 @@ def known_set(record, precision=None):
     }
 
 
-def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, ci_sha, references_ok):
-    """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details)."""
-    fail = _head_fail(head) + list(references_ok)
+def reference_problems(paths):
+    """Refusals for E4 reference records that are not the pinned trunk records."""
+    return [
+        f"reference {name} record {path} is not run {REFERENCE_RECORDS[name]['run_id']} (sha256 differs)"
+        for name, path in paths.items()
+        if sha256(path) != REFERENCE_RECORDS[name]["sha256"]
+    ]
+
+
+def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, ci_sha, reference_refusals):
+    """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details). ``approved`` is the
+    user's file or None: ``items`` (added KNOWN_FAIL ids), ``planned_added`` and ``planned_removed`` (plan changes
+    against the reference, e.g. feature E2E jobs and retired tests), ``approved_by``, ``date`` and ``source``."""
+    fail = _head_fail(head) + list(reference_refusals)
     if not ci_sha or not FULL_SHA.match(ci_sha):
         fail.append(f"--ci-sha must be a full 40-hex SHA, got {ci_sha!r}")
     if approved is not None and (
         approved.get("approved_by") != "user" or not approved.get("date") or not approved.get("source")
     ):
-        fail.append("approved KNOWN_FAIL additions lack approved_by=user, a date or the source document")
-    added = set((approved or {}).get("items", []))
+        fail.append("approval file lacks approved_by=user, a date or the source document")
+    approved = approved or {}
+    added = set(approved.get("items", []))
+    removed = set(approved.get("planned_removed", []))
+    reference_plans = {
+        "suite": set(reference_suite.get("planned") or []),
+        "nightly": {i for i in reference_stage.get("planned") or [] if "::fp32::" in i},
+    }
+    reference_known = {"suite": known_set(reference_suite), "nightly": known_set(reference_stage, "fp32")}
+    details = {"needs_user_disposition": [], "known_fail": {}, "ci_sha": ci_sha}
     for name, record, tier in (("suite", suite, "suite"), ("nightly", nightly, "nightly")):
         identity = record.get("identity", {})
         if record.get("tier") != tier or identity.get("tier") != tier:
@@ -322,30 +478,26 @@ def judge_e4(suite, nightly, reference_suite, reference_stage, approved, head, c
             fail.append(f"{name}: {len(set(planned) - with_result)} planned item(s) without a result")
         if record.get("run_errors"):
             fail.append(f"{name}: run errors {record['run_errors']}")
-    if nightly.get("options", {}).get("precisions") != ["fp32"]:
-        fail.append(f"nightly stage precisions {nightly.get('options', {}).get('precisions')}, expected ['fp32']")
-    expected = {"suite": known_set(reference_suite), "nightly": known_set(reference_stage, "fp32")}
-    details = {"needs_user_disposition": [], "known_fail": {}}
-    for name, record in (("suite", suite), ("nightly", nightly)):
+        if (record.get("options") or {}).get("skip"):
+            fail.append(f"{name}: run skipped {record['options']['skip']}")
+        in_scope = {i for i in approved.get("planned_added", []) if i.startswith("stage::") == (name == "nightly")}
+        lacking = ((reference_plans[name] - removed) | in_scope) - set(planned)
+        if lacking:
+            fail.append(f"{name} plan lacks {len(lacking)} reference or approved item(s): {sorted(lacking)[:5]}")
         got = known_set(record)
-        want = expected[name] | {i for i in added if (i.startswith("stage::") == (name == "nightly"))}
+        want = reference_known[name] | {i for i in added if i.startswith("stage::") == (name == "nightly")}
         details["known_fail"][name] = sorted(got)
         if got != want:
             fail.append(f"{name} KNOWN_FAIL set differs: new {sorted(got - want)}, absent {sorted(want - got)}")
         details["needs_user_disposition"] += [
             i["id"] for i in record.get("items", []) if i.get("classification") == "PASS_AFTER_RETRY"
         ]
+    if (nightly.get("options") or {}).get("precisions") != ["fp32"]:
+        fail.append(f"nightly stage precisions {(nightly.get('options') or {}).get('precisions')}, expected ['fp32']")
     return fail, [], details
 
 
-def reference_problems(paths):
-    """Refusals for E4 reference records that are not the pinned trunk records."""
-    problems = []
-    for name, path in paths.items():
-        pinned = REFERENCE_RECORDS[name]
-        if sha256(path) != pinned["sha256"]:
-            problems.append(f"reference {name} record {path} is not run {pinned['run_id']} (sha256 differs)")
-    return problems
+# --------------------------------------------------------------------------- CLI
 
 
 def main(argv=None):
@@ -363,7 +515,7 @@ def main(argv=None):
     e4.add_argument("--nightly", type=Path, required=True)
     e4.add_argument("--reference-suite", type=Path, required=True)
     e4.add_argument("--reference-stage", type=Path, required=True)
-    e4.add_argument("--approved-known", type=Path)
+    e4.add_argument("--approved", type=Path, help="the user's approval file (KNOWN_FAIL additions, plan changes)")
     e4.add_argument("--ci-sha", required=True)
     for p in (e2, e3, e4):
         p.add_argument("--head", required=True)
@@ -377,19 +529,30 @@ def main(argv=None):
         data = committed(args.head, path)
         return None if data is None else json.loads(data)
 
-    details = {}
+    def select(kind, *, base):
+        tiers = importlib.import_module("scripts.monolithic_reference.test_tiers")
+        return tiers.selection(kind, base=base, head=args.head)
+
+    def existing(paths):
+        return [Path(p) for p in paths if p and Path(p).is_file()]
+
+    details, inputs = {}, existing(v for k, v in vars(args).items() if isinstance(v, Path) and k != "output")
     try:
         if args.command == "e2":
-            inputs = [args.result, args.negative_controls]
+            result, controls = load(args.result), load(args.negative_controls)
+            inputs += existing(c.get("record") for c in controls.get("cases", {}).values())
+            inputs += existing((p.get("junit") or {}).get("path") for p in result.get("parts", {}).values())
+            assets = committed(args.head, ASSET_MANIFEST)
             fail, diagnostic = judge_e2(
-                load(args.result),
+                result,
                 args.head,
                 manifest(QUICK_MANIFEST),
                 manifest(PR_E2E_MANIFEST),
-                load(args.negative_controls),
+                controls,
+                asset_manifest_sha=None if assets is None else hashlib.sha256(assets).hexdigest(),
+                select=select,
             )
         elif args.command == "e3":
-            inputs = [args.reference_trace, args.judged_trace, args.perturbed_trace]
             fail, diagnostic, details = judge_e3(
                 load(args.reference_trace),
                 load(args.judged_trace),
@@ -398,27 +561,24 @@ def main(argv=None):
                 manifest(QUICK_MANIFEST),
             )
         else:
-            inputs = [args.suite, args.nightly, args.reference_suite, args.reference_stage]
-            inputs += [args.approved_known] if args.approved_known else []
-            refs = reference_problems({"suite": args.reference_suite, "stage": args.reference_stage})
+            refusals = reference_problems({"suite": args.reference_suite, "stage": args.reference_stage})
             fail, diagnostic, details = judge_e4(
                 load(args.suite),
                 load(args.nightly),
                 load(args.reference_suite),
                 load(args.reference_stage),
-                load(args.approved_known) if args.approved_known else None,
+                load(args.approved) if args.approved else None,
                 args.head,
                 args.ci_sha,
-                refs,
+                refusals,
             )
-    except (KeyError, TypeError, AttributeError) as error:
-        inputs = [p for p in vars(args).values() if isinstance(p, Path) and p != args.output and p.exists()]
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
         fail, diagnostic = [f"record field missing or malformed: {error!r}"], []
     import warp as wp  # noqa: PLC0415
 
     import newton  # noqa: PLC0415
 
-    result = {
+    verdict = {
         "e2e": args.command.upper(),
         "conclusion": _conclusion(fail, diagnostic),
         "fail": fail,
@@ -431,9 +591,9 @@ def main(argv=None):
         "newton_file": newton.__file__,
         "warp_version": wp.config.version,
     }
-    args.output.write_text(json.dumps(result, indent=2) + "\n")
-    print(f"{result['e2e']} {result['conclusion']}: " + "; ".join(fail + diagnostic))
-    return 0 if result["conclusion"] == "PASS" else 1
+    args.output.write_text(json.dumps(verdict, indent=2) + "\n")
+    print(f"{verdict['e2e']} {verdict['conclusion']}: " + "; ".join(fail + diagnostic))
+    return 0 if verdict["conclusion"] == "PASS" else 1
 
 
 if __name__ == "__main__":

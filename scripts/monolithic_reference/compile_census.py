@@ -35,9 +35,13 @@ and a second census of the same checkout, device, cache and environment. PASS ne
   checkout) built on the device, and every gate module (``gate_prefixes``/
   ``gate_patterns``) with one content hash there;
 * nothing compiled or added to the cache by the second run;
-* a negative control: an unfiltered census from an empty cache, of a commit whose solver
-  tree is the trunk's (``REFERENCE_SOLVER_TREE``), with a gate module built under several
-  hashes on the same device.
+* a negative control: an unfiltered census from an empty cache and a clean checkout, of a
+  commit whose solver tree is the trunk's (``REFERENCE_SOLVER_TREE``), counted by the same
+  counter (``counter_sha256``: the source of the cache listing, log parsing, counting and
+  item execution), with the approved workload, the same Warp version and device, and a
+  gate module built under several hashes;
+* the import scan made by this verdict process from the judged checkout at the judged
+  commit (its ``newton`` import and HEAD are checked and recorded).
 
 A refused binding (dirty or changed source, a ``newton`` import outside the checkout,
 another census tool, another device name or architecture) or a failed gate is FAIL; a
@@ -81,6 +85,15 @@ LOAD = re.compile(
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def counter_sha256():
+    """sha256 of the counting code: what a census measures, apart from how a verdict judges it."""
+    import inspect  # noqa: PLC0415
+
+    parts = [ENTRY.pattern, LOAD.pattern]
+    parts += [inspect.getsource(f) for f in (device_class, inventory, parse_log, module_counts, expand, execute_items)]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
 def device_class(device):
@@ -272,6 +285,7 @@ def run(*, workload_path, device, cache, output, only=()):
         "schema": SCHEMA,
         "tool": str(TOOL),
         "tool_sha256": sha256(TOOL),
+        "counter_sha256": counter_sha256(),
         "worktree": str(ROOT),
         "newton_file": str(Path(newton.__file__).resolve()),
         "python": sys.executable,
@@ -313,8 +327,9 @@ def logs(paths):
     }
 
 
-def verdict(first, second, negative, *, workload, expected_modules, tree_of=solver_tree):
-    """Stage TT E1 conclusion (PASS, FAIL or DIAGNOSTIC) with its reasons."""
+def verdict(first, second, negative, *, workload, expected_modules, scan, tree_of=solver_tree):
+    """Stage TT E1 conclusion (PASS, FAIL or DIAGNOSTIC) with its reasons. ``scan`` is the identity of the import
+    scan that gave ``expected_modules``: {"newton_file", "head"} of the verdict process's checkout."""
     fail, diagnostic = [], []
     device = first["device"]
     workload_sha = hashlib.sha256(json.dumps(workload, sort_keys=True).encode()).hexdigest()
@@ -363,14 +378,20 @@ def verdict(first, second, negative, *, workload, expected_modules, tree_of=solv
     gate = {name: r for name, r in first["modules"].items() if is_gate(name, workload)}
     if not gate:
         fail.append("no gate module was built")
+    if not Path(scan.get("newton_file") or "/").is_relative_to(Path(first["worktree"]) / "newton"):
+        fail.append(f"import scan used newton from {scan.get('newton_file')}, not the judged checkout")
+    if scan.get("head") != first["source"]["start"]["head"]:
+        fail.append(f"import scan at {scan.get('head')}, judged commit {first['source']['start']['head']}")
     absent = sorted(set(expected_modules) - set(gate))
     if not expected_modules or absent:
         fail.append(f"solver modules with kernels not built on {device}: {absent or 'empty import scan'}")
     multi = {name: r["hashes"] for name, r in gate.items() if len(r["hashes"]) > 1}
     if multi:
         fail.append(f"gate modules with several hashes on {device}: {sorted(multi)}")
-    compiled = sum(i.get("compiled", 0) for i in second["items"])
-    added = sum(i.get("new_builds", 0) for i in second["items"])
+    if any(i.get("compiled") is None or i.get("new_builds") is None for i in second["items"]):
+        fail.append("second run lacks build counters")
+    compiled = sum(i.get("compiled") or 0 for i in second["items"])
+    added = sum(i.get("new_builds") or 0 for i in second["items"])
     if compiled or added:
         fail.append(f"second run compiled {compiled} module load(s) and added {added} cache build(s)")
     if negative is None:
@@ -388,6 +409,18 @@ def verdict(first, second, negative, *, workload, expected_modules, tree_of=solv
             fail.append("negative control is filtered or did not start from an empty cache")
         if any(i["status"] not in ("PASS", "NOT_PRESENT") for i in negative["items"]):
             fail.append("negative control has failed workload items")
+        if negative.get("counter_sha256") != counter_sha256() or first.get("counter_sha256") != counter_sha256():
+            fail.append("negative control or judged run counted by another counter")
+        if negative["source"]["start"]["status"] or negative["source"]["end"]["status"]:
+            fail.append("negative control of a dirty checkout")
+        if negative["source"]["start"]["head"] != negative["source"]["end"]["head"]:
+            fail.append("negative control source changed during its run")
+        if negative["workload"]["sha256"] != WORKLOAD_V1_SHA256 or not negative["workload"]["frozen"]:
+            fail.append("negative control ran another workload")
+        if negative.get("warp_version") != first.get("warp_version"):
+            fail.append("negative control ran another Warp version")
+        if negative.get("device_identity") != first.get("device_identity"):
+            fail.append("negative control ran on another device")
     conclusion = "FAIL" if fail else "DIAGNOSTIC" if diagnostic else "PASS"
     return {
         "e2e": "E1",
@@ -398,6 +431,8 @@ def verdict(first, second, negative, *, workload, expected_modules, tree_of=solv
         "device_identity": first.get("device_identity"),
         "source_head": first["source"]["start"]["head"],
         "newton_file": first["newton_file"],
+        "scan": scan,
+        "counter_sha256": counter_sha256(),
         "warp_version": first.get("warp_version"),
         "gate_modules": len(gate),
         "expected_modules": len(expected_modules),
@@ -447,14 +482,21 @@ def main(argv=None):
     if args.command == "logs":
         args.output.write_text(json.dumps(logs(args.paths), indent=2) + "\n")
         return 0
+    import newton  # noqa: PLC0415
+
     load = lambda p: json.loads(Path(p).read_text())  # noqa: E731
-    result = verdict(
-        load(args.first),
-        load(args.second),
-        load(args.negative_control) if args.negative_control else None,
-        workload=load(args.workload),
-        expected_modules=expected_gate_modules(),
-    )
+    try:
+        result = verdict(
+            load(args.first),
+            load(args.second),
+            load(args.negative_control) if args.negative_control else None,
+            workload=load(args.workload),
+            expected_modules=expected_gate_modules(),
+            scan={"newton_file": str(Path(newton.__file__).resolve()), "head": source_identity()["head"]},
+        )
+    except (KeyError, TypeError, AttributeError) as error:
+        result = {"e2e": "E1", "conclusion": "FAIL", "fail": [f"census field missing or malformed: {error!r}"]}
+        result.update(diagnostic=[], tool=str(TOOL), tool_sha256=sha256(TOOL))
     result["inputs"] = {
         str(p): sha256(p) for p in (args.first, args.second, args.negative_control, args.workload) if p is not None
     }

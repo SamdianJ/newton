@@ -4,6 +4,7 @@
 """Stage TT verdicts E2 (pr tier), E3 (bitwise quick windows) and E4 (daily) on constructed records."""
 
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -23,18 +24,55 @@ PR_E2E = {
         {"id": "fist-self", "precision": "fp32", "steps": 200, "inputs": {"fixtures/fist.json": "b" * 64}},
     ],
 }
-WORKTREE = "/w/Monolithic-tt"
-NEGATIVE_BYTES = b"feature-off record"
+WORKTREE = "/ws/worktrees/Monolithic-tt"
+CACHE = "/ws/dev/monolithic/test/cache/tt-"
+ASSETS = "d" * 64
+SELECTION = {"cpu-unit": ["TestA.test_x", "TestA.test_y"], "cuda-affected": ["TestB.test_z_cuda_0"]}
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _junit(ids, failing=()):
+    cases = "".join(
+        f'<testcase classname="{i.split(".")[0]}" name="{i.split(".")[1]}">'
+        + ('<failure message="x"/>' if i in failing else "")
+        + "</testcase>"
+        for i in ids
+    )
+    return f"<testsuite>{cases}</testsuite>".encode()
+
+
+def _control_record(case_id, **changes):
+    record = {
+        "schema": tt.PR_CASE_SCHEMA,
+        "case": case_id,
+        "precision": "fp32",
+        "feature_off": True,
+        "source_head": "e" * 40,
+        "gates": {"penetration": {"passed": False}, "stopped": {"passed": True}},
+    }
+    return json.dumps({**record, **changes}).encode()
+
+
+def _files():
+    """Bytes the judge reads by path: the unit junit files and the negative control records."""
+    files = {
+        "/r/cpu.xml": _junit(SELECTION["cpu-unit"]),
+        "/r/cuda.xml": _junit(SELECTION["cuda-affected"]),
+    }
+    for case in PR_E2E["cases"]:
+        files[f"/r/{case['id']}-off.json"] = _control_record(case["id"])
+    return files
 
 
 def _part_cases(expectations):
-    return {
-        key: {"steps": steps, "inputs": dict(inputs), "precision": key.split("/")[1]}
-        for key, (steps, inputs) in expectations.items()
-    }
+    return {key: {"steps": steps, "inputs": dict(inputs)} for key, (steps, inputs) in expectations.items()}
 
 
-def _pr_result():
+def _pr_result(files=None):
+    files = files or _files()
     part = {"conclusion": "CLEAN", "complete": True, "compiled": 0}
     return {
         "schema": tt.PR_LOCAL_SCHEMA,
@@ -42,12 +80,20 @@ def _pr_result():
         "source": {"start": {"head": HEAD, "status": []}, "end": {"head": HEAD, "status": []}},
         "worktree": WORKTREE,
         "newton_file": WORKTREE + "/newton/__init__.py",
-        "assets": {"verified": True, "manifest_sha256": "d" * 64},
-        "cache": {"cpu": "/ws/dev/monolithic/test/cache/tt-cpu", "cuda": "/ws/dev/monolithic/test/cache/tt-cuda"},
+        "assets": {"verified": True, "manifest_sha256": ASSETS},
+        "cache": {"cpu": CACHE + "cpu", "cuda": CACHE + "cuda"},
         "gpu": {"exclusive": True, "other_processes": []},
         "parts": {
-            "cpu-unit": dict(part),
-            "cuda-unit": dict(part),
+            "cpu-unit": {
+                **part,
+                "junit": {"path": "/r/cpu.xml", "sha256": _digest(files["/r/cpu.xml"])},
+                "selection": {"kind": "cpu-unit", "base": None},
+            },
+            "cuda-unit": {
+                **part,
+                "junit": {"path": "/r/cuda.xml", "sha256": _digest(files["/r/cuda.xml"])},
+                "selection": {"kind": "cuda-affected", "base": "f" * 40},
+            },
             "quick": {**part, "graph": "production", "cases": _part_cases(tt.quick_expectations(QUICK))},
             "pr-e2e": {**part, "graph": "production", "cases": _part_cases(tt.pr_e2e_expectations(PR_E2E))},
         },
@@ -56,20 +102,34 @@ def _pr_result():
     }
 
 
-def _controls():
-    import hashlib  # noqa: PLC0415
-
-    digest = hashlib.sha256(NEGATIVE_BYTES).hexdigest()
+def _controls(files=None):
+    files = files or _files()
     return {
         "cases": {
-            case["id"]: {"record": f"/r/{case['id']}.json", "sha256": digest, "commit": "e" * 40, "failed_gates": ["g"]}
+            case["id"]: {
+                "record": f"/r/{case['id']}-off.json",
+                "sha256": _digest(files[f"/r/{case['id']}-off.json"]),
+                "commit": "e" * 40,
+                "failed_gates": ["penetration"],
+            }
             for case in PR_E2E["cases"]
         }
     }
 
 
+# E3 traces: each side's inputs and builder modules, with the bytes committed at every HEAD.
+COMMITTED = {
+    tt.QUICK_MANIFEST: b"quick manifest",
+    "scripts/monolithic_reference/quick_scenes.py": b"quick scenes",
+}
+
+
+def _show(head, rel):
+    return COMMITTED.get(rel)
+
+
 def _report(head, *, short=None):
-    """A trace report of every quick window at full length plus one CPU configuration, as the trace tool writes."""
+    """A trace report of every quick window at full length and the CPU configurations, as the trace tool writes."""
     scenes = {}
     for key, steps in tt.window_steps(QUICK).items():
         n = steps if short is None else short
@@ -77,17 +137,32 @@ def _report(head, *, short=None):
             "status": "TRACED",
             "records": [{"state": f"s{i}", "forces": f"f{i}", "stats": {"newton": i}, "error": None} for i in range(n)],
         }
-    scenes["actor-coupling/cpu/fp64"] = {
-        "status": "TRACED",
-        "records": [{"state": f"c{i}", "stats": {"newton": i}, "error": None} for i in range(100)],
-    }
+    for key in tt.CPU_CONFIGURATIONS:
+        scenes[key] = {
+            "status": "TRACED",
+            "records": [{"state": f"c{i}", "stats": {"newton": i}, "error": None} for i in range(100)],
+        }
+    checkout = f"/c/{head[:8]}"
     identity = {
         "tool_sha256": tet_bitwise_trace.tool_sha256(),
+        "tool": "/tool/scripts/monolithic_reference/tet_bitwise_trace.py",
+        "tool_head": HEAD,
+        "checkout": checkout,
         "checkout_head": head,
         "checkout_newton_status": "",
         "assets": {"manifest_sha256": "m" * 64},
-        "input_sha256": {tt.QUICK_MANIFEST: {"sha256": "q" * 64}},
-        "scene_modules": {"quick_scenes": {"sha256": "y" * 64}},
+        "input_sha256": {
+            tt.QUICK_MANIFEST: {
+                "path": f"{checkout}/{tt.QUICK_MANIFEST}",
+                "sha256": _digest(COMMITTED[tt.QUICK_MANIFEST]),
+            }
+        },
+        "scene_modules": {
+            "quick_scenes": {
+                "path": f"{checkout}/scripts/monolithic_reference/quick_scenes.py",
+                "sha256": _digest(COMMITTED["scripts/monolithic_reference/quick_scenes.py"]),
+            }
+        },
     }
     return {"identity": identity, "identity_drift": {}, "scenes": scenes}
 
@@ -100,31 +175,48 @@ def _perturbed(key="quick-sharpa-close/cuda:0/fp32", step=3):
     return report
 
 
-def _record(tier, verdict="KNOWN_ONLY", known=("stage::fp32::cable-cantilever",), sha=HEAD):
-    first = "stage::fp32::nightly" if tier != "suite" else "cuda::test_x"
-    items = [{"id": first, "kind": "scene", "outcome": "PASS", "classification": "PASS"}]
+REFERENCE_SUITE_PLAN = ["cpu::TestA.test_x", "cuda::TestB.test_z_cuda_0"]
+REFERENCE_STAGE_PLAN = ["stage::fp64::nightly", "stage::fp32::nightly", "stage::fp32::materials"]
+
+
+def _record(tier, verdict="KNOWN_ONLY", known=("stage::fp32::cable-cantilever",), sha=HEAD, planned=None):
+    if planned is None:
+        planned = REFERENCE_SUITE_PLAN if tier == "suite" else [p for p in REFERENCE_STAGE_PLAN if "fp32" in p]
+    items = [{"id": p, "kind": "scene", "outcome": "PASS", "classification": "PASS"} for p in planned]
     items += [{"id": k, "kind": "gate", "outcome": "FAIL", "classification": "KNOWN_FAIL"} for k in known]
     return {
         "tier": tier,
         "state": "COMPLETE",
         "identity": {"tier": tier, "source_sha": sha, "ci_sha": CI_SHA},
         "verdict": verdict,
-        "planned": [first],
+        "planned": list(planned),
         "items": items,
-        "options": {"precisions": ["fp32"]},
+        "options": {"precisions": ["fp32"], "skip": []},
         "run_errors": [],
     }
 
 
 class TestE2(unittest.TestCase):
-    def judge(self, result, *, controls="default", quick="default", pr="default", head=HEAD):
+    def judge(self, result, *, files=None, controls="default", pr="default", head=HEAD, assets=ASSETS):
+        files = files or _files()
+
+        def read(path):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return files[path]
+
+        def select(kind, *, base):
+            return SELECTION[kind]
+
         fail, diagnostic = tt.judge_e2(
             result,
             head,
-            QUICK if quick == "default" else quick,
+            QUICK,
             PR_E2E if pr == "default" else pr,
-            _controls() if controls == "default" else controls,
-            read=lambda path: NEGATIVE_BYTES,
+            _controls(files) if controls == "default" else controls,
+            asset_manifest_sha=assets,
+            select=select,
+            read=read,
         )
         return tt._conclusion(fail, diagnostic), fail + diagnostic
 
@@ -147,18 +239,30 @@ class TestE2(unittest.TestCase):
 
     def test_newton_import_outside_worktree_is_refused(self):
         result = _pr_result()
-        result["newton_file"] = "/w/Monolithic-refactor/newton/__init__.py"
+        result["newton_file"] = "/ws/worktrees/Monolithic-refactor/newton/__init__.py"
         self.assertFails(result, "outside")
 
     def test_asset_mount_unverified_is_refused(self):
-        result = _pr_result()
-        result["assets"]["verified"] = False
-        self.assertFails(result, "retained assets not verified")
+        for assets, verified, committed_sha in (
+            (ASSETS, False, ASSETS),
+            ("x", "yes", ASSETS),
+            (ASSETS, True, "e" * 64),
+            (ASSETS, True, None),
+        ):
+            with self.subTest(verified=verified, committed=committed_sha):
+                result = _pr_result()
+                result["assets"] = {"verified": verified, "manifest_sha256": assets}
+                self.assertFails(result, "retained assets not verified", assets=committed_sha)
 
     def test_shared_cache_is_refused(self):
-        result = _pr_result()
-        result["cache"]["cuda"] = "/ws/dev/monolithic/test/cache/ci-local/cache/warp-stage"
-        self.assertFails(result, "not a stage cache")
+        for path in (
+            "/ws/dev/monolithic/test/cache/ci-local/cache/warp-stage",
+            "/ws/dev/monolithic/test/cache/p9f-cuda",
+        ):
+            with self.subTest(path):
+                result = _pr_result()
+                result["cache"]["cuda"] = path
+                self.assertFails(result, "is not the stage cache")
 
     def test_manifest_absent_at_the_judged_commit_is_fail(self):
         self.assertFails(_pr_result(), "pr_e2e_cases_v1.json absent", pr=None)
@@ -177,6 +281,32 @@ class TestE2(unittest.TestCase):
         result = _pr_result()
         result["parts"]["cpu-unit"]["complete"] = False
         self.assertFails(result, "incomplete")
+
+    def test_missing_build_count_is_fail(self):
+        result = _pr_result()
+        del result["parts"]["pr-e2e"]["compiled"]
+        self.assertFails(result, "part pr-e2e lacks its build count")
+
+    def test_unit_part_not_matching_selection_is_fail(self):
+        """The junit must hold exactly the selection recomputed at the judged commit, with no failure."""
+        files = _files()
+        files["/r/cpu.xml"] = _junit(["TestA.test_x"])
+        self.assertFails(_pr_result(files), "missing ['TestA.test_y']", files=files)
+        files = _files()
+        files["/r/cpu.xml"] = _junit([*SELECTION["cpu-unit"], "TestC.test_extra"])
+        self.assertFails(_pr_result(files), "extra ['TestC.test_extra']", files=files)
+        files = _files()
+        files["/r/cuda.xml"] = _junit(SELECTION["cuda-affected"], failing=SELECTION["cuda-affected"])
+        self.assertFails(_pr_result(files), "1 failure(s) or error(s)", files=files)
+        result = _pr_result()
+        result["parts"]["cpu-unit"]["junit"]["sha256"] = "0" * 64
+        self.assertFails(result, "not at its recorded sha256")
+        result = _pr_result()
+        result["parts"]["cpu-unit"]["selection"] = {}
+        self.assertFails(result, "selection cannot be recomputed")
+        result = _pr_result()
+        del result["parts"]["cuda-unit"]["junit"]
+        self.assertFails(result, "junit missing")
 
     def test_missing_case_is_fail(self):
         """Every case and precision of the manifests at the judged commit must be in the record."""
@@ -221,10 +351,22 @@ class TestE2(unittest.TestCase):
         self.assertFails(_pr_result(), "fist-self: no feature-off negative control", controls=controls)
         controls = _controls()
         controls["cases"]["tet-stack"]["sha256"] = "0" * 64
-        self.assertFails(_pr_result(), "negative control record missing, changed", controls=controls)
+        self.assertFails(_pr_result(), "not at its stated sha256", controls=controls)
         controls = _controls()
-        controls["cases"]["tet-stack"]["failed_gates"] = []
-        self.assertFails(_pr_result(), "without failed gates", controls=controls)
+        controls["cases"]["tet-stack"]["failed_gates"] = ["stopped"]  # passed in the record
+        self.assertFails(_pr_result(), "did not all fail", controls=controls)
+        for changes, text in (
+            ({"case": "fist-self"}, "not a pr-e2e-case/1 result of tet-stack"),
+            ({"feature_off": False}, "not run with the feature off"),
+            ({"source_head": "9" * 40}, "commit differs"),
+        ):
+            with self.subTest(text):
+                files = _files()
+                files["/r/tet-stack-off.json"] = _control_record("tet-stack", **changes)
+                self.assertFails(_pr_result(files), text, files=files)
+        files = _files()
+        files["/r/tet-stack-off.json"] = b"lightwheel-host\n"  # any file at its own sha256 is not a control
+        self.assertFails(_pr_result(files), "not JSON", files=files)
 
     def test_graph_mode_mismatch_is_refused(self):
         result = _pr_result()
@@ -253,13 +395,14 @@ class TestE2(unittest.TestCase):
 
 
 class TestE3(unittest.TestCase):
-    def judge(self, judged=None, perturbed=None, reference=None, head=HEAD, manifest=QUICK):
+    def judge(self, judged=None, perturbed=None, reference=None, head=HEAD, manifest=QUICK, show=_show):
         fail, _, details = tt.judge_e3(
             reference or _report(tt.REFERENCE_SHA),
             judged or _report(HEAD),
             perturbed or _perturbed(),
             head,
             manifest,
+            show=show,
         )
         return fail, details
 
@@ -270,8 +413,9 @@ class TestE3(unittest.TestCase):
     def test_identical_full_windows_pass(self):
         fail, details = self.judge()
         self.assertEqual(fail, [])
-        self.assertEqual(details["cpu_configurations"], {"actor-coupling/cpu/fp64": "IDENTICAL"})
+        self.assertEqual(set(details["cpu_configurations"]), set(tt.CPU_CONFIGURATIONS))
         self.assertEqual(len(details["quick_windows"]), 8)
+        self.assertEqual(details["trace_tool_sha256"], tet_bitwise_trace.tool_sha256())
 
     def test_missing_step_is_fail(self):
         """Both sides traced for fewer steps than the quick window: refused even though they are identical."""
@@ -296,20 +440,41 @@ class TestE3(unittest.TestCase):
         del judged["scenes"]["quick-sharpa-lift/cuda:0/fp32"]
         self.assertFails("quick-sharpa-lift/cuda:0/fp32: MISSING", judged=judged)
 
+    def test_other_traced_difference_blocks(self):
+        reference, judged = _report(tt.REFERENCE_SHA), _report(HEAD)
+        for report, state in ((reference, "a"), (judged, "b")):
+            report["scenes"]["tet-cantilever-2/cuda:0/fp32"] = {
+                "status": "TRACED",
+                "records": [{"state": state, "stats": {}, "error": None}],
+            }
+        self.assertFails(
+            "traced configuration tet-cantilever-2/cuda:0/fp32: DIFFERENT", reference=reference, judged=judged
+        )
+
     def test_cpu_diagnostic_difference_blocks(self):
         judged = _report(HEAD)
         judged["scenes"]["actor-coupling/cpu/fp64"]["records"][5]["state"] = "z"
         self.assertFails("CPU diagnostic configuration actor-coupling/cpu/fp64: DIFFERENT", judged=judged)
         reference, judged = _report(tt.REFERENCE_SHA), _report(HEAD)
         for report in (reference, judged):
-            del report["scenes"]["actor-coupling/cpu/fp64"]
-        self.assertFails("no CPU diagnostic configuration", reference=reference, judged=judged)
+            del report["scenes"]["single-cube-r2/cpu/fp32"]
+        self.assertFails(
+            "CPU diagnostic configuration single-cube-r2/cpu/fp32: None", reference=reference, judged=judged
+        )
 
     def test_allowed_module_diff_is_refused(self):
         """A scene-builder difference fails; there is no allowance in the stage verdict."""
         judged = _report(HEAD)
         judged["identity"]["scene_modules"]["quick_scenes"]["sha256"] = "w" * 64
         self.assertFails("scene-builder modules differ", judged=judged)
+
+    def test_modified_case_manifest_is_refused(self):
+        """Both sides read the same quick manifest, but not the one committed at their HEAD: refused."""
+
+        def edited(head, rel):
+            return b"edited manifest" if rel == tt.QUICK_MANIFEST else _show(head, rel)
+
+        self.assertFails(f"not as committed at its HEAD: ['{tt.QUICK_MANIFEST}']", show=edited)
 
     def test_snapshot_hash_mismatch_is_refused(self):
         """A snapshot whose sha256 differs from the manifest raises in the trace (ERROR); an input that differs
@@ -336,18 +501,24 @@ class TestE3(unittest.TestCase):
         self.assertFails("perturbation not applied", perturbed=_report(tt.REFERENCE_SHA))
         cpu = _perturbed()
         cpu["perturb"]["key"] = "actor-coupling/cpu/fp64"
-        self.assertFails("perturbation not applied on a quick window", perturbed=cpu)
+        self.assertFails("not applied on a quick window after step 1", perturbed=cpu)
+        self.assertFails("after step 1", perturbed=_perturbed(step=1))
         late = _perturbed(step=3)
         late["perturb"]["step"] = 2  # the recorded step does not match where the traces part
         self.assertFails("expected DIFFERENT first at step 2", perturbed=late)
         other = _perturbed()
         other["identity"]["checkout_head"] = HEAD
         self.assertFails("not a perturbed trace of the reference commit", perturbed=other)
+        inputs = _perturbed()
+        inputs["identity"]["input_sha256"][tt.QUICK_MANIFEST]["sha256"] = "r" * 64
+        self.assertFails("negative control traced other inputs", perturbed=inputs)
 
 
 class TestE4(unittest.TestCase):
-    def judge(self, suite=None, nightly=None, approved=None, head=HEAD, ci_sha=CI_SHA, refs=()):
-        reference_stage = _record("stage", known=("stage::fp32::cable-cantilever", "stage::fp64::helix"))
+    def judge(self, suite=None, nightly=None, approved=None, head=HEAD, ci_sha=CI_SHA, refusals=()):
+        reference_stage = _record(
+            "stage", known=("stage::fp32::cable-cantilever", "stage::fp64::helix"), planned=REFERENCE_STAGE_PLAN
+        )
         fail, diagnostic, details = tt.judge_e4(
             suite or _record("suite", "CLEAN_WITH_RETRIES", known=()),
             nightly or _record("nightly"),
@@ -356,7 +527,7 @@ class TestE4(unittest.TestCase):
             approved,
             head,
             ci_sha,
-            refs,
+            refusals,
         )
         return tt._conclusion(fail, diagnostic), fail, details
 
@@ -369,6 +540,7 @@ class TestE4(unittest.TestCase):
         conclusion, fail, details = self.judge()
         self.assertEqual(conclusion, "PASS", fail)
         self.assertEqual(details["known_fail"]["nightly"], ["stage::fp32::cable-cantilever"])
+        self.assertEqual(details["ci_sha"], CI_SHA)
 
     def test_e4_source_sha_mismatch_is_refused(self):
         self.assertFails("nightly source", nightly=_record("nightly", sha="f" * 40))
@@ -379,7 +551,7 @@ class TestE4(unittest.TestCase):
         self.assertFails("--ci-sha must be", ci_sha="c1")
 
     def test_e4_reference_without_provenance_is_refused(self):
-        self.assertFails("is not run 47052560153", refs=["reference stage record x is not run 47052560153"])
+        self.assertFails("is not run 47052560153", refusals=["reference stage record x is not run 47052560153"])
         with tempfile.TemporaryDirectory() as folder:
             fake = Path(folder) / "result.json"
             fake.write_text(json.dumps(_record("nightly")))
@@ -388,12 +560,26 @@ class TestE4(unittest.TestCase):
         self.assertIn("47052560153", problems[0])
 
     def test_e4_missing_plan_is_fail(self):
+        self.assertFails("lists no planned item", nightly=_record("nightly", planned=[]))
         nightly = _record("nightly")
-        nightly["planned"] = []
-        self.assertFails("lists no planned item", nightly=nightly)
-        nightly = _record("nightly")
-        nightly["planned"].append("stage::fp32::materials")
+        nightly["planned"].append("stage::fp32::cable-contact-e1")
         self.assertFails("planned item(s) without a result", nightly=nightly)
+
+    def test_e4_pruned_plan_is_fail(self):
+        """A plan without reference jobs or tests (a --skip, or a narrowed suite) is refused; the user's approval
+        file can remove retired items and must list the added ones."""
+        self.assertFails("nightly plan lacks 1", nightly=_record("nightly", planned=["stage::fp32::nightly"]))
+        self.assertFails("suite plan lacks 1", suite=_record("suite", known=(), planned=["cpu::TestA.test_x"]))
+        skipped = _record("nightly")
+        skipped["options"]["skip"] = ["stage::fp32::materials"]
+        self.assertFails("run skipped", nightly=skipped)
+        approval = {"approved_by": "user", "date": "2026-12-05", "source": "TT/D2.md"}
+        pruned = _record("suite", known=(), planned=["cpu::TestA.test_x"])
+        removal = {**approval, "planned_removed": ["cuda::TestB.test_z_cuda_0"]}
+        conclusion, fail, _ = self.judge(suite=pruned, approved=removal)
+        self.assertEqual(conclusion, "PASS", fail)
+        addition = {**approval, "planned_added": ["stage::fp32::cable-contact-e1"]}
+        self.assertFails("nightly plan lacks 1", approved=addition)
 
     def test_inconclusive_or_not_run_is_fail(self):
         self.assertFails("nightly verdict INCONCLUSIVE", nightly=_record("nightly", verdict="INCONCLUSIVE"))
@@ -435,13 +621,13 @@ class TestVerdictFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             paths = {}
-            for name, report in (
+            for label, report in (
                 ("ref", _report(tt.REFERENCE_SHA)),
                 ("judged", _report(HEAD)),
                 ("perturbed", _perturbed()),
             ):
-                paths[name] = folder / f"{name}.json"
-                paths[name].write_text(json.dumps(report))
+                paths[label] = folder / f"{label}.json"
+                paths[label].write_text(json.dumps(report))
             out = folder / "verdict.json"
             argv = ["e3", "--reference-trace", str(paths["ref"]), "--judged-trace", str(paths["judged"])]
             argv += ["--perturbed-trace", str(paths["perturbed"]), "--head", HEAD, "--output", str(out)]
@@ -455,8 +641,8 @@ class TestVerdictFile(unittest.TestCase):
         self.assertEqual(len(verdict["inputs"]), 3)
 
     def test_malformed_record_is_fail_with_message(self):
-        with tempfile.TemporaryDirectory() as name:
-            folder = Path(name)
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
             bad = folder / "bad.json"
             bad.write_text(json.dumps({"identity": {}}))
             out = folder / "verdict.json"

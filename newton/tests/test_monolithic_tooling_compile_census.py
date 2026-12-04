@@ -68,6 +68,7 @@ def _census(head=HEAD, *, hashes=1, items=None, start_entries=0, device="cuda:0"
         "schema": census_tool.SCHEMA,
         "tool": str(census_tool.TOOL),
         "tool_sha256": census_tool.sha256(census_tool.TOOL),
+        "counter_sha256": census_tool.counter_sha256(),
         "worktree": worktree,
         "newton_file": worktree + "/newton/__init__.py",
         "warp_version": WORKLOAD["warp_version"],
@@ -90,7 +91,10 @@ def _census(head=HEAD, *, hashes=1, items=None, start_entries=0, device="cuda:0"
     }
 
 
-def _judge(first=None, second=None, negative="default", workload=None, expected=None):
+SCAN = {"newton_file": "/w/Monolithic-tt/newton/__init__.py", "head": HEAD}
+
+
+def _judge(first=None, second=None, negative="default", workload=None, expected=None, scan=None):
     first = first or _census()
     second = second or _census()
     if negative == "default":
@@ -102,6 +106,7 @@ def _judge(first=None, second=None, negative="default", workload=None, expected=
         negative,
         workload=WORKLOAD if workload is None else workload,
         expected_modules=EXPECTED if expected is None else expected,
+        scan=SCAN if scan is None else scan,
         tree_of=_tree,
     )
 
@@ -295,6 +300,18 @@ class TestCensusVerdict(unittest.TestCase):
         self.assertFails(_judge(expected=[*EXPECTED, "newton._src.solvers.monolithic.cloth"]), "not built")
         self.assertFails(_judge(expected=[]), "empty import scan")
 
+    def test_expected_modules_from_another_checkout_is_refused(self):
+        """The import scan must come from the judged checkout at the judged commit."""
+        self.assertFails(
+            _judge(scan={**SCAN, "newton_file": "/w/Monolithic-refactor/newton/__init__.py"}), "import scan used"
+        )
+        self.assertFails(_judge(scan={**SCAN, "head": OLD_HEAD}), "import scan at")
+
+    def test_second_run_without_counters_is_fail(self):
+        second = _census()
+        del second["items"][1]["compiled"]
+        self.assertFails(_judge(second=second), "lacks build counters")
+
     def test_several_hashes_or_second_run_builds_fail(self):
         self.assertFails(_judge(first=_census(hashes=2)), "several hashes")
         second = _census()
@@ -313,6 +330,18 @@ class TestCensusVerdict(unittest.TestCase):
         broken = _census(OLD_HEAD, hashes=49)
         broken["items"][1]["status"] = "FAILED"
         self.assertFails(_judge(negative=broken), "failed workload items")
+        for change, text in (
+            (lambda c: c.update(counter_sha256="0" * 64), "another counter"),
+            (lambda c: c.pop("counter_sha256"), "another counter"),
+            (lambda c: c["source"]["end"].update(status=[" M x.py"]), "dirty checkout"),
+            (lambda c: c["workload"].update(sha256="e" * 64), "another workload"),
+            (lambda c: c.update(warp_version="1.16.0"), "another Warp version"),
+            (lambda c: c.update(device_identity={"name": "other", "arch": 89}), "another device"),
+        ):
+            with self.subTest(text):
+                negative = _census(OLD_HEAD, hashes=49)
+                change(negative)
+                self.assertFails(_judge(negative=negative), text)
 
     def test_nonempty_start_cache_is_diagnostic(self):
         result = _judge(first=_census(start_entries=12))
@@ -321,7 +350,9 @@ class TestCensusVerdict(unittest.TestCase):
     def test_outside_acceptance_configuration_is_diagnostic(self):
         other = _census()
         other["warp_version"] = "1.18.0"
-        result = _judge(first=other, second=copy.deepcopy(other))
+        negative = _census(OLD_HEAD, hashes=49)
+        negative["warp_version"] = "1.18.0"
+        result = _judge(first=other, second=copy.deepcopy(other), negative=negative)
         self.assertEqual(result["conclusion"], "DIAGNOSTIC", result)
         tuned = _census()
         tuned["env"]["WARP_OPTIMIZATION_LEVEL"] = "1"
