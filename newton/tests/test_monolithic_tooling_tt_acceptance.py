@@ -96,8 +96,24 @@ def _files():
     for case in PR_E2E["cases"]:
         files[f"/c/{case['id']}-off.json"] = _control_record(case)
     for job in tt.QUICK_STAGE_JOBS:
-        files[f"/r/{job.replace('/', '_')}.json"] = b'{"status": "PASS"}'
+        files[f"/r/{job.replace('/', '_')}.json"] = _status_file(job)
     return files
+
+
+def _status_file(job, worktree=WORKTREE, **changes):
+    """A PASS status file as the job's runner writes it (tet receipt or remote-tree summary)."""
+    name, precision = job.rsplit("/", 1)
+    if name.startswith("tet/"):
+        record = {
+            "status": "PASS",
+            "kind": "cantilever",
+            "cells": [20, 2, 2] if name.endswith("-2") else [40, 4, 4],
+            "precision": precision,
+            "environment": {"newton": worktree + "/newton/__init__.py"},
+        }
+    else:
+        record = {"status": "PASS", "task": "turn-knob", "complete": True, "steps": 2000, "expected_steps": 2000}
+    return json.dumps({**record, **changes}).encode()
 
 
 def _passing(limit, op):
@@ -174,7 +190,7 @@ def _controls(files=None):
     files = files or _files()
     return {
         "cases": {
-            case["id"]: {
+            f"{case['id']}/{case['precision']}": {
                 "record": f"/c/{case['id']}-off.json",
                 "sha256": _digest(files[f"/c/{case['id']}-off.json"]),
                 "commit": "e" * 40,
@@ -513,16 +529,16 @@ class TestE2(unittest.TestCase):
 
     def test_negative_control_without_provenance_is_refused(self):
         controls = _controls()
-        del controls["cases"]["fist-self"]
-        self.assertFails(_pr_result(), "fist-self: no feature-off negative control", controls=controls)
+        del controls["cases"]["fist-self/fp32"]
+        self.assertFails(_pr_result(), "fist-self/fp32: no feature-off negative control", controls=controls)
         controls = _controls()
-        controls["cases"]["tet-stack"]["sha256"] = "0" * 64
+        controls["cases"]["tet-stack/fp32"]["sha256"] = "0" * 64
         self.assertFails(_pr_result(), "not at its stated sha256", controls=controls)
         controls = _controls()
-        controls["cases"]["tet-stack"]["failed_gates"] = ["made-up"]
+        controls["cases"]["tet-stack/fp32"]["failed_gates"] = ["made-up"]
         self.assertFails(_pr_result(), "are not gates of the case", controls=controls)
         controls = _controls()
-        controls["cases"]["tet-stack"]["commit"] = "0" * 40
+        controls["cases"]["tet-stack/fp32"]["commit"] = "0" * 40
         self.assertFails(_pr_result(), "not an ancestor", controls=controls)
         tet = _case("tet-stack")
         for changes, text in (
@@ -605,6 +621,64 @@ class TestE2(unittest.TestCase):
         result = _pr_result(files)
         self.assertFails(result, "tet/cantilever-2/fp64: exit 0, status file not PASS", files=files)
 
+    def test_stage_job_status_file_belongs_to_its_job(self):
+        """A status file of another precision, case or run, shared, outside the run directory, changed or unreadable
+        is refused."""
+        for job, changes, text in (
+            ("tet/cantilever-4/fp32", {"precision": "fp64"}, "not this job's"),
+            ("tet/cantilever-4/fp32", {"cells": [20, 2, 2]}, "not this job's"),
+            ("tet/cantilever-2/fp64", {"environment": {"newton": "/elsewhere/newton/__init__.py"}}, "not this job's"),
+            ("remote-tree/fp64", {"steps": 12}, "not this job's"),
+        ):
+            with self.subTest(job=job, changes=changes):
+                files = _files()
+                files[f"/r/{job.replace('/', '_')}.json"] = _status_file(job, **changes)
+                self.assertFails(_pr_result(files), text, files=files)
+        result = _pr_result()
+        jobs = result["parts"]["quick"]["stage_jobs"]
+        jobs["tet/cantilever-4/fp64"]["status_file"] = dict(jobs["tet/cantilever-4/fp32"]["status_file"])
+        self.assertFails(result, "share status files")
+        files = _files()
+        files["/old/x.json"] = files["/r/remote-tree_fp64.json"]
+        result = _pr_result(files)
+        result["parts"]["quick"]["stage_jobs"]["remote-tree/fp64"]["status_file"]["path"] = "/r/../old/x.json"
+        self.assertFails(result, "not in the run directory", files=files)
+        result = _pr_result()
+        result["parts"]["quick"]["stage_jobs"]["remote-tree/fp64"]["status_file"]["sha256"] = "0" * 64
+        self.assertFails(result, "status file not PASS at its sha256")
+        files = _files()
+        files["/r/remote-tree_fp64.json"] = b"not json"
+        self.assertFails(_pr_result(files), "status file unusable", files=files)
+        result = _pr_result()
+        result["parts"]["quick"]["stage_jobs"]["tet/cantilever-8/fp64"] = {}
+        self.assertFails(result, "extra ['tet/cantilever-8/fp64']")
+
+    def test_complete_gate_cannot_be_redefined(self):
+        loose = copy.deepcopy(PR_E2E)
+        loose["cases"][0]["gates"]["complete"] = {"limit": 0, "op": "ge"}
+        self.assertFails(_pr_result(), "redefines the complete gate", pr=loose)
+
+    def test_controls_are_keyed_by_precision(self):
+        """A case frozen in both precisions needs one control per precision."""
+        both = copy.deepcopy(PR_E2E)
+        fp64 = {**copy.deepcopy(both["cases"][1]), "precision": "fp64"}
+        both["cases"].append(fp64)
+        files = _files()
+        files["/c/fist-self-fp64-off.json"] = _control_record(fp64)
+        result = _pr_result(files)
+        result["parts"]["pr-e2e"]["cases"] = _part_cases(tt.pr_e2e_expectations(both))
+        controls = _controls(files)
+        self.assertFails(
+            result, "fist-self/fp64: no feature-off negative control", files=files, pr=both, controls=controls
+        )
+        controls["cases"]["fist-self/fp64"] = {
+            **controls["cases"]["fist-self/fp32"],
+            "record": "/c/fist-self-fp64-off.json",
+            "sha256": _digest(files["/c/fist-self-fp64-off.json"]),
+        }
+        conclusion, reasons = self.judge(result, files=files, pr=both, controls=controls)
+        self.assertEqual(conclusion, "PASS", reasons)
+
     def test_part_device_is_bound(self):
         result = _pr_result()
         result["parts"]["pr-e2e"]["device"] = "cpu"
@@ -675,6 +749,12 @@ class TestE3(unittest.TestCase):
 
     def test_short_head_is_refused(self):
         self.assertFails("full 40-hex", head=HEAD[:1])
+
+    def test_duplicated_quick_case_is_refused(self):
+        manifest = copy.deepcopy(QUICK)
+        short = {**copy.deepcopy(manifest["cases"][4]), "steps": 10}  # franka-grasp, both precisions
+        manifest["cases"].insert(0, short)
+        self.assertFails("lists cases twice", manifest=manifest)
 
     def test_any_window_difference_or_gap_is_fail(self):
         judged = _report(HEAD)
@@ -990,13 +1070,40 @@ class TestE4(unittest.TestCase):
         conclusion, fail, _ = self.judge(registry=registry, approved={**APPROVAL, "daily_exempt": ["capsule"]})
         self.assertEqual(conclusion, "PASS", fail)
 
+    def test_real_ci_item_shapes_pass(self):
+        """As ci_results writes them: a retried item has outcome and classification PASS_AFTER_RETRY; a KNOWN_FAIL may
+        have outcome TIMEOUT; a diagnostic item copies its outcome."""
+        suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
+        suite["planned"].append("cuda::TestR.test_retried_cuda_0")
+        suite["items"].append(
+            {
+                "id": "cuda::TestR.test_retried_cuda_0",
+                "role": "gate",
+                "outcome": "PASS_AFTER_RETRY",
+                "classification": "PASS_AFTER_RETRY",
+            }
+        )
+        nightly = _record("nightly")
+        next(i for i in nightly["items"] if i["id"] == "stage::fp32::cable-cantilever")["outcome"] = "TIMEOUT"
+        conclusion, fail, details = self.judge(suite=suite, nightly=nightly)
+        self.assertEqual(conclusion, "PASS", fail)
+        self.assertEqual(details["needs_user_disposition"], ["cuda::TestR.test_retried_cuda_0"])
+        suite["items"][-1]["outcome"] = "PASS"
+        self.assertFails("outcome PASS with classification PASS_AFTER_RETRY", suite=suite)
+
+    def test_registry_repeats_are_refused(self):
+        repeated = {"features": [*REGISTRY["features"], {"id": "tet-tet2", "daily": REGISTRY["features"][0]["daily"]}]}
+        self.assertFails("repeats features or daily jobs", registry=repeated)
+        twice = {"features": [*REGISTRY["features"], REGISTRY["features"][0]]}
+        self.assertFails("repeats features or daily jobs", registry=twice)
+
     def test_retries_are_listed_for_user_disposition(self):
         suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
         suite["items"].append(
             {
                 "id": "cuda::test_spatial_workload_cuda_0",
                 "role": "gate",
-                "outcome": "PASS",
+                "outcome": "PASS_AFTER_RETRY",
                 "classification": "PASS_AFTER_RETRY",
             }
         )
@@ -1079,12 +1186,14 @@ class TestCommandLine(unittest.TestCase):
         payload["cache"] = {"cpu": str(cache / "tt-cpu"), "cuda": str(cache / "tt-cuda")}
         for part in ("cpu-unit", "cuda-unit"):
             payload["parts"][part]["junit"]["path"] = str(run / Path(payload["parts"][part]["junit"]["path"]).name)
-        for job in payload["parts"]["quick"]["stage_jobs"].values():
-            job["status_file"]["path"] = str(run / Path(job["status_file"]["path"]).name)
+        for name, job in payload["parts"]["quick"]["stage_jobs"].items():
+            path = run / Path(job["status_file"]["path"]).name
+            path.write_bytes(_status_file(name, worktree=str(self.repo)))
+            job["status_file"] = {"path": str(path), "sha256": _digest(path.read_bytes())}
         result = self.write("run/result.json", payload)
         controls_payload = _controls(files)
-        for case_id, control in controls_payload["cases"].items():
-            control["record"] = str(Path(self._temporary.name) / "c" / f"{case_id}-off.json")
+        for control in controls_payload["cases"].values():
+            control["record"] = str(Path(self._temporary.name) / "c" / Path(control["record"]).name)
             control["commit"] = self.head
             record = json.loads((Path(control["record"])).read_text())
             record["source_head"] = self.head
@@ -1134,6 +1243,21 @@ class TestCommandLine(unittest.TestCase):
             any("is not the" in d and "committed" in d for d in verdict["diagnostic"]), verdict["diagnostic"]
         )
         self.assertTrue(any("judging checkout" in d for d in verdict["diagnostic"]), verdict["diagnostic"])
+
+
+class TestJudgingDiagnostics(unittest.TestCase):
+    def test_other_tool_or_dirty_checkout_lowers_a_pass(self):
+        clean = {"head": HEAD, "status": []}
+        self.assertEqual(tt.judging_diagnostics(True, clean, HEAD), [])
+        for committed, judging in (
+            (False, clean),
+            (True, {"head": HEAD, "status": [" M x.py"]}),
+            (True, {"head": None}),
+        ):
+            with self.subTest(committed=committed, judging=judging):
+                reasons = tt.judging_diagnostics(committed, judging, HEAD)
+                self.assertTrue(reasons)
+                self.assertEqual(tt._conclusion([], reasons), "DIAGNOSTIC")
 
 
 class TestVerdictFile(unittest.TestCase):
