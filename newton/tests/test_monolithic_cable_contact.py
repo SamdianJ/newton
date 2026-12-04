@@ -140,11 +140,12 @@ def reference_gradient(solver, rest, chains, positions, *, stiffness=1e5, smooth
 
 
 def cloth_and_cable_solver(
-    *, device=None, precision=SolverMonolithic.Precision.FP64, cable_contact=None, cloth_pair=False
+    *, device=None, precision=SolverMonolithic.Precision.FP64, cable_contact=None, cloth_pair=False, **options
 ):
     """Two pressed cable strands and a separate cloth triangle with cloth and cable contact both enabled.
 
-    ``cloth_pair`` adds a second triangle 5 mm above the first, inside the cloth contact radius.
+    ``cloth_pair`` adds a second triangle 5 mm above the first, inside the cloth contact radius. ``options`` go to
+    the solver (for example ``pcg_mode`` and ``use_cuda_graph``).
     """
     points, chains = strands()
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
@@ -180,6 +181,7 @@ def cloth_and_cable_solver(
         mass_mode="lumped",
         newton_max_iterations=20,
         precision=precision,
+        **options,
     )
     return solver, solver.create_state(dt=0.001)
 

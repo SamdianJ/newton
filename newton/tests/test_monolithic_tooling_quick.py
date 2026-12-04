@@ -4,9 +4,11 @@
 """Quick regression manifest, gates and runner error isolation."""
 
 import copy
+import gc
 import json
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -236,6 +238,24 @@ class TestQuickScenesCUDA(unittest.TestCase):
         self.assertGreaterEqual(rows[-1]["penetration"], 0.0)
         self.assertIn(rows[-1]["predictor_fallbacks"], (0, 1))
         self.assertGreater(window.weight, 0.0)
+
+    def test_dropped_window_frees_its_solver(self):
+        """A window is not in a reference cycle: dropped, its solver is freed without the cyclic collector."""
+        from newton.examples.softbody.monolithic_recording import state_arrays  # noqa: PLC0415
+        from scripts.monolithic_reference.quick_scenes import SharpaWindow  # noqa: PLC0415
+
+        window = SharpaWindow("fp32", "cuda:0")
+        window.start(state_arrays(window.state), {"particle_mass": window.solver.model.particle_mass.numpy()}, 0)
+        window.advance()
+        solver = weakref.ref(window.solver)
+        # Frames a first-use import keeps until a collection must not hold the window; nothing is dropped yet.
+        gc.collect()
+        gc.disable()
+        try:
+            del window
+            self.assertIsNone(solver(), "the dropped window still holds its solver")
+        finally:
+            gc.enable()
 
 
 if __name__ == "__main__":

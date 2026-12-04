@@ -394,6 +394,18 @@ def test_spatial_graph_storage(test, device):
             )
     finally:
         c._spatial.query.bvh = retired
+    # The objective's metadata arrays, which the spatial selection reads through its batch, are checked too.
+    margins = c.margins
+    c.margins = wp.clone(margins)
+    try:
+        with test.assertRaisesRegex(ValueError, "storage changed"):
+            c.refresh(
+                k.gather_q(run._accepted),
+                run._accepted.particle_q,
+                rigid_com=run._accepted._monolithic_coupled.rigid_com,
+            )
+    finally:
+        c.margins = margins
 
 
 class TestSolverContactSpatial(unittest.TestCase):

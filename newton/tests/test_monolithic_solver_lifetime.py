@@ -8,7 +8,9 @@ collector is triggered by Python object allocations, not by device memory. A pro
 another (tests, runners, RL environments rebuilt per episode) then accumulates device memory: in stage TT, a trace
 of the quick windows grew to 11.6 GB on a 12 GB GPU and ran out, while with a collection between cases it peaked at
 5.5 GB. Each case below builds a scene, steps it, drops it with the cyclic collector disabled, and requires every
-Warp array created for it to be gone.
+Warp array created for it to be gone. The scenes cover tet, cable and cloth materials, rigid and articulated actors,
+shape, cloth, cable and tet contact, same-tree self-collision, a step that restarts from its start, and the
+recording example's contact measurement; all in FP32, on CPU without and on CUDA with CUDA graphs.
 
 Each scene is built and dropped once before it is measured. A first build runs first-use imports, and Warp's kernel
 and function decorators keep the frame they run in (it refers to itself), with every caller frame and its locals,
@@ -27,6 +29,10 @@ def _live_arrays():
 
 
 def _scenes(device, graph):
+    from newton.examples.softbody.monolithic_recording import measure  # noqa: PLC0415
+    from newton.tests import test_monolithic_solver_coupled as coupled  # noqa: PLC0415
+    from newton.tests import test_monolithic_solver_predictor_fallback as impact  # noqa: PLC0415
+    from newton.tests.test_monolithic_cable_contact import cloth_and_cable_solver  # noqa: PLC0415
     from newton.tests.test_monolithic_contact_self_collision import make_solver, two_branch_tree  # noqa: PLC0415
     from scripts.monolithic_reference import tet_bitwise_trace as trace  # noqa: PLC0415
     from scripts.monolithic_reference.cable_benchmarks import CableBenchmark  # noqa: PLC0415
@@ -52,6 +58,44 @@ def _scenes(device, graph):
         state, control = solver.create_state(dt=1e-3), solver.create_control()
         return (solver, state, control), lambda: solver.step(state, state, control, dt=1e-3)
 
+    def production(run, state, control, dt):
+        return (run, state, control), lambda: run.step(state, state, control, dt=dt)
+
+    def cloth_and_cable_contact():
+        run, state = cloth_and_cable_solver(
+            device=device, precision="fp32", pcg_mode="production", use_cuda_graph=graph
+        )
+        return production(run, state, run.create_control(), 1e-3)
+
+    def tet_contact():
+        _, run, state = impact.stacked_impact_solver(device, "fp32", graph=graph)
+        return production(run, state, run.create_control(), impact.DT)
+
+    def restart():
+        # The impact cube: its second step restarts from the step start (predictor fallback).
+        _, run = impact.impact_solver(device, "fp32", graph=graph)
+        state, control, fallbacks = run.create_state(dt=impact.DT), run.create_control(), []
+
+        def advance():
+            run.step(state, state, control, dt=impact.DT)
+            fallbacks.append(run.last_stats.predictor_fallbacks)
+            if len(fallbacks) == 2 and fallbacks != [0, 1]:
+                raise AssertionError(f"the second impact step must restart from its start: {fallbacks}")
+
+        return (run, state, control), advance
+
+    def measured():
+        # Articulated arm, rigid bodies and particles with shape contact, measured by the recording example.
+        model = coupled.scene(device)
+        run = coupled.solver(model, graph=graph, mode="production", precision="fp32")
+        state, control = run.create_state(dt=1e-3), model.control()
+
+        def advance():
+            run.step(state, state, control, dt=1e-3)
+            measure(run, state)
+
+        return (run, state, control), advance
+
     return {
         "tet-cantilever": bench(TetBenchmark, "cantilever", cells=(20, 2, 2)),
         "cable-cantilever": bench(CableBenchmark, "cantilever"),
@@ -60,6 +104,10 @@ def _scenes(device, graph):
         "single-cube": traced("single-cube-r2"),
         "multi-tet": traced("multi-e1-off"),
         "self-collision": self_collision,
+        "cloth-and-cable-contact": cloth_and_cable_contact,
+        "tet-contact": tet_contact,
+        "restart": restart,
+        "recording-measure": measured,
     }
 
 
@@ -85,6 +133,42 @@ def leftovers(device, graph):
             gc.enable()
             gc.collect()
     return result
+
+
+class TestMonolithicOwnerReferences(unittest.TestCase):
+    def test_owned_objects_name_a_dropped_owner(self):
+        """The problem, the objective's own contact batch and the cable material surface refer to their owners weakly
+        and name an owner that no longer exists; a standalone batch keeps its objective alive."""
+        from newton._src.solvers.monolithic.contact_batch import _ContactBatch  # noqa: PLC0415
+        from scripts.monolithic_reference.cable_benchmarks import CableBenchmark  # noqa: PLC0415
+
+        run = CableBenchmark("cantilever", device="cpu", pcg_mode="production", precision="fp32")
+        run.step()
+        solver = run.solver
+        problem, objective = solver._problem, solver._contact
+        batch = objective._batch
+        surface = batch.material_surface
+        self.assertIsNotNone(surface)
+        self.assertIs(problem.solver, solver)
+        self.assertIs(batch.contact, objective)
+        self.assertIs(surface.batch, batch)
+        standalone = _ContactBatch(objective, batch_capacity=objective.count, capacity=None)
+        # Frames a first-use import keeps until a collection must not hold the scene; nothing is dropped yet.
+        gc.collect()
+        gc.disable()
+        try:
+            del run, solver, objective
+            with self.assertRaisesRegex(RuntimeError, "SolverMonolithic that owns this nonlinear problem"):
+                _ = problem.solver
+            self.assertIs(standalone.contact, batch.contact)
+            del standalone
+            with self.assertRaisesRegex(RuntimeError, "contact objective that owns this contact batch"):
+                _ = batch.contact
+            del batch
+            with self.assertRaisesRegex(RuntimeError, "contact batch that owns this material surface"):
+                _ = surface.batch
+        finally:
+            gc.enable()
 
 
 class TestMonolithicSolverLifetime(unittest.TestCase):
