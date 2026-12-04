@@ -17,7 +17,9 @@ import newton
 
 REPO = Path(__file__).resolve().parents[3]
 NORMAL = json.loads((REPO / "scripts/monolithic_reference/fixtures/normal_loading_frozen_v3.json").read_text())
-# Private producers keep measurement independent of the solver's spatial selection and pool.
+# Private producers keep measurement independent of the solver's spatial selection and pool. Each batch is owned
+# by its contact objective's entry and refers to the objective weakly; holding it would keep the key, and the
+# solver's model, alive for the whole process.
 _MEASURE_BATCHES = weakref.WeakKeyDictionary()
 # Grasp success: over the final 0.5 s at the top of the lift, every
 # published step keeps the ground support within 5% of the object weight and the object
@@ -105,7 +107,7 @@ def measure(run, state):
     contact, k = run._contact, run._kinematics
     batch = _MEASURE_BATCHES.get(contact)
     if batch is None:
-        batch = _ContactBatch(contact, batch_capacity=min(contact.count, 8192), capacity=None)
+        batch = _ContactBatch(contact, batch_capacity=min(contact.count, 8192), capacity=None, owned=True)
         _MEASURE_BATCHES[contact] = batch
     start = _native_inputs(run, run._original)
     batch.begin_step(*start[:5], rigid_com=start[5], rigid_rotation=start[6])

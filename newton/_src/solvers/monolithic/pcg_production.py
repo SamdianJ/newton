@@ -805,9 +805,11 @@ class MaskedPcgPlan:
         self._prepared_regularization = None
         if submitted:
             self._in_flight = True
-        if self._workspace is not None:
-            self._workspace._warm_start_key = None
-            self._workspace._last_masked_pcg_result = None
+        # A workspace that no longer exists has nothing to reset; the original error must propagate.
+        workspace = None if self._workspace_ref is None else self._workspace_ref()
+        if workspace is not None:
+            workspace._warm_start_key = None
+            workspace._last_masked_pcg_result = None
         # A failed launch/read does not prove that nothing reached the GPU.
         # If draining also fails, leave the plan busy and failed: neither reuse
         # nor collecting an old packet may release its bound buffers.
