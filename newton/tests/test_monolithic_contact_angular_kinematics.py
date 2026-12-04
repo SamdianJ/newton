@@ -635,12 +635,42 @@ class TestAngularKinematics(unittest.TestCase):
                 np.testing.assert_allclose(phi[-2], reference[-2], rtol=tolerance * 4)
                 np.testing.assert_allclose(phi[-1], reference[-1], rtol=1e-4 if dtype == wp.float32 else 1e-9)
 
+    def _check_relative_rotation_edges(self, device):
+        """A nonfinite entry on either side, on or off the diagonal, gives a nonfinite rotation; a zero step and an
+        exact half turn give zero."""
+        rng = np.random.default_rng(5)
+        base = _quat_matrix(_quat_exp(np.array([0.3, -0.2, 0.5]))) - np.eye(3)
+        ea, eb, expect_finite = [], [], []
+        for side in (0, 1):
+            for index in ((0, 0), (1, 2)):
+                for value in (np.nan, np.inf, -np.inf):
+                    bad = base.copy()
+                    bad[index] = value
+                    other = _quat_matrix(_quat_exp(0.4 * rng.standard_normal(3))) - np.eye(3)
+                    ea.append(bad if side == 0 else other)
+                    eb.append(other if side == 0 else bad)
+                    expect_finite.append(False)
+        ea.append(np.zeros((3, 3)))
+        eb.append(np.zeros((3, 3)))
+        ea.append(np.diag([0.0, -2.0, -2.0]))
+        eb.append(np.zeros((3, 3)))
+        expect_finite += [True, True]
+        for dtype in (wp.float64, wp.float32):
+            with self.subTest(device=device, dtype=dtype.__name__):
+                phi, swapped = _evaluate_relative(np.asarray(ea), np.asarray(eb), dtype, device)
+                finite = np.isfinite(phi).all(axis=1)
+                np.testing.assert_array_equal(finite, expect_finite)
+                np.testing.assert_array_equal(np.isfinite(swapped).all(axis=1), expect_finite)
+                np.testing.assert_array_equal(phi[-2:], 0.0)
+
     def test_relative_rotation(self):
         self._check_relative_rotation("cpu")
+        self._check_relative_rotation_edges("cpu")
 
     @unittest.skipUnless(CUDA, "CUDA unavailable")
     def test_relative_rotation_cuda(self):
         self._check_relative_rotation("cuda:0")
+        self._check_relative_rotation_edges("cuda:0")
 
 
 @wp.kernel
@@ -875,6 +905,8 @@ class TestAngularPairLoad(unittest.TestCase):
         self.assertEqual(int(angular.start_flags.numpy()[0]), 2)
         np.testing.assert_array_equal(angular.load.numpy(), 0.0)
         np.testing.assert_array_equal(angular.normal.numpy(), 0.0)
+        np.testing.assert_array_equal(angular.coherence.numpy(), 0.0)
+        self.assertEqual(int(angular.cancelled.numpy()[0]), 0)
         flags.assign(saved)
         angular.begin_step()
         self.assertEqual(int(angular.start_flags.numpy()[0]), 0)

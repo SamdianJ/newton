@@ -72,7 +72,9 @@ def relative_rotation(ea: Any, eb: Any):
     """Rotation vector ``Log((I + E_b)^T (I + E_a))`` from the two world left rotation steps.
 
     ``Q - I = E_a + E_b^T + E_b^T E_a`` keeps the steps' own precision. Smooth for relative angles below pi
-    (each end turns less than pi/2 in the step domain); at an exact half turn it returns zero.
+    (each end turns less than pi/2 in the step domain); at an exact half turn it returns zero. A nonfinite step
+    gives a nonfinite result. Steps far outside the domain (FP32 entries above about 1e19, against at most 2 for a
+    rotation step) may overflow ``|s|`` to inf and return zero.
     """
     m = ea + wp.transpose(eb) + wp.transpose(eb) * ea
     s = type(ea[0])(
@@ -383,7 +385,9 @@ class _AngularFriction:
         self.coherence = wp.zeros(self.count, dtype=dtype, device=device)
         self.rotation = wp.zeros(self.count, dtype=self.vector, device=device)
         self.jacobian = wp.zeros(len(flat), dtype=self.vector, device=device)
-        # Step-start failures (begin_step) and kinematics failures (each kinematics call) are reported apart.
+        # Step-start failures (begin_step) and kinematics failures (each kinematics call) are reported apart, as
+        # [largest code, smallest pair, code bits]: code 1 is a nonfinite pair value, code 2 in start_flags a failed
+        # contact step start (every pair zero).
         self.start_flags = wp.zeros(3, dtype=int, device=device)
         self.flags = wp.zeros(3, dtype=int, device=device)
         self.cancelled = wp.zeros(1, dtype=int, device=device)
