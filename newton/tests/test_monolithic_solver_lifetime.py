@@ -160,6 +160,8 @@ class TestMonolithicOwnerReferences(unittest.TestCase):
             del run, solver, objective
             with self.assertRaisesRegex(RuntimeError, "SolverMonolithic that owns this nonlinear problem"):
                 _ = problem.solver
+            # The problem's producers own the objective; without them the standalone batch keeps it alive.
+            del problem
             self.assertIs(standalone.contact, batch.contact)
             del standalone
             with self.assertRaisesRegex(RuntimeError, "contact objective that owns this contact batch"):
