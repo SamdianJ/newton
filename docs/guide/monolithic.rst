@@ -106,7 +106,7 @@ and does not provide continuous collision or continuous normals at sharp edges.
 Every contact pair uses ``friction_coefficient`` unless the experimental
 ``contact_friction`` option resolves coefficients per shape and pair. With
 ``"source": "model"`` each shape uses its ``Model.shape_material_mu``; cloth and
-cable inputs use their own ``friction_coefficient`` and the tet input the
+cable inputs use their own ``friction_coefficient`` and every tet body the
 option's ``tet`` entry, each defaulting to the solver's coefficient. Two sides
 combine by ``combine`` (``"max"`` by default, as MuJoCo treats MJCF assets;
 ``"min"``, ``"mean"`` or ``"geometric"``), and ``overrides`` replace the result
@@ -128,8 +128,10 @@ for single unordered pairs:
    )
 
 A side is a shape index, a unique shape label (full or its last segment),
-``("cloth", i)``, ``("cable", i)`` or ``"tet"``. Cable-cable friction keeps its
-own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
+``("cloth", i)``, ``("cable", i)`` or ``"tet"``. All tet bodies share the one
+``"tet"`` side and its coefficient; it covers contact between a tet body and a
+shape, while contact between tet bodies (``tet_contact``) is frictionless.
+Cable-cable friction keeps its own ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
 combination like any side: under ``"max"`` an input at 0.2 against a shape at
 0.5 slides at 0.5. Overrides that match no contact sample of the scene are
 rejected; an override between two cloth inputs needs ``cloth_contact`` with

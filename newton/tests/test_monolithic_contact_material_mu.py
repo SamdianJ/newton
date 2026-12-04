@@ -136,8 +136,11 @@ def boxes_on_ground(device="cpu", count=3):
     return builder.finalize(device=device), shapes, angle
 
 
-def tet_scene(device="cpu", *, rigid=False):
-    """A tet block between two static boxes of different coefficients (legacy samples), or on a free box (R-T)."""
+def tet_scene(device="cpu", *, rigid=False, bodies=1):
+    """A tet block between two static boxes of different coefficients (legacy samples), or on a free box (R-T).
+
+    ``bodies`` places that many disjoint tet blocks side by side along x.
+    """
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     shapes = {
         "low": builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=H, cfg=builder.ShapeConfig(mu=0.2), label="low"),
@@ -153,23 +156,24 @@ def tet_scene(device="cpu", *, rigid=False):
     }
     if rigid:
         shapes["free"] = _box(builder, (0.5, 0.0, 2 * H), builder.ShapeConfig(mu=0.45), "free")
-    builder.add_soft_grid(
-        pos=wp.vec3(-0.05, -0.05, H + 0.01),
-        rot=wp.quat_identity(),
-        vel=wp.vec3(0.0),
-        dim_x=1,
-        dim_y=1,
-        dim_z=1,
-        cell_x=0.05,
-        cell_y=0.05,
-        cell_z=0.05,
-        density=1000.0,
-        k_mu=1e4,
-        k_lambda=1e4,
-        k_damp=0.0,
-        add_surface_mesh_edges=False,
-        particle_radius=0.0,
-    )
+    for body in range(bodies):
+        builder.add_soft_grid(
+            pos=wp.vec3(-0.05 - 0.2 * body, -0.05, H + 0.01),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.05,
+            cell_y=0.05,
+            cell_z=0.05,
+            density=1000.0,
+            k_mu=1e4,
+            k_lambda=1e4,
+            k_damp=0.0,
+            add_surface_mesh_edges=False,
+            particle_radius=0.0,
+        )
     return builder.finalize(device=device), shapes
 
 
@@ -386,6 +390,35 @@ class TestContactFrictionCoverage(unittest.TestCase):
         expected = {shapes["low"]: float(np.float32(0.2)), shapes["side"]: float(np.float32(0.7))}
         np.testing.assert_array_equal(mu[legacy], [expected[int(t)] for t in targets[legacy]])
         self.assertEqual(set(targets[legacy].tolist()), set(expected))
+
+    def test_every_tet_body_shares_the_tet_coefficient(self):
+        """All tet bodies form the one "tet" side: its coefficient and overrides reach every body's samples."""
+        single = solver_for(tet_scene()[0])._contact.legacy_count
+        model, shapes = tet_scene(bodies=2)
+        option = {"source": "model", "combine": "min", "tet": {"mu": 0.1}}
+        run = solver_for(model, contact_friction={**option, "overrides": [{"pair": ("tet", "side"), "mu": 0.33}]})
+        self.assertEqual(sum(actor.kind == "tet" for actor in run._actors.actors), 2)
+        # Both blocks contribute their boundary triangles to the legacy table.
+        self.assertEqual(run._contact.legacy_count, 2 * single)
+        sources, targets, mu = sample_pairs(run)
+        legacy = slice(0, run._contact.legacy_count)
+        self.assertTrue(np.all(sources[legacy] == -1))
+        expected = {shapes["low"]: 0.1, shapes["side"]: 0.33}
+        np.testing.assert_array_equal(mu[legacy], [expected[int(t)] for t in targets[legacy]])
+
+    def test_tet_contact_stays_frictionless(self):
+        """The table resolves tet-shape samples only; contact between tet bodies keeps its zero coefficient."""
+        model, _ = tet_scene(bodies=2)
+        run = solver_for(
+            model,
+            tet_contact={"normal_stiffness": 1e6, "thickness": 1e-3},
+            contact_friction={"source": "model", "tet": {"mu": 0.4}},
+        )
+        self.assertIn("tet_contact", run._coupled_config)
+        self.assertIn("contact_friction", run._coupled_config)
+        self.assertEqual(run._tet_contact.mu, 0.0)
+        sources, _, mu = sample_pairs(run)
+        self.assertTrue(np.all(mu[sources == -1] >= 0.4))
 
     def test_tet_against_a_rigid_actor(self):
         model, shapes = tet_scene(rigid=True)
