@@ -96,8 +96,27 @@ def _files():
     for case in PR_E2E["cases"]:
         files[f"/c/{case['id']}-off.json"] = _control_record(case)
     for job in tt.QUICK_STAGE_JOBS:
-        files[f"/r/{job.replace('/', '_')}.json"] = _status_file(job)
+        files[_status_path(job)] = _status_file(job)
+    files["/r/remote-tree/manifest.json"] = _remote_manifest()
     return files
+
+
+def _status_path(job):
+    """Where ci.py quick writes the job's status file (the remote tree's sits in its task folder)."""
+    if job.startswith("remote-tree/"):
+        return "/r/remote-tree/turn-knob/summary.json"
+    return f"/r/{job.replace('/', '_')}.json"
+
+
+def _remote_manifest(worktree=WORKTREE, head=HEAD, **changes):
+    record = {
+        "git_head": head,
+        "newton_import": worktree + "/newton/__init__.py",
+        "precision": "fp64",
+        "task": "turn-knob",
+        "remote_tree": True,
+    }
+    return json.dumps({**record, **changes}).encode()
 
 
 def _status_file(job, worktree=WORKTREE, **changes):
@@ -166,10 +185,7 @@ def _pr_result(files=None):
                 "stage_jobs": {
                     job: {
                         "exit_code": 0,
-                        "status_file": {
-                            "path": f"/r/{job.replace('/', '_')}.json",
-                            "sha256": _digest(files[f"/r/{job.replace('/', '_')}.json"]),
-                        },
+                        "status_file": {"path": _status_path(job), "sha256": _digest(files[_status_path(job)])},
                     }
                     for job in tt.QUICK_STAGE_JOBS
                 },
@@ -617,7 +633,7 @@ class TestE2(unittest.TestCase):
         result["parts"]["quick"]["stage_jobs"]["tet/cantilever-4/fp32"]["exit_code"] = 1
         self.assertFails(result, "tet/cantilever-4/fp32: exit 1")
         files = _files()
-        files["/r/tet_cantilever-2_fp64.json"] = b'{"status": "FAIL"}'
+        files[_status_path("tet/cantilever-2/fp64")] = b'{"status": "FAIL"}'
         result = _pr_result(files)
         self.assertFails(result, "tet/cantilever-2/fp64: exit 0, status file not PASS", files=files)
 
@@ -632,14 +648,32 @@ class TestE2(unittest.TestCase):
         ):
             with self.subTest(job=job, changes=changes):
                 files = _files()
-                files[f"/r/{job.replace('/', '_')}.json"] = _status_file(job, **changes)
+                files[_status_path(job)] = _status_file(job, **changes)
                 self.assertFails(_pr_result(files), text, files=files)
+        for changes in (
+            {"precision": "fp32"},
+            {"git_head": "f" * 40},
+            {"newton_import": WORKTREE + "/newton/../../elsewhere/newton/__init__.py"},
+            {"remote_tree": False},
+        ):
+            with self.subTest(manifest=changes):
+                files = _files()
+                files["/r/remote-tree/manifest.json"] = _remote_manifest(**changes)
+                self.assertFails(_pr_result(files), "remote-tree/fp64: the status file is not this job's", files=files)
+        files = _files()
+        del files["/r/remote-tree/manifest.json"]
+        self.assertFails(_pr_result(files), "remote-tree/fp64: status file unusable", files=files)
+        files = _files()
+        files[_status_path("tet/cantilever-2/fp32")] = _status_file(
+            "tet/cantilever-2/fp32", environment={"newton": WORKTREE + "/newton/../../elsewhere/newton/__init__.py"}
+        )
+        self.assertFails(_pr_result(files), "tet/cantilever-2/fp32: the status file is not this job's", files=files)
         result = _pr_result()
         jobs = result["parts"]["quick"]["stage_jobs"]
         jobs["tet/cantilever-4/fp64"]["status_file"] = dict(jobs["tet/cantilever-4/fp32"]["status_file"])
         self.assertFails(result, "share status files")
         files = _files()
-        files["/old/x.json"] = files["/r/remote-tree_fp64.json"]
+        files["/old/x.json"] = files[_status_path("remote-tree/fp64")]
         result = _pr_result(files)
         result["parts"]["quick"]["stage_jobs"]["remote-tree/fp64"]["status_file"]["path"] = "/r/../old/x.json"
         self.assertFails(result, "not in the run directory", files=files)
@@ -647,7 +681,7 @@ class TestE2(unittest.TestCase):
         result["parts"]["quick"]["stage_jobs"]["remote-tree/fp64"]["status_file"]["sha256"] = "0" * 64
         self.assertFails(result, "status file not PASS at its sha256")
         files = _files()
-        files["/r/remote-tree_fp64.json"] = b"not json"
+        files[_status_path("remote-tree/fp64")] = b"not json"
         self.assertFails(_pr_result(files), "status file unusable", files=files)
         result = _pr_result()
         result["parts"]["quick"]["stage_jobs"]["tet/cantilever-8/fp64"] = {}
@@ -749,6 +783,13 @@ class TestE3(unittest.TestCase):
 
     def test_short_head_is_refused(self):
         self.assertFails("full 40-hex", head=HEAD[:1])
+
+    def test_ambiguous_quick_window_is_refused(self):
+        """Two cases that could each be a scene's window in one precision leave one unchecked: refused."""
+        manifest = copy.deepcopy(QUICK)
+        close = next(c for c in manifest["cases"] if c["id"] == "sharpa-close")
+        close["gates"]["fp32"] = copy.deepcopy(close["gates"]["fp64"])  # sharpa-close-fp32 also exists
+        self.assertFails("several quick cases could be its window", manifest=manifest)
 
     def test_duplicated_quick_case_is_refused(self):
         manifest = copy.deepcopy(QUICK)
@@ -1169,9 +1210,9 @@ class TestCommandLine(unittest.TestCase):
         test_tiers module does not exist yet (TT-2), which is a refusal too."""
         run = Path(self._temporary.name) / "run"
         files = {}
-        for name, data in _files().items():  # junit files into the run directory, control records beside it
+        for name, data in _files().items():  # run-directory files keep their layout; control records beside it
             path = (
-                (run / Path(name).name)
+                (run / Path(name).relative_to("/r"))
                 if name.startswith("/r/")
                 else Path(self._temporary.name) / "c" / Path(name).name
             )
@@ -1187,9 +1228,10 @@ class TestCommandLine(unittest.TestCase):
         for part in ("cpu-unit", "cuda-unit"):
             payload["parts"][part]["junit"]["path"] = str(run / Path(payload["parts"][part]["junit"]["path"]).name)
         for name, job in payload["parts"]["quick"]["stage_jobs"].items():
-            path = run / Path(job["status_file"]["path"]).name
+            path = run / Path(job["status_file"]["path"]).relative_to("/r")
             path.write_bytes(_status_file(name, worktree=str(self.repo)))
             job["status_file"] = {"path": str(path), "sha256": _digest(path.read_bytes())}
+        (run / "remote-tree" / "manifest.json").write_bytes(_remote_manifest(worktree=str(self.repo), head=self.head))
         result = self.write("run/result.json", payload)
         controls_payload = _controls(files)
         for control in controls_payload["cases"].values():
@@ -1205,6 +1247,11 @@ class TestCommandLine(unittest.TestCase):
         # Everything else binds; only the selection, whose module TT-2 adds, cannot be recomputed.
         self.assertEqual(len(verdict["fail"]), 2, verdict["fail"])
         self.assertTrue(all("selection cannot be recomputed" in f for f in verdict["fail"]), verdict["fail"])
+        # Every file read is in the verdict with its sha256: junit, control records, status files, remote manifest.
+        read = [*run.rglob("*.json"), *run.rglob("*.xml"), *(Path(self._temporary.name) / "c").glob("*")]
+        self.assertGreaterEqual(len(read), 11)
+        for path in read:
+            self.assertEqual(verdict["inputs"].get(str(path)), _digest(path.read_bytes()), path)
         self.assertEqual(verdict["read_at_head"][tt.ASSET_MANIFEST], _digest(b"assets\n"))
         self.assertTrue(verdict["tool_committed_at_head"])
         (self.repo / "dirty.txt").write_text("x")

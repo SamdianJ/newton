@@ -379,9 +379,7 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
     commit = control.get("commit") or ""
     if not FULL_SHA.match(commit) or record.get("source_head") != commit or not ancestor(commit):
         problems.append(f"record commit {commit!r} is not the stated commit or not an ancestor of the judged commit")
-    if record.get("checkout_status") != [] or not Path(record.get("newton_file") or "/").is_relative_to(
-        Path(record.get("worktree") or "/nonexistent") / "newton"
-    ):
+    if record.get("checkout_status") != [] or not _inside(record.get("newton_file"), record.get("worktree")):
         problems.append("record is not from a clean checkout with its own newton import")
     listed = control.get("failed_gates") or []
     record_gates = record.get("gates") or {}
@@ -400,10 +398,18 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
     return problems
 
 
-def stage_job_problems(jobs, run_dir, read, worktree):
+def _inside(path, worktree):
+    """Whether ``path`` resolves into ``<worktree>/newton`` (``..`` and links are resolved first)."""
+    if not path or not worktree:
+        return False
+    return Path(path).resolve().is_relative_to((Path(worktree) / "newton").resolve())
+
+
+def stage_job_problems(jobs, run_dir, read, worktree, head=None):
     """Why the quick stage jobs of a pr-local result are not exactly ``QUICK_STAGE_JOBS``, each exited 0 with its own
     PASS status file (``STAGE_JOB_FIELDS``, its precision, the judged checkout's newton) in the run directory at its
-    recorded sha256."""
+    recorded sha256; the remote tree's run ``manifest.json`` (beside its task folder) must name the judged commit,
+    the job's precision and a newton import in the judged checkout."""
     jobs = jobs or {}
     problems = []
     missing, extra = sorted(set(QUICK_STAGE_JOBS) - set(jobs)), sorted(set(jobs) - set(QUICK_STAGE_JOBS))
@@ -426,11 +432,19 @@ def stage_job_problems(jobs, run_dir, read, worktree):
             fields = STAGE_JOB_FIELDS[name]
             own = all(record.get(field) == value for field, value in fields.items())
             if name.startswith("tet/"):
-                newton = (record.get("environment") or {}).get("newton") or "/"
                 own = own and record.get("precision") == precision
-                own = own and Path(newton).is_relative_to(Path(worktree or "/nonexistent") / "newton")
+                own = own and _inside((record.get("environment") or {}).get("newton"), worktree)
             else:
                 own = own and record.get("steps") == record.get("expected_steps") and _count(record.get("steps"))
+                manifest = json.loads(read(path.parent.parent / "manifest.json"))
+                own = (
+                    own
+                    and manifest.get("precision") == precision
+                    and manifest.get("task") == "turn-knob"
+                    and manifest.get("remote_tree") is True
+                    and manifest.get("git_head") == head
+                    and _inside(manifest.get("newton_import"), worktree)
+                )
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
             problems.append(f"quick stage job {key}: status file unusable: {error!r}")
             continue
@@ -474,7 +488,7 @@ def judge_e2(
     if start.get("head") != head or end.get("head") != head:
         fail.append(f"result binds {start.get('head')} -> {end.get('head')}, judged commit is {head}")
     worktree, newton_file = result.get("worktree"), result.get("newton_file")
-    if not worktree or not newton_file or not Path(newton_file).is_relative_to(Path(worktree) / "newton"):
+    if not _inside(newton_file, worktree):
         fail.append(f"newton imported from {newton_file}, outside {worktree}")
     assets = result.get("assets", {})
     if (
@@ -525,7 +539,7 @@ def judge_e2(
         if name in UNIT_KINDS:
             fail += unit_part_problems(name, part, select, read, run_dir, base, notes)
         if name == "quick":
-            fail += stage_job_problems(part.get("stage_jobs"), run_dir, read, worktree)
+            fail += stage_job_problems(part.get("stage_jobs"), run_dir, read, worktree, head)
         if name in PART_GRAPH and part.get("graph") != PART_GRAPH[name]:
             fail.append(f"part {name} graph mode {part.get('graph')}, expected {PART_GRAPH[name]}")
         if name in expected:
@@ -645,6 +659,16 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show
     else:
         if _duplicates(manifest_keys(manifest, True)):
             fail.append(f"{QUICK_MANIFEST} lists cases twice: {_duplicates(manifest_keys(manifest, True))}")
+        for scene, case_id in QUICK_WINDOWS.items():
+            for precision in ("fp64", "fp32"):
+                suffix = "-fp32" if precision == "fp32" else ""
+                candidates = [
+                    c["id"]
+                    for c in manifest["cases"]
+                    if c["id"] in (case_id + suffix, case_id) and precision in c["gates"]
+                ]
+                if len(candidates) > 1:
+                    fail.append(f"{scene} {precision}: several quick cases could be its window: {candidates}")
         expected = window_steps(manifest)
     for key, steps in sorted(expected.items()):
         entry = scenes.get(key, {})
@@ -966,6 +990,8 @@ def main(argv=None):
             inputs += existing((p.get("junit") or {}).get("path") for p in result.get("parts", {}).values())
             stage_jobs = (result.get("parts", {}).get("quick") or {}).get("stage_jobs") or {}
             inputs += existing(((j or {}).get("status_file") or {}).get("path") for j in stage_jobs.values())
+            remote = ((stage_jobs.get("remote-tree/fp64") or {}).get("status_file") or {}).get("path")
+            inputs += existing([str(Path(remote).parent.parent / "manifest.json")] if remote else [])
             assets = committed(args.head, ASSET_MANIFEST, root=root)
             read_at_head[ASSET_MANIFEST] = None if assets is None else hashlib.sha256(assets).hexdigest()
             base = _git("merge-base", args.head, TRUNK_BRANCH, root=root)
