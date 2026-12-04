@@ -344,11 +344,13 @@ def _iterate(solver, dt):
                 is not None
             ):
                 continue
+            # The factorization's outcome is not read back: the solve leaves out the worlds it failed and
+            # reports every world's status with its result packet, which also keeps the record's counters.
             factored = self._linear_failure(
-                self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
+                self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0, read=False)
             )
             if factored is not None and not (several and self._linear._factor_valid):
-                # One world, or no world of several, has factors.
+                # One world, or no world of several, has factors; only a stale or invalid call gets here.
                 continue
             problem.set_participation(searching)
             qualified = solve_direction(

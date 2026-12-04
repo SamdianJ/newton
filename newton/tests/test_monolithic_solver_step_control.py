@@ -993,7 +993,138 @@ def test_reads_per_evaluation_and_trial(test, device):
     test.assertEqual(sites[("solver_monolithic.py", "_finish_candidate")], 0)
     for site in sites:
         test.assertNotIn(site[0], ("rigid.py", "floating.py", "articulation_state.py", "coupled_state.py"), site)
-    test.assertEqual(sum(sites.values()), 67 + builds, sorted(sites.items()))
+    # The linear statuses: the scaling's is read after each assembly; the factorization's comes with the
+    # result of the solve that follows it and is not read (two reads fewer in this step: 71 to 69).
+    test.assertEqual(sites[("linear.py", "_read_status")], stats.matrix_assembly_count)
+    test.assertEqual(sum(sites.values()), 65 + builds, sorted(sites.items()))
+
+
+def _pivot_failures(run, calls):
+    """Return a patch that leaves a failed pivot on the device after the given factorizations of a step.
+
+    ``calls`` holds the numbers (from 1) of the factorizations to fail, or
+    ``None`` for every one. The factorization runs as it does; then its status
+    is set as its kernels set it for a block without a factor. Nothing on the
+    host is told: the loop learns of it from the solve that follows.
+    """
+    linear = run._linear
+    original, count = linear._factor_actor_device, [0]
+
+    def failing(pivot_tolerance):
+        original(pivot_tolerance)
+        count[0] += 1
+        if calls is None or count[0] in calls:
+            linear._status.fill_(int(MonolithicLinearStatus.NON_POSITIVE_PIVOT))
+
+    return patch.object(linear, "_factor_actor_device", failing)
+
+
+def test_failed_factorization_is_reported_by_its_solve(test, device):
+    """A factorization that fails on the device sends the loop to the next regularization.
+
+    The loop does not read the factorization's status. The solve that
+    follows enters no world, runs no iteration and reports the failed pivot;
+    its attempt is listed with that status, and the next regularization is
+    tried. A step whose every factorization fails exhausts the regularizations
+    without a trial.
+    """
+    pivot = MonolithicLinearStatus.NON_POSITIVE_PIVOT.name
+    for precision in PRECISIONS:
+        plain, plain_control, plain_state = _basic(device, precision, publish_policy="strict")
+        mws.set_control(plain_control, "basic", [0], 1)
+        plain.step(plain_state, plain_state, plain_control, dt=mws.DT)
+        expected = plain.last_stats
+        run, control, state = _basic(device, precision, publish_policy="strict")
+        levels = len(run._config.regularization_values)
+        mws.set_control(control, "basic", [0], 1)
+        # What the workspace has counted when each solve returns: (factorizations, failed ones, last status).
+        linear, counted = run._linear, []
+        solve = linear.solve_pcg
+
+        def reporting(*args, solve=solve, linear=linear, counted=counted, **kwargs):
+            result = solve(*args, **kwargs)
+            counted.append((linear.factor_setup_count, linear.factor_failure_count, linear.factor_last_status))
+            return result
+
+        with (
+            test.subTest(precision=precision, case="first factorization"),
+            _pivot_failures(run, {1}),
+            patch.object(linear, "solve_pcg", reporting),
+        ):
+            run.step(state, state, control, dt=mws.DT)
+            stats = run.last_stats
+            attempts = stats.variational["linear_direction_attempts"]
+            # The failed attempt is listed: no iteration, the pivot's status, and the step's first retry.
+            test.assertEqual(
+                (attempts[0]["iteration"], attempts[0]["retry"], attempts[0]["status"], attempts[0]["iterations"]),
+                (0, 0, pivot, 0),
+            )
+            test.assertEqual(attempts[0]["failure_reason"], run.Status.PRECONDITIONER_FACTORIZATION_FAILED.value)
+            test.assertEqual((attempts[1]["iteration"], attempts[1]["retry"], attempts[1]["status"]), (0, 1, "SUCCESS"))
+            test.assertEqual(stats.regularization_retries, 1)
+            # The step still converges, by the next regularization: another path than the unfailed step.
+            test.assertTrue(stats.converged, stats)
+            test.assertTrue(expected.converged and expected.regularization_retries == 0, expected)
+            # The workspace counts the failure when the solve reports it, and the next factorization as good.
+            test.assertEqual(counted[0], (1, 1, MonolithicLinearStatus.NON_POSITIVE_PIVOT))
+            test.assertEqual(counted[1], (2, 1, MonolithicLinearStatus.SUCCESS))
+            _assert_record(test, run, published=True, phase="none")
+        with test.subTest(precision=precision, case="every factorization"), _pivot_failures(run, None):
+            run.step(state, state, control, dt=mws.DT)
+            stats = run.last_stats
+            test.assertEqual((stats.status, stats.failure_reason), (run.Status.REGULARIZATION_EXHAUSTED, EXHAUSTED))
+            test.assertEqual(stats.regularization_retries, levels - 1)
+            test.assertEqual(stats.line_search_iterations, 0)
+            attempts = stats.variational["linear_direction_attempts"]
+            test.assertEqual(len(attempts), levels)
+            test.assertEqual({a["status"] for a in attempts}, {pivot})
+            test.assertEqual({a["iterations"] for a in attempts}, {0})
+            test.assertEqual(stats.linear_iterations, 0)
+            _assert_record(test, run, published=False, phase="iterate")
+        # After the failures the solver steps as before.
+        run.step(state, state, control, dt=mws.DT)
+        test.assertTrue(run.last_stats.converged, run.last_stats)
+
+
+def test_factorization_status_rides_in_the_solve(test, device):
+    """The loop does not read the factorization's status: the solve reports it with its result packet.
+
+    The scaling's status is read after each assembly, which has no solve of
+    its own to report it; the factorization that holds a direction back is
+    known to the host only from the solve that follows, and the worlds it
+    failed stay out of that solve.
+    """
+    for precision in ("fp64", "fp32"):
+        run, control, state = _basic(device, precision)
+        linear = run._linear
+        factory, scaling = linear._status, linear._scaling_status
+        seen, factorizations = {"factor": 0, "scaling": 0}, []
+        original, factor = wp.array.numpy, linear.factor_actor_preconditioner
+
+        def numpy(array, *args, factory=factory, scaling=scaling, seen=seen, original=original, **kwargs):
+            if array is factory:
+                seen["factor"] += 1
+            elif array is scaling:
+                seen["scaling"] += 1
+            return original(array, *args, **kwargs)
+
+        def recorded(*args, factor=factor, factorizations=factorizations, **kwargs):
+            factorizations.append(kwargs)
+            return factor(*args, **kwargs)
+
+        with patch.object(wp.array, "numpy", numpy), patch.object(linear, "factor_actor_preconditioner", recorded):
+            mws.set_control(control, "basic", [0], 1)
+            run.step(state, state, control, dt=mws.DT)
+        with test.subTest(precision=precision):
+            # The fixture: the step factorizes, once for each regularization it tries, and reads the
+            # scaling's status after each assembly.
+            test.assertGreater(len(factorizations), 0)
+            test.assertGreater(seen["scaling"], 0)
+            # The factorization's status array is read nowhere in the step: each solve brings it back.
+            test.assertEqual(seen["factor"], 0)
+            test.assertTrue(all(call.get("read", True) is False for call in factorizations))
+            test.assertFalse(linear._status_pending)
+            test.assertTrue(all(s == MonolithicLinearStatus.SUCCESS for s in linear.world_statuses))
 
 
 def test_validation_reads_with_native_actors(test, device):
@@ -1037,6 +1168,8 @@ for function in (
     test_trial_decision_outside_a_step,
     test_packets_match_separate_reads,
     test_reads_per_evaluation_and_trial,
+    test_failed_factorization_is_reported_by_its_solve,
+    test_factorization_status_rides_in_the_solve,
     test_validation_reads_with_native_actors,
 ):
     add_function_test(TestSolverStepControl, function.__name__, function, devices=get_test_devices())
