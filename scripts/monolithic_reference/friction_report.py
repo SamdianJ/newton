@@ -7,8 +7,11 @@
 
 Each run gets its command, source and input identity, configuration, verdict
 with every gate check, step status (CONVERGED, STOPPED_ACCEPTED and rollbacks
-with their reasons, never merged) and a media section. A run without
-``verdict.json`` is reported as not judged, never as passed.
+with their reasons, never merged), its scene's measurements from
+``criteria.json`` (E2: per group, and every override pair with the coefficients
+its samples resolved to; E3: the case's rates, the settle and the angular
+friction pairs) and the media found in the run's ``media/`` directory. A run
+without ``verdict.json`` is reported as not judged, never as passed.
 """
 
 import argparse
@@ -26,6 +29,63 @@ def _value(value):
     if isinstance(value, float):
         return f"{value:.6g}"
     return "—" if value is None else str(value)
+
+
+def _analysis(manifest, metrics):
+    """The scene's measurements, as the judge computed them, and the runner's diagnostics."""
+    scene = manifest.get("scene")
+    lines = ["### Measurements", ""]
+    if metrics is None:
+        return [*lines, "No `criteria.json`.", ""]
+    if scene == "E2" and "e2" in metrics:
+        lines += [
+            "| Group | Expect | Penetration [m] | Creep [m] (analytic) | Acceleration [m/s²] (analytic) | Plate creep [m] (analytic) |"
+        ]
+        lines += ["| --- | --- | --- | --- | --- | --- |"]
+        for name, group in metrics["e2"]["groups"].items():
+            creep = f"{_value(group.get('creep_m'))} ({_value(group.get('creep_analytic_m'))})"
+            acceleration = f"{_value(group.get('acceleration'))} ({_value(group.get('acceleration_analytic'))})"
+            plate = f"{_value(group.get('carrier_creep_m'))} ({_value(group.get('carrier_creep_analytic_m'))})"
+            lines.append(
+                f"| {name} | {group.get('expect')} | {_value(group.get('penetration_m'))} | "
+                f"{creep if 'creep_m' in group else '—'} | {acceleration if 'acceleration' in group else '—'} | "
+                f"{plate if 'carrier_creep_m' in group else '—'} |"
+            )
+        lines.append("")
+        pairs = manifest.get("pair_coefficients")
+        if pairs:
+            lines += ["| Pair | Override mu | Samples | Resolved mu |", "| --- | --- | --- | --- |"]
+            for row in pairs:
+                resolved = row.get("resolved")
+                text = "—" if resolved is None else f"{_value(resolved[0])} - {_value(resolved[1])}"
+                lines.append(f"| `{row['pair']}` | {_value(row['mu'])} | {row['samples']} | {text} |")
+            lines.append("")
+        elif manifest.get("pair_coefficients_absent"):
+            lines += [f"Pair coefficients: {manifest['pair_coefficients_absent']}.", ""]
+    elif scene == "E3" and "e3" in metrics:
+        lines += ["| Measurement | Value |", "| --- | --- |"]
+        lines += [f"| {key} | {_value(value)} |" for key, value in metrics["e3"].items()]
+        lines += [f"| settle steps | {manifest.get('settle_steps', 0)} |", ""]
+        pairs = manifest.get("angular_pairs")
+        if pairs:
+            lines += [
+                f"Angular friction pairs (shapes, [mu_torsional, mu_rolling]): {pairs['shapes']}, {pairs['mu']}.",
+                "",
+            ]
+        elif manifest.get("angular_pairs_absent"):
+            lines += [f"Angular friction: {manifest['angular_pairs_absent']}.", ""]
+    else:
+        scene_metrics = {key: value for key, value in metrics.items() if key != "steps"}
+        lines += [f"- `{key}`: {_value(value)}" for key, value in scene_metrics.items()] or ["No scene measurements."]
+        lines.append("")
+    return lines
+
+
+def _media(run_dir):
+    media = sorted(p for p in (run_dir / "media").glob("*") if p.is_file()) if (run_dir / "media").is_dir() else []
+    if not media:
+        return ["### Media", "", "No media in this run directory (`media/`).", ""]
+    return ["### Media", "", *[f"- [{p.name}](media/{p.name})" for p in media], ""]
 
 
 def run_section(run_dir):
@@ -99,7 +159,11 @@ def run_section(run_dir):
             limit = f"{check['op']} {_value(check['limit'])}"
             lines.append(f"| `{check['name']}` | {_value(check['value'])} | {limit} | {check['result']} |")
         lines.append("")
-    lines += ["### Media", "", "Video and plots are added with the gallery entry (P9f PR4).", ""]
+    criteria_path = run_dir / "criteria.json"
+    metrics = json.loads(criteria_path.read_text()) if criteria_path.is_file() else None
+    if verdict is not None and not stale and verdict.get("verdict") != "REFUSED":
+        lines += _analysis(manifest, metrics)
+    lines += _media(run_dir)
     return lines
 
 

@@ -872,6 +872,26 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual((code, verdict["verdict"]), (3, "REFUSED"))
         self.assertIn("plate cannot hold", verdict["reasons"][0])
 
+    def test_report_lists_measurements_and_media(self):
+        run, run_dir = self.e2_run("measured")
+        self.run_main(run_dir, manifest=run.manifest)
+        text = friction_report.report([run_dir])
+        self.assertIn("### Measurements", text)
+        self.assertIn("| rigid_stick | stick |", text)
+        self.assertIn("No media in this run directory", text)
+        (run_dir / "media").mkdir()
+        (run_dir / "media" / "incline.mp4").write_bytes(b"")
+        self.assertIn("- [incline.mp4](media/incline.mp4)", friction_report.report([run_dir]))
+        manifest = {
+            "scene": "E3",
+            "settle_steps": 25,
+            "angular_pairs": {"shapes": [[1, 0]], "mu": [[0.0002, 0.0]]},
+        }
+        lines = friction_report._analysis(manifest, {"e3": {"kind": "spin", "deceleration_relative_error": 0.001}})
+        self.assertIn("| settle steps | 25 |", lines)
+        self.assertIn("| deceleration_relative_error | 0.001 |", lines)
+        self.assertTrue(any("[[1, 0]]" in line for line in lines))
+
     def test_report_marks_stale_refused_and_unjudged_runs(self):
         run, run_dir = self.e2_run("judged")
         self.run_main(run_dir, manifest=run.manifest)
