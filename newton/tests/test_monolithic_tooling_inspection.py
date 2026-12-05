@@ -28,8 +28,9 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 3: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
-# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields. The
+# Frozen schema version 4: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields;
+# version 4 (P9f PR3b) the angular friction pair fields. The
 # P9d-INSP-01 trunk change also targets 2, so the stage merged later keeps the next number (user 2026-11-29).
 FIELDS_V4 = {
     "joint_q": ("state", "joint", "joint"),
@@ -734,13 +735,11 @@ def test_angular_friction_capture(test, device):
     model = sphere_scene(device)
     run = sphere_solver(model, device)
     state, control = _settle(run, steps=5)
-    before = inspection.capture(run, state)
     _spin(run, state, (0.0, 0.0, 2.0))
     unpublished = inspection.capture(run, state)["schema"]["absent"]
     for name in ANGULAR:
         if FIELDS_V4[name][0] == "last_evaluation":
             test.assertIn("not the published step", unpublished[name], name)
-    del before
     run.step(state, state, control, dt=0.002)
     result = inspection.capture(run, state)
     schema, arrays = result["schema"], result["arrays"]
@@ -773,6 +772,56 @@ def test_angular_friction_capture(test, device):
         np.testing.assert_array_equal(a, b)
 
 
+def test_angular_cancelled_pair_capture(test, device):
+    """U14: a pair whose step-start loads cancel (two equal loads on opposite normals) is exported with load N > 0,
+    zero normal, coherence 0 and no torque, and counted in the scalar angular_cancelled_pairs."""
+    from newton.tests.test_monolithic_contact_angular_kinematics import resting_scene, solver_for  # noqa: PLC0415
+
+    model, _ = resting_scene(device)
+    run = solver_for(model)
+    state, control = run.create_state(dt=0.002), run.create_control()
+    run.step(state, state, control, dt=0.002)
+    angular, batch = run._angular, run._contact._batch
+    start, samples = batch.start, batch.all_samples
+    begin_step = angular.begin_step
+
+    def cancelling_start(begin_step=begin_step):
+        # Two loaded samples of equal load and opposite normals, every other sample far away, for the pair load
+        # only: the shape contact keeps its own step start.
+        keys = angular.sample_keys.numpy()
+        arrays = (start.distance, start.gradient, start.soft_normal, start.uncertified, start.orientation)
+        arrays += (samples.area, samples.gaps)
+        saved = [a.numpy().copy() for a in arrays]
+        distance, gradient, soft_normal, uncertified, orientation, area, gaps = (v.copy() for v in saved)
+        first, second = keys[np.argsort(distance[keys])[:2]]
+        depth = distance[first]
+        distance[:] = 1.0
+        distance[first] = distance[second] = depth
+        gradient[second] = -gradient[first]
+        soft_normal[[first, second]] = -gradient[[first, second]]
+        uncertified[:] = 0
+        orientation[:] = 1.0
+        area[second], gaps[second] = area[first], gaps[first]
+        for array, values in zip(
+            arrays, (distance, gradient, soft_normal, uncertified, orientation, area, gaps), strict=True
+        ):
+            array.assign(values)
+        begin_step()
+        for array, values in zip(arrays, saved, strict=True):
+            array.assign(values)
+
+    with patch.object(angular, "begin_step", side_effect=cancelling_start):
+        run.step(state, state, control, dt=0.002)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    result = inspection.capture(run, state)
+    arrays = result["arrays"]
+    test.assertEqual(result["schema"]["scalars"]["angular_cancelled_pairs"], 1)
+    test.assertGreater(float(arrays["angular_pair_load"][0]), 0.0)
+    np.testing.assert_array_equal(arrays["angular_pair_normal"][0], 0.0)
+    test.assertEqual(float(arrays["angular_pair_coherence"][0]), 0.0)
+    np.testing.assert_array_equal(arrays["angular_pair_torque"][0], 0.0)
+
+
 class TestToolingInspection(unittest.TestCase):
     pass
 
@@ -793,6 +842,7 @@ for function in (
     test_tet_contact_capture,
     test_predictor_fallback_scalar,
     test_angular_friction_capture,
+    test_angular_cancelled_pair_capture,
 ):
     add_function_test(TestToolingInspection, function.__name__, function, devices=get_test_devices())
 

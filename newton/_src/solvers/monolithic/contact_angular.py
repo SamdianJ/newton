@@ -24,7 +24,8 @@ cancel in the normal sum; the angular term is to carry ``N kappa = |sum c lambda
 nearly cancelling pair contributes little about its rounding-defined axis, and an exactly cancelling one (zero
 normal, counted in ``cancelled``) contributes nothing.
 
-This module builds the table and the kinematics only; the friction law and its producer come later (P9f PR3b).
+The friction law on these pairs (energy, residual, Gauss-Newton tangent with the previous-iterate rule, body
+torques) is ``_angular_response``; ``_AngularFrictionProducer`` (``producers.py``) puts it in the solver step.
 """
 
 import json
@@ -174,11 +175,14 @@ def _angular_pairs(
     normal: wp.array[Any],
     coherence: wp.array[Any],
     cancelled: wp.array[int],
+    contact_start_failed: wp.array[int],
     flags: wp.array[int],
 ):
     """Pair load, unit normal (zero when the loads cancel) and coherence from the ordered sums.
 
-    A failed contact step start leaves stale geometry in some samples: every pair is then zero and flagged.
+    A failed contact step start leaves stale geometry in some samples: every pair is then zero, and the inherited
+    failure is recorded in ``contact_start_failed``, not in ``flags``. The shape contact's own check reports it, so
+    the step's failure stays that check's alone (the contact-geometry restart rule needs it unshared).
     """
     p = wp.tid()
     total = sums[p, 0]
@@ -189,7 +193,7 @@ def _angular_pairs(
     normal[p] = type(vector)(0.0)
     coherence[p] = zero
     if contact_flags[0] != 0:
-        _failure(flags, p, 2)
+        contact_start_failed[0] = 1
         return
     if not wp.isfinite(total) or not wp.isfinite(size):
         _failure(flags, p, 1)
@@ -404,7 +408,10 @@ def _angular_response(
     across = wp.cross(n, t)
     a_e, a_g = angular_friction_magnitude(phi, rotation_magnitude[p], n, mu_t, mu_r, amplitude, falloff, eps)
     absolute_g = _abs_vector(g)
-    largest, first = zero, zero
+    # A fresh typed zero for each accumulator: Warp binds a tuple assignment of one value to a single variable, and
+    # the loop's in-place updates would then share it (and ``zero``).
+    largest = type(eps)(0.0)
+    first = type(eps)(0.0)
     for j in range(end - begin):
         column = jacobian[begin + j]
         absolute_column = _abs_vector(column)
@@ -446,12 +453,14 @@ def _angular_response(
                 candidates.forces[p, f] = value[axis]
                 f += 1
     candidates.force_counts[p] = f
+    # The weights are nonnegative by construction; a negative or nonfinite one is reported, not assembled.
     if (
         not wp.isfinite(energy)
         or not wp.isfinite(wp.length(g))
-        or not wp.isfinite(w0)
-        or not wp.isfinite(w1)
-        or not wp.isfinite(w2)
+        or not wp.isfinite(w0 + w1 + w2)
+        or not (w0 >= zero)
+        or not (w1 >= zero)
+        or not (w2 >= zero)
     ):
         _failure(flags, p, 1)
 
@@ -618,10 +627,13 @@ class _AngularFriction:
         self.rotation = wp.zeros(self.count, dtype=self.vector, device=device)
         self.jacobian = wp.zeros(len(flat), dtype=self.vector, device=device)
         # Step-start failures (begin_step) and kinematics failures (each kinematics call) are reported apart, as
-        # [largest code, smallest pair, code bits]: code 1 is a nonfinite pair value, code 2 in start_flags a failed
-        # contact step start (every pair zero).
+        # [largest code, smallest pair, code bits]: code 1 is a nonfinite pair value. A failed contact step start
+        # (every pair zero) is the shape contact's failure; it is recorded in contact_start_failed only.
         self.start_flags = wp.zeros(3, dtype=int, device=device)
+        self.contact_start_failed = wp.zeros(1, dtype=int, device=device)
         self.flags = wp.zeros(3, dtype=int, device=device)
+        # The response launch reads the kinematics result from this copy while its own threads add to ``flags``.
+        self._kinematics_flags = wp.zeros(3, dtype=int, device=device)
         self.cancelled = wp.zeros(1, dtype=int, device=device)
         self._terms = wp.zeros((4, len(keys)), dtype=dtype, device=device)
         self._sums = SegmentedReduction(len(keys), groups, 4, dtype=dtype, device=device)
@@ -691,8 +703,8 @@ class _AngularFriction:
         the iterate history over.
 
         Runs after the contact's own ``begin_step``; reads its frozen geometry and step-start poses only. A
-        failed contact step start zeroes every pair and sets ``start_flags``; exactly cancelling pairs are counted
-        in ``cancelled``.
+        failed contact step start zeroes every pair and sets ``contact_start_failed`` (the shape contact reports the
+        failure); exactly cancelling pairs are counted in ``cancelled``.
         """
         batch = self.contact._batch
         if not batch._started:
@@ -704,6 +716,7 @@ class _AngularFriction:
         batch, contact = self.contact._batch, self.contact
         wp.launch(_reset_flags, 1, [self.start_flags], device=self.device)
         self.cancelled.zero_()
+        self.contact_start_failed.zero_()
         if not self.count:
             return
         wp.launch(
@@ -731,7 +744,16 @@ class _AngularFriction:
         wp.launch(
             _angular_pairs,
             self.count,
-            [sums, batch.start_flags, self.load, self.normal, self.coherence, self.cancelled, self.start_flags],
+            [
+                sums,
+                batch.start_flags,
+                self.load,
+                self.normal,
+                self.coherence,
+                self.cancelled,
+                self.contact_start_failed,
+                self.start_flags,
+            ],
             device=self.device,
         )
 
@@ -820,6 +842,7 @@ class _AngularFriction:
     def _evaluate(self, jw, link_rotation_steps, rigid_rotation_steps):
         wp.launch(_reset_flags, 1, [self.flags], device=self.device)
         self._kinematics(jw, link_rotation_steps, rigid_rotation_steps)
+        wp.copy(self._kinematics_flags, self.flags)
         wp.launch(
             _angular_response,
             self.count,
@@ -840,7 +863,7 @@ class _AngularFriction:
                 self._falloff,
                 self.dtype(np.finfo(self.numpy_dtype).eps),
                 self.pool.candidates,
-                self.flags,
+                self._kinematics_flags,
                 self.flags,
             ],
             device=self.device,

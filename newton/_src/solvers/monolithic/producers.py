@@ -1239,7 +1239,7 @@ class _AngularFrictionProducer(_Producer):
         self.energies = ((friction, "energy", "absolute_energy"),)
         self.checks = (
             (friction, "start_flags", {}, "Invalid angular friction step start"),
-            (friction, "flags", {}, "Invalid angular friction rotation"),
+            (friction, "flags", {}, "Invalid angular friction rotation or law"),
         )
         self.assembly_checks = ((friction.pool.records, "flags", {}, "Invalid angular friction assembly"),)
 
@@ -1250,7 +1250,12 @@ class _AngularFrictionProducer(_Producer):
         friction, k = self.friction, solver._kinematics
         steps = solver._contact_steps(state)
         friction.evaluate(k.jw, steps[2], steps[4], dt, build_tangent=build_tangent)
-        if int(friction.pool.status.numpy()[2]):
+        # The pool holds every pair (capacity = pair count), so overflow and dropped records cannot occur today;
+        # they still fail the step rather than drop a pair's torque silently.
+        overflow, dropped, flags = (int(value) for value in friction.pool.status.numpy())
+        if overflow or dropped:
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete angular friction evaluation")
+        if flags:
             raise _StepFailure(solver.Status.NONFINITE, "Invalid angular friction records")
         wp.launch(_add_values, residual.size, [friction.pool.residual.result, residual], device=solver.model.device)
 

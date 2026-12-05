@@ -892,7 +892,8 @@ class TestAngularPairLoad(unittest.TestCase):
         np.testing.assert_allclose(written["load"][0], left + right, rtol=1e-12)
 
     def test_failed_contact_start_zeroes_every_pair(self):
-        """A failed contact step start leaves stale geometry: every pair is zero and the start is flagged."""
+        """A failed contact step start leaves stale geometry: every pair is zero and the inherited failure is
+        recorded apart from the angular term's own checks (the shape contact reports it)."""
         model, _ = resting_scene(stack=True)
         run = solver_for(model)
         angular = _AngularFriction(run._contact, run._friction)
@@ -902,13 +903,15 @@ class TestAngularPairLoad(unittest.TestCase):
         saved = flags.numpy().copy()
         flags.assign(np.array([2, 7, 1 << 2], dtype=np.int32))
         angular.begin_step()
-        self.assertEqual(int(angular.start_flags.numpy()[0]), 2)
+        self.assertEqual(int(angular.contact_start_failed.numpy()[0]), 1)
+        self.assertEqual(int(angular.start_flags.numpy()[0]), 0)
         np.testing.assert_array_equal(angular.load.numpy(), 0.0)
         np.testing.assert_array_equal(angular.normal.numpy(), 0.0)
         np.testing.assert_array_equal(angular.coherence.numpy(), 0.0)
         self.assertEqual(int(angular.cancelled.numpy()[0]), 0)
         flags.assign(saved)
         angular.begin_step()
+        self.assertEqual(int(angular.contact_start_failed.numpy()[0]), 0)
         self.assertEqual(int(angular.start_flags.numpy()[0]), 0)
         np.testing.assert_array_equal(angular.load.numpy(), written["load"])
 
