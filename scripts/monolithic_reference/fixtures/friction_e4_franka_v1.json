@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "status": "PROPOSED",
+  "scene": "E4",
+  "approval": "Proposed in P9f PR4 for the user's decision with U6 (whether E4 runs, after the pre-review); not frozen.",
+  "description": "The production Franka grasp (example_monolithic_franka_grasp, physical_gates_v2.json) in Model material mode: every shape takes shape_material, the tet cube the contact_friction tet entry. The Franka URDF carries no friction, so the Model holds the ModelBuilder defaults (mu 1.0, mu_torsional 0.005 m, mu_rolling 1e-4 m); this proposal states every value (U16): mu 0.5 on every shape and on the tet side, the production global coefficient, so the grasp's translational friction is the production one, and the ModelBuilder's angular coefficients, so torsional and rolling friction act on the link and static shape pairs.",
+  "contact_friction": {
+    "source": "model",
+    "combine": "max",
+    "tet": {
+      "mu": 0.5
+    }
+  },
+  "shape_material": {
+    "mu": 0.5,
+    "mu_torsional": 0.005,
+    "mu_rolling": 0.0001
+  }
+}

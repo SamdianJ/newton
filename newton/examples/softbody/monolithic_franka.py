@@ -4,6 +4,7 @@
 """Experimental fully dynamic Franka / P3 cube grasp support for the checkout example."""
 
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -207,6 +208,41 @@ def plan_poses(model):
         "low": poses[1].tolist(),
         "interpolation": "cubic smoothstep in joint space",
     }
+
+
+FRICTION_FIELDS = ("mu", "mu_torsional", "mu_rolling")
+
+
+def load_friction_recipe(path):
+    """Read a material-mode friction recipe (P9f E4): the solver's ``contact_friction`` option and the value every
+    Model shape takes for each of ``mu``, ``mu_torsional`` and ``mu_rolling`` (all three stated, U16)."""
+    recipe = json.loads(Path(path).read_text())
+    option, fields = recipe.get("contact_friction"), recipe.get("shape_material")
+    if not isinstance(option, dict) or option.get("source") != "model":
+        raise ValueError(f"{path}: contact_friction must be a dict with source 'model', got {option!r}")
+    if not isinstance(fields, dict) or set(fields) != set(FRICTION_FIELDS):
+        raise ValueError(f"{path}: shape_material must state exactly {list(FRICTION_FIELDS)}, got {fields!r}")
+    for name, value in fields.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
+            raise ValueError(f"{path}: shape_material {name} must be a finite nonnegative number, got {value!r}")
+    return recipe
+
+
+def material_friction(factory, recipe):
+    """Wrap a solver factory for a friction recipe: every Model shape takes the recipe's coefficients and the solver
+    the recipe's ``contact_friction`` option; the wrapped factory's other attributes stay reachable."""
+
+    def build(model, **options):
+        if "contact_friction" in options:
+            raise ValueError("The friction recipe sets contact_friction; the scene must not set it too")
+        for name in FRICTION_FIELDS:
+            getattr(model, "shape_material_mu" if name == "mu" else f"shape_material_{name}").fill_(
+                float(recipe["shape_material"][name])
+            )
+        return factory(model, **options, contact_friction=recipe["contact_friction"])
+
+    build.wrapped = factory
+    return build
 
 
 def _alignment_options(box_smoothing, alignment_policy=None, alignment_smoothing=None):

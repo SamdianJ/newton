@@ -17,7 +17,15 @@ import numpy as np
 import warp as wp
 
 import newton.examples
-from newton.examples.softbody.monolithic_franka import DT, REPO, TIMES, FrankaGrasp, sha
+from newton.examples.softbody.monolithic_franka import (
+    DT,
+    REPO,
+    TIMES,
+    FrankaGrasp,
+    load_friction_recipe,
+    material_friction,
+    sha,
+)
 from newton.examples.softbody.monolithic_recording import contact_fields as measure_contact_fields
 from newton.examples.softbody.monolithic_recording import (
     grasp_metrics,
@@ -43,6 +51,11 @@ class Example:
 
             solver_factory = FrozenRobotFactory("franka-cube", dataflow="default", precision=precision)
             self.contact_recorder = solver_factory.measure
+        friction_recipe = getattr(args, "friction_recipe", None)
+        self.friction_recipe = None if friction_recipe is None else load_friction_recipe(friction_recipe)
+        if self.friction_recipe is not None:
+            # Material mode (P9f E4): the Model's shape coefficients and contact_friction come from the recipe.
+            solver_factory = material_friction(solver_factory, self.friction_recipe)
         self.case = FrankaGrasp(
             args.asset_cache,
             device=args.device,
@@ -68,6 +81,15 @@ class Example:
             self.log = gzip.open(self.output / "steps.jsonl.gz", "wt")
             save(self.output / "configuration.json", self.case.metadata)
             save(self.output / "command.json", {"argv": sys.argv, "cwd": str(Path.cwd())})
+            if self.friction_recipe is not None:
+                save(
+                    self.output / "friction-recipe.json",
+                    {
+                        "path": str(friction_recipe),
+                        "sha256": sha(Path(friction_recipe)),
+                        "recipe": self.friction_recipe,
+                    },
+                )
             save(
                 self.output / "source-hashes.json",
                 {
@@ -94,6 +116,11 @@ class Example:
         )
         parser.add_argument("--output", type=Path, help="New directory for complete trajectory and diagnostics")
         parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64", help="Solver precision")
+        parser.add_argument(
+            "--friction-recipe",
+            type=Path,
+            help="Material-mode friction recipe (contact_friction option and Model shape coefficients, P9f E4)",
+        )
         parser.set_defaults(device="cuda:0", num_frames=525)
         return parser
 
