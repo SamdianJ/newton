@@ -163,7 +163,7 @@ def run_section(run_dir):
     criteria_path = run_dir / "criteria.json"
     metrics = json.loads(criteria_path.read_text()) if criteria_path.is_file() else None
     if verdict is not None and not stale and verdict.get("verdict") != "REFUSED":
-        bound_criteria = verdict.get("criteria_sha256")
+        bound_criteria = verdict.get("criteria_json_sha256")
         if metrics is not None and bound_criteria != _sha256(criteria_path):
             reason = "an older judge did not bind it" if bound_criteria is None else "it is not the judged one"
             lines += ["### Measurements", "", f"`criteria.json` is not shown: {reason}.", ""]

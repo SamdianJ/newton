@@ -92,14 +92,24 @@ class TestRenderFriction(unittest.TestCase):
                     e3 = _run(tmp / f"e3-{case}", "E3", case, "friction_e3_spin_roll_v2.json", arrays)
                     self.check(e3, ["motion.gif", "rate.png"])
 
-    def test_another_recipe_copy_is_refused(self):
+    def test_another_recipe_or_method_copy_is_refused(self):
+        cases = (
+            ({"recipe_sha256": "0" * 64}, "the recipe .* differs from the copy the run hashed"),
+            ({"method_sha256": "0" * 64}, "the method .* differs from the copy the run hashed"),
+            ({"recipe_sha256": None}, "the manifest has no recipe_sha256"),
+            ({"method_sha256": None}, "the manifest has no method_sha256"),
+        )
         with tempfile.TemporaryDirectory() as tmp:
-            arrays = {"t": np.zeros(1)}
-            directory = _run(
-                Path(tmp) / "e1", "E1", "lock", "friction_e1_hitch_v1.json", arrays, recipe_sha256="0" * 64
-            )
-            with self.assertRaisesRegex(ValueError, "the recipe .* differs from the copy the run hashed"):
-                render_friction.render(directory)
+            for index, (change, message) in enumerate(cases):
+                with self.subTest(message=message):
+                    directory = _run(
+                        Path(tmp) / f"e1-{index}", "E1", "lock", "friction_e1_hitch_v1.json", {"t": np.zeros(1)}
+                    )
+                    manifest = json.loads((directory / "manifest.json").read_text())
+                    manifest.update(change)
+                    (directory / "manifest.json").write_text(json.dumps({k: v for k, v in manifest.items() if v}))
+                    with self.assertRaisesRegex(ValueError, message):
+                        render_friction.render(directory)
 
     def test_an_unknown_scene_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,6 +5,7 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -211,12 +212,15 @@ def plan_poses(model):
 
 
 FRICTION_FIELDS = ("mu", "mu_torsional", "mu_rolling")
+E4_RECIPE = "scripts/monolithic_reference/fixtures/friction_e4_franka_v1.json"
 
 
 def load_friction_recipe(path):
     """Read a material-mode friction recipe (P9f E4): the solver's ``contact_friction`` option and the value every
-    Model shape takes for each of ``mu``, ``mu_torsional`` and ``mu_rolling`` (all three stated, U16)."""
-    recipe = json.loads(Path(path).read_text())
+    Model shape takes for each of ``mu``, ``mu_torsional`` and ``mu_rolling`` (all three stated, U16). Returns the
+    recipe and the sha256 of the bytes it parsed."""
+    data = Path(path).read_bytes()
+    recipe = json.loads(data)
     option, fields = recipe.get("contact_friction"), recipe.get("shape_material")
     if not isinstance(option, dict) or option.get("source") != "model":
         raise ValueError(f"{path}: contact_friction must be a dict with source 'model', got {option!r}")
@@ -225,12 +229,54 @@ def load_friction_recipe(path):
     for name, value in fields.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
             raise ValueError(f"{path}: shape_material {name} must be a finite nonnegative number, got {value!r}")
-    return recipe
+    return recipe, hashlib.sha256(data).hexdigest()
 
 
-def friction_recipe_identity(path, recipe):
-    """What a run records about its friction recipe: path, sha256 and status (an E4 acceptance run needs FROZEN)."""
-    return {"path": str(path), "sha256": sha(path), "status": recipe.get("status")}
+def checkout_identity(repo=REPO):
+    """The checkout a run comes from, read with git: HEAD, its uncommitted changes and the sha256 of the E4 recipe
+    committed at HEAD; a git failure gives ``error`` naming the command instead."""
+    identity = {}
+    for key, command in (
+        ("head", ("rev-parse", "HEAD")),
+        ("git_status", ("status", "--porcelain")),
+        ("e4_recipe", ("show", f"HEAD:{E4_RECIPE}")),
+    ):
+        result = subprocess.run(["git", "-C", str(repo), *command], capture_output=True, check=False)
+        if result.returncode != 0:
+            message = result.stderr.decode(errors="replace").strip()
+            return {"error": f"git {' '.join(command)} failed in {repo}: {message}"}
+        identity[key] = result.stdout
+    return {
+        "head": identity["head"].decode().strip(),
+        "git_status": identity["git_status"].decode(),
+        "e4_recipe_sha256": hashlib.sha256(identity["e4_recipe"]).hexdigest(),
+    }
+
+
+def friction_recipe_identity(path, recipe, sha256, checkout):
+    """What a run records about its friction recipe: path, the sha256 of the bytes it parsed, status and checkout.
+
+    Only a FROZEN recipe whose bytes are the E4 recipe committed at the checkout's HEAD, in a checkout without
+    uncommitted changes, makes an E4 acceptance run (``e4_acceptance``); ``not_e4_acceptance`` says why not.
+    """
+    reasons = []
+    if recipe.get("status") != "FROZEN":
+        reasons.append(f"the recipe status is {recipe.get('status')!r}, not FROZEN")
+    if "error" in checkout:
+        reasons.append(checkout["error"])
+    else:
+        if sha256 != checkout["e4_recipe_sha256"]:
+            reasons.append(f"the recipe bytes differ from {E4_RECIPE} at HEAD {checkout['head']}")
+        if checkout["git_status"]:
+            reasons.append("the checkout has uncommitted changes")
+    return {
+        "path": str(path),
+        "sha256": sha256,
+        "status": recipe.get("status"),
+        "checkout": checkout,
+        "e4_acceptance": not reasons,
+        "not_e4_acceptance": reasons,
+    }
 
 
 def material_friction(factory, recipe):

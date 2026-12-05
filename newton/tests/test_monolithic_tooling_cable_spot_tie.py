@@ -81,23 +81,43 @@ class TestSpotTieLauncher(unittest.TestCase):
             self.assertEqual((manifest["scene"], manifest["gate"], manifest["status"]), ("D7", None, "COMPLETE"))
             self.assertEqual(len(manifest["source_sha"]), 40)
             self.assertEqual(manifest["source_files_changed_during_run"], [])
+            self.assertEqual(manifest["identity_intact"], not manifest["git_status"])
+            self.assertIsNone(manifest["traceback"])
             self.assertTrue(json.loads((output / "report.json").read_text())["formation"]["valid"])
             with np.load(output / "frames.npz") as data:
                 np.testing.assert_allclose(data["t"], [0.0, 0.04])
                 self.assertEqual(data["positions"].shape, (2, *q.shape))
             self.assertGreater((output / "media" / "spot-tie.gif").stat().st_size, 0)
 
-    def test_a_failed_rollout_is_recorded_with_its_reason(self):
+    def test_a_failed_rollout_is_recorded_with_its_reason_and_frames(self):
+        q = np.zeros((WIRE_COUNT * WIRE_NODES + len(SpotTie().initial_points), 3))
+
+        def rollout(*, device, frames, frame_dt):
+            frames.append((0.0, q))
+            raise RuntimeError("rolled back at 3.1 s")
+
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "run"
             with (
-                mock.patch.object(cable_spot_tie, "run_spot_tie", side_effect=RuntimeError("rolled back at 3.1 s")),
+                mock.patch.object(cable_spot_tie, "run_spot_tie", side_effect=rollout),
                 mock.patch("builtins.print"),
             ):
                 code = cable_spot_tie.main(["--device", "cpu", "--output", str(output)])
             manifest = json.loads((output / "manifest.json").read_text())
+            with np.load(output / "frames.npz") as data:
+                np.testing.assert_array_equal(data["t"], [0.0])
+                self.assertEqual(data["positions"].shape, (1, *q.shape))
+            self.assertFalse((output / "report.json").exists())
         self.assertEqual((code, manifest["status"]), (1, "FAILED"))
         self.assertIn("rolled back at 3.1 s", manifest["error"])
+        self.assertIn("RuntimeError: rolled back at 3.1 s", manifest["traceback"])
+
+    def test_a_bad_frame_interval_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for value in ("0", "-0.04", "nan", "inf"):
+                with self.subTest(value=value), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                    cable_spot_tie.main(["--device", "cpu", "--frame-dt", value, "--output", str(Path(tmp) / value)])
+                self.assertFalse((Path(tmp) / value).exists())
 
 
 if __name__ == "__main__":

@@ -472,21 +472,32 @@ class TestContactFrictionCoverage(unittest.TestCase):
 
     def test_fixed_triangles_without_tets_take_the_tet_side(self):
         """Model triangles of fixed particles without a tet body still form legacy samples; with no tet body they take
-        the one "tet" side, as before per-body keys."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=H, cfg=builder.ShapeConfig(mu=0.2), label="ground")
-        ids = [
-            builder.add_particle(wp.vec3(x, y, 0.06), wp.vec3(0.0), mass=0.0) for x, y in ((0, 0), (0.1, 0), (0, 0.1))
-        ]
-        builder.add_triangle(*ids)
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.5, 0.2), wp.quat_identity()))
-        builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, label="box")
-        model = builder.finalize(device="cpu")
-        self.assertEqual(model.tet_count, 0)
-        run = solver_for(model, contact_friction={"source": "model", "combine": "min"})
+        the one "tet" side, as before per-body keys, and the tet keys are refused."""
+
+        def model():
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=H, cfg=builder.ShapeConfig(mu=0.2), label="ground")
+            ids = [
+                builder.add_particle(wp.vec3(x, y, 0.06), wp.vec3(0.0), mass=0.0)
+                for x, y in ((0, 0), (0.1, 0), (0, 0.1))
+            ]
+            builder.add_triangle(*ids)
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.5, 0.5, 0.2), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, label="box")
+            return builder.finalize(device="cpu")
+
+        self.assertEqual(model().tet_count, 0)
+        # The "tet" side takes the global coefficient 0.35; under max only that side gives 0.35 (ground 0.2, box 1.0).
+        run = solver_for(model(), friction_coefficient=0.35, contact_friction={"source": "model", "combine": "max"})
         legacy = slice(0, run._contact.legacy_count)
         self.assertGreater(run._contact.legacy_count, 0)
-        np.testing.assert_array_equal(sample_pairs(run)[2][legacy], float(np.float32(0.2)))
+        np.testing.assert_array_equal(sample_pairs(run)[2][legacy], 0.35)
+        for pair, message in (
+            (("tet", "ground"), r"overrides\[0\]: 'tet' given but the scene has no tet"),
+            ((("tet", 0), "ground"), r"overrides\[0\]: tet body 0 given but the scene has no tet"),
+        ):
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, message):
+                solver_for(model(), contact_friction={"overrides": [{"pair": pair, "mu": 0.3}]})
 
     def test_tet_body_keys_are_checked(self):
         model, _ = tet_scene(bodies=2)

@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The P9f E4 friction recipe of the Franka grasp example: recipe validation and the material-mode factory."""
+"""The P9f E4 friction recipe of the Franka grasp example: recipe validation, its binding to the committed recipe and
+the material-mode factory."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -11,7 +13,12 @@ from pathlib import Path
 import numpy as np
 
 import newton
-from newton.examples.softbody.monolithic_franka import friction_recipe_identity, load_friction_recipe, material_friction
+from newton.examples.softbody.monolithic_franka import (
+    checkout_identity,
+    friction_recipe_identity,
+    load_friction_recipe,
+    material_friction,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "scripts/monolithic_reference/fixtures/friction_e4_franka_v1.json"
@@ -27,16 +34,38 @@ def _model():
 
 class TestFrictionRecipe(unittest.TestCase):
     def test_the_e4_recipe_states_every_coefficient(self):
-        recipe = load_friction_recipe(RECIPE)
+        recipe, _ = load_friction_recipe(RECIPE)
         self.assertEqual(recipe["scene"], "E4")
         self.assertEqual(set(recipe["shape_material"]), {"mu", "mu_torsional", "mu_rolling"})
         self.assertEqual(recipe["contact_friction"]["source"], "model")
 
-    def test_a_run_records_the_recipe_identity(self):
-        identity = friction_recipe_identity(RECIPE, load_friction_recipe(RECIPE))
-        self.assertEqual(identity["status"], "FROZEN")
-        self.assertEqual(len(identity["sha256"]), 64)
-        self.assertEqual(identity["path"], str(RECIPE))
+    def test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_an_e4_run(self):
+        recipe, digest = load_friction_recipe(RECIPE)
+        self.assertEqual(digest, hashlib.sha256(RECIPE.read_bytes()).hexdigest())
+        clean = {"head": "0" * 40, "git_status": "", "e4_recipe_sha256": digest}
+        identity = friction_recipe_identity(RECIPE, recipe, digest, clean)
+        self.assertEqual(
+            {k: identity[k] for k in ("path", "sha256", "status", "e4_acceptance", "not_e4_acceptance")},
+            {"path": str(RECIPE), "sha256": digest, "status": "FROZEN", "e4_acceptance": True, "not_e4_acceptance": []},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            # A copy that keeps status FROZEN but changes a coefficient is not the committed recipe.
+            copy = Path(tmp) / "copy.json"
+            copy.write_text(json.dumps({**recipe, "shape_material": {**recipe["shape_material"], "mu": 0.8}}))
+            changed, changed_digest = load_friction_recipe(copy)
+            identity = friction_recipe_identity(copy, changed, changed_digest, clean)
+            self.assertFalse(identity["e4_acceptance"])
+            self.assertIn("the recipe bytes differ from", identity["not_e4_acceptance"][0])
+            for checkout, status, message in (
+                ({**clean, "git_status": " M newton/x.py\n"}, "FROZEN", "the checkout has uncommitted changes"),
+                (clean, "PROPOSED", "the recipe status is 'PROPOSED', not FROZEN"),
+                ({"error": "git show failed"}, "FROZEN", "git show failed"),
+            ):
+                with self.subTest(message=message):
+                    identity = friction_recipe_identity(RECIPE, {**recipe, "status": status}, digest, checkout)
+                    self.assertEqual((identity["e4_acceptance"], identity["not_e4_acceptance"]), (False, [message]))
+            # Outside a git checkout the identity names the failed git command instead of raising.
+            self.assertRegex(checkout_identity(tmp)["error"], r"^git rev-parse HEAD failed in ")
 
     def test_a_bad_recipe_names_its_field(self):
         good = json.loads(RECIPE.read_text())
@@ -56,7 +85,7 @@ class TestFrictionRecipe(unittest.TestCase):
                         load_friction_recipe(path)
 
     def test_the_factory_sets_the_model_and_the_option(self):
-        recipe = load_friction_recipe(RECIPE)
+        recipe, _ = load_friction_recipe(RECIPE)
         calls = []
 
         def factory(model, **options):

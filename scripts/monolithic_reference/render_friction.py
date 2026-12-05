@@ -36,8 +36,10 @@ def load(run_dir):
     root = Path(manifest["source_root"])
     copies = {}
     for kind in ("recipe", "method"):
-        path = root / manifest[kind]
-        if manifest.get(f"{kind}_sha256") != fc._sha256(path):
+        path, recorded = root / manifest[kind], manifest.get(f"{kind}_sha256")
+        if recorded is None:
+            raise ValueError(f"{run_dir}: the manifest has no {kind}_sha256")
+        if recorded != fc._sha256(path):
             raise ValueError(f"{run_dir}: the {kind} {manifest[kind]} differs from the copy the run hashed")
         copies[kind] = json.loads(path.read_text())
     return manifest, arrays, copies["recipe"], copies["method"]["scenes"][manifest["scene"]]

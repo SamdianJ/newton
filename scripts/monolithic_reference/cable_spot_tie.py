@@ -17,6 +17,7 @@ import os
 import platform
 import sys
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 
@@ -245,6 +246,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     argv = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(argv)
+    if not (np.isfinite(args.frame_dt) and args.frame_dt > 0.0):
+        parser.error(f"--frame-dt must be a finite positive number of seconds, got {args.frame_dt}")
     if Path(newton.__file__).resolve() != SOURCE / "newton/__init__.py":
         raise RuntimeError(f"Newton import {newton.__file__} does not belong to the tested worktree {SOURCE}")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -268,12 +271,12 @@ def main(argv=None):
         },
     }
     write_json(args.output / "manifest.json", manifest)
-    start, frames, error = time.perf_counter(), [], None
+    start, frames, error, trace = time.perf_counter(), [], None, None
     try:
         report = run_spot_tie(device=args.device, frames=frames, frame_dt=args.frame_dt)
         write_json(args.output / "report.json", report)
-    except Exception as failure:  # Keep a record with the reason and the frames reached.
-        error = f"{type(failure).__name__}: {failure}"
+    except Exception as failure:  # Keep a record with the reason, the traceback and the frames reached.
+        error, trace = f"{type(failure).__name__}: {failure}", traceback.format_exc()
     if frames:
         np.savez_compressed(
             args.output / "frames.npz",
@@ -289,10 +292,18 @@ def main(argv=None):
     manifest.update(
         status="FAILED" if error else "COMPLETE",
         error=error,
+        traceback=trace,
         source_sha_end=_git("rev-parse", "HEAD"),
         git_status_end=_git("status", "--porcelain"),
         source_files_changed_during_run=changed,
         total_seconds=time.perf_counter() - start,
+    )
+    # One flag for a reader: the run started and ended on the same clean commit, its files unchanged.
+    manifest["identity_intact"] = (
+        not manifest["git_status"]
+        and not manifest["git_status_end"]
+        and manifest["source_sha_end"] == manifest["source_sha"]
+        and not changed
     )
     write_json(args.output / "manifest.json", manifest)
     if args.render and frames:

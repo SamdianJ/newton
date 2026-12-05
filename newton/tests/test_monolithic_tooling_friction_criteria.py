@@ -874,7 +874,8 @@ class TestCommandLine(unittest.TestCase):
 
     def test_report_lists_measurements_and_media(self):
         run, run_dir = self.e2_run("measured")
-        self.run_main(run_dir, manifest=run.manifest)
+        _, verdict = self.run_main(run_dir, manifest=run.manifest)
+        self.assertEqual(verdict["criteria_json_sha256"], fc._sha256(run_dir / "criteria.json"))
         text = friction_report.report([run_dir])
         self.assertIn("### Measurements", text)
         self.assertIn("| rigid_stick | stick |", text)
@@ -887,6 +888,12 @@ class TestCommandLine(unittest.TestCase):
         text = friction_report.report([run_dir])
         self.assertIn("`criteria.json` is not shown: it is not the judged one", text)
         self.assertNotIn("| rigid_stick | stick |", text)
+        (run_dir / "criteria.json").unlink()
+        self.assertIn("No `criteria.json`.", friction_report.report([run_dir]))
+        (run_dir / "criteria.json").write_text("{}")
+        verdict.pop("criteria_json_sha256")
+        (run_dir / "verdict.json").write_text(json.dumps(verdict))
+        self.assertIn("`criteria.json` is not shown: an older judge did not bind it", friction_report.report([run_dir]))
         manifest = {
             "scene": "E3",
             "settle_steps": 25,

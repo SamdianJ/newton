@@ -22,6 +22,7 @@ from newton.examples.softbody.monolithic_franka import (
     REPO,
     TIMES,
     FrankaGrasp,
+    checkout_identity,
     friction_recipe_identity,
     load_friction_recipe,
     material_friction,
@@ -53,14 +54,18 @@ class Example:
             solver_factory = FrozenRobotFactory("franka-cube", dataflow="default", precision=precision)
             self.contact_recorder = solver_factory.measure
         friction_recipe = getattr(args, "friction_recipe", None)
-        self.friction_recipe = None if friction_recipe is None else load_friction_recipe(friction_recipe)
-        if self.friction_recipe is not None:
+        self.friction_recipe, self.friction_identity = None, None
+        if friction_recipe is not None:
             # Material mode (P9f E4): the Model's shape coefficients and contact_friction come from the recipe.
+            self.friction_recipe, digest = load_friction_recipe(friction_recipe)
+            self.friction_identity = friction_recipe_identity(
+                friction_recipe, self.friction_recipe, digest, checkout_identity()
+            )
             solver_factory = material_friction(solver_factory, self.friction_recipe)
-            if self.friction_recipe.get("status") != "FROZEN":
+            if not self.friction_identity["e4_acceptance"]:
                 print(
-                    f"warning: friction recipe {friction_recipe} is {self.friction_recipe.get('status')}, not FROZEN; "
-                    "this run is not an E4 acceptance run",
+                    f"warning: this run with friction recipe {friction_recipe} is not an E4 acceptance run: "
+                    + "; ".join(self.friction_identity["not_e4_acceptance"]),
                     file=sys.stderr,
                 )
         self.case = FrankaGrasp(
@@ -79,9 +84,9 @@ class Example:
         self.frames = []
         self.chunks = []
         self.closed = False
-        if self.friction_recipe is not None:
+        if self.friction_identity is not None:
             # configuration.json then tells a material-mode run from the production one.
-            self.case.metadata["friction_recipe"] = friction_recipe_identity(friction_recipe, self.friction_recipe)
+            self.case.metadata["friction_recipe"] = self.friction_identity
         self.weights = self.case.model.particle_mass.numpy().astype(float)
         self.initial_com = np.average(self.case.state.particle_q.numpy(), axis=0, weights=self.weights)
         self.object_weight, self.object_edge = object_weight_and_edge(
@@ -92,13 +97,7 @@ class Example:
             save(self.output / "configuration.json", self.case.metadata)
             save(self.output / "command.json", {"argv": sys.argv, "cwd": str(Path.cwd())})
             if self.friction_recipe is not None:
-                save(
-                    self.output / "friction-recipe.json",
-                    {
-                        **self.case.metadata["friction_recipe"],
-                        "recipe": self.friction_recipe,
-                    },
-                )
+                save(self.output / "friction-recipe.json", {**self.friction_identity, "recipe": self.friction_recipe})
             save(
                 self.output / "source-hashes.json",
                 {
@@ -264,6 +263,9 @@ class Example:
             "solve_seconds": sum(r["solve_seconds"] for r in self.rows),
             "acceptance_scope": "single-scene demonstration; no general precision certification",
         }
+        if self.friction_identity is not None:
+            # An E4 verdict on this summary counts only when friction_recipe.e4_acceptance is true.
+            self.summary["friction_recipe"] = self.friction_identity
         if self.output:
             self.flush()
             self.log.close()
