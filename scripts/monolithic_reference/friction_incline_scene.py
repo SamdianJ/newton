@@ -251,6 +251,11 @@ class FrictionInclineScene:
                 )
         return np.asarray(out)
 
+    def poses(self):
+        """Body poses (body_q) and particle positions (empty without particles) for rendering."""
+        particles = self.state.particle_q.numpy().copy() if self.model.particle_count else np.zeros((0, 3))
+        return self.state.body_q.numpy().copy(), particles
+
     def downhill_m(self):
         return (self.positions() - self.origin) @ self.downhill
 

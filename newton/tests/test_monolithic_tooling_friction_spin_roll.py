@@ -183,6 +183,9 @@ class _FakeScene:
     def sample(self):
         return self.spin, 0.0, 1e-6
 
+    def pose(self):
+        return np.array([0.0, 0.0, 0.07, 0.0, 0.0, 0.0, 1.0])
+
     def step(self, state_in, state_out, control, dt):
         self.steps.append(dt)
         outcome = self.script.pop(0) if self.script else "ok"

@@ -18,7 +18,7 @@ method retries none). Each published time records ``spin_rate`` (the angular vel
 plane). The recipe's settle (version 2) precedes the record: every settle step must converge with a finite state,
 and its status, iterations and clearance are kept as ``settle_*`` arrays (the judge counts their penetration; a
 failed settle keeps its rows so far). Diagnostics per published step: the angular friction pair's step-start load N
-and coherence κ (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation (absent when
+and coherence κ (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation, and the body's pose ``body_q`` for rendering (absent when
 the case builds no angular term, e.g. the negative controls); the summary names the pairs and their coefficients.
 ``friction_criteria`` judges the record offline.
 """
@@ -199,6 +199,10 @@ class SpinRollScene:
         self.settle = kept()
         self.settle_generation = generation
 
+    def pose(self):
+        """The body's pose [position 3, quaternion xyzw 4] for rendering."""
+        return self.state.joint_q.numpy().astype(np.float64)[:7].copy()
+
     def sample(self):
         """(spin rate along the normal [rad/s], downhill displacement [m], clearance above the plane [m])."""
         q = self.state.joint_q.numpy().astype(np.float64)
@@ -231,6 +235,7 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
     stop_time = end if max_time is None else min(end, max_time)
     spin, downhill, clearance = scene.sample()
     rows = {"t": [0.0], "spin_rate": [spin], "downhill_m": [downhill], "clearance_m": [clearance]}
+    rows["body_q"] = [scene.pose()]
     steps = {k: [] for k in ("h", "status", "newton_iterations", "linear_iterations", "line_search_iterations")}
     steps.update(regularization_retries=[], predictor_fallbacks=[])
     angular = getattr(solver, "_angular", None)
@@ -263,6 +268,7 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
                 raise _Stop(f"nonfinite state at {t:.6f} s")
             for key, value in (("t", t), ("spin_rate", spin), ("downhill_m", downhill), ("clearance_m", clearance)):
                 rows[key].append(value)
+            rows["body_q"].append(scene.pose())
             steps["h"].append(h)
             steps["status"].append(STATUS_CODE[label])
             for key in ("nonlinear_iterations", "linear_iterations", "line_search_iterations"):

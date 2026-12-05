@@ -48,6 +48,18 @@ class TestScene(unittest.TestCase):
                 self.assertGreater(row["samples"], 0)
                 np.testing.assert_allclose(row["resolved"], row["mu"], rtol=1e-7)
 
+    def test_drawing_names_every_box_and_the_incline(self):
+        recipe, method = _inputs()
+        scene = FrictionInclineScene(recipe, method, case="material", device="cpu", precision="fp64")
+        drawing = friction_incline.drawing(scene)
+        half = recipe["incline"]["half_extents_m"]
+        np.testing.assert_allclose(drawing["incline"]["half_extents"], half, rtol=1e-6)
+        # Two rigid groups (a box each), one R-R group (box and plate) and two trees (base and child): 8 boxes.
+        self.assertEqual(len(drawing["boxes"]), 8)
+        bodies, particles = scene.poses()
+        self.assertTrue(all(0 <= box["body"] < len(bodies) for box in drawing["boxes"]))
+        self.assertEqual(particles.shape, (scene.model.particle_count, 3))
+
     def test_clearance_sees_a_sunken_corner(self):
         """A box turned by a about the downhill axis dips one lower corner below the incline by h (sin a + cos a - 1)."""
         recipe, method = _inputs()
@@ -90,6 +102,9 @@ class _FakeScene:
     def clearance_m(self):
         return np.array([1e-6, 2e-6])
 
+    def poses(self):
+        return np.zeros((3, 7)), np.zeros((0, 3))
+
     def step(self, state_in, state_out, control, dt):
         outcome = self.script.pop(0) if self.script else "ok"
         rolled = outcome.startswith("rollback:")
@@ -121,6 +136,7 @@ class TestRollout(unittest.TestCase):
         with (
             mock.patch.object(friction_incline, "FrictionInclineScene", return_value=scene),
             mock.patch.object(friction_incline, "pair_coefficients", return_value=[]),
+            mock.patch.object(friction_incline, "drawing", return_value={}),
         ):
             return friction_incline.rollout(
                 recipe, method, "global", device="cpu", precision="fp32", use_cuda_graph=False, max_time=max_time
@@ -134,6 +150,7 @@ class TestRollout(unittest.TestCase):
         self.assertIn("global mode", summary["pair_coefficients_absent"])
         for name in ("downhill_m", "carrier_downhill_m", "clearance_m"):
             self.assertEqual(arrays[name].shape, (4, 2))
+        self.assertEqual((arrays["body_q"].shape, arrays["particle_q"].shape), ((4, 3, 7), (4, 0, 3)))
         np.testing.assert_allclose(arrays["downhill_m"][:, 0], [0.0, 0.001, 0.002, 0.003])
         self.assertTrue(np.isnan(arrays["carrier_downhill_m"][:, 0]).all())
 

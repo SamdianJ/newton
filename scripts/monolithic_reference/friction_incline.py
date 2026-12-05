@@ -13,7 +13,8 @@ The scene (``friction_incline_scene``) places the case's groups on their own lan
 group through its tet body's key ``("tet", i)``), in ``global`` mode every pair the recipe's ``global_mu``. A
 rollback ends the run (the method retries none). Each published time records, one column per group in the case's
 order, ``downhill_m`` (an R-R group's box relative to its plate), ``carrier_downhill_m`` (the R-R plate itself, NaN
-for the other groups) and ``clearance_m`` (the group's lowest point above the surface it rests on). The summary
+for the other groups) and ``clearance_m`` (the group's lowest point above the surface it rests on), and the poses
+``body_q`` and ``particle_q`` for rendering (``render_friction``; the summary's ``drawing`` names the box shapes). The summary
 lists every override pair with the number of contact samples it reaches and the coefficients they resolved to.
 ``friction_criteria`` judges the record offline.
 """
@@ -94,6 +95,22 @@ def pair_coefficients(scene):
     return rows
 
 
+def drawing(scene):
+    """What a renderer needs besides the poses: every box shape (body, half extents, its transform in the body) and
+    the static incline (transform, half extents)."""
+    model = scene.model
+    types, bodies = model.shape_type.numpy(), model.shape_body.numpy()
+    scales, transforms = model.shape_scale.numpy(), model.shape_transform.numpy()
+    boxes, incline = [], None
+    for shape in np.flatnonzero(types == int(newton.GeoType.BOX)):
+        entry = {"half_extents": scales[shape].tolist(), "transform": transforms[shape].tolist()}
+        if bodies[shape] < 0:
+            incline = entry
+        else:
+            boxes.append({"body": int(bodies[shape]), **entry})
+    return {"boxes": boxes, "incline": incline}
+
+
 def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time=None):
     """Advance the case to the recipe's end (or ``max_time``); return the per-step arrays and the run summary."""
     scene = FrictionInclineScene(
@@ -107,7 +124,9 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         return scene.downhill_m(), scene.carrier_downhill_m(), scene.clearance_m()
 
     downhill, carrier, clearance = sample()
+    body_q, particle_q = scene.poses()
     rows = {"t": [0.0], "downhill_m": [downhill], "carrier_downhill_m": [carrier], "clearance_m": [clearance]}
+    rows.update(body_q=[body_q], particle_q=[particle_q])
     steps = {k: [] for k in ("h", "status", "newton_iterations", "linear_iterations", "line_search_iterations")}
     steps.update(regularization_retries=[], predictor_fallbacks=[])
     labels, stopped, rollbacks, error = Counter(), [], [], None
@@ -134,11 +153,14 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
             # carrier is NaN by design for groups without a plate.
             if not (np.isfinite(downhill).all() and np.isfinite(clearance).all()):
                 raise _Stop(f"nonfinite state at {t:.6f} s")
+            body_q, particle_q = scene.poses()
             for key, value in (
                 ("t", t),
                 ("downhill_m", downhill),
                 ("carrier_downhill_m", carrier),
                 ("clearance_m", clearance),
+                ("body_q", body_q),
+                ("particle_q", particle_q),
             ):
                 rows[key].append(value)
             steps["h"].append(h)
@@ -162,6 +184,7 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         "memory": _memory(solver.model.device),
         "groups": [group["name"] for group in scene.groups],
         "pair_coefficients": pairs,
+        "drawing": drawing(scene),
     }
     if not pairs:
         summary["pair_coefficients_absent"] = "global mode: every pair takes the recipe's global_mu"
