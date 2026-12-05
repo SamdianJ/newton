@@ -34,7 +34,7 @@ class TestFrictionRecipe(unittest.TestCase):
 
     def test_a_run_records_the_recipe_identity(self):
         identity = friction_recipe_identity(RECIPE, load_friction_recipe(RECIPE))
-        self.assertEqual(identity["status"], "PROPOSED")
+        self.assertEqual(identity["status"], "FROZEN")
         self.assertEqual(len(identity["sha256"]), 64)
         self.assertEqual(identity["path"], str(RECIPE))
 
