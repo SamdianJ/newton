@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.monolithic_reference import tet_bitwise_trace
 from scripts.monolithic_reference import tt_acceptance as tt
@@ -829,10 +830,39 @@ class TestE3(unittest.TestCase):
         )
 
     def test_allowed_module_diff_is_refused(self):
-        """A scene-builder difference fails; there is no allowance in the stage verdict."""
+        """A scene-builder difference that no allowance pins fails."""
         judged = _report(HEAD)
         judged["identity"]["scene_modules"]["quick_scenes"]["sha256"] = "w" * 64
         self.assertFails("scene-builder modules differ", judged=judged)
+
+    def test_pinned_module_difference_needs_both_bytes(self):
+        """A pinned difference passes only with the pinned bytes on both sides; any other module still fails."""
+        rel = "scripts/monolithic_reference/quick_scenes.py"
+        fixed = b"quick scenes, control without the window"
+
+        def show(head, path):
+            return fixed if path == rel and head == HEAD else _show(head, path)
+
+        judged = _report(HEAD)
+        judged["identity"]["scene_modules"]["quick_scenes"]["sha256"] = _digest(fixed)
+        pinned = {"quick_scenes": (_digest(COMMITTED[rel]), _digest(fixed))}
+        with patch.dict(tt.E3_MODULE_ALLOWANCES, pinned, clear=True):
+            fail, details = self.judge(judged=judged, show=show)
+            self.assertEqual(fail, [])
+            self.assertEqual(details["allowed_module_differences"], {"quick_scenes": list(pinned["quick_scenes"])})
+            other = copy.deepcopy(judged)
+            other["identity"]["scene_modules"]["state_snapshots"] = {"path": f"/c/{HEAD[:8]}/s.py", "sha256": "s" * 64}
+            self.assertTrue(
+                any(
+                    "scene-builder modules differ: ['state_snapshots']" in f
+                    for f in self.judge(judged=other, show=show)[0]
+                )
+            )
+        for pair in ((_digest(COMMITTED[rel]), "w" * 64), ("w" * 64, _digest(fixed))):
+            with patch.dict(tt.E3_MODULE_ALLOWANCES, {"quick_scenes": pair}, clear=True):
+                self.assertFails("scene-builder modules differ: ['quick_scenes']", judged=judged, show=show)
+        fail, details = self.judge()
+        self.assertEqual((fail, details["allowed_module_differences"]), ([], {}))
 
     def test_modified_case_manifest_is_refused(self):
         """Both sides read the same quick manifest, but not the one committed at their HEAD: refused."""

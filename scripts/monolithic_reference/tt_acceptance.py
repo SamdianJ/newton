@@ -51,8 +51,8 @@ it DIAGNOSTIC.
 
 E3 compares the traces itself with ``tet_bitwise_trace``: the reference trace of trunk
 ``REFERENCE_SHA`` and the trace of the judged commit, both written by the current trace
-tool, with equal assets and inputs, no scene-builder module difference (no allowance),
-clean ``newton/`` trees and no identity drift; every traced input and scene-builder module
+tool, with equal assets and inputs, no scene-builder module difference other than one pinned
+in ``E3_MODULE_ALLOWANCES`` (both sides' bytes pinned), clean ``newton/`` trees and no identity drift; every traced input and scene-builder module
 must equal its bytes committed at the traced side's HEAD. Every quick window must be
 IDENTICAL in FP64 and FP32 for its full length in ``quick_cases_v1.json``; the CPU
 diagnostic configurations ``CPU_CONFIGURATIONS`` must be IDENTICAL, and a difference in any
@@ -632,6 +632,33 @@ def committed_mismatches(report, show=committed):
     return sorted(bad)
 
 
+# Scene-builder module differences E3 accepts, each pinned to the sha256 of the reference's and the judged
+# module's bytes. User decision 2026-12-05 (TT-1): quick_scenes.py's window control programs no longer close over
+# the window, which held the window and its solver in a reference cycle until the next cyclic collection; no other
+# line changed. Any other module difference, or this module with other bytes on either side, still fails.
+E3_MODULE_ALLOWANCES = {
+    "quick_scenes": (
+        "269f1015b8158b6bb619b3d66c91b2b191d3d22dd4ba4b7050897665596c3ae3",
+        "87ca658aba044b04e389de63cb5a8b3392f714b4bc68b36fd43e4947956b896f",
+    ),
+}
+
+
+def module_differences(tool, reference, judged):
+    """(refused, allowed): differing scene-builder modules, split by whether ``E3_MODULE_ALLOWANCES`` pins exactly
+    the reference and judged bytes; ``allowed`` maps each to its [reference, judged] sha256."""
+    refused, allowed = [], {}
+    for name in tool.modules_differ(reference, judged):
+        pair = tuple(
+            (report["identity"]["scene_modules"].get(name) or {}).get("sha256") for report in (reference, judged)
+        )
+        if E3_MODULE_ALLOWANCES.get(name) == pair:
+            allowed[name] = list(pair)
+        else:
+            refused.append(name)
+    return refused, allowed
+
+
 def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show=committed):
     """E3 from three ``tet_bitwise_trace`` reports: (fail, diagnostic, details)."""
     tool = trace_tool or _trace_tool()
@@ -655,8 +682,9 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show
         fail.append("retained asset manifests differ")
     if tool.inputs_differ(reference, judged):
         fail.append(f"trace inputs differ: {tool.inputs_differ(reference, judged)}")
-    if tool.modules_differ(reference, judged):
-        fail.append(f"scene-builder modules differ: {tool.modules_differ(reference, judged)}")
+    refused, allowed = module_differences(tool, reference, judged)
+    if refused:
+        fail.append(f"scene-builder modules differ: {refused}")
     scenes = tool.compare(reference, judged)
     if manifest is None:
         fail.append(f"{QUICK_MANIFEST} absent at the judged commit")
@@ -709,6 +737,7 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show
         "cpu_configurations": cpu,
         "quick_windows": {key: scenes.get(key, {}).get("verdict") for key in expected},
         "trace_tool_sha256": current,
+        "allowed_module_differences": allowed,
     }
     return fail, [], details
 
