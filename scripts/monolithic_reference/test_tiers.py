@@ -3,16 +3,20 @@
 
 """Test tiers of the Monolithic component tests: which tests a unit run selects (stage TT, PRD section 3).
 
-    python -m scripts.monolithic_reference.test_tiers select --kind cpu-unit|cuda-affected [--base B] [--head H]
+    python -m scripts.monolithic_reference.test_tiers select --kind cpu-unit|cpu-affected|cuda-affected [--base B] [--head H]
     python -m scripts.monolithic_reference.test_tiers affected --base B [--head H]
 
 Every test in ``newton/tests/test_monolithic_*.py`` is a unit test unless the slow list
 (``newton/tests/monolithic_slow_tests.json``) names it; slow tests run only in the suite and the daily run.
-``selection(kind, *, base, head)`` returns ``{"tests": [...], "expected_skips": [...]}``:
+``selection(kind, *, base, head)`` returns ``{"tests": [...], "expected_skips": [...], "slow": [...]}``:
 
 - ``cpu-unit``: every test collected with CUDA hidden, minus the slow list (``base`` is ignored);
+- ``cpu-affected``: the tests of the test files that ``base..head`` affects, collected with CUDA hidden, minus the
+  slow list (``ci.py dev``);
 - ``cuda-affected``: the CUDA tests (full name containing ``cuda`` or ``CUDA``, as ``-k cuda -k CUDA`` selects
   them) of the test files that ``base..head`` affects, collected with CUDA visible, minus the slow list.
+
+``slow`` lists the slow-list tests the kind would otherwise select (reported as not run, never as skipped).
 
 Test ids are ``Class.test_name``, as the newton.tests junit writes them; a duplicated id raises. A test file is
 affected when it changed, or when it imports a changed Python module directly or through other modules at any depth
@@ -40,7 +44,7 @@ TEST_DIR = "newton/tests"
 TEST_PATTERN = "test_monolithic_*.py"
 SLOW_LIST = "newton/tests/monolithic_slow_tests.json"
 EXPECTED_SKIPS = "newton/tests/monolithic_expected_skips.json"
-KINDS = ("cpu-unit", "cuda-affected")
+KINDS = ("cpu-unit", "cpu-affected", "cuda-affected")
 # Modules a runtime import makes available under another name (newton/solvers.py loads the package lazily).
 ALIASES = {"newton.solvers.experimental.monolithic": "newton._src.solvers.monolithic"}
 SOURCE_ROOTS = ("newton", "scripts")
@@ -233,16 +237,21 @@ def selection(kind, *, base, head):
     _check_head(head)
     slow = set(slow_tests())
     if kind == "cpu-unit":
-        rows = [r for r in collect(cuda=False) if r["id"] not in slow]
+        rows = collect(cuda=False)
     else:
         if base is None:
-            raise ValueError("cuda-affected needs a base commit")
+            raise ValueError(f"{kind} needs a base commit")
         files = {_module_name(p) for p in affected_test_files(changed_files(base, head), untracked=head is None)}
-        rows = [r for r in collect(cuda=True) if r["module"] in files and _cuda_name(r) and r["id"] not in slow]
-    allowed = runtime_skips(kind)
+        if kind == "cpu-affected":
+            rows = [r for r in collect(cuda=False) if r["module"] in files]
+        else:
+            rows = [r for r in collect(cuda=True) if r["module"] in files and _cuda_name(r)]
+    allowed = runtime_skips("cpu-unit" if kind == "cpu-affected" else kind)
+    selected = [r for r in rows if r["id"] not in slow]
     return {
-        "tests": [r["id"] for r in rows],
-        "expected_skips": sorted(r["id"] for r in rows if r["decorator_skip"] or r["id"] in allowed),
+        "tests": [r["id"] for r in selected],
+        "expected_skips": sorted(r["id"] for r in selected if r["decorator_skip"] or r["id"] in allowed),
+        "slow": sorted(r["id"] for r in rows if r["id"] in slow),
     }
 
 

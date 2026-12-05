@@ -202,6 +202,7 @@ class TestTestTiers(unittest.TestCase):
         )
         head = self.repo.commit("README", "lists\n")
         selected = test_tiers.selection("cpu-unit", base=None, head=head)
+        self.assertEqual(selected["slow"], ["TestJoint.test_joint"])
         self.assertNotIn("TestJoint.test_joint", selected["tests"])
         self.assertIn("TestJoint.test_fixture_cuda", selected["tests"])
         self.assertEqual(selected["expected_skips"], ["TestPipeline.test_cuda_path", "TestPipelineCUDA.test_graph"])
@@ -216,6 +217,16 @@ class TestTestTiers(unittest.TestCase):
         self.assertEqual(selected["expected_skips"], ["TestPipelineCUDA.test_graph"])
         with self.assertRaisesRegex(ValueError, "needs a base"):
             test_tiers.selection("cuda-affected", base=None, head=head)
+        cpu = test_tiers.selection("cpu-affected", base=self.repo.base, head=head)
+        self.assertEqual(
+            cpu["tests"],
+            [
+                "TestPipeline.test_cpu_path",
+                "TestPipeline.test_cuda_path",
+                "TestPipelineCUDA.test_graph",
+                "TestPublic.test_solver_cuda",
+            ],
+        )
 
     def test_refusals_name_the_problem(self):
         head = self.repo.head()
