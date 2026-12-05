@@ -352,6 +352,16 @@ def _creep_speed(v_s, ratio):
     return v_s * (1.0 - np.sqrt(1.0 - ratio)) if ratio < 1.0 else None
 
 
+def e2_group_rate(group, recipe, method):
+    """A group's analytic motion on the E2 incline: ("slide", acceleration [m/s^2]) when its mu is below tan theta,
+    otherwise ("stick", the regularized creep speed [m/s])."""
+    theta = np.radians(recipe["incline"]["angle_deg"])
+    mu = group["mu"]
+    if mu > np.tan(theta):
+        return "stick", _creep_speed(method["friction_velocity_scale"], np.tan(theta) / mu)
+    return "slide", recipe["gravity_m_per_s2"] * (np.sin(theta) - mu * np.cos(theta))
+
+
 def evaluate_e2(arrays, recipe, method, case):
     """Per group of the case (its column order): creep of sticking groups, fitted acceleration of sliding ones.
 
@@ -370,18 +380,17 @@ def evaluate_e2(arrays, recipe, method, case):
     for column, name in enumerate(recipe["cases"][case]["groups"]):
         group = by_name[name]
         mu, x = group["mu"], downhill[:, column].astype(np.float64)
-        expect = "stick" if mu > np.tan(theta) else "slide"
+        expect, rate = e2_group_rate(group, recipe, method)
         if group["expect"] != expect:
             raise RecipeError(
                 f"E2 group {group['name']}: mu {mu} at {recipe['incline']['angle_deg']} deg must {expect}"
             )
         out = {"expect": expect, "penetration_m": _penetration(clearance[:, column])}
         if expect == "stick":
-            creep_speed = _creep_speed(v_s, np.tan(theta) / mu)
             out["creep_m"] = float(np.max(np.abs(x[window] - x[window][0])))
-            out["creep_analytic_m"] = float(creep_speed * (t[window][-1] - t[window][0]))
+            out["creep_analytic_m"] = float(rate * (t[window][-1] - t[window][0]))
         else:
-            analytic = g * (np.sin(theta) - mu * np.cos(theta))
+            analytic = rate
             fitted = _quadratic_acceleration(t[window], x[window])
             out.update(acceleration=fitted, acceleration_analytic=float(analytic))
             out["acceleration_relative_error"] = abs(fitted - analytic) / abs(analytic)
@@ -404,23 +413,44 @@ def _linear_rate(t, x):
     return float(-np.polyfit(t, x, 1)[0])
 
 
-def evaluate_e3(arrays, recipe, method, case):
-    """Spin, roll and incline cases of E3 against their analytic rates; omega_s from the method."""
+def e3_rates(recipe, method, case):
+    """An E3 case's analytic values: spin cases ``torque`` [N m] and ``inertia`` [kg m^2] (their ratio the
+    deceleration); roll and incline cases ``acceleration`` [m/s^2] when the body rolls (``None`` for a held incline)
+    and, on a held incline, the regularized ``creep_speed`` [m/s] (``None`` without omega_s)."""
     spec = recipe["cases"][case]
-    body, kind = recipe["bodies"][spec["body"]], spec["kind"]
-    t, clearance = arrays["t"], arrays["clearance_m"]
+    body = recipe["bodies"][spec["body"]]
     g, omega_s = recipe["gravity_m_per_s2"], method.get("angular_friction_velocity_scale")
     mass, radius = body["mass_kg"], body["radius_m"]
     theta = np.radians(spec.get("incline_deg", 0.0))
     normal = mass * g * np.cos(theta)
+    if spec["kind"] == "spin":
+        torque = normal * (spec["mu_torsional_m"] + body.get("face_lever_factor", 0.0) * spec["mu"] * radius)
+        return {"torque": torque, "inertia": body["spin_inertia_kg_m2"]}
+    rolling = body["roll_inertia_kg_m2"] + mass * radius * radius
+    resist = spec["mu_rolling_m"] * normal * radius
+    drive = mass * g * np.sin(theta) * radius * radius
+    if spec["kind"] == "roll":
+        return {"acceleration": -resist / rolling, "creep_speed": None}
+    if drive > resist:
+        return {"acceleration": (drive - resist) / rolling, "creep_speed": None}
+    creep = None if omega_s is None else omega_s * (1.0 - np.sqrt(1.0 - drive / resist)) * radius
+    return {"acceleration": None, "creep_speed": creep}
+
+
+def evaluate_e3(arrays, recipe, method, case):
+    """Spin, roll and incline cases of E3 against their analytic rates; omega_s from the method."""
+    spec = recipe["cases"][case]
+    kind = spec["kind"]
+    t, clearance = arrays["t"], arrays["clearance_m"]
+    omega_s = method.get("angular_friction_velocity_scale")
+    rates = e3_rates(recipe, method, case)
     start, end = spec["fit_window_s"]
     window = (t >= start - TIME_TOL) & (t <= end + TIME_TOL)
     # The settle before the record (recipe settle_s) counts toward the penetration.
     out = {"kind": kind, "penetration_m": _penetration(clearance, arrays.get("settle_clearance_m", np.zeros(0)))}
     if kind == "spin":
         omega = arrays["spin_rate"].astype(np.float64)
-        inertia = body["spin_inertia_kg_m2"]
-        torque = normal * (spec["mu_torsional_m"] + body.get("face_lever_factor", 0.0) * spec["mu"] * radius)
+        inertia, torque = rates["inertia"], rates["torque"]
         out["relative_change"] = abs(omega[-1] - omega[0]) / abs(omega[0])
         if torque > 0:
             out["deceleration_analytic"] = torque / inertia
@@ -438,13 +468,10 @@ def evaluate_e3(arrays, recipe, method, case):
                     out["stop_time_relative_error"] = abs(float(t[stopped[0]]) - analytic) / analytic
         return out
     x = arrays["downhill_m"].astype(np.float64)
-    rolling = body["roll_inertia_kg_m2"] + mass * radius * radius
-    resist = spec["mu_rolling_m"] * normal * radius
-    drive = mass * g * np.sin(theta) * radius * radius
     speed = np.gradient(x, t)
     out["relative_change"] = abs(speed[-1] - speed[0]) / abs(speed[0]) if abs(speed[0]) > 0 else None
-    if kind == "roll" or (kind == "incline" and drive > resist):
-        analytic = (drive - resist) / rolling if kind == "incline" else -resist / rolling
+    if rates["acceleration"] is not None:
+        analytic = rates["acceleration"]
         out["acceleration_analytic"] = float(analytic)
         if analytic != 0:
             out["acceleration"] = _quadratic_acceleration(t[window], x[window])
@@ -453,9 +480,8 @@ def evaluate_e3(arrays, recipe, method, case):
         if omega_s is None:
             out["omega_s"] = None
         else:
-            creep_omega = omega_s * (1.0 - np.sqrt(1.0 - drive / resist))
             out["creep_m"] = float(np.max(np.abs(x[window] - x[window][0])))
-            out["creep_analytic_m"] = float(creep_omega * radius * (t[window][-1] - t[window][0]))
+            out["creep_analytic_m"] = float(rates["creep_speed"] * (t[window][-1] - t[window][0]))
     return out
 
 
