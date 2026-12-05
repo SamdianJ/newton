@@ -87,5 +87,5 @@ nav a{margin-right:1em}a{color:#116053}section{scroll-margin-top:1rem}
 <section id="evidence"><h2>证据与复验</h2>
 <p>原始登记是工作区 <code>dev/monolithic/open_items.md</code> 的 2026-12-03 版本，SHA-256 前缀 <code>236a38da7bdac892</code>。P9e 阶段记录核对到 <code>0b0a5a16</code>；cable 摩擦核对 P9f 的 PR-01 和当前工作树 <code>2e4ef3d8</code>。P9e、P9f 的专属实验使用原阶段记录。HTML 中逐项列出的后续实验不代表这些条目已经关闭。</p>
 <p>工作区 <code>dev/monolithic/test/results/contact-open-items/</code> 保存 <code>mixed-source.log</code>（原矩阵和逐项分解）、<code>mixed-final/</code>（双精度 300 步）、<code>edge-comparison.log</code>（同姿态单步反力）、<code>pile.log</code>（guard、frozen、网格对照）。quick 使用项目的 CUDA FP64、FP32 固定窗口及其内置小场景，运行结果随 PR 提供。</p>
-<p>可从代码仓库运行的短回归包括 <code>test_tilted_box_face_grid</code>、<code>test_signed_contact_diagonal</code>、<code>test_scaling_guards</code>、<code>test_schema_stable</code> 和 <code>test_binding_roles</code>。完整手的历史记录见 P8-spike PR-11 至 PR-13，布料见 P9b 的 W5 与 RELEASE 审计，tet 见 P9e PR-03r、PR-04。</p>
+<p>可从代码仓库运行的短回归包括 <code>test_tilted_box_face_grid</code>、<code>test_nonpositive_scaling_diagonal</code>（P11 合入后检验非正对角元仍报错）、<code>test_scaling_guards</code>、<code>test_schema_stable</code> 和 <code>test_binding_roles</code>。完整手的历史记录见 P8-spike PR-11 至 PR-13，布料见 P9b 的 W5 与 RELEASE 审计，tet 见 P9e PR-03r、PR-04。</p>
 </section></body></html>

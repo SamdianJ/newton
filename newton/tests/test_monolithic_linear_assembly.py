@@ -18,6 +18,7 @@ from newton._src.solvers.monolithic.bsr import (
     _append_monolithic_contact_factor_triplets,
     _append_monolithic_scalar_triplet,
     _build_monolithic_symmetric_scaling,
+    _extract_scalar_diagonal,
     _reserve_monolithic_contact_factor,
 )
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
@@ -781,6 +782,46 @@ def test_invalid_scaling_rows_both_precisions(test, device):
                 test.assertEqual(int(status.numpy()[0]), 0 if label == "valid" else 10)
 
 
+def test_missing_diagonal_extraction_both_precisions(test, device):
+    """A row without a stored diagonal entry extracts as NaN and fails the scaling, in FP32 and FP64.
+
+    Row 0 stores its diagonal; row 1 stores only an off-diagonal entry. An explicit zero would read as 0.
+    """
+    for dtype in (wp.float32, wp.float64):
+        with test.subTest(dtype=dtype.__name__):
+            diagonal = wp.zeros(2, dtype=dtype, device=device)
+            wp.launch(
+                _extract_scalar_diagonal,
+                2,
+                [
+                    wp.array([0, 2, 3], dtype=int, device=device),
+                    wp.array([0, 1, 0], dtype=int, device=device),
+                    wp.array([4.0, 0.5, 0.5], dtype=dtype, device=device),
+                    diagonal,
+                ],
+                device=device,
+            )
+            values = diagonal.numpy()
+            test.assertEqual(float(values[0]), 4.0)
+            test.assertTrue(np.isnan(values[1]), values)
+            status = wp.zeros(1, dtype=int, device=device)
+            wp.launch(
+                _build_monolithic_symmetric_scaling,
+                2,
+                [
+                    diagonal,
+                    wp.full(2, 8.0, dtype=dtype, device=device),
+                    dtype(1e-6),
+                    wp.zeros(2, dtype=dtype, device=device),
+                    wp.zeros(2, dtype=dtype, device=device),
+                    wp.zeros(1, dtype=int, device=device),
+                    status,
+                ],
+                device=device,
+            )
+            test.assertEqual(int(status.numpy()[0]), 10)
+
+
 def test_nonpositive_scaling_diagonal(test, device):
     """A finite nonpositive assembled diagonal remains an assembly error, also when the inertia is positive.
 
@@ -1147,6 +1188,7 @@ for device in get_test_devices():
         test_nonpositive_scaling_diagonal,
         test_missing_scaling_diagonal,
         test_invalid_scaling_rows_both_precisions,
+        test_missing_diagonal_extraction_both_precisions,
         test_lambda_and_warm_start,
         test_pcg_curvature_guards,
         test_pcg_true_block_gate_and_replacement,
