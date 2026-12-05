@@ -247,8 +247,9 @@ class ContactFriction:
             raise ValueError(f"Contact sample {n} has a negative face {int(faces[n])}")
         if np.any(sources == -3) and cable_edges is None:
             raise ValueError("Cable contact samples need their cable edge table")
-        # One side id per sample: shapes keep their index, then tet bodies, cloth inputs and cable inputs follow.
-        n_shapes, n_tet, n_cloth = self._shape_count, self._tet_count, len(self._cloth)
+        # One side id per sample: shapes keep their index, then tet bodies (one shared "tet" side without a tet body:
+        # fixed Model triangles), cloth inputs and cable inputs follow.
+        n_shapes, n_tet, n_cloth = self._shape_count, max(self._tet_count, 1), len(self._cloth)
         side = np.full(len(sources), -1, dtype=np.int64)
         side[sources >= 0] = sources[sources >= 0]
         tet = sources == -1
@@ -284,7 +285,7 @@ class ContactFriction:
             if index < n_shapes:
                 return ("shape", int(index))
             if index < n_shapes + n_tet:
-                return ("tet", int(index - n_shapes))
+                return ("tet", int(index - n_shapes)) if self._tet_count else ("tet",)
             if index < n_shapes + n_tet + n_cloth:
                 return ("cloth", int(index - n_shapes - n_tet))
             return ("cable", int(index - n_shapes - n_tet - n_cloth))
@@ -294,8 +295,11 @@ class ContactFriction:
         return values[inverse.reshape(-1)]
 
     def _tet_body(self, faces, samples):
-        """Tet body of each tet sample's Model triangle; a face of no tet body fails with its sample."""
+        """Tet body of each tet sample's Model triangle; a face of no tet body fails with its sample. Without any tet
+        body (fixed Model triangles) every such sample takes body 0, the shared "tet" side."""
         faces = np.asarray(faces, dtype=np.int64)
+        if not self._tet_count:
+            return np.zeros(len(faces), dtype=np.int64)
         outside = (faces < 0) | (faces >= len(self._face_tet))
         bodies = np.full(len(faces), -1, dtype=np.int64)
         bodies[~outside] = self._face_tet[faces[~outside]]
@@ -310,9 +314,10 @@ class ContactFriction:
         shapes = np.asarray(shapes, dtype=np.int64)
         triangles = np.asarray(triangles, dtype=np.int64)
         bodies = self._tet_body(triangles, np.arange(len(triangles)) * 3 * len(shapes))
-        table = np.array(
-            [[self.pair(("tet", k), ("shape", int(s)))[0] for s in shapes] for k in range(self._tet_count)]
-        ).reshape(self._tet_count, len(shapes))
+        sides = [("tet", k) for k in range(self._tet_count)] or [("tet",)]
+        table = np.array([[self.pair(side, ("shape", int(s)))[0] for s in shapes] for side in sides]).reshape(
+            len(sides), len(shapes)
+        )
         return np.repeat(table[bodies], 3, axis=0).reshape(-1)
 
     def cloth_table(self, *, inter=True):

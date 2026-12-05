@@ -60,6 +60,28 @@ class TestScene(unittest.TestCase):
         self.assertTrue(all(0 <= box["body"] < len(bodies) for box in drawing["boxes"]))
         self.assertEqual(particles.shape, (scene.model.particle_count, 3))
 
+    def test_clearance_sees_each_support(self):
+        """A box sunk into its plate, a plate sunk into the incline and a tet particle sunk into the incline each read
+        as that depth in its group's column."""
+        recipe, method = _inputs()
+        recipe = copy.deepcopy(recipe)
+        recipe["cases"]["material"]["groups"] = ["stack_stick", "tet_slide"]
+        scene = FrictionInclineScene(recipe, method, case="material", device="cpu", precision="fp64")
+        (_kind, box, _h, plate, _ph), particles = scene.supports[0], scene.supports[1][1]
+        depth = 2e-4
+        for moved, column in ((box, 0), (plate, 0)):
+            with self.subTest(body="box" if moved == box else "plate"):
+                q = scene.state.body_q.numpy()
+                start = q.copy()
+                q[moved, :3] -= depth * scene.normal
+                scene.state.body_q.assign(q)
+                self.assertAlmostEqual(float(scene.clearance_m()[column]), -depth, delta=1e-7)  # body_q is FP32
+                scene.state.body_q.assign(start)
+        x = scene.state.particle_q.numpy()
+        x[particles[0]] -= depth * scene.normal
+        scene.state.particle_q.assign(x)
+        self.assertAlmostEqual(float(scene.clearance_m()[1]), -depth, delta=1e-7)
+
     def test_clearance_sees_a_sunken_corner(self):
         """A box turned by a about the downhill axis dips one lower corner below the incline by h (sin a + cos a - 1)."""
         recipe, method = _inputs()

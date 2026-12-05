@@ -22,6 +22,7 @@ from newton.examples.softbody.monolithic_franka import (
     REPO,
     TIMES,
     FrankaGrasp,
+    friction_recipe_identity,
     load_friction_recipe,
     material_friction,
     sha,
@@ -56,6 +57,12 @@ class Example:
         if self.friction_recipe is not None:
             # Material mode (P9f E4): the Model's shape coefficients and contact_friction come from the recipe.
             solver_factory = material_friction(solver_factory, self.friction_recipe)
+            if self.friction_recipe.get("status") != "FROZEN":
+                print(
+                    f"warning: friction recipe {friction_recipe} is {self.friction_recipe.get('status')}, not FROZEN; "
+                    "this run is not an E4 acceptance run",
+                    file=sys.stderr,
+                )
         self.case = FrankaGrasp(
             args.asset_cache,
             device=args.device,
@@ -72,6 +79,9 @@ class Example:
         self.frames = []
         self.chunks = []
         self.closed = False
+        if self.friction_recipe is not None:
+            # configuration.json then tells a material-mode run from the production one.
+            self.case.metadata["friction_recipe"] = friction_recipe_identity(friction_recipe, self.friction_recipe)
         self.weights = self.case.model.particle_mass.numpy().astype(float)
         self.initial_com = np.average(self.case.state.particle_q.numpy(), axis=0, weights=self.weights)
         self.object_weight, self.object_edge = object_weight_and_edge(
@@ -85,8 +95,7 @@ class Example:
                 save(
                     self.output / "friction-recipe.json",
                     {
-                        "path": str(friction_recipe),
-                        "sha256": sha(Path(friction_recipe)),
+                        **self.case.metadata["friction_recipe"],
                         "recipe": self.friction_recipe,
                     },
                 )

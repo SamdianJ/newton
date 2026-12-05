@@ -10,7 +10,8 @@ with every gate check, step status (CONVERGED, STOPPED_ACCEPTED and rollbacks
 with their reasons, never merged), its scene's measurements from
 ``criteria.json`` (E2: per group, and every override pair with the coefficients
 its samples resolved to; E3: the case's rates, the settle and the angular
-friction pairs) and the media found in the run's ``media/`` directory. A run
+friction pairs), shown only when the verdict binds that ``criteria.json`` by
+hash, and the media found in the run's ``media/`` directory. A run
 without ``verdict.json`` is reported as not judged, never as passed.
 """
 
@@ -162,7 +163,12 @@ def run_section(run_dir):
     criteria_path = run_dir / "criteria.json"
     metrics = json.loads(criteria_path.read_text()) if criteria_path.is_file() else None
     if verdict is not None and not stale and verdict.get("verdict") != "REFUSED":
-        lines += _analysis(manifest, metrics)
+        bound_criteria = verdict.get("criteria_sha256")
+        if metrics is not None and bound_criteria != _sha256(criteria_path):
+            reason = "an older judge did not bind it" if bound_criteria is None else "it is not the judged one"
+            lines += ["### Measurements", "", f"`criteria.json` is not shown: {reason}.", ""]
+        else:
+            lines += _analysis(manifest, metrics)
     lines += _media(run_dir)
     return lines
 

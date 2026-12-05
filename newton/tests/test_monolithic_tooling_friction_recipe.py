@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 import newton
-from newton.examples.softbody.monolithic_franka import load_friction_recipe, material_friction
+from newton.examples.softbody.monolithic_franka import friction_recipe_identity, load_friction_recipe, material_friction
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "scripts/monolithic_reference/fixtures/friction_e4_franka_v1.json"
@@ -31,6 +31,12 @@ class TestFrictionRecipe(unittest.TestCase):
         self.assertEqual(recipe["scene"], "E4")
         self.assertEqual(set(recipe["shape_material"]), {"mu", "mu_torsional", "mu_rolling"})
         self.assertEqual(recipe["contact_friction"]["source"], "model")
+
+    def test_a_run_records_the_recipe_identity(self):
+        identity = friction_recipe_identity(RECIPE, load_friction_recipe(RECIPE))
+        self.assertEqual(identity["status"], "PROPOSED")
+        self.assertEqual(len(identity["sha256"]), 64)
+        self.assertEqual(identity["path"], str(RECIPE))
 
     def test_a_bad_recipe_names_its_field(self):
         good = json.loads(RECIPE.read_text())

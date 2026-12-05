@@ -215,7 +215,12 @@ class FrictionInclineScene:
     def clearance_m(self):
         """Per group: the lowest point of its bodies above the surface each rests on [m], negative when it
         penetrates: box corners above the incline (a tree's base box), an R-R box above its plate's top face and
-        the plate above the incline (the smaller), a tet block's particles above the incline."""
+        the plate above the incline (the smaller), a tet block's particles above the incline.
+
+        Every box shape sits at its body's origin with the body's orientation (as this scene builds them), and the
+        plate's top face counts as an infinite plane: a box that tips past the plate's edge (stack_slide,
+        P9f-EDGE-01) reads as penetrating it.
+        """
         body_q = self.state.body_q.numpy().astype(float)
         particles = self.state.particle_q.numpy().astype(float) if self.model.particle_count else None
         level = self.normal @ self.surface

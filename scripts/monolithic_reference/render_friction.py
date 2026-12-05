@@ -28,14 +28,19 @@ from . import friction_criteria as fc
 
 
 def load(run_dir):
-    """The run's manifest and arrays, and its own recipe and method copies (the method's scene section)."""
+    """The run's manifest and arrays, and its own recipe and method copies (the method's scene section); a copy
+    whose hash differs from the manifest's is refused."""
     manifest, arrays = fc.load_run(run_dir)
     if manifest.get("scene") not in ("E1", "E2", "E3"):
         raise ValueError(f"{run_dir}: scene {manifest.get('scene')!r} is not E1, E2 or E3")
     root = Path(manifest["source_root"])
-    recipe = json.loads((root / manifest["recipe"]).read_text())
-    method = json.loads((root / manifest["method"]).read_text())["scenes"][manifest["scene"]]
-    return manifest, arrays, recipe, method
+    copies = {}
+    for kind in ("recipe", "method"):
+        path = root / manifest[kind]
+        if manifest.get(f"{kind}_sha256") != fc._sha256(path):
+            raise ValueError(f"{run_dir}: the {kind} {manifest[kind]} differs from the copy the run hashed")
+        copies[kind] = json.loads(path.read_text())
+    return manifest, arrays, copies["recipe"], copies["method"]["scenes"][manifest["scene"]]
 
 
 def picks(t, fps):

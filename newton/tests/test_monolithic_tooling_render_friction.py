@@ -3,6 +3,7 @@
 
 """The P9f friction renderer on small synthetic records (no physics): every scene writes its media."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -25,7 +26,9 @@ def _run(directory, scene, case, recipe, arrays, **manifest):
         "case": case,
         "source_root": str(ROOT),
         "recipe": f"{FIXTURES}/{recipe}",
+        "recipe_sha256": hashlib.sha256((ROOT / FIXTURES / recipe).read_bytes()).hexdigest(),
         "method": f"{FIXTURES}/friction_method_frozen_v1.json",
+        "method_sha256": hashlib.sha256((ROOT / FIXTURES / "friction_method_frozen_v1.json").read_bytes()).hexdigest(),
         "records": "steps.npz",
         **manifest,
     }
@@ -88,6 +91,15 @@ class TestRenderFriction(unittest.TestCase):
                     }
                     e3 = _run(tmp / f"e3-{case}", "E3", case, "friction_e3_spin_roll_v2.json", arrays)
                     self.check(e3, ["motion.gif", "rate.png"])
+
+    def test_another_recipe_copy_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arrays = {"t": np.zeros(1)}
+            directory = _run(
+                Path(tmp) / "e1", "E1", "lock", "friction_e1_hitch_v1.json", arrays, recipe_sha256="0" * 64
+            )
+            with self.assertRaisesRegex(ValueError, "the recipe .* differs from the copy the run hashed"):
+                render_friction.render(directory)
 
     def test_an_unknown_scene_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:

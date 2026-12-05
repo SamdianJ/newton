@@ -228,6 +228,11 @@ def load_friction_recipe(path):
     return recipe
 
 
+def friction_recipe_identity(path, recipe):
+    """What a run records about its friction recipe: path, sha256 and status (an E4 acceptance run needs FROZEN)."""
+    return {"path": str(path), "sha256": sha(path), "status": recipe.get("status")}
+
+
 def material_friction(factory, recipe):
     """Wrap a solver factory for a friction recipe: every Model shape takes the recipe's coefficients and the solver
     the recipe's ``contact_friction`` option; the wrapped factory's other attributes stay reachable."""

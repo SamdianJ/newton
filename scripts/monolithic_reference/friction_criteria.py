@@ -754,6 +754,8 @@ def main(argv=None):
         control_run=None if control_manifest is None else _identity(control_manifest, args.control),
         gates=str(args.gates),
         gates_sha256=gates_sha256,
+        # The measurements the verdict judged: readers take criteria.json only when it is this one.
+        criteria_sha256=_sha256(args.run_dir / "criteria.json"),
         evaluator=evaluator,
         evaluator_source=_git("rev-parse", "--show-toplevel").decode().strip(),
     )

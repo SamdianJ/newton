@@ -882,6 +882,11 @@ class TestCommandLine(unittest.TestCase):
         (run_dir / "media").mkdir()
         (run_dir / "media" / "incline.mp4").write_bytes(b"")
         self.assertIn("- [incline.mp4](media/incline.mp4)", friction_report.report([run_dir]))
+        # A criteria.json the verdict did not judge is not shown.
+        (run_dir / "criteria.json").write_text(json.dumps({"steps": {}, "e2": {"groups": {}}}))
+        text = friction_report.report([run_dir])
+        self.assertIn("`criteria.json` is not shown: it is not the judged one", text)
+        self.assertNotIn("| rigid_stick | stick |", text)
         manifest = {
             "scene": "E3",
             "settle_steps": 25,
