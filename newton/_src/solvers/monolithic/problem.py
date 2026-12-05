@@ -11,10 +11,11 @@ import numpy as np
 import warp as wp
 
 from . import iteration_device, state_checks
+from .contact import ContactStatus
 from .contact_spatial import INVALID_ENVELOPE
 from .convergence import Unit
 from .linear_types import MonolithicPcgConfig
-from .producers import validate_row_partition
+from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
@@ -183,6 +184,9 @@ class _MonolithicProblem:
         # Urgent checks are reported before every other check, whichever producer they belong to.
         urgent = tuple(binding for producer in self.producers for binding in producer.urgent_checks)
         self._check_bindings = (*urgent, *(binding for producer in self.producers for binding in producer.checks))
+        # The shape-contact geometry check: the one whose failure at the inertial prediction restarts the step
+        # (of the world it failed in).
+        self._contact_geometry = next((p.checks[0] for p in self.producers if isinstance(p, ContactProducer)), None)
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
         self._check_single = (
             *(p.single_world for p in self.producers for _ in p.urgent_checks),
@@ -258,6 +262,10 @@ class _MonolithicProblem:
         #: inverted, else -1; and the largest |r| / tau of the world at the last assessment.
         self.inverted_tet = np.full(worlds.count, -1, dtype=np.int64)
         self.world_ratios = np.full(worlds.count, np.nan)
+        # The failure of the last accepted evaluation of one world, and of each world of the last evaluation
+        # reported by world, with their sources (``_check_failure``); ``None`` without a failure.
+        self.accepted_failure = None
+        self.evaluation_failures = [None] * worlds.count
         self.inv_dt_sq = wp.zeros_like(self.dt)
         self._dt_value = None
         self._dt_binding = None
@@ -548,25 +556,48 @@ class _MonolithicProblem:
             residual_floor_x=solver._config.residual_floor_x,
         )
 
-    def evaluate_accepted(self, dt):
-        """Evaluate the accepted iterate with tangents; ``None`` when the evaluation failed."""
+    def accepted_evaluation(self, dt):
+        """Evaluate the accepted iterate with tangents; a failure raises."""
         solver = self.solver
-        try:
-            energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
-        except _StepFailure as error:
-            return self._fail(error.status, str(error), "evaluate")
+        energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
-    def evaluate_accepted_worlds(self, dt, relevant=None):
+    def evaluate_accepted(self, dt):
+        """Evaluate the accepted iterate for the loop; ``None`` when the evaluation failed.
+
+        The failure is recorded in the control record and kept with its source in
+        ``accepted_failure``, which a step's first evaluation reads to decide a restart.
+        """
+        self.accepted_failure = None
+        try:
+            return self.accepted_evaluation(dt)
+        except _StepFailure as error:
+            self.accepted_failure = error
+            return self._fail(error.status, str(error), "evaluate")
+
+    def evaluate_accepted_worlds(self, dt, relevant=None, *, first=False):
         """Evaluate the accepted iterate with tangents and report world by world.
 
         Returns ``(energies, residual, failures)``; ``failures`` holds ``None``
         or ``(status, message)`` for each world. One world goes through
         :meth:`evaluate_accepted`, the entry tools observe and tests wrap;
         several worlds read the same packet world by world.
+
+        ``first`` marks the step's first evaluation, whose failure may restart
+        a world from the step start: each world's failure is then kept with
+        its source in ``evaluation_failures``, and the failure of one world is
+        taken back from the control record, where :meth:`evaluate_accepted`
+        put it; the caller records it again or restarts.
         """
         solver = self.solver
+        if not self._several and first:
+            evaluated = self.evaluate_accepted(dt)
+            if evaluated is None:
+                self.evaluation_failures = [self.accepted_failure]
+                return None, None, [solver._control.take()]
+            self.evaluation_failures = [None]
+            return (evaluated[0],), evaluated[1], [None]
         if not self._several:
             evaluated = self.evaluate_accepted(dt)
             if evaluated is None:
@@ -873,6 +904,31 @@ class _MonolithicProblem:
         except _StepFailure as error:
             return self._fail(error.status, str(error), "evaluate")
 
+    def contact_geometry_failure(self, error, world=0):
+        """Return whether a failed evaluation is only the shape-contact check rejecting sample geometry.
+
+        The check must report invalid or uncertified sample geometry (codes 2 and 5) and nothing else: no
+        other code among its reported codes (a nonfinite sample, a pool failure without a sample), no other
+        failed check and a finite evaluation, including its reduced energy, whose finite terms can still
+        overflow in their sum. Failures without a check source never qualify. Call it right after the
+        failed evaluation: only then does the reduction hold that evaluation's result. It reads the
+        reduction back only when every other condition holds; failed trials never call it. With several
+        worlds ``error`` is the failure of ``world`` and everything is that world's own.
+        """
+        geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
+        values = error.values
+        return bool(
+            self._contact_geometry is not None
+            and error.check is self._contact_geometry
+            and error.code in (ContactStatus.INVALID_GEOMETRY, ContactStatus.UNCERTIFIED_BOUNDARY)
+            and not error.concurrent
+            and values is not None
+            and len(values) > 2
+            and values[2] != 0
+            and values[2] & ~geometry == 0
+            and np.all(np.isfinite(self.energy_reduction.result.numpy()[world]))
+        )
+
     def accept(self):
         """Copy the trial of every accepting world into the accepted iterate.
 
@@ -1138,24 +1194,43 @@ class _MonolithicProblem:
             control.note(name, worlds, counts[:, column])
 
     def _check_failure(self, flags, world=None, detail=True):
-        """Return ``(status, message)`` of the first failed check among ``flags`` (one code per check), or ``None``.
+        """Return the failure of the first failed check among ``flags`` (one code per check), or ``None``.
 
-        With ``world``, the flags are those of that world of several and the
-        message describes it alone, as the message of the world by itself
-        does. Without ``detail`` the message is left empty and nothing is read.
+        The failure names its source as ``_StepFailure`` describes: the check's
+        binding, its code, the check's flag values and whether the finiteness
+        flag or another check failed in the same evaluation. With ``world``,
+        the flags are those of that world of several and the message describes
+        it alone, as the message of the world by itself does. Without
+        ``detail`` the message is left empty, the values are not given and
+        nothing is read.
         """
         solver = self.solver
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
-                status = statuses.get(int(flags[index]), solver.Status.NONFINITE)
+                code = int(flags[index])
+                source_of = {
+                    "check": self._check_bindings[index - 1],
+                    "code": code,
+                    # The first failed check is reported; the finiteness flag and later checks may hide behind it.
+                    "concurrent": bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
+                }
+                status = statuses.get(code, solver.Status.NONFINITE)
                 if not detail:
-                    return status, ""
+                    return _StepFailure(status, "", **source_of)
+                # A check may give its own flag values (the contact geometry check: code, sample, codes
+                # reported), from the code the packet brought; its message is then formed from them.
+                provider = getattr(message, "values", None)
+                if provider is not None:
+                    values = provider(source, world, code)
+                    return _StepFailure(status, message(source, world, values), values=values, **source_of)
                 if world is not None:
-                    # The world's own code, which the packet brought; a callable message reads its detail.
-                    text = message(source, world) if callable(message) else f"{message}: {[int(flags[index])]}"
-                    return status, text
+                    # The world's own code; a callable message reads its detail.
+                    text = message(source, world) if callable(message) else f"{message}: {[code]}"
+                    return _StepFailure(status, text, values=(code,), **source_of)
+                values = tuple(int(value) for value in source.numpy())
                 # A callable message reads its own failure detail (only on this failure path).
-                return status, message(source) if callable(message) else f"{message}: {source.numpy().tolist()}"
+                text = message(source) if callable(message) else f"{message}: {list(values)}"
+                return _StepFailure(status, text, values=values, **source_of)
         return None
 
     def evaluate(self, state, dt, *, build_tangent):
@@ -1172,7 +1247,7 @@ class _MonolithicProblem:
         flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
         failure = self._check_failure(flags)
         if failure is not None:
-            raise _StepFailure(*failure)
+            raise failure
         energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
@@ -1197,12 +1272,15 @@ class _MonolithicProblem:
         native = solver._numpy_dtype
         energies, absolutes = packet[:, 0].astype(native), packet[:, 1].astype(native)
         failures = []
+        # Each world's failure with its source (``_check_failure``), for the restart of the step's first evaluation.
+        self.evaluation_failures = sources = []
         for world in range(self.worlds.count):
             flags = packet[world, 3 : 3 + self.flags.shape[1]].astype(np.int32)
             failure = self._check_failure(flags, world, detail=relevant is None or bool(relevant[world]))
             if failure is None and (flags[0] or not np.isfinite(energies[world]) or not np.isfinite(absolutes[world])):
-                failure = (solver.Status.NONFINITE, "Nonfinite coupled E/r")
-            failures.append(failure)
+                failure = _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
+            sources.append(failure)
+            failures.append(None if failure is None else (failure.status, str(failure)))
         if not all(failures):
             self._finish_evaluation(state, packet)
         return energies, solver._complete_r, absolutes, failures

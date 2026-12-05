@@ -12,23 +12,6 @@ from .numeric_parameters import scalar_value
 from .tet_rows import particle_row, row_scalar
 
 
-@wp.kernel
-def restart_joints(
-    qn: wp.array[Any],
-    world: wp.array[int],
-    selected: wp.array[int],
-    joint_q: wp.array[Any],
-    joint_qd: wp.array[Any],
-    step: wp.array[Any],
-):
-    """Put the tree coordinates of the selected worlds back to the step start, at rest."""
-    i = wp.tid()
-    if selected[world[i]] != 0:
-        joint_q[i] = qn[i]
-        joint_qd[i] = joint_qd.dtype(0.0)
-        step[i] = step.dtype(0.0)
-
-
 @wp.kernel(module="unique", module_options={"fuse_fp": False})
 def freeze_step_forces(
     body_f: wp.array[wp.spatial_vector],

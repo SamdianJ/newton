@@ -19,7 +19,16 @@ class CoupledState(ArticulationState):
     version = 4
 
     def __init__(
-        self, kinematics, actors, rigid=None, materials=None, *, cloth_contact=False, cable_contact=False, floating=None
+        self,
+        kinematics,
+        actors,
+        rigid=None,
+        materials=None,
+        *,
+        cloth_contact=False,
+        cable_contact=False,
+        tet_contact=False,
+        floating=None,
     ):
         self.actors = actors
         self.rigid = rigid
@@ -117,6 +126,16 @@ class CoupledState(ArticulationState):
             rigid_bound_rotation=((count,), wp.quatd if self.dtype == wp.float64 else wp.quat),
         )
         self.classes.update(dict.fromkeys((name for name in self.schema if name.startswith("rigid_")), "rigid"))
+        # Tet-tet contact adds 200 to every version (P9e plan K2): base + 100 floating + 200 tet contact decodes
+        # uniquely. Several tets without tet contact keep the version (their layout metadata differs already).
+        self.tet_contact = tet_contact
+        if tet_contact:
+            self.version += 200
+            self.schema.update(
+                tet_contact_particle_force=((n,), self.vector),
+                tet_contact_summary=((5,), self.dtype),
+            )
+            self.classes.update(tet_contact_particle_force="particle", tet_contact_summary="batch")
         if floating is not None and floating.count:
             # Floating-base schemas are disjoint from every fixed-base version.
             self.version += 100
@@ -395,6 +414,9 @@ class CoupledState(ArticulationState):
         if self.cable_contact:
             history.cable_contact_particle_force.zero_()
             history.cable_contact_summary.zero_()
+        if self.tet_contact:
+            history.tet_contact_particle_force.zero_()
+            history.tet_contact_summary.zero_()
         for name in (
             "contact_particle_force",
             "contact_body_force",

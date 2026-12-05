@@ -43,7 +43,7 @@ from .numeric_parameters import scalar_value
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
 wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -114,10 +114,30 @@ _FIELDS = {
         "published contact force on each particle: shape and material contact, plus the point-cloud cloth contact force "
         "when cloth_contact is enabled (state._monolithic_coupled.cloth_contact_particle_force, not exported) and the "
         "cable self and inter-cable contact force when cable_contact is enabled "
-        "(state._monolithic_coupled.cable_contact_particle_force, not exported); the "
+        "(state._monolithic_coupled.cable_contact_particle_force, not exported) and the tet-tet contact force when "
+        "tet_contact is enabled (exported as tet_contact_particle_force); the "
         "contact_* record fields cover only the shape and material contact pool",
         "state._monolithic_coupled.contact_particle_force",
         "force_valid == 1",
+    ),
+    "tet_contact_particle_force": (
+        "state",
+        "N",
+        "world",
+        "published tet-tet contact force on each particle (included in contact_particle_force); it nets to zero over "
+        "the tet bodies",
+        "state._monolithic_coupled.tet_contact_particle_force",
+        "tet_contact enabled and force_valid == 1",
+    ),
+    "tet_contact_summary": (
+        "state",
+        "1|1|N|m|1",
+        "none",
+        "published tet-tet contact summary [frozen sample-tet contacts, contacts with a positive normal load, summed "
+        "normal load, largest envelope intrusion thickness - d (d the signed soft-minimum distance, at least 0), "
+        "samples inside another tet by the winding number of its whole boundary] (get_tet_contact_diagnostics)",
+        "state._monolithic_coupled.tet_contact_summary",
+        "tet_contact enabled and force_valid == 1",
     ),
     "contact_body_force": (
         "state",
@@ -321,6 +341,8 @@ _HISTORY_NAMES = (
     "rigid_omega",
     "cable_theta",
     "contact_particle_force",
+    "tet_contact_particle_force",
+    "tet_contact_summary",
     "contact_body_force",
     "contact_joint_force",
     "contact_cable_torque",
@@ -508,7 +530,11 @@ def capture(solver, state, fields=None):
             continue
         array = getattr(history, name, None)
         if array is None:
-            absent[name] = "not in this solver's state schema (no cables)"
+            absent[name] = (
+                "tet contact not enabled"
+                if name.startswith("tet_contact_")
+                else "not in this solver's state schema (no cables)"
+            )
         elif name.startswith("rigid_") and not solver._rigid.count:
             absent[name] = "no FREE rigid actor"
         else:
@@ -697,6 +723,9 @@ def capture(solver, state, fields=None):
                 "rolled_back": stats.rolled_back,
                 "objective_total": stats.variational.get("objective_total") if evaluated else None,
                 "min_det_f": stats.min_det_f if evaluated and solver._has_tet else None,
+                # 1 when the step restarted from its start x_n (S-003); the trigger and the first failure are in
+                # Stats.variational["predictor_fallback"] (not exported).
+                "predictor_fallbacks": int(stats.predictor_fallbacks) if role != "none" else None,
             },
             "scalars",
             nonfinite,

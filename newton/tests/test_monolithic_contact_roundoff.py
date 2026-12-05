@@ -346,7 +346,8 @@ def _law_probe(
     response = _response(dtype, 1, device)
     tangent = wp.zeros(1, dtype=vector, device=device)
     weights = wp.zeros((1, 3), dtype=dtype, device=device)
-    flags = wp.zeros(2, dtype=int, device=device)
+    # [largest code, smallest sample, codes reported]: the law writes all three.
+    flags = wp.zeros(3, dtype=int, device=device)
     energy = wp.zeros((1, 2), dtype=dtype, device=device)
     energy_magnitude = wp.zeros_like(energy)
     residual = wp.zeros(1, dtype=vector, device=device)
@@ -443,6 +444,8 @@ def test_frozen_start_domain(test, device, dtype):
     """Reject a loaded frozen normal whose step-start field was uncertified, even without friction."""
     flags, energy, residual, _, _ = _law_probe(device, dtype, -0.001, [0, 0, 1], start_uncertified=1)
     test.assertEqual(int(flags[0]), 5)
+    # The law reports the code among the codes of its flags as well: [largest code, sample, codes reported].
+    test.assertEqual(int(flags[2]), 1 << 5)
     np.testing.assert_array_equal(energy, 0)
     np.testing.assert_array_equal(residual, 0)
 

@@ -137,7 +137,7 @@ def _load_contact_chunk(
         candidates.identities[i] = wp.uint64(key)
         if identity_world.shape[0] != 0:
             # The world of the sample, for the failures of this chunk.
-            flags[CHUNK_FLAG_HEADER + flags[2] + i] = identity_world[key]
+            flags[CHUNK_FLAG_HEADER + 2 * flags[3] + i] = identity_world[key]
         candidates.support_counts[i] = 0
         candidates.force_counts[i] = 0
         for axis in range(2):
@@ -209,22 +209,45 @@ def _copy_contact_geometry(source: Any, target: Any, ids: wp.array[wp.uint64], c
         target.orientation_condition[b] = source.orientation_condition[a]
 
 
+@wp.func
+def _sample_record_bits(seen: int):
+    """Pool record bits of reported sample codes: 4 for a nonfinite sample, 16 for any other code."""
+    bits = int(0)
+    if (seen & 2) != 0:
+        bits = bits | 4
+    if (seen & ~2) != 0:
+        bits = bits | 16
+    return bits
+
+
 @wp.kernel
-def _reset_world_flags(flags: wp.array[int], key: wp.array[int]):
+def _reset_world_flags(flags: wp.array[int], seen: wp.array[int], key: wp.array[int]):
     flags[wp.tid()] = 0
+    seen[wp.tid()] = 0
     key[0] = 2147483647
 
 
 @wp.kernel
 def _merge_contact_chunk_flags(
-    flags: wp.array[int], key: wp.array[int], chunk: wp.array[int], ids: wp.array[wp.uint64], records: Any
+    flags: wp.array[int],
+    seen: wp.array[int],
+    key: wp.array[int],
+    chunk: wp.array[int],
+    ids: wp.array[wp.uint64],
+    records: Any,
+    stop: int,
 ):
-    # A chunk's failures stay with the worlds of the samples that failed.
+    # A chunk's failures stay with the worlds of the samples that failed. With ``stop`` (an evaluation of a
+    # sparse selection), a world whose records already hold a failure takes nothing more: alone, its
+    # staging ends there (``_select_sparse_chunk``), while a batch goes on for its other worlds.
     world = wp.tid()
     status = chunk[CHUNK_FLAG_HEADER + world]
-    if status != 0:
+    if status != 0 and (stop == 0 or records.flags[world] == 0):
         wp.atomic_max(flags, world, status)
-        wp.atomic_or(records.flags, world, wp.where(status == 1, 4, 2))
+        # The largest code alone can hide a smaller one (a geometry code hides a nonfinite sample).
+        codes = chunk[CHUNK_FLAG_HEADER + chunk[3] + world] | (1 << status)
+        wp.atomic_or(seen, world, codes)
+        wp.atomic_or(records.flags, world, _sample_record_bits(codes))
     if world == 0 and chunk[0] != 0:
         identity = int(-1)
         if chunk[1] >= 0 and chunk[1] < ids.shape[0]:
@@ -233,19 +256,27 @@ def _merge_contact_chunk_flags(
 
 
 @wp.kernel
-def _contact_pool_start_flags(records: Any, flags: wp.array[int]):
+def _contact_pool_start_flags(records: Any, flags: wp.array[int], seen: wp.array[int]):
     world = wp.tid()
     if flags[world] != 0:
-        wp.atomic_or(records.flags, world, wp.where(flags[world] == 1, 4, 2))
+        wp.atomic_or(records.flags, world, _sample_record_bits(seen[world] | (1 << flags[world])))
 
 
 @wp.kernel
-def _contact_pool_failure(flags: wp.array[int], key: wp.array[int], records: Any):
+def _contact_pool_failure(flags: wp.array[int], seen: wp.array[int], key: wp.array[int], records: Any):
     world = wp.tid()
     if records.flags[world] != 0:
         status = wp.where((records.flags[world] & 4) != 0, 1, 2)
         wp.atomic_max(flags, world, status)
-        wp.atomic_min(key, 0, -1)
+        codes = 1 << status
+        # Record bits that no sample code set (structural or overflow records) are a pool failure of their own.
+        if (records.flags[world] & ~20) != 0:
+            codes = codes | 64
+        wp.atomic_or(seen, world, codes)
+        # Keep the identity a chunk or the step start reported; -1 marks a failure without one (every world
+        # that finds none writes the same value).
+        if key[0] == 2147483647:
+            key[0] = -1
 
 
 @wp.kernel
@@ -257,12 +288,14 @@ def _reference_rows(
     values: wp.array[Any],
     count: wp.array[int],
     flags: wp.array[int],
+    seen: wp.array[int],
     row_count: int,
 ):
     i, j = wp.tid()
     if i < candidates.count[0]:
         if j == 0 and (not wp.isfinite(candidates.energy[i, 0]) or not wp.isfinite(candidates.energy[i, 1])):
             wp.atomic_max(flags, 0, 2)
+            wp.atomic_or(seen, 0, 2)
         if j < candidates.support_counts[i]:
             slot = wp.atomic_add(count, 0, 1)
             rows[slot] = candidates.columns[i, j]
@@ -280,11 +313,14 @@ def _reference_rows(
 
 
 @wp.kernel
-def _add_reference(source: wp.array[Any], result: wp.array[Any], status: wp.array[int], flags: wp.array[int]):
+def _add_reference(
+    source: wp.array[Any], result: wp.array[Any], status: wp.array[int], flags: wp.array[int], seen: wp.array[int]
+):
     i = wp.tid()
     value = result[i] + source[i]
     if status[0] != 0 or not wp.isfinite(value):
         wp.atomic_max(flags, 0, 2)
+        wp.atomic_or(seen, 0, 2)
     result[i] = value
 
 
@@ -709,13 +745,15 @@ class _ContactBatch:
         self.omitted = wp.zeros((batch_capacity, 4), dtype=self.dtype, device=self.device)
         self.mask = wp.zeros(batch_capacity, dtype=int, device=self.device)
         self.response = _response(self.dtype, batch_capacity, self.device)
-        # One status per world, of the evaluation and of the step start, and the smallest sample that failed
-        # in either (for messages). The flags of the staged chunk add each world's status and each sample's
-        # world to its two entries (``contact.CHUNK_FLAG_HEADER``).
+        # One status and the codes reported (as bits; bit 6: a pool failure of no sample) per world, of the
+        # evaluation and of the step start, and the smallest sample that failed in either (for messages). The
+        # flags of the staged chunk add each world's status and codes and each sample's world to its three
+        # entries (``contact.CHUNK_FLAG_HEADER``).
         self.flags, self.start_flags = (wp.zeros(worlds, dtype=int, device=self.device) for _ in range(2))
+        self.flag_seen, self.start_flag_seen = (wp.zeros(worlds, dtype=int, device=self.device) for _ in range(2))
         self.flag_key, self.start_flag_key = (wp.zeros(1, dtype=int, device=self.device) for _ in range(2))
-        chunk = np.zeros(CHUNK_FLAG_HEADER + worlds + batch_capacity, dtype=np.int32)
-        chunk[2] = worlds
+        chunk = np.zeros(CHUNK_FLAG_HEADER + 2 * worlds + batch_capacity, dtype=np.int32)
+        chunk[3] = worlds
         self._flags = wp.array(chunk, dtype=int, device=self.device)
         self._identity_world = _world_table(tables.get("identity_world"), self.device)
         self._empty_scalar = wp.empty(0, dtype=self.dtype, device=self.device)
@@ -858,6 +896,7 @@ class _ContactBatch:
 
     def _evaluate_reference(self, state, dt):
         wp.copy(self.flags, self.start_flags)
+        wp.copy(self.flag_seen, self.start_flag_seen)
         wp.copy(self.flag_key, self.start_flag_key)
         self.pool.records.flags.zero_()
         self.reference_residual.zero_()
@@ -867,14 +906,22 @@ class _ContactBatch:
             wp.launch(
                 _merge_contact_chunk_flags,
                 self.flags.size,
-                [self.flags, self.flag_key, self._flags, self.pool.candidates.identities, self.pool.records],
+                [
+                    self.flags,
+                    self.flag_seen,
+                    self.flag_key,
+                    self._flags,
+                    self.pool.candidates.identities,
+                    self.pool.records,
+                    0,
+                ],
                 device=self.device,
             )
             self.reference_inputs[-1].zero_()
             wp.launch(
                 _reference_rows,
                 (self.batch_capacity, self.pool.max_support),
-                [self.pool.candidates, *self.reference_inputs, self.flags, self.pool.row_count],
+                [self.pool.candidates, *self.reference_inputs, self.flags, self.flag_seen, self.pool.row_count],
                 device=self.device,
             )
             self.reference_rows._reduce(*self.reference_inputs)
@@ -882,7 +929,13 @@ class _ContactBatch:
             wp.launch(
                 _add_reference,
                 self.reference_residual.size,
-                [self.reference_rows.result, self.reference_residual, self.reference_rows.flags, self.flags],
+                [
+                    self.reference_rows.result,
+                    self.reference_residual,
+                    self.reference_rows.flags,
+                    self.flags,
+                    self.flag_seen,
+                ],
                 device=self.device,
             )
             wp.launch(
@@ -893,6 +946,7 @@ class _ContactBatch:
                     self.reference_energy,
                     self.reference_rows.flags,
                     self.flags,
+                    self.flag_seen,
                 ],
                 device=self.device,
             )
@@ -1097,7 +1151,7 @@ class _ContactBatch:
     def _stage(self, state, mode, dt, *, begin, selection=None):
         c, out = self.contact, self.pool.candidates
         alignment = 2 if c._alignment_policy == "frozen" else int(mode == 4 or c._alignment_policy == "mask")
-        wp.launch(_reset_chunk_flags, CHUNK_FLAG_HEADER + self.flags.size, [self._flags], device=self.device)
+        wp.launch(_reset_chunk_flags, CHUNK_FLAG_HEADER + 2 * self.flags.size, [self._flags], device=self.device)
         wp.launch(
             _load_contact_chunk,
             self.batch_capacity,
@@ -1235,7 +1289,12 @@ class _ContactBatch:
         self._started = True
 
     def _begin_step(self, state):
-        wp.launch(_reset_world_flags, self.flags.size, [self.start_flags, self.start_flag_key], device=self.device)
+        wp.launch(
+            _reset_world_flags,
+            self.flags.size,
+            [self.start_flags, self.start_flag_seen, self.start_flag_key],
+            device=self.device,
+        )
         for mode in self._chunks():
             self._stage(state, mode, 0, begin=True)
             wp.launch(
@@ -1243,10 +1302,12 @@ class _ContactBatch:
                 self.flags.size,
                 [
                     self.start_flags,
+                    self.start_flag_seen,
                     self.start_flag_key,
                     self._flags,
                     self.pool.candidates.identities,
                     self.pool.records,
+                    0,
                 ],
                 device=self.device,
             )
@@ -1288,7 +1349,10 @@ class _ContactBatch:
         self.pool._stream_started = True
         self.pool.finish()
         wp.launch(
-            _contact_pool_failure, self.flags.size, [self.flags, self.flag_key, self.pool.records], device=self.device
+            _contact_pool_failure,
+            self.flags.size,
+            [self.flags, self.flag_seen, self.flag_key, self.pool.records],
+            device=self.device,
         )
 
     def _evaluate_batches(self, state, dt, selection):
@@ -1296,8 +1360,14 @@ class _ContactBatch:
         # Reset the entire stream inside the graph before any additive append.
         self.pool._begin_stream()
         wp.copy(self.flags, self.start_flags)
+        wp.copy(self.flag_seen, self.start_flag_seen)
         wp.copy(self.flag_key, self.start_flag_key)
-        wp.launch(_contact_pool_start_flags, self.flags.size, [self.pool.records, self.start_flags], device=self.device)
+        wp.launch(
+            _contact_pool_start_flags,
+            self.flags.size,
+            [self.pool.records, self.start_flags, self.start_flag_seen],
+            device=self.device,
+        )
         if selection is not None:
             if selection.mode_counts is None:
                 raise ValueError("Check spatial selection before scheduling batches")
@@ -1320,7 +1390,15 @@ class _ContactBatch:
             wp.launch(
                 _merge_contact_chunk_flags,
                 self.flags.size,
-                [self.flags, self.flag_key, self._flags, self.pool.candidates.identities, self.pool.records],
+                [
+                    self.flags,
+                    self.flag_seen,
+                    self.flag_key,
+                    self._flags,
+                    self.pool.candidates.identities,
+                    self.pool.records,
+                    int(selection is not None),
+                ],
                 device=self.device,
             )
             self.pool._append_stream()

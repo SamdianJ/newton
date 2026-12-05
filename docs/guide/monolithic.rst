@@ -103,6 +103,36 @@ point in the same direction. Robot surface contact can instead explicitly use
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
 
+Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
+When the prediction leaves the local domain of a joint, a rotation or a cable
+path, or when its first evaluation fails only the shape-contact geometry checks
+(an invalid or uncertified sample geometry, such as a penetrating sample that
+``"guard"`` rejects during a fast impact, with every other value of that
+evaluation finite), the step restarts once from its start ``x_n``. The restart
+point is each actor's zero step: free coordinates return to their step-start
+values with zero increments and zero rates, prescribed coordinates (fixed cable
+vertices and angles) stay on their control targets, as in every trial, and
+particles that no actor owns keep their step-start velocity. The relative
+tolerances of that step then refer to the residual at the restart point, which
+still carries the momentum that the prediction cancels, so they are looser than
+at the prediction. A restart point that already satisfies every row is a
+converged step and is published. A restarted step that stops without accepting
+a trial rolls back with its own stop status under every publication policy:
+publishing its unmoved restart point would discard the step-start momentum
+without the force that removes it. Only where the policy would otherwise have
+published that stop (``"current_iterate"``) does the failure reason name the
+restart and its first failure; under ``"strict"`` and ``"last_accepted"`` the
+step fails with that stop's own status and reason, which do not mention the
+restart (a stop returned at the iteration budget has no reason, as on the
+trunk).
+``Stats.predictor_fallbacks`` counts the restart (0 or 1) and
+``Stats.variational["predictor_fallback"]`` records its trigger, ``"domain"``
+or ``"contact_geometry"``, and the first failure. Other failures of the first
+evaluation (nonfinite values, capacity or assembly failures, tet inversion,
+cloth, cable or tet-tet contact geometry and diagnostics, or a geometry failure
+reported together with any of these) and any failure at the restart point end
+the step and roll it back.
+
 Experimental ``alignment_policy="frozen"`` evaluates each sample's orientation
 weight once, at the physical step start, and keeps it through every Newton
 iterate, trial and candidate refresh of the step; the weight has no derivative
@@ -224,7 +254,8 @@ configuration identity. Enabled contact schemas supersede these: schema 8 with
 cloth contact, 9 with cable contact and 10 with both (see
 :doc:`monolithic_cloth` and :doc:`monolithic_cable`). A floating tree adds 100
 to the schema it would otherwise have (104, 106, 107, 108, 109 or 110), with the
-native root COM and rotation fields. Cross-layout and cross-precision
+native root COM and rotation fields. Tet-tet contact adds 200 (see
+`Contact between tet bodies`_). Cross-layout and cross-precision
 checkpoint loads are rejected. The configuration identity covers every option
 that changes the solution, the resolved contact resources and the physical,
 material and SDF digests; PCG mode and CUDA graph use are excluded. CPU and
@@ -300,9 +331,89 @@ has cloth or cables, every particle-colliding shape (kind ``tet-shape``).
 Without cloth or cables, tet contact with static shapes and articulation links
 uses the legacy sample path and produces no pair record, so a scene of tets and
 static shapes only (such as a stack or a bin) has none.
-Different tet bodies do not touch
-each other: there is no tet-tet contact, so overlapping bodies pass through
-each other.
+Without ``tet_contact`` different tet bodies do not touch each other and
+overlapping bodies pass through each other (see `Contact between tet bodies`_).
+
+Contact between tet bodies
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Experimental frictionless contact between different tet bodies is enabled by
+the constructor argument ``tet_contact``, a dict (``None``, the default, is
+off; it is not a ``MonolithicConfig`` option or a USD attribute). Its keys are:
+
+- ``normal_stiffness`` (required): penalty stiffness per unit area per unit
+  overlap [N/m^3, i.e. Pa/m];
+- ``thickness`` (required, > 0): the contact envelope eps [m]; the penalty acts
+  on ``g = d - eps``, so bodies rest about ``thickness`` apart;
+- ``candidate_capacity``: sample-tet contact slots, default
+  ``min(2^20, max(64, 2 * samples))``; ``support_capacity``: pool support
+  entries, default ``30 * candidate_capacity``;
+- ``candidate_padding`` [m]: extra growth of the candidate query, default
+  ``thickness``; ``normal_smoothing`` [m]: the penalty's smoothing width,
+  default the solver's ``normal_smoothing``.
+
+Unknown keys, missing required keys, negative or non-finite values and a zero
+stiffness or thickness are rejected, and at least two tet bodies are required. All pairs of different bodies interact;
+there are no per-pair switches. A fully fixed body is an obstacle (its samples
+and triangles take part, forces act on the other body only); pairs of two fully
+fixed bodies are skipped.
+
+Each body is sampled at the P1Q3 points of its boundary triangles and at its
+boundary vertices; each triangle gives 1/7 of its area to its corners and keeps
+the rest for its three points, and each direction of a body pair has weight
+0.5. A sample's distance to another body is a soft minimum over that body's
+candidate triangles (smoothing length 1 um, triangles within 40 um of the
+nearest, at most 6 of them): it is never larger than the nearest distance and
+at most about 1.8 um smaller, and it keeps the gradient continuous where the
+nearest triangle changes above a concave crease, except within 30 um of the
+target surface, where the offset tapers off. The sign is the generalized
+winding number of the target's whole boundary.
+
+Detection is discrete (DCD): candidates are found at every Newton refresh from
+the step-start and current positions and stay frozen during the trials. Fast
+crossings are not prevented, a sample without candidates carries no force, deep
+penetration can be pushed out on the wrong side, and two edges crossing at a
+right angle can pass between the samples. Bodies must start without
+intersection: construction, ``create_state`` and ``reset_state`` raise
+``TetIntersectionError`` (host FP64, zero tolerance) when boundary triangles of
+different bodies intersect or a sample lies inside another body, so leave a gap;
+samples already inside the envelope (``0 <= d < thickness``) warn and are listed
+in ``tet_contact_report``. Contacts beyond ``candidate_capacity``, triangle pairs
+beyond ``16 * candidate_capacity`` or a loaded contact touching more than 7
+target vertices fail the step as ``CONTACT_OVERFLOW`` and roll it back; the
+message names the counts. Raise ``candidate_capacity`` to enlarge the buffers.
+The 7 target vertices are a full ring of six triangles around one vertex: a
+loaded contact near a boundary vertex with more than six triangles exceeds them
+and always overflows, so such meshes cannot rest in contact there. Construction
+warns and names those vertices. The soft minimum keeps the triangles within
+40 kappa (kappa = 1e-6 m) of the nearest one, which reaches about
+``sqrt(2 * d * 40 kappa)`` sideways at distance ``d``; a contact is loaded up
+to ``d = thickness + normal_smoothing``. A boundary triangle narrower than
+about ``2 * sqrt(2 * (thickness + normal_smoothing) * 40 kappa)`` (0.44 mm for
+a 0.5 mm thickness and 0.1 mm smoothing) - a short edge, or a vertex that
+close to its opposite edge - lets one window span two vertex rings and
+overflow the same way, without a construction warning. Meshes with at most six
+triangles per boundary vertex and no narrower boundary triangle (for example
+the millimetre Kuhn-cell grids of the examples) are not affected.
+
+With tet contact the published state carries ``tet_contact_particle_force``
+(native precision, also included in the contact particle force) and a summary
+read by ``get_tet_contact_diagnostics(state)``: ``candidates`` (frozen sample-tet
+contacts), ``active`` (those with a positive normal load),
+``compressive_load_n`` [N] (the summed normal loads), ``max_intrusion_m`` [m]
+(the largest ``thickness - d``, at least zero) and ``inside_samples`` (samples
+inside another body by the winding number, counted over every sample at
+publication). Without tet contact the method returns
+``{"method": "off", "enabled": False}``. The checkpoint schema adds 200 to the
+version the scene has without tet contact (204 alone; a floating base adds 100
+more), and the configuration, including the soft-minimum constants, enters the
+checkpoint identity.
+
+Cost grows with the boundary size: the winding-number sign of every contact
+reads every triangle of the target body at each evaluation, and the publication
+count reads them for every sample, so meshes beyond a few thousand boundary
+triangles per body become slow. Each contact reserves a 30-entry support, which
+raises the contact pool's memory over the shape-contact pools.
 
 Floating bases, capsules and self-collision
 -------------------------------------------

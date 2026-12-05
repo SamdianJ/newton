@@ -145,7 +145,11 @@ class Observer:
             if role == "trial":
                 data.update({"base." + k: v for k, v in self.base.items()})
             # Status of every world, then the smallest contact sample that failed.
-            data["native.contact_flags"] = np.r_[run._contact.flags.numpy(), run._contact._batch.flag_key.numpy()]
+            # One world: [largest code, smallest sample, codes reported]; several: every code, the sample, every world's codes.
+            batch = run._contact._batch
+            data["native.contact_flags"] = np.r_[
+                run._contact.flags.numpy(), batch.flag_key.numpy(), batch.flag_seen.numpy()
+            ]
             data["native.poses"] = run._kinematics.poses.numpy()
             norms = wp.empty(run.model.shape_count, dtype=run._dtype, device=run.model.device)
             wp.launch(

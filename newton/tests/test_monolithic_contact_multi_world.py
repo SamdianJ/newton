@@ -13,10 +13,12 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import contact as contact_kernels
 from newton._src.solvers.monolithic import contact_batch
 from newton._src.solvers.monolithic.actors import ActorTable, articulation_support, articulation_view
 from newton._src.solvers.monolithic.articulation import _TreeKinematics
 from newton._src.solvers.monolithic.bsr import ASSEMBLY_STRUCTS, _create_triplets
+from newton._src.solvers.monolithic.contact import CHUNK_FLAG_HEADER, _chunk_failed, _failure
 from newton._src.solvers.monolithic.contact_pipeline import _SpatialContactObjective
 from newton._src.solvers.monolithic.contact_pool import _ContactPool, _ContactRows
 from newton._src.solvers.monolithic.contact_query import _ContactQuery
@@ -329,7 +331,7 @@ def test_geometry_failures_stay_in_their_world(test, device):
             bad[top, 2] = np.inf
             x = wp.array(bad, dtype=contact.vector, device=device)
             contact.evaluate(x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
-            flags = contact.flags.numpy()
+            flags, seen = contact.flags.numpy(), contact._batch.flag_seen.numpy()
             status = contact.pool.status.numpy().reshape(count, 3)
             residual, energy = contact.residual.numpy(), contact.pool.energy.result.numpy()
             magnitude, force = contact.pool.magnitude.numpy(), contact.pool.force.result.numpy()
@@ -343,8 +345,10 @@ def test_geometry_failures_stay_in_their_world(test, device):
                 with test.subTest(dtype=native.__name__, place=place, world=world):
                     part = residual[world * rows : (world + 1) * rows]
                     if world == place:
-                        # Whichever code the geometry gives an infinite point, it is the world's own.
+                        # Whichever code the geometry gives an infinite point, it is the world's own, and
+                        # among the codes reported for that world.
                         test.assertNotEqual(int(flags[world]), 0)
+                        test.assertTrue(int(seen[world]) & (1 << int(flags[world])), f"{flags} {seen}")
                         test.assertNotEqual(int(status[world, 2]), 0)
                         test.assertFalse(part.any())
                         test.assertFalse(_world_energy(energy, world, count).any())
@@ -353,7 +357,7 @@ def test_geometry_failures_stay_in_their_world(test, device):
                         test.assertEqual(_world_triplets(contact, world, rows), [])
                         test.assertEqual(int(published[world]), 0)
                     else:
-                        test.assertEqual((int(flags[world]), int(status[world, 2])), (0, 0))
+                        test.assertEqual((int(flags[world]), int(seen[world]), int(status[world, 2])), (0, 0, 0))
                         test.assertEqual((part.tobytes(), _world_energy(energy, world, count).tobytes()), alone[world])
                         test.assertEqual(int(published[world]), admitted[world])
                         test.assertGreater(admitted[world], 0)
@@ -361,14 +365,130 @@ def test_geometry_failures_stay_in_their_world(test, device):
             contact._batch.begin_step(x, k.poses, k.com, k.jt, k.jw)
             started = contact.start_flags.numpy()
             test.assertEqual([int(v != 0) for v in started], [int(w == place) for w in range(count)])
+            codes = contact._batch.start_flag_seen.numpy()
+            test.assertEqual([int(v != 0) for v in codes], [int(w == place) for w in range(count)])
             contact._batch.begin_step(batch.x, k.poses, k.com, k.jt, k.jw)
         contact._batch.begin_step(batch.x, k.poses, k.com, k.jt, k.jw)
         test.assertEqual(contact.start_flags.numpy().tolist(), [0] * count)
+        test.assertEqual(contact._batch.start_flag_seen.numpy().tolist(), [0] * count)
         # The next evaluation at the good state is whole again.
         contact.evaluate(batch.x, k.poses, k.com, k.jt, k.jw, dt=mws.DT)
         test.assertEqual(contact.flags.numpy().tolist(), [0] * count)
+        test.assertEqual(contact._batch.flag_seen.numpy().tolist(), [0] * count)
+        # So is the last chunk it staged: no status and no reported code of any world is left from the bad ones.
+        chunk = contact._batch._flags.numpy()
+        test.assertEqual(chunk[:4].tolist(), [0, 2147483647, 0, count])
+        test.assertFalse(chunk[CHUNK_FLAG_HEADER : CHUNK_FLAG_HEADER + 2 * count].any())
         for world in range(count):
             test.assertEqual(contact.residual.numpy()[world * rows : (world + 1) * rows].tobytes(), alone[world][0])
+
+
+@wp.kernel
+def _report_samples(flags: wp.array[int], keys: wp.array[int], codes: wp.array[int]):
+    i = wp.tid()
+    _failure(flags, keys[i], codes[i])
+
+
+@wp.kernel
+def _staging_void(flags: wp.array[int], result: wp.array[int]):
+    i = wp.tid()
+    result[i] = wp.where(_chunk_failed(flags, i), 1, 0)
+
+
+def test_reported_codes_stay_in_their_world(test, device):
+    """The codes a chunk's failed samples report are kept by world, through the merge into the batch and the pool.
+
+    A status is the largest code of its world; a smaller one behind it (a nonfinite sample behind a rejected
+    geometry) shows only in the codes reported. Both belong to the world of the sample: the other worlds of
+    the chunk, of the batch and of the pool records stay clean, and the staging of their samples stands.
+    """
+    unset = 2147483647
+    nonfinite, geometry, uncertified = (1 << 1), (1 << 2), (1 << 5)
+    count, sample_world = 3, [0, 1, 1, 2, 2]
+
+    def staged():
+        chunk = np.zeros(CHUNK_FLAG_HEADER + 2 * count + len(sample_world), dtype=np.int32)
+        chunk[1], chunk[3] = unset, count
+        chunk[CHUNK_FLAG_HEADER + 2 * count :] = sample_world
+        return wp.array(chunk, dtype=int, device=device)
+
+    def report(flags, keys, codes):
+        arrays = [wp.array(values, dtype=int, device=device) for values in (keys, codes)]
+        wp.launch(_report_samples, len(keys), [flags, *arrays], device=device)
+        values = flags.numpy()
+        worlds = values[CHUNK_FLAG_HEADER : CHUNK_FLAG_HEADER + 2 * count].reshape(2, count).tolist()
+        void = wp.zeros(len(sample_world), dtype=int, device=device)
+        wp.launch(_staging_void, void.size, [flags, void], device=device)
+        test.assertEqual(values[CHUNK_FLAG_HEADER + 2 * count :].tolist(), sample_world)
+        test.assertEqual(int(values[3]), count)
+        return values[:3].tolist(), worlds[0], worlds[1], void.numpy().tolist()
+
+    # World 1: a rejected geometry (sample 1) and a nonfinite sample (2). World 2: an uncertified boundary (4).
+    flags = staged()
+    summary, status, codes, void = report(flags, [1, 2, 4], [2, 1, 5])
+    test.assertEqual(summary, [5, 1, nonfinite | geometry | uncertified])
+    test.assertEqual(status, [0, 2, 5])
+    test.assertEqual(codes, [0, nonfinite | geometry, uncertified])
+    test.assertEqual(void, [0, 1, 1, 1, 1])
+    # The next chunk starts clean: the status, sample and codes of the chunk and of every world; the world
+    # count and the samples' worlds stay.
+    wp.launch(contact_kernels._reset_chunk_flags, CHUNK_FLAG_HEADER + 2 * count, [flags], device=device)
+    test.assertEqual(flags.numpy().tolist(), staged().numpy().tolist())
+    summary, status, codes, void = report(flags, [1, 2, 4], [2, 1, 5])
+    test.assertEqual((status, codes), ([0, 2, 5], [0, nonfinite | geometry, uncertified]))
+    # A failure that names no sample of the chunk is that of every world.
+    summary, status, codes, void = report(staged(), [-1], [2])
+    test.assertEqual((summary, status, codes, void), ([2, -1, geometry], [2] * count, [geometry] * count, [1] * 5))
+
+    contact = _Contact([3, 0, 5], device).evaluate()
+    records = contact.pool.records
+    ids = wp.array(np.arange(10, 15, dtype=np.uint64), dtype=wp.uint64, device=device)
+
+    def arrays(status, codes, key):
+        return [wp.array(values, dtype=int, device=device) for values in (status, codes, [key])]
+
+    try:
+        # The merge of that chunk: each world's status and codes, the smallest sample, and the pool's record bits
+        # (4 for a nonfinite sample, 16 for any other code).
+        status, codes, key = arrays([0] * count, [0] * count, unset)
+        records.flags.zero_()
+
+        def merge(chunk, stop):
+            inputs = [status, codes, key, chunk, ids, records, stop]
+            wp.launch(contact_batch._merge_contact_chunk_flags, count, inputs, device=device)
+            arrays = (status, codes, key, records.flags)
+            return tuple(array.numpy().tolist() for array in arrays)
+
+        merged = merge(flags, 1)
+        test.assertEqual(merged, ([0, 2, 5], [0, nonfinite | geometry, uncertified], [11], [0, 4 | 16, 16]))
+        # A later chunk of the same evaluation: world 0 fails for the first time (sample 0, a rejected
+        # geometry), world 2 reports a nonfinite sample (3) after its failure. In an evaluation of a sparse
+        # selection the world that had failed takes nothing more, as its staging ends alone; the sample is
+        # still the batch's smallest.
+        later = staged()
+        report(later, [0, 3], [2, 1])
+        merged = merge(later, 1)
+        test.assertEqual(merged, ([2, 2, 5], [geometry, nonfinite | geometry, uncertified], [10], [16, 4 | 16, 16]))
+        # Where every chunk is staged for one world as well (the step start, a dense evaluation), it adds up.
+        merged = merge(later, 0)
+        test.assertEqual(
+            merged,
+            ([2, 2, 5], [geometry, nonfinite | geometry, uncertified | nonfinite], [10], [16, 4 | 16, 4 | 16]),
+        )
+        # A step that starts with those flags marks the records of each world by its own codes.
+        records.flags.zero_()
+        wp.launch(contact_batch._contact_pool_start_flags, count, [records, status, codes], device=device)
+        test.assertEqual(records.flags.numpy().tolist(), [16, 4 | 16, 4 | 16])
+        # The pool's own failures, world by world: a record no sample code set (bit 64), a sample geometry, a
+        # nonfinite sample. A world without a sample leaves the batch's sample at -1 only when none was named.
+        for named, expected in ((unset, -1), (11, 11)):
+            status, codes, key = arrays([0] * count, [0] * count, named)
+            records.flags.assign([1, 16, 4])
+            wp.launch(contact_batch._contact_pool_failure, count, [status, codes, key, records], device=device)
+            failed = (status.numpy().tolist(), codes.numpy().tolist(), key.numpy().tolist())
+            test.assertEqual(failed, ([2, 2, 1], [geometry | 64, geometry, nonfinite], [expected]))
+    finally:
+        records.flags.zero_()
 
 
 def test_candidate_shares(test, device):
@@ -1340,6 +1460,7 @@ for function in (
     test_contact_rows_by_world,
     test_rigid_shapes_by_world,
     test_geometry_failures_stay_in_their_world,
+    test_reported_codes_stay_in_their_world,
     test_published_records_by_world,
     test_contact_tangent_by_world,
     test_candidate_shares,

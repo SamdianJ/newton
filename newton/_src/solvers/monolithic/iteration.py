@@ -263,7 +263,44 @@ def _iterate(solver, dt):
         # A world whose contact envelopes are invalid has no candidates and concludes alone.
         if not fail(failures, "refresh"):
             return finish()
-        energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
+        if iteration == 0:
+            # The step's first iterate is the inertial prediction x_n + h v_n. A world in which only the
+            # shape-contact geometry check rejects it (codes 2 and 5, a finite evaluation and no other
+            # failed check) restarts once from its step start x_n, whose geometry passed the step-start
+            # checks, and is evaluated there. Any other failure, a failure at the restart point and a
+            # failure after an earlier restart in the step end the world's step.
+            energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running, first=True)
+            running = control.running
+            restart = [
+                running[world]
+                and failures[world] is not None
+                and control.restarts[world] is None
+                and problem.evaluation_failures[world] is not None
+                and problem.contact_geometry_failure(problem.evaluation_failures[world], world)
+                for world in worlds
+            ]
+            if any(restart):
+                # A world that failed otherwise concludes with this evaluation, as it does without a restart
+                # beside it; the evaluation repeated below is for the worlds that go on.
+                control.note("inverted_tet", running, problem.inverted_tet)
+                problem.note_contacts(running)
+                fail([None if restart[world] else failures[world] for world in worlds], "evaluate")
+                reasons = [failures[world][1] if restart[world] else None for world in worlds]
+                self._restart_from_step_start("contact_geometry", reasons, restart)
+                # Every world is refreshed and evaluated again; those that did not restart are where they
+                # were, and their candidates and evaluation are the same.
+                failures = problem.refresh_worlds()
+                if failures is None:
+                    pending()
+                    return finish()
+                if not fail(failures, "refresh"):
+                    return finish()
+                energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
+            elif not several and failures[0] is not None:
+                # One world: its failure, taken back for this decision, is the step's pending failure again.
+                problem._fail(failures[0][0], failures[0][1], "evaluate")
+        else:
+            energies, residual, failures = problem.evaluate_accepted_worlds(dt, control.running)
         # What a failure is read from: the tet that inverted, and the contacts the world asked for.
         control.note("inverted_tet", control.running, problem.inverted_tet)
         problem.note_contacts(control.running)
@@ -275,7 +312,9 @@ def _iterate(solver, dt):
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
             # cancels, so a fast body would loosen its whole block's tolerance
-            # and stop at the predictor with its load unresolved.
+            # and stop at the predictor with its load unresolved. A step that
+            # restarted from x_n (the prediction was not evaluable) has only
+            # r(x_n), as for every restart.
             reference = problem.freeze_reference(residual)
         scale, failures = problem.linearize_worlds(iteration)
         if not fail(failures, "assemble"):

@@ -60,7 +60,8 @@ def local_law(device, alignment, current_alignment=None):
         geometry.soft_normal.assign([[np.sqrt(1 - current_alignment**2), 0, current_alignment]])
     energy = wp.zeros((1, 2), dtype=wp.float64, device=device)
     residual = wp.zeros(1, dtype=wp.vec3d, device=device)
-    flags = wp.zeros(2, dtype=int, device=device)
+    # [largest code, smallest sample, codes reported]: the law writes all three.
+    flags = wp.zeros(3, dtype=int, device=device)
     empty = wp.empty(0, dtype=wp.float64, device=device)
     ints = wp.zeros(1, dtype=int, device=device)
     wp.launch(

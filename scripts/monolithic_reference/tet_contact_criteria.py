@@ -13,9 +13,17 @@ forces are recomputed here from the recorded topology and published frames.
   the other triangle's interior). These are not exact predicates: configurations within
   rounding of degenerate (touching, coplanar) may be classified either way. Touching and
   coplanar contact are not strict intersections.
-- Envelope intrusion: signed distance d of each P1Q3 sample to the closed boundary of
-  every other body (nearest point on the triangles, sign by generalized winding number);
-  intrusion ``max(0, eps - d)``.
+- Envelope intrusion: exact signed distance d of each sample (P1Q3 points and boundary
+  vertices, reported apart) to the closed boundary of every other body (nearest point on
+  the triangles, sign by generalized winding number); intrusion ``max(0, eps - d)``.
+- Tet-tet penalty energy: the solver's law on the solver's samples, recomputed here: P1Q3
+  and boundary-vertex samples with the alpha weight rule, the soft-minimum distance of
+  ``tet_contact_oracle.soft_min_batch`` signed by winding number, the C-IE penalty of
+  d - eps. Its constants (alpha, direction weight, kappa, window, terms, taper, thickness,
+  stiffness, smoothing) come from the solver's resolved tet contact configuration recorded
+  in the manifest (``tet_contact_config``), checked against the constants of
+  ``tet_contact.py`` at the run's commit and against the method file; a missing or
+  differing record makes the energy NOT_AVAILABLE and the verdict TET_IDENTITY_MISMATCH.
 - Force balance (E1): vertical tet-contact force on the bottom body over the hold phase,
   from the published split field when present, else total contact force by momentum
   balance minus the published shape-contact force (valid only while the published
@@ -25,18 +33,27 @@ forces are recomputed here from the recorded topology and published frames.
   increments in the gates file's undriven phases.
 
 A quantity that the record cannot support is reported as NOT_AVAILABLE with its reason;
-nothing is filled in. Gate values come from a gates file. PASS also needs frozen gates,
-the canonical frozen recipe of the scene (content and hash), tet contact enabled in E1-E3,
-the canonical frozen method file (content and hash), the method thickness equal to the
-gates' eps_m and a clean source tree (``qualification``); otherwise the verdict names the
-first missing condition. The verdict is reported with precision, device and graph mode;
+nothing is filled in, and a gate of the scene left NOT_AVAILABLE fails the run. Gate values
+come from a gates file whose fields the judge must all understand (an unknown field is an
+error). Step rows that do not match the summary (one per attempted request, published steps
+1..N, one frame each) make the verdict BROKEN_RECORD. PASS also needs frozen gates, the
+canonical frozen recipe of the scene (content and hash), tet contact enabled in E1-E3, the
+canonical frozen method file (content and hash), the method thickness equal to the gates'
+eps_m, the tet-tet law bound (``tet_contact_identity``), a clean source tree and the
+runner's newton import from that tree (``qualification``); otherwise the verdict names the
+first missing condition. ``bind_verdict`` demotes a PASS judged by gates other than the
+pinned frozen bytes at the frozen path, or by a judge whose files (this module and the
+modules it imports) are modified. ``--negative-control-of <acceptance run>`` judges a
+tet-contact-off run as that run's negative control (``negative_control``). The verdict is reported with precision, device and graph mode;
 only FP32 CUDA production-graph runs whose step rows show graph replays growing are acceptance runs (PRD
 section 5): every other configuration
 that meets all conditions gets PASS_DIAGNOSTIC, never PASS.
 """
 
 import argparse
+import ast
 import hashlib
+import importlib
 import itertools
 import json
 import subprocess
@@ -45,16 +62,45 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from . import tet_contact_oracle
 from .cloth_contact_run import write_json
 
 FIXTURES = Path(__file__).with_name("fixtures")
-FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v1.json"
+FROZEN_GATES = FIXTURES / "tet_contact_gates_frozen_v2.json"
 FROZEN_METHOD = FIXTURES / "tet_contact_method_frozen_v1.json"
-# Frozen recipes (user approval 2026-11-21) and their pinned sha256: a PASS needs both the pinned bytes on disk
-# and the same content recorded in the run manifest.
+# The frozen gates' bytes (v2, user approval 2026-12-03: the energy allowance without the gravity origin, plus the
+# phase's net change; v1 of 2026-11-23 stays for history): a canonical verdict needs this content at the frozen path.
+FROZEN_GATES_SHA256 = "e862128748d5f1edb4e7b62b9ceb8dbd010c5ffe40913af01fad378a3bc780cd"
+# The frozen method's bytes (user approval 2026-11-30, K12: k = 9.6e7): a canonical method needs this content.
+FROZEN_METHOD_SHA256 = "6db855506788b563637d3160db2c6af0180c13552a22b7be953477746d10b7b7"
+# Fields of a gates file the judge understands; any other field is an error, not ignored.
+GATE_FIELDS = {
+    "schema_version": None,
+    "status": None,
+    "description": None,
+    "eps_m": None,
+    "hard_failure_max": None,
+    "strict_intersection": {"scenes", "max", "definition"},
+    "envelope_intrusion": {"scenes", "peak_max_eps_fraction", "definition"},
+    "min_det_f": {"min", "definition"},
+    "force_balance": {"scenes", "delta", "definition"},
+    "energy": {
+        "phases",
+        "frame_increment_abs_J",
+        "frame_increment_rel",
+        "relative_basis",
+        "net_increase",
+        "definition",
+    },
+    "dcd": {"scenes", "definition"},
+    "diagnostics": None,
+}
+# Frozen recipes (user approval 2026-11-21; E3 v2 2026-11-30) and their pinned sha256: a PASS needs both the pinned
+# bytes on disk and the same content recorded in the run manifest. E3 v1 (5 mm drops) stays for the tet-contact-off
+# bitwise trace; its top layer landed on the rebounding bottom layer beyond the DCD limit.
 _E1 = ("tet_contact_e1_stack_frozen_v1.json", "a740d889abade1fee7750c3c97f225f4d2e72abce0944406e96c1393973ca292")
 _E2 = ("tet_contact_e2_balls_frozen_v1.json", "b9b2040b7dbe464c8847a396395670a71026aacf66b30824d6910b3c2bba275a")
-_E3 = ("tet_contact_e3_bin_frozen_v1.json", "0bda4d5936c412ecff822df8745edbb9fbbaac4c8a438d5f72ff86a6eb10aa0b")
+_E3 = ("tet_contact_e3_bin_frozen_v2.json", "800ba265d1ffa5f6590992840c3ef98f4f4f689125bca86c157f1dcf9fc66ec1")
 _SINGLE = ("tet_contact_single_frozen_v1.json", "bb519f3b21b1ed2cc38995be27593cab94141087849eb4a07aacbe5ab51ba80e")
 CANONICAL_RECIPES = {"E1": _E1, "E2": _E2, "E3": _E3, "single-cube": _SINGLE, "single-ball": _SINGLE}
 GATED_SCENES = ("E1", "E2", "E3")
@@ -63,6 +109,20 @@ P1Q3 = np.array([[2 / 3, 1 / 6, 1 / 6], [1 / 6, 2 / 3, 1 / 6], [1 / 6, 1 / 6, 2 
 # Outward faces of a positively oriented tet (a, b, c, d), as in monolithic_soft_ball._validate_volume.
 TET_FACES = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]])
 CHUNK = 1 << 18
+# Recorded tet contact configuration key -> (solver module, constant) at the run's commit.
+_TET = "newton/_src/solvers/monolithic/tet_contact.py"
+_TET_GEOMETRY = "newton/_src/solvers/monolithic/tet_contact_geometry.py"
+TET_CONSTANTS = {
+    "vertex_fraction": (_TET, "VERTEX_FRACTION"),
+    "direction_weight": (_TET_GEOMETRY, "DIRECTION_WEIGHT"),
+    "distance_smoothing": (_TET, "DISTANCE_SMOOTHING"),
+    "distance_window": (_TET, "DISTANCE_WINDOW"),
+    "distance_terms": (_TET, "DISTANCE_TERMS"),
+    "distance_taper": (_TET, "DISTANCE_TAPER"),
+    "support_width": (_TET, "SUPPORT_WIDTH"),
+}
+# Method file keys the solver takes as given (its resolved value must equal the file's when the file states it).
+TET_METHOD_KEYS = ("normal_stiffness", "thickness", "candidate_padding", "normal_smoothing")
 
 
 def not_available(reason):
@@ -184,6 +244,12 @@ class Body:
         self.sample_triangle = np.repeat(np.arange(len(self.triangles)), 3)
         self.sample_bary = np.tile(P1Q3, (len(self.triangles), 1))
         self.sample_weight = np.repeat(self.rest_area / 3, 3)
+        # Boundary vertices (the solver's vertex samples) and the third of the rest area of their triangles.
+        self.vertices = np.unique(self.triangles)
+        self.vertex_area = np.zeros(len(self.vertices))
+        np.add.at(
+            self.vertex_area, np.searchsorted(self.vertices, self.triangles).ravel(), np.repeat(self.rest_area / 3, 3)
+        )
 
     def tri_points(self, x):
         return x[self.triangles]
@@ -191,6 +257,19 @@ class Body:
     def samples(self, x):
         tri = x[self.triangles][self.sample_triangle]
         return np.einsum("si,sij->sj", self.sample_bary, tri)
+
+    def dcd_samples(self, x):
+        """The solver's sample points of both kinds (P1Q3 points, then boundary vertices) for the DCD approach."""
+        return np.vstack([self.samples(x), x[self.vertices]])
+
+    def tet_samples(self, x, fraction):
+        """The solver's tet-tet samples and weights under the alpha rule: {"p1q3": (points, weights), "vertex":
+        (points, weights)}, weights (1 - alpha) A_t / 3 per P1Q3 point and alpha sum_{t at v} A_t / 3 per vertex
+        (before the direction weight)."""
+        return {
+            "p1q3": (self.samples(x), (1.0 - fraction) * self.sample_weight),
+            "vertex": (x[self.vertices], fraction * self.vertex_area),
+        }
 
 
 def make_bodies(topology):
@@ -270,12 +349,13 @@ def surface_signed_distance(points, tri_points, reach):
     return np.where(inside, -best, best), best_tri, best_bary, inside, deep
 
 
-def sample_distances(body_a, body_b, x, reach):
-    """Signed distances of body_a's samples within ``reach`` of body_b's box to body_b's closed surface.
+def sample_distances(body_a, body_b, x, reach, points=None):
+    """Signed distances of body_a's samples (``points``, default its P1Q3 points) within ``reach`` of body_b's box
+    to body_b's closed surface.
 
     Returns (sample ids, signed d [m], nearest triangle, barycentrics, inside flags, deep flags).
     """
-    samples = body_a.samples(x)
+    samples = body_a.samples(x) if points is None else points
     tb = body_b.tri_points(x)
     near = np.flatnonzero(_overlap(samples, samples, *_aabb(tb), pad=reach))
     if not len(near):
@@ -413,7 +493,150 @@ def load_run(directory):
 
 def judge_files():
     here = Path(__file__).resolve().parent
-    return [Path(__file__).resolve(), here / "cloth_contact_run.py"]
+    # This file and every module it imports: a changed definition anywhere shows in the judge's identity.
+    return [
+        Path(__file__).resolve(),
+        here / "cloth_contact_run.py",
+        here / "tet_contact_oracle.py",
+        here / "tet_contact_scenes.py",
+    ]
+
+
+_OPERATORS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+}
+
+
+def _constant_values(source):
+    """Module-level numeric constants of a Python source: plain number literals and +, -, *, / of numbers and
+    constants defined earlier (the forms tet_contact.py uses)."""
+    values = {}
+
+    def value(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in values:
+            return values[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -value(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in _OPERATORS:
+            return _OPERATORS[type(node.op)](value(node.left), value(node.right))
+        raise ValueError("not a numeric constant expression")
+
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                values[node.targets[0].id] = value(node.value)
+            except (ValueError, KeyError, ZeroDivisionError):
+                pass
+    return values
+
+
+def committed_tet_constants(manifest):
+    """The tet contact module constants (``TET_CONSTANTS``) at the run's commit, read with ``git show`` in the
+    recorded source tree; (constants, None) or (None, reason)."""
+    source, sha = manifest.get("source"), manifest.get("source_sha")
+    if not source or not sha:
+        return None, "the manifest records no source tree or commit"
+    values = {}
+    # A retired source worktree is gone; the commit still lives in the object store shared with the judge's tree.
+    repository = source if Path(source).is_dir() else str(Path(__file__).resolve().parents[2])
+    for path in sorted({path for path, _ in TET_CONSTANTS.values()}):
+        try:
+            text = subprocess.check_output(
+                ["git", "show", f"{sha}:{path}"], cwd=repository, text=True, stderr=subprocess.PIPE
+            )
+        except (OSError, subprocess.CalledProcessError) as failure:
+            detail = getattr(failure, "stderr", None) or str(failure)
+            return None, f"cannot read {path} at {sha} in {repository}: {detail.strip()}"
+        values[path] = _constant_values(text)
+    missing = [f"{path}:{name}" for path, name in TET_CONSTANTS.values() if name not in values[path]]
+    if missing:
+        return None, f"no numeric constant {missing} at {sha}"
+    return {key: values[path][name] for key, (path, name) in TET_CONSTANTS.items()}, None
+
+
+def tet_contact_identity(manifest):
+    """Bind the tet-tet law the judge recomputes: (config, None) with the solver's resolved configuration recorded
+    in the manifest, or (None, reason) when tet contact is on and that record is missing, lacks a constant, differs
+    from the constants at the run's commit or from the method file. Tet contact off: (None, None)."""
+    if manifest["arguments"].get("tet_contact") != "method":
+        return None, None
+    config = manifest.get("tet_contact_config")
+    if not isinstance(config, dict):
+        return None, "tet contact on, but the manifest records no resolved solver configuration (tet_contact_config)"
+    keys = (*TET_CONSTANTS, *TET_METHOD_KEYS)
+    absent = [key for key in keys if not isinstance(config.get(key), (int, float)) or isinstance(config.get(key), bool)]
+    if absent:
+        return None, f"the recorded tet_contact_config lacks numeric {absent}"
+    committed, reason = committed_tet_constants(manifest)
+    if committed is None:
+        return None, reason
+    differing = {key: (config[key], committed[key]) for key in TET_CONSTANTS if config[key] != committed[key]}
+    if differing:
+        return None, f"recorded tet_contact_config differs from the constants at the run's commit: {differing}"
+    method = (manifest.get("method") or {}).get("tet_contact") or {}
+    differing = {
+        key: (config[key], method[key])
+        for key in TET_METHOD_KEYS
+        if key in method and float(method[key]) != config[key]
+    }
+    if differing:
+        return None, f"recorded tet_contact_config differs from the method file: {differing}"
+    if "normal_smoothing" not in method:
+        # The solver then takes the recipe's solver normal_smoothing (the runner passes it to SolverMonolithic).
+        smoothing = ((manifest.get("recipe") or {}).get("solver") or {}).get("normal_smoothing")
+        if smoothing is None or float(smoothing) != config["normal_smoothing"]:
+            return None, (
+                f"recorded tet_contact normal_smoothing {config['normal_smoothing']} is not the recipe's solver "
+                f"normal_smoothing {smoothing} (the method omits it)"
+            )
+    return config, None
+
+
+def tet_tet_penalty(src, dst, x, reach, config):
+    """The solver's tet-tet penalty energy [J] of src's samples against dst at positions x: per sample
+    direction_weight * weight * penalty(s D - eps), D the soft minimum (``soft_min_batch``) over dst's boundary
+    triangles near the samples, s the winding-number sign. Only samples that can be loaded (unsigned d_min below
+    eps + smoothing + kappa log terms, or inside) enter; others carry no energy."""
+    eps, k, smoothing = config["thickness"], config["normal_stiffness"], config["normal_smoothing"]
+    kappa, window = config["distance_smoothing"], config["distance_window"]
+    terms, taper = int(config["distance_terms"]), config["distance_taper"]
+    reach_loaded = eps + smoothing + kappa * np.log(terms)
+    # A loaded outside sample (|d| < reach_loaded) has every triangle of its soft-min window within reach_loaded +
+    # window kappa, so boxes inflated by this pad hold them all, also when the method's smoothing exceeds the padding.
+    pad = max(reach, reach_loaded + window * kappa)
+    tb = dst.tri_points(x)
+    lo, hi = tb.min(axis=1), tb.max(axis=1)
+    energy = 0.0
+    for points, weights in src.tet_samples(x, config["vertex_fraction"]).values():
+        near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=pad))
+        if not len(near):
+            continue
+        d, _, _, inside, _ = surface_signed_distance(points[near], tb, pad)
+        loaded = near[inside | (np.abs(d) < reach_loaded)]
+        if not len(loaded):
+            continue
+        candidates = np.flatnonzero(_overlap(lo, hi, *_aabb(points[loaded]), pad=pad))
+        if not len(candidates):
+            # No triangle near any loaded sample: only samples deep inside are left, and every triangle becomes a
+            # candidate (as in surface_signed_distance), so the result is defined. An inside sample deeper than pad -
+            # window kappa can also have an incomplete window when shallow samples bring candidates. Neither is the
+            # solver's value (the solver uses its frozen candidates and puts no force on a sample that has none), but
+            # every inside sample has intrusion eps + depth > 0.5 eps, so its frame already fails the intrusion gate
+            # and the energy of inside samples never decides a PASS.
+            candidates = np.arange(len(tb))
+        result = tet_contact_oracle.soft_min_batch(
+            points[loaded], tb[candidates], kappa=kappa, window=window, terms=terms, taper=taper
+        )
+        sign = np.where(winding_number(points[loaded], tb) > 0.5, -1.0, 1.0)
+        energy += float(
+            np.sum(config["direction_weight"] * weights[loaded] * penalty(sign * result["D"] - eps, k, smoothing))
+        )
+    return energy
 
 
 def evaluator_identity():
@@ -433,6 +656,8 @@ def evaluator_identity():
         "inputs_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files[1:]},
         "source_sha": git("rev-parse", "HEAD"),
         "file_status": git("status", "--porcelain", "--", *(str(path) for path in files)),
+        # The newton package the judge itself imports (through tet_contact_scenes and cloth_contact_run).
+        "newton": str(Path(importlib.import_module("newton").__file__).resolve()),
     }
 
 
@@ -530,20 +755,29 @@ def plate_energy(recipe, frames, dt, plate_bodies):
 
 
 def relative_approach(src, dst, x_prev, x_now, reach, previous_ids, near_now=None):
-    """Largest normal approach [m] of src samples toward dst between two frames, and the near samples now.
+    """Largest normal approach [m] of src samples (both kinds, ``Body.dcd_samples``) toward dst between two
+    frames, and the near samples now.
 
     Samples within ``reach`` of dst's surface in either frame are compared; the approach is the decrease
     of their signed distance (positive = moving toward or into dst), so a sample that tunnels from just
-    outside to deep inside within one step is caught. Deep samples carry upper-bound depths.
+    outside to deep inside within one step is caught. Both distances are exact: a sample within ``reach``
+    in one frame is within ``reach`` plus the largest motion of the src samples and dst vertices between
+    the frames in the other, so candidate boxes inflated by that pad hold its nearest triangle. (Inflated
+    by ``reach`` alone, a sample beyond reach in one frame kept an upper-bound distance there.)
     """
     if near_now is None:
-        ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach)
+        ids_now, d_now, *_ = sample_distances(src, dst, x_now, reach, points=src.dcd_samples(x_now))
         near_now = ids_now[np.abs(d_now) <= reach]
     union = np.union1d(near_now, previous_ids).astype(np.int64)
     if not len(union):
         return 0.0, near_now
-    a, *_ = surface_signed_distance(src.samples(x_prev)[union], dst.tri_points(x_prev), reach)
-    b, *_ = surface_signed_distance(src.samples(x_now)[union], dst.tri_points(x_now), reach)
+    before, after = src.dcd_samples(x_prev)[union], src.dcd_samples(x_now)[union]
+    tri_before, tri_after = dst.tri_points(x_prev), dst.tri_points(x_now)
+    motion = float(np.max(np.linalg.norm(after - before, axis=1))) + float(
+        np.max(np.linalg.norm(tri_after - tri_before, axis=2))
+    )
+    a, *_ = surface_signed_distance(before, tri_before, reach + motion)
+    b, *_ = surface_signed_distance(after, tri_after, reach + motion)
     return float(max(0.0, np.max(a - b))), near_now
 
 
@@ -600,6 +834,113 @@ def passing_verdict(arguments, rows):
     return "PASS" if acceptance_configuration(arguments, rows) else "PASS_DIAGNOSTIC"
 
 
+def check_gates(gates):
+    """Raise ValueError naming every gates-file field the judge does not understand (a gate it would ignore)."""
+    unknown = [key for key in gates if key not in GATE_FIELDS]
+    for key, fields in GATE_FIELDS.items():
+        if fields is not None and isinstance(gates.get(key), dict):
+            unknown += [f"{key}.{field}" for field in gates[key] if field not in fields]
+    if unknown:
+        raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
+    energy = gates.get("energy") or {}
+    for field, allowed in (("relative_basis", ("without_gravity",)), ("net_increase", ("frame_tolerance",))):
+        if field in energy and energy[field] not in allowed:
+            raise ValueError(f"Gates file energy.{field} is {energy[field]!r}; the judge understands {list(allowed)}")
+
+
+def step_record_problems(run):
+    """Integrity of the record: one step row per attempted request, the published rows' steps exactly
+    1 .. published_steps in order (a deleted, duplicated or reordered row is named), one frame per published step,
+    and for a gated scene (E1-E3) a topology with the recipe's number of bodies."""
+    summary, rows = run.summary, run.steps
+    problems = []
+    published = summary.get("published_steps")
+    if published is None:
+        return ["summary records no published_steps"]
+    attempted = summary.get("attempted_requests")
+    if attempted is None:
+        problems.append("summary records no attempted_requests")
+    elif len(rows) != attempted:
+        problems.append(f"{len(rows)} step rows for {attempted} attempted requests")
+    scene = (run.manifest.get("arguments") or {}).get("scene")
+    if scene in GATED_SCENES and run.topology is not None:
+        expected = len((run.manifest.get("recipe") or {}).get("bodies") or [])
+        decoded = len(run.topology["particle_ranges"])
+        if decoded != expected:
+            problems.append(f"the topology decodes to {decoded} bodies for the recipe's {expected}")
+    steps = [r.get("step") for r in rows if r.get("publication_status") in ("CONVERGED", "STOPPED_ACCEPTED")]
+    if steps != list(range(1, published + 1)):
+        problems.append(f"published step rows {steps[:5]}... ({len(steps)}) are not steps 1..{published}")
+    if run.frames is not None and len(run.frames["step"]) != published + 1:
+        problems.append(f"{len(run.frames['step']) - 1} recorded frames for {published} published steps")
+    return problems
+
+
+def newton_from_source(manifest):
+    """The runner's newton import (``environment.newton``) is the recorded source tree's newton/__init__.py."""
+    imported = (manifest.get("environment") or {}).get("newton")
+    source = manifest.get("source")
+    if not imported or not source:
+        return False
+    return Path(imported).resolve() == (Path(source) / "newton/__init__.py").resolve()
+
+
+def configuration_bound(manifest):
+    """What ran, not only what was asked: the solver's precision and the model's device recorded by the runner equal
+    the arguments."""
+    arguments = manifest.get("arguments") or {}
+    return bool(
+        manifest.get("solver_precision") == arguments.get("precision")
+        and str(manifest.get("device")) == str(arguments.get("device"))
+    )
+
+
+def negative_control(criteria, manifest, acceptance_dir):
+    """Judge a tet-contact-off run as the negative control of an acceptance run: same source commit, recipe bytes and
+    configuration (scene, precision, device, graph), both runs' recorded solver precision and device equal their
+    arguments, both trees clean and unchanged during the run, both runs
+    importing newton from their source tree, this run with tet contact off and judged by a clean judge on the
+    canonical gates (``bind_verdict`` first) with an intact record; confirmed when its bodies strictly intersect
+    (what the acceptance run's contact prevents). Returns the record to store."""
+    acceptance_dir = Path(acceptance_dir)
+    accepted = json.loads((acceptance_dir / "manifest.json").read_text())
+
+    def clean(m):
+        return (
+            m.get("git_status") == ""
+            and not m.get("untracked_files_sha256")
+            and m.get("source_files_changed_during_run") == []
+        )
+
+    configuration = ("scene", "precision", "device", "graph")
+    conditions = {
+        "tet_contact_off": manifest["arguments"].get("tet_contact") == "off",
+        "acceptance_tet_contact_on": accepted["arguments"].get("tet_contact") == "method",
+        "same_source_sha": manifest.get("source_sha") == accepted.get("source_sha"),
+        "same_recipe_sha256": manifest.get("recipe_sha256") == accepted.get("recipe_sha256"),
+        "same_scene": manifest["arguments"].get("scene") == accepted["arguments"].get("scene"),
+        "same_configuration": all(
+            manifest["arguments"].get(key) == accepted["arguments"].get(key) for key in configuration
+        ),
+        "configuration_bound": configuration_bound(manifest) and configuration_bound(accepted),
+        "clean_trees": clean(manifest) and clean(accepted),
+        "newton_from_source": newton_from_source(manifest) and newton_from_source(accepted),
+        "clean_judge": (criteria.get("evaluator") or {}).get("file_status") == "",
+        "canonical_gates": criteria.get("gates_canonical") is True,
+        "intact_record": criteria.get("record_problems") == [],
+        "strict_intersections": int(criteria.get("diagnostics", {}).get("strict_intersection_pairs_max") or 0) > 0,
+    }
+    confirmed = all(conditions.values())
+    return {
+        "verdict": "NEGATIVE_CONTROL_CONFIRMED" if confirmed else "NEGATIVE_CONTROL_NOT_CONFIRMED",
+        "acceptance_run": str(acceptance_dir.resolve()),
+        "acceptance_source_sha": accepted.get("source_sha"),
+        "conditions": conditions,
+        "proves": "without tet contact the bodies of this recipe strictly intersect at this commit, so the "
+        "acceptance run's zero-intersection result is due to the contact",
+    }
+
+
 def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     """Identity conditions a PASS needs, in P9c ladder order; returns (first failed label or None, details)."""
     frozen_method = FROZEN_METHOD if frozen_method is None else Path(frozen_method)
@@ -619,7 +960,8 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
     method_canonical = (
         method_on
         and frozen_method.is_file()
-        and manifest.get("method_sha256") == _sha256(frozen_method)
+        and _sha256(frozen_method) == FROZEN_METHOD_SHA256
+        and manifest.get("method_sha256") == FROZEN_METHOD_SHA256
         and method == json.loads(frozen_method.read_text())
     )
     eps_consistent = method is None or float(method["tet_contact"]["thickness"]) == float(gates["eps_m"])
@@ -628,6 +970,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         and not manifest.get("untracked_files_sha256")
         and manifest.get("source_files_changed_during_run") == []
     )
+    _config, identity_reason = tet_contact_identity(manifest)
     details = {
         "gates_frozen": gates.get("status") == "frozen",
         "recipe_frozen": recipe.get("status") == "frozen",
@@ -638,8 +981,13 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         "method_canonical_or_off": bool(method_canonical) or not method_on,
         "method_canonical_file": str(frozen_method),
         "eps_consistent": bool(eps_consistent),
+        "tet_identity_bound": identity_reason is None,
         "source_clean": bool(source_clean),
+        "newton_from_source": newton_from_source(manifest),
+        "configuration_bound": configuration_bound(manifest),
     }
+    if identity_reason is not None:
+        details["tet_identity_reason"] = identity_reason
     ladder = (
         ("gates_frozen", "PASS_ON_DRAFT_GATES"),
         ("recipe_frozen", "NOT_FROZEN_RECIPE"),
@@ -647,7 +995,10 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
         ("method_on_or_ungated", "METHOD_OFF"),
         ("method_canonical_or_off", "NOT_FROZEN_METHOD"),
         ("eps_consistent", "EPS_MISMATCH"),
+        ("tet_identity_bound", "TET_IDENTITY_MISMATCH"),
         ("source_clean", "DIRTY_SOURCE"),
+        ("newton_from_source", "FOREIGN_NEWTON"),
+        ("configuration_bound", "CONFIGURATION_MISMATCH"),
     )
     failed = next((label for key, label in ladder if not details[key]), None)
     return failed, details
@@ -655,6 +1006,7 @@ def qualification(scene, gates, manifest, *, frozen_method=None, fixtures=None):
 
 def evaluate(run, gates):
     """Compute every criterion of ``gates`` on a loaded run; returns (criteria, per-frame series)."""
+    check_gates(gates)
     manifest, summary = run.manifest, run.summary
     recipe = manifest["recipe"]
     scene = manifest["arguments"]["scene"]
@@ -671,6 +1023,7 @@ def evaluate(run, gates):
         "tet_contact": manifest["arguments"].get("tet_contact"),
         "gates_status": gates.get("status"),
         "evaluator": evaluator_identity(),
+        "runner_newton": (manifest.get("environment") or {}).get("newton"),
         "recipe_sha256": manifest.get("recipe_sha256"),
         "recipe_status": recipe.get("status"),
         "method_sha256": manifest.get("method_sha256"),
@@ -703,6 +1056,7 @@ def evaluate(run, gates):
     intersections = np.zeros(count, dtype=np.int64)
     intersection_first = []
     intrusion_peak = np.zeros(count)
+    intrusion_kind = {"p1q3": np.zeros(count), "vertex": np.zeros(count)}
     inside_samples = np.zeros(count, dtype=np.int64)
     deep_samples = np.zeros(count, dtype=np.int64)
     min_signed = np.full(count, np.inf)
@@ -715,14 +1069,9 @@ def evaluate(run, gates):
     tet_body = np.zeros(len(energy_model.tets), dtype=np.int64)
     for body in bodies:
         tet_body[int(topo["tet_ranges"][body.index][0]) : int(topo["tet_ranges"][body.index][1])] = body.index
-    method = manifest.get("method") or {}
-    method_config = method.get("tet_contact") or {}
-    tet_k = float(method_config.get("normal_stiffness", 0.0)) if method_on else 0.0
-    # The tet-tet penalty law (its smoothing width) is fixed by P9e PR3a, which must define the solver key
-    # tet_contact.normal_smoothing; that key is the single source. Absent, the tet-tet energy is not available.
-    tet_smoothing = method_config.get("normal_smoothing")
-    tet_law_bound = not method_on or isinstance(tet_smoothing, (int, float))
-    tet_smoothing = float(tet_smoothing) if isinstance(tet_smoothing, (int, float)) else 0.0
+    # The tet-tet law: the solver's resolved configuration, bound to the run's commit and the method file.
+    tet_config, tet_identity_reason = tet_contact_identity(manifest)
+    tet_law_bound = tet_identity_reason is None
     previous_near = {}
     weights_all = np.concatenate([b.sample_weight for b in bodies])
     for k in range(count):
@@ -748,18 +1097,23 @@ def evaluate(run, gates):
                 )
             near_now = {}
             for src, dst in ((a, b), (b, a)):
-                ids, d, _, _, inside, deep = sample_distances(src, dst, x, reach)
+                ids, d, _, _, _, _ = sample_distances(src, dst, x, reach, points=src.dcd_samples(x))
                 near_now[(src.index, dst.index)] = ids[np.abs(d) <= reach]
-                if not len(ids):
-                    continue
-                intrusion_peak[k] = max(intrusion_peak[k], float(np.max(np.maximum(0.0, eps - d))))
-                inside_samples[k] += int(inside.sum())
-                deep_samples[k] += int(deep.sum())
-                min_signed[k] = min(min_signed[k], float(d.min()))
-                if tet_k > 0 and tet_law_bound:
-                    tet_energy[k] += float(
-                        np.sum(0.5 * src.sample_weight[ids] * penalty(d - eps, tet_k, tet_smoothing))
-                    )
+                # Intrusion on the solver's two sample kinds (exact distance), reported apart.
+                tb = dst.tri_points(x)
+                for kind, (points, _weights) in src.tet_samples(x, 0.0).items():
+                    near = np.flatnonzero(_overlap(points, points, *_aabb(tb), pad=reach))
+                    if not len(near):
+                        continue
+                    d, _, _, inside, deep = surface_signed_distance(points[near], tb, reach)
+                    peak = float(np.max(np.maximum(0.0, eps - d)))
+                    intrusion_kind[kind][k] = max(intrusion_kind[kind][k], peak)
+                    intrusion_peak[k] = max(intrusion_peak[k], peak)
+                    inside_samples[k] += int(inside.sum())
+                    deep_samples[k] += int(deep.sum())
+                    min_signed[k] = min(min_signed[k], float(d.min()))
+                if tet_config is not None:
+                    tet_energy[k] += tet_tet_penalty(src, dst, x, reach, tet_config)
             for src, dst in ((a, b), (b, a)):
                 key = (src.index, dst.index)
                 if k > 0:
@@ -832,11 +1186,30 @@ def evaluate(run, gates):
                     [np.arange(bodies[i].particles.start, bodies[i].particles.stop) for i in roles["supported"]]
                 )
                 weight = float(mass[supported].sum() * np.linalg.norm(gravity))
-                ratios, reactions = [], []
+                ratios, reactions, momentum = [], [], []
                 for n in window:
                     if split:
                         f_bottom = frames["tet_contact_particle_force"][n][bottom].sum(axis=0)
                         f_upper = frames["tet_contact_particle_force"][n][supported].sum(axis=0)
+                        # Independent of the published split: the supported bodies' momentum balance minus the
+                        # published shape-contact part (contact_particle_force includes the tet-tet force).
+                        shape = (
+                            frames["contact_particle_force"][n][supported]
+                            - frames["tet_contact_particle_force"][n][supported]
+                        ).sum(axis=0)
+                        momentum.append(
+                            (
+                                momentum_contact_force(
+                                    mass[supported],
+                                    frames["v"][n - 1][supported],
+                                    frames["v"][n][supported],
+                                    dt,
+                                    gravity,
+                                )
+                                - shape
+                            )[2]
+                            / weight
+                        )
                     else:
                         f_bottom = momentum_contact_force(
                             mass[bottom], frames["v"][n - 1][bottom], frames["v"][n][bottom], dt, gravity
@@ -858,6 +1231,11 @@ def evaluate(run, gates):
                     else "momentum balance minus published shape-contact force",
                     "max_frame_deviation": float(np.max(np.abs(ratios - 1))),
                     "supported_reaction_ratio_mean": float(np.mean(reactions)),
+                    # Diagnostic, not gated: the momentum balance of the supported bodies (frame velocities) against
+                    # the published split field; how close they must agree has no measured basis yet (E1 is the
+                    # known failure P9e-STACK-01).
+                    "momentum_reaction_ratio_mean": float(np.mean(momentum)) if momentum else None,
+                    "momentum_minus_split_ratio": float(np.mean(momentum) - np.mean(reactions)) if momentum else None,
                     "weight_N": weight,
                     "frames": len(window),
                 }
@@ -868,8 +1246,7 @@ def evaluate(run, gates):
     energy_report = {}
     if not tet_law_bound:
         available["energy_nonincrease"] = not_available(
-            "tet contact on, but the method file states no tet-tet penalty smoothing (normal_smoothing); the "
-            "judge must use the law P9e PR3a implements and does not assume a default"
+            f"tet-tet penalty law not bound: {tet_identity_reason}; the judge does not assume the law"
         )
         energy_phases = []
     for name in energy_phases:
@@ -880,14 +1257,23 @@ def evaluate(run, gates):
             continue
         series = total[window]
         increments = np.diff(series)
-        tolerance = max(
-            gates["energy"]["frame_increment_abs_J"], gates["energy"]["frame_increment_rel"] * abs(series[0])
-        )
+        # Gates v1: the relative term scales |E| at the phase start, gravity potential included (its zero is the
+        # world origin). Gates v2 ("relative_basis": "without_gravity"): E minus the gravity potential, so the
+        # allowance does not depend on where the scene sits; v2 also gates the phase's net change ("net_increase").
+        basis = abs(series[0])
+        if gates["energy"].get("relative_basis") == "without_gravity":
+            basis = abs(float(total[window[0]] - potential[window[0]]))
+        tolerance = max(gates["energy"]["frame_increment_abs_J"], gates["energy"]["frame_increment_rel"] * basis)
+        net_change = float(series[-1] - series[0])
+        passed = bool(increments.max() <= tolerance)
+        if gates["energy"].get("net_increase") == "frame_tolerance":
+            passed = passed and net_change <= tolerance
         energy_report[name] = {
             "max_frame_increment_J": float(increments.max()),
             "tolerance_J": tolerance,
-            "pass": bool(increments.max() <= tolerance),
-            "net_change_J": float(series[-1] - series[0]),
+            "relative_basis_J": basis,
+            "pass": passed,
+            "net_change_J": net_change,
         }
     if energy_phases:
         measured = [r for r in energy_report.values() if "pass" in r]
@@ -909,16 +1295,20 @@ def evaluate(run, gates):
 
     # ---- verdict -----------------------------------------------------------------------
     passed = all(r["pass"] for r in results.values())
+    # A gate the scene has but the record cannot support is a failed gate, not a pass (plan section 5).
     missing = [name for name, entry in available.items() if entry.get("status") == "NOT_AVAILABLE"]
     failed_condition, conditions = qualification(scene, gates, manifest)
     base["qualification"] = conditions
     base["source_clean"] = conditions["source_clean"]
-    if not complete:
+    base["missing_gates"] = {name: available[name].get("reason") for name in missing}
+    record_problems = step_record_problems(run)
+    base["record_problems"] = record_problems
+    if record_problems:
+        verdict = "BROKEN_RECORD"
+    elif not complete:
         verdict = "PARTIAL" if summary["status"] == "PARTIAL" else "FAIL"
-    elif not passed:
+    elif not passed or missing:
         verdict = "FAIL"
-    elif missing:
-        verdict = "INCOMPLETE_CRITERIA"
     else:
         verdict = failed_condition or passing_verdict(manifest["arguments"], rows)
     stopped = summary.get("stopped_steps", [])
@@ -946,11 +1336,12 @@ def evaluate(run, gates):
         "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(1, sum(counts.values())),
         "stopped_steps": stopped[:200],
         "intrusion_p99_m": float(np.percentile(intrusion_peak, 99)) if multi else None,
+        "intrusion_peak_by_kind_m": {kind: float(v.max()) for kind, v in intrusion_kind.items()} if multi else None,
         "intrusion_peak_step": int(steps[int(np.argmax(intrusion_peak))]) if multi else None,
         "intrusion_deep_samples_max": int(deep_samples.max()),
-        "intrusion_scope": "samples within eps + padding of the other body's bounding box; deep samples (inside, "
-        "nearest candidate triangle beyond eps + padding) carry upper-bound depths, so the peak is then an upper "
-        "bound",
+        "intrusion_scope": "P1Q3 and boundary-vertex samples within eps + padding of the other body's bounding box, "
+        "exact nearest distance; deep samples (inside, nearest candidate triangle beyond eps + padding) carry "
+        "upper-bound depths, so the peak is then an upper bound",
         "min_signed_distance_m": float(min_signed.min()) if np.isfinite(min_signed).any() else None,
         "inside_samples_max": int(inside_samples.max()),
         "inside_samples_frames": int(np.count_nonzero(inside_samples)),
@@ -960,7 +1351,8 @@ def evaluate(run, gates):
         "min_det_f_per_body": body_min_det_f.min(axis=0).tolist(),
         "relative_approach_max_m": float(approach.max()),
         "relative_approach_definition": "largest decrease of a sample's signed distance to another body between "
-        "consecutive frames, over samples within eps + padding of it in either frame (normal approach)",
+        "consecutive frames, over the P1Q3 and vertex samples within eps + padding of it in either frame (normal "
+        "approach; exact distances in both frames)",
         "relative_approach_step": int(steps[int(np.argmax(approach))]),
         "shape_penetration_max_m": float(shape_depth.max()) if np.isfinite(shape_depth).any() else None,
         "lateral_slip_max_m": slip,
@@ -971,16 +1363,25 @@ def evaluate(run, gates):
         "non_positive_curvature_count": int(sum(r.get("non_positive_curvature", 0) for r in rows)),
         "near_zero_curvature_count": int(sum(r.get("near_zero_curvature", 0) for r in rows)),
         "regularization_retries_total": int(sum(r["regularization_retries"] for r in rows)),
+        # S-003 restarts from the step start (relative tolerances of those steps refer to r(x_n)).
+        "predictor_fallbacks": int(sum(r.get("predictor_fallbacks") or 0 for r in rows)),
+        "predictor_fallback_steps": [r.get("step") for r in rows if r.get("predictor_fallbacks")][:200],
         "contact_keys_max": max((r.get("contact_keys") or 0 for r in rows), default=None),
         "triplet_count_max": max((r["triplet_count"] for r in rows), default=None),
         "graph_captures_final": rows[-1]["graph_captures"] if rows else None,
         "step_seconds_median": float(np.median(times)) if len(times) else None,
         "step_seconds_max": float(times.max()) if len(times) else None,
-        "tet_contact_counts": not_available(
-            "the solver publishes no tet-contact candidate/active counts before P9e PR3b"
-        )
+        "tet_contact_counts": not_available("the step rows carry no published tet contact summary (tet_contact)")
         if not any("tet_contact" in r for r in rows)
-        else "see steps.jsonl",
+        else {
+            "candidates_max": max(r["tet_contact"]["candidates"] for r in rows if "tet_contact" in r),
+            "active_max": max(r["tet_contact"]["active"] for r in rows if "tet_contact" in r),
+            "compressive_load_n_max": max(r["tet_contact"]["compressive_load_n"] for r in rows if "tet_contact" in r),
+            "solver_max_intrusion_m": max(r["tet_contact"]["max_intrusion_m"] for r in rows if "tet_contact" in r),
+            "inside_samples_max": max(r["tet_contact"]["inside_samples"] for r in rows if "tet_contact" in r),
+            "scope": "the solver's published summary per step (soft-minimum distance); the judge's own intrusion "
+            "uses the exact distance",
+        },
         "energy_scope": "kinetic ("
         + recipe["solver"]["mass_mode"]
         + " mass) + gravity + elastic ("
@@ -988,10 +1389,12 @@ def evaluate(run, gates):
         + ", FP64) + tet-shape penalty (P1Q3 samples, no orientation weight, contact_stiffness and normal_smoothing "
         "of the recipe)"
         + (
-            f" + tet-tet penalty (PRD decision 4: 0.5 weight per direction, g = d - eps, smoothing {tet_smoothing} m "
-            "from the method file; to be bound to the P9e PR3a law)"
-            if tet_k > 0 and tet_law_bound
-            else "; tet-tet penalty NOT_AVAILABLE (law not bound)"
+            " + tet-tet penalty (the solver's law: alpha-rule P1Q3 and vertex samples, soft-minimum distance with "
+            f"kappa {tet_config['distance_smoothing']} m, window {tet_config['distance_window']}, terms "
+            f"{tet_config['distance_terms']}, taper {tet_config['distance_taper']}; smoothing "
+            f"{tet_config['normal_smoothing']} m; from the recorded tet_contact_config, bound to the run's commit)"
+            if tet_config is not None
+            else f"; tet-tet penalty NOT_AVAILABLE ({tet_identity_reason})"
             if not tet_law_bound
             else "; tet-tet penalty is zero (tet contact off)"
         )
@@ -1012,6 +1415,8 @@ def evaluate(run, gates):
         "step": steps,
         "strict_intersections": intersections,
         "intrusion_peak": intrusion_peak,
+        "intrusion_peak_p1q3": intrusion_kind["p1q3"],
+        "intrusion_peak_vertex": intrusion_kind["vertex"],
         "inside_samples": inside_samples,
         "relative_approach": approach,
         "min_det_f": min_det_f,
@@ -1027,12 +1432,27 @@ def evaluate(run, gates):
     return base, series
 
 
+# Verdicts that name a defect of the record or of the judging; nothing replaces them.
+DEMOTIONS = ("BROKEN_RECORD", "NON_CANONICAL_GATES", "DIRTY_JUDGE")
+
+
+def record_digests(directory):
+    """sha256 of the record files a verdict is computed from (manifest, summary, step rows, topology, frames), so a
+    criteria file next to a rewritten record is detected."""
+    directory = Path(directory)
+    summary = json.loads((directory / "summary.json").read_text())
+    names = ["manifest.json", "summary.json", "steps.jsonl", "topology.npz", "initial.npz", *summary.get("chunks", [])]
+    return {name: _sha256(directory / name) for name in names if (directory / name).is_file()}
+
+
 def bind_verdict(criteria, gates_path):
     """Record the gates file and demote a PASS (or PASS_DIAGNOSTIC) judged by non-canonical gates or a modified judge."""
     gates_path = Path(gates_path)
     criteria["gates_file"] = str(gates_path)
     criteria["gates_sha256"] = hashlib.sha256(gates_path.read_bytes()).hexdigest()
-    criteria["gates_canonical"] = gates_path.resolve() == FROZEN_GATES.resolve()
+    criteria["gates_canonical"] = (
+        gates_path.resolve() == FROZEN_GATES.resolve() and criteria["gates_sha256"] == FROZEN_GATES_SHA256
+    )
     if criteria["verdict"] in ("PASS", "PASS_DIAGNOSTIC"):
         if not criteria["gates_canonical"]:
             criteria["verdict"] = "NON_CANONICAL_GATES"
@@ -1046,12 +1466,24 @@ def main(argv=None):
     parser.add_argument("run", type=Path)
     parser.add_argument("--gates", type=Path, default=FROZEN_GATES)
     parser.add_argument("--output", type=Path, help="criteria.json path; defaults inside the run directory")
+    parser.add_argument(
+        "--negative-control-of",
+        type=Path,
+        help="judge this tet-contact-off run as the negative control of the given acceptance run directory",
+    )
     args = parser.parse_args(argv)
     if not args.gates.is_file():
         raise SystemExit(f"Gates file {args.gates} does not exist; pass --gates explicitly")
     gates = json.loads(args.gates.read_text())
-    criteria, series = evaluate(load_run(args.run), gates)
+    run = load_run(args.run)
+    criteria, series = evaluate(run, gates)
     bind_verdict(criteria, args.gates)
+    criteria["record_sha256"] = record_digests(args.run)
+    if args.negative_control_of is not None:
+        criteria["negative_control"] = negative_control(criteria, run.manifest, args.negative_control_of)
+        # A demotion stays: the control's own verdict never replaces it.
+        if criteria["verdict"] not in DEMOTIONS:
+            criteria["verdict"] = criteria["negative_control"]["verdict"]
     output = args.output or args.run / "criteria.json"
     write_json(output, criteria)
     if series:

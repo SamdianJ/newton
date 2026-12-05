@@ -242,6 +242,7 @@ def run(args):
     begin = time.perf_counter()
     calls = []
     zero_accepted_steps = []
+    predictor_fallback_steps = []
     solve = solver._linear.solve_pcg
 
     def measured(*a, **kw):
@@ -264,6 +265,8 @@ def run(args):
             counts[label] += 1
             if stats.variational["zero_accepted_publication"]:
                 zero_accepted_steps.append(step)
+            if stats.predictor_fallbacks:
+                predictor_fallback_steps.append(step)
             row = {
                 "step": step,
                 "time": step * trajectory.dt,
@@ -336,6 +339,9 @@ def run(args):
         "publication_counts": counts,
         "publish_policy": "current_iterate",
         "zero_accepted_steps": zero_accepted_steps,
+        # Steps restarted from their start instead of the inertial prediction (diagnostic).
+        "predictor_fallbacks": len(predictor_fallback_steps),
+        "predictor_fallback_steps": predictor_fallback_steps,
         "published_steps": published,
         "expected_steps": trajectory.steps,
         "last_published_time": published * trajectory.dt,

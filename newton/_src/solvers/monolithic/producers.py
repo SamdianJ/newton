@@ -951,13 +951,33 @@ class ContactProducer(_Producer):
         contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
 
-        def geometry_message(flags, world=None):
-            # The status of every world (of the one named, of several), then the smallest sample that failed.
-            codes = flags.numpy().tolist()
+        def geometry_values(flags, world=None, code=None):
+            # A world's largest code (``code`` when the caller has it), the smallest sample that failed (kept
+            # for the batch, not for each world) and the world's reported codes as bits: what one world's
+            # flags hold. A batch asked as a whole has no such triple.
+            if world is None and contact.pool.world_count > 1:
+                return None
+            world = 0 if world is None else world
+            batch = contact._batch
+            return (
+                int(flags.numpy()[world]) if code is None else int(code),
+                int(batch.flag_key.numpy()[0]),
+                int(batch.flag_seen.numpy()[world]),
+            )
+
+        def geometry_message(flags, world=None, values=None):
             if world is not None:
-                # The smallest failed sample is kept for the batch, not for each world: left out.
-                return f"Invalid contact geometry: {codes[world : world + 1]}"
-            return f"Invalid contact geometry: {[*codes, int(contact._batch.flag_key.numpy()[0])]}"
+                # The world's status; the smallest failed sample is the batch's, and is left out.
+                code = flags.numpy().tolist()[world] if values is None else values[0]
+                return f"Invalid contact geometry: {[code]}"
+            if contact.pool.world_count > 1:
+                # The status of every world, then the smallest sample that failed.
+                codes = flags.numpy().tolist()
+                return f"Invalid contact geometry: {[*codes, int(contact._batch.flag_key.numpy()[0])]}"
+            return f"Invalid contact geometry: {list(geometry_values(flags) if values is None else values)}"
+
+        # The failure of this check carries these values (``_MonolithicProblem._check_failure``).
+        geometry_message.values = geometry_values
 
         self.checks = ((contact, "flags", {}, geometry_message),)
         # With several worlds an incomplete evaluation is the failure of the worlds it is incomplete for, read
@@ -1298,8 +1318,9 @@ class _CableContactProducer(_Producer):
 class _TetContactProducer(_Producer):
     """Add contact between different tet bodies to the rows of the tet particles it touches.
 
-    Tet particles have no material reaction blocks, so the contact adds its residual only. Forces are not
-    published yet (P9e PR3b adds the state fields); ``publish`` keeps the generation check.
+    Tet particles have no material reaction blocks, so the contact adds its residual only. ``publish`` copies the
+    final assembled evaluation's particle forces and diagnostics summary into the state (``tet_contact_*``) and adds
+    the forces to ``contact_particle_force``.
     """
 
     interaction = True
@@ -1311,7 +1332,10 @@ class _TetContactProducer(_Producer):
         super().__init__("tet_contact", np.empty(0, dtype=np.int32))
         self.contact = contact = solver._tet_contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = ((contact, "flags", {}, "Invalid tet contact geometry"),)
+        self.checks = (
+            (contact, "flags", {}, "Invalid tet contact geometry"),
+            (contact, "summary_flags", {}, "Invalid tet contact diagnostics"),
+        )
         self.assembly_checks = ((contact.pool.records, "flags", {}, "Invalid tet contact assembly"),)
 
     def begin_step(self, solver, state_in):
@@ -1358,9 +1382,18 @@ class _TetContactProducer(_Producer):
         self.contact.assemble(assembly)
 
     def publish(self, solver, state):
-        contact = self.contact
+        contact, history = self.contact, state._monolithic_coupled
         if contact.assembled_generation != contact.evaluation_generation:
             raise ValueError("Tet contact forces require the final assembled evaluation")
+        contact.count_inside(state.particle_q)
+        wp.copy(scalar_view(history.tet_contact_particle_force), contact.pool.force.result)
+        wp.copy(history.tet_contact_summary, contact.summary)
+        wp.launch(
+            _add_values,
+            contact.pool.force.result.size,
+            [contact.pool.force.result, scalar_view(history.contact_particle_force)],
+            device=solver.model.device,
+        )
 
 
 def build_producers(solver):

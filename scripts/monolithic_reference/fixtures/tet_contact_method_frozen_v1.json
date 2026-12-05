@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "description": "P9e tet-tet contact method parameters (plan K3, K12), frozen by user approval 2026-11-30. The draft method (tet_contact_method_draft_v1.json) with normal_stiffness 9.6e7 Pa/m, chosen from the PR3b runs at 2064834b (P9e PR-03b section 10): the only swept stiffness that meets the K12 design target of intrusion <= 0.25 eps on E2 (0.110 mm = 0.22 eps; 2.4e7 gives 0.43 eps) and E3 (0.042 mm). E1 is the known failure P9e-STACK-01 and did not take part. Thickness and padding as in the draft; capacities are omitted, so the solver defaults of K3 apply; normal_smoothing is omitted, so the solver's normal_smoothing applies. The runner passes only the tet_contact object to SolverMonolithic.",
+  "tet_contact": {
+    "normal_stiffness": 96000000.0,
+    "thickness": 0.0005,
+    "candidate_padding": 0.0005
+  }
+}

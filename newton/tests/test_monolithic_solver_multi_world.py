@@ -8,12 +8,15 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import warp as wp
 
 import newton
 from newton._src.solvers.monolithic import floating, inspection, iteration, iteration_device
+from newton._src.solvers.monolithic.contact import ContactStatus
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton._src.solvers.monolithic.step_control import PHASES
+from newton.tests import test_monolithic_solver_predictor_fallback as fallback
 from newton.tests import test_monolithic_tet_multibody as tet
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
@@ -1643,6 +1646,372 @@ def test_world_without_an_accepted_trial(test, device):
                     )
 
 
+def _impacts(device, precision, speeds, steps, *, graph=False):
+    """Step the fast tet impact of the predictor-fallback tests, one cube per world, and record every step.
+
+    World ``k`` falls at ``speeds[k]`` [m/s]. At ``fallback.SPEED`` the cube is in contact after the first
+    step and its next inertial prediction holds penetrating samples that the contact geometry check
+    rejects, so the second step restarts from its start; a slower cube does not get there. The records
+    are those of :func:`run`.
+    """
+    gc.collect()
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    template.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, fallback.BOTTOM_Z + 0.5 * fallback.EDGE),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        mesh=fallback.generate_cube(2),
+        particle_radius=fallback.RADIUS,
+        add_surface_mesh_edges=False,
+    )
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.replicate(template, len(speeds))
+    for particle, world in enumerate(builder.particle_world):
+        builder.particle_qd[particle] = (0.0, 0.0, -float(speeds[world]))
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    model = builder.finalize(device=device)
+    solver = fallback.SolverMonolithic(
+        model,
+        precision=fallback.SolverMonolithic.Precision(precision),
+        pcg_mode=fallback.SolverMonolithic.PCGMode.PRODUCTION,
+        use_cuda_graph=graph,
+        tet_rest_density=wp.full(model.tet_count, fallback.DENSITY, dtype=float, device=model.device),
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        friction_velocity_scale=0.01,
+        normal_smoothing=1e-4,
+        material_model="smith_log_stabilized",
+        mass_mode="consistent",
+        min_det_f_guard=0.2,
+        newton_max_iterations=20,
+        line_search_max_iterations=8,
+        linear_max_iterations=300,
+        publish_policy="current_iterate",
+    )
+    state, control = solver.create_state(dt=fallback.DT), solver.create_control()
+    records = []
+    for _ in range(steps):
+        before = world_slices(solver, state)
+        solver.step(state, state, control, None, fallback.DT)
+        stats = solver.last_stats
+        records.append(
+            {
+                "before": before,
+                "after": world_slices(solver, state),
+                "stats": stats,
+                "worlds": stats.variational.get("worlds"),
+                "entries": solver.read_world_results().copy(),
+            }
+        )
+    return records
+
+
+def test_impact_restarts_its_world(test, device):
+    """A world whose prediction the contact geometry check rejects restarts by itself, the others go on.
+
+    Nothing is injected: of three cubes falling onto the ground, one comes in at the speed at which the
+    prediction of its second step penetrates with back-facing samples. That world restarts from its step
+    start and publishes the step; the slower worlds never restart. Every world's steps are those of the
+    world alone, at every position of the fast world.
+    """
+    steps, restart = 3, 1
+    slow = (0.5 * fallback.SPEED, 0.25 * fallback.SPEED)
+    for precision in PRECISIONS:
+        for graph in modes(device):
+            alone = {
+                speed: _impacts(device, precision, [speed], steps, graph=graph) for speed in (fallback.SPEED, *slow)
+            }
+            for place in range(3):
+                speeds = list(slow)
+                speeds.insert(place, fallback.SPEED)
+                records = _impacts(device, precision, speeds, steps, graph=graph)
+                with test.subTest(precision=precision, graph=graph, place=place):
+                    # The fixture: alone, only the fast cube restarts, in its second step, because of the
+                    # contact geometry, and publishes that step.
+                    for speed, single in alone.items():
+                        counts = [record["stats"].predictor_fallbacks for record in single]
+                        test.assertEqual(
+                            counts, [int(speed == fallback.SPEED and step == restart) for step in range(steps)]
+                        )
+                    stats = alone[fallback.SPEED][restart]["stats"]
+                    test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "contact_geometry")
+                    test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+                    for step in range(steps):
+                        test.assertEqual(
+                            records[step]["entries"]["predictor_fallbacks"].tolist(),
+                            [int(step == restart and other == place) for other in range(3)],
+                        )
+                    # The batch names the restart of that world alone. Its reason is the world's own failure,
+                    # which leaves out the smallest failed sample (kept for the batch, not for each world).
+                    named = records[restart]["stats"].variational["predictor_fallback_worlds"]
+                    test.assertEqual([entry is not None for entry in named], [other == place for other in range(3)])
+                    test.assertEqual(
+                        named[place], {"trigger": "contact_geometry", "reason": "Invalid contact geometry: [2]"}
+                    )
+                    test.assertTrue(
+                        stats.variational["predictor_fallback"]["reason"].startswith("Invalid contact geometry: [2, ")
+                    )
+                    for other, speed in enumerate(speeds):
+                        assert_as_alone(
+                            test, records, alone[speed], other, f"{precision} graph {graph} fast at {place}: {other}"
+                        )
+
+
+def _restarting(places, at, trigger):
+    """Return ``(prepare, spoil)``: in step ``at`` the worlds at ``places`` restart from their step start.
+
+    ``"domain"``: the first domain check of the step, that of the inertial
+    prediction, reports those worlds outside. ``"contact_geometry"``: after the
+    step's first contact evaluation, the status and the reported codes of those
+    worlds are set as a rejected sample geometry sets them. Neither occurs by
+    itself in the small scenes; the restart that follows is the solver's own.
+    """
+    current = {}
+
+    def prepare(solver):
+        if trigger == "domain":
+
+            def first_outside(original, several):
+                def reported(*args, **kwargs):
+                    inside = original(*args, **kwargs)
+                    if current.get("step") != at or current.get("done"):
+                        return inside
+                    current["done"] = True
+                    if not several:
+                        return False
+                    return [flag and world not in places for world, flag in enumerate(inside)]
+
+                return reported
+
+            solver._domain = first_outside(solver._domain, False)
+            solver._problem.domain_worlds = first_outside(solver._problem.domain_worlds, True)
+            return
+        batch = solver._contact._batch
+        original = batch.evaluate
+
+        def rejected(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if current.get("step") == at and not current.get("done"):
+                current["done"] = True
+                code = int(ContactStatus.INVALID_GEOMETRY)
+                for array, value in ((batch.flags, code), (batch.flag_seen, 1 << code)):
+                    values = array.numpy().copy()
+                    values[list(places)] = value
+                    array.assign(values)
+            return result
+
+        batch.evaluate = rejected
+
+    def spoil(step, control):
+        current.update(step=step, done=False)
+
+    return prepare, spoil
+
+
+def test_restarts_by_world(test, device):
+    """A world whose inertial prediction cannot be used restarts from its own step start, as alone.
+
+    In the third step one world's prediction is reported outside its local
+    domain, or its first contact evaluation as a rejected sample geometry. That
+    world returns to its step start, is evaluated there and goes on; its record
+    counts the restart. The other worlds keep their prediction: every world's
+    step is the step of that world alone, the restarted one's with the same
+    report.
+    """
+    worlds, steps, at = (0, 1, 2), 4, 2
+    count = len(worlds)
+    for kind, trigger in (("floating", "domain"), ("basic", "contact_geometry")):
+        for precision in PRECISIONS:
+            for graph in modes(device):
+                alone = {world: run(device, kind, [world], precision, steps, graph=graph)[2] for world in worlds}
+                restarted_alone = {}
+                for place in range(count):
+                    prepare, spoil = _restarting([0], at, trigger)
+                    restarted = run(
+                        device, kind, [worlds[place]], precision, steps, graph=graph, prepare=prepare, spoil=spoil
+                    )[2]
+                    restarted_alone[place] = restarted
+                    prepare, spoil = _restarting([place], at, trigger)
+                    _, _, records = run(
+                        device, kind, list(worlds), precision, steps, graph=graph, prepare=prepare, spoil=spoil
+                    )
+                    with test.subTest(kind=kind, trigger=trigger, precision=precision, graph=graph, place=place):
+                        # The fixture: alone, the world restarts in that step, publishes it, and the step
+                        # is not the one it takes from its prediction.
+                        stats = restarted[at]["stats"]
+                        test.assertEqual(stats.predictor_fallbacks, 1)
+                        test.assertEqual(stats.variational["predictor_fallback"]["trigger"], trigger)
+                        test.assertFalse(stats.rolled_back, f"{stats.status}: {stats.failure_reason}")
+                        test.assertNotEqual(restarted[at]["after"], alone[worlds[place]][at]["after"])
+                        for step in range(steps):
+                            expected = [int(step == at and other == place) for other in range(count)]
+                            test.assertEqual(records[step]["entries"]["predictor_fallbacks"].tolist(), expected)
+                            test.assertEqual(records[step]["stats"].predictor_fallbacks, int(step == at))
+                        # The batch names the trigger of each world that restarted; one world's Stats name its own.
+                        named = records[at]["stats"].variational["predictor_fallback_worlds"]
+                        test.assertEqual(
+                            [None if entry is None else entry["trigger"] for entry in named],
+                            [trigger if other == place else None for other in range(count)],
+                        )
+                        if trigger == "domain":
+                            test.assertEqual(named[place], dict(stats.variational["predictor_fallback"]))
+                        else:
+                            # A world's contact failure leaves out the smallest failed sample of the batch.
+                            test.assertEqual(named[place]["reason"], "Invalid contact geometry: [2]")
+                        test.assertNotIn("predictor_fallback_worlds", records[at - 1]["stats"].variational)
+                        for other, world in enumerate(worlds):
+                            assert_as_alone(
+                                test,
+                                records,
+                                restarted if other == place else alone[world],
+                                other,
+                                f"{kind} {trigger} {precision} graph {graph} restarted {place}: {other}",
+                            )
+                # Two worlds restart in the same step, each as alone; the one between them does not.
+                both = (0, count - 1)
+                prepare, spoil = _restarting(list(both), at, trigger)
+                _, _, records = run(
+                    device, kind, list(worlds), precision, steps, graph=graph, prepare=prepare, spoil=spoil
+                )
+                with test.subTest(kind=kind, trigger=trigger, precision=precision, graph=graph, place="first and last"):
+                    expected = [int(other in both) for other in range(count)]
+                    test.assertEqual(records[at]["entries"]["predictor_fallbacks"].tolist(), expected)
+                    test.assertEqual(records[at]["stats"].predictor_fallbacks, len(both))
+                    for other, world in enumerate(worlds):
+                        assert_as_alone(
+                            test,
+                            records,
+                            restarted_alone[other] if other in both else alone[world],
+                            other,
+                            f"{kind} {trigger} {precision} graph {graph} restarted {both}: {other}",
+                        )
+
+
+def test_failure_beside_a_restart(test, device):
+    """A world that fails its first evaluation while another restarts fails as alone; the restart is as alone.
+
+    In the third step one world's first contact evaluation is reported as a rejected sample geometry, and
+    the tets of another world arrive inverted. The first restarts from its step start and publishes; the
+    second fails that same first evaluation with its inverted tet and is rolled back, with the record it
+    has alone; the third steps on.
+    """
+    kind, worlds, steps, at = "basic", (0, 1, 2), 4, 2
+    for precision in PRECISIONS:
+        # ``_mirror_tets`` names a world by its place in the Model: alone, every world is the Model's world 0.
+        boxes = {world: {"worlds": [0]} for world in worlds}
+        alone = {world: run(device, kind, [world], precision, steps)[2] for world in worlds}
+
+        def keep(box):
+            def remember(solver):
+                box["model"] = solver.model
+
+            return remember
+
+        for restarts, inverts in ((0, 1), (2, 0), (1, 2)):
+            prepare, spoil = _restarting([0], at, "contact_geometry")
+            restarted = run(device, kind, [worlds[restarts]], precision, steps, prepare=prepare, spoil=spoil)[2]
+            box = boxes[worlds[inverts]]
+            inverted = run(
+                device, kind, [worlds[inverts]], precision, steps, prepare=keep(box), disturb=_mirror_tets(0, at, box)
+            )[2]
+            batch = {"worlds": list(range(len(worlds)))}
+            restart, spoil = _restarting([restarts], at, "contact_geometry")
+
+            def prepare(solver, restart=restart, batch=batch):
+                batch["model"] = solver.model
+                restart(solver)
+
+            _, _, records = run(
+                device,
+                kind,
+                list(worlds),
+                precision,
+                steps,
+                prepare=prepare,
+                spoil=spoil,
+                disturb=_mirror_tets(inverts, at, batch),
+            )
+            with test.subTest(precision=precision, restarts=restarts, inverts=inverts):
+                # The fixture: alone, the one restarts and publishes, the other fails its evaluation.
+                test.assertEqual(restarted[at]["stats"].predictor_fallbacks, 1)
+                test.assertFalse(restarted[at]["stats"].rolled_back)
+                test.assertEqual(inverted[at]["stats"].status.value, "tet_inversion")
+                test.assertTrue(inverted[at]["stats"].rolled_back)
+                outcome = records[at]["worlds"]
+                test.assertEqual(
+                    (outcome[inverts]["status"], outcome[inverts]["phase"], outcome[inverts]["published"]),
+                    ("tet_inversion", "evaluate", False),
+                )
+                test.assertEqual(outcome[inverts]["failure"], inverted[at]["stats"].failure_reason)
+                test.assertTrue(outcome[restarts]["published"])
+                entries = records[at]["entries"]["predictor_fallbacks"].tolist()
+                test.assertEqual(entries, [int(other == restarts) for other in range(len(worlds))])
+                for other, world in enumerate(worlds):
+                    expected = restarted if other == restarts else inverted if other == inverts else alone[world]
+                    assert_as_alone(
+                        test, records, expected, other, f"{precision} restart {restarts} inverted {inverts}: {other}"
+                    )
+
+
+def test_restarted_world_without_a_trial(test, device):
+    """A restarted world that accepts no trial is rolled back with the failure of that world alone.
+
+    In the third step one world restarts from its step start and no
+    factorization succeeds for it: it stops at its restart point. Publishing
+    that point would discard the step-start momentum, so it is rolled back
+    under every policy. Where the policy alone would have published the stop,
+    the world's failure names the restart, as the failure of one world does;
+    where the policy rolls the stop back anyway, it does not. The other worlds
+    are not affected.
+    """
+    kind, worlds, steps, at = "floating", (0, 1, 2), 4, 2
+    count = len(worlds)
+
+    def both(places):
+        restart, starve = _restarting(places, at, "domain"), _unfactored(places, at)
+
+        def prepare(solver):
+            restart[0](solver)
+            starve[0](solver)
+
+        def spoil(step, control):
+            restart[1](step, control)
+            starve[1](step, control)
+
+        return {"prepare": prepare, "spoil": spoil}
+
+    for precision in PRECISIONS:
+        for policy in ("strict", "current_iterate"):
+            options = {"publish_policy": policy}
+            alone = {world: run(device, kind, [world], precision, steps, **options)[2] for world in worlds}
+            for place in range(count):
+                stuck = run(device, kind, [worlds[place]], precision, steps, **both([0]), **options)[2]
+                _, _, records = run(device, kind, list(worlds), precision, steps, **both([place]), **options)
+                with test.subTest(precision=precision, policy=policy, place=place):
+                    # The fixture: alone, the world restarts, exhausts the regularizations without a trial
+                    # and is rolled back; only where the policy would publish the stop does the failure
+                    # name the restart.
+                    stats = stuck[at]["stats"]
+                    test.assertEqual(stats.status.value, "regularization_exhausted")
+                    test.assertEqual(stats.predictor_fallbacks, 1)
+                    test.assertEqual(stats.variational["accepted_count"], 0)
+                    test.assertTrue(stats.rolled_back)
+                    named = stats.failure_reason.startswith("Restarted step (domain: ")
+                    test.assertEqual(named, policy == "current_iterate", stats.failure_reason)
+                    outcome = records[at]["worlds"][place]
+                    test.assertEqual((outcome["status"], outcome["published"]), ("regularization_exhausted", False))
+                    test.assertEqual(outcome["failure"], stats.failure_reason)
+                    for other, world in enumerate(worlds):
+                        assert_as_alone(
+                            test,
+                            records,
+                            stuck if other == place else alone[world],
+                            other,
+                            f"{precision} {policy} stuck {place}: {other}",
+                        )
+
+
 def _halved(places, at):
     """Return ``(decided, spoil)``: the full-step trials of step ``at`` are rejected for the worlds at ``places``.
 
@@ -1779,9 +2148,11 @@ def test_publication_reads_each_worlds_trials(test, device):
     def prepare(solver):
         original = solver._can_publish_world
 
-        def recorded(status, accepted):
+        def recorded(status, accepted, unmoved):
             seen.append((status, accepted))
-            return original(status, accepted)
+            # No world restarted from its step start in this step.
+            test.assertFalse(unmoved)
+            return original(status, accepted, unmoved)
 
         solver._can_publish_world = recorded
 
@@ -1881,6 +2252,10 @@ for function in (
     test_solves_leave_concluded_worlds_out,
     test_linear_failures_by_world,
     test_world_without_an_accepted_trial,
+    test_impact_restarts_its_world,
+    test_restarts_by_world,
+    test_failure_beside_a_restart,
+    test_restarted_world_without_a_trial,
     test_worlds_leave_the_line_search_at_different_steps,
     test_last_searching_world_fails_its_solve,
     test_publication_reads_each_worlds_trials,

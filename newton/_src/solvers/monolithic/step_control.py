@@ -20,6 +20,7 @@ COUNTERS = (
     "nonlinear_iterations",
     "matrix_assembly_count",
     "regularization_retries",
+    "predictor_fallbacks",
     "line_search_iterations",
     "linear_iterations",
     "linear_scheduled_slots",
@@ -54,6 +55,7 @@ class _ControlRecord:
     nonlinear_iterations: int
     matrix_assembly_count: int
     regularization_retries: int
+    predictor_fallbacks: int  # restarts of the world's step from its start (0 or 1)
     line_search_iterations: int
     linear_iterations: int
     linear_scheduled_slots: int
@@ -99,6 +101,8 @@ class _StepControl:
         self.worlds = [None] * self.world_count
         #: Trials each world accepted in this step.
         self.accepted = [0] * self.world_count
+        #: The restart of each world from the step start in this step: ``None`` or ``(trigger, reason)``.
+        self.restarts = [None] * self.world_count
         #: Each world's own counters and scalars of this step, by the names of the record's fields.
         self.tally = self._empty_tally()
 
@@ -137,7 +141,19 @@ class _StepControl:
         self.phase = self._concluded_phase = "none"
         self.worlds = [None] * self.world_count
         self.accepted = [0] * self.world_count
+        self.restarts = [None] * self.world_count
         self.tally = self._empty_tally()
+
+    def restart(self, world, trigger, reason):
+        """Keep that a world restarted from the step start, with what triggered it; a world restarts once."""
+        if self.restarts[world] is not None:
+            raise RuntimeError(f"World {world} already restarted from the step start; {trigger}: {reason}")
+        self.restarts[world] = (trigger, reason)
+        self.tally["predictor_fallbacks"][world] = 1
+
+    def unmoved(self, world):
+        """Whether a world restarted from the step start and has accepted no trial since."""
+        return self.restarts[world] is not None and self.accepted[world] == 0
 
     def conclude(self, world, status, message=None, phase="none"):
         """Keep the conclusion of one world's Newton loop; a world concludes once.

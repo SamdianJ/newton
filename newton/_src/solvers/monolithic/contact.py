@@ -90,31 +90,37 @@ def _response(dtype, count, device):
     return result
 
 
-# Flags of a staged chunk of several worlds: after status and key come the world count W, the status of each
-# world and the world of each sample of the chunk. A two-entry array is the whole status of one world.
-CHUNK_FLAG_HEADER = 3
+# Flags of a staged chunk of several worlds: after the status, the key and the codes reported (as bits) come the
+# world count W, the status of each world, the codes reported in each world and the world of each sample of the
+# chunk. A three-entry array is the whole status of one world.
+CHUNK_FLAG_HEADER = 4
 
 
 @wp.func
 def _failure(flags: wp.array[int], key: int, status: int):
+    """Report a failed sample: the largest code, the smallest key and, as bit ``status``, every code reported."""
     wp.atomic_max(flags, 0, status)
     wp.atomic_min(flags, 1, key)
-    if flags.shape[0] > 2:
-        worlds = flags[2]
-        sample = CHUNK_FLAG_HEADER + worlds + key
+    wp.atomic_or(flags, 2, 1 << status)
+    if flags.shape[0] > 3:
+        worlds = flags[3]
+        sample = CHUNK_FLAG_HEADER + 2 * worlds + key
         if key >= 0 and sample < flags.shape[0]:
             # The failure of a sample is the failure of its world.
-            wp.atomic_max(flags, CHUNK_FLAG_HEADER + flags[sample], status)
+            world = flags[sample]
+            wp.atomic_max(flags, CHUNK_FLAG_HEADER + world, status)
+            wp.atomic_or(flags, CHUNK_FLAG_HEADER + worlds + world, 1 << status)
         else:
             for world in range(worlds):
                 wp.atomic_max(flags, CHUNK_FLAG_HEADER + world, status)
+                wp.atomic_or(flags, CHUNK_FLAG_HEADER + worlds + world, 1 << status)
 
 
 @wp.func
 def _chunk_failed(flags: wp.array[int], key: int) -> bool:
     """Whether the staging of sample ``key`` is void: its world failed in this chunk."""
-    if flags.shape[0] > 2:
-        sample = CHUNK_FLAG_HEADER + flags[2] + key
+    if flags.shape[0] > 3:
+        sample = CHUNK_FLAG_HEADER + 2 * flags[3] + key
         if key >= 0 and sample < flags.shape[0]:
             return flags[CHUNK_FLAG_HEADER + flags[sample]] != 0
     return flags[0] != 0
@@ -122,11 +128,12 @@ def _chunk_failed(flags: wp.array[int], key: int) -> bool:
 
 @wp.kernel
 def _reset_chunk_flags(flags: wp.array[int]):
-    # Status, key and the status of each world; the world count and the samples' worlds stay.
+    # Status, key, reported codes, and the status and codes of each world; the world count and the samples'
+    # worlds stay.
     i = wp.tid()
     if i == 1:
         flags[i] = 2147483647
-    elif i != 2:
+    elif i != 3:
         flags[i] = 0
 
 
@@ -150,6 +157,7 @@ def _penalty64(gap: Any, stiffness: Any, smoothing: Any):
 def _reset_flags(flags: wp.array[int]):
     flags[0] = 0
     flags[1] = 2147483647
+    flags[2] = 0
 
 
 @wp.kernel

@@ -59,7 +59,9 @@ class MonolithicLinearWorkspace:
     pattern plus the ``triplet_capacity`` of every contact pool that appends to
     it: spatial contact, then cloth, cable and tet contact. A pool reserves
     3 * max_support entries per support slot (three factors); a tet-tet contact
-    has up to 18 support columns and fills one factor, 18 * 18 entries.
+    has up to 30 support columns (``tet_contact.SUPPORT_WIDTH``) and fills all
+    three factors (Gauss-Newton and two soft-minimum curvature directions), up to
+    3 * 30 * 30 entries.
     """
 
     def __init__(
