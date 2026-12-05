@@ -436,11 +436,14 @@ class TestAngularPairTable(unittest.TestCase):
 
     def test_unrepresentable_coefficients_name_the_pair(self):
         """T12: an override coefficient that overflows or rounds to zero in FP32 is rejected with its shape pair
-        (Model coefficients are already FP32)."""
+        when the solver builds its angular term (Model coefficients are already FP32)."""
         model, _ = resting_scene()
         for value in (1e39, 1e-50):
-            with self.subTest(value=value):
-                run = solver_for(
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, r"shape pair \('low', 'ground'\).*float32"),
+            ):
+                solver_for(
                     model,
                     precision=SolverMonolithic.Precision.FP32,
                     contact_friction={
@@ -448,8 +451,6 @@ class TestAngularPairTable(unittest.TestCase):
                         "overrides": [{"pair": ("low", "ground"), "mu": 0.4, "mu_torsional": value}],
                     },
                 )
-                with self.assertRaisesRegex(ValueError, r"shape pair \('low', 'ground'\).*float32"):
-                    _AngularFriction(run._contact, run._friction)
         run = solver_for(
             model,
             contact_friction={
