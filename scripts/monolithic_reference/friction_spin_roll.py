@@ -251,7 +251,7 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--precision", choices=("fp32", "fp64"), default="fp32")
     parser.add_argument("--no-cuda-graph", action="store_true", help="diagnostic runs only")
-    parser.add_argument("--max-time", type=float, help="stop early (the run is PARTIAL, never COMPLETE)")
+    parser.add_argument("--max-time", type=float, help="stop here when it is before the end (the run is PARTIAL)")
     parser.add_argument("--output", type=Path, required=True)
     argv = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(argv)
