@@ -88,10 +88,7 @@ also records every checkpoint's true residual norms and cannot be captured in a
 CUDA graph. PCG has no stagnation exit: it iterates until its tolerance or
 ``linear_max_iterations``. Constructor options are validated before the Model is
 inspected. Regularized direction retries use the same schedule for every scene,
-starting without regularization. A finite nonpositive tangent diagonal can
-arise on a curved contact. Its positive scaling metric uses the inertial
-diagonal minus the signed tangent diagonal, subject to the usual floor. The
-assembled operator retains its signed curvature for PCG and its posterior check.
+starting without regularization.
 
 FREE rigid actors predict translation and rotation from their current velocities;
 this changes the Newton starting point, not the discrete inertial equation.

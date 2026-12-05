@@ -722,9 +722,9 @@ def test_pcg_plan_survives_absolute_tolerance(test, device):
 
 
 def test_scaling_guards(test, device):
-    """Reject invalid mass and nonfinite assembled entries before applying floors."""
+    """Reject nonpositive or nonfinite raw and dynamic diagonals before applying floors."""
     for source in ["raw", "dynamic"]:
-        for value in ([0.0, -1.0] if source == "dynamic" else []) + [float("nan"), float("inf")]:
+        for value in [0.0, -1.0, float("nan"), float("inf")]:
             workspace, generation = _ready_system(device, contact=False)
             dynamic = np.ones(11, dtype=np.float32)
             if source == "dynamic":
@@ -745,14 +745,17 @@ def test_scaling_guards(test, device):
 def test_invalid_scaling_rows_both_precisions(test, device):
     """Rows that remain assembly errors fail the scaling in FP32 and FP64 alike.
 
-    Kernel-level: a missing sparse diagonal (NaN sentinel), a nonfinite assembled entry and a nonpositive or
-    nonfinite dynamic diagonal each set INVALID_DIAGONAL (10); a valid row alone does not.
+    Kernel-level: a missing sparse diagonal (NaN sentinel), a nonfinite or nonpositive assembled entry and a
+    nonpositive or nonfinite dynamic diagonal each set INVALID_DIAGONAL (10); a valid row alone does not.
     """
     nan, inf = float("nan"), float("inf")
     invalid = (
         ("missing diagonal", nan, 8.0),
         ("infinite entry", inf, 8.0),
         ("negative infinite entry", -inf, 8.0),
+        ("zero entry", 0.0, 8.0),
+        ("negative entry", -12.0, 8.0),
+        ("negative entry below the floor", -1e-30, 8.0),
         ("zero dynamic", 1.0, 0.0),
         ("negative dynamic", 1.0, -1.0),
         ("nonfinite dynamic", 1.0, nan),
@@ -778,21 +781,23 @@ def test_invalid_scaling_rows_both_precisions(test, device):
                 test.assertEqual(int(status.numpy()[0]), 0 if label == "valid" else 10)
 
 
-def test_signed_contact_diagonal(test, device):
-    """A finite negative tangent can be scaled and shifted while preserving the physical matrix."""
-    workspace, generation = _ready_system(device, contact=False)
-    values = workspace.k_global_scalar_bsr.values.numpy()
-    values[0] = -12.0
-    workspace.k_global_scalar_bsr.values.assign(values)
-    mass = wp.full(11, 8.0, dtype=wp.float32, device=device)
-    test.assertEqual(
-        workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation), MonolithicLinearStatus.SUCCESS
-    )
-    test.assertEqual(workspace.densify_for_test(generation=generation).raw_matrix[0, 0], -12.0)
-    test.assertEqual(workspace.set_regularization(1.0, generation=generation), MonolithicLinearStatus.SUCCESS)
-    oracle = workspace.densify_for_test(generation=generation)
-    test.assertGreater(oracle.scaled_matrix[0, 0], 0)
-    test.assertTrue(np.all(np.isfinite(oracle.scale)))
+def test_nonpositive_scaling_diagonal(test, device):
+    """A finite nonpositive assembled diagonal remains an assembly error, also when the inertia is positive.
+
+    RIGID-DIAG-01 (a contact row of -12.18 against +8.52 inertia) is not regularized in the scaling; fork PR #16's
+    signed metric was taken out in stage P11 (user 2026-12-05) pending its own spike.
+    """
+    for raw in (-12.0, 0.0):
+        with test.subTest(raw=raw):
+            workspace, generation = _ready_system(device, contact=False)
+            values = workspace.k_global_scalar_bsr.values.numpy()
+            values[0] = raw
+            workspace.k_global_scalar_bsr.values.assign(values)
+            mass = wp.full(11, 8.0, dtype=wp.float32, device=device)
+            test.assertEqual(
+                workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation),
+                MonolithicLinearStatus.INVALID_DIAGONAL,
+            )
 
 
 def test_missing_scaling_diagonal(test, device):
@@ -1139,7 +1144,7 @@ for device in get_test_devices():
         test_pcg_dense_and_allocations,
         test_pcg_plan_survives_absolute_tolerance,
         test_scaling_guards,
-        test_signed_contact_diagonal,
+        test_nonpositive_scaling_diagonal,
         test_missing_scaling_diagonal,
         test_invalid_scaling_rows_both_precisions,
         test_lambda_and_warm_start,

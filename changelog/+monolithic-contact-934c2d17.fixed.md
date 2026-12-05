@@ -1,1 +1,1 @@
-Allow regularization of finite nonpositive tangent diagonals in SolverMonolithic, report unsupported contact source types, and expose box surface sampling density and per-contact gap and normal force diagnostics.
+Report unsupported contact source types in SolverMonolithic, and expose box surface sampling density and per-contact gap and normal force diagnostics.
