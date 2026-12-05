@@ -153,6 +153,16 @@ def _steps(t, *, stopped=(), scene_arrays=None):
     return arrays, counts
 
 
+def _settle(recipe, clearance=-1e-6, status=0):
+    """The settle arrays of an E3 record: one row per recipe settle step."""
+    n = round(recipe.get("settle_s", 0.0) / recipe["dt_s"])
+    return {
+        "settle_status": np.full(n, status, dtype=np.int64),
+        "settle_newton_iterations": np.ones(n, dtype=np.int64),
+        "settle_clearance_m": np.full(n, clearance),
+    }
+
+
 def _committed(manifest, gates_bytes, *, recipe_status="FROZEN", method_status="FROZEN", gates_status="FROZEN"):
     """A committed_fixture double: the run's own copies are the committed files, with the given statuses."""
     table = {
@@ -565,6 +575,31 @@ class TestRates(unittest.TestCase):
         pending = {"e3": fc.evaluate_e3(self.spin("spin_sphere"), self.e3, {}, "spin_sphere")}
         self.assertIn("FAIL", {r["result"] for r in fc.judge(self.checks("E3", "spin_sphere", "e3."), pending)})
 
+    def test_e3_settle_is_judged(self):
+        """The recipe's settle precedes the record: its clearance counts toward the penetration, and a record whose
+        settle steps are missing or did not converge is not a complete window."""
+        arrays = self.spin("spin_sphere")
+        self.assertEqual(fc.evaluate_e3(arrays, self.e3, METHOD3, "spin_sphere")["penetration_m"], 0.0)
+        deep = {**arrays, **_settle(self.e3, clearance=-2e-4)}
+        self.assertAlmostEqual(fc.evaluate_e3(deep, self.e3, METHOD3, "spin_sphere")["penetration_m"], 2e-4)
+        checks = [c for c in self.checks("E3", "spin_sphere", "e3.") if c["metric"] == "e3.penetration_m"]
+        measured = {"e3": fc.evaluate_e3(deep, self.e3, METHOD3, "spin_sphere")}
+        self.assertEqual(fc.judge(checks, measured)[0]["result"], "FAIL")
+        end = self.e3["cases"]["spin_sphere"]["end_s"]
+        for settle, problem in (
+            (_settle(self.e3), None),
+            ({}, "0 settle steps, not the recipe's 25"),
+            (_settle(self.e3, status=1), "a settle step did not converge"),
+        ):
+            with self.subTest(problem=problem):
+                steps, counts = _steps(arrays["t"], scene_arrays={**arrays, **settle})
+                manifest = {"scene": "E3", "case": "spin_sphere", "status": "COMPLETE", "planned_end_s": end}
+                manifest.update(counts=counts, rollbacks=[])
+                metrics = fc.step_metrics(manifest, steps, self.e3)
+                self.assertEqual(metrics["window_complete"], problem is None, metrics["window_problem"])
+                if problem:
+                    self.assertIn(problem, metrics["window_problem"])
+
     def test_negative_controls(self):
         frozen = _frozen(_gates())["scenes"]["E3"]["cases"]
         for case, arrays, parent in (
@@ -773,7 +808,7 @@ class TestCommandLine(unittest.TestCase):
         for case in ("spin_sphere", "spin_sphere_off"):
             t = _times(e3["cases"][case]["end_s"], e3["dt_s"])
             spin = np.full_like(t, e3["cases"][case]["omega0_rad_per_s"])
-            arrays[case] = _steps(t, scene_arrays={"spin_rate": spin, "clearance_m": np.zeros_like(t)})
+            arrays[case] = _steps(t, scene_arrays={"spin_rate": spin, "clearance_m": np.zeros_like(t), **_settle(e3)})
         main = _Run(self.dir / "src", scene="E3", case="spin_sphere", arrays=arrays["spin_sphere"][0])
         main.manifest.update(counts=arrays["spin_sphere"][1], planned_end_s=e3["cases"]["spin_sphere"]["end_s"])
         control = _Run(self.dir / "src", scene="E3", case="spin_sphere_off", arrays=arrays["spin_sphere_off"][0])

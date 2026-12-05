@@ -76,6 +76,19 @@ class TestScene(unittest.TestCase):
         spin, downhill, clearance = scene.sample()
         self.assertEqual((spin, downhill), (3.0, 0.0))
         self.assertTrue(-1e-4 < clearance < 0.0, clearance)
+        settle = scene.settle
+        np.testing.assert_array_equal(settle["settle_status"], np.zeros(25))
+        self.assertTrue(np.all(settle["settle_newton_iterations"] >= 0))
+        self.assertEqual(settle["settle_clearance_m"][-1], clearance)
+        self.assertTrue(np.all(settle["settle_clearance_m"] > -1e-4), settle["settle_clearance_m"].min())
+
+    def test_a_settle_step_that_does_not_converge_fails_the_scene(self):
+        recipe, method = _inputs()
+        with (
+            mock.patch.object(friction_spin_roll, "publication", return_value="STOPPED_ACCEPTED"),
+            self.assertRaisesRegex(RuntimeError, "'spin_sphere': settle step 0 is STOPPED_ACCEPTED"),
+        ):
+            friction_spin_roll.SpinRollScene(recipe, method, "spin_sphere", device="cpu", precision="fp64")
 
     def test_rollout_records_the_angular_pair(self):
         """A spinning sphere slides (|phi| = omega dt >> omega_s dt): its torque is -mu_t N kappa about the normal."""
@@ -210,6 +223,24 @@ class TestRollout(unittest.TestCase):
         for name in ("downhill_m", "clearance_m"):
             self.assertEqual(len(arrays[name]), len(arrays["t"]))
 
+    def test_settle_arrays_join_the_record(self):
+        recipe, method = _inputs()
+        scene = _FakeScene([], recipe["dt_s"])
+        scene.settle = {
+            "settle_status": np.zeros(3, dtype=np.int64),
+            "settle_newton_iterations": np.ones(3, dtype=np.int64),
+            "settle_clearance_m": np.array([-1e-5, -3e-5, -2e-5]),
+        }
+        scene.settle_generation = scene.generation = 3
+        with mock.patch.object(friction_spin_roll, "SpinRollScene", return_value=scene):
+            arrays, summary = friction_spin_roll.rollout(
+                recipe, method, "spin_sphere", device="cpu", precision="fp32", use_cuda_graph=False, max_time=0.004
+            )
+        self.assertIsNone(summary["error"])
+        self.assertEqual(summary["settle_steps"], 3)
+        np.testing.assert_array_equal(arrays["settle_clearance_m"], [-1e-5, -3e-5, -2e-5])
+        self.assertEqual(len(arrays["h"]), 2)
+
     def test_angular_diagnostics_follow_the_pairs(self):
         _, arrays, summary = self.run_script([], max_time=0.004)
         self.assertIsNone(summary["angular_pairs"])
@@ -268,6 +299,12 @@ class TestRunnerRecord(unittest.TestCase):
             "regularization_retries": np.zeros(n, dtype=np.int64),
             "predictor_fallbacks": np.zeros(n, dtype=np.int64),
         }
+        settle = round(recipe.get("settle_s", 0.0) / recipe["dt_s"])
+        arrays.update(
+            settle_status=np.zeros(settle, dtype=np.int64),
+            settle_newton_iterations=np.ones(settle, dtype=np.int64),
+            settle_clearance_m=np.full(settle, -2e-6),
+        )
         summary = {
             "counts": {"CONVERGED": n, "STOPPED_ACCEPTED": 0},
             "stopped_steps": [],
@@ -308,7 +345,7 @@ class TestRunnerRecord(unittest.TestCase):
         self.assertTrue(metrics["steps"]["window_complete"], metrics["steps"]["window_problem"])
         # The analytic record reads back as the analytic deceleration.
         self.assertLess(metrics["e3"]["deceleration_relative_error"], 1e-9)
-        self.assertAlmostEqual(metrics["e3"]["penetration_m"], 1e-6)
+        self.assertAlmostEqual(metrics["e3"]["penetration_m"], 2e-6)  # the settle's deepest clearance
         self.assertEqual(manifest["configuration"]["mounts"], [])
 
     def test_a_stop_before_the_end_is_partial(self):

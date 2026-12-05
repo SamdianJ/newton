@@ -15,7 +15,8 @@ top face is the plane (tilted about y by the case's incline): spin cases turn ab
 angular velocity scale and the translational velocity scale come from the method's E3 section. A rollback ends
 the run (the method retries none). Each published time records ``spin_rate`` (the angular velocity along the
 normal) or ``downhill_m`` (the centre's displacement down the slope), and ``clearance_m`` (the lowest body point
-above the plane). Diagnostics per published step: the angular friction pair's step-start load N and coherence κ
+above the plane). The recipe's settle (version 2) precedes the record: every settle step must converge, and its
+status, iterations and clearance are kept as ``settle_*`` arrays (the judge counts their penetration). Diagnostics per published step: the angular friction pair's step-start load N and coherence κ
 (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation (absent when the case builds
 no angular term, e.g. the negative controls); the summary names the pairs and their coefficients. ``friction_criteria`` judges the
 record offline.
@@ -144,14 +145,8 @@ class SpinRollScene:
         )
         self.state = self.solver.create_state(dt=self.dt)
         self.control = self.solver.create_control()
-        # The body starts at zero clearance, inside the penalty smoothing band; the recipe's settle time lets it
-        # come to rest on the plane before the recorded motion starts (no settle in recipe version 1).
-        for _ in range(round(recipe.get("settle_s", 0.0) / self.dt)):
-            self.solver.step(self.state, self.state, self.control, dt=self.dt)
-            if self.solver.last_stats.rolled_back:
-                raise RuntimeError(
-                    f"E3 case {case!r}: the settle step rolled back ({self.solver.last_stats.status.value})"
-                )
+        self.start = self.state.joint_q.numpy()[:3].astype(np.float64).copy()
+        self._settle(case, round(recipe.get("settle_s", 0.0) / self.dt))
         qd = self.state.joint_qd.numpy()
         qd[:] = 0.0
         if spec["kind"] == "spin":
@@ -164,6 +159,28 @@ class SpinRollScene:
         self.state.joint_qd.assign(qd)
         self.solver.reset_state(self.state, dt=self.dt)
         self.start = self.state.joint_q.numpy()[:3].astype(np.float64).copy()
+
+    def _settle(self, case, steps):
+        """The body starts at zero clearance, inside the penalty smoothing band; the recipe's settle time lets it come
+        to rest on the plane before the recorded motion starts (no settle in recipe version 1). Every settle step
+        must converge; its status, iterations and clearance are kept in ``settle``."""
+        rows = {"settle_status": [], "settle_newton_iterations": [], "settle_clearance_m": []}
+        generation = 0
+        for index in range(steps):
+            self.solver.step(self.state, self.state, self.control, dt=self.dt)
+            stats = self.solver.last_stats
+            label = publication(stats, self.solver.get_contact_forces(self.state), previous_generation=generation)
+            if label != "CONVERGED":
+                raise RuntimeError(
+                    f"E3 case {case!r}: settle step {index} is {label} ({stats.status.value}); the recorded motion "
+                    "must start from a converged rest"
+                )
+            generation = stats.step_generation
+            rows["settle_status"].append(STATUS_CODE[label])
+            rows["settle_newton_iterations"].append(stats.nonlinear_iterations)
+            rows["settle_clearance_m"].append(self.sample()[2])
+        self.settle = {name: np.asarray(values) for name, values in rows.items()}
+        self.settle_generation = generation
 
     def sample(self):
         """(spin rate along the normal [rad/s], downhill displacement [m], clearance above the plane [m])."""
@@ -206,7 +223,7 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         pairs = {"shapes": angular.pair_shapes.numpy().tolist(), "mu": angular.pair_mu.numpy().tolist()}
         steps.update(angular_load=[], angular_coherence=[], angular_torque=[])
     labels, stopped, rollbacks, error = Counter(), [], [], None
-    generation, h = 0, scene.dt
+    generation, h = getattr(scene, "settle_generation", 0), scene.dt
     try:
         while rows["t"][-1] < stop_time - 1e-10:
             h = min(scene.dt, stop_time - rows["t"][-1])
@@ -245,6 +262,9 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         error = f"{type(failure).__name__} after {rows['t'][-1]:.6f} s: {failure}"
     arrays = {k: np.asarray(v) for k, v in rows.items()}
     arrays.update({k: np.asarray(v) for k, v in steps.items()})
+    settle = getattr(scene, "settle", None)
+    if settle is not None and len(settle["settle_status"]):
+        arrays.update(settle)
     summary = {
         "counts": {"CONVERGED": labels["CONVERGED"], "STOPPED_ACCEPTED": labels["STOPPED_ACCEPTED"]},
         "stopped_steps": stopped,
@@ -253,6 +273,7 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         "reached_s": float(rows["t"][-1]),
         "memory": _memory(solver.model.device),
         "angular_pairs": pairs,
+        "settle_steps": 0 if settle is None else len(settle["settle_status"]),
     }
     if pairs is None:
         summary["angular_pairs_absent"] = "the case builds no angular friction term (mu_torsional = mu_rolling = 0)"

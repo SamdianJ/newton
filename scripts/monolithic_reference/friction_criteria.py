@@ -15,7 +15,10 @@ incline, E3 torsional and rolling friction. A run directory holds
 - E1: ``positions``, ``grips``, ``loads``, ``contact_y`` (``cable_hitch``);
 - E2: ``downhill_m`` and ``clearance_m``, one column per recipe group;
 - E3: ``spin_rate`` (spin cases) or ``downhill_m`` (roll and incline cases),
-  and ``clearance_m``.
+  and ``clearance_m``; with a recipe ``settle_s``, ``settle_status``,
+  ``settle_newton_iterations`` and ``settle_clearance_m`` for each settle step
+  before the record (all CONVERGED; their clearance counts toward the
+  penetration).
 
 The verdict is REFUSED when the record cannot be trusted as a record of what
 ran or is not bound to its inputs: an unfinished record, no 40-character
@@ -284,6 +287,13 @@ def step_metrics(manifest, arrays, recipe):
     for name in required:
         if name not in arrays or len(arrays[name]) != len(t):
             problems.append(f"the record has no {name} sample for every published time")
+    if manifest.get("scene") == "E3":
+        settle = round(recipe.get("settle_s", 0.0) / recipe["dt_s"])
+        status_settle = arrays.get("settle_status", np.zeros(0, dtype=np.int64))
+        if len(status_settle) != settle or len(arrays.get("settle_clearance_m", ())) != settle:
+            problems.append(f"the record has {len(status_settle)} settle steps, not the recipe's {settle}")
+        elif np.any(status_settle != 0):
+            problems.append("a settle step did not converge")
     if not np.isin(status, (0, 1)).all():
         problems.append("a per-step status is neither CONVERGED (0) nor STOPPED_ACCEPTED (1)")
     elif len(status) == len(h) and (
@@ -389,13 +399,15 @@ def evaluate_e3(arrays, recipe, method, case):
     spec = recipe["cases"][case]
     body, kind = recipe["bodies"][spec["body"]], spec["kind"]
     t, clearance = arrays["t"], arrays["clearance_m"]
+    # The settle before the record (recipe settle_s) counts toward the penetration.
+    lowest = np.concatenate((clearance, arrays.get("settle_clearance_m", np.zeros(0)))).min()
     g, omega_s = recipe["gravity_m_per_s2"], method.get("angular_friction_velocity_scale")
     mass, radius = body["mass_kg"], body["radius_m"]
     theta = np.radians(spec.get("incline_deg", 0.0))
     normal = mass * g * np.cos(theta)
     start, end = spec["fit_window_s"]
     window = (t >= start - TIME_TOL) & (t <= end + TIME_TOL)
-    out = {"kind": kind, "penetration_m": float(max(0.0, -np.min(clearance)))}
+    out = {"kind": kind, "penetration_m": float(max(0.0, -lowest))}
     if kind == "spin":
         omega = arrays["spin_rate"].astype(np.float64)
         inertia = body["spin_inertia_kg_m2"]
