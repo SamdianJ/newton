@@ -123,7 +123,8 @@ The inspection capture (schema 4) includes ``contact_gap`` [m] and
 ``contact_normal_force`` [N] for each published shape-contact pool record,
 in ``contact_identity`` order. The gap includes the contact offsets. The force
 is the magnitude of the applied normal component after orientation weighting.
-Separate cloth point-cloud and cable self-contact pools have their own diagnostics.
+The cloth point-cloud, cable and tet-tet contact pools are not included;
+they report through their own diagnostics.
 ``load_capture`` accepts only the current schema version.
 
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.

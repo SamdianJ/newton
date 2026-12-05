@@ -17,6 +17,7 @@ from newton._src.solvers.monolithic.bsr import (
     _accumulate_monolithic_internal_x_block,
     _append_monolithic_contact_factor_triplets,
     _append_monolithic_scalar_triplet,
+    _build_monolithic_symmetric_scaling,
     _reserve_monolithic_contact_factor,
 )
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
@@ -741,6 +742,42 @@ def test_scaling_guards(test, device):
                 workspace.operator.matvec(workspace.scale, scratch, scratch, 1.0, 0.0)
 
 
+def test_invalid_scaling_rows_both_precisions(test, device):
+    """Rows that remain assembly errors fail the scaling in FP32 and FP64 alike.
+
+    Kernel-level: a missing sparse diagonal (NaN sentinel), a nonfinite assembled entry and a nonpositive or
+    nonfinite dynamic diagonal each set INVALID_DIAGONAL (10); a valid row alone does not.
+    """
+    nan, inf = float("nan"), float("inf")
+    invalid = (
+        ("missing diagonal", nan, 8.0),
+        ("infinite entry", inf, 8.0),
+        ("negative infinite entry", -inf, 8.0),
+        ("zero dynamic", 1.0, 0.0),
+        ("negative dynamic", 1.0, -1.0),
+        ("nonfinite dynamic", 1.0, nan),
+    )
+    for dtype in (wp.float32, wp.float64):
+        for label, raw, dynamic in (("valid", 4.0, 8.0), *invalid):
+            with test.subTest(dtype=dtype.__name__, row=label):
+                status = wp.zeros(1, dtype=int, device=device)
+                wp.launch(
+                    _build_monolithic_symmetric_scaling,
+                    1,
+                    [
+                        wp.array([raw], dtype=dtype, device=device),
+                        wp.array([dynamic], dtype=dtype, device=device),
+                        dtype(1e-6),
+                        wp.zeros(1, dtype=dtype, device=device),
+                        wp.zeros(1, dtype=dtype, device=device),
+                        wp.zeros(1, dtype=int, device=device),
+                        status,
+                    ],
+                    device=device,
+                )
+                test.assertEqual(int(status.numpy()[0]), 0 if label == "valid" else 10)
+
+
 def test_signed_contact_diagonal(test, device):
     """A finite negative tangent can be scaled and shifted while preserving the physical matrix."""
     workspace, generation = _ready_system(device, contact=False)
@@ -1104,6 +1141,7 @@ for device in get_test_devices():
         test_scaling_guards,
         test_signed_contact_diagonal,
         test_missing_scaling_diagonal,
+        test_invalid_scaling_rows_both_precisions,
         test_lambda_and_warm_start,
         test_pcg_curvature_guards,
         test_pcg_true_block_gate_and_replacement,
