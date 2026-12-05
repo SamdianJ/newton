@@ -27,6 +27,7 @@ normal, counted in ``cancelled``) contributes nothing.
 This module builds the table and the kinematics only; the friction law and its producer come later (P9f PR3b).
 """
 
+import json
 import math
 from typing import Any
 
@@ -667,6 +668,7 @@ class _AngularFriction:
             "pairs": [[int(a), int(b)] for a, b in pairs],
             "pair_mu": np.asarray(mus, dtype=np.float64).reshape(-1, 2).tolist(),
         }
+        self.identity = np.frombuffer(json.dumps(self.config, sort_keys=True).encode(), dtype=np.uint8)
 
     def buffers(self):
         """Every owned device array, for graph bindings."""

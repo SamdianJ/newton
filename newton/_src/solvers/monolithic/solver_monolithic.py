@@ -27,6 +27,7 @@ from .cable_system import CableBlock
 from .cloth_contact_point_cloud import _PointCloudContact
 from .cloth_system import ClothBlock
 from .config import GLOBALIZATION, MonolithicConfig
+from .contact_angular import _AngularFriction, angular_velocity_scale
 from .contact_forces import MonolithicContactForces
 from .contact_friction import ContactFriction
 from .contact_pipeline import _PooledContactObjective, _SpatialContactObjective
@@ -311,6 +312,7 @@ class SolverMonolithic(SolverBase):
         self_collision=None,
         tet_contact=None,
         contact_friction=None,
+        angular_friction_velocity_scale=0.1,
     ):
         # Reject invalid options before building actors or allocating storage.
         options = MonolithicConfig(
@@ -533,6 +535,18 @@ class SolverMonolithic(SolverBase):
         )
         if friction is not None:
             friction.check_overrides()
+        # Torsional and rolling friction of rigid and link pairs: built only when a pair has an angular coefficient,
+        # so scenes without one keep their structure and arithmetic.
+        angular_velocity_scale(angular_friction_velocity_scale, self._numpy_dtype)
+        self._angular = None
+        if self._friction.angular and self._contact.actor_samples is not None:
+            angular = _AngularFriction(
+                self._contact,
+                self._friction,
+                velocity_scale=angular_friction_velocity_scale,
+                use_cuda_graph=use_cuda_graph,
+            )
+            self._angular = angular if angular.count else None
         self._cable_contact = (
             None
             if cable_contact is None
@@ -615,6 +629,8 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["tet_contact"] = self._tet_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
+        if self._angular is not None:
+            self._coupled_config["contact_angular"] = self._angular.identity
         if friction is not None:
             self._coupled_config["contact_friction"] = friction.identity(
                 np.concatenate((self._contact.legacy_mu, self._contact.sample_mu)),
@@ -662,7 +678,8 @@ class SolverMonolithic(SolverBase):
                 + self._contact.triplet_capacity
                 + (0 if self._cloth_contact is None else self._cloth_contact.pool.triplet_capacity)
                 + (0 if self._cable_contact is None else self._cable_contact.pool.triplet_capacity)
-                + (0 if self._tet_contact is None else self._tet_contact.pool.triplet_capacity),
+                + (0 if self._tet_contact is None else self._tet_contact.pool.triplet_capacity)
+                + (0 if self._angular is None else self._angular.triplet_capacity),
                 len(internal_rows),
                 0,
                 self.linear_max_iterations,
@@ -1273,6 +1290,8 @@ class SolverMonolithic(SolverBase):
         self._delta.zero_()
         if self._cable_contact is not None:
             self._cable_contact.reset_step_history()
+        if self._angular is not None:
+            self._angular.reset_step_history()
         self._problem.candidate(self._numpy_dtype(0), self._dt)
         self._problem.accept()
         self._metrics["predictor_fallbacks"] = 1
@@ -1394,7 +1413,8 @@ class SolverMonolithic(SolverBase):
             and not self._floating.has_torque
             and (self._cloth_contact is None or not self._cloth_contact.friction_active)
             # Cable friction freezes its load, normal and material points at the step start, so within a
-            # step it is a potential of the positions and keeps the energy variational.
+            # step it is a potential of the positions and keeps the energy variational; so does torsional and
+            # rolling friction (step-start pair load and normal, a function of the relative rotation).
             # v1 tet contact is frictionless; keep the condition for when friction is added.
             and (self._tet_contact is None or self._tet_contact.mu == 0.0)
         )

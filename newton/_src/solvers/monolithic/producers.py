@@ -1221,6 +1221,76 @@ class _CableContactProducer(_Producer):
         )
 
 
+class _AngularFrictionProducer(_Producer):
+    """Add torsional and rolling friction of rigid and link pairs to the rows of the bodies it touches.
+
+    The step-start pair load and normal are frozen after the shape contact's own ``begin_step``; each evaluation
+    reads the relative rotation from the rotation steps the contact receives. ``publish`` adds the pair torques to
+    the published contact body and joint forces, which the shape contact wrote first.
+    """
+
+    interaction = True
+    scale_policy = "none"
+    energy_fields = ("energy",)
+
+    def __init__(self, solver):
+        super().__init__("angular_friction", np.empty(0, dtype=np.int32))
+        self.friction = friction = solver._angular
+        self.energies = ((friction, "energy", "absolute_energy"),)
+        self.checks = (
+            (friction, "start_flags", {}, "Invalid angular friction step start"),
+            (friction, "flags", {}, "Invalid angular friction rotation"),
+        )
+        self.assembly_checks = ((friction.pool.records, "flags", {}, "Invalid angular friction assembly"),)
+
+    def begin_step(self, solver, state_in):
+        self.friction.begin_step()
+
+    def evaluate(self, solver, state, dt, residual, *, build_tangent):
+        friction, k = self.friction, solver._kinematics
+        steps = solver._contact_steps(state)
+        friction.evaluate(k.jw, steps[2], steps[4], dt, build_tangent=build_tangent)
+        if int(friction.pool.status.numpy()[2]):
+            raise _StepFailure(solver.Status.NONFINITE, "Invalid angular friction records")
+        wp.launch(_add_values, residual.size, [friction.pool.residual.result, residual], device=solver.model.device)
+
+    def candidate(self, solver, accepted, trial, direction, alpha, dt):
+        """Read the trial rotations supplied by the body owners."""
+
+    def accept(self, solver):
+        self.friction.accept_iterate()
+
+    def difference(self, solver, accepted, trial, out):
+        """Own no independent rows."""
+
+    def domain(self, solver, accepted, candidate, flags):
+        """The body owners guard the rotation domain."""
+
+    def magnitude(self, solver, out):
+        values = self.friction.pool.magnitude
+        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
+
+    def coordinates(self, solver, state, out):
+        records = self.friction.pool.records
+        wp.launch(
+            _raise_coordinates,
+            records.rounding.size,
+            [records.count, records.support_offsets, records.factor_columns, records.rounding, out],
+            device=solver.model.device,
+        )
+
+    def graph_buffers(self, solver):
+        pool = self.friction.pool
+        records = pool.records
+        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+
+    def assemble(self, solver, assembly, dt):
+        self.friction.assemble(assembly)
+
+    def publish(self, solver, state):
+        self.friction.publish(state._monolithic_coupled, solver._contact._model_rows)
+
+
 class _TetContactProducer(_Producer):
     """Add contact between different tet bodies to the rows of the tet particles it touches.
 
@@ -1302,8 +1372,8 @@ class _TetContactProducer(_Producer):
 
 
 def build_producers(solver):
-    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact, cable contact and tet
-    contact."""
+    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact, cable contact, tet
+    contact and angular friction."""
     layout = solver._layout
     producers = []
     if layout.q_dof_count:
@@ -1322,5 +1392,7 @@ def build_producers(solver):
         producers.append(_CableContactProducer(solver))
     if solver._tet_contact is not None:
         producers.append(_TetContactProducer(solver))
+    if solver._angular is not None:
+        producers.append(_AngularFrictionProducer(solver))
     validate_row_partition([p for p in producers if len(p.rows)], layout.scalar_dof_count)
     return producers

@@ -670,6 +670,10 @@ class TestContactFrictionNumerics(unittest.TestCase):
 
     def equivalence(self, device, precision, graph):
         model, _shapes = rigid_scene(device, mu=(0.5,) * 5)
+        # Material mode also reads the Model's torsional and rolling coefficients (P9f PR3b; the ModelBuilder
+        # defaults are positive); the global mode has none, so the comparison sets them to zero.
+        model.shape_material_mu_torsional.zero_()
+        model.shape_material_mu_rolling.zero_()
         common = {"precision": precision, "use_cuda_graph": graph}
         states = []
         for option in (None, {"source": "model"}):

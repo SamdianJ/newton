@@ -5,12 +5,17 @@
 and arithmetic magnitudes. The pair kinematics and step-start loads are tested in
 ``test_monolithic_contact_angular_kinematics``."""
 
+import tempfile
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.contact import ContactStatus
 from newton._src.solvers.monolithic.contact_angular import _AngularFriction
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_contact_angular_kinematics import (
@@ -336,6 +341,393 @@ class TestAngularFrictionMagnitude(unittest.TestCase):
         candidates = angular.pool.candidates
         np.testing.assert_array_equal(candidates.factors.numpy()[0, 0, :1], 0.0)
         self.assertEqual(float(candidates.rounding.numpy()[0]), 0.0)
+
+
+R = 0.05  # [m] sphere radius
+MASS = 1.0
+INERTIA = 0.4 * MASS * R * R
+
+
+def sphere_scene(device="cpu", *, mu=(0.5, 0.01, 0.002), gravity=-9.81, height=None):
+    """A free sphere resting 0.1 mm into static ground (or at ``height``), Model coefficients ``mu``."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
+    cfg = builder.ShapeConfig(mu=mu[0], mu_torsional=mu[1], mu_rolling=mu[2])
+    builder.add_shape_box(-1, hx=2.0, hy=2.0, hz=0.05, cfg=cfg, label="ground")
+    z = 0.05 + R - 1e-4 if height is None else height
+    body = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()),
+        mass=MASS,
+        inertia=wp.diag(wp.vec3(INERTIA)),
+        label="ball",
+    )
+    builder.add_shape_sphere(body, radius=R, cfg=cfg, label="ball")
+    builder.add_articulation([builder.add_joint_free(body)])
+    return builder.finalize(device=device)
+
+
+def sphere_solver(model, device="cpu", precision="fp64", graph=False, **options):
+    options.setdefault("contact_friction", {"source": "model"})
+    if graph:
+        options.setdefault("pcg_mode", SolverMonolithic.PCGMode.PRODUCTION)
+    return solver_for(model, precision=SolverMonolithic.Precision(precision), use_cuda_graph=graph, **options)
+
+
+def _settle(run, steps=40, dt=0.002):
+    state, control = run.create_state(dt=dt), run.create_control()
+    for _ in range(steps):
+        run.step(state, state, control, dt=dt)
+    return state, control
+
+
+def _spin(run, state, omega, dt=0.002):
+    """Set the sphere's world angular velocity [rad/s] (linear velocity zero) and reset the history."""
+    qd = state.joint_qd.numpy()
+    qd[:] = 0.0
+    qd[3:6] = omega
+    state.joint_qd.assign(qd)
+    run.reset_state(state, dt=dt)
+
+
+class TestAngularFrictionSolver(unittest.TestCase):
+    """The angular friction producer in the solver step."""
+
+    def test_scenes_without_angular_coefficients_build_nothing(self):
+        """T10: global and default modes, and material mode with zero torsional and rolling coefficients, build no
+        angular term, producer or identity field; material mode with coefficients builds them, last."""
+        model = sphere_scene()
+        for options in ({"contact_friction": None}, {"contact_friction": {"source": "global"}}):
+            with self.subTest(options=options):
+                run = sphere_solver(model, **options)
+                self.assertIsNone(run._angular)
+                self.assertNotIn("contact_angular", run._coupled_config)
+                self.assertNotIn("angular_friction", [p.name for p in run._problem.producers])
+        zero = sphere_scene(mu=(0.5, 0.0, 0.0))
+        run = sphere_solver(zero)
+        self.assertIsNone(run._angular)
+        run = sphere_solver(model)
+        self.assertIsNotNone(run._angular)
+        self.assertIn("contact_angular", run._coupled_config)
+        self.assertEqual(run._problem.producers[-1].name, "angular_friction")
+
+    def test_velocity_scale_is_validated(self):
+        model = sphere_scene()
+        for value in (0.0, -1.0, float("nan")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "angular_friction_velocity_scale"):
+                sphere_solver(model, angular_friction_velocity_scale=value)
+
+    def _check_coulomb_steps(self, device, precision, graph, axis, column):
+        """T9: with no translational friction, a sphere turning about ``axis`` while it slides (relative rotation per
+        step 10 times the falloff angle) carries the pair torque -mu N about that axis in every step's final
+        evaluation, with the step-start pair load N frozen for the step (mu_t about the normal, mu_r about a
+        horizontal axis), and loses I omega by mu N dt per step against a twin run whose coefficient is
+        negligible. The twin shares the vertical motion (and so the loads), the integrator's own spin
+        dissipation (about omega (omega dt)^2 per step) and, when rolling, the torque of the discrete samples'
+        normal penalty forces as the sphere turns; the slow turn (2e-3 rad per step) keeps their differences
+        below 1e-3 of the friction change."""
+        coefficient = 0.001 if column == 5 else 0.002
+        runs = []
+        for value in (coefficient, 1e-12):
+            mu = (0.0, value, 0.0) if column == 5 else (0.0, 0.0, value)
+            model = sphere_scene(device, mu=mu)
+            run = sphere_solver(model, device, precision, graph, friction_coefficient=0.0)
+            state, control = _settle(run)
+            _spin(run, state, tuple(np.asarray(axis, dtype=float)))
+            runs.append((run, state, control))
+        inertia = float(runs[0][0].model.body_inertia.numpy()[0][column - 3, column - 3])
+        exact = 1e-12 if precision == "fp64" else 1e-5
+        rate = 2e-3 if precision == "fp64" else 1e-2
+        checked = 0
+        for _ in range(10):
+            changes = []
+            for run, state, control in runs:
+                before = float(state.joint_qd.numpy()[column])
+                run.step(state, state, control, dt=0.002)
+                stats = run.last_stats
+                self.assertTrue(stats.converged, f"{stats.status}: {stats.failure_reason}")
+                self.assertFalse(stats.rolled_back)
+                changes.append(float(state.joint_qd.numpy()[column]) - before)
+            angular = runs[0][0]._angular
+            # The Model stores the coefficient in FP32.
+            coefficient = float(angular.pair_mu.numpy().astype(np.float64)[0, 0 if column == 5 else 1])
+            load = float(angular.load.numpy()[0] * angular.coherence.numpy()[0])
+            if load > 0:
+                # Sliding: the torque has the size mu N exactly; it points against the turn (the sphere's tiny
+                # wobble tilts the turn by about 1e-8, FP32 rounding by about 1e-6).
+                torque = angular.pool.force.result.numpy().astype(np.float64)[3:6]
+                self.assertAlmostEqual(np.linalg.norm(torque) / (coefficient * load), 1.0, delta=max(exact, 1e-12))
+                direction = 1e-6 if precision == "fp64" else 1e-5
+                np.testing.assert_allclose(torque / np.linalg.norm(torque), -np.asarray(axis), atol=direction)
+                expected = -coefficient * load * 0.002 / inertia
+                self.assertAlmostEqual((changes[0] - changes[1]) / expected, 1.0, delta=rate)
+                checked += 1
+        self.assertGreater(checked, 5)
+
+    def test_coulomb_torque_per_step(self):
+        for name, axis, column in (("torsion", (0.0, 0.0, 1.0), 5), ("rolling", (0.0, 1.0, 0.0), 4)):
+            with self.subTest(friction=name):
+                self._check_coulomb_steps("cpu", "fp64", False, axis, column)
+
+    @unittest.skipUnless(CUDA, "CUDA unavailable")
+    def test_coulomb_torque_per_step_cuda(self):
+        for name, axis, column in (("torsion", (0.0, 0.0, 1.0), 5), ("rolling", (0.0, 1.0, 0.0), 4)):
+            with self.subTest(friction=name):
+                self._check_coulomb_steps("cuda:0", "fp32", True, axis, column)
+
+    def test_spin_stops_and_creeps(self):
+        """A spinning sphere stops under torsional friction and then creeps below the velocity scale."""
+        model = sphere_scene(mu=(0.0, 0.01, 0.0))
+        run = sphere_solver(model, friction_coefficient=0.0)
+        state, control = _settle(run)
+        _spin(run, state, (0.0, 0.0, 2.0))
+        for _ in range(60):
+            run.step(state, state, control, dt=0.002)
+            self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        self.assertLess(abs(float(state.joint_qd.numpy()[5])), 0.1)
+
+    def test_stiff_stick_converges_in_one_step(self):
+        """T20: k = mu_t N dt / (I omega_s) above 100: a spin that torsional friction stops within one step
+        converges within the default Newton limit in FP64 and does not roll back in FP32; the sphere then sticks
+        (its rate is the regularized creep, below the velocity scale)."""
+        scale = 1e-3
+        for precision in ("fp64", "fp32"):
+            with self.subTest(precision=precision):
+                model = sphere_scene(mu=(0.0, 0.05, 0.0))
+                inertia = float(model.body_inertia.numpy()[0][2, 2])
+                run = sphere_solver(
+                    model, precision=precision, friction_coefficient=0.0, angular_friction_velocity_scale=scale
+                )
+                state, control = _settle(run)
+                _spin(run, state, (0.0, 0.0, 0.02))
+                run.step(state, state, control, dt=0.002)
+                stats = run.last_stats
+                load = float(run._angular.load.numpy()[0])
+                self.assertGreater(0.05 * load * 0.002 / (inertia * scale), 100.0)
+                self.assertGreater(0.05 * load * 0.002 / inertia, 0.02)  # friction can stop the spin in one step
+                self.assertFalse(stats.rolled_back)
+                if precision == "fp64":
+                    self.assertTrue(stats.converged, f"{stats.status}: {stats.failure_reason}")
+                self.assertLess(abs(float(state.joint_qd.numpy()[5])), scale)
+
+    def test_publication_adds_pair_torques(self):
+        """T17: the published body force is the shape contact's plus the pair torques, opposite on the two boxes;
+        a link's joint force adds -r."""
+        model, shapes = resting_scene(stack=True)
+        run = sphere_solver(model)
+        state, control = run.create_state(dt=0.002), run.create_control()
+        qd = state.joint_qd.numpy()
+        qd[11] = 1.0  # the upper box spins about z
+        state.joint_qd.assign(qd)
+        run.reset_state(state, dt=0.002)
+        run.step(state, state, control, dt=0.002)
+        self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        angular = run._angular
+        torques = angular.pool.force.result.numpy().reshape(-1, 6)
+        contact = run._contact.pool.force.result.numpy()[3 * model.particle_count :].reshape(-1, 6)
+        published = state._monolithic_coupled.contact_body_force.numpy().reshape(-1, 6)
+        np.testing.assert_array_equal(published, contact + torques)
+        p = next(i for i, pair in enumerate(angular.pairs) if set(pair) == {shapes["low"], shapes["high"]})
+        pairs = angular.pool.candidates.pairs.numpy()[p]
+        self.assertGreater(np.abs(pairs[0, 3:]).max(), 0.0)
+        np.testing.assert_array_equal(pairs[0, 3:], -pairs[1, 3:])
+
+    def test_link_publication_adds_joint_force(self):
+        """T17: on a link pair the published joint force is minus the shape contact and angular residuals."""
+        from newton.tests.test_monolithic_contact_angular_kinematics import link_target_scene  # noqa: PLC0415
+
+        model, _ = link_target_scene()
+        run = sphere_solver(model)
+        state, control = run.create_state(dt=0.002), run.create_control()
+        qd = state.joint_qd.numpy()
+        qd[-1] = 1.0  # the free cube spins about z
+        state.joint_qd.assign(qd)
+        run.reset_state(state, dt=0.002)
+        run.step(state, state, control, dt=0.002)
+        self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        rows = run._contact._model_rows.numpy()
+        contact, angular = run._contact.residual.numpy(), run._angular.pool.residual.result.numpy()
+        published = state._monolithic_coupled.contact_joint_force.numpy()
+        expected = np.where(rows >= 0, -contact[np.maximum(rows, 0)] - angular[np.maximum(rows, 0)], 0.0)
+        np.testing.assert_allclose(published, expected, rtol=0, atol=0)
+        self.assertGreater(np.abs(angular[rows[rows >= 0]]).max(), 0.0)
+
+    def test_energy_acceptance_stays_variational(self):
+        """T19: with no translational friction the angular term keeps the acceptance variational."""
+        model = sphere_scene(mu=(0.0, 0.01, 0.002))
+        run = sphere_solver(model, friction_coefficient=0.0)
+        self.assertTrue(run._conservative_energy())
+        state, control = _settle(run, steps=5)
+        _spin(run, state, (0.0, 0.0, 2.0))
+        run.step(state, state, control, dt=0.002)
+        stats = run.last_stats
+        self.assertEqual(stats.variational["energy_acceptance"], "variational")
+        trials = [t for t in stats.variational["trials"] if t.get("accepted")]
+        self.assertGreater(len(trials), 0)
+
+    def test_checkpoint_identity(self):
+        """T14: the pair table, coefficients and velocity scale bind states and checkpoints; the schema version
+        does not change."""
+        model = sphere_scene()
+        run = sphere_solver(model)
+        state = run.create_state(dt=0.002)
+        run.step(state, state, run.create_control(), dt=0.002)
+        sphere_solver(model)._states.validate(state)
+        others = {
+            "scale": sphere_solver(model, angular_friction_velocity_scale=0.2),
+            "coefficient": sphere_solver(
+                model,
+                contact_friction={
+                    "source": "model",
+                    "overrides": [{"pair": ("ball", "ground"), "mu": 0.5, "mu_torsional": 0.02}],
+                },
+            ),
+            "off": sphere_solver(model, contact_friction=None),
+        }
+        for name, other in others.items():
+            with self.subTest(other=name), self.assertRaises(ValueError):
+                other._states.validate(state)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.npz"
+            run.save_checkpoint(state, path)
+            target = others["scale"]
+            with self.assertRaises(ValueError):
+                target.load_checkpoint(target.create_state(dt=0.002), path)
+            same = sphere_solver(model)
+            same.load_checkpoint(same.create_state(dt=0.002), path)
+            version = int(np.load(path)["history.schema_version"][0])
+            off = others["off"]
+            off_path = Path(directory) / "off.npz"
+            off_state = off.create_state(dt=0.002)
+            off.save_checkpoint(off_state, off_path)
+            self.assertEqual(version, int(np.load(off_path)["history.schema_version"][0]))
+
+    def test_same_tree_pairs_carry_no_common_row_torque(self):
+        """T2: on an A-self pair the angular residual on the common root path rows is exactly zero."""
+        from newton.tests.test_monolithic_contact_self_collision import make_solver, two_branch_tree  # noqa: PLC0415
+
+        model = two_branch_tree("cpu")
+        model.shape_material_mu_torsional.fill_(0.01)
+        model.shape_material_mu_rolling.fill_(0.002)
+        run = make_solver(model, contact_friction={"source": "model"})
+        hub = next(a for a in run._actors.actors if a.kind == "articulation")
+        state, control = run.create_state(dt=1e-3), run.create_control()
+        touched = False
+        for _ in range(60):
+            run.step(state, state, control, dt=1e-3)
+            self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            residual = run._angular.pool.residual.result.numpy()
+            touched |= bool(np.abs(residual).max() > 0)
+            self.assertEqual(float(residual[hub.dof_start]), 0.0)
+        self.assertTrue(touched)
+
+    def test_new_contact_waits_for_the_next_step(self):
+        """T8: a pair unloaded at the step start contributes nothing in that step, however deep it gets."""
+        model = sphere_scene(height=0.05 + R + 2e-4)
+        run = sphere_solver(model)
+        state, control = run.create_state(dt=0.002), run.create_control()
+        seen = []
+        for _ in range(40):
+            started = float(run._angular.load.numpy()[0]) if run._angular is not None else 0.0
+            del started
+            run.step(state, state, control, dt=0.002)
+            self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            records = int(run._angular.pool.records.count.numpy()[0])
+            seen.append((float(run._angular.load.numpy()[0]), records))
+        for load, records in seen:
+            self.assertEqual(records, int(load > 0))
+        self.assertEqual(seen[0], (0.0, 0))
+        self.assertTrue(any(load > 0 for load, _ in seen))
+
+    def test_restart_paths_agree(self):
+        """T13: with angular friction on, the contact-geometry and the domain restart publish the same step."""
+        from newton.tests.test_monolithic_solver_coupled import snapshot  # noqa: PLC0415
+        from newton.tests.test_monolithic_solver_predictor_fallback import _report_sample  # noqa: PLC0415
+
+        for precision in ("fp64", "fp32"):
+            with self.subTest(precision=precision):
+                published = {}
+                for trigger in ("contact_geometry", "domain"):
+                    model = sphere_scene()
+                    run = sphere_solver(model, precision=precision)
+                    state, control = _settle(run, steps=10)
+                    _spin(run, state, (0.0, 0.0, 2.0))
+                    batch = run._contact._batch
+                    evaluate, calls = batch.evaluate, []
+
+                    def rejected_prediction(*args, evaluate=evaluate, calls=calls, batch=batch, **kwargs):
+                        evaluate(*args, **kwargs)
+                        calls.append(1)
+                        if len(calls) == 1:
+                            wp.launch(
+                                _report_sample,
+                                1,
+                                [batch.flags, 0, int(ContactStatus.INVALID_GEOMETRY)],
+                                device=batch.device,
+                            )
+
+                    original, domain_calls = run._domain, []
+
+                    def first_outside(candidate, original=original, domain_calls=domain_calls):
+                        domain_calls.append(candidate)
+                        return False if len(domain_calls) == 1 else original(candidate)
+
+                    with ExitStack() as stack:
+                        if trigger == "contact_geometry":
+                            stack.enter_context(patch.object(batch, "evaluate", side_effect=rejected_prediction))
+                        else:
+                            stack.enter_context(patch.object(run, "_domain", side_effect=first_outside))
+                        run.step(state, state, control, dt=0.002)
+                    stats = run.last_stats
+                    self.assertTrue(stats.converged, f"{trigger}: {stats.status}: {stats.failure_reason}")
+                    self.assertEqual(stats.predictor_fallbacks, 1)
+                    self.assertGreater(float(run._angular.load.numpy()[0]), 0.0)
+                    published[trigger] = (snapshot(state), stats.nonlinear_iterations)
+                geometry, domain = published["contact_geometry"], published["domain"]
+                self.assertEqual(geometry[1], domain[1])
+                for key, value in domain[0].items():
+                    np.testing.assert_array_equal(geometry[0][key], value, err_msg=key)
+
+
+@unittest.skipUnless(CUDA, "CUDA unavailable")
+class TestAngularFrictionDevices(unittest.TestCase):
+    def test_graph_keys_and_storage_hold_across_dt(self):
+        """T11: CUDA graphs keep their count and match the eager path bit for bit across three dt values."""
+        results = {}
+        for graph in (True, False):
+            model = sphere_scene("cuda:0")
+            run = sphere_solver(model, "cuda:0", "fp32", graph)
+            state, control = _settle(run, steps=5)
+            _spin(run, state, (0.0, 0.0, 2.0))
+            rows = []
+            counts = []
+            for dt in (0.002, 0.001, 0.003, 0.002, 0.001, 0.003):
+                run.step(state, state, control, dt=dt)
+                self.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                rows.append(state.joint_qd.numpy().copy())
+                summary = run._angular.graphs.summary()["segments"]
+                counts.append({name: value["resident_graphs"] for name, value in summary.items()})
+            results[graph] = rows
+            if graph:
+                self.assertEqual(counts[2], counts[-1])
+                self.assertTrue(all(v <= 6 for v in counts[-1].values()))
+        for a, b in zip(results[True], results[False], strict=True):
+            np.testing.assert_array_equal(a, b)
+
+    def test_cpu_and_cuda_agree(self):
+        """T18: one FP64 step of the spinning sphere on CPU and CUDA: residual and energy agree to 1e-12."""
+        values = {}
+        for device in ("cpu", "cuda:0"):
+            model = sphere_scene(device)
+            run = sphere_solver(model, device)
+            state, control = _settle(run, steps=10)
+            _spin(run, state, (0.0, 0.0, 2.0))
+            run.step(state, state, control, dt=0.002)
+            values[device] = (
+                run._angular.pool.residual.result.numpy().copy(),
+                run._angular.energy.numpy().copy(),
+                state.joint_qd.numpy().copy(),
+            )
+        for cpu, cuda in zip(values["cpu"], values["cuda:0"], strict=True):
+            np.testing.assert_allclose(cuda, cpu, rtol=1e-12, atol=1e-14 * max(1.0, np.abs(cpu).max()))
 
 
 if __name__ == "__main__":

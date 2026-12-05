@@ -179,6 +179,12 @@ class ContactFriction:
         self._overrides[key] = (values, index)
         self._entries.append((index, pair))
 
+    @property
+    def angular(self):
+        """Whether any shape side or override carries torsional or rolling friction (only rigid and link pairs can)."""
+        overrides = (v for values, _index in self._overrides.values() for v in values[1:])
+        return bool(np.any(self._shapes[:, 1:] > 0)) or any(v is not None and v > 0 for v in overrides)
+
     # -- resolution -----------------------------------------------------------------------------------------
     def side(self, key):
         return self._shapes[key[1]] if key[0] == "shape" else self._sides[key]
