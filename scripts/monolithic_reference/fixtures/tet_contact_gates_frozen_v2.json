@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "description": "P9e E1-E3 acceptance gates v2, frozen by user approval 2026-12-03 (P9e pre-review r1 MAJOR 2, PR-04 section 2): as v1 except the energy gate, whose relative allowance no longer depends on the gravity origin and which also gates the phase's net change. Re-judging the existing B0, B1, K12 and E3 v2 window records under v1 and v2 gave the same energy verdicts (all PASS where measurable; test/results/P9e/PR-04/gates-v2-comparison). v1 was frozen by user approval 2026-11-23 from the B0 single-body baselines at 4eba1579 (every rest-phase frame energy increment <= 0) and stays for history. Guarded by guard_monolithic.py; the judge's PASS requires this file.",
+  "eps_m": 0.0005,
+  "hard_failure_max": 0,
+  "strict_intersection": {
+    "scenes": [
+      "E1",
+      "E2",
+      "E3"
+    ],
+    "max": 0,
+    "definition": "Per published frame, FP64: every pair of boundary triangles of different tet bodies whose AABBs overlap is tested with FP64 signed-volume orientation tests (not exact predicates; configurations within rounding of degenerate may be classified either way); a pair counts when an edge of one triangle has its endpoints strictly on opposite sides of the other triangle's plane and crosses that plane strictly inside the triangle. Touching, shared and coplanar contact are not strict intersections, so exactly aligned overlapping blocks are seen only by the intrusion criterion."
+  },
+  "envelope_intrusion": {
+    "scenes": [
+      "E1",
+      "E2",
+      "E3"
+    ],
+    "peak_max_eps_fraction": 0.5,
+    "definition": "Per published frame, FP64: d = signed distance of each P1Q3 sample (barycentric 2/3, 1/6, 1/6 of each boundary triangle) to the closed boundary surface of every other tet body, negative inside by generalized winding number; intrusion = max(0, eps - d). Gate: peak over samples and frames <= peak_max_eps_fraction * eps. p99 over frames of the per-frame peak is a diagnostic. Samples inside another body whose nearest candidate triangle lies beyond eps + padding carry upper-bound depths; the criteria report this as upper_bound."
+  },
+  "min_det_f": {
+    "min": 0.2,
+    "definition": "Smallest det F over all tets and published frames, recomputed in FP64 from the published positions and the rest positions; 0.2 is the solver's existing min_det_f_guard."
+  },
+  "force_balance": {
+    "scenes": [
+      "E1"
+    ],
+    "delta": 0.02,
+    "definition": "Over the recipe's roles.hold_phase: time average of (vertical tet-contact force on the bottom body) / (weight of the supported bodies) must lie in [1 - delta, 1 + delta]; the largest per-frame deviation is a diagnostic. The tet-contact force is the published tet_contact_particle_force field when present (P9e PR3b on); before that it is the momentum-balance total contact force on the body, sum_i m_i (v_i(n) - v_i(n-1)) / dt - m g, minus the published (shape-only) contact_particle_force."
+  },
+  "energy": {
+    "phases": {
+      "E1": [
+        "rest"
+      ],
+      "E2": [
+        "free"
+      ],
+      "E3": [
+        "rest"
+      ],
+      "single-cube": [
+        "rest"
+      ],
+      "single-ball": [
+        "rest"
+      ]
+    },
+    "frame_increment_abs_J": 1e-06,
+    "frame_increment_rel": 0.0001,
+    "definition": "E = kinetic (consistent or lumped mass of the recipe) + gravity + elastic (FP64 recomputation with the recipe material model and Model tet materials) + tet-shape penalty energy of the P1Q3 samples (no orientation weight) + tet-tet penalty energy (zero when tet contact is off; NOT_AVAILABLE when tet contact is on and the method file does not state tet_contact.normal_smoothing, the penalty smoothing of the P9e PR3a law) + for E2 the driven plates' kinetic energy and the stored energy of their effort-clamped PD springs to the recipe target (Huber: ke e^2/2 below effort/ke, effort (|e| - effort/(2 ke)) above; the target is stationary in the free phase, so the PD acts as a passive spring-damper). Gate: in each listed phase, every frame-to-frame increment E(n) - E(n-1) <= max(frame_increment_abs_J, frame_increment_rel * |E - gravity potential| at the phase start) (kinetic, elastic and penalty energies; independent of where the scene sits), and the phase's net change E(end) - E(start) must not exceed the same allowance.",
+    "relative_basis": "without_gravity",
+    "net_increase": "frame_tolerance"
+  },
+  "dcd": {
+    "scenes": [
+      "E3"
+    ],
+    "definition": "Largest decrease of a sample's signed distance to another body between consecutive frames, over samples within eps + padding of that body in either frame (normal relative approach; catches one-step tunnelling); limit from the recipe field dcd_max_relative_approach_m."
+  },
+  "diagnostics": "STOPPED count and fraction with steps and reasons, intrusion p99, samples inside other tets, PCG iterations, NON_POSITIVE_CURVATURE count, contact keys, triplets, step time, graph captures, lateral slip of E1."
+}

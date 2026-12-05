@@ -61,6 +61,8 @@ STAT_FIELDS = (
     "active_sample_count",
     "min_det_f",
     "max_penetration",
+    # S-003: 1 when the step restarted from its start x_n (domain or shape-contact geometry at the prediction).
+    "predictor_fallbacks",
 )
 
 
@@ -121,6 +123,9 @@ def step_row(stats):
     stopped = v.get("stopped_candidate")
     if stopped is not None:
         row["stopped_final_ratios"] = stopped.get("final_ratios")
+    fallback = v.get("predictor_fallback")
+    if fallback is not None:
+        row["predictor_fallback"] = {"trigger": fallback.get("trigger"), "reason": fallback.get("reason")}
     return row
 
 
@@ -199,10 +204,13 @@ def execute(args):
     def git(*command):
         return subprocess.check_output(["git", *command], cwd=source, text=True).strip()
 
-    files = sorted((source / "newton/_src/solvers/monolithic").glob("*.py"))
-    files += [*sorted(Path(__file__).parent.glob("*.py")), args.recipe.resolve()]
+    # Every tracked file under newton/ and scripts/monolithic_reference/, and the inputs: the end-of-run check
+    # names any of them that changed while the run used it (plan section 5, P9e PR3b).
+    tracked = [source / name for name in git("ls-files", "--", "newton", "scripts/monolithic_reference").splitlines()]
+    files = {path.resolve() for path in tracked if path.is_file()} | {args.recipe.resolve()}
     if args.method is not None:
-        files.append(args.method.resolve())
+        files.add(args.method.resolve())
+    files = sorted(files)
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     (args.output / "dirty.patch").write_text(git("diff", "--binary", "HEAD"))
     # git diff omits untracked files; bind their content by hash.
@@ -236,6 +244,7 @@ def execute(args):
     scene, error, stage, not_applicable = None, None, "construction", None
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     frames, chunks, stopped, published, attempted = [], [], [], 0, 0
+    fallback_steps = []
     peaks = dict.fromkeys(
         (
             "non_positive_curvature_total",
@@ -273,17 +282,29 @@ def execute(args):
             if "disconnected_tets" in str(failure):
                 not_applicable = f"{type(failure).__name__}: {failure}"
             raise
+        contact = getattr(scene.solver, "_tet_contact", None)
         manifest.update(
             status="RUNNING",
+            # The solver's resolved tet contact configuration (keys, defaults and module constants): the judge binds
+            # its tet-tet law to this record, checked against the run's commit (plan section 5, PR3b).
+            tet_contact_config=_plain(contact.config) if contact is not None else None,
             scene=scene.info,
             planned_steps=scene.total_steps,
             dt_s=scene.dt,
             construction_seconds=time.perf_counter() - construction_start,
             device=str(scene.model.device),
+            solver_precision=scene.solver._precision.value,
             timing_scope="cold construction and rollout; lazy JIT and graph capture included; per-step step_seconds "
             "covers the solver step and device sync only, control_seconds the host control preparation",
         )
         write_json(args.output / "manifest.json", manifest)
+        history = scene.state._monolithic_coupled
+        summary_field = getattr(history, "tet_contact_summary", None)
+        if args.tet_contact == "method" and (
+            summary_field is None or getattr(history, "tet_contact_particle_force", None) is None
+        ):
+            # The judge's force balance needs the split field; never fall back to the total contact force.
+            raise RuntimeError("--tet-contact method: the solver state publishes no tet_contact_* fields")
         np.savez_compressed(args.output / "topology.npz", **_topology(scene))
         initial = _frame(scene, scene.solver.get_contact_forces(scene.state), 0)
         np.savez_compressed(args.output / "initial.npz", **initial)
@@ -321,6 +342,8 @@ def execute(args):
                 }
                 if stats.step_generation > previous:
                     row.update(step_row(stats))
+                    if row.get("predictor_fallbacks"):
+                        fallback_steps.append(before + 1)
                     peaks["non_positive_curvature_total"] += row["non_positive_curvature"]
                     peaks["near_zero_curvature_total"] += row["near_zero_curvature"]
                     peaks["regularization_retries_total"] += row["regularization_retries"]
@@ -335,6 +358,16 @@ def execute(args):
                     step_error = step_error or f"{type(failure).__name__}: {failure}"
                 counts[label] += 1
                 row["publication_status"] = label
+                if label != "HARD_FAILURE" and summary_field is not None:
+                    # The published tet contact diagnostics of this step (plan K3): read once per step.
+                    values = summary_field.numpy()
+                    row["tet_contact"] = {
+                        "candidates": int(values[0]),
+                        "active": int(values[1]),
+                        "compressive_load_n": float(values[2]),
+                        "max_intrusion_m": float(values[3]),
+                        "inside_samples": int(values[4]),
+                    }
                 if label == "HARD_FAILURE":
                     error = step_error or f"Invalid publication: {stats.status}: {stats.failure_reason}"
                     row["error"] = error
@@ -403,6 +436,9 @@ def execute(args):
             "planned_steps": planned,
             "publication_counts": counts,
             "stopped_steps": stopped,
+            # Steps that restarted from x_n (published or not); their relative tolerances refer to r(x_n).
+            "predictor_fallbacks": len(fallback_steps),
+            "predictor_fallback_steps": fallback_steps,
             "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(1, published),
             "counters": peaks,
             "step_seconds": None

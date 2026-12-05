@@ -66,6 +66,20 @@ coordinate beyond 2^29 grid cells, 4 an internal query mismatch. No contact conf
 state within that range sets a flag: a sample deep inside another tet keeps its winding-number sign
 and is pushed out while its candidates last, a sample without candidates carries no force, and a
 contact whose frozen triangles all have an exactly zero normal is inert.
+
+Support limit. ``TARGET_VERTICES`` is a full ring of ``DISTANCE_TERMS`` triangles around one vertex, so a loaded contact
+near a target boundary vertex with more than ``TARGET_VERTICES - 1`` triangles fails as CONTACT_OVERFLOW;
+construction lists such vertices (``dense_vertices``, warned by the solver). A boundary triangle narrower than about
+2 sqrt(2 (thickness + normal_smoothing) ``DISTANCE_WINDOW`` kappa) (a short edge, or a vertex that close to its
+opposite edge; loads reach d = thickness + normal_smoothing) lets one window span two vertex rings and overflow the
+same way; such triangles are not listed.
+
+Diagnostics (P9e PR3b, plan K3). Each evaluation writes a summary [frozen candidates, loaded contacts,
+compressive load [N], largest envelope intrusion ``thickness - d`` [m] over the contacts (d the signed
+soft-minimum distance), samples inside other tets]: the loads are summed in candidate-identity order and the
+intrusion is an atomic maximum, so neither depends on slot order; a failed evaluation leaves it at zero. The
+last value is counted at publication only (``count_inside``): every sample against every other tet by the
+winding number of its whole boundary, including samples without candidates.
 """
 
 import json
@@ -77,7 +91,7 @@ import warp as wp
 
 from .cloth_contact_point_cloud import _bucket, _cell
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool, _pool_types
+from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .segment_graph import _SegmentGraphCache
 from .tet_contact_geometry import (
     DIRECTION_WEIGHT,
@@ -98,6 +112,7 @@ from .tet_contact_geometry import (
     tet_pair_response,
     tet_signed_distance,
     triangle_closest_point,
+    winding_number,
 )
 
 # No adjoints: tet contact is not differentiated, and the response kernel's adjoint would double the module.
@@ -730,6 +745,9 @@ def _respond_softmin(
     stats: wp.array[int],
     dropped: wp.array[Any],
     excess: wp.array[int],
+    loads: wp.array[Any],
+    summary_counts: wp.array[int],
+    intrusion: wp.array[Any],
 ):
     """Response of a contact whose window holds m >= 2 triangles and d_min > 0 (module docstring, Response)."""
     zero = eps * type(eps)(0.0)
@@ -757,6 +775,7 @@ def _respond_softmin(
     if response != STATUS_VALID:
         wp.atomic_max(flags, 0, _FLAG_NONFINITE)
         return
+    _summarize(loads, summary_counts, intrusion, i, load, eps - sign * softmin)
     if not (load > zero or coefficient > zero):
         # Outside the penalty band: an inert contact (no record).
         return
@@ -970,6 +989,9 @@ def _respond(
     stats: wp.array[int],
     dropped: wp.array[Any],
     excess: wp.array[int],
+    loads: wp.array[Any],
+    summary_counts: wp.array[int],
+    intrusion: wp.array[Any],
 ):
     i = wp.tid()
     if i >= candidates.count[0] or flags[0] != 0:
@@ -990,6 +1012,7 @@ def _respond(
     candidates.weights[i, 2] = zero
     candidates.rounding[i] = zero
     terms[i] = 0
+    loads[i] = zero
     vertices = wp.vec3i(0, 0, 0)
     anchor = int(0)
     weight = type(eps)(0.0)
@@ -1046,6 +1069,9 @@ def _respond(
             stats,
             dropped,
             excess,
+            loads,
+            summary_counts,
+            intrusion,
         )
         return
     # One window term (or d_min = 0, where the taper gives D = d_min and J = J_min): the nearest-triangle response.
@@ -1053,6 +1079,7 @@ def _respond(
     if response != STATUS_VALID:
         wp.atomic_max(flags, 0, _FLAG_NONFINITE)
         return
+    _summarize(loads, summary_counts, intrusion, i, load, eps - d)
     nearest = surface.triangles[triangle]
     support = int(0)
     rounding = type(eps)(0.0)
@@ -1080,6 +1107,82 @@ def _respond(
     candidates.rounding[i] = rounding + eps
     if load > zero or coefficient > zero:
         wp.atomic_max(stats, _STAT_TERMS, count)
+
+
+@wp.func
+def _summarize(
+    loads: wp.array[Any], summary_counts: wp.array[int], intrusion: wp.array[Any], i: int, load: Any, overlap: Any
+):
+    """Diagnostics of one evaluated contact: its normal load [N] by slot (summed later in identity order), the
+    loaded count, and the largest envelope intrusion eps - d [m] (atomic max, independent of slot order)."""
+    zero = load * type(load)(0.0)
+    loads[i] = load
+    if load > zero:
+        wp.atomic_add(summary_counts, 0, 1)
+    wp.atomic_max(intrusion, 0, wp.max(overlap, zero))
+
+
+@wp.kernel
+def _summary_count(flags: wp.array[int], count: wp.array[int], load_count: wp.array[int]):
+    # A failed evaluation leaves stale slots; reduce none of them.
+    load_count[0] = wp.where(flags[0] == 0, count[0], 0)
+
+
+@wp.kernel
+def _finish_summary(
+    flags: wp.array[int],
+    count: wp.array[int],
+    summary_counts: wp.array[int],
+    loads: wp.array[Any],
+    intrusion: wp.array[Any],
+    summary: wp.array[Any],
+):
+    # [frozen candidates, loaded contacts, compressive load [N], largest envelope intrusion [m], samples inside
+    # other tets]; the last is written at publication. A failed evaluation is never published: all zero.
+    valid = flags[0] == 0
+    zero = summary.dtype(0.0)
+    summary[0] = wp.where(valid, summary.dtype(count[0]), zero)
+    summary[1] = wp.where(valid, summary.dtype(summary_counts[0]), zero)
+    summary[2] = wp.where(valid, loads[0], zero)
+    summary[3] = wp.where(valid, intrusion[0], zero)
+    summary[4] = zero
+
+
+@wp.kernel
+def _count_inside(
+    tables: Any,
+    surface: Surface,
+    x: wp.array[Any],
+    zero_steps: wp.array[Any],
+    tet_count: int,
+    inside: wp.array[int],
+):
+    """Count the samples (P1Q3 points and boundary vertices) inside any other tet by the winding number of its
+    whole boundary (P9e PR2 decision: all samples, not only those with candidates)."""
+    s = wp.tid()
+    triangle_samples = 3 * surface.triangles.shape[0]
+    own = int(0)
+    anchor = int(0)
+    p = type(x[0])(type(x[0][0])(0.0))
+    if s < triangle_samples:
+        vertices = surface.triangles[s // 3]
+        own = tables.triangle_tet[s // 3]
+        anchor = vertices[0]
+        p = sample_position(x, zero_steps, vertices, tables.bary[s % 3])
+    else:
+        own = tables.vertex_tet[s - triangle_samples]
+        anchor = tables.vertex_particle[s - triangle_samples]
+    for k in range(tet_count):
+        if k != own:
+            w = winding_number(p, x, zero_steps, anchor, surface, k)
+            if w > type(w)(0.5):
+                wp.atomic_add(inside, 0, 1)
+                return
+
+
+@wp.kernel
+def _finish_inside(inside: wp.array[int], summary: wp.array[Any]):
+    summary[4] = summary.dtype(inside[0])
 
 
 @wp.kernel
@@ -1127,8 +1230,13 @@ def _declare_overloads():
                 "taper": dtype,
                 "candidates": candidates,
                 "dropped": scalars,
+                "loads": scalars,
+                "intrusion": scalars,
             },
         )
+        wp.overload(_finish_summary, {"loads": scalars, "intrusion": scalars, "summary": scalars})
+        wp.overload(_count_inside, {"tables": tables, "x": positions, "zero_steps": positions})
+        wp.overload(_finish_inside, {"summary": scalars})
 
 
 _declare_overloads()
@@ -1220,6 +1328,13 @@ class _TetContact:
             dtype=np.int32,
         )
         vertex_tet = tables.triangle_tet[tables.ring_triangle[tables.ring_start[:-1]]]
+        # Boundary vertices with more boundary triangles than a window holds: a loaded contact near one keeps
+        # DISTANCE_TERMS of its triangles, which touch more than TARGET_VERTICES target particles (CONTACT_OVERFLOW).
+        triangles_at = np.diff(tables.ring_start)
+        self.dense_vertices = tuple(
+            (int(vertex_tet[v]), int(tables.vertex_particle[v]), int(triangles_at[v]))
+            for v in np.flatnonzero(triangles_at > TARGET_VERTICES - 1)
+        )
         self.growth = self.thickness + self.smoothing + self.padding
 
         def array(data, dtype):
@@ -1258,6 +1373,19 @@ class _TetContact:
         self.window_terms = wp.zeros(max(1, capacity), dtype=int, device=self.device)
         self.window_stats = wp.zeros(4, dtype=int, device=self.device)
         self.window_dropped = wp.zeros(2, dtype=self.dtype, device=self.device)
+        # Diagnostics summary (P9e PR3b, plan K3): per-slot normal loads summed in candidate-identity order, the
+        # loaded count and the largest envelope intrusion of the last evaluation, and the samples inside other
+        # tets (counted at publication only: the winding number of every sample against every other tet).
+        self._summary_counts = wp.zeros(1, dtype=int, device=self.device)
+        self._intrusion = wp.zeros(1, dtype=self.dtype, device=self.device)
+        # Sized as the pool's candidate identities (zero for a zero capacity).
+        self._loads = wp.zeros(capacity, dtype=self.dtype, device=self.device)
+        self._load_rows = wp.zeros(capacity, dtype=int, device=self.device)
+        self._load_locals = wp.zeros(capacity, dtype=int, device=self.device)
+        self._load_count = wp.zeros(1, dtype=int, device=self.device)
+        self._inside = wp.zeros(1, dtype=int, device=self.device)
+        self._zero_steps = wp.zeros(self.model.particle_count, dtype=self.vector, device=self.device)
+        self.summary = wp.zeros(5, dtype=self.dtype, device=self.device)
         self.pool = _ContactPool(
             solver._layout.scalar_dof_count,
             3 * self.model.particle_count,
@@ -1270,6 +1398,13 @@ class _TetContact:
             use_cuda_graph=use_cuda_graph,
             force_terms=SUPPORT_WIDTH,
         )
+        self._load_sums = _ContactRows(
+            1, capacity, max(1, self.sample_count * self.tet_count), 1, self.dtype, self.device
+        )
+        self._load_sums._validate_inputs(
+            self._load_rows, self.pool.candidates.identities, self._load_locals, self._loads, self._load_count
+        )
+        self.summary_flags = self._load_sums.flags
         self.flags = wp.zeros(1, dtype=int, device=self.device)
         self.query_flags = wp.zeros(1, dtype=int, device=self.device)
         self._append_base = wp.zeros(1, dtype=int, device=self.device)
@@ -1504,6 +1639,12 @@ class _TetContact:
             self.window_terms,
             self.window_stats,
             self.window_dropped,
+            self._summary_counts,
+            self._intrusion,
+            self._loads,
+            self._load_count,
+            self.summary,
+            *self._load_sums.buffers(),
             *self.pool.buffers(),
         )
         count, capacity = self._candidate_count, self.pool.candidate_capacity
@@ -1516,6 +1657,8 @@ class _TetContact:
     def _evaluate(self, steps, span):
         wp.copy(self.flags, self.query_flags)
         wp.launch(_begin_response, 1, [self.excess], device=self.device)
+        self._summary_counts.zero_()
+        self._intrusion.zero_()
         if span:
             wp.launch(
                 _respond,
@@ -1541,10 +1684,41 @@ class _TetContact:
                     self.window_stats,
                     self.window_dropped,
                     self.excess,
+                    self._loads,
+                    self._summary_counts,
+                    self._intrusion,
                 ],
                 device=self.device,
             )
         wp.launch(_finish_response, 1, [self.excess, self.pool.candidates.overflow], device=self.device)
+        wp.launch(_summary_count, 1, [self.flags, self.pool.candidates.count, self._load_count], device=self.device)
+        self._load_sums._reduce(
+            self._load_rows, self.pool.candidates.identities, self._load_locals, self._loads, self._load_count, span
+        )
+        wp.launch(
+            _finish_summary,
+            1,
+            [
+                self.flags,
+                self.pool.candidates.count,
+                self._summary_counts,
+                self._load_sums.result,
+                self._intrusion,
+                self.summary,
+            ],
+            device=self.device,
+        )
+
+    def count_inside(self, positions):
+        """Write the number of samples inside any other tet at ``positions`` into ``summary[4]`` (publication)."""
+        self._inside.zero_()
+        wp.launch(
+            _count_inside,
+            self.sample_count,
+            [self.tables, self.surface, positions, self._zero_steps, self.tet_count, self._inside],
+            device=self.device,
+        )
+        wp.launch(_finish_inside, 1, [self._inside, self.summary], device=self.device)
 
     def assemble(self, assembly):
         if self._last_assembly == assembly.generation:

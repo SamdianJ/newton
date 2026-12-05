@@ -141,6 +141,31 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     return False
 
 
+def evaluate_first(solver, dt):
+    """Refresh and evaluate the step's first iterate, the inertial prediction x_n + h v_n.
+
+    When only the shape-contact geometry check rejects the prediction (codes 2
+    and 5, a finite evaluation and no other failed check), restart once from
+    the step start x_n, whose geometry passed the step-start checks, and
+    evaluate there. Any other failure, a failure at the restart point and a
+    failure after an earlier restart in the step end the step: they are
+    recorded in the control record and ``None`` is returned. A failed
+    candidate refresh never restarts.
+    """
+    problem = solver._problem
+    if not problem.refresh():
+        return None
+    try:
+        return problem.accepted_evaluation(dt)
+    except _StepFailure as error:
+        if solver._metrics["predictor_fallbacks"] or not problem.contact_geometry_failure(error):
+            return problem._fail(error.status, str(error), "evaluate")
+        solver._restart_from_step_start("contact_geometry", str(error))
+    if not problem.refresh():
+        return None
+    return problem.evaluate_accepted(dt)
+
+
 def iterate(solver, dt):
     """Keep one direction, one line search, and every row's physical tolerance per iterate.
 
@@ -163,9 +188,10 @@ def iterate(solver, dt):
     small = False
     best_energy = best_merit = math.inf
     for iteration in range(self.newton_max_iterations + 1):
-        if not problem.refresh():
-            return control.status
-        evaluated = problem.evaluate_accepted(dt)
+        if iteration == 0:
+            evaluated = evaluate_first(self, dt)
+        else:
+            evaluated = problem.evaluate_accepted(dt) if problem.refresh() else None
         if evaluated is None:
             return control.status
         e, residual, absolute = evaluated
@@ -173,7 +199,9 @@ def iterate(solver, dt):
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
             # cancels, so a fast body would loosen its whole block's tolerance
-            # and stop at the predictor with its load unresolved.
+            # and stop at the predictor with its load unresolved. A step that
+            # restarted from x_n (the prediction was not evaluable) has only
+            # r(x_n), as for every restart.
             reference = problem.freeze_reference(residual)
         scale = problem.linearize(iteration)
         if scale is None:

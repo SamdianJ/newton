@@ -10,9 +10,10 @@ import numpy as np
 import warp as wp
 
 from . import iteration_device, state_checks
+from .contact import ContactStatus
 from .convergence import Unit
 from .linear_types import MonolithicPcgConfig
-from .producers import validate_row_partition
+from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
@@ -121,6 +122,8 @@ class _MonolithicProblem:
                     raise ValueError(f"Missing nonlinear phase {name}: {producer.name}")
         self._energy_bindings = tuple(binding for producer in self.producers for binding in producer.energies)
         self._check_bindings = tuple(binding for producer in self.producers for binding in producer.checks)
+        # The shape-contact geometry check: the one whose failure at the inertial prediction restarts the step.
+        self._contact_geometry = next((p.checks[0] for p in self.producers if isinstance(p, ContactProducer)), None)
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
         self._check_single = tuple(p.single_world for p in self.producers for _ in p.checks)
         self._assembly_single = tuple(p.single_world for p in self.producers for _ in p.assembly_checks)
@@ -435,15 +438,19 @@ class _MonolithicProblem:
             residual_floor_x=solver._config.residual_floor_x,
         )
 
-    def evaluate_accepted(self, dt):
-        """Evaluate the accepted iterate with tangents; ``None`` when the evaluation failed."""
+    def accepted_evaluation(self, dt):
+        """Evaluate the accepted iterate with tangents; a failure raises."""
         solver = self.solver
-        try:
-            energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
-        except _StepFailure as error:
-            return self._fail(error.status, str(error), "evaluate")
+        energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
+
+    def evaluate_accepted(self, dt):
+        """Evaluate the accepted iterate for the loop; ``None`` when the evaluation failed."""
+        try:
+            return self.accepted_evaluation(dt)
+        except _StepFailure as error:
+            return self._fail(error.status, str(error), "evaluate")
 
     def freeze_reference(self, residual):
         solver = self.solver
@@ -602,6 +609,30 @@ class _MonolithicProblem:
             return self.trial_evaluation(dt)
         except _StepFailure as error:
             return self._fail(error.status, str(error), "evaluate")
+
+    def contact_geometry_failure(self, error):
+        """Return whether a failed evaluation is only the shape-contact check rejecting sample geometry.
+
+        The check must report invalid or uncertified sample geometry (codes 2 and 5) and nothing else: no
+        other code among its reported codes (a nonfinite sample, a pool failure without a sample), no other
+        failed check and a finite evaluation, including its reduced energy, whose finite terms can still
+        overflow in their sum. Failures without a check source never qualify. Call it right after the
+        failed evaluation: only then does the reduction hold that evaluation's result. It reads the
+        reduction back only when every other condition holds; failed trials never call it.
+        """
+        geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
+        values = error.values
+        return bool(
+            self._contact_geometry is not None
+            and error.check is self._contact_geometry
+            and error.code in (ContactStatus.INVALID_GEOMETRY, ContactStatus.UNCERTIFIED_BOUNDARY)
+            and not error.concurrent
+            and values is not None
+            and len(values) > 2
+            and values[2] != 0
+            and values[2] & ~geometry == 0
+            and np.all(np.isfinite(self.energy_reduction.result.numpy()[0]))
+        )
 
     def accept(self):
         """Copy the trial of every accepting world into the accepted iterate.
@@ -819,10 +850,17 @@ class _MonolithicProblem:
         flags = self._flagged(packet[:, 3 : 3 + self.flags.shape[1]].astype(np.int32))
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
+                code = int(flags[index])
+                values = tuple(int(value) for value in source.numpy())
                 raise _StepFailure(
-                    statuses.get(int(flags[index]), solver.Status.NONFINITE),
+                    statuses.get(code, solver.Status.NONFINITE),
                     # A callable message reads its own failure detail (only on this failure path).
-                    message(source) if callable(message) else f"{message}: {source.numpy().tolist()}",
+                    message(source) if callable(message) else f"{message}: {list(values)}",
+                    check=self._check_bindings[index - 1],
+                    code=code,
+                    values=values,
+                    # The first failed check is raised; the finiteness flag and later checks may hide behind it.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
                 )
         energy, absolute = native(packet[0, 0]), native(packet[0, 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):

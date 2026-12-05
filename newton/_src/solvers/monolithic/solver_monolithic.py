@@ -65,6 +65,7 @@ from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
 )
+from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
 
@@ -183,6 +184,10 @@ class SolverMonolithic(SolverBase):
     tolerance) raises ``TetIntersectionError``, so bodies must start with a
     gap; pre-compressed samples are listed in ``tet_contact_report``. The
     configuration is fixed for the solver lifetime and checkpoint identity.
+    With tet contact the state publishes ``tet_contact_particle_force`` (also
+    added to the contact particle force) and a five-value summary read by
+    ``get_tet_contact_diagnostics``; the checkpoint schema version is the
+    one without tet contact plus 200.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -493,6 +498,16 @@ class SolverMonolithic(SolverBase):
                 RuntimeWarning,
                 stacklevel=2,
             )
+        if self._tet_contact is not None and self._tet_contact.dense_vertices:
+            dense = self._tet_contact.dense_vertices
+            shown = ", ".join(f"tet {t} particle {p} ({n} triangles)" for t, p, n in dense[:5])
+            warnings.warn(
+                f"tet_contact: {len(dense)} boundary vertex(es) have more than {TET_TARGET_VERTICES - 1} triangles "
+                f"({shown}{', ...' if len(dense) > 5 else ''}); a loaded contact near such a vertex touches more than "
+                f"{TET_TARGET_VERTICES} target vertices and fails the step as CONTACT_OVERFLOW",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self._guard = min_det_f_guard
 
         # Checkpoint identity.
@@ -799,6 +814,7 @@ class SolverMonolithic(SolverBase):
             self._materials,
             cloth_contact=self._cloth_contact is not None,
             cable_contact=self._cable_contact is not None,
+            tet_contact=self._tet_contact is not None,
             floating=self._floating,
         )
 
@@ -852,6 +868,36 @@ class SolverMonolithic(SolverBase):
             "self": channel(4),
             "particle_force_N": history.cable_contact_particle_force.numpy().copy(),
             "configuration": dict(self._cable_contact.config),
+            "protection": {"strategy": "DCD", "continuous_path_checked": False},
+        }
+
+    def get_tet_contact_diagnostics(self, state):
+        """Return the published tet-tet contact counts, compressive load [N], deepest intrusion [m] and particle
+        forces [N].
+
+        ``candidates`` counts the frozen sample-tet contacts of the last evaluation, ``active`` those with a
+        positive normal load; ``compressive_load_n`` sums the normal loads in candidate-identity order;
+        ``max_intrusion_m`` is the largest ``thickness - d`` over the contacts (d the signed soft-minimum
+        distance), at least zero; ``inside_samples`` counts the samples (P1Q3 points and boundary vertices) inside
+        any other tet by the winding number of its whole boundary, at the published positions.
+        """
+        self._states.validate(state)
+        if self._tet_contact is None:
+            return {"method": "off", "enabled": False}
+        history = state._monolithic_coupled
+        values = history.tet_contact_summary.numpy()
+        return {
+            "method": "tet-contact",
+            "enabled": True,
+            "force_valid": bool(history.force_valid.numpy()[0]),
+            "generation": int(history.force_generation.numpy()[0]),
+            "candidates": int(values[0]),
+            "active": int(values[1]),
+            "compressive_load_n": float(values[2]),
+            "max_intrusion_m": float(values[3]),
+            "inside_samples": int(values[4]),
+            "particle_force_N": history.tet_contact_particle_force.numpy().copy(),
+            "configuration": dict(self._tet_contact.config),
             "protection": {"strategy": "DCD", "continuous_path_checked": False},
         }
 
@@ -1036,6 +1082,7 @@ class SolverMonolithic(SolverBase):
         self._metrics = {
             "matrix_assembly_count": 0,
             "regularization_retries": 0,
+            "predictor_fallbacks": 0,
             "linear_iterations": 0,
             "linear_scheduled_slots": 0,
             "line_search_iterations": 0,
@@ -1049,20 +1096,10 @@ class SolverMonolithic(SolverBase):
         cable_preconditioner = self._linear._cable_preconditioner
         if cable_preconditioner is not None:
             cable_preconditioner.step_shift_max.zero_()
-        k, obj = self._kinematics, self._objective
+        k = self._kinematics
         k.evaluate_state(self._accepted)
         if not self._domain(self._accepted):
-            # Native poses (rigid actors, floating roots) fall back to the whole step start.
-            if self._rigid.count or self._floating.count:
-                self._accepted.assign(self._original)
-                for target, source in zip(
-                    self._steps[id(self._accepted)], self._steps[id(self._original)], strict=True
-                ):
-                    wp.copy(target, source)
-            else:
-                wp.copy(self._accepted.joint_q, obj.qn)
-                self._accepted.joint_qd.zero_()
-                self._joint_step(self._accepted).zero_()
+            self._restart_from_step_start("domain", "Inertial prediction left the local domain")
         failure = None
         status = self.Status.NONFINITE
         published = False
@@ -1115,6 +1152,11 @@ class SolverMonolithic(SolverBase):
                         "pool": self._contact.pool.graphs.summary(),
                         "bsr": self._linear._fixed_bsr[0].graphs.summary(),
                         "internal": self._linear._fixed_bsr[1].graphs.summary(),
+                    }
+                if self._tet_contact is not None:
+                    self._variational["tet_contact_graphs"] = {
+                        "query_response": self._tet_contact.graphs.summary(),
+                        "pool": self._tet_contact.pool.graphs.summary(),
                     }
                 if self._contact_spatial:
                     self._variational["contact_spatial"] = self._contact.spatial_diagnostics()
@@ -1173,7 +1215,38 @@ class SolverMonolithic(SolverBase):
         )
         return state_out
 
-    def _can_publish(self, status):
+    def _restart_from_step_start(self, trigger, reason):
+        """Start the step's Newton iteration from the step start x_n instead of the inertial prediction.
+
+        ``trigger`` is ``"domain"`` (the prediction left the local domain) or ``"contact_geometry"`` (the
+        shape-contact geometry check rejected its first evaluation). The restart point is each owner's own
+        zero step from the step start: a candidate along a zero direction with alpha 0, accepted. Free
+        coordinates return to x_n with zero increments (identity rotation increments) and zero rates;
+        prescribed coordinates (fixed cable vertices and angles) stay on their control targets, as in every
+        trial and in the prediction, with the rates of that motion. A restarted step that stops without an
+        accepted trial is not published (``_can_publish``). At most once per step; the restart is counted and
+        its trigger and first failure are recorded.
+        """
+        if self._metrics["predictor_fallbacks"]:
+            raise RuntimeError(f"Step {self._step_generation} already restarted from its start; {trigger}: {reason}")
+        for state in (self._accepted, self._trial):
+            state.assign(self._original)
+            for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
+                wp.copy(target, source)
+        self._delta.zero_()
+        self._problem.candidate(self._numpy_dtype(0), self._dt)
+        self._problem.accept()
+        self._metrics["predictor_fallbacks"] = 1
+        self._variational["predictor_fallback"] = {"trigger": trigger, "reason": reason}
+
+    def _restart_unmoved(self):
+        """Whether the step restarted from its start and has accepted no trial since."""
+        return bool(self._metrics["predictor_fallbacks"]) and not any(
+            t.get("accepted") for t in self._variational["trials"]
+        )
+
+    def _policy_publishes(self, status):
+        """Whether the publication policy alone publishes a step that ended with ``status``."""
         return status == self.Status.SUCCESS or (
             self._coupled_publish_policy in ("last_accepted", "current_iterate")
             and status
@@ -1186,6 +1259,22 @@ class SolverMonolithic(SolverBase):
                 self._coupled_publish_policy == "current_iterate"
                 or any(t.get("accepted") for t in self._variational["trials"])
             )
+        )
+
+    def _can_publish(self, status):
+        # A restarted step that stops without moving from its restart point would publish x_n with the
+        # step-start momentum discarded and no force to account for it. A restart point that satisfies every
+        # row is a converged step and publishes.
+        if status != self.Status.SUCCESS and self._restart_unmoved():
+            return False
+        return self._policy_publishes(status)
+
+    def _unmoved_restart_failure(self, status, failure):
+        """The failure of a restarted step that stopped without an accepted trial: its own stop status,
+        and a reason naming the restart, its first failure and the stop."""
+        record = self._variational["predictor_fallback"]
+        return _StepFailure(
+            status, f"Restarted step ({record['trigger']}: {record['reason']}) accepted no trial; {failure}"
         )
 
     def _iterate_articulation(self, dt):
@@ -1205,6 +1294,14 @@ class SolverMonolithic(SolverBase):
             status = control.status
             if self._can_publish(status):
                 self._stopped_failure = control.stop()
+            elif self._restart_unmoved() and self._policy_publishes(status):
+                # Only the restart withholds this stop's publication: the failure names it.
+                phase = control.phase
+                status, message = control.take()
+                control.fail(status, str(self._unmoved_restart_failure(status, message)), phase)
+        elif not self._can_publish(status) and self._policy_publishes(status):
+            # A stop returned at the iteration budget without an accepted trial since the restart.
+            control.fail(status, str(self._unmoved_restart_failure(status, f"stopped with {status.value}")), "iterate")
         return status
 
     def _prepare_step(self, state_in, state_out, dt):

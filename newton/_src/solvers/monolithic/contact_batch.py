@@ -184,6 +184,17 @@ def _copy_contact_geometry(source: Any, target: Any, ids: wp.array[wp.uint64], c
         target.orientation_condition[b] = source.orientation_condition[a]
 
 
+@wp.func
+def _sample_record_bits(seen: int):
+    """Pool record bits of reported sample codes: 4 for a nonfinite sample, 16 for any other code."""
+    bits = int(0)
+    if (seen & 2) != 0:
+        bits = bits | 4
+    if (seen & ~2) != 0:
+        bits = bits | 16
+    return bits
+
+
 @wp.kernel
 def _merge_contact_chunk_flags(flags: wp.array[int], chunk: wp.array[int], ids: wp.array[wp.uint64], records: Any):
     if chunk[0] != 0:
@@ -192,13 +203,16 @@ def _merge_contact_chunk_flags(flags: wp.array[int], chunk: wp.array[int], ids: 
         if chunk[1] >= 0 and chunk[1] < ids.shape[0]:
             identity = int(ids[chunk[1]])
         wp.atomic_min(flags, 1, identity)
-        wp.atomic_or(records.flags, 0, wp.where(chunk[0] == 1, 4, 2))
+        # The largest code alone can hide a smaller one (a geometry code hides a nonfinite sample).
+        seen = chunk[2] | (1 << chunk[0])
+        wp.atomic_or(flags, 2, seen)
+        wp.atomic_or(records.flags, 0, _sample_record_bits(seen))
 
 
 @wp.kernel
 def _contact_pool_start_flags(records: Any, flags: wp.array[int]):
     if flags[0] != 0:
-        wp.atomic_or(records.flags, 0, wp.where(flags[0] == 1, 4, 2))
+        wp.atomic_or(records.flags, 0, _sample_record_bits(flags[2] | (1 << flags[0])))
 
 
 @wp.kernel
@@ -206,7 +220,14 @@ def _contact_pool_failure(flags: wp.array[int], records: Any):
     if records.flags[0] != 0:
         status = wp.where((records.flags[0] & 4) != 0, 1, 2)
         wp.atomic_max(flags, 0, status)
-        wp.atomic_min(flags, 1, -1)
+        seen = 1 << status
+        # Record bits that no sample code set (structural or overflow records) are a pool failure of their own.
+        if (records.flags[0] & ~20) != 0:
+            seen = seen | 64
+        wp.atomic_or(flags, 2, seen)
+        # Keep the identity a chunk or the step start reported (one thread); -1 marks a failure without one.
+        if flags[1] == 2147483647:
+            flags[1] = -1
 
 
 @wp.kernel
@@ -224,6 +245,7 @@ def _reference_rows(
     if i < candidates.count[0]:
         if j == 0 and (not wp.isfinite(candidates.energy[i, 0]) or not wp.isfinite(candidates.energy[i, 1])):
             wp.atomic_max(flags, 0, 2)
+            wp.atomic_or(flags, 2, 2)
         if j < candidates.support_counts[i]:
             slot = wp.atomic_add(count, 0, 1)
             rows[slot] = candidates.columns[i, j]
@@ -246,6 +268,7 @@ def _add_reference(source: wp.array[Any], result: wp.array[Any], status: wp.arra
     value = result[i] + source[i]
     if status[0] != 0 or not wp.isfinite(value):
         wp.atomic_max(flags, 0, 2)
+        wp.atomic_or(flags, 2, 2)
     result[i] = value
 
 
@@ -632,7 +655,8 @@ class _ContactBatch:
         self.omitted = wp.zeros((batch_capacity, 4), dtype=self.dtype, device=self.device)
         self.mask = wp.zeros(batch_capacity, dtype=int, device=self.device)
         self.response = _response(self.dtype, batch_capacity, self.device)
-        self.flags, self.start_flags, self._flags = (wp.zeros(2, dtype=int, device=self.device) for _ in range(3))
+        # [largest code, smallest key, codes reported as bits (bit 6: a pool failure of no sample)]
+        self.flags, self.start_flags, self._flags = (wp.zeros(3, dtype=int, device=self.device) for _ in range(3))
         self._empty_scalar = wp.empty(0, dtype=self.dtype, device=self.device)
         self._empty_int = wp.empty(0, dtype=int, device=self.device)
         self._empty_selector = wp.empty(0, dtype=wp.vec2i, device=self.device)
