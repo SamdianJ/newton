@@ -9,7 +9,8 @@ so ``d = (cos t, 0, -sin t)`` points downhill. Group kinds:
 - ``rigid-static``: a FREE box on the incline;
 - ``R-R``: a FREE box on a FREE plate that rests on the incline;
 - ``A-static``: a floating-base tree (box base, FIXED child box) on the incline;
-- ``tet-shape``: a soft tet block on the incline.
+- ``tet-shape``: a soft tet block on the incline (several tet groups are separate tet bodies, each with its own
+  ``("tet", i)`` friction key).
 
 A recipe case lists its groups in column order and its mode. ``global`` gives
 every contact pair the recipe's ``global_mu`` (the trunk behaviour; used as an
@@ -69,7 +70,11 @@ class FrictionInclineScene:
             overrides.append({"pair": (a, b), "mu": float(mu), "mu_torsional": 0.0, "mu_rolling": 0.0})
 
         surface = self.normal * incline[2]
+        self.surface = surface
         self.tracked = []  # per group: ("body", index) or ("particles", indices)
+        # Per group, what touches what: (kind, body or particles, half extents[, carrier, its half extents]).
+        self.supports = []
+        tets = 0
         by_name = {g["name"]: g for g in recipe["groups"]}
         self.groups = [by_name[name] for name in spec["groups"]]
         lanes = (np.arange(len(self.groups)) - (len(self.groups) - 1) / 2) * LANE_PITCH_M
@@ -82,6 +87,7 @@ class FrictionInclineScene:
                 )
                 pair(shape, ground, group["mu"])
                 self.tracked.append(("body", body))
+                self.supports.append(("box", body, (h, h, h)))
             elif kind == "R-R":
                 plate = group["plate"]
                 ph = np.asarray(plate["half_extents_m"], dtype=float)
@@ -93,6 +99,7 @@ class FrictionInclineScene:
                 pair(plate_shape, ground, plate["mu"])
                 pair(shape, plate_shape, group["mu"])
                 self.tracked.append(("relative", (body, carrier)))
+                self.supports.append(("stack", body, (h, h, h), carrier, tuple(ph)))
             elif kind == "A-static":
                 child = group["child"]
                 center = base + self.normal * h
@@ -119,6 +126,7 @@ class FrictionInclineScene:
                 ]
                 builder.add_articulation(joints)
                 self.tracked.append(("body", body))
+                self.supports.append(("box", body, (h, h, h)))
             elif kind == "tet-shape":
                 cells, cell = group["cells"], 2 * h / group["cells"][0]
                 young, poisson = group["young_Pa"], group["poisson"]
@@ -141,11 +149,15 @@ class FrictionInclineScene:
                     add_surface_mesh_edges=False,
                     particle_radius=0.0,
                 )
-                pair("tet", ground, group["mu"])
+                # Tet bodies are numbered by their smallest particle id: the order of the tet groups.
+                pair(("tet", tets), ground, group["mu"])
+                tets += 1
                 self.tracked.append(("particles", np.arange(first, len(builder.particle_q))))
+                self.supports.append(("particles", self.tracked[-1][1], None))
             else:
                 raise ValueError(f"E2 group {group['name']}: unknown kind {kind!r}")
         self.model = builder.finalize(device=device)
+        self.overrides = overrides if mode == "material" else []
         self.solver = SolverMonolithic(
             self.model,
             friction_coefficient=recipe["global_mu"],
@@ -198,6 +210,45 @@ class FrictionInclineScene:
                 out.append(body_q[index[0], :3] - body_q[index[1], :3])
             else:
                 out.append(particles[index].mean(axis=0))
+        return np.asarray(out)
+
+    def clearance_m(self):
+        """Per group: the lowest point of its bodies above the surface each rests on [m], negative when it
+        penetrates: box corners above the incline (a tree's base box), an R-R box above its plate's top face and
+        the plate above the incline (the smaller), a tet block's particles above the incline."""
+        body_q = self.state.body_q.numpy().astype(float)
+        particles = self.state.particle_q.numpy().astype(float) if self.model.particle_count else None
+        level = self.normal @ self.surface
+
+        def corners(body, h):
+            x, y, z, w = body_q[body, 3:7]
+            rotation = np.array(
+                [
+                    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                ]
+            )
+            signs = np.array([[i, j, k] for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)], dtype=float)
+            return body_q[body, :3] + (signs * np.asarray(h)) @ rotation.T, rotation
+
+        out = []
+        for kind, index, h, *carrier in self.supports:
+            if kind == "particles":
+                out.append(float(np.min(particles[index] @ self.normal)) - level)
+            elif kind == "box":
+                out.append(float(np.min(corners(index, h)[0] @ self.normal)) - level)
+            else:
+                plate, ph = carrier
+                plate_corners, rotation = corners(plate, ph)
+                up = rotation[:, 2]
+                top = up @ body_q[plate, :3] + ph[2]
+                out.append(
+                    min(
+                        float(np.min(corners(index, h)[0] @ up)) - top,
+                        float(np.min(plate_corners @ self.normal)) - level,
+                    )
+                )
         return np.asarray(out)
 
     def downhill_m(self):
