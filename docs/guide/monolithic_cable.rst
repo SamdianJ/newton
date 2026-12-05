@@ -275,5 +275,5 @@ load at half the friction limit creeps at about 2.9 mm/s; holding a load
 the friction is a potential of the positions (its load, normal and material
 points are frozen at the step start), so the energy acceptance stays
 variational. Cable-to-cable friction acts on the centerlines: it applies no
-rolling or spin torque (unlike shape contact on the cable surface, above) and
-keeps no static-friction anchor.
+spin torque about the centerline (shape contact on the sampled surface does,
+above), no rolling torque, and keeps no static-friction anchor.

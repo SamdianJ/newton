@@ -3,15 +3,25 @@
 
 """Run the straight-start seven-wire spot tie with removable guides in CUDA FP32.
 
+    python -m scripts.monolithic_reference.cable_spot_tie --output <new directory> [--render]
+
 A demonstration of cable self-friction (P9f D7), brought from the fork's ``9cbcba07`` without a gate: no stage
-verdict depends on ``evaluate_spot_tie``, whose thresholds stay diagnostic. In the fork the third proof pull
+verdict depends on ``evaluate_spot_tie``, whose thresholds stay diagnostic. The launcher writes the run's identity
+(``manifest.json``), the report and position frames for rendering. In the fork the third proof pull
 (8 mN, after the 12 and 16 mN pulls) was added after the first results were seen. A complete rollout simulates
 24.14 s (the fork author measured about 38 min) and runs only with the user's approval.
 """
 
+import argparse
+import os
+import platform
+import sys
+import time
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
+import warp as wp
 from newton.solvers.experimental.monolithic import SolverMonolithic
 
 import newton
@@ -23,6 +33,7 @@ from .cable_spot_tie_fixture import (
     END,
     HALF_SPAN,
     SERVICE_START,
+    WIRE_COUNT,
     WIRE_NODES,
     WIRE_RADIUS,
     SpotTie,
@@ -71,8 +82,9 @@ def add_bundle(builder):
     return wires
 
 
-def run_spot_tie(*, device="cuda:0"):
-    """Return measurements from all accepted steps of the complete physical trajectory."""
+def run_spot_tie(*, device="cuda:0", frames=None, frame_dt=0.04):
+    """Return measurements from all accepted steps of the complete physical trajectory; with a ``frames`` list,
+    also append ``(t, particle positions)`` about every ``frame_dt`` seconds for rendering."""
     fixture = SpotTie()
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
     wires = add_bundle(builder)
@@ -111,6 +123,10 @@ def run_spot_tie(*, device="cuda:0"):
     previous_target, _ = fixture.targets(t)
     damping = 1.5 * np.sqrt(100.0 * mass[offset:])
     times, positions = [t], [q]
+    next_frame = 0.0
+    if frames is not None:
+        frames.append((t, q))
+        next_frame = frame_dt
     fixture_forces, end_grips = [0.0], [np.zeros((2, 3))]
     loads, reactions = [0.0], [0.0]
     stopped, retries = [], []
@@ -168,6 +184,9 @@ def run_spot_tie(*, device="cuda:0"):
         end_grips.append(grip[[0, -1]])
         loads.append(load)
         reactions.append(reaction[1])
+        if frames is not None and t >= next_frame - 1e-12:
+            frames.append((t, q))
+            next_frame += frame_dt
         h = min(DT, 1.3 * h)
     report = evaluate_spot_tie(
         np.asarray(times),
@@ -179,3 +198,108 @@ def run_spot_tie(*, device="cuda:0"):
     )
     report.update(publications=dict(publications), stopped_steps=stopped, rolled_back_attempts=retries)
     return report
+
+
+def render(directory, *, fps=25):
+    """Draw the recorded frames into ``<directory>/media/spot-tie.gif``: the seven wires and the lace."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import FuncAnimation, PillowWriter
+
+    with np.load(Path(directory) / "frames.npz") as data:
+        t, x = data["t"], data["positions"]
+    wires = x[:, : WIRE_COUNT * WIRE_NODES].reshape(len(t), WIRE_COUNT, WIRE_NODES, 3)
+    cord = x[:, WIRE_COUNT * WIRE_NODES :]
+    lower, upper = x.reshape(-1, 3).min(axis=0), x.reshape(-1, 3).max(axis=0)
+    centre, half = (lower + upper) / 2, float(np.max(upper - lower)) / 2
+    fig = plt.figure(figsize=(6, 6))
+    ax = fig.add_subplot(projection="3d")
+
+    def draw(k):
+        ax.cla()
+        for wire in wires[k]:
+            ax.plot(*wire.T, color="0.55", linewidth=2.0)
+        ax.plot(*cord[k].T, color="tab:red", linewidth=1.5)
+        for axis, c in zip("xyz", centre, strict=True):
+            getattr(ax, f"set_{axis}lim")(c - half, c + half)
+        ax.set_title(f"Seven-wire spot tie (demonstration, no gate)  t = {t[k]:.2f} s", fontsize=8)
+
+    media = Path(directory) / "media"
+    media.mkdir(exist_ok=True)
+    FuncAnimation(fig, draw, frames=range(len(t))).save(media / "spot-tie.gif", writer=PillowWriter(fps=fps))
+    plt.close(fig)
+    return media / "spot-tie.gif"
+
+
+def main(argv=None):
+    """Run the demonstration into a new directory: manifest.json (identity), report.json and frames.npz."""
+    from .cable_hitch import ENVIRONMENT_PREFIXES, SOURCE, _device_identity, _digests, _git  # noqa: PLC0415
+    from .cloth_contact_run import write_json  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--frame-dt", type=float, default=0.04, help="seconds between recorded frames")
+    parser.add_argument("--render", action="store_true", help="also write media/spot-tie.gif")
+    parser.add_argument("--output", type=Path, required=True)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = parser.parse_args(argv)
+    if Path(newton.__file__).resolve() != SOURCE / "newton/__init__.py":
+        raise RuntimeError(f"Newton import {newton.__file__} does not belong to the tested worktree {SOURCE}")
+    args.output.mkdir(parents=True, exist_ok=False)
+    environment = {k: v for k, v in sorted(os.environ.items()) if k.startswith(ENVIRONMENT_PREFIXES)}
+    manifest = {
+        "tool": "cable_spot_tie",
+        "scene": "D7",
+        "gate": None,
+        "command": [sys.executable, "-m", "scripts.monolithic_reference.cable_spot_tie", *argv],
+        "status": "RUNNING",
+        "source_root": str(SOURCE),
+        "source_sha": _git("rev-parse", "HEAD"),
+        "git_status": _git("status", "--porcelain"),
+        "source_files_sha256": _digests(),
+        "environment_variables": environment,
+        "environment": {
+            "python": platform.python_version(),
+            "warp": wp.__version__,
+            "newton": newton.__file__,
+            **_device_identity(args.device),
+        },
+    }
+    write_json(args.output / "manifest.json", manifest)
+    start, frames, error = time.perf_counter(), [], None
+    try:
+        report = run_spot_tie(device=args.device, frames=frames, frame_dt=args.frame_dt)
+        write_json(args.output / "report.json", report)
+    except Exception as failure:  # Keep a record with the reason and the frames reached.
+        error = f"{type(failure).__name__}: {failure}"
+    if frames:
+        np.savez_compressed(
+            args.output / "frames.npz",
+            t=np.asarray([t for t, _ in frames]),
+            positions=np.asarray([q for _, q in frames], dtype=np.float32),
+        )
+    end = _digests()
+    changed = sorted(
+        k
+        for k in set(end) | set(manifest["source_files_sha256"])
+        if end.get(k) != manifest["source_files_sha256"].get(k)
+    )
+    manifest.update(
+        status="FAILED" if error else "COMPLETE",
+        error=error,
+        source_sha_end=_git("rev-parse", "HEAD"),
+        git_status_end=_git("status", "--porcelain"),
+        source_files_changed_during_run=changed,
+        total_seconds=time.perf_counter() - start,
+    )
+    write_json(args.output / "manifest.json", manifest)
+    if args.render and frames:
+        render(args.output)
+    print({"status": manifest["status"], "error": error, "output": str(args.output)})
+    return 1 if error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

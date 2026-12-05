@@ -18,9 +18,10 @@ method retries none). Each published time records ``spin_rate`` (the angular vel
 plane). The recipe's settle (version 2) precedes the record: every settle step must converge with a finite state,
 and its status, iterations and clearance are kept as ``settle_*`` arrays (the judge counts their penetration; a
 failed settle keeps its rows so far). Diagnostics per published step: the angular friction pair's step-start load N
-and coherence κ (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation, and the body's pose ``body_q`` for rendering (absent when
-the case builds no angular term, e.g. the negative controls); the summary names the pairs and their coefficients.
-``friction_criteria`` judges the record offline.
+and coherence κ (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation, absent when
+the case builds no angular term (e.g. the negative controls); the summary names the pairs and their coefficients.
+Every published time also records the body's pose ``body_q`` for rendering. ``friction_criteria`` judges the record
+offline.
 """
 
 import argparse

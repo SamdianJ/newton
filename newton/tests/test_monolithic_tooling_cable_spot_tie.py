@@ -3,16 +3,24 @@
 
 """The seven-wire spot tie demonstration (P9f D7): its fixture's start, guides and proof pulls (no rollout)."""
 
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+from scripts.monolithic_reference import cable_spot_tie
 from scripts.monolithic_reference.cable_spot_tie_criteria import evaluate_spot_tie
 from scripts.monolithic_reference.cable_spot_tie_fixture import (
     EDGE,
     PROOF_FORCES_MN,
     PROOF_PERIOD,
     PROOF_START,
+    WIRE_COUNT,
+    WIRE_NODES,
     SpotTie,
     grip_tensions,
 )
@@ -45,6 +53,51 @@ class TestSpotTieFixture(unittest.TestCase):
         t = np.array([0.0, 0.003])
         with self.assertRaisesRegex(ValueError, "complete straight-start spot tie"):
             evaluate_spot_tie(t, np.zeros((2, 1, 3)), np.zeros(2), np.zeros((2, 2, 3)), np.zeros(2), np.zeros(2))
+
+
+class TestSpotTieLauncher(unittest.TestCase):
+    def test_the_record_names_its_source_and_keeps_frames(self):
+        """The launcher writes the run's identity, the report and position frames, and renders them (rollout
+        patched out)."""
+        points = SpotTie().initial_points
+        q = np.zeros((WIRE_COUNT * WIRE_NODES + len(points), 3))
+        q[WIRE_COUNT * WIRE_NODES :] = points
+
+        def rollout(*, device, frames, frame_dt):
+            frames += [(0.0, q), (frame_dt, q + 0.001)]
+            return {"formation": {"valid": True}, "publications": {"CONVERGED": 2}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "run"
+            scrubbed = {"WARP_CACHE_PATH": os.environ.get("WARP_CACHE_PATH", str(Path(tmp) / "cache"))}
+            with (
+                mock.patch.object(cable_spot_tie, "run_spot_tie", side_effect=rollout),
+                mock.patch("builtins.print"),
+                mock.patch.dict(os.environ, scrubbed, clear=True),
+            ):
+                code = cable_spot_tie.main(["--device", "cpu", "--render", "--output", str(output)])
+            self.assertEqual(code, 0)
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual((manifest["scene"], manifest["gate"], manifest["status"]), ("D7", None, "COMPLETE"))
+            self.assertEqual(len(manifest["source_sha"]), 40)
+            self.assertEqual(manifest["source_files_changed_during_run"], [])
+            self.assertTrue(json.loads((output / "report.json").read_text())["formation"]["valid"])
+            with np.load(output / "frames.npz") as data:
+                np.testing.assert_allclose(data["t"], [0.0, 0.04])
+                self.assertEqual(data["positions"].shape, (2, *q.shape))
+            self.assertGreater((output / "media" / "spot-tie.gif").stat().st_size, 0)
+
+    def test_a_failed_rollout_is_recorded_with_its_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "run"
+            with (
+                mock.patch.object(cable_spot_tie, "run_spot_tie", side_effect=RuntimeError("rolled back at 3.1 s")),
+                mock.patch("builtins.print"),
+            ):
+                code = cable_spot_tie.main(["--device", "cpu", "--output", str(output)])
+            manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual((code, manifest["status"]), (1, "FAILED"))
+        self.assertIn("rolled back at 3.1 s", manifest["error"])
 
 
 if __name__ == "__main__":
