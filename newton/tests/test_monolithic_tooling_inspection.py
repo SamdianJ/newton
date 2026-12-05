@@ -665,7 +665,7 @@ def test_tet_contact_capture(test, device):
 
 
 def test_several_tets_capture(test, device):
-    """Schema 3 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
+    """Schema 4 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
     from newton.tests.test_monolithic_tet_multibody import (  # noqa: PLC0415
         face_tet_by_position,
         make_solver,
@@ -680,7 +680,7 @@ def test_several_tets_capture(test, device):
     test.assertTrue(run.last_stats.converged, run.last_stats)
     result = inspection.capture(run, state)
     schema, arrays = result["schema"], result["arrays"]
-    test.assertEqual(schema["schema_version"], 3)
+    test.assertEqual(schema["schema_version"], 4)
     # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
     centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
     element_tet = np.where(centers < 0.05, 0, 1)
