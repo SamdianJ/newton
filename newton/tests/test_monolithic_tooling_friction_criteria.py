@@ -256,7 +256,7 @@ class TestCommitBindings(unittest.TestCase):
         cases = (
             ({"manifest": {**m, "recipe_sha256": "1" * 64}}, "not friction_e1_hitch_v1.json as committed"),
             ({"manifest": {**m, "method_sha256": "1" * 64}}, "not friction_method_frozen_v1.json as committed"),
-            ({"gates_sha256": "0" * 64}, "not friction_gates_frozen_v1.json as committed"),
+            ({"gates_sha256": "0" * 64}, f"not {fc.GATES} as committed"),
             ({"manifest": {**m, "recipe": "scripts/monolithic_reference/fixtures/other.json"}}, "the recipe is"),
             ({"evaluator": {"head": HEAD, "git_status": " M x.py"}}, "evaluator checkout has uncommitted"),
         )
@@ -281,7 +281,7 @@ class TestCommitBindings(unittest.TestCase):
         cases = (
             ({"recipe_status": "PROPOSED"}, "friction_e1_hitch_v1.json at"),
             ({"method_status": "PROPOSED"}, "friction_method_frozen_v1.json at"),
-            ({"gates_status": "PROPOSED"}, "friction_gates_frozen_v1.json at"),
+            ({"gates_status": "PROPOSED"}, f"{fc.GATES} at"),
             ({"evaluator": {"head": "f" * 40, "git_status": ""}}, "evaluator checkout is at"),
             ({"on_branch": False}, "acceptance branch"),
             ({"manifest": {**m, "configuration": {**config, "precision": "fp64"}}}, "precision"),
@@ -501,7 +501,7 @@ class TestRates(unittest.TestCase):
         return [c for c in gates if c["metric"].startswith(prefix)]
 
     def test_e2_groups(self):
-        for case in ("material", "material_tet_stick"):
+        for case in ("material", "material_stack_slide"):
             gates = self.checks("E2", case, "e2.")
             exact = {"e2": fc.evaluate_e2(_e2_arrays(case), self.e2, METHOD2, case)}
             with self.subTest(case=case):
@@ -523,6 +523,8 @@ class TestRates(unittest.TestCase):
         """Hand values: stick ratio tan(20 deg)/0.9; slide ratio (0.5 sin + 0.05*0.33 cos)/(0.9*0.55 cos)."""
         groups = fc.evaluate_e2(_e2_arrays("material"), self.e2, METHOD2, "material")["groups"]
         self.assertAlmostEqual(groups["stack_stick"]["carrier_creep_analytic_m"], 2.282561e-4, delta=1e-9)
+        case = "material_stack_slide"
+        groups = fc.evaluate_e2(_e2_arrays(case), self.e2, METHOD2, case)["groups"]
         self.assertAlmostEqual(groups["stack_slide"]["carrier_creep_analytic_m"], 2.260362e-4, delta=1e-9)
 
     def test_a_plate_that_cannot_hold_is_a_recipe_error(self):
@@ -688,7 +690,7 @@ class TestInclineScene(unittest.TestCase):
 
         method = json.loads((FIXTURES / fc.METHOD).read_text())["scenes"]["E2"]
         recipe = _recipe("E2")
-        for case in ("material", "material_tet_stick"):
+        for case in ("material", "material_stack_slide"):
             scene = FrictionInclineScene(recipe, method, case=case, device="cpu", precision="fp64")
             batch = scene.solver._contact._batch
             sources, targets = batch.all_samples.sources.numpy(), batch.all_samples.targets.numpy()
@@ -706,8 +708,14 @@ class TestInclineScene(unittest.TestCase):
                 # Samples on the incline (shape 0) or on a plate carry a recipe coefficient; the rest are frictionless.
                 loaded = mu[mu > 0]
                 self.assertEqual(set(np.round(loaded, 12).tolist()), expected)
-                if case == "material_tet_stick":
-                    np.testing.assert_array_equal(mu[(sources == -1) & (targets == 0)], groups["tet_stick"]["mu"])
+                if case == "material":
+                    # The two tet blocks are tet bodies 0 and 1, each with its own coefficient on the incline.
+                    faces = batch.all_samples.faces.numpy()
+                    tet = (sources == -1) & (targets == 0)
+                    body = np.asarray(scene.solver._actors.face_tet)[faces[tet]]
+                    np.testing.assert_array_equal(mu[tet][body == 0], groups["tet_slide"]["mu"])
+                    np.testing.assert_array_equal(mu[tet][body == 1], groups["tet_stick"]["mu"])
+                    self.assertEqual(set(body.tolist()), {0, 1})
 
 
 class TestTraceReplay(unittest.TestCase):
@@ -857,7 +865,7 @@ class TestCommandLine(unittest.TestCase):
         run, _ = self.e2_run("base")
         recipe_path = Path(run.manifest["source_root"]) / run.manifest["recipe"]
         recipe = json.loads(recipe_path.read_text())
-        next(g for g in recipe["groups"] if g["name"] == "stack_slide")["plate"]["mu"] = 0.2
+        next(g for g in recipe["groups"] if g["name"] == "stack_stick")["plate"]["mu"] = 0.2
         recipe_path.write_text(json.dumps(recipe))
         run.manifest["recipe_sha256"] = fc._sha256(recipe_path)
         code, verdict = self.run_main(run.write(self.dir / "inconsistent"), manifest=run.manifest)

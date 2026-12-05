@@ -4,7 +4,7 @@
 """Run one P9f E2 case (per-pair friction of groups on one static incline) and record every step.
 
     python -m scripts.monolithic_reference.friction_incline \\
-        --recipe scripts/monolithic_reference/fixtures/friction_e2_incline_v1.json \\
+        --recipe scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json \\
         --method scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json \\
         --case material --output <new directory>
 

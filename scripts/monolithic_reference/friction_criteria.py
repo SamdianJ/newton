@@ -47,11 +47,11 @@ import numpy as np
 from scripts.monolithic_reference.floating_hand_criteria import _git, committed_fixture, evaluator_identity
 
 FIXTURE_DIR = "scripts/monolithic_reference/fixtures/"
-GATES = "friction_gates_frozen_v1.json"
+GATES = "friction_gates_frozen_v2.json"
 METHOD = "friction_method_frozen_v1.json"
 RECIPES = {
     "E1": "friction_e1_hitch_v1.json",
-    "E2": "friction_e2_incline_v1.json",
+    "E2": "friction_e2_incline_v2.json",
     "E3": "friction_e3_spin_roll_v2.json",
 }
 ACCEPTANCE = {"precision": "fp32", "use_cuda_graph": True, "pcg_mode": "production", "max_time_s": None, "mounts": []}

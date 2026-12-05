@@ -1,0 +1,170 @@
+{
+  "version": 2,
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-12-06 (P9f PR4 E2 decision); v1 stays for its records. Gates unchanged in value (friction_gates_frozen_v2.json regroups the same checks). v1 failed the 0.1 mm penetration gate in every group (0.15-0.31 mm at contact_stiffness 1e7, which is per unit area). v2 raises the stiffness to 5e9 (as E3 v2), puts tet_stick into the material run as tet body 1 (plan U20) and stack_slide into its own case: at 5e9 its box rolls back with INVALID_DIAGONAL at the plate edge (P9f-EDGE-01), which would end the shared run (evidence: test/results/P9f/PR-04/e2-recipe-107d2079).",
+  "scene": "E2",
+  "description": "Groups at rest on one incline; each group's contact pair has a friction coefficient on one side of tan(theta). Sticking groups may creep only at the regularized rate; sliding groups accelerate at g(sin theta - mu cos theta). Material mode sets every pair through the per-pair table; global mode uses global_mu for every pair (X2 bitwise scene). Angular friction is off in material mode (mu_torsional = mu_rolling = 0, P9f U16) so E2 measures translational friction only. Each case lists its groups in column order; the two tet blocks are tet bodies 0 and 1, each with its own ('tet', i) override. stack_slide is its own case: at the plate edge its box can roll back (P9f-EDGE-01), which would end a shared run. R-R groups report the box relative to its plate. stack_slide uses mu 0.33 so the box stays on its 0.4 m plate for the whole run.",
+  "dt_s": 0.002,
+  "end_s": 1.2,
+  "fit_window_s": [
+    0.2,
+    1.2
+  ],
+  "gravity_m_per_s2": 9.81,
+  "incline": {
+    "angle_deg": 20.0,
+    "half_extents_m": [
+      0.45,
+      0.3,
+      0.01
+    ]
+  },
+  "contact_stiffness": 5000000000.0,
+  "global_mu": 0.4,
+  "groups": [
+    {
+      "name": "rigid_stick",
+      "kind": "rigid-static",
+      "expect": "stick",
+      "mu": 0.5,
+      "body": "box",
+      "half_extent_m": 0.02,
+      "mass_kg": 0.1
+    },
+    {
+      "name": "rigid_slide",
+      "kind": "rigid-static",
+      "expect": "slide",
+      "mu": 0.3,
+      "body": "box",
+      "half_extent_m": 0.02,
+      "mass_kg": 0.1
+    },
+    {
+      "name": "stack_stick",
+      "kind": "R-R",
+      "expect": "stick",
+      "mu": 0.5,
+      "body": "box_on_plate",
+      "half_extent_m": 0.015,
+      "mass_kg": 0.05,
+      "plate": {
+        "half_extents_m": [
+          0.2,
+          0.03,
+          0.005
+        ],
+        "mass_kg": 0.5,
+        "mu": 0.9
+      }
+    },
+    {
+      "name": "stack_slide",
+      "kind": "R-R",
+      "expect": "slide",
+      "mu": 0.33,
+      "body": "box_on_plate",
+      "half_extent_m": 0.015,
+      "mass_kg": 0.05,
+      "plate": {
+        "half_extents_m": [
+          0.2,
+          0.03,
+          0.005
+        ],
+        "mass_kg": 0.5,
+        "mu": 0.9
+      }
+    },
+    {
+      "name": "tree_stick",
+      "kind": "A-static",
+      "expect": "stick",
+      "mu": 0.5,
+      "body": "floating_tree",
+      "half_extent_m": 0.02,
+      "mass_kg": 0.1,
+      "child": {
+        "half_extent_m": 0.01,
+        "mass_kg": 0.02
+      }
+    },
+    {
+      "name": "tree_slide",
+      "kind": "A-static",
+      "expect": "slide",
+      "mu": 0.3,
+      "body": "floating_tree",
+      "half_extent_m": 0.02,
+      "mass_kg": 0.1,
+      "child": {
+        "half_extent_m": 0.01,
+        "mass_kg": 0.02
+      }
+    },
+    {
+      "name": "tet_slide",
+      "kind": "tet-shape",
+      "expect": "slide",
+      "mu": 0.3,
+      "body": "tet_block",
+      "half_extent_m": 0.01,
+      "cells": [
+        2,
+        2,
+        2
+      ],
+      "density_kg_per_m3": 1000.0,
+      "young_Pa": 100000.0,
+      "poisson": 0.3
+    },
+    {
+      "name": "tet_stick",
+      "kind": "tet-shape",
+      "expect": "stick",
+      "mu": 0.5,
+      "body": "tet_block",
+      "half_extent_m": 0.01,
+      "cells": [
+        2,
+        2,
+        2
+      ],
+      "density_kg_per_m3": 1000.0,
+      "young_Pa": 100000.0,
+      "poisson": 0.3
+    }
+  ],
+  "cases": {
+    "material": {
+      "mode": "material",
+      "groups": [
+        "rigid_stick",
+        "rigid_slide",
+        "stack_stick",
+        "tree_stick",
+        "tree_slide",
+        "tet_slide",
+        "tet_stick"
+      ]
+    },
+    "material_stack_slide": {
+      "mode": "material",
+      "groups": [
+        "stack_slide"
+      ]
+    },
+    "global": {
+      "mode": "global",
+      "groups": [
+        "rigid_stick",
+        "rigid_slide",
+        "stack_stick",
+        "stack_slide",
+        "tree_stick",
+        "tree_slide",
+        "tet_slide"
+      ]
+    }
+  }
+}
