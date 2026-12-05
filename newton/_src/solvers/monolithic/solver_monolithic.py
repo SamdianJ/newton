@@ -215,8 +215,8 @@ class SolverMonolithic(SolverBase):
     replace the combination for one unordered pair; a side is a shape index, a
     unique ``shape_label`` (full or last segment), ``("cloth", i)``,
     ``("cable", i)`` or ``"tet"`` (every tet body). Optional ``mu_torsional``
-    and ``mu_rolling`` entries [m] are stored for torsional and rolling
-    friction and not used yet. Coefficients are resolved once per contact
+    and ``mu_rolling`` entries [m] set that pair's torsional and rolling
+    friction (below). Coefficients are resolved once per contact
     sample and must be finite and nonnegative; an override that matches no
     contact sample or point-cloud pair (two cloth inputs touch only with
     ``inter`` on and in compatible worlds), a repeated pair and cable-cable
@@ -224,6 +224,30 @@ class SolverMonolithic(SolverBase):
     once at construction and are part of the checkpoint identity. The Model
     warning follows Python's default filter: once per message text and calling
     line in a process.
+
+    Torsional and rolling friction act between rigid bodies, links and static
+    shapes (not in tet, cloth or cable contact) on every shape pair whose
+    combined ``mu_torsional`` or ``mu_rolling`` [m] is positive: with
+    ``"source": "model"`` from ``Model.shape_material_mu_torsional`` and
+    ``shape_material_mu_rolling`` (the ``ModelBuilder`` defaults are
+    positive), otherwise only through overrides. Each pair has one term: its
+    contact samples in both directions add into one step-start load N and one
+    normal n from b to a (the load-weighted mean of the sample normals;
+    separate patches merge), frozen for the step, and the term carries N times
+    the coherence ``|sum of the loads times their normals| / N``, so loads
+    cancelling on opposite sides contribute little. With phi the relative
+    rotation of the step, its energy is ``mu_t N psi(|n . phi|) + mu_r N
+    psi(|phi - (n . phi) n|)`` with the C-IE regularization psi and the falloff
+    angle ``angular_friction_velocity_scale`` [rad/s, default 0.1] times dt:
+    the torque reaches mu N once the relative rotation per step exceeds that
+    angle, and a torque below mu N creeps at ``omega_s (1 - sqrt(1 - tau /
+    (mu N)))``. Mixing torsion and rolling, the torque exceeds mu N by at most
+    the factor ``1 + theta^2 / 24`` for a relative rotation theta per step. The
+    term adds to the distributed tangential friction of a contact patch. It is
+    a potential within the step (the energy acceptance stays variational), its
+    torques are published in ``contact_body_force`` and ``contact_joint_force``
+    (not in ``actor_contact_pairs``), and its pair table, coefficients and
+    velocity scale are part of the checkpoint identity.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

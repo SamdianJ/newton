@@ -5,7 +5,8 @@
 
 Every contact side has three coefficients: ``mu`` (dimensionless), ``mu_torsional`` and ``mu_rolling`` (m).
 A shape takes them from the Model's ``shape_material_*`` arrays (``source="model"``) or uses the global
-``friction_coefficient`` with no angular friction (``source="global"``, the default). Cloth and cable inputs use
+``friction_coefficient`` with no angular friction of its own (``source="global"``, the default; an override can
+still give a pair angular friction). Cloth and cable inputs use
 their own ``friction_coefficient`` or the global one; every tet body uses the option's one ``tet`` entry or the
 global one (tet-tet contact is frictionless and not resolved here); deformable inputs have no angular friction.
 A pair uses its override when one is given, otherwise the combination rule applied to its two sides. Contact

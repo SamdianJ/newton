@@ -145,6 +145,64 @@ solver warns about other Model contact material fields it does not read
 for the gap); Python's default warning filter shows it once per message text
 and calling line in a process.
 
+Torsional and rolling friction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A shape pair whose two sides are rigid bodies, links or static shapes also
+carries torsional and rolling friction when its combined ``mu_torsional`` or
+``mu_rolling`` [m] is positive (tet, cloth and cable contact have none). With
+``"source": "model"`` they come from ``Model.shape_material_mu_torsional`` and
+``shape_material_mu_rolling``, whose ``ModelBuilder`` defaults are positive, so
+material mode turns them on; set them to zero to keep only sliding friction. The
+global mode has no angular coefficients of its own, but an override can give a
+pair ``mu_torsional`` or ``mu_rolling``:
+
+.. code-block:: python
+
+   solver = SolverMonolithic(
+       model,
+       friction_velocity_scale=0.01,
+       angular_friction_velocity_scale=0.1,  # rad/s, the default
+       contact_friction={
+           "overrides": [{"pair": ("wheel", "ground"), "mu": 0.8, "mu_rolling": 0.002}],
+       },
+   )
+
+Each pair has one term per step. Its contact samples in both directions add into
+one load N and one normal n, pointing from b to a (the pair's sides in the contact
+samples' canonical shape order), both taken from the step-start geometry and
+frozen for the step; separate contact patches of the pair merge, so the torsion
+limit is ``mu_t N`` without the lever arm between patches. The normal is the
+load-weighted mean of the sample normals, and the term carries N times the
+coherence ``|sum of the loads times their normals| / N``: a shape pressed from
+two opposite sides within one pair (a peg in a hole) gets little or no angular
+friction about the rounding-defined axis of the cancelling normals. A pair
+unloaded at the step start contributes from the next step on.
+
+With phi the relative rotation of the pair over the step (``Log`` of the second
+body's rotation step transposed times the first's), the energy is
+``mu_t N psi(|n . phi|) + mu_r N psi(|phi - (n . phi) n|)``, where psi is the
+C-IE regularization with the falloff angle ``angular_friction_velocity_scale``
+times dt. The torque reaches ``mu N`` once the relative rotation per step
+exceeds that angle; below it a torque tau creeps at
+``omega_s (1 - sqrt(1 - tau / (mu N)))``, as sliding friction creeps at its
+velocity scale. Mixing torsion and rolling, the torque exceeds ``mu N`` by at
+most the factor ``1 + theta^2 / 24`` for a relative rotation theta per step. The
+term adds to the distributed tangential friction of a contact patch: a flat disk
+spinning on a plane with sliding friction mu also feels about
+``(2 / 3) mu R N`` from the patch.
+
+The term is a potential within the step, so it keeps the energy acceptance
+variational. Its Newton tangent takes the Gauss-Newton curvature of each
+component, except that a torsion or rolling component whose sign reversed against
+the previous Newton iterate takes the curvature of the energy's quadratic upper
+bound, as cable friction does. The torques are added to the published
+``contact_body_force`` and ``contact_joint_force``; ``actor_contact_pairs`` and
+the capture's ``pair_wrench`` hold only the shape contact's forces, and the
+capture's ``angular_pair_*`` fields hold the pair loads, normals, rotations and
+torques. The pair table, its coefficients and the velocity scale are part of the
+checkpoint identity.
+
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable
 path, or when its first evaluation fails only the shape-contact geometry checks

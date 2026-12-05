@@ -43,7 +43,7 @@ from .numeric_parameters import scalar_value
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
 wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -143,7 +143,7 @@ _FIELDS = {
         "state",
         "N|N m",
         "world",
-        "published contact wrench on each body: [force 3, torque 3 about the body centre of mass] (contact_batch.py:426, contact_material.py:213)",
+        "published contact wrench on each body: [force 3, torque 3 about the body centre of mass] (contact_batch.py:426, contact_material.py:213); with angular friction the torque includes the pair torsional and rolling friction torques (exported as angular_pair_torque)",
         "state._monolithic_coupled.contact_body_force",
         "force_valid == 1",
     ),
@@ -151,7 +151,7 @@ _FIELDS = {
         "state",
         "joint_force",
         "joint",
-        "published contact generalized force per joint DoF; with self_collision it includes same-tree (A-self) contact on the DoFs not shared by the two bodies (their common ancestors' DoFs carry none); a floating root's six rows are world-frame [force 3 at the root centre of mass, torque 3 about it] (the root unknowns are the world COM increment and the left rotation increment), unlike that root's joint_qd rows, which are in its parent joint frame",
+        "published contact generalized force per joint DoF, including the torsional and rolling friction of angular friction pairs; with self_collision it includes same-tree (A-self) contact on the DoFs not shared by the two bodies (their common ancestors' DoFs carry none); a floating root's six rows are world-frame [force 3 at the root centre of mass, torque 3 about it] (the root unknowns are the world COM increment and the left rotation increment), unlike that root's joint_qd rows, which are in its parent joint frame",
         "state._monolithic_coupled.contact_joint_force",
         "force_valid == 1",
     ),
@@ -327,9 +327,68 @@ _FIELDS = {
         "last_evaluation",
         "N|N m",
         "world",
-        "contact-pair wrench, fixed-tree sum of its records with ends in sorted shape order, each [force 3, torque 3 about the world origin]; records with identity below the legacy sample count are not included (contact_pipeline.py pair_diagnostics)",
+        "contact-pair wrench, fixed-tree sum of its records with ends in sorted shape order, each [force 3, torque 3 about the world origin]; records with identity below the legacy sample count are not included, nor the angular friction torques (angular_pair_torque) (contact_pipeline.py pair_diagnostics)",
         "Stats.variational['actor_contact_pairs']",
         "role == published",
+    ),
+    "angular_pair_shapes": (
+        "static",
+        "1",
+        "none",
+        "Newton shape indices (a, b) of each torsional and rolling friction pair, a first in the contact samples' "
+        "canonical shape order (contact_angular.py)",
+        "solver._angular.pair_shapes",
+        "angular friction enabled",
+    ),
+    "angular_pair_mu": (
+        "static",
+        "m",
+        "none",
+        "resolved [torsional, rolling] friction coefficient of each pair",
+        "solver._angular.pair_mu",
+        "angular friction enabled",
+    ),
+    "angular_pair_load": (
+        "last_evaluation",
+        "N",
+        "none",
+        "step-start pair load N, the weighted sum of its samples' C-IE normal loads; the pair carries N * coherence",
+        "solver._angular.load",
+        "role == published and angular friction enabled",
+    ),
+    "angular_pair_coherence": (
+        "last_evaluation",
+        "1",
+        "none",
+        "|sum of the samples' weighted loads times their world normals oriented from b to a| / N, in [0, 1]; 0 when "
+        "the loads cancel exactly (counted in the scalar angular_cancelled_pairs)",
+        "solver._angular.coherence",
+        "role == published and angular friction enabled",
+    ),
+    "angular_pair_normal": (
+        "last_evaluation",
+        "1",
+        "world",
+        "step-start pair normal from b to a, the unit load-weighted mean of the sample normals (zero when they cancel)",
+        "solver._angular.normal",
+        "role == published and angular friction enabled",
+    ),
+    "angular_pair_rotation": (
+        "last_evaluation",
+        "rad",
+        "world",
+        "relative rotation of the step, Log((I + E_b)^T (I + E_a)), of each pair at the final evaluation",
+        "solver._angular.rotation",
+        "role == published and angular friction enabled",
+    ),
+    "angular_pair_torque": (
+        "last_evaluation",
+        "N m",
+        "world",
+        "torsional and rolling friction torque on [a, b] of each pair at the final evaluation (opposite on the two "
+        "ends; added to contact_body_force and contact_joint_force)",
+        "solver._angular.pool.candidates.pairs[:, :, 3:]",
+        "role == published and angular friction enabled",
     ),
 }
 
@@ -648,6 +707,35 @@ def capture(solver, state, fields=None):
                 if want(name):
                     arrays[name] = np.array(value, copy=True)
 
+    angular = getattr(solver, "_angular", None)
+    for name in ("angular_pair_shapes", "angular_pair_mu"):
+        if want(name):
+            if angular is None:
+                absent[name] = "angular friction not enabled"
+            else:
+                arrays[name] = read(
+                    f"solver._angular.{name[len('angular_') :]}", getattr(angular, name[len("angular_") :])
+                )
+    angular_names = (
+        "angular_pair_load",
+        "angular_pair_coherence",
+        "angular_pair_normal",
+        "angular_pair_rotation",
+        "angular_pair_torque",
+    )
+    for name in angular_names:
+        if not want(name):
+            continue
+        if angular is None:
+            absent[name] = "angular friction not enabled"
+        elif not evaluated:
+            absent[name] = unevaluated
+        elif name == "angular_pair_torque":
+            arrays[name] = read("solver._angular.pool.candidates.pairs", angular.pool.candidates.pairs)[:, :, 3:].copy()
+        else:
+            source = name[len("angular_pair_") :]
+            arrays[name] = read(f"solver._angular.{source}", getattr(angular, source))
+
     pair_names = ("pair_source", "pair_target", "pair_tet", "pair_wrench")
     if any(want(n) for n in pair_names):
         pairs = stats.variational.get("actor_contact_pairs") if role == "published" else None
@@ -720,6 +808,11 @@ def capture(solver, state, fields=None):
                 # 1 when the step restarted from its start x_n (S-003); the trigger and the first failure are in
                 # Stats.variational["predictor_fallback"] (not exported).
                 "predictor_fallbacks": int(stats.predictor_fallbacks) if role != "none" else None,
+                # Angular friction pairs whose sample loads cancelled exactly at the step start (zero normal, no
+                # angular term that step); None without angular friction.
+                "angular_cancelled_pairs": int(read("solver._angular.cancelled", angular.cancelled)[0])
+                if evaluated and angular is not None
+                else None,
             },
             "scalars",
             nonfinite,
