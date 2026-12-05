@@ -239,7 +239,9 @@ SCENES = {
     "mesh-contact": mesh_contact,
 }
 errors, ran = {}, []
-for name, build in SCENES.items():
+selected = sys.argv[2].split(",")
+for name in selected:
+    build = SCENES[name]
     for precision in ("fp64", "fp32"):
         try:
             advance = build(DEVICE, precision)
@@ -264,17 +266,28 @@ lazy = {
 }
 print("PROBE " + json.dumps({
     "modules": len(imported), "ran": ran, "errors": errors, "undeclared": undeclared, "missing_precision": missing_precision,
-    "backward": backward, "changed": changed, "lazy": lazy,
+    "backward": backward, "changed": changed, "lazy": lazy, "all_scenes": sorted(SCENES),
 }))
 """
 
 
-def probe(device):
+# Each test probes one group in its own interpreter, so it stays within the unit time budget (stage TT, PRD 3);
+# the import-time checks run in both.
+MATERIAL_SCENES = ("tet-cantilever", "cable-cantilever", "cloth-patch", "actor-coupling")
+CONTACT_SCENES = ("single-cube", "multi-tet", "self-collision", "mesh-contact")
+
+
+def probe(device, scenes):
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
     if device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     done = subprocess.run(
-        [sys.executable, "-B", "-c", PROBE, device], capture_output=True, text=True, env=env, timeout=3600, check=False
+        [sys.executable, "-B", "-c", PROBE, device, ",".join(scenes)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=3600,
+        check=False,
     )
     lines = [line for line in done.stdout.splitlines() if line.startswith("PROBE ")]
     if done.returncode != 0 or len(lines) != 1:
@@ -286,6 +299,7 @@ class TestMonolithicKernelModules(unittest.TestCase):
     def check(self, report, scenes):
         self.assertEqual(report["errors"], {}, "representative scenes must build and step")
         self.assertEqual(len(report["ran"]), scenes, report["ran"])
+        self.assertEqual(sorted(MATERIAL_SCENES + CONTACT_SCENES), report["all_scenes"], "every scene in one group")
         self.assertGreater(report["modules"], 40)
         self.assertEqual(report["undeclared"], [], "generic kernels without overloads at import")
         # A kernel whose generic parameters carry no float is precision-independent; one precision must be listed.
@@ -329,12 +343,19 @@ class TestMonolithicKernelModules(unittest.TestCase):
         wp.overload(indices, {"values": wp.array[wp.int32], "scale": float})
         self.assertEqual(missing_precisions(indices), [])  # generic over an integer: precision-independent
 
-    def test_modules_complete_at_import_cpu(self):
-        self.check(probe("cpu"), scenes=14)
+    def test_modules_complete_after_material_scenes_cpu(self):
+        self.check(probe("cpu", MATERIAL_SCENES), scenes=8)
+
+    def test_modules_complete_after_contact_scenes_cpu(self):
+        self.check(probe("cpu", CONTACT_SCENES), scenes=6)
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
-    def test_modules_complete_at_import_cuda(self):
-        self.check(probe("cuda:0"), scenes=15)
+    def test_modules_complete_after_material_scenes_cuda(self):
+        self.check(probe("cuda:0", MATERIAL_SCENES), scenes=8)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_modules_complete_after_contact_scenes_cuda(self):
+        self.check(probe("cuda:0", CONTACT_SCENES), scenes=7)
 
 
 if __name__ == "__main__":

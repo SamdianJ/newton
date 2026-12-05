@@ -490,9 +490,10 @@ class TestMonolithicCableContactCUDA(unittest.TestCase):
                     pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
                     use_cuda_graph=True,
                 )
-                for _ in range(2):  # the second step replays the captured graphs
-                    solver.step(state, state, solver.create_control(), dt=0.001)
-                    self.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
+                # One step, as on CPU (the pressed strands separate after it); its later Newton iterations replay
+                # the graphs the first one captured.
+                solver.step(state, state, solver.create_control(), dt=0.001)
+                self.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
                 force = solver.get_contact_forces(state).particle_force.astype(float)
                 positions = state.particle_q.numpy().astype(float)
                 _, gradient, _ = reference_gradient(solver, points, chains, positions)
