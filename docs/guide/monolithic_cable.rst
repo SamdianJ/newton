@@ -274,5 +274,6 @@ load at half the friction limit creeps at about 2.9 mm/s; holding a load
 (a knot, a wrap) needs a smaller scale, for example 0.0005 m/s. Within a step
 the friction is a potential of the positions (its load, normal and material
 points are frozen at the step start), so the energy acceptance stays
-variational. The model applies translational centerline friction without
-rolling or spin torques or a persistent static-friction anchor.
+variational. Cable-to-cable friction acts on the centerlines: it applies no
+rolling or spin torque (unlike shape contact on the cable surface, above) and
+keeps no static-friction anchor.
