@@ -176,6 +176,14 @@ def test_schema_stable(test, device):
                 test.assertEqual(json.loads(text, parse_constant=reject)["metadata"], {"sha": "test"})
                 with test.assertRaises(FileExistsError):
                     inspection.save_capture(result, target)
+
+                # Only the current version loads; older captures are read with the code that wrote them.
+                document = json.loads(text, parse_constant=reject)
+                for version in (1, 2, 3, inspection.SCHEMA_VERSION + 1):
+                    with test.subTest(schema_version=version):
+                        (target / "schema.json").write_text(json.dumps({**document, "schema_version": version}))
+                        with test.assertRaisesRegex(ValueError, "Unsupported capture schema version"):
+                            inspection.load_capture(target)
     test.assertEqual(shapes["fp32"], shapes["fp64"])
 
 
