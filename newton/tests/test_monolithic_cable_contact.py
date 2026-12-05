@@ -474,5 +474,38 @@ class TestMonolithicCableContact(unittest.TestCase):
         self.assertGreaterEqual(solver.last_stats.variational["cable_used_shift_max"], 0.0)
 
 
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+class TestMonolithicCableContactCUDA(unittest.TestCase):
+    def test_published_forces_match_the_reference(self):
+        """On CUDA with production PCG and CUDA graphs, inter-cable (pressed strands) and self contact (hairpin)
+        forces are minus the reference gradient at the published positions, balanced and torque-free."""
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            for name, (points, chains), config in (("strands", strands(), {"self": False}), ("hairpin", hairpin(), {})):
+                solver, state = cable_contact_solver(
+                    points,
+                    chains,
+                    config=config,
+                    precision=precision,
+                    device="cuda:0",
+                    pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+                    use_cuda_graph=True,
+                )
+                for _ in range(2):  # the second step replays the captured graphs
+                    solver.step(state, state, solver.create_control(), dt=0.001)
+                    self.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
+                force = solver.get_contact_forces(state).particle_force.astype(float)
+                positions = state.particle_q.numpy().astype(float)
+                _, gradient, _ = reference_gradient(solver, points, chains, positions)
+                with self.subTest(precision=precision.value, scene=name):
+                    replays = sum(s["replays"] for s in solver._graphs.summary()["segments"].values())
+                    self.assertGreater(replays, 0)
+                    scale = np.abs(gradient).max()
+                    self.assertGreater(scale, 0.0)
+                    tolerance = 1e-11 if precision == SolverMonolithic.Precision.FP64 else 2e-3
+                    np.testing.assert_allclose(force, -gradient, rtol=0, atol=tolerance * scale)
+                    np.testing.assert_allclose(force.sum(axis=0), 0.0, atol=tolerance * scale)
+                    np.testing.assert_allclose(np.cross(positions, force).sum(axis=0), 0.0, atol=tolerance * scale)
+
+
 if __name__ == "__main__":
     unittest.main()

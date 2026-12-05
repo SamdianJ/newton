@@ -1,0 +1,5 @@
+{
+ "schema": 1,
+ "description": "Tests that run only in the suite and the daily run: measured seconds on a warm cache, the reason, and the fast-tier tests that guard the same function (scripts/monolithic_reference/test_tiers.py). Entries need the user's approval.",
+ "tests": []
+}

@@ -1,0 +1,254 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""test_tiers selects unit tests: transitive affected files, the slow and expected-skip lists, the junit id format."""
+
+import json
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts.monolithic_reference import test_tiers, tt_acceptance
+
+# Lines of a real newton.tests junit (cloud suite 47489846730, CPU job, commit 46857b05): a function test registered
+# per device, a method test and a class skipped by its decorator.
+JUNIT_SAMPLE = b"""<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="newton-tests">
+  <testcase classname="TestJointFloatingDrive" name="test_target_conventions_cpu" time="1201.300" />
+  <testcase classname="TestSolverPrecision" name="test_far_steps_in_float32" time="4.656" />
+  <testcase classname="TestQuickScenesCUDA" name="test_sharpa_window_two_steps" time="0.000">
+    <skipped message="requires CUDA and Sharpa inputs" />
+  </testcase>
+</testsuite></testsuites>
+"""
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+
+def write(root, path, text):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(textwrap.dedent(text))
+
+
+class Repository:
+    """A throwaway repository shaped like a worktree: solver modules, scripts, tests and the two tier lists."""
+
+    def __init__(self, root):
+        self.root = root
+        git(root, "init", "-q", "-b", "main")
+        git(root, "config", "user.email", "t@t")
+        git(root, "config", "user.name", "t")
+        write(root, "newton/__init__.py", "")
+        write(root, "newton/tests/__init__.py", "")
+        write(root, "newton/_src/__init__.py", "")
+        write(root, "newton/_src/solvers/__init__.py", "")
+        write(root, "newton/_src/solvers/monolithic/__init__.py", "from .solver import Solver\n")
+        write(
+            root,
+            "newton/_src/solvers/monolithic/solver.py",
+            "from . import contact_pipeline\n\n\nclass Solver:\n    pass\n",
+        )
+        # Like newton/solvers.py: the public package path exists only through a runtime import.
+        write(
+            root,
+            "newton/solvers.py",
+            """
+            import importlib
+            import sys
+            import types
+
+            experimental = types.ModuleType("newton.solvers.experimental")
+            experimental.__path__ = []
+            sys.modules["newton.solvers.experimental"] = experimental
+            experimental.monolithic = importlib.import_module("newton._src.solvers.monolithic")
+            sys.modules["newton.solvers.experimental.monolithic"] = experimental.monolithic
+            """,
+        )
+        write(root, "newton/_src/solvers/monolithic/contact_batch.py", "X = 1\n")
+        write(root, "newton/_src/solvers/monolithic/contact_pipeline.py", "from .contact_batch import X\n")
+        write(root, "newton/_src/solvers/monolithic/joint.py", "Y = 1\n")
+        write(root, "scripts/__init__.py", "")
+        write(root, "scripts/monolithic_reference/__init__.py", "")
+        write(root, "scripts/monolithic_reference/fixtures/case.json", "{}\n")
+        write(
+            root,
+            "newton/tests/test_monolithic_pipeline.py",
+            """
+            import unittest
+
+
+            class TestPipeline(unittest.TestCase):
+                def test_cpu_path(self):
+                    from newton._src.solvers.monolithic.contact_pipeline import X  # noqa: PLC0415
+
+                    self.assertEqual(X, 1)
+
+                def test_cuda_path(self):
+                    pass
+
+
+            @unittest.skip("CUDA unavailable")
+            class TestPipelineCUDA(unittest.TestCase):
+                def test_graph(self):
+                    pass
+            """,
+        )
+        write(
+            root,
+            "newton/tests/test_monolithic_public.py",
+            """
+            import unittest
+
+            from newton.solvers.experimental.monolithic import Solver  # noqa: F401
+
+
+            class TestPublic(unittest.TestCase):
+                def test_solver_cuda(self):
+                    pass
+            """,
+        )
+        write(
+            root,
+            "newton/tests/test_monolithic_joint.py",
+            """
+            import unittest
+
+            from newton._src.solvers.monolithic.joint import Y
+
+
+            class TestJoint(unittest.TestCase):
+                def test_joint(self):
+                    self.assertEqual(Y, 1)
+
+                def test_fixture_cuda(self):
+                    self.assertIn("case.json", "fixtures/case.json")
+            """,
+        )
+        self.lists()
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "base")
+        self.base = self.head()
+
+    def lists(self, slow=(), skips=()):
+        write(self.root, test_tiers.SLOW_LIST, json.dumps({"schema": 1, "tests": list(slow)}))
+        write(self.root, test_tiers.EXPECTED_SKIPS, json.dumps({"schema": 1, "skips": list(skips)}))
+
+    def head(self):
+        return subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, path, text, message="change"):
+        write(self.root, path, text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", message)
+        return self.head()
+
+
+class TestTestTiers(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Repository(Path(self.tmp.name))
+        patch = mock.patch.object(test_tiers, "ROOT", self.repo.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def affected(self, head):
+        return test_tiers.affected_test_files(test_tiers.changed_files(self.repo.base, head))
+
+    def test_indirect_import_is_affected(self):
+        """A change to contact_batch affects a test that reaches it only through contact_pipeline (inside a test
+        function), and one that imports the public alias of the package; a test of another module is not."""
+        head = self.repo.commit("newton/_src/solvers/monolithic/contact_batch.py", "X = 2\n")
+        self.assertEqual(
+            self.affected(head),
+            ["newton/tests/test_monolithic_pipeline.py", "newton/tests/test_monolithic_public.py"],
+        )
+
+    def test_changed_package_init_affects_importers_of_its_modules(self):
+        """A changed package __init__ affects every test importing one of its modules, without following further."""
+        head = self.repo.commit("newton/_src/solvers/monolithic/__init__.py", "from .solver import Solver  # edited\n")
+        self.assertEqual(
+            self.affected(head),
+            [
+                "newton/tests/test_monolithic_joint.py",
+                "newton/tests/test_monolithic_pipeline.py",
+                "newton/tests/test_monolithic_public.py",
+            ],
+        )
+
+    def test_changed_test_file_and_named_data_file_are_affected(self):
+        head = self.repo.commit("scripts/monolithic_reference/fixtures/case.json", '{"x": 1}\n')
+        self.assertEqual(self.affected(head), ["newton/tests/test_monolithic_joint.py"])
+        self.repo.base = head
+        head = self.repo.commit("newton/tests/test_monolithic_public.py", "import unittest\n")
+        self.assertEqual(self.affected(head), ["newton/tests/test_monolithic_public.py"])
+
+    def test_working_tree_changes_count_without_head(self):
+        write(self.repo.root, "newton/_src/solvers/monolithic/joint.py", "Y = 3\n")
+        self.assertEqual(self.affected(None), ["newton/tests/test_monolithic_joint.py"])
+
+    def test_cpu_unit_drops_slow_tests_and_lists_expected_skips(self):
+        self.repo.lists(
+            slow=[{"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long", "guarded_by": ["x"]}],
+            skips=[{"id": "TestPipeline.test_cuda_path", "kinds": ["cpu-unit"], "reason": "needs CUDA"}],
+        )
+        head = self.repo.commit("README", "lists\n")
+        selected = test_tiers.selection("cpu-unit", base=None, head=head)
+        self.assertNotIn("TestJoint.test_joint", selected["tests"])
+        self.assertIn("TestJoint.test_fixture_cuda", selected["tests"])
+        self.assertEqual(selected["expected_skips"], ["TestPipeline.test_cuda_path", "TestPipelineCUDA.test_graph"])
+
+    def test_cuda_affected_keeps_cuda_tests_of_affected_files(self):
+        head = self.repo.commit("newton/_src/solvers/monolithic/contact_batch.py", "X = 2\n")
+        selected = test_tiers.selection("cuda-affected", base=self.repo.base, head=head)
+        self.assertEqual(
+            selected["tests"],
+            ["TestPipeline.test_cuda_path", "TestPipelineCUDA.test_graph", "TestPublic.test_solver_cuda"],
+        )
+        self.assertEqual(selected["expected_skips"], ["TestPipelineCUDA.test_graph"])
+        with self.assertRaisesRegex(ValueError, "needs a base"):
+            test_tiers.selection("cuda-affected", base=None, head=head)
+
+    def test_refusals_name_the_problem(self):
+        head = self.repo.head()
+        with self.assertRaisesRegex(ValueError, "unknown kind"):
+            test_tiers.selection("cpu", base=None, head=head)
+        write(self.repo.root, "newton/_src/solvers/monolithic/joint.py", "Y = 4\n")
+        with self.assertRaisesRegex(RuntimeError, "not a clean"):
+            test_tiers.selection("cpu-unit", base=None, head=head)
+        git(self.repo.root, "checkout", "--", ".")
+        self.repo.lists(slow=[{"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long"}])
+        with self.assertRaisesRegex(ValueError, r"'TestJoint.test_joint' misses \['guarded_by'\]"):
+            test_tiers.slow_tests()
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_twin.py",
+            "import unittest\n\n\nclass TestJoint(unittest.TestCase):\n    def test_joint(self):\n        pass\n",
+        )
+        with self.assertRaisesRegex(ValueError, "duplicated test ids"):
+            test_tiers.collect(cuda=False)
+
+
+class TestJunitFormat(unittest.TestCase):
+    def test_collected_ids_match_the_junit(self):
+        """The ids selection collects are the ids a real newton.tests junit writes, and the E2 judge reads them so."""
+        ids, cases = tt_acceptance.junit_cases(JUNIT_SAMPLE)
+        collected = {row["id"]: row for row in test_tiers.collect(cuda=False)}
+        for test in ids:
+            with self.subTest(test):
+                self.assertIn(test, collected)
+        self.assertTrue(collected["TestQuickScenesCUDA.test_sharpa_window_two_steps"]["decorator_skip"])
+        self.assertEqual(cases["TestQuickScenesCUDA.test_sharpa_window_two_steps"], "skipped")
+        self.assertFalse(collected["TestJointFloatingDrive.test_target_conventions_cpu"]["decorator_skip"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

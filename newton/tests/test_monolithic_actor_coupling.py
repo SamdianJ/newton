@@ -372,8 +372,9 @@ class TestActorCoupling(unittest.TestCase):
             comparison = compare_actor(base, base, require_complete=False)
             self.assertEqual(comparison["status"], "PASS_FROZEN_ENVELOPE")
 
-    def test_device_equivalence(self):
-        """Compare complete native CPU/CUDA histories under the frozen physical envelope."""
+    def test_device_equivalence_cuda(self):
+        """Compare complete native CPU/CUDA histories under the frozen physical envelope (the ``cuda`` suffix lets
+        the CUDA job select it; the CPU job hides CUDA and skips it)."""
         if not wp.is_cuda_available():
             self.skipTest("CPU/CUDA equivalence requires CUDA")
         with tempfile.TemporaryDirectory() as directory:
