@@ -23,12 +23,16 @@ affected when it changed, or when it depends on a changed (also added or deleted
 other modules at any depth: by an import (function-level imports and the runtime
 ``newton.solvers.experimental.monolithic`` alias included), or by a string literal that names the module (dotted,
 as for ``python -m``, or as a path; a string naming a package depends on every module under it, as a code string
-run in a child interpreter or ``pkgutil`` over the package does). A changed data file under ``newton/`` or
-``scripts/`` starts from every Python file whose source names it; a changed ``pyproject.toml`` or ``uv.lock``
-affects every test. The same rules as the harness's ``affected_tests.py``. ``cuda-affected`` needs CUDA in the
-collecting process (without it no CUDA test is collected). Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes,
-device placeholders) and those the expected-skip list (``newton/tests/monolithic_expected_skips.json``) names for
-the kind: tests that skip at run time for an environmental reason (an external asset, a CUDA-only path of a
+run in a child interpreter or ``pkgutil`` over the package does, for the Monolithic solver and reference script
+packages only; docstrings do not count; a relative
+``import_module(".x", __package__)`` is an import). A changed data file under ``newton/``, ``scripts/`` or
+``asset/`` starts from every Python file whose source names it; a changed ``pyproject.toml`` or ``uv.lock`` affects
+every test. The same rules as the harness's ``affected_tests.py``. ``cuda-affected`` needs CUDA in the collecting
+process (without it no CUDA test is collected).
+
+Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes, device
+placeholders) and those the expected-skip list (``newton/tests/monolithic_expected_skips.json``) names for the
+kind: tests that skip at run time for an environmental reason (an external asset, a CUDA-only path of a
 CPU-registered test). A skip outside both is unexpected.
 
 With ``head`` the checkout must be at that commit with a clean tree (the E2 judge also checks this); ``head=None``
@@ -55,6 +59,11 @@ REQUIRE_CUDA = True  # cuda-affected refuses a collecting process without CUDA (
 ALIASES = {"newton.solvers.experimental.monolithic": "newton._src.solvers.monolithic"}
 SOURCE_ROOTS = ("newton", "scripts")
 DEPENDENCY_FILES = ("pyproject.toml", "uv.lock")
+DATA_ROOTS = (*SOURCE_ROOTS, "asset")
+# A string naming one of these packages (or a package under them) depends on every module under it: they are the
+# packages code iterates or imports by name (pkgutil, import_module, provenance hashing). Other package names in
+# strings are file paths (ROOT / "newton") and add no dependency.
+EXPANDED_PACKAGES = ("newton._src.solvers.monolithic", "scripts.monolithic_reference")
 NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|(?:newton|scripts)/[\w./-]+")
 
 COLLECT = r"""
@@ -83,7 +92,7 @@ for case in walk(suite):
                  "decorator_skip": skipped})
 import warp as wp
 
-print("CUDA " + json.dumps(wp.is_cuda_available()))
+print("TT_COLLECT_CUDA " + json.dumps(wp.is_cuda_available()))
 print("COLLECT " + json.dumps(rows))
 """
 
@@ -107,7 +116,9 @@ def _check_head(head):
 def collect(cuda, *, require_cuda=False):
     """[{"id", "full", "module", "decorator_skip"}] of every Monolithic test, collected with CUDA visible or hidden;
     with ``require_cuda`` a collecting process that sees no CUDA device raises (it would collect no CUDA test)."""
-    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"} if cuda else dict(os.environ)
+    env = dict(os.environ)
+    if cuda and env.get("CUDA_VISIBLE_DEVICES") == "":  # an inherited hidden GPU; a chosen device is kept
+        del env["CUDA_VISIBLE_DEVICES"]
     if not cuda:
         env["CUDA_VISIBLE_DEVICES"] = ""
     done = subprocess.run(
@@ -122,8 +133,8 @@ def collect(cuda, *, require_cuda=False):
     if done.returncode != 0 or len(lines) != 1:
         raise RuntimeError(f"test collection failed ({done.returncode}): {done.stderr[-2000:]}")
     rows = json.loads(lines[0][len("COLLECT ") :])
-    cuda_seen = [json.loads(line[len("CUDA ") :]) for line in done.stdout.splitlines() if line.startswith("CUDA ")]
-    if require_cuda and cuda_seen != [True]:
+    cuda_seen = [line for line in done.stdout.splitlines() if line.startswith("TT_COLLECT_CUDA ")]
+    if require_cuda and cuda_seen != ["TT_COLLECT_CUDA true"]:
         raise RuntimeError("cuda-affected needs CUDA: the collecting process sees no CUDA device, so no CUDA test runs")
     seen = {}
     for row in rows:
@@ -149,8 +160,13 @@ def _load_list(path, key, fields):
 
 
 def slow_tests():
-    """{test id: entry} of the slow list (measured seconds, reason, what guards the function in the fast tier)."""
-    return _load_list(SLOW_LIST, "tests", ("id", "seconds", "reason", "guarded_by"))
+    """{test id: entry} of the slow list (measured seconds, reason, what guards the function in the fast tier); an
+    entry kept whole in slow must also name its fast-tier gap."""
+    entries = _load_list(SLOW_LIST, "tests", ("id", "seconds", "reason", "guarded_by"))
+    missing = sorted(i for i, e in entries.items() if e.get("disposition") == "whole" and not e.get("gap"))
+    if missing:
+        raise ValueError(f"{SLOW_LIST}: whole slow entries without a 'gap': {missing[:5]}")
+    return entries
 
 
 def runtime_skips(kind):
@@ -177,10 +193,24 @@ def _module_name(path):
 
 
 def _imports(path, module, source):
-    """Module names a file imports, at any level of the file, relative imports resolved."""
+    """Module names a file imports, at any level of the file, relative imports resolved; a relative
+    ``importlib.import_module(".x", __package__)`` counts as an import."""
     package = module if path.endswith("__init__.py") else module.rpartition(".")[0]
     found = set()
     for node in ast.walk(ast.parse(source, filename=path)):
+        if (
+            isinstance(node, ast.Call)
+            and getattr(node.func, "attr", getattr(node.func, "id", None)) == "import_module"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith(".")
+        ):
+            name = node.args[0].value
+            level = len(name) - len(name.lstrip("."))
+            anchor = package.split(".")
+            anchor = anchor[: len(anchor) - (level - 1)] if level > 1 else anchor
+            found.add(".".join([*anchor, name.lstrip(".")]) if name.lstrip(".") else ".".join(anchor))
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -195,11 +225,26 @@ def _imports(path, module, source):
     return found
 
 
-def _string_names(tree):
-    """Dotted names and repository paths in a file's string literals, as dotted module candidates."""
+def _docstrings(tree):
+    """The constant nodes that are module, class or function docstrings."""
     found = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                found.add(id(first.value))
+    return found
+
+
+def _string_names(tree):
+    """Dotted names and repository paths in a file's string literals (docstrings left out), as module candidates."""
+    found, docstrings = set(), _docstrings(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
             for token in NAME.findall(node.value):
                 name = token
                 if "/" in token:
@@ -240,8 +285,10 @@ def affected_test_files(changed, *, untracked=False):
                 if ".".join(parts[:i]) in packages:
                     package_importers.setdefault(".".join(parts[:i]), set()).add(path)
         for name in _string_names(trees[path]):
-            if name in packages:
-                targets = [m for m in known if m == name or m.startswith(name + ".")]
+            # A package with or without __init__.py (scripts.monolithic_reference is a namespace package).
+            below = [m for m in known if m.startswith(name + ".")] if name.startswith(EXPANDED_PACKAGES) else []
+            if below and (name in packages or name not in known):
+                targets = [name, *below] if name in known else below
             else:
                 parts = name.split(".")
                 prefix = next(
@@ -254,7 +301,7 @@ def affected_test_files(changed, *, untracked=False):
     queue += [p for p in changed if p in sources]
     queue += [i for p in changed if p.endswith("__init__.py") for i in package_importers.get(_module_name(p), ())]
     for path in changed:
-        if not path.endswith(".py") and path.split("/")[0] in SOURCE_ROOTS:
+        if not path.endswith(".py") and path.split("/")[0] in DATA_ROOTS:
             name = Path(path).name
             queue += [p for p, source in sources.items() if name in source]
     reached = set()

@@ -75,8 +75,7 @@ class Repository:
         write(root, "newton/_src/solvers/monolithic/contact_batch.py", "X = 1\n")
         write(root, "newton/_src/solvers/monolithic/contact_pipeline.py", "from .contact_batch import X\n")
         write(root, "newton/_src/solvers/monolithic/joint.py", "Y = 1\n")
-        write(root, "scripts/__init__.py", "")
-        write(root, "scripts/monolithic_reference/__init__.py", "")
+        # scripts and scripts.monolithic_reference are namespace packages, as in the worktree.
         write(root, "scripts/monolithic_reference/fixtures/case.json", "{}\n")
         write(
             root,
@@ -200,14 +199,91 @@ class TestTestTiers(unittest.TestCase):
         self.repo.base = tool
         solver = self.repo.commit("newton/_src/solvers/monolithic/joint.py", "Y = 2\n")
         self.assertIn("newton/tests/test_monolithic_probe.py", self.affected(solver))
-        self.repo.base = solver
-        data = self.repo.commit("scripts/monolithic_reference/fixtures/case.json", '{"y": 1}\n')
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_scripts.py",
+            'CODE = "from scripts.monolithic_reference import run_tool"\n',
+        )
+        self.repo.base = self.repo.commit("README", "a code string naming the namespace package\n")
+        tool = self.repo.commit("scripts/monolithic_reference/run_tool.py", "X = 3\n")
         self.assertEqual(
-            self.affected(data), ["newton/tests/test_monolithic_gates.py", "newton/tests/test_monolithic_joint.py"]
+            self.affected(tool),
+            ["newton/tests/test_monolithic_runs_tool.py", "newton/tests/test_monolithic_scripts.py"],
+        )
+        self.repo.base = tool
+        data = self.repo.commit("scripts/monolithic_reference/fixtures/case.json", '{"y": 1}\n')
+        # gates.py names the file; test_monolithic_scripts reaches gates through the namespace package string.
+        self.assertEqual(
+            self.affected(data),
+            [
+                "newton/tests/test_monolithic_gates.py",
+                "newton/tests/test_monolithic_joint.py",
+                "newton/tests/test_monolithic_scripts.py",
+            ],
         )
         self.repo.base = data
         dependencies = self.repo.commit("pyproject.toml", "[project]\n")
-        self.assertEqual(len(self.affected(dependencies)), 6)  # every test file
+        self.assertEqual(len(self.affected(dependencies)), 7)  # every test file
+
+    def test_docstrings_relative_import_module_and_asset_files(self):
+        """A docstring naming a package is not a dependency; a relative import_module is an import; a tracked asset
+        file a helper names starts from that helper."""
+        write(self.repo.root, "newton/tests/test_monolithic_doc.py", '"""Covers newton._src.solvers.monolithic."""\n')
+        write(self.repo.root, "scripts/monolithic_reference/method.py", "M = 1\n")
+        write(
+            self.repo.root,
+            "scripts/monolithic_reference/runner.py",
+            'import importlib\n\n\ndef load():\n    return importlib.import_module(".method", __package__)\n',
+        )
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_runner.py",
+            "from scripts.monolithic_reference import runner\n",
+        )
+        write(self.repo.root, "asset/monolithic/files.sha256", "a  x\n")
+        write(self.repo.root, "scripts/monolithic_reference/assets.py", 'MANIFEST = "files.sha256"\n')
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_assets.py",
+            "from scripts.monolithic_reference import assets\n",
+        )
+        self.repo.base = self.repo.commit("README", "more modules\n")
+        joint = self.repo.commit("newton/_src/solvers/monolithic/joint.py", "Y = 5\n")
+        self.assertNotIn("newton/tests/test_monolithic_doc.py", self.affected(joint))
+        self.repo.base = joint
+        method = self.repo.commit("scripts/monolithic_reference/method.py", "M = 2\n")
+        self.assertEqual(self.affected(method), ["newton/tests/test_monolithic_runner.py"])
+        self.repo.base = method
+        manifest = self.repo.commit("asset/monolithic/files.sha256", "b  x\n")
+        self.assertEqual(self.affected(manifest), ["newton/tests/test_monolithic_assets.py"])
+
+    def test_untracked_files_make_a_head_selection_refuse(self):
+        write(self.repo.root, "newton/tests/test_monolithic_untracked.py", "import unittest\n")
+        with self.assertRaisesRegex(RuntimeError, "not a clean"):
+            test_tiers.selection("cpu-unit", base=None, head=self.repo.head())
+
+    def test_collection_keeps_a_chosen_gpu_and_drops_a_hidden_one(self):
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(kwargs["env"].get("CUDA_VISIBLE_DEVICES"))
+            return subprocess.CompletedProcess(argv, 0, stdout="TT_COLLECT_CUDA true\nCOLLECT []\n", stderr="")
+
+        for inherited, expected in (("", None), ("1", "1")):
+            with (
+                mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": inherited}),
+                mock.patch.object(test_tiers.subprocess, "run", fake_run),
+            ):
+                test_tiers.collect(cuda=True, require_cuda=True)
+            self.assertEqual(seen[-1], expected)
+
+    def test_whole_slow_entries_name_their_gap(self):
+        entry = {"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long", "guarded_by": ["x"]}
+        self.repo.lists(slow=[{**entry, "disposition": "whole"}])
+        with self.assertRaisesRegex(ValueError, "without a 'gap'"):
+            test_tiers.slow_tests()
+        self.repo.lists(slow=[{**entry, "disposition": "whole", "gap": "no fast test covers it"}])
+        self.assertEqual(list(test_tiers.slow_tests()), ["TestJoint.test_joint"])
 
     def test_deleted_module_selects_its_importers(self):
         git(self.repo.root, "rm", "-q", "newton/_src/solvers/monolithic/joint.py")
