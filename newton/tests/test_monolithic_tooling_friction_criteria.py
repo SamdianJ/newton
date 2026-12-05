@@ -575,6 +575,26 @@ class TestRates(unittest.TestCase):
         pending = {"e3": fc.evaluate_e3(self.spin("spin_sphere"), self.e3, {}, "spin_sphere")}
         self.assertIn("FAIL", {r["result"] for r in fc.judge(self.checks("E3", "spin_sphere", "e3."), pending)})
 
+    def test_nonfinite_clearance_fails_the_penetration_gate(self):
+        """A nonfinite clearance sample (in the record or the E3 settle) leaves the penetration unmeasured: its gate
+        FAILs rather than reading the sample as no penetration."""
+        checks = [c for c in self.checks("E3", "spin_sphere", "e3.") if c["metric"] == "e3.penetration_m"]
+        arrays = self.spin("spin_sphere")
+        recorded = {**arrays, "clearance_m": np.where(np.arange(len(arrays["t"])) == 3, np.nan, arrays["clearance_m"])}
+        settled = {**arrays, **_settle(self.e3)}
+        settled["settle_clearance_m"][4] = np.nan
+        for name, values in (("record", recorded), ("settle", settled)):
+            with self.subTest(source=name):
+                measured = {"e3": fc.evaluate_e3(values, self.e3, METHOD3, "spin_sphere")}
+                self.assertIsNone(measured["e3"]["penetration_m"])
+                self.assertEqual(fc.judge(checks, measured)[0]["result"], "FAIL")
+        e2 = _e2_arrays("material")
+        e2["clearance_m"] = e2["clearance_m"].copy()
+        e2["clearance_m"][5, 0] = np.nan
+        group = fc.evaluate_e2(e2, self.e2, METHOD2, "material")["groups"]
+        first = next(iter(group))
+        self.assertIsNone(group[first]["penetration_m"])
+
     def test_e3_settle_is_judged(self):
         """The recipe's settle precedes the record: its clearance counts toward the penetration, and a record whose
         settle steps are missing or did not converge is not a complete window."""
@@ -594,7 +614,7 @@ class TestRates(unittest.TestCase):
             with self.subTest(problem=problem):
                 steps, counts = _steps(arrays["t"], scene_arrays={**arrays, **settle})
                 manifest = {"scene": "E3", "case": "spin_sphere", "status": "COMPLETE", "planned_end_s": end}
-                manifest.update(counts=counts, rollbacks=[])
+                manifest.update(counts=counts, rollbacks=[], settle_steps=len(settle.get("settle_status", ())))
                 metrics = fc.step_metrics(manifest, steps, self.e3)
                 self.assertEqual(metrics["window_complete"], problem is None, metrics["window_problem"])
                 if problem:
@@ -810,10 +830,15 @@ class TestCommandLine(unittest.TestCase):
             spin = np.full_like(t, e3["cases"][case]["omega0_rad_per_s"])
             arrays[case] = _steps(t, scene_arrays={"spin_rate": spin, "clearance_m": np.zeros_like(t), **_settle(e3)})
         main = _Run(self.dir / "src", scene="E3", case="spin_sphere", arrays=arrays["spin_sphere"][0])
-        main.manifest.update(counts=arrays["spin_sphere"][1], planned_end_s=e3["cases"]["spin_sphere"]["end_s"])
+        settle = len(_settle(e3)["settle_status"])
+        main.manifest.update(
+            counts=arrays["spin_sphere"][1], planned_end_s=e3["cases"]["spin_sphere"]["end_s"], settle_steps=settle
+        )
         control = _Run(self.dir / "src", scene="E3", case="spin_sphere_off", arrays=arrays["spin_sphere_off"][0])
         control.manifest.update(
-            counts=arrays["spin_sphere_off"][1], planned_end_s=e3["cases"]["spin_sphere_off"]["end_s"]
+            counts=arrays["spin_sphere_off"][1],
+            planned_end_s=e3["cases"]["spin_sphere_off"]["end_s"],
+            settle_steps=settle,
         )
         control_dir = control.write(self.dir / "control")
         run_dir = main.write(self.dir / "run")

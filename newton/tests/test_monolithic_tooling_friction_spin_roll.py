@@ -84,9 +84,23 @@ class TestScene(unittest.TestCase):
 
     def test_a_settle_step_that_does_not_converge_fails_the_scene(self):
         recipe, method = _inputs()
+        labels = iter(["CONVERGED", "CONVERGED", "STOPPED_ACCEPTED"])
         with (
-            mock.patch.object(friction_spin_roll, "publication", return_value="STOPPED_ACCEPTED"),
-            self.assertRaisesRegex(RuntimeError, "'spin_sphere': settle step 0 is STOPPED_ACCEPTED"),
+            mock.patch.object(friction_spin_roll, "publication", side_effect=lambda *a, **k: next(labels)),
+            self.assertRaisesRegex(
+                friction_spin_roll.SettleFailure, "'spin_sphere': settle step 2 is STOPPED_ACCEPTED"
+            ) as failure,
+        ):
+            friction_spin_roll.SpinRollScene(recipe, method, "spin_sphere", device="cpu", precision="fp64")
+        # The rows before the failed step are kept for the record.
+        np.testing.assert_array_equal(failure.exception.records["settle_status"], [0, 0])
+        self.assertEqual(len(failure.exception.records["settle_clearance_m"]), 2)
+
+    def test_a_nonfinite_settle_state_fails_the_scene(self):
+        recipe, method = _inputs()
+        with (
+            mock.patch.object(friction_spin_roll.SpinRollScene, "sample", return_value=(0.0, 0.0, float("nan"))),
+            self.assertRaisesRegex(friction_spin_roll.SettleFailure, "settle step 0 left a nonfinite state"),
         ):
             friction_spin_roll.SpinRollScene(recipe, method, "spin_sphere", device="cpu", precision="fp64")
 
@@ -311,6 +325,7 @@ class TestRunnerRecord(unittest.TestCase):
             "rollbacks": [],
             "error": None,
             "reached_s": float(t[-1]),
+            "settle_steps": settle,
         }
         return arrays, summary
 
@@ -374,6 +389,21 @@ class TestRunnerRecord(unittest.TestCase):
             self.assertFalse((output / "steps.npz").exists())
         self.assertEqual((code, manifest["status"], manifest["records"]), (1, "FAILED", None))
         self.assertIn("needs CUDA", manifest["error"])
+        # A failed settle keeps its rows in the record; with no published time the judge sees no window.
+        rows = {"settle_status": np.zeros(2, dtype=np.int64), "settle_newton_iterations": np.ones(2, dtype=np.int64)}
+        rows["settle_clearance_m"] = np.array([-1e-5, -2e-5])
+        failure = friction_spin_roll.SettleFailure("E3 case 'roll': settle step 2 is STOPPED_ACCEPTED", rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "run"
+            argv = ["--recipe", str(RECIPE), "--method", str(METHOD), "--case", "roll", "--output", str(output)]
+            with mock.patch.object(friction_spin_roll, "rollout", side_effect=failure), mock.patch("builtins.print"):
+                code = friction_spin_roll.main([*argv, "--device", "cpu"])
+            manifest, loaded = friction_criteria.load_run(output)
+        self.assertEqual((code, manifest["status"], manifest["records"]), (1, "FAILED", "steps.npz"))
+        self.assertIn("settle step 2", manifest["error"])
+        np.testing.assert_array_equal(loaded["settle_clearance_m"], [-1e-5, -2e-5])
+        recipe = json.loads(RECIPE.read_text())
+        self.assertFalse(friction_criteria.step_metrics(manifest, loaded, recipe)["window_complete"])
 
     def test_unknown_case_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "Case 'wobble'"):

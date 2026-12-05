@@ -290,7 +290,8 @@ def step_metrics(manifest, arrays, recipe):
     if manifest.get("scene") == "E3":
         settle = round(recipe.get("settle_s", 0.0) / recipe["dt_s"])
         status_settle = arrays.get("settle_status", np.zeros(0, dtype=np.int64))
-        if len(status_settle) != settle or len(arrays.get("settle_clearance_m", ())) != settle:
+        lengths = {len(arrays.get(name, ())) for name in ("settle_clearance_m", "settle_newton_iterations")}
+        if len(status_settle) != settle or lengths != {settle} or manifest.get("settle_steps", 0) != settle:
             problems.append(f"the record has {len(status_settle)} settle steps, not the recipe's {settle}")
         elif np.any(status_settle != 0):
             problems.append("a settle step did not converge")
@@ -321,6 +322,15 @@ def step_metrics(manifest, arrays, recipe):
     )
     out["predictor_fallbacks"] = int(np.sum(arrays["predictor_fallbacks"])) if "predictor_fallbacks" in arrays else None
     return out
+
+
+def _penetration(*clearances):
+    """Deepest penetration [m] of the clearance samples, or None when any sample is not finite (unmeasured, so its
+    gate fails instead of reading the sample as no penetration)."""
+    values = np.concatenate([np.asarray(c, dtype=np.float64).ravel() for c in clearances])
+    if not np.all(np.isfinite(values)):
+        return None
+    return float(max(0.0, -values.min())) if values.size else 0.0
 
 
 def evaluate_e1(arrays):
@@ -365,7 +375,7 @@ def evaluate_e2(arrays, recipe, method, case):
             raise RecipeError(
                 f"E2 group {group['name']}: mu {mu} at {recipe['incline']['angle_deg']} deg must {expect}"
             )
-        out = {"expect": expect, "penetration_m": float(max(0.0, -np.min(clearance[:, column])))}
+        out = {"expect": expect, "penetration_m": _penetration(clearance[:, column])}
         if expect == "stick":
             creep_speed = _creep_speed(v_s, np.tan(theta) / mu)
             out["creep_m"] = float(np.max(np.abs(x[window] - x[window][0])))
@@ -399,15 +409,14 @@ def evaluate_e3(arrays, recipe, method, case):
     spec = recipe["cases"][case]
     body, kind = recipe["bodies"][spec["body"]], spec["kind"]
     t, clearance = arrays["t"], arrays["clearance_m"]
-    # The settle before the record (recipe settle_s) counts toward the penetration.
-    lowest = np.concatenate((clearance, arrays.get("settle_clearance_m", np.zeros(0)))).min()
     g, omega_s = recipe["gravity_m_per_s2"], method.get("angular_friction_velocity_scale")
     mass, radius = body["mass_kg"], body["radius_m"]
     theta = np.radians(spec.get("incline_deg", 0.0))
     normal = mass * g * np.cos(theta)
     start, end = spec["fit_window_s"]
     window = (t >= start - TIME_TOL) & (t <= end + TIME_TOL)
-    out = {"kind": kind, "penetration_m": float(max(0.0, -lowest))}
+    # The settle before the record (recipe settle_s) counts toward the penetration.
+    out = {"kind": kind, "penetration_m": _penetration(clearance, arrays.get("settle_clearance_m", np.zeros(0)))}
     if kind == "spin":
         omega = arrays["spin_rate"].astype(np.float64)
         inertia = body["spin_inertia_kg_m2"]

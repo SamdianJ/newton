@@ -140,8 +140,10 @@ class TestAngularFrictionLaw(unittest.TestCase):
                     self.assertAlmostEqual(residual[row], derivative, delta=tolerance, msg=f"row {row}")
 
     def test_tangent_is_the_gauss_newton_block(self):
-        """T6, T7: each pair's three weighted factors assemble J^T H_GN J of an independent Gauss-Newton Hessian;
-        weights are nonnegative and the block is positive semidefinite (FP64; FP32 to its rounding)."""
+        """T6, T7: each pair's three weighted factors assemble J^T H_GN J of an independent Gauss-Newton Hessian
+        (FP64 to 1e-9; FP32 to 2e-5 of the block, about 170 FP32 epsilons for the mollifier, normalisation and
+        products), and the weights are nonnegative, so the assembled block sum_c w_c f_c f_c^T is positive
+        semidefinite (checked on the rebuilt block; it holds by construction once the weights are)."""
         model, _ = mixed_scene()
         for precision, match, psd in (
             (SolverMonolithic.Precision.FP64, 1e-9, 1e-12),
@@ -202,12 +204,20 @@ class TestAngularFrictionLaw(unittest.TestCase):
         weights = angular.pool.candidates.weights.numpy()[0].astype(np.float64)
         rho = np.linalg.norm(phi[:2])
         np.testing.assert_allclose(weights, [0.0, 0.0, mu[1] * 10 / rho], rtol=1e-9)
-        angular.previous_rotation.assign([-phi])
-        reversed_energy, reversed_residual = _evaluate(angular, config, configuration)
-        weights = angular.pool.candidates.weights.numpy()[0].astype(np.float64)
-        np.testing.assert_allclose(weights, [mu[0] * 10 / 0.3, mu[1] * 10 / rho, mu[1] * 10 / rho], rtol=1e-9)
-        self.assertEqual(reversed_energy, energy)
-        np.testing.assert_array_equal(reversed_residual, residual)
+        # Each component reverses on its own: torsion against the previous twist, rolling against the previous
+        # tangential rotation.
+        for previous, expected in (
+            (phi * [1.0, 1.0, -1.0], [mu[0] * 10 / 0.3, 0.0, mu[1] * 10 / rho]),
+            (phi * [-1.0, -1.0, 1.0], [0.0, mu[1] * 10 / rho, mu[1] * 10 / rho]),
+            (-phi, [mu[0] * 10 / 0.3, mu[1] * 10 / rho, mu[1] * 10 / rho]),
+        ):
+            with self.subTest(previous=previous.tolist()):
+                angular.previous_rotation.assign([previous])
+                reversed_energy, reversed_residual = _evaluate(angular, config, configuration)
+                weights = angular.pool.candidates.weights.numpy()[0].astype(np.float64)
+                np.testing.assert_allclose(weights, expected, rtol=1e-9)
+                self.assertEqual(reversed_energy, energy)
+                np.testing.assert_array_equal(reversed_residual, residual)
         # The history advances only on accept: a trial evaluation keeps it, an iterate evaluation records phi.
         angular.reset_step_history()
         angular.evaluate(*_ordered(config.steps(*configuration)), DT, build_tangent=False)
@@ -822,7 +832,10 @@ class TestAngularFrictionSolver(unittest.TestCase):
             material_state = material.create_state(dt=0.002)
             material.step(material_state, material_state, material.create_control(), dt=0.002)
             material.save_checkpoint(material_state, material_path)
-            with self.assertRaises(ValueError):
+            # Its configuration lacks the angular identity field (the friction table differs as well).
+            self.assertIn("contact_angular", same._coupled_config)
+            self.assertNotIn("contact_angular", material._coupled_config)
+            with self.assertRaisesRegex(ValueError, "Incompatible articulation state configuration"):
                 same.load_checkpoint(same.create_state(dt=0.002), material_path)
             off = others["off"]
             off_path = Path(directory) / "off.npz"
@@ -917,8 +930,11 @@ class TestAngularFrictionSolver(unittest.TestCase):
                 self.assertLess(force[0], 0.0)
                 # Friction carries the lagged step-start load (the pair's N under the guard policy), not the
                 # published normal force of this still settling sphere.
+                # The slide (0.2 m/s) is far beyond the friction falloff, so the law is saturated: |F_t| = mu N up to
+                # the spread of slip directions the spin adds across the patch.
                 load = float(angular.load.numpy()[0])
                 self.assertLessEqual(np.linalg.norm(force[:2]), 0.5 * load * (1 + 1e-5))
+                self.assertGreaterEqual(np.linalg.norm(force[:2]), 0.99 * 0.5 * load)
                 self.assertLess(published[5], 0.0)
 
     def test_contact_start_failure_restarts_as_without_angular_friction(self):

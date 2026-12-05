@@ -9,17 +9,18 @@
         --case spin_sphere --output <new directory>
 
 A sphere or a flat convex disc of the recipe's mass and inertia (shape density zero) starts on a static box whose
-top face is the plane (tilted about y by the case's incline): spin cases turn about the plane normal at
-``omega0``, roll cases roll without slip at ``speed0``, incline cases start at rest. Every shape takes the case's
-``mu``, ``mu_torsional`` and ``mu_rolling`` (``contact_friction`` source "model", so the pair has them); the
-angular velocity scale and the translational velocity scale come from the method's E3 section. A rollback ends
-the run (the method retries none). Each published time records ``spin_rate`` (the angular velocity along the
-normal) or ``downhill_m`` (the centre's displacement down the slope), and ``clearance_m`` (the lowest body point
-above the plane). The recipe's settle (version 2) precedes the record: every settle step must converge, and its
-status, iterations and clearance are kept as ``settle_*`` arrays (the judge counts their penetration). Diagnostics per published step: the angular friction pair's step-start load N and coherence κ
-(the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation (absent when the case builds
-no angular term, e.g. the negative controls); the summary names the pairs and their coefficients. ``friction_criteria`` judges the
-record offline.
+top face is the plane (tilted about y by the case's incline): spin cases turn about the plane normal at ``omega0``,
+roll cases roll without slip at ``speed0``, incline cases start at rest. Every shape takes the case's ``mu``,
+``mu_torsional`` and ``mu_rolling`` (``contact_friction`` source "model", so the pair has them); the angular
+velocity scale and the translational velocity scale come from the method's E3 section. A rollback ends the run (the
+method retries none). Each published time records ``spin_rate`` (the angular velocity along the normal) or
+``downhill_m`` (the centre's displacement down the slope), and ``clearance_m`` (the lowest body point above the
+plane). The recipe's settle (version 2) precedes the record: every settle step must converge with a finite state,
+and its status, iterations and clearance are kept as ``settle_*`` arrays (the judge counts their penetration; a
+failed settle keeps its rows so far). Diagnostics per published step: the angular friction pair's step-start load N
+and coherence κ (the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation (absent when
+the case builds no angular term, e.g. the negative controls); the summary names the pairs and their coefficients.
+``friction_criteria`` judges the record offline.
 """
 
 import argparse
@@ -79,6 +80,14 @@ def _frames(angle_deg):
     normal = np.array([np.sin(theta), 0.0, np.cos(theta)])
     downhill = np.array([np.cos(theta), 0.0, -np.sin(theta)])
     return normal, downhill, wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(theta))
+
+
+class SettleFailure(RuntimeError):
+    """A settle step that did not converge or left a nonfinite state; ``records`` keeps the settle rows so far."""
+
+    def __init__(self, message, records):
+        super().__init__(message)
+        self.records = records
 
 
 class SpinRollScene:
@@ -166,20 +175,28 @@ class SpinRollScene:
         must converge; its status, iterations and clearance are kept in ``settle``."""
         rows = {"settle_status": [], "settle_newton_iterations": [], "settle_clearance_m": []}
         generation = 0
+
+        def kept():
+            return {name: np.asarray(values) for name, values in rows.items()}
+
         for index in range(steps):
             self.solver.step(self.state, self.state, self.control, dt=self.dt)
             stats = self.solver.last_stats
             label = publication(stats, self.solver.get_contact_forces(self.state), previous_generation=generation)
             if label != "CONVERGED":
-                raise RuntimeError(
+                raise SettleFailure(
                     f"E3 case {case!r}: settle step {index} is {label} ({stats.status.value}); the recorded motion "
-                    "must start from a converged rest"
+                    "must start from a converged rest",
+                    kept(),
                 )
             generation = stats.step_generation
+            clearance = self.sample()[2]
+            if not np.isfinite(clearance):
+                raise SettleFailure(f"E3 case {case!r}: settle step {index} left a nonfinite state", kept())
             rows["settle_status"].append(STATUS_CODE[label])
             rows["settle_newton_iterations"].append(stats.nonlinear_iterations)
-            rows["settle_clearance_m"].append(self.sample()[2])
-        self.settle = {name: np.asarray(values) for name, values in rows.items()}
+            rows["settle_clearance_m"].append(clearance)
+        self.settle = kept()
         self.settle_generation = generation
 
     def sample(self):
@@ -351,7 +368,8 @@ def main(argv=None):
             max_time=args.max_time,
         )
     except Exception as failure:  # Construction or the solver raised: keep a record with the reason.
-        arrays, summary = None, {"error": f"{type(failure).__name__}: {failure}"}
+        # A failed settle keeps its rows (no published time, so the judge sees no window).
+        arrays, summary = getattr(failure, "records", None), {"error": f"{type(failure).__name__}: {failure}"}
     if arrays is not None:
         np.savez_compressed(args.output / "steps.npz", **arrays)
     end_digests = _digests()
