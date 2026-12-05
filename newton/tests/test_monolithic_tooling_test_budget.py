@@ -19,6 +19,7 @@ JUNIT = """<?xml version="1.0" encoding="utf-8"?>
   <testcase classname="TestA" name="test_long_cpu" time="45.0" />
   <testcase classname="TestB" name="test_listed_cpu" time="12.0" />
   <testcase classname="TestB" name="test_still_slow_cpu" time="300.0" />
+  <testcase classname="TestB" name="test_failed_early_cpu" time="1.0"><failure message="x" /></testcase>
   <testcase classname="TestC" name="test_skipped" time="99.0"><skipped message="CUDA unavailable" /></testcase>
   <testcase classname="_SubTest" name="runTest" time="80.0"><skipped message="cuda:0 is not available" /></testcase>
 </testsuite></testsuites>
@@ -35,7 +36,12 @@ class TestCheckTestBudget(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         (root / "newton/tests").mkdir(parents=True)
-        slow = ["TestB.test_listed_cpu", "TestB.test_still_slow_cpu", "TestD.test_renamed_cpu"]
+        slow = [
+            "TestB.test_listed_cpu",
+            "TestB.test_still_slow_cpu",
+            "TestB.test_failed_early_cpu",
+            "TestD.test_renamed_cpu",
+        ]
         (root / test_tiers.SLOW_LIST).write_text(json.dumps({"schema": 1, "tests": [entry(t) for t in slow]}))
         self.junit = root / "cpu.xml"
         self.junit.write_text(JUNIT)
@@ -57,15 +63,16 @@ class TestCheckTestBudget(unittest.TestCase):
             [
                 f"OVER 45.0 TestA.test_long_cpu {self.junit}",
                 f"FAST 12.0 TestB.test_listed_cpu {self.junit}",
+                "ABSENT TestB.test_failed_early_cpu",
                 "ABSENT TestD.test_renamed_cpu",
-                "BUDGET over=1 fast=1 absent=1 budget=30",
+                "BUDGET over=1 fast=1 absent=2 budget=30",
             ],
         )
 
     def test_budget_is_a_parameter(self):
         _, lines = self.run_tool("--budget", "2")
         self.assertIn(f"OVER 2.5 TestA.test_fast_cpu {self.junit}", lines)
-        self.assertIn("BUDGET over=2 fast=0 absent=1 budget=2", lines)
+        self.assertIn("BUDGET over=2 fast=0 absent=2 budget=2", lines)
 
     def test_unreadable_input_fails_with_a_message(self):
         self.junit.write_text("<testsuites>")

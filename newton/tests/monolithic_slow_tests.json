@@ -81,7 +81,8 @@
     "TestBitwiseTrace.test_fixed_window_protocol_must_be_traced",
     "TestBitwiseTrace.test_floating_hand_factory_steps_on_cpu"
    ],
-   "disposition": "whole"
+   "disposition": "whole",
+   "gap": "no fast test checks that the frozen floating windows still reach contact on the current solver; the guards cover the activity tool only (TT-3 fist-self covers the self-contact window in FP32)"
   },
   {
    "id": "TestContactCapsule.test_resting_pairs_cpu",
@@ -93,7 +94,8 @@
     "TestContactCapsule.test_dense_capsule_contact_cpu",
     "TestContactCapsule.test_curved_target_tangent_cpu"
    ],
-   "disposition": "whole"
+   "disposition": "whole",
+   "gap": "no fast test runs a public solver step with a capsule, an FP32 capsule step, or a capsule-target pair; the guards cover the capsule contact kernels and tangent only"
   },
   {
    "id": "TestContactCapsule.test_resting_pairs_cuda_0",
@@ -105,7 +107,8 @@
     "TestContactCapsule.test_dense_capsule_contact_cuda_0",
     "TestContactCapsule.test_curved_target_tangent_cuda_0"
    ],
-   "disposition": "whole"
+   "disposition": "whole",
+   "gap": "no fast test runs a public solver step with a capsule, an FP32 capsule step, or a capsule-target pair; the guards cover the capsule contact kernels and tangent only"
   },
   {
    "id": "TestContactPoolWorkload.test_pooled_workload_long_cpu",
@@ -316,7 +319,8 @@
     "TestMonolithicRigidStack.test_rigid_stack_query_capture_cpu",
     "TestSolverContactSpatial.test_spatial_default_cpu"
    ],
-   "disposition": "whole"
+   "disposition": "whole",
+   "gap": "no fast test checks load transmission through a stack or spatial-versus-complete equality on a settling stack (planned: TT-3 pr E2E rigid-stack-short)"
   },
   {
    "id": "TestMonolithicRigidStack.test_rigid_stack_e2e_cuda_0",
@@ -329,7 +333,8 @@
     "TestMonolithicRigidStack.test_rigid_stack_query_capture_cuda_0",
     "TestSolverContactSpatial.test_spatial_default_cuda_0"
    ],
-   "disposition": "whole"
+   "disposition": "whole",
+   "gap": "no fast test checks load transmission through a stack or spatial-versus-complete equality on a settling stack (planned: TT-3 pr E2E rigid-stack-short)"
   },
   {
    "id": "TestProblem.test_composed_continuation_long_cpu",

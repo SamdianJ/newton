@@ -13,6 +13,8 @@ from unittest import mock
 
 from scripts.monolithic_reference import test_tiers, tt_acceptance
 
+real_collect = test_tiers.collect
+
 # Lines of a real newton.tests junit (cloud suite 47489846730, CPU job, commit 46857b05): a function test registered
 # per device, a method test and a class skipped by its decorator.
 JUNIT_SAMPLE = b"""<?xml version="1.0" encoding="utf-8"?>
@@ -172,6 +174,56 @@ class TestTestTiers(unittest.TestCase):
             ["newton/tests/test_monolithic_pipeline.py", "newton/tests/test_monolithic_public.py"],
         )
 
+    def test_string_references_data_files_and_dependencies(self):
+        """A module run with -m, a code string naming the package, a data file a helper names, and a dependency
+        change select the tests that depend on them; imports alone would miss the first three."""
+        write(self.repo.root, "scripts/monolithic_reference/run_tool.py", "X = 1\n")
+        write(self.repo.root, "scripts/monolithic_reference/gates.py", 'GATES = "fixtures/case.json"\n')
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_runs_tool.py",
+            'import subprocess, sys\n\n\ndef run():\n    subprocess.run([sys.executable, "-m", "scripts.monolithic_reference.run_tool"])\n',
+        )
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_probe.py",
+            'PROBE = "import newton._src.solvers.monolithic as package"\n',
+        )
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_gates.py",
+            "from scripts.monolithic_reference.gates import GATES\n",
+        )
+        self.repo.base = self.repo.commit("README", "string references\n")
+        tool = self.repo.commit("scripts/monolithic_reference/run_tool.py", "X = 2\n")
+        self.assertEqual(self.affected(tool), ["newton/tests/test_monolithic_runs_tool.py"])
+        self.repo.base = tool
+        solver = self.repo.commit("newton/_src/solvers/monolithic/joint.py", "Y = 2\n")
+        self.assertIn("newton/tests/test_monolithic_probe.py", self.affected(solver))
+        self.repo.base = solver
+        data = self.repo.commit("scripts/monolithic_reference/fixtures/case.json", '{"y": 1}\n')
+        self.assertEqual(
+            self.affected(data), ["newton/tests/test_monolithic_gates.py", "newton/tests/test_monolithic_joint.py"]
+        )
+        self.repo.base = data
+        dependencies = self.repo.commit("pyproject.toml", "[project]\n")
+        self.assertEqual(len(self.affected(dependencies)), 6)  # every test file
+
+    def test_deleted_module_selects_its_importers(self):
+        git(self.repo.root, "rm", "-q", "newton/_src/solvers/monolithic/joint.py")
+        git(self.repo.root, "commit", "-qm", "delete joint")
+        self.assertEqual(self.affected(self.repo.head()), ["newton/tests/test_monolithic_joint.py"])
+
+    def test_cuda_affected_needs_cuda(self):
+        head = self.repo.commit("newton/_src/solvers/monolithic/contact_batch.py", "X = 2\n")
+        with (
+            mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": ""}),
+            mock.patch.object(test_tiers, "collect") as fake,
+        ):
+            fake.side_effect = lambda cuda, require_cuda=False: real_collect(cuda=False, require_cuda=require_cuda)
+            with self.assertRaisesRegex(RuntimeError, "sees no CUDA device"):
+                test_tiers.selection("cuda-affected", base=self.repo.base, head=head)
+
     def test_changed_package_init_affects_importers_of_its_modules(self):
         """A changed package __init__ affects every test importing one of its modules, without following further."""
         head = self.repo.commit("newton/_src/solvers/monolithic/__init__.py", "from .solver import Solver  # edited\n")
@@ -209,13 +261,14 @@ class TestTestTiers(unittest.TestCase):
 
     def test_cuda_affected_keeps_cuda_tests_of_affected_files(self):
         head = self.repo.commit("newton/_src/solvers/monolithic/contact_batch.py", "X = 2\n")
-        selected = test_tiers.selection("cuda-affected", base=self.repo.base, head=head)
+        with mock.patch.object(test_tiers, "REQUIRE_CUDA", False):  # the selection logic, on any machine
+            selected = test_tiers.selection("cuda-affected", base=self.repo.base, head=head)
         self.assertEqual(
             selected["tests"],
             ["TestPipeline.test_cuda_path", "TestPipelineCUDA.test_graph", "TestPublic.test_solver_cuda"],
         )
         self.assertEqual(selected["expected_skips"], ["TestPipelineCUDA.test_graph"])
-        with self.assertRaisesRegex(ValueError, "needs a base"):
+        with self.assertRaisesRegex(ValueError, "needs a base"), mock.patch.object(test_tiers, "REQUIRE_CUDA", False):
             test_tiers.selection("cuda-affected", base=None, head=head)
         cpu = test_tiers.selection("cpu-affected", base=self.repo.base, head=head)
         self.assertEqual(

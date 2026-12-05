@@ -10,13 +10,6 @@
    "reason": "CPU/CUDA equivalence requires CUDA"
   },
   {
-   "id": "TestBitwiseTrace.test_floating_windows_are_active_on_cuda",
-   "kinds": [
-    "cpu-unit"
-   ],
-   "reason": "fixed-state floating windows need CUDA"
-  },
-  {
    "id": "TestClothSphereQuery.test_grouped_mesh_cpu",
    "kinds": [
     "cpu-unit"

@@ -265,9 +265,10 @@ def test_converges_from_far_rotations(test, device):
     """Short form of ``test_converges_from_far_rotations_long``: from 179 degrees away, in FP64 and FP32, with the
     gains time-scaled by twenty (stiffness x 400, damping x 20: the same continuous trajectory twenty times faster).
 
-    Kept: every step converges, the error sampled every 6 steps (the long test's every 100, scaled) decays
-    monotonically and ends below 2e-3 of its start: measured end ratios 3.9e-4 FP64 and 2.8e-4 FP32 after 60 steps
-    (CPU), margins 5.1x and 7.3x. Ten-fold scaling needed 120 steps for a 2x margin (35 s on CPU, over the unit
+    Kept: every step converges, the error sampled every 6 steps (120 original-gain steps; the long test samples
+    every 100) decays monotonically and ends below 2e-3 of its start. 60 steps cover 1200 original-gain steps, 1.2x
+    the long test's 1000, so the end bound is checked 20% later in equivalent time and the margins (measured end
+    ratios 3.9e-4 FP64 and 2.8e-4 FP32 on CPU, 5.1x and 7.3x) are not comparable with the long test's. Ten-fold scaling needed 120 steps for a 2x margin (35 s on CPU, over the unit
     budget; user decision 2026-12-06). Only the long test covers 120 degrees and the original gains (1000 steps).
     """
     degrees = 179.0

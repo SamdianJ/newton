@@ -13,8 +13,8 @@ Reads the junit files of a suite run (warm cache, so the times are test time, no
 - ``ABSENT <test id>``: a slow-list test that none of the junit files ran (renamed, removed, or not run);
 
 then ``BUDGET over=<n> fast=<n> absent=<n> budget=<seconds>``. It only reports; the slow list changes only with
-the user's approval (stage TT, PRD section 3). Skipped tests and junit ``_SubTest`` entries are ignored. Exit 1
-with a message on an unreadable junit or slow list.
+the user's approval (stage TT, PRD section 3). Skipped, failed and errored tests and junit ``_SubTest`` entries
+are ignored. Exit 1 with a message on an unreadable junit or slow list.
 """
 
 import argparse
@@ -28,10 +28,13 @@ BUDGET_S = 30.0
 
 
 def junit_times(path):
-    """{test id: seconds} of the tests a junit file ran (skipped tests and subtest entries left out)."""
+    """{test id: seconds} of the tests a junit file ran and passed (skipped, failed and errored tests and subtest
+    entries left out: a slow test that fails early is not fast)."""
     times = {}
     for case in ET.parse(path).getroot().iter("testcase"):
-        if case.get("classname") == "_SubTest" or case.find("skipped") is not None:
+        if case.get("classname") == "_SubTest" or any(
+            case.find(t) is not None for t in ("skipped", "failure", "error")
+        ):
             continue
         times[f"{case.get('classname')}.{case.get('name')}"] = float(case.get("time") or 0.0)
     return times

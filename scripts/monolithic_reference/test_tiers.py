@@ -19,10 +19,14 @@ Every test in ``newton/tests/test_monolithic_*.py`` is a unit test unless the sl
 ``slow`` lists the slow-list tests the kind would otherwise select (reported as not run, never as skipped).
 
 Test ids are ``Class.test_name``, as the newton.tests junit writes them; a duplicated id raises. A test file is
-affected when it changed, or when it imports a changed Python module directly or through other modules at any depth
-(function-level imports and the dynamic ``newton.solvers.experimental.monolithic`` alias included); a changed
-non-Python file under ``newton/tests`` or ``scripts/monolithic_reference`` affects every test file whose source
-names it. Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes,
+affected when it changed, or when it depends on a changed (also added or deleted) Python module directly or through
+other modules at any depth: by an import (function-level imports and the runtime
+``newton.solvers.experimental.monolithic`` alias included), or by a string literal that names the module (dotted,
+as for ``python -m``, or as a path; a string naming a package depends on every module under it, as a code string
+run in a child interpreter or ``pkgutil`` over the package does). A changed data file under ``newton/`` or
+``scripts/`` starts from every Python file whose source names it; a changed ``pyproject.toml`` or ``uv.lock``
+affects every test. The same rules as the harness's ``affected_tests.py``. ``cuda-affected`` needs CUDA in the
+collecting process (without it no CUDA test is collected). Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes,
 device placeholders) and those the expected-skip list (``newton/tests/monolithic_expected_skips.json``) names for
 the kind: tests that skip at run time for an environmental reason (an external asset, a CUDA-only path of a
 CPU-registered test). A skip outside both is unexpected.
@@ -35,6 +39,7 @@ import argparse
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -45,10 +50,12 @@ TEST_PATTERN = "test_monolithic_*.py"
 SLOW_LIST = "newton/tests/monolithic_slow_tests.json"
 EXPECTED_SKIPS = "newton/tests/monolithic_expected_skips.json"
 KINDS = ("cpu-unit", "cpu-affected", "cuda-affected")
+REQUIRE_CUDA = True  # cuda-affected refuses a collecting process without CUDA (tooling tests turn it off)
 # Modules a runtime import makes available under another name (newton/solvers.py loads the package lazily).
 ALIASES = {"newton.solvers.experimental.monolithic": "newton._src.solvers.monolithic"}
 SOURCE_ROOTS = ("newton", "scripts")
-DATA_ROOTS = ("newton/tests/", "scripts/monolithic_reference/")
+DEPENDENCY_FILES = ("pyproject.toml", "uv.lock")
+NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|(?:newton|scripts)/[\w./-]+")
 
 COLLECT = r"""
 import json, sys, unittest
@@ -74,6 +81,9 @@ for case in walk(suite):
     skipped = bool(getattr(case, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False))
     rows.append({"id": f"{name}.{case._testMethodName}", "full": case.id(), "module": type(case).__module__,
                  "decorator_skip": skipped})
+import warp as wp
+
+print("CUDA " + json.dumps(wp.is_cuda_available()))
 print("COLLECT " + json.dumps(rows))
 """
 
@@ -89,14 +99,15 @@ def _check_head(head):
     if head is None:
         return
     current = _git("rev-parse", "HEAD").strip()
-    status = _git("status", "--porcelain", "--untracked-files=no").splitlines()
+    status = _git("status", "--porcelain").splitlines()  # an untracked test file would be collected too
     if current != _git("rev-parse", "--verify", f"{head}^{{commit}}").strip() or status:
         raise RuntimeError(f"the checkout {ROOT} is at {current} with changes {status[:3]}, not a clean {head}")
 
 
-def collect(cuda):
-    """[{"id", "full", "module", "decorator_skip"}] of every Monolithic test, collected with CUDA visible or hidden."""
-    env = dict(os.environ)
+def collect(cuda, *, require_cuda=False):
+    """[{"id", "full", "module", "decorator_skip"}] of every Monolithic test, collected with CUDA visible or hidden;
+    with ``require_cuda`` a collecting process that sees no CUDA device raises (it would collect no CUDA test)."""
+    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"} if cuda else dict(os.environ)
     if not cuda:
         env["CUDA_VISIBLE_DEVICES"] = ""
     done = subprocess.run(
@@ -111,6 +122,9 @@ def collect(cuda):
     if done.returncode != 0 or len(lines) != 1:
         raise RuntimeError(f"test collection failed ({done.returncode}): {done.stderr[-2000:]}")
     rows = json.loads(lines[0][len("COLLECT ") :])
+    cuda_seen = [json.loads(line[len("CUDA ") :]) for line in done.stdout.splitlines() if line.startswith("CUDA ")]
+    if require_cuda and cuda_seen != [True]:
+        raise RuntimeError("cuda-affected needs CUDA: the collecting process sees no CUDA device, so no CUDA test runs")
     seen = {}
     for row in rows:
         seen[row["id"]] = seen.get(row["id"], 0) + 1
@@ -181,12 +195,24 @@ def _imports(path, module, source):
     return found
 
 
-def affected_test_files(changed, *, untracked=False):
-    """Test files (repository paths) that the changed paths affect, directly or through imports at any depth; with
-    ``untracked`` the working tree's untracked files are part of the import graph.
+def _string_names(tree):
+    """Dotted names and repository paths in a file's string literals, as dotted module candidates."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for token in NAME.findall(node.value):
+                name = token
+                if "/" in token:
+                    name = token.rstrip("/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+                found.add(ALIASES.get(name, name))
+    return found
 
-    An import depends on the module it names (``from a.b import c`` names ``a.b`` and, if it is a module, ``a.b.c``).
-    Importing ``a.b.c`` also runs the package ``a.b``, but that edge counts only when the package's ``__init__.py``
+
+def affected_test_files(changed, *, untracked=False):
+    """Test files (repository paths) that the changed paths affect (the rules are in the module docstring); with
+    ``untracked`` the working tree's untracked files are part of the graph.
+
+    Importing ``a.b.c`` also runs the package ``a.b``; that edge counts only when the package's ``__init__.py``
     itself changed and is not followed further: the Monolithic package imports the whole solver, so following it
     would make every test depend on every solver module.
     """
@@ -194,36 +220,51 @@ def affected_test_files(changed, *, untracked=False):
     if untracked:
         paths += _git("ls-files", "--others", "--exclude-standard", *SOURCE_ROOTS).splitlines()
     paths = sorted({p for p in paths if p.endswith(".py") and (ROOT / p).is_file()})
-    modules = {_module_name(p): p for p in paths}
-    importers, package_importers, sources = {}, {}, {}
+    tests = {p for p in paths if p.startswith(TEST_DIR + "/test_monolithic_") and "/" not in p[len(TEST_DIR) + 1 :]}
+    if any(p in DEPENDENCY_FILES for p in changed):
+        return sorted(tests)
+    sources = {p: (ROOT / p).read_text(errors="replace") for p in paths}
+    trees = {p: ast.parse(source, filename=p) for p, source in sources.items()}
+    origins = {_module_name(p) for p in changed if p.endswith(".py") and p.split("/")[0] in SOURCE_ROOTS}
+    known = {_module_name(p) for p in paths} | origins
+    packages = {_module_name(p) for p in paths if p.endswith("__init__.py")}
+    packages |= {_module_name(p) for p in changed if p.endswith("__init__.py")}
+    importers, package_importers = {}, {}
     for path in paths:
-        sources[path] = (ROOT / path).read_text(errors="replace")
         for imported in _imports(path, _module_name(path), sources[path]):
             name = ALIASES.get(imported, imported)
-            target = modules.get(name)
-            if target is not None and target != path:
-                importers.setdefault(target, set()).add(path)
+            if name in known:
+                importers.setdefault(name, set()).add(path)
             parts = name.split(".")
             for i in range(1, len(parts)):
-                parent = modules.get(".".join(parts[:i]))
-                if parent is not None and parent != path and parent.endswith("__init__.py"):
-                    package_importers.setdefault(parent, set()).add(path)
-    tests = {p for p in paths if p.startswith(TEST_DIR + "/test_monolithic_") and "/" not in p[len(TEST_DIR) + 1 :]}
-    queue = [p for p in changed if p in sources]
-    queue += [i for p in changed if p.endswith("__init__.py") for i in package_importers.get(p, ())]
+                if ".".join(parts[:i]) in packages:
+                    package_importers.setdefault(".".join(parts[:i]), set()).add(path)
+        for name in _string_names(trees[path]):
+            if name in packages:
+                targets = [m for m in known if m == name or m.startswith(name + ".")]
+            else:
+                parts = name.split(".")
+                prefix = next(
+                    (".".join(parts[:i]) for i in range(len(parts), 0, -1) if ".".join(parts[:i]) in known), None
+                )
+                targets = [prefix] if prefix and prefix not in packages else []
+            for target in targets:
+                importers.setdefault(target, set()).add(path)
+    queue = [i for origin in origins for i in importers.get(origin, ())]
+    queue += [p for p in changed if p in sources]
+    queue += [i for p in changed if p.endswith("__init__.py") for i in package_importers.get(_module_name(p), ())]
+    for path in changed:
+        if not path.endswith(".py") and path.split("/")[0] in SOURCE_ROOTS:
+            name = Path(path).name
+            queue += [p for p, source in sources.items() if name in source]
     reached = set()
     while queue:
         path = queue.pop()
         if path in reached:
             continue
         reached.add(path)
-        queue.extend(importers.get(path, ()))
-    named = set()
-    for path in changed:
-        if not path.endswith(".py") and path.startswith(DATA_ROOTS):
-            name = Path(path).name
-            named.update(t for t in tests if name in sources[t])
-    return sorted((reached | named) & tests)
+        queue.extend(importers.get(_module_name(path), ()))
+    return sorted(reached & tests)
 
 
 def _cuda_name(row):
@@ -245,7 +286,7 @@ def selection(kind, *, base, head):
         if kind == "cpu-affected":
             rows = [r for r in collect(cuda=False) if r["module"] in files]
         else:
-            rows = [r for r in collect(cuda=True) if r["module"] in files and _cuda_name(r)]
+            rows = [r for r in collect(cuda=True, require_cuda=REQUIRE_CUDA) if r["module"] in files and _cuda_name(r)]
     allowed = runtime_skips("cpu-unit" if kind == "cpu-affected" else kind)
     selected = [r for r in rows if r["id"] not in slow]
     return {
