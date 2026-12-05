@@ -4,7 +4,7 @@
 """Run one P9f E3 case (torsional and rolling friction of a rigid body on a static plane) and record every step.
 
     python -m scripts.monolithic_reference.friction_spin_roll \\
-        --recipe scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v1.json \\
+        --recipe scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json \\
         --method scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json \\
         --case spin_sphere --output <new directory>
 
@@ -15,7 +15,10 @@ top face is the plane (tilted about y by the case's incline): spin cases turn ab
 angular velocity scale and the translational velocity scale come from the method's E3 section. A rollback ends
 the run (the method retries none). Each published time records ``spin_rate`` (the angular velocity along the
 normal) or ``downhill_m`` (the centre's displacement down the slope), and ``clearance_m`` (the lowest body point
-above the plane). ``friction_criteria`` judges the record offline.
+above the plane). Diagnostics per published step: the angular friction pair's step-start load N and coherence κ
+(the pair carries N·κ) and its torque on [body a, body b] at the step's last evaluation (absent when the case builds
+no angular term, e.g. the negative controls); the summary names the pairs and their coefficients. ``friction_criteria`` judges the
+record offline.
 """
 
 import argparse
@@ -196,6 +199,12 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
     rows = {"t": [0.0], "spin_rate": [spin], "downhill_m": [downhill], "clearance_m": [clearance]}
     steps = {k: [] for k in ("h", "status", "newton_iterations", "linear_iterations", "line_search_iterations")}
     steps.update(regularization_retries=[], predictor_fallbacks=[])
+    angular = getattr(solver, "_angular", None)
+    if angular is None:
+        pairs = None
+    else:
+        pairs = {"shapes": angular.pair_shapes.numpy().tolist(), "mu": angular.pair_mu.numpy().tolist()}
+        steps.update(angular_load=[], angular_coherence=[], angular_torque=[])
     labels, stopped, rollbacks, error = Counter(), [], [], None
     generation, h = 0, scene.dt
     try:
@@ -226,6 +235,10 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
                 steps["newton_iterations" if key == "nonlinear_iterations" else key].append(getattr(stats, key))
             steps["regularization_retries"].append(stats.regularization_retries)
             steps["predictor_fallbacks"].append(stats.predictor_fallbacks)
+            if angular is not None:
+                steps["angular_load"].append(angular.load.numpy().copy())
+                steps["angular_coherence"].append(angular.coherence.numpy().copy())
+                steps["angular_torque"].append(angular.pool.candidates.pairs.numpy()[:, :, 3:].copy())
     except _Stop as reason:
         error = str(reason)
     except Exception as failure:  # The solver raised mid-rollout: keep the published steps and the reason.
@@ -239,7 +252,10 @@ def rollout(recipe, method, case, *, device, precision, use_cuda_graph, max_time
         "error": error,
         "reached_s": float(rows["t"][-1]),
         "memory": _memory(solver.model.device),
+        "angular_pairs": pairs,
     }
+    if pairs is None:
+        summary["angular_pairs_absent"] = "the case builds no angular friction term (mu_torsional = mu_rolling = 0)"
     return arrays, summary
 
 

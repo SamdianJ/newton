@@ -19,20 +19,24 @@ import newton
 from scripts.monolithic_reference import friction_criteria, friction_spin_roll
 
 ROOT = Path(__file__).resolve().parents[2]
-RECIPE = ROOT / "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v1.json"
+RECIPE = ROOT / "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json"
+RECIPE_V1 = ROOT / "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v1.json"  # no settle
 METHOD = ROOT / "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json"
 
 
-def _inputs():
-    return friction_spin_roll.load_recipe(RECIPE), friction_spin_roll.load_method(METHOD)
+def _inputs(recipe=RECIPE):
+    return friction_spin_roll.load_recipe(recipe), friction_spin_roll.load_method(METHOD)
 
 
 class TestScene(unittest.TestCase):
-    """Initial motion and the recorded quantities of the real scene (CPU, sphere cases)."""
+    """Initial motion and the recorded quantities of the real scene (CPU, sphere cases).
 
-    def scene(self, case, recipe=None):
-        default, method = _inputs()
-        return friction_spin_roll.SpinRollScene(recipe or default, method, case, device="cpu", precision="fp64")
+    Placement is checked on recipe version 1, which starts the motion at zero clearance without a settle.
+    """
+
+    def scene(self, case, recipe=RECIPE_V1):
+        recipe, method = _inputs(recipe)
+        return friction_spin_roll.SpinRollScene(recipe, method, case, device="cpu", precision="fp64")
 
     def test_spin_starts_on_the_plane_turning_about_the_normal(self):
         scene = self.scene("spin_sphere")
@@ -65,15 +69,32 @@ class TestScene(unittest.TestCase):
         self.assertLess(abs(clearance), 1e-8)
 
     def test_settle_runs_before_the_initial_motion(self):
-        recipe, _ = _inputs()
-        recipe = copy.deepcopy(recipe)
-        recipe["settle_s"] = 2 * recipe["dt_s"]
-        scene = self.scene("spin_sphere", recipe)
-        self.assertEqual(scene.solver.last_stats.step_generation, 2)
-        # The settled pose is the record's origin and the initial spin is the recipe's.
+        """Version 2 rests 0.05 s on the plane: the settled pose is the record's origin, then the recipe's spin."""
+        scene = self.scene("spin_sphere", RECIPE)
+        self.assertEqual(scene.solver.last_stats.step_generation, 25)
         np.testing.assert_array_equal(scene.start, scene.state.joint_q.numpy()[:3])
-        self.assertLess(scene.start[2], 0.07)
-        self.assertEqual(scene.sample()[:2], (10.0, 0.0))
+        spin, downhill, clearance = scene.sample()
+        self.assertEqual((spin, downhill), (3.0, 0.0))
+        self.assertTrue(-1e-4 < clearance < 0.0, clearance)
+
+    def test_rollout_records_the_angular_pair(self):
+        """A spinning sphere slides (|phi| = omega dt >> omega_s dt): its torque is -mu_t N kappa about the normal."""
+        recipe, method = _inputs()
+        arrays, summary = friction_spin_roll.rollout(
+            recipe, method, "spin_sphere", device="cpu", precision="fp64", use_cuda_graph=False, max_time=0.006
+        )
+        self.assertIsNone(summary["error"])
+        shapes, mu = summary["angular_pairs"]["shapes"], summary["angular_pairs"]["mu"]
+        self.assertEqual(sorted(shapes[0]), [0, 1])  # the ground box and the sphere
+        np.testing.assert_allclose(mu, [[2e-4, 0.0]], rtol=1e-6)  # Model coefficients are FP32
+        load, coherence, torque = arrays["angular_load"], arrays["angular_coherence"], arrays["angular_torque"]
+        self.assertEqual((load.shape, coherence.shape, torque.shape), ((3, 1), (3, 1), (3, 1, 2, 3)))
+        np.testing.assert_allclose(load, 0.1 * 9.81, rtol=0.05)  # settled: the weight
+        self.assertTrue(np.all(coherence > 0.999), coherence)
+        sphere = shapes[0].index(1)
+        np.testing.assert_allclose(torque[:, 0, sphere, 2], -mu[0][0] * load[:, 0] * coherence[:, 0], rtol=1e-6)
+        np.testing.assert_allclose(torque[:, 0, 1 - sphere], -torque[:, 0, sphere], atol=1e-15)
+        np.testing.assert_allclose(torque[:, 0, sphere, :2], 0.0, atol=1e-12)
 
     def test_disc_needs_cuda_and_an_unknown_body_is_named(self):
         recipe, method = _inputs()
@@ -107,7 +128,7 @@ class TestScene(unittest.TestCase):
 @unittest.skipUnless(wp.is_cuda_available(), "the disc's texture SDF needs CUDA")
 class TestSceneCUDA(unittest.TestCase):
     def test_disc_starts_flat_on_the_plane(self):
-        recipe, method = _inputs()
+        recipe, method = _inputs(RECIPE_V1)
         scene = friction_spin_roll.SpinRollScene(recipe, method, "spin_disc", device="cuda:0")
         spin, downhill, clearance = scene.sample()
         self.assertAlmostEqual(spin, 5.0, places=6)
@@ -165,9 +186,11 @@ class _FakeScene:
 class TestRollout(unittest.TestCase):
     """The rollout's bookkeeping and every stop path, on a scripted scene (no solver)."""
 
-    def run_script(self, script, max_time):
+    def run_script(self, script, max_time, angular=None):
         recipe, method = _inputs()
         scene = _FakeScene(script, recipe["dt_s"])
+        if angular is not None:
+            scene._angular = angular
         with mock.patch.object(friction_spin_roll, "SpinRollScene", return_value=scene):
             arrays, summary = friction_spin_roll.rollout(
                 recipe, method, "spin_sphere", device="cpu", precision="fp32", use_cuda_graph=False, max_time=max_time
@@ -187,6 +210,26 @@ class TestRollout(unittest.TestCase):
         for name in ("downhill_m", "clearance_m"):
             self.assertEqual(len(arrays[name]), len(arrays["t"]))
 
+    def test_angular_diagnostics_follow_the_pairs(self):
+        _, arrays, summary = self.run_script([], max_time=0.004)
+        self.assertIsNone(summary["angular_pairs"])
+        self.assertIn("no angular friction term", summary["angular_pairs_absent"])
+        self.assertFalse(any(name.startswith("angular") for name in arrays))
+        torques = np.arange(12.0).reshape(1, 2, 6)
+        angular = SimpleNamespace(
+            pair_shapes=_Array([[0, 1]]),
+            pair_mu=_Array([[2e-4, 4e-4]]),
+            load=_Array([0.98]),
+            coherence=_Array([1.0]),
+            pool=SimpleNamespace(candidates=SimpleNamespace(pairs=_Array(torques))),
+        )
+        _, arrays, summary = self.run_script([], max_time=0.004, angular=angular)
+        self.assertEqual(summary["angular_pairs"], {"shapes": [[0, 1]], "mu": [[2e-4, 4e-4]]})
+        self.assertNotIn("angular_pairs_absent", summary)
+        np.testing.assert_array_equal(arrays["angular_load"], [[0.98], [0.98]])
+        np.testing.assert_array_equal(arrays["angular_coherence"], [[1.0], [1.0]])
+        np.testing.assert_array_equal(arrays["angular_torque"], np.stack([torques[:, :, 3:]] * 2))
+
     def test_each_stop_path_is_a_recorded_reason(self):
         for script, word in (
             (["ok", "rollback:line_search_exhausted"], "retries no rollback"),
@@ -203,10 +246,12 @@ class TestRollout(unittest.TestCase):
 
 
 class TestRunnerRecord(unittest.TestCase):
-    def records(self, case, end, *, spin=True):
-        """Analytic per-step records of ``case`` up to ``end``: a constant deceleration to rest, or a rest."""
+    def records(self, case, end=None, *, spin=True):
+        """Analytic per-step records of ``case`` up to ``end`` (default the case's): a constant deceleration to
+        rest, or a rest."""
         recipe, _ = _inputs()
         spec, body = recipe["cases"][case], recipe["bodies"][recipe["cases"][case]["body"]]
+        end = spec["end_s"] if end is None else end
         n = round(end / recipe["dt_s"])
         t = np.linspace(0.0, end, n + 1)
         rate = 9.81 * body["mass_kg"] * spec["mu_torsional_m"] / body["spin_inertia_kg_m2"]
@@ -247,7 +292,7 @@ class TestRunnerRecord(unittest.TestCase):
 
     def test_the_record_is_what_the_judge_reads(self):
         """The runner's manifest and arrays (rollout patched out) pass every record check but git status."""
-        arrays, summary = self.records("spin_sphere", 1.0)
+        arrays, summary = self.records("spin_sphere")
         with tempfile.TemporaryDirectory() as tmp:
             code, output = self.run_main(tmp, "spin_sphere", arrays, summary)
             self.assertEqual(code, 0)

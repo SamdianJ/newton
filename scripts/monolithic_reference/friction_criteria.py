@@ -49,7 +49,7 @@ METHOD = "friction_method_frozen_v1.json"
 RECIPES = {
     "E1": "friction_e1_hitch_v1.json",
     "E2": "friction_e2_incline_v1.json",
-    "E3": "friction_e3_spin_roll_v1.json",
+    "E3": "friction_e3_spin_roll_v2.json",
 }
 ACCEPTANCE = {"precision": "fp32", "use_cuda_graph": True, "pcg_mode": "production", "max_time_s": None, "mounts": []}
 CONFIGURATION_KEYS = frozenset({*ACCEPTANCE, "device", "publish_policy"})

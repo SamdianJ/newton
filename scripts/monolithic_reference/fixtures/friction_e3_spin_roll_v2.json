@@ -1,0 +1,144 @@
+{
+  "version": 2,
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-12-05 (P9f PR3b E3 decision); v1 stays for its records. Gates unchanged. v1 could not meet them for reasons outside the angular law: contact_stiffness is per unit area, so at 1e7 the sphere sank 1.1-1.9 mm (gate 0.1 mm), and the rotation integrator dissipates spin by about omega (omega dt)^2 per step, which at v1's omega0 and roll speeds moved fitted rates by 7-8% and failed the negative controls. v2 raises the stiffness to 5e9, lets the body settle 0.05 s before the recorded motion and lowers omega0 and the roll speed with shorter ends (evidence: test/results/P9f/PR-03b/e3-recipe-97eee889).",
+  "scene": "E3",
+  "description": "Torsional and rolling friction on rigid bodies against a static plane or incline, compared with analytic rates (P9f U7: the sphere and the translational-mu = 0 disc gate torsion; the mu > 0 disc checks mu_t N + (2/3) mu R N). Negative controls set mu_torsional = mu_rolling = 0. The angular velocity scale omega_s comes from the method (P9f U5). settle_s: the body rests on the plane for this time (velocity zero) before the recorded motion starts.",
+  "dt_s": 0.002,
+  "gravity_m_per_s2": 9.81,
+  "contact_stiffness": 5000000000.0,
+  "settle_s": 0.05,
+  "bodies": {
+    "sphere": {
+      "shape": "sphere",
+      "radius_m": 0.02,
+      "mass_kg": 0.1,
+      "spin_inertia_kg_m2": 1.6e-05,
+      "roll_inertia_kg_m2": 1.6e-05
+    },
+    "disc": {
+      "shape": "convex_disc",
+      "radius_m": 0.03,
+      "half_height_m": 0.005,
+      "segments": 48,
+      "mass_kg": 0.1,
+      "spin_inertia_kg_m2": 4.5e-05,
+      "roll_inertia_kg_m2": 2.3333333333333332e-05,
+      "face_lever_factor": 0.6666666666666666
+    }
+  },
+  "cases": {
+    "spin_sphere": {
+      "kind": "spin",
+      "body": "sphere",
+      "mu_torsional_m": 0.0002,
+      "mu_rolling_m": 0.0,
+      "mu": 0.0,
+      "omega0_rad_per_s": 3.0,
+      "end_s": 0.3,
+      "fit_window_s": [
+        0.02,
+        0.3
+      ],
+      "fit_floor_factor": 3.0
+    },
+    "spin_disc": {
+      "kind": "spin",
+      "body": "disc",
+      "mu_torsional_m": 0.0002,
+      "mu_rolling_m": 0.0,
+      "mu": 0.0,
+      "omega0_rad_per_s": 2.0,
+      "end_s": 0.55,
+      "fit_window_s": [
+        0.02,
+        0.55
+      ],
+      "fit_floor_factor": 3.0
+    },
+    "spin_disc_face": {
+      "kind": "spin",
+      "body": "disc",
+      "mu_torsional_m": 0.0002,
+      "mu_rolling_m": 0.0,
+      "mu": 0.1,
+      "omega0_rad_per_s": 6.0,
+      "end_s": 0.15,
+      "fit_window_s": [
+        0.02,
+        0.15
+      ],
+      "fit_floor_factor": 3.0
+    },
+    "spin_sphere_off": {
+      "kind": "spin",
+      "body": "sphere",
+      "mu_torsional_m": 0.0,
+      "mu_rolling_m": 0.0,
+      "mu": 0.0,
+      "omega0_rad_per_s": 3.0,
+      "end_s": 0.3,
+      "fit_window_s": [
+        0.02,
+        0.3
+      ],
+      "fit_floor_factor": 3.0
+    },
+    "roll": {
+      "kind": "roll",
+      "body": "sphere",
+      "mu_torsional_m": 0.0,
+      "mu_rolling_m": 0.0004,
+      "mu": 0.5,
+      "speed0_m_per_s": 0.08,
+      "incline_deg": 0.0,
+      "end_s": 0.25,
+      "fit_window_s": [
+        0.02,
+        0.25
+      ]
+    },
+    "roll_off": {
+      "kind": "roll",
+      "body": "sphere",
+      "mu_torsional_m": 0.0,
+      "mu_rolling_m": 0.0,
+      "mu": 0.5,
+      "speed0_m_per_s": 0.08,
+      "incline_deg": 0.0,
+      "end_s": 0.25,
+      "fit_window_s": [
+        0.02,
+        0.25
+      ]
+    },
+    "incline_hold": {
+      "kind": "incline",
+      "body": "sphere",
+      "mu_torsional_m": 0.0,
+      "mu_rolling_m": 0.0004,
+      "mu": 0.5,
+      "speed0_m_per_s": 0.0,
+      "incline_deg": 0.5729386976834859,
+      "end_s": 2.0,
+      "fit_window_s": [
+        0.2,
+        2.0
+      ]
+    },
+    "incline_roll": {
+      "kind": "incline",
+      "body": "sphere",
+      "mu_torsional_m": 0.0,
+      "mu_rolling_m": 0.0004,
+      "mu": 0.5,
+      "speed0_m_per_s": 0.0,
+      "incline_deg": 2.2906100426385296,
+      "end_s": 1.0,
+      "fit_window_s": [
+        0.2,
+        1.0
+      ]
+    }
+  }
+}
