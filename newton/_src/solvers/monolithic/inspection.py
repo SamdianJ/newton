@@ -43,7 +43,7 @@ from .numeric_parameters import scalar_value
 ARITHMETIC_OPTIONS = ("fuse_fp", "fast_math")
 wp.set_module_options({k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS})
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -289,6 +289,22 @@ _FIELDS = {
         "none",
         "target Newton shape index of each contact record",
         "solver._contact._batch.all_samples.targets",
+        "role == published",
+    ),
+    "contact_gap": (
+        "last_evaluation",
+        "m",
+        "none",
+        "signed sample gap after subtracting contact offsets",
+        "solver._contact.pool.records.gap_and_force",
+        "role == published",
+    ),
+    "contact_normal_force": (
+        "last_evaluation",
+        "N",
+        "none",
+        "magnitude of the applied normal force, including the orientation weight and field gradient norm",
+        "solver._contact.pool.records.gap_and_force",
         "role == published",
     ),
     "contact_wrench": (
@@ -620,7 +636,14 @@ def capture(solver, state, fields=None):
         else:
             arrays["tet_element_tet"] = np.array(solver._actors.element_tet, dtype=np.int32)
 
-    contact_names = ("contact_identity", "contact_source", "contact_target", "contact_wrench")
+    contact_names = (
+        "contact_identity",
+        "contact_source",
+        "contact_target",
+        "contact_wrench",
+        "contact_gap",
+        "contact_normal_force",
+    )
     if any(want(n) for n in contact_names):
         if not evaluated:
             for name in contact_names:
@@ -635,6 +658,15 @@ def capture(solver, state, fields=None):
             else:
                 identities = np.empty(0, dtype=np.uint64)
                 wrenches = np.empty((0, 2, 6), dtype=solver._numpy_dtype)
+            if want("contact_gap") or want("contact_normal_force"):
+                values = (
+                    read("solver._contact.pool.records.gap_and_force[:count]", records.gap_and_force[:count])
+                    if count
+                    else np.empty((0, 2), dtype=solver._numpy_dtype)
+                )
+                for column, name in enumerate(("contact_gap", "contact_normal_force")):
+                    if want(name):
+                        arrays[name] = values[:, column].copy()
             samples = solver._contact._batch.all_samples
             sources = read("solver._contact._batch.all_samples.sources", samples.sources)
             targets = read("solver._contact._batch.all_samples.targets", samples.targets)

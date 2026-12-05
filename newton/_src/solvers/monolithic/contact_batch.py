@@ -635,6 +635,7 @@ class _ContactBatch:
             self.dtype,
             self.device,
             batch_capacity=batch_capacity,
+            record_gap_and_force=True,
             contact_factor_capacity=contact_factor_capacity,
             use_cuda_graph=use_cuda_graph,
         )
@@ -1129,6 +1130,7 @@ class _ContactBatch:
                 out.count,
                 self.response,
                 out.energy_magnitude,
+                out.gap_and_force,
                 self.dtype(np.finfo(c.numpy_dtype).eps),
             ],
             device=self.device,

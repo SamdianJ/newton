@@ -188,6 +188,9 @@ class SolverMonolithic(SolverBase):
     ``get_tet_contact_diagnostics``; the checkpoint schema version is the
     one without tet contact plus 200.
 
+    ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
+    same-tree pairs. By default these faces use 12 triangles with three samples each.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -259,6 +262,7 @@ class SolverMonolithic(SolverBase):
         smooth_sdf=None,
         alignment_policy="guard",
         box_smoothing=0.0,
+        box_sample_spacing=None,
         alignment_smoothing=0.0,
         joint_terms=None,
         newton_max_iterations=10,
@@ -448,6 +452,7 @@ class SolverMonolithic(SolverBase):
             alignment_smoothing=alignment_smoothing,
             dtype=self._dtype,
             _materials=self._materials,
+            box_sample_spacing=box_sample_spacing,
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),

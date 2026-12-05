@@ -28,10 +28,11 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 3: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
-# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields. The
-# P9d-INSP-01 trunk change also targets 2, so the stage merged later keeps the next number (user 2026-11-29).
-FIELDS_V3 = {
+# Frozen schema version 4: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields;
+# version 4 (#16, merged after P9e) contact_gap and contact_normal_force. A stage merged later takes the next
+# number (user 2026-11-29).
+FIELDS_V4 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -63,13 +64,15 @@ FIELDS_V3 = {
     "contact_identity": ("last_evaluation", "1", "none"),
     "contact_source": ("last_evaluation", "1", "none"),
     "contact_target": ("last_evaluation", "1", "none"),
+    "contact_gap": ("last_evaluation", "m", "none"),
+    "contact_normal_force": ("last_evaluation", "N", "none"),
     "contact_wrench": ("last_evaluation", "N|N m", "world"),
     "pair_source": ("last_evaluation", "1", "none"),
     "pair_target": ("last_evaluation", "1", "none"),
     "pair_tet": ("last_evaluation", "1", "none"),
     "pair_wrench": ("last_evaluation", "N|N m", "world"),
 }
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V3.items() if binding in ("last_evaluation", "derived")}
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V4.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -91,8 +94,8 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 3 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields) and
-    round-trip it through disk."""
+    """Freeze schema version 4 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; 4 the
+    per-contact gap and normal force) and round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -100,15 +103,15 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 3)
-            test.assertEqual(inspection.SCHEMA_VERSION, 3)
+            test.assertEqual(schema["schema_version"], 4)
+            test.assertEqual(inspection.SCHEMA_VERSION, 4)
             for name in ("tet_contact_particle_force", "tet_contact_summary"):
                 test.assertEqual(schema["absent"][name], "tet contact not enabled")
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V3))
+            test.assertEqual(names, set(FIELDS_V4))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -116,7 +119,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V3[name][0]
+                binding = FIELDS_V4[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):
@@ -640,7 +643,7 @@ def test_tet_contact_capture(test, device):
     for name in ("tet_contact_particle_force", "tet_contact_summary"):
         test.assertNotIn(name, schema["absent"])
         spec = schema["fields"][name]
-        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name])
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name])
         test.assertIn("tet_contact enabled", spec["valid_when"])
         np.testing.assert_array_equal(arrays[name], getattr(history, name).numpy())
     test.assertIn("tet-tet", schema["fields"]["tet_contact_summary"]["meaning"])
