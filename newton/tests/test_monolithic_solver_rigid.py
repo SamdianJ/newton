@@ -116,6 +116,77 @@ def check_step(test, run, state, control, step, contact):
 
 
 def test_mixed_matrix(test, device):
+    """Short covering form of ``test_mixed_matrix_long``, with contact: the reference row (diagnostic,
+    articulation created first, actor order unpermuted) and one row with every factor flipped (production with
+    CUDA graphs on CUDA, rigids created first, permuted actor order) run ten steps each; the flipped row also
+    continues once from its step-5 checkpoint to step 10.
+
+    Kept: every step converges against the independent rigid oracle with its force checks, five steps have
+    active contact, the restored state equals the saved one and its continuation the uninterrupted frames, and
+    the flipped row matches the reference frames. Only the long test covers the contact-free scene, rows that
+    flip only some factors (a defect visible in such a combination alone) and the second continuation.
+    """
+    test.integration_cases = []
+    test.integration_frames = {}
+    reference = None
+    for mode, graph, before, permuted, restores in (
+        ("diagnostic", False, False, False, 0),
+        ("production", device.is_cuda, True, True, 1),
+    ):
+        with test.subTest(mode=mode, graph=graph, before=before, permuted=permuted):
+            model = rigid_scene(device, before=before, contact=True)
+            options = {"mode": mode, "graph": graph, "permuted": permuted}
+            run = rigid_solver(model, **options)
+            state = run.create_state(dt=0.001)
+            control = model.control()
+            frames = []
+            active_steps = 0
+            with tempfile.TemporaryDirectory() as folder:
+                checkpoint = Path(folder) / "midpoint.npz"
+                midpoint = None
+                for step in range(10):
+                    active_steps += check_step(test, run, state, control, step, True)
+                    frames.append(physical_frame(run, state))
+                    if step == 4 and restores:
+                        midpoint = snapshot(state)
+                        run.save_checkpoint(state, checkpoint)
+                for _ in range(restores):
+                    resumed = rigid_solver(model, **options)
+                    restored = resumed.create_state(dt=0.001)
+                    resumed.load_checkpoint(restored, checkpoint)
+                    assert_snapshot(test, restored, midpoint)
+                    for step in range(5, 10):
+                        check_step(test, resumed, restored, control, step, True)
+                        assert_physical(test, physical_frame(resumed, restored), frames[step])
+            test.assertEqual(active_steps, 5)
+            if reference is None:
+                reference = frames
+                test.integration_frames["True"] = frames
+            else:
+                for current, expected in zip(frames, reference, strict=True):
+                    assert_physical(test, current, expected)
+            test.integration_cases.append(
+                {
+                    "device": str(device),
+                    "contact": True,
+                    "mode": mode,
+                    "graph": graph,
+                    "before": before,
+                    "permuted": permuted,
+                    "steps": 10,
+                    "restored_steps": 5 * restores,
+                    "active_steps": active_steps,
+                    "converged": True,
+                    "layout": run._layout.identity,
+                    "physical_digest": run._kinematics.digest.hex(),
+                    "rigid_coord_indices": run._rigid.coord_indices.tolist(),
+                    "rigid_dof_indices": run._rigid.dof_indices.tolist(),
+                    "arm_body_indices": list(run._articulation_actor.body_indices),
+                }
+            )
+
+
+def test_mixed_matrix_long(test, device):
     """Converge ten steps across layouts, creation orders and execution modes with midpoint continuation."""
     modes = [("diagnostic", False), ("production", False)]
     if device.is_cuda:
@@ -185,7 +256,7 @@ class TestRigidSolver(unittest.TestCase):
 
 
 for _device in get_test_devices():
-    for _test in (test_mixed_matrix,):
+    for _test in (test_mixed_matrix, test_mixed_matrix_long):
         add_function_test(TestRigidSolver, _test.__name__, _test, devices=[_device])
 
 if __name__ == "__main__":

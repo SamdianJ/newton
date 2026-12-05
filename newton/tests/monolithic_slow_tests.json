@@ -1,5 +1,493 @@
 {
  "schema": 1,
- "description": "Tests that run only in the suite and the daily run: measured seconds on a warm cache, the reason, and the fast-tier tests that guard the same function (scripts/monolithic_reference/test_tiers.py). Entries need the user's approval.",
- "tests": []
+ "description": "Tests that run only in the suite and the daily run: measured seconds on a warm cache (cloud suite 47489846730 at 46857b05; for a long version, the time of the test before it was shortened), the reason, and the fast-tier tests that guard the same function (scripts/monolithic_reference/test_tiers.py). Approved by the user 2026-12-05/06 (dev/monolithic/TT/TT-2.md).",
+ "tests": [
+  {
+   "id": "TestActorCoupling.test_active_recording_long_cpu",
+   "seconds": {
+    "cpu": 31.203
+   },
+   "reason": "long version: 10 steps, checkpoint at 5",
+   "guarded_by": [
+    "TestActorCoupling.test_active_recording_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestActorCoupling.test_active_recording_long_cuda_0",
+   "seconds": {
+    "cuda": 9.586
+   },
+   "reason": "long version: 10 steps, checkpoint at 5",
+   "guarded_by": [
+    "TestActorCoupling.test_active_recording_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestActorCoupling.test_prefix_matrix_long_cpu",
+   "seconds": {
+    "cpu": 101.975
+   },
+   "reason": "long version: full route x creation-order matrix, 20 steps, midpoint 10",
+   "guarded_by": [
+    "TestActorCoupling.test_prefix_matrix_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestActorCoupling.test_prefix_matrix_long_cuda_0",
+   "seconds": {
+    "cuda": 110.63
+   },
+   "reason": "long version: full route x creation-order matrix, 20 steps, midpoint 10",
+   "guarded_by": [
+    "TestActorCoupling.test_prefix_matrix_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestActorWorkload.test_actor_snapshots_long_cpu",
+   "seconds": {
+    "cpu": 185.41
+   },
+   "reason": "long version: 3 scenes x graph, damaged replays on every snapshot",
+   "guarded_by": [
+    "TestActorWorkload.test_actor_snapshots_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestActorWorkload.test_actor_snapshots_long_cuda_0",
+   "seconds": {
+    "cuda": 281.09
+   },
+   "reason": "long version: 3 scenes x graph, damaged replays on every snapshot",
+   "guarded_by": [
+    "TestActorWorkload.test_actor_snapshots_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestBitwiseTrace.test_floating_windows_are_active_on_cuda",
+   "seconds": {
+    "cuda": 305.781
+   },
+   "reason": "whole: replays each frozen floating window from t=0 to its start (7,400 steps)",
+   "guarded_by": [
+    "TestBitwiseTrace.test_activity_probe_and_inactive_window",
+    "TestBitwiseTrace.test_activity_counts_only_published_steps",
+    "TestBitwiseTrace.test_activity_rules",
+    "TestBitwiseTrace.test_fixed_window_protocol_must_be_traced",
+    "TestBitwiseTrace.test_floating_hand_factory_steps_on_cpu"
+   ],
+   "disposition": "whole"
+  },
+  {
+   "id": "TestContactCapsule.test_resting_pairs_cpu",
+   "seconds": {
+    "cpu": 669.001
+   },
+   "reason": "whole: static force balance after 300 steps of decaying contact oscillation (4 supports x 2 precisions)",
+   "guarded_by": [
+    "TestContactCapsule.test_dense_capsule_contact_cpu",
+    "TestContactCapsule.test_curved_target_tangent_cpu"
+   ],
+   "disposition": "whole"
+  },
+  {
+   "id": "TestContactCapsule.test_resting_pairs_cuda_0",
+   "seconds": {
+    "cuda": 466.253
+   },
+   "reason": "whole: static force balance after 300 steps of decaying contact oscillation (4 supports x 2 precisions)",
+   "guarded_by": [
+    "TestContactCapsule.test_dense_capsule_contact_cuda_0",
+    "TestContactCapsule.test_curved_target_tangent_cuda_0"
+   ],
+   "disposition": "whole"
+  },
+  {
+   "id": "TestContactPoolWorkload.test_pooled_workload_long_cpu",
+   "seconds": {
+    "cpu": 45.148
+   },
+   "reason": "long version: both workload scenes, eager and graph",
+   "guarded_by": [
+    "TestContactPoolWorkload.test_pooled_workload_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestContactPoolWorkload.test_pooled_workload_long_cuda_0",
+   "seconds": {
+    "cuda": 64.851
+   },
+   "reason": "long version: both workload scenes, eager and graph",
+   "guarded_by": [
+    "TestContactPoolWorkload.test_pooled_workload_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestContactSelfCollision.test_edge_contact_linear_solves_long_cpu",
+   "seconds": {
+    "cpu": 40.832
+   },
+   "reason": "long version: 150 steps per precision",
+   "guarded_by": [
+    "TestContactSelfCollision.test_edge_contact_linear_solves_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestContactSelfCollision.test_edge_contact_linear_solves_long_cuda_0",
+   "seconds": {
+    "cuda": 39.338
+   },
+   "reason": "long version: 150 steps per precision",
+   "guarded_by": [
+    "TestContactSelfCollision.test_edge_contact_linear_solves_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestContactSpatialWorkload.test_spatial_workload_long_cpu",
+   "seconds": {
+    "cpu": 45.075
+   },
+   "reason": "long version: the permuted actor-coupling scene, all snapshot ordinals",
+   "guarded_by": [
+    "TestContactSpatialWorkload.test_spatial_workload_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestContactSpatialWorkload.test_spatial_workload_long_cuda_0",
+   "seconds": {
+    "cuda": 26.918
+   },
+   "reason": "long version: the permuted actor-coupling scene, all snapshot ordinals",
+   "guarded_by": [
+    "TestContactSpatialWorkload.test_spatial_workload_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestJointFloatingDrive.test_converges_from_far_rotations_long_cpu",
+   "seconds": {
+    "cpu": 501.947
+   },
+   "reason": "long version: 2 precisions x 2 angles x 1000 steps with the original gains",
+   "guarded_by": [
+    "TestJointFloatingDrive.test_converges_from_far_rotations_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestJointFloatingDrive.test_converges_from_far_rotations_long_cuda_0",
+   "seconds": {
+    "cuda": 535.323
+   },
+   "reason": "long version: 2 precisions x 2 angles x 1000 steps with the original gains",
+   "guarded_by": [
+    "TestJointFloatingDrive.test_converges_from_far_rotations_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestJointFloatingDrive.test_target_conventions_long_cpu",
+   "seconds": {
+    "cpu": 1201.27
+   },
+   "reason": "long version: 11,400 steps (2 precisions x rates, pose, force from rest)",
+   "guarded_by": [
+    "TestJointFloatingDrive.test_target_conventions_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestJointFloatingDrive.test_target_conventions_long_cuda_0",
+   "seconds": {
+    "cuda": 1210.79
+   },
+   "reason": "long version: 11,400 steps (2 precisions x rates, pose, force from rest)",
+   "guarded_by": [
+    "TestJointFloatingDrive.test_target_conventions_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMaterialContactRollout.test_loading_long_cpu",
+   "seconds": {
+    "cpu": 225.411
+   },
+   "reason": "long version: 60-step load and 30 restored steps, both routes per device",
+   "guarded_by": [
+    "TestMaterialContactRollout.test_loading_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMaterialContactRollout.test_loading_long_cuda_0",
+   "seconds": {
+    "cuda": 122.578
+   },
+   "reason": "long version: 60-step load and 30 restored steps, both routes per device",
+   "guarded_by": [
+    "TestMaterialContactRollout.test_loading_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicCableBenchmark.test_progress_resume_and_identity_rejection_long",
+   "seconds": {
+    "cpu": 150.321
+   },
+   "reason": "long version: 202 steps in fresh processes, default progress cadence, rejections in fresh processes",
+   "guarded_by": [
+    "TestMonolithicCableBenchmark.test_progress_resume_and_identity_rejection"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicCableSolver.test_fp32_published_frames_stay_unit_long",
+   "seconds": {
+    "cpu": 48.344
+   },
+   "reason": "long version: 120 FP32 steps of natural director drift",
+   "guarded_by": [
+    "TestMonolithicCableSolver.test_fp32_published_frames_stay_unit"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicCableSolverCUDA.test_fp32_published_frames_stay_unit_long",
+   "seconds": {
+    "cuda": 49.681
+   },
+   "reason": "long version: 120 FP32 steps of natural director drift",
+   "guarded_by": [
+    "TestMonolithicCableSolverCUDA.test_fp32_published_frames_stay_unit"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicCableSolverProduction.test_fp32_published_frames_stay_unit_long",
+   "seconds": {
+    "cpu": 47.339
+   },
+   "reason": "long version: 120 FP32 steps of natural director drift",
+   "guarded_by": [
+    "TestMonolithicCableSolverProduction.test_fp32_published_frames_stay_unit"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_long_cpu",
+   "seconds": {
+    "cpu": 31.665
+   },
+   "reason": "long version: 3 heights, 241/121-point sweeps",
+   "guarded_by": [
+    "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_long_cuda_0",
+   "seconds": {
+    "cuda": 27.827
+   },
+   "reason": "long version: 3 heights, 241/121-point sweeps",
+   "guarded_by": [
+    "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestMonolithicRigidStack.test_rigid_stack_e2e_cpu",
+   "seconds": {
+    "cpu": 95.533
+   },
+   "reason": "whole: layer loads within 5% over the hold window need the stack to settle (120 steps per route)",
+   "guarded_by": [
+    "TestStaticArticulationContact.test_static_contact_step_cpu",
+    "TestMonolithicRigidStack.test_rigid_stack_query_capture_cpu",
+    "TestSolverContactSpatial.test_spatial_default_cpu"
+   ],
+   "disposition": "whole"
+  },
+  {
+   "id": "TestMonolithicRigidStack.test_rigid_stack_e2e_cuda_0",
+   "seconds": {
+    "cuda": 88.863
+   },
+   "reason": "whole: layer loads within 5% over the hold window need the stack to settle (120 steps per route)",
+   "guarded_by": [
+    "TestStaticArticulationContact.test_static_contact_step_cuda_0",
+    "TestMonolithicRigidStack.test_rigid_stack_query_capture_cuda_0",
+    "TestSolverContactSpatial.test_spatial_default_cuda_0"
+   ],
+   "disposition": "whole"
+  },
+  {
+   "id": "TestProblem.test_composed_continuation_long_cpu",
+   "seconds": {
+    "cpu": 210.521
+   },
+   "reason": "long version: 64 steps per kind, checkpoint at 31, 32 restored steps",
+   "guarded_by": [
+    "TestProblem.test_composed_continuation_trees_cpu",
+    "TestProblem.test_composed_continuation_materials_cpu",
+    "TestProblem.test_composed_continuation_rigid_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestProblem.test_composed_continuation_long_cuda_0",
+   "seconds": {
+    "cuda": 247.915
+   },
+   "reason": "long version: 64 steps per kind, checkpoint at 31, 32 restored steps",
+   "guarded_by": [
+    "TestProblem.test_composed_continuation_trees_cuda_0",
+    "TestProblem.test_composed_continuation_materials_cuda_0",
+    "TestProblem.test_composed_continuation_rigid_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestRigidSolver.test_mixed_matrix_long_cpu",
+   "seconds": {
+    "cpu": 147.507
+   },
+   "reason": "long version: full contact x route x before x permuted matrix, 20 steps each",
+   "guarded_by": [
+    "TestRigidSolver.test_mixed_matrix_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestRigidSolver.test_mixed_matrix_long_cuda_0",
+   "seconds": {
+    "cuda": 180.423
+   },
+   "reason": "long version: full contact x route x before x permuted matrix, 20 steps each",
+   "guarded_by": [
+    "TestRigidSolver.test_mixed_matrix_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverActorContacts.test_chain_matrix_long_cpu",
+   "seconds": {
+    "cpu": 108.171
+   },
+   "reason": "long version: full route x before x permuted matrix, 20 steps with two resumes",
+   "guarded_by": [
+    "TestSolverActorContacts.test_chain_matrix_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverActorContacts.test_chain_matrix_long_cuda_0",
+   "seconds": {
+    "cuda": 132.123
+   },
+   "reason": "long version: full route x before x permuted matrix, 20 steps with two resumes",
+   "guarded_by": [
+    "TestSolverActorContacts.test_chain_matrix_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverActorContacts.test_pair_matrix_long_cpu",
+   "seconds": {
+    "cpu": 33.49
+   },
+   "reason": "long version: full kind x route x permuted matrix, 3 steps",
+   "guarded_by": [
+    "TestSolverActorContacts.test_pair_matrix_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverActorContacts.test_pair_matrix_long_cuda_0",
+   "seconds": {
+    "cuda": 38.295
+   },
+   "reason": "long version: full kind x route x permuted matrix, 3 steps",
+   "guarded_by": [
+    "TestSolverActorContacts.test_pair_matrix_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_floating_chain_contact_long_cpu",
+   "seconds": {
+    "cpu": 32.08
+   },
+   "reason": "long version: FP32 and both modes from rest, 60 steps",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_floating_chain_contact_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_floating_chain_contact_long_cuda_0",
+   "seconds": {
+    "cuda": 21.507
+   },
+   "reason": "long version: FP32 and both modes from rest, 60 steps",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_floating_chain_contact_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_particle_contact_with_floating_trees_long_cpu",
+   "seconds": {
+    "cpu": 31.295
+   },
+   "reason": "long version: 120 steps per scene",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_particle_contact_with_floating_trees_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_particle_contact_with_floating_trees_long_cuda_0",
+   "seconds": {
+    "cuda": 34.093
+   },
+   "reason": "long version: 120 steps per scene",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_particle_contact_with_floating_trees_cuda_0"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_long_cpu",
+   "seconds": {
+    "cpu": 32.208
+   },
+   "reason": "long version: 100 steps per precision (catches smaller FP32 loosenings)",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_cpu"
+   ],
+   "disposition": "shortened"
+  },
+  {
+   "id": "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_long_cuda_0",
+   "seconds": {
+    "cuda": 29.626
+   },
+   "reason": "long version: 100 steps per precision (catches smaller FP32 loosenings)",
+   "guarded_by": [
+    "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_cuda_0"
+   ],
+   "disposition": "shortened"
+  }
+ ]
 }

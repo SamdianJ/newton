@@ -14,7 +14,7 @@ import unittest
 
 import warp as wp
 
-from scripts.monolithic_reference.run_precision_checks import iter_cases
+from scripts.monolithic_reference.run_precision_checks import FAMILIES, iter_cases
 
 # Short CPU cases; the n=128 cantilevers and stiff-bulk tet run only in the full set.
 REQUIRED = (
@@ -74,21 +74,75 @@ REQUIRED = (
 )
 
 
-class TestPrecisionChecks(unittest.TestCase):
+# The required cases run in one class per group, so a parallel CPU job runs the groups side by side; together the
+# groups check every required case exactly once per device. One frozen case takes about 26 s on CPU by itself, so
+# it is a group of its own (user decision 2026-12-06): {group: (check-set families, case filter)}.
+LONG_CASE = "cable_cantilever/0deg/n16/full"
+GROUPS = {
+    "cable_n16_full": (("cable_cantilever",), lambda name: name == LONG_CASE),
+    "cable_patch_and_moving_tet": (
+        ("cable_cantilever", "cable_twist", "shell_patch", "moving_tet"),
+        lambda name: name != LONG_CASE,
+    ),
+    "tet_and_shell": (("tet_noise", "tet_resolution", "shell_noise", "shell_resolution"), lambda name: True),
+}
+
+
+def required_cases(group):
+    """The required cases of one group, in the order of ``REQUIRED``."""
+    families, keep = GROUPS[group]
+    return [name for name in REQUIRED if name.split("/", 1)[0] in families and keep(name)]
+
+
+class TestPrecisionCheckGroups(unittest.TestCase):
+    def test_groups_partition_required(self):
+        """Check every required case in exactly one group, of known families."""
+        self.assertEqual(len(REQUIRED), len(set(REQUIRED)))
+        self.assertIn(LONG_CASE, REQUIRED)
+        self.assertLessEqual({family for families, _ in GROUPS.values() for family in families}, set(FAMILIES))
+        self.assertEqual(sorted(name for group in GROUPS for name in required_cases(group)), sorted(REQUIRED))
+
+
+class _RequiredCases:
     device = "cpu"
+    group = None
 
     def test_required_cases_pass_both_sides(self):
-        """Pass coverage and resolution on every required case of the check set."""
-        cases = {name: run for name, _, run in iter_cases(device=self.device)}
-        self.assertLessEqual(set(REQUIRED), set(cases))
-        for name in REQUIRED:
+        """Pass coverage and resolution on every required case of this group."""
+        required = required_cases(self.group)
+        self.assertTrue(required)
+        cases = {name: run for name, _, run in iter_cases(families=GROUPS[self.group][0], device=self.device)}
+        self.assertLessEqual(set(required), set(cases))
+        for name in required:
             with self.subTest(case=name):
                 judgement = cases[name]()["judgement"]
                 self.assertTrue(judgement["PASS"], judgement)
 
 
+class TestPrecisionChecksCableN16Full(_RequiredCases, unittest.TestCase):
+    group = "cable_n16_full"
+
+
+class TestPrecisionChecksCablePatchAndMovingTet(_RequiredCases, unittest.TestCase):
+    group = "cable_patch_and_moving_tet"
+
+
+class TestPrecisionChecksTetAndShell(_RequiredCases, unittest.TestCase):
+    group = "tet_and_shell"
+
+
 @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
-class TestPrecisionChecksCUDA(TestPrecisionChecks):
+class TestPrecisionChecksCableN16FullCUDA(TestPrecisionChecksCableN16Full):
+    device = "cuda:0"
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+class TestPrecisionChecksCablePatchAndMovingTetCUDA(TestPrecisionChecksCablePatchAndMovingTet):
+    device = "cuda:0"
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+class TestPrecisionChecksTetAndShellCUDA(TestPrecisionChecksTetAndShell):
     device = "cuda:0"
 
 

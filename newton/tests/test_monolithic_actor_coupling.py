@@ -42,27 +42,38 @@ def frozen_case(device, *, before=False, mode="diagnostic", graph=False):
     return run, run.create_state(dt=0.001)
 
 
-def test_prefix_matrix(test, device):
-    """Advance the real frozen model, restore its midpoint and compare physical order."""
-    routes = [("diagnostic", False), ("production", False)]
-    if device.is_cuda:
-        routes.append(("production", True))
+def test_prefix_matrix(test, device, *, cases=None, end_step=20, checkpoint_step=10):
+    """Advance the real frozen model, restore its midpoint and compare physical order.
+
+    The defaults are the full matrix, registered as ``test_prefix_matrix_long``: every route (diagnostic and
+    production eager, on CUDA also production graph) in both creation orders, 20 steps restored from step 10.
+    ``cases`` lists ``((mode, graph), before)``; the first case is the reference of the creation-order comparisons.
+    """
+    if cases is None:
+        routes = [("diagnostic", False), ("production", False)]
+        if device.is_cuda:
+            routes.append(("production", True))
+        cases = itertools.product(routes, (False, True))
     test.integration_cases = []
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         reference = None
-        for (mode, graph), before in itertools.product(routes, (False, True)):
+        for (mode, graph), before in cases:
             run, state = frozen_case(device, before=before, mode=mode, graph=graph)
             folder = root / f"{mode}-{graph}-{before}"
-            summary = coupling.record_run(run, state, folder, before=before, end_step=20, checkpoint_step=10)
+            summary = coupling.record_run(
+                run, state, folder, before=before, end_step=end_step, checkpoint_step=checkpoint_step
+            )
             test.assertEqual(summary["status"], "PASS_PREFIX", summary)
             audit = check_actor(folder, require_complete=False)
             with test.assertRaisesRegex(ValueError, "short prefix|production/graph"):
                 check_actor(folder)
             restored, target = frozen_case(device, before=before, mode=mode, graph=graph)
-            coupling.restore_midpoint(restored, target, folder / "midpoint.npz", 10)
+            coupling.restore_midpoint(restored, target, folder / "midpoint.npz", checkpoint_step)
             resumed = root / (folder.name + "-restored")
-            summary = coupling.record_run(restored, target, resumed, before=before, start_step=10, end_step=20)
+            summary = coupling.record_run(
+                restored, target, resumed, before=before, start_step=checkpoint_step, end_step=end_step
+            )
             test.assertEqual(summary["status"], "PASS_PREFIX", summary)
             comparison = compare_actor(folder, resumed, require_complete=False)
             test.assertEqual(comparison["status"], "PASS_FROZEN_ENVELOPE", comparison)
@@ -77,16 +88,36 @@ def test_prefix_matrix(test, device):
                     "mode": mode,
                     "graph": graph,
                     "before": before,
-                    "main_steps": 20,
-                    "restored_steps": 10,
+                    "main_steps": end_step,
+                    "restored_steps": end_step - checkpoint_step,
                     "audit": audit,
                     "comparison": comparison,
                 }
             )
 
 
-def test_active_recording(test, device):
-    """Audit nonzero three-interface contact with native history and a real layout permutation."""
+def test_prefix_matrix_short(test, device):
+    """Shortened ``test_prefix_matrix_long``: a covering pair of rows, 6 steps restored from step 3.
+
+    The reference row (CPU diagnostic eager, CUDA production eager; reference creation order) is paired with a row
+    that flips every dimension (CPU production eager, CUDA production graph; creation order before). Keeps every
+    assertion of the long test: PASS_PREFIX recordings, the actor audit and its short-prefix rejection, the
+    continuation of the restored midpoint within the frozen envelope, and the creation-order comparison with the
+    reference. Only the long version covers the remaining route and order combinations and the 20-step horizon.
+    """
+    if device.is_cuda:
+        cases = [(("production", False), False), (("production", True), True)]
+    else:
+        cases = [(("diagnostic", False), False), (("production", False), True)]
+    test_prefix_matrix(test, device, cases=cases, end_step=6, checkpoint_step=3)
+
+
+def test_active_recording(test, device, *, end_step=10, checkpoint_step=5):
+    """Audit nonzero three-interface contact with native history and a real layout permutation.
+
+    The defaults are the full horizon, registered as ``test_active_recording_long`` (and reused at that length by
+    ``test_monolithic_tooling_actor_dataflow``): 10 steps restored from step 5.
+    """
     test.integration_cases = []
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -105,16 +136,20 @@ def test_active_recording(test, device):
             run = contact_solver(model, **options)
             state = contact_state(run, "chain")
             folder = root / str(permuted)
-            summary = coupling.record_run(run, state, folder, end_step=10, checkpoint_step=5, component=True)
+            summary = coupling.record_run(
+                run, state, folder, end_step=end_step, checkpoint_step=checkpoint_step, component=True
+            )
             test.assertEqual(summary["status"], "PASS_PREFIX", summary)
             audit = check_actor(folder, expected_run=run, require_complete=False)
             with test.assertRaisesRegex(ValueError, "explicit Model"):
                 check_actor(folder, require_complete=False)
             restored = contact_solver(model, **options)
             target = contact_state(restored, "chain")
-            coupling.restore_midpoint(restored, target, folder / "midpoint.npz", 5)
+            coupling.restore_midpoint(restored, target, folder / "midpoint.npz", checkpoint_step)
             resumed = root / (str(permuted) + "-restored")
-            summary = coupling.record_run(restored, target, resumed, start_step=5, end_step=10, component=True)
+            summary = coupling.record_run(
+                restored, target, resumed, start_step=checkpoint_step, end_step=end_step, component=True
+            )
             test.assertEqual(summary["status"], "PASS_PREFIX", summary)
             comparison = compare_actor(folder, resumed, reference_run=run, actual_run=restored, require_complete=False)
             test.assertEqual(comparison["status"], "PASS_FROZEN_ENVELOPE")
@@ -139,12 +174,23 @@ def test_active_recording(test, device):
                 {
                     "device": str(device),
                     "permuted": permuted,
-                    "main_steps": 10,
-                    "restored_steps": 5,
+                    "main_steps": end_step,
+                    "restored_steps": end_step - checkpoint_step,
                     "audit": audit,
                     "comparison": comparison,
                 }
             )
+
+
+def test_active_recording_short(test, device):
+    """Shortened ``test_active_recording_long``: 4 steps restored from step 2.
+
+    Keeps every assertion of the long test on both layouts (reference and permuted): PASS_PREFIX recordings, the
+    audit against the explicit Model, the continuation of the restored midpoint within the frozen envelope, the
+    creation-order comparison of the permuted layout and a nonzero interface wrench on every recorded pair. Only the
+    long version follows the contact chain over 10 steps and restores from step 5.
+    """
+    test_active_recording(test, device, end_step=4, checkpoint_step=2)
 
 
 class TestActorCoupling(unittest.TestCase):
@@ -442,8 +488,10 @@ class TestActorCoupling(unittest.TestCase):
 
 
 for device in get_test_devices():
-    add_function_test(TestActorCoupling, "test_prefix_matrix", test_prefix_matrix, devices=[device])
-    add_function_test(TestActorCoupling, "test_active_recording", test_active_recording, devices=[device])
+    add_function_test(TestActorCoupling, "test_prefix_matrix", test_prefix_matrix_short, devices=[device])
+    add_function_test(TestActorCoupling, "test_prefix_matrix_long", test_prefix_matrix, devices=[device])
+    add_function_test(TestActorCoupling, "test_active_recording", test_active_recording_short, devices=[device])
+    add_function_test(TestActorCoupling, "test_active_recording_long", test_active_recording, devices=[device])
 
 
 if __name__ == "__main__":
