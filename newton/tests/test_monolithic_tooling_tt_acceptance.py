@@ -829,7 +829,7 @@ class TestE3(unittest.TestCase):
             "CPU diagnostic configuration single-cube-r2/cpu/fp32: None", reference=reference, judged=judged
         )
 
-    def test_allowed_module_diff_is_refused(self):
+    def test_unpinned_module_diff_is_refused(self):
         """A scene-builder difference that no allowance pins fails."""
         judged = _report(HEAD)
         judged["identity"]["scene_modules"]["quick_scenes"]["sha256"] = "w" * 64
@@ -1321,6 +1321,42 @@ class TestCommandLine(unittest.TestCase):
             any("is not the" in d and "committed" in d for d in verdict["diagnostic"]), verdict["diagnostic"]
         )
         self.assertTrue(any("judging checkout" in d for d in verdict["diagnostic"]), verdict["diagnostic"])
+
+
+class TestNewtonImportContainment(unittest.TestCase):
+    def test_symlinked_newton_tree_is_refused(self):
+        """An import path lies in the worktree's own newton/ only when no link on this host redirects it: neither
+        the worktree path, nor newton/, nor a directory or file below it on the way to the imported file."""
+        with tempfile.TemporaryDirectory() as scratch:
+            tmp = Path(scratch)
+            other = tmp / "other"
+            (other / "newton" / "_src").mkdir(parents=True)
+            worktree = tmp / "worktree"
+            (worktree / "newton" / "_src" / "solvers").mkdir(parents=True)
+            (worktree / "newton" / "__init__.py").write_text("")
+            imported = worktree / "newton" / "_src" / "solvers" / "x.py"
+            imported.write_text("")
+            self.assertTrue(tt._inside(str(worktree / "newton" / "__init__.py"), str(worktree)))
+            self.assertTrue(tt._inside(str(imported), str(worktree)))
+            self.assertFalse(tt._inside(str(other / "newton" / "__init__.py"), str(worktree)))
+            self.assertFalse(
+                tt._inside(str(worktree / "newton" / ".." / ".." / "other" / "newton" / "x.py"), str(worktree))
+            )
+            link = tmp / "link-to-worktree"
+            link.symlink_to(worktree, target_is_directory=True)
+            self.assertFalse(tt._inside(str(link / "newton" / "__init__.py"), str(link)), "worktree path is a link")
+            linked_src = worktree / "newton" / "_src"
+            moved = tmp / "real_src"
+            linked_src.rename(moved)
+            linked_src.symlink_to(moved, target_is_directory=True)
+            self.assertFalse(tt._inside(str(imported), str(worktree)), "newton/_src is a link")
+            self.assertTrue(tt._inside(str(worktree / "newton" / "__init__.py"), str(worktree)))
+            linked_src.unlink()
+            moved.rename(linked_src)
+            package = worktree / "newton"
+            package.rename(tmp / "real_newton")
+            package.symlink_to(tmp / "real_newton", target_is_directory=True)
+            self.assertFalse(tt._inside(str(package / "__init__.py"), str(worktree)), "newton/ is a link")
 
 
 class TestJudgingDiagnostics(unittest.TestCase):

@@ -3,6 +3,8 @@
 
 """warm_modules loads every Monolithic kernel module once and names any module that fails to load."""
 
+import inspect
+import types
 import unittest
 from unittest import mock
 
@@ -25,6 +27,20 @@ class TestWarmModules(unittest.TestCase):
         for name, digest in hashes.items():
             with self.subTest(name):
                 self.assertEqual(wp.get_module(name).hash_module(), digest)
+
+    def test_cuda_loads_at_the_launch_block_size(self):
+        """On CUDA every module is loaded at wp.launch's default block size, as solver launches build it."""
+        sizes = set()
+
+        def record(module=None, device=None, block_dim=None, **kwargs):
+            sizes.add(block_dim)
+
+        with (
+            mock.patch.object(wp, "get_device", return_value=types.SimpleNamespace(is_cpu=False)),
+            mock.patch.object(wp, "load_module", record),
+        ):
+            warm_modules.warm("cuda:0")
+        self.assertEqual(sizes, {inspect.signature(wp.launch).parameters["block_dim"].default})
 
     def test_every_kernel_module_once_and_failures_named(self):
         calls = []

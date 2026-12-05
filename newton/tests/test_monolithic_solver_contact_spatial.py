@@ -398,7 +398,7 @@ def test_spatial_graph_storage(test, device):
     margins = c.margins
     c.margins = wp.clone(margins)
     try:
-        with test.assertRaisesRegex(ValueError, "storage changed"):
+        with test.assertRaisesRegex(ValueError, "Spatial contact storage changed"):
             c.refresh(
                 k.gather_q(run._accepted),
                 run._accepted.particle_q,

@@ -12,12 +12,15 @@ modules also skip the adjoint code (``enable_backward`` off).
 
 The probe runs in a fresh interpreter. An import hook records each Warp module's hash and live kernel count right
 after its Python module's body ran (whichever module imported it first); the probe then imports every solver module
-and the Monolithic reference scripts and example that hold kernels, and records them again after all imports, and again after building and stepping small representative scenes in
-both precisions (tet cantilever, actor coupling with rigid boxes and a tet, single-tet contact, several tet bodies,
-cable, cloth, same-tree self-collision; on CUDA with CUDA graphs, plus a mesh target through a texture SDF). All three
-must be equal, so a module that a later import, a launch or a factory changes fails, whatever changed it. The probe
-also requires every generic kernel whose parameters carry a float precision to have overloads in both FP32 and
-FP64 at import (``SINGLE_PRECISION`` lists the kernels that run in one precision only) and every module to have ``enable_backward`` off.
+and every Monolithic reference script and example that holds kernels (``EXTRA``), and records them again after all
+imports, and again after building and stepping small representative scenes in both precisions (tet cantilever, actor
+coupling with rigid boxes and a tet, single-tet contact, several tet bodies, cable, cloth, same-tree self-collision; on
+CUDA with CUDA graphs, plus a mesh target through a texture SDF). All three must be equal, so a module that a later
+import, a launch or a factory changes fails, whatever changed it. The probe also requires every generic kernel whose
+generic parameters carry a float precision to have, at import, an overload whose generic parameters are all FP32 and
+one whose generic parameters carry FP64 (``missing_precisions``; fixed float parameters do not count, so a kernel
+declared for FP64 only is caught even when it also takes an FP32 scalar; ``SINGLE_PRECISION`` lists the kernels that
+run in one precision only), and every module to have ``enable_backward`` off.
 
 Paths these scenes do not reach (smooth and sparse SDF fields, FP32 mesh contact, the robot snapshot windows) are
 covered by the TT compile census, which requires one hash per module per device over the CPU component set and the
@@ -29,14 +32,46 @@ import os
 import subprocess
 import sys
 import unittest
+from typing import Any
 
 import warp as wp
+import warp._src.codegen as codegen
+import warp._src.types as wtypes
 
 # Generic kernels that run in one precision only, by design.
 SINGLE_PRECISION = {
     # The external Style3D and Kamino PCG backends are FP32 only.
     "scripts.monolithic_reference.pcg_backends:_scale_vector",
 }
+
+
+def floats(t, seen=()):
+    """Float precisions a type carries: scalars (``float`` is FP32 in a kernel), array dtypes, vector and matrix
+    scalars, struct fields."""
+    if t is wp.float32 or t is float:
+        return {"f4"}
+    if t is wp.float64:
+        return {"f8"}
+    if wtypes.is_array(t):
+        return floats(t.dtype, seen)
+    if getattr(t, "_wp_scalar_type_", None) is not None:
+        return floats(t._wp_scalar_type_, seen)
+    if isinstance(t, codegen.Struct) and id(t) not in seen:
+        return set().union(set(), *(floats(v.type, (*seen, id(t))) for v in t.vars.values()))
+    return set()
+
+
+def missing_precisions(kernel):
+    """Precisions a generic kernel lacks at import: an overload whose generic parameters are all FP32, and one whose
+    generic parameters carry FP64 (an FP32 model with an FP64 solver state counts). Fixed parameters are ignored, so
+    an FP32 scalar beside FP64 arrays does not make an FP64-only declaration look like both. Empty when the generic
+    parameters carry no float."""
+    generic = [name for name, t in kernel.adj.arg_types.items() if wtypes.type_is_generic(t)]
+    sets = [set().union(set(), *(floats(o.adj.arg_types[name]) for name in generic)) for o in kernel.overloads.values()]
+    if not any(sets):
+        return []
+    return [p for p, present in (("f4", {"f4"} in sets), ("f8", any("f8" in s for s in sets))) if not present]
+
 
 PROBE = r"""
 import importlib, importlib.abc, importlib.machinery, json, pkgutil, sys
@@ -49,6 +84,9 @@ GRAPH = DEVICE != "cpu"
 EXTRA = (
     "scripts.monolithic_reference.observe_precision",
     "scripts.monolithic_reference.pcg_backends",
+    "scripts.monolithic_reference.linear_reference",
+    "scripts.monolithic_reference.verify_smooth_sdf",
+    "scripts.monolithic_reference.prepare_sharpa_contact",
     "newton.examples.softbody.monolithic_paper_box",
 )
 
@@ -120,30 +158,10 @@ def kernels():
 imported = snapshot()
 generic = {name: sorted(k.overloads) for name, k in kernels().items() if k.is_generic}
 undeclared = sorted(name for name, sigs in generic.items() if not sigs)
-import warp._src.codegen as codegen  # noqa: E402
-import warp._src.types as wtypes  # noqa: E402
+from newton.tests.test_monolithic_solver_kernel_modules import missing_precisions  # noqa: E402
 
-
-def floats(t, seen=()):
-    # Float precisions a type carries: scalars, array dtypes, vector and matrix scalars, struct fields.
-    if t is wp.float32:
-        return {"f4"}
-    if t is wp.float64:
-        return {"f8"}
-    if wtypes.is_array(t):
-        return floats(t.dtype, seen)
-    if getattr(t, "_wp_scalar_type_", None) is not None:
-        return floats(t._wp_scalar_type_, seen)
-    if isinstance(t, codegen.Struct) and id(t) not in seen:
-        return set().union(set(), *(floats(v.type, (*seen, id(t))) for v in t.vars.values()))
-    return set()
-
-
-precisions = {
-    name: sorted(set().union(set(), *(floats(t) for o in k.overloads.values() for t in o.adj.arg_types.values())))
-    for name, k in kernels().items()
-    if k.is_generic
-}
+missing_precision = {name: missing_precisions(k) for name, k in kernels().items() if k.is_generic}
+missing_precision = {name: missing for name, missing in missing_precision.items() if missing}
 backward = sorted(
     key for module in modules for key, m in warp_modules(module).items() if m.options.get("enable_backward", True)
 )
@@ -157,7 +175,13 @@ from scripts.monolithic_reference.tet_benchmarks import TetBenchmark  # noqa: E4
 def self_collision(device, precision):
     from newton.tests.test_monolithic_contact_self_collision import make_solver, two_branch_tree  # noqa: PLC0415
 
-    solver = make_solver(two_branch_tree(device, gap=2e-3, rate=0.5), precision=precision, contact_factor_capacity=64)
+    solver = make_solver(
+        two_branch_tree(device, gap=2e-3, rate=0.5),
+        precision=precision,
+        contact_factor_capacity=64,
+        pcg_mode="production",
+        use_cuda_graph=GRAPH,
+    )
     state_, control = solver.create_state(dt=1e-3), solver.create_control()
     return lambda: solver.step(state_, state_, control, dt=1e-3)
 
@@ -182,10 +206,8 @@ def mesh_contact(device, precision):
     batch = mesh.native(mesh.contact(model))
     batch.begin_step(*mesh.state(model, xn, q))
     x = xn + np.array([1e-6, 2e-6, 1e-6])
-    textures = (coarse, fine)
 
-    def advance():
-        assert textures
+    def advance(textures=(coarse, fine)):  # the default argument keeps the textures the descriptor reads alive
         batch.evaluate(*mesh.state(model, x, q), dt=0.001)
 
     return advance
@@ -241,7 +263,7 @@ lazy = {
     if k.is_generic and set(k.overloads) - set(generic.get(name, []))
 }
 print("PROBE " + json.dumps({
-    "modules": len(imported), "ran": ran, "errors": errors, "undeclared": undeclared, "precisions": precisions,
+    "modules": len(imported), "ran": ran, "errors": errors, "undeclared": undeclared, "missing_precision": missing_precision,
     "backward": backward, "changed": changed, "lazy": lazy,
 }))
 """
@@ -266,12 +288,46 @@ class TestMonolithicKernelModules(unittest.TestCase):
         self.assertEqual(len(report["ran"]), scenes, report["ran"])
         self.assertGreater(report["modules"], 40)
         self.assertEqual(report["undeclared"], [], "generic kernels without overloads at import")
-        # A kernel with no float parameter is precision-independent; one with a single precision must be listed.
-        single = sorted(k for k, p in report["precisions"].items() if len(p) == 1 and k not in SINGLE_PRECISION)
-        self.assertEqual(single, [], "generic kernels declared for one precision only")
+        # A kernel whose generic parameters carry no float is precision-independent; one precision must be listed.
+        single = {k: p for k, p in report["missing_precision"].items() if k not in SINGLE_PRECISION}
+        self.assertEqual(single, {}, "generic kernels without an FP32 or an FP64 overload at import")
         self.assertEqual(report["backward"], [], "modules that still generate adjoint code")
         self.assertEqual(report["changed"], {}, "module hash or kernel count changed after the module's own import")
         self.assertEqual(report["lazy"], {}, "overloads first created at a launch")
+
+    def test_precision_check_counts_generic_parameters_only(self):
+        """Synthetic control: an FP64-only declaration is caught although a fixed FP32 scalar sits beside it; an
+        all-FP32 overload with one mixing an FP32 model and FP64 state is complete."""
+
+        @wp.kernel(module="unique")
+        def scaled(values: wp.array[Any], scale: wp.float32):
+            i = wp.tid()
+            values[i] = values[i]
+
+        wp.overload(scaled, {"values": wp.array[wp.float64], "scale": wp.float32})
+        every_parameter = set().union(*(floats(t) for o in scaled.overloads.values() for t in o.adj.arg_types.values()))
+        self.assertEqual(every_parameter, {"f4", "f8"})  # what counting every parameter would have accepted
+        self.assertEqual(missing_precisions(scaled), ["f4"])
+        wp.overload(scaled, {"values": wp.array[wp.float32], "scale": wp.float32})
+        self.assertEqual(missing_precisions(scaled), [])
+
+        @wp.kernel(module="unique")
+        def mixed(model: wp.array[Any], state: wp.array[Any]):
+            i = wp.tid()
+            state[i] = state[i]
+
+        wp.overload(mixed, {"model": wp.array[wp.float32], "state": wp.array[wp.float64]})
+        self.assertEqual(missing_precisions(mixed), ["f4"])
+        wp.overload(mixed, {"model": wp.array[wp.float32], "state": wp.array[wp.float32]})
+        self.assertEqual(missing_precisions(mixed), [])
+
+        @wp.kernel(module="unique")
+        def indices(values: wp.array[Any], scale: float):
+            i = wp.tid()
+            values[i] = values[i]
+
+        wp.overload(indices, {"values": wp.array[wp.int32], "scale": float})
+        self.assertEqual(missing_precisions(indices), [])  # generic over an integer: precision-independent
 
     def test_modules_complete_at_import_cpu(self):
         self.check(probe("cpu"), scenes=14)

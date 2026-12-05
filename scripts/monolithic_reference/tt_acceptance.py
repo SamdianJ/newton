@@ -401,13 +401,21 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
 
 def _inside(path, worktree):
     """Whether ``path`` lies in ``<worktree>/newton`` after removing ``..`` lexically (a record may come from another
-    host, so links are not resolved here); a ``<worktree>/newton`` that is a symlink on this host is refused."""
+    host, so links are not resolved here). A link on this host that could redirect the import is refused: the
+    worktree path itself, ``<worktree>/newton``, or any directory or file below it on the way to ``path``."""
     if not path or not worktree:
         return False
-    package = Path(os.path.normpath(Path(worktree) / "newton"))
-    if package.is_symlink():
+    root = Path(os.path.normpath(worktree))
+    package = root / "newton"
+    target = Path(os.path.normpath(path))
+    if not target.is_relative_to(package) or root.is_symlink():
         return False
-    return Path(os.path.normpath(path)).is_relative_to(package)
+    node = package
+    for part in ("", *target.relative_to(package).parts):
+        node = node / part if part else node
+        if node.is_symlink():
+            return False
+    return True
 
 
 def stage_job_problems(jobs, run_dir, read, worktree, head=None):

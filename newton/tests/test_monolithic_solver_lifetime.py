@@ -54,7 +54,13 @@ def _scenes(device, graph):
         return build
 
     def self_collision():
-        solver = make_solver(two_branch_tree(device, gap=2e-3, rate=0.5), precision="fp32", contact_factor_capacity=64)
+        solver = make_solver(
+            two_branch_tree(device, gap=2e-3, rate=0.5),
+            precision="fp32",
+            contact_factor_capacity=64,
+            pcg_mode="production",
+            use_cuda_graph=graph,
+        )
         state, control = solver.create_state(dt=1e-3), solver.create_control()
         return (solver, state, control), lambda: solver.step(state, state, control, dt=1e-3)
 
@@ -112,12 +118,17 @@ def _scenes(device, graph):
 
 
 def leftovers(device, graph):
-    """{scene: number of Warp arrays created for it that outlive it without the cyclic collector}."""
+    """{scene: (Warp arrays created for it that outlive it without the cyclic collector, arrays created, error)}; a
+    scene that fails to build or step (or whose precondition fails) reports its error and the others still run."""
     result = {}
     for name, build in _scenes(device, graph).items():
-        holder, advance = build()
-        advance()
-        del holder, advance
+        try:
+            holder, advance = build()
+            advance()
+            del holder, advance
+        except Exception as error:  # reported per scene; the test fails on it
+            result[name] = (None, None, f"{type(error).__name__}: {error}")
+            continue
         gc.collect()
         gc.disable()
         try:
@@ -128,7 +139,9 @@ def leftovers(device, graph):
             wp.synchronize_device(device)
             created = [weakref.ref(a) for key, a in _live_arrays().items() if key not in before]
             del holder, advance, before
-            result[name] = (sum(ref() is not None for ref in created), len(created))
+            result[name] = (sum(ref() is not None for ref in created), len(created), None)
+        except Exception as error:  # reported per scene; the test fails on it
+            result[name] = (None, None, f"{type(error).__name__}: {error}")
         finally:
             gc.enable()
             gc.collect()
@@ -176,8 +189,9 @@ class TestMonolithicOwnerReferences(unittest.TestCase):
 class TestMonolithicSolverLifetime(unittest.TestCase):
     def check(self, device, graph):
         report = leftovers(device, graph)
-        for name, (alive, created) in report.items():
+        for name, (alive, created, error) in report.items():
             with self.subTest(name):
+                self.assertIsNone(error, f"the {name} scene did not build and step as intended")
                 self.assertGreater(created, 0)
                 self.assertEqual(alive, 0, f"{alive} of {created} arrays outlive the dropped {name} scene")
 

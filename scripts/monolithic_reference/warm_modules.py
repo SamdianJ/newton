@@ -6,8 +6,8 @@
     python -m scripts.monolithic_reference.warm_modules --device cpu|cuda:0
 
 Imports every ``newton._src.solvers.monolithic`` submodule first (their generic kernels declare the FP32 and FP64
-overloads at import), then loads each Warp module that has kernels on the device at its default block size, as the
-solver launches them; kernels in their own ("unique") Warp modules are loaded too. Not warmed: the PCG tile
+overloads at import), then loads each Warp module that has kernels on the device at the block size the solver
+launches it with (one thread per block on CPU, ``wp.launch``'s default on CUDA); kernels in their own ("unique") Warp modules are loaded too. Not warmed: the PCG tile
 products kernels, which ``pcg_production`` creates per tile size and precision at run time (one unique module each,
 launched with ``block_dim=128``). Run with ``WARP_CACHE_PATH`` set
 to the stage cache (``ci.py warm`` does), after creating a worktree or syncing the trunk, so later tests and quick
@@ -17,6 +17,7 @@ fails to load is reported by name and the exit status is 1.
 
 import argparse
 import importlib
+import inspect
 import json
 import pkgutil
 import sys
@@ -30,6 +31,9 @@ def warm(device):
 
     import newton._src.solvers.monolithic as package  # noqa: PLC0415
 
+    # CPU launches always use one thread per block; CUDA launches use wp.launch's default, whatever a module's
+    # options say (load_module without a block size would take the module option instead).
+    block_dim = 1 if wp.get_device(device).is_cpu else inspect.signature(wp.launch).parameters["block_dim"].default
     loaded, failed, seen = [], {}, set()
     names = [info.name for info in pkgutil.iter_modules(package.__path__, package.__name__ + ".")]
     modules = [importlib.import_module(name) for name in names]  # all imports first: one may declare for another
@@ -48,8 +52,7 @@ def warm(device):
                 continue
             seen.add(name)
             try:
-                # CPU launches always use one thread per block; CUDA launches the module's default block size.
-                wp.load_module(module=target, device=device, block_dim=1 if wp.get_device(device).is_cpu else None)
+                wp.load_module(module=target, device=device, block_dim=block_dim)
                 loaded.append(name)
             except Exception as error:
                 failed[name] = f"{type(error).__name__}: {error}"
