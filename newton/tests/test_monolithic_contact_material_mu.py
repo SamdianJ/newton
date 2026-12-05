@@ -286,7 +286,7 @@ class TestContactFrictionResolution(unittest.TestCase):
             option = {"combine": rule}
             if override is not None:
                 option["overrides"] = [{"pair": (("cloth", 1), ("cloth", 0)), "mu": override}]
-            friction = ContactFriction(model, option, materials=Inputs, global_mu=0.6, has_tet=False)
+            friction = ContactFriction(model, option, materials=Inputs, global_mu=0.6)
             with self.subTest(combine=rule, override=override):
                 np.testing.assert_array_equal(friction.cloth_table(), expected)
 
@@ -405,6 +405,61 @@ class TestContactFrictionCoverage(unittest.TestCase):
         self.assertTrue(np.all(sources[legacy] == -1))
         expected = {shapes["low"]: 0.1, shapes["side"]: 0.33}
         np.testing.assert_array_equal(mu[legacy], [expected[int(t)] for t in targets[legacy]])
+
+    def test_each_tet_body_has_its_own_key(self):
+        """("tet", i) is tet body i (numbered by its smallest particle id): its override reaches only that body's
+        samples, legacy and actor ones, and wins over a "tet" override of the same shape; other pairs keep the
+        "tet" override or the combination rule."""
+        model, shapes = tet_scene(rigid=True, bodies=2)
+        option = {"source": "model", "combine": "min", "tet": {"mu": 0.1}}
+        overrides = [
+            {"pair": (("tet", 0), "side"), "mu": 0.33},
+            {"pair": (("tet", 1), "low"), "mu": 0.05},
+            {"pair": ("tet", "low"), "mu": 0.2},
+            {"pair": (("tet", 1), "free"), "mu": 0.07},
+        ]
+        run = solver_for(model, contact_friction={**option, "overrides": overrides})
+        sources, targets, mu = sample_pairs(run)
+        faces = run._contact._batch.all_samples.faces.numpy()
+        body = np.asarray(run._actors.face_tet)[faces]
+        tet = sources == -1
+        legacy = np.arange(len(sources)) < run._contact.legacy_count
+        self.assertTrue(np.all(sources[legacy] == -1))
+        free = float(np.float32(0.45))
+        expected = {
+            (0, shapes["low"]): 0.2,
+            (0, shapes["side"]): 0.33,
+            (0, shapes["free"]): min(0.1, free),
+            (1, shapes["low"]): 0.05,
+            (1, shapes["side"]): min(0.1, float(np.float32(0.7))),
+            (1, shapes["free"]): 0.07,
+        }
+        seen = set()
+        for i in np.flatnonzero(tet):
+            key = (int(body[i]), int(targets[i]))
+            seen.add((key, bool(legacy[i])))
+            self.assertEqual(mu[i], expected[key], (i, key))
+        # Both bodies reach the static boxes through legacy samples and the free box through actor samples.
+        for k in (0, 1):
+            self.assertIn(((k, shapes["low"]), True), seen)
+            self.assertIn(((k, shapes["side"]), True), seen)
+            self.assertIn(((k, shapes["free"]), False), seen)
+
+    def test_tet_body_keys_are_checked(self):
+        model, _ = tet_scene(bodies=2)
+        for pair, message in (
+            ((("tet", 2), "low"), r"tet body 2 is outside \[0, 2\)"),
+            ((("tet", -1), "low"), r"tet body -1 is outside \[0, 2\)"),
+            ((("tet", True), "low"), r"tet body True is outside \[0, 2\)"),
+            ((("tet", 0), ("tet", 1)), r"between tet bodies \(tet_contact\) is frictionless"),
+            ((("tet", 0), "tet"), r"between tet bodies \(tet_contact\) is frictionless"),
+        ):
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, message):
+                solver_for(model, contact_friction={"overrides": [{"pair": pair, "mu": 0.2}]})
+        with self.assertRaisesRegex(ValueError, r"tet body 1 is outside \[0, 1\)"):
+            solver_for(tet_scene()[0], contact_friction={"overrides": [{"pair": (("tet", 1), "low"), "mu": 0.2}]})
+        with self.assertRaisesRegex(ValueError, r"tet body 0 given but the scene has no tet"):
+            solver_for(rigid_scene()[0], contact_friction={"overrides": [{"pair": (("tet", 0), "ground"), "mu": 0.2}]})
 
     def test_tet_contact_stays_frictionless(self):
         """The table resolves tet-shape samples only; tet contact is frictionless and keeps the energy variational.
@@ -584,7 +639,11 @@ class TestContactFrictionResolverChecks(unittest.TestCase):
             pass
 
         Inputs.cloth, Inputs.cable = tuple(cloth), tuple(cable)
-        return ContactFriction(model, option, materials=Inputs, global_mu=0.5, has_tet=True), model.shape_count
+        # One tet body owning Model triangles 0-3; triangle 4 belongs to no tet body.
+        resolver = ContactFriction(
+            model, option, materials=Inputs, global_mu=0.5, face_tet=(0, 0, 0, 0, -1), tet_count=1
+        )
+        return resolver, model.shape_count
 
     def test_bad_sample_tables_name_the_sample(self):
         friction, shapes = self.resolver(
@@ -602,11 +661,13 @@ class TestContactFrictionResolverChecks(unittest.TestCase):
             (([-2], [0], [5]), "belongs to no cloth input"),
             (([-3], [0], [0]), "cable edge table"),
             (([-3], [0], [2]), "outside the 1 edges"),
+            (([-1], [0], [4]), "triangle 4 belongs to no tet body"),
+            (([-1, -1], [0, 0], [1, 7]), "sample 1: triangle 7 belongs to no tet body"),
         )
         for (sources, targets, faces), message in cases:
             with self.subTest(sources=sources, faces=faces), self.assertRaisesRegex(ValueError, message):
                 friction.sample_mu(sources, targets, faces, None if message == "cable edge table" else edges)
-        np.testing.assert_array_equal(friction.sample_mu([-2, -3, 0], [0, 0, 1], [3, 0, 0], edges), 0.5)
+        np.testing.assert_array_equal(friction.sample_mu([-2, -3, 0, -1], [0, 0, 1, 0], [3, 0, 0, 2], edges), 0.5)
 
     def test_cloth_override_needs_inter_contact_and_shared_worlds(self):
         for worlds, inter, reachable in (

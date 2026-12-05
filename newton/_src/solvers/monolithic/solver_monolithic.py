@@ -498,7 +498,8 @@ class SolverMonolithic(SolverBase):
             contact_friction,
             materials=self._materials,
             global_mu=friction_coefficient,
-            has_tet=tet_actor is not None,
+            face_tet=self._actors.face_tet if tet_actors else None,
+            tet_count=len(tet_actors),
         )
         friction = self._friction if self._friction.enabled else None
         self._contact = ContactObjective(

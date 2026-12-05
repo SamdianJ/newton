@@ -122,15 +122,21 @@ for single unordered pairs:
            "combine": "max",
            "overrides": [
                {"pair": ("box", "plate"), "mu": 0.5},
-               {"pair": ("tet", 0), "mu": 0.3},
+               {"pair": ("tet", "ground"), "mu": 0.3},
+               {"pair": (("tet", 1), "ground"), "mu": 0.8},
            ],
        },
    )
 
 A side is a shape index, a unique shape label (full or its last segment),
-``("cloth", i)``, ``("cable", i)`` or ``"tet"``. All tet bodies share the one
-``"tet"`` side and its coefficient; it covers contact between a tet body and a
-shape, while contact between tet bodies (``tet_contact``) is frictionless.
+``("cloth", i)``, ``("cable", i)``, ``"tet"`` or ``("tet", i)``. All tet bodies
+share the one ``"tet"`` coefficient; an override with ``"tet"`` applies to every
+tet body and one with ``("tet", i)`` to tet body ``i`` only, winning over a
+``"tet"`` override of the same shape (tet bodies are numbered from 0 by their
+smallest particle id, as in ``tet_element_tet`` of the inspection capture). In
+the example, tet body 1 slides on the ground at 0.8 and every other tet body at
+0.3. Tet sides cover contact between a tet body and a shape, while contact
+between tet bodies (``tet_contact``) is frictionless.
 Cable-cable friction keeps its own
 ``cable_contact["friction_coefficient"]``. An input's coefficient enters the
 combination like any side: under ``"max"`` an input at 0.2 against a shape at

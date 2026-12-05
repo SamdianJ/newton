@@ -9,7 +9,9 @@ A shape takes them from the Model's ``shape_material_*`` arrays (``source="model
 still give a pair angular friction). Cloth and cable inputs use
 their own ``friction_coefficient`` or the global one; every tet body uses the option's one ``tet`` entry or the
 global one (tet-tet contact is frictionless and not resolved here); deformable inputs have no angular friction.
-A pair uses its override when one is given, otherwise the combination rule applied to its two sides. Contact
+A pair uses its override when one is given, otherwise the combination rule applied to its two sides. Overrides
+name a tet side as ``"tet"`` (every tet body) or ``("tet", i)`` (tet body ``i``, numbered by its smallest
+particle id like the tet actors); a body's own override wins over a ``"tet"`` override of the same shape. Contact
 samples and point-cloud pairs never change their sides, so every coefficient is resolved once at construction;
 changing ``Model.shape_material_mu`` or an input afterwards needs a new solver (like every Model input, runtime
 changes are not checked).
@@ -60,7 +62,7 @@ def input_coefficient(value, what):
 class ContactFriction:
     """Resolve and record the friction coefficient of every contact side and pair."""
 
-    def __init__(self, model, option, *, materials, global_mu, has_tet):
+    def __init__(self, model, option, *, materials, global_mu, face_tet=None, tet_count=0):
         option = {} if option is None else option
         if not isinstance(option, dict):
             raise ValueError(f"contact_friction must be a dict, got {type(option).__name__}")
@@ -78,7 +80,13 @@ class ContactFriction:
         self._shape_count = int(model.shape_count)
         self._cloth = () if materials is None else materials.cloth
         self._cable = () if materials is None else materials.cable
-        self._has_tet = bool(has_tet)
+        # Tet number of each Model triangle (-1 for a face of no tet body), the actors' face_tet.
+        self._tet_count = int(tet_count)
+        self._face_tet = np.asarray(() if face_tet is None else face_tet, dtype=np.int64)
+        numbers = self._face_tet
+        if self._tet_count < 0 or (numbers.size and (numbers.min() < -1 or numbers.max() >= self._tet_count)):
+            raise ValueError(f"Tet face numbers in [-1, {self._tet_count}) expected for {self._tet_count} tet bodies")
+        self._has_tet = self._tet_count > 0
         # Side coefficients: shapes as an array, deformable inputs by key.
         if self.source == "model":
             shapes = np.zeros((self._shape_count, 3))
@@ -146,6 +154,13 @@ class ContactFriction:
                 reason = "no shape" if not matches else f"{len(matches)} shapes"
                 raise ValueError(f"{where}: shape label {value!r} matches {reason}; labels must be unique")
             return ("shape", matches[0])
+        if isinstance(value, (list, tuple)) and len(value) == 2 and value[0] == "tet":
+            i = value[1]
+            if not self._has_tet:
+                raise ValueError(f"{where}: tet body {i!r} given but the scene has no tet")
+            if isinstance(i, bool) or not isinstance(i, (int, np.integer)) or not 0 <= int(i) < self._tet_count:
+                raise ValueError(f"{where}: tet body {i!r} is outside [0, {self._tet_count})")
+            return ("tet", int(i))
         if isinstance(value, (list, tuple)) and len(value) == 2 and value[0] in ("cloth", "cable"):
             kind, i = value
             inputs = self._cloth if kind == "cloth" else self._cable
@@ -153,7 +168,7 @@ class ContactFriction:
                 raise ValueError(f"{where}: {kind} input {i!r} is outside [0, {len(inputs)})")
             return (kind, int(i))
         raise ValueError(
-            f"{where}: key {value!r} is not a shape index, shape label, ('cloth', i), ('cable', i) or 'tet'"
+            f"{where}: key {value!r} is not a shape index, shape label, ('cloth', i), ('cable', i), 'tet' or ('tet', i)"
         )
 
     def _add_override(self, index, entry):
@@ -164,9 +179,9 @@ class ContactFriction:
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError(f"{where}: pair must be two keys, got {pair!r}")
         a, b = self._key(pair[0], where), self._key(pair[1], where)
-        if a == b == ("tet",):
+        if a[0] == "tet" and b[0] == "tet":
             raise ValueError(
-                f"{where}: contact between tet bodies (tet_contact) is frictionless; the 'tet' side covers only "
+                f"{where}: contact between tet bodies (tet_contact) is frictionless; the tet sides cover only "
                 "tet-shape contact"
             )
         if a == b:
@@ -188,7 +203,10 @@ class ContactFriction:
 
     # -- resolution -----------------------------------------------------------------------------------------
     def side(self, key):
-        return self._shapes[key[1]] if key[0] == "shape" else self._sides[key]
+        if key[0] == "shape":
+            return self._shapes[key[1]]
+        # Every tet body has the one "tet" coefficient; ("tet", i) differs only through overrides.
+        return self._sides[("tet",) if key[0] == "tet" else key]
 
     def pair(self, a, b, *, reachable=True):
         """Coefficients ``(mu, mu_torsional, mu_rolling)`` of the pair of sides ``a`` and ``b``.
@@ -197,6 +215,10 @@ class ContactFriction:
         """
         combined = COMBINE[self.combine](self.side(a), self.side(b)) if a != b else self.side(a).copy()
         override = self._overrides.get(frozenset((a, b)))
+        general = tuple(("tet",) if key[0] == "tet" else key for key in (a, b))
+        if override is None and general != (a, b):
+            # Tet body i without an override of its own takes the "tet" override of the pair.
+            override = self._overrides.get(frozenset(general))
         if override is None:
             return combined
         if reachable:
@@ -204,7 +226,8 @@ class ContactFriction:
         return np.array([c if v is None else v for v, c in zip(override[0], combined, strict=True)])
 
     def sample_mu(self, sources, targets, faces, cable_edges=None):
-        """Friction coefficient of each contact sample: source -1 tet, -2 cloth (global triangle), -3 cable (edge)."""
+        """Friction coefficient of each contact sample: source -1 tet (its face is a Model triangle, numbered by tet
+        body), -2 cloth (global triangle), -3 cable (edge)."""
         sources, targets, faces = (np.asarray(a, dtype=np.int64) for a in (sources, targets, faces))
         if not len(sources):
             return np.empty(0)
@@ -224,11 +247,13 @@ class ContactFriction:
             raise ValueError(f"Contact sample {n} has a negative face {int(faces[n])}")
         if np.any(sources == -3) and cable_edges is None:
             raise ValueError("Cable contact samples need their cable edge table")
-        # One side id per sample: shapes keep their index, then tet, cloth inputs and cable inputs follow.
-        n_shapes, n_cloth = self._shape_count, len(self._cloth)
+        # One side id per sample: shapes keep their index, then tet bodies, cloth inputs and cable inputs follow.
+        n_shapes, n_tet, n_cloth = self._shape_count, self._tet_count, len(self._cloth)
         side = np.full(len(sources), -1, dtype=np.int64)
         side[sources >= 0] = sources[sources >= 0]
-        side[sources == -1] = n_shapes
+        tet = sources == -1
+        if tet.any():
+            side[tet] = n_shapes + self._tet_body(faces[tet], np.flatnonzero(tet))
         cloth = sources == -2
         if cloth.any():
             owner = np.full(int(faces[cloth].max()) + 1, -1, dtype=np.int64)
@@ -238,7 +263,7 @@ class ContactFriction:
             if np.any(owner[faces[cloth]] < 0):
                 n = int(np.flatnonzero(cloth)[np.flatnonzero(owner[faces[cloth]] < 0)[0]])
                 raise ValueError(f"Contact sample {n}: triangle {int(faces[n])} belongs to no cloth input")
-            side[cloth] = n_shapes + 1 + owner[faces[cloth]]
+            side[cloth] = n_shapes + n_tet + owner[faces[cloth]]
         cable = sources == -3
         if cable.any():
             edges = np.asarray(cable_edges, dtype=np.int64).reshape(-1, 3)
@@ -253,20 +278,42 @@ class ContactFriction:
             if np.any(owner[particles] < 0):
                 n = int(np.flatnonzero(cable)[np.flatnonzero(owner[particles] < 0)[0]])
                 raise ValueError(f"Contact sample {n}: cable edge {int(faces[n])} belongs to no cable input")
-            side[cable] = n_shapes + 1 + n_cloth + owner[particles]
+            side[cable] = n_shapes + n_tet + n_cloth + owner[particles]
 
         def key(index):
             if index < n_shapes:
                 return ("shape", int(index))
-            if index == n_shapes:
-                return ("tet",)
-            if index <= n_shapes + n_cloth:
-                return ("cloth", int(index - n_shapes - 1))
-            return ("cable", int(index - n_shapes - 1 - n_cloth))
+            if index < n_shapes + n_tet:
+                return ("tet", int(index - n_shapes))
+            if index < n_shapes + n_tet + n_cloth:
+                return ("cloth", int(index - n_shapes - n_tet))
+            return ("cable", int(index - n_shapes - n_tet - n_cloth))
 
         pairs, inverse = np.unique(np.stack((side, targets), axis=1), axis=0, return_inverse=True)
         values = np.array([self.pair(key(a), ("shape", int(t)))[0] for a, t in pairs])
         return values[inverse.reshape(-1)]
+
+    def _tet_body(self, faces, samples):
+        """Tet body of each tet sample's Model triangle; a face of no tet body fails with its sample."""
+        faces = np.asarray(faces, dtype=np.int64)
+        outside = (faces < 0) | (faces >= len(self._face_tet))
+        bodies = np.full(len(faces), -1, dtype=np.int64)
+        bodies[~outside] = self._face_tet[faces[~outside]]
+        if np.any(bodies < 0):
+            n = int(np.flatnonzero(bodies < 0)[0])
+            raise ValueError(f"Contact sample {int(samples[n])}: triangle {int(faces[n])} belongs to no tet body")
+        return bodies
+
+    def legacy_mu(self, triangles, shapes):
+        """Friction coefficient of each legacy tet sample, in the legacy table's order: each of the ``triangles``
+        (Model triangle ids), its three quadrature slots, then every target of ``shapes``."""
+        shapes = np.asarray(shapes, dtype=np.int64)
+        triangles = np.asarray(triangles, dtype=np.int64)
+        bodies = self._tet_body(triangles, np.arange(len(triangles)) * 3 * len(shapes))
+        table = np.array(
+            [[self.pair(("tet", k), ("shape", int(s)))[0] for s in shapes] for k in range(self._tet_count)]
+        ).reshape(self._tet_count, len(shapes))
+        return np.repeat(table[bodies], 3, axis=0).reshape(-1)
 
     def cloth_table(self, *, inter=True):
         """Point-cloud friction coefficient of each (cloth input, cloth input) pair, row-major.

@@ -584,7 +584,7 @@ class _ContactBatch:
             "normals": np.zeros((n, 3)),
             "area": np.repeat(contact.area.numpy(), 3 * len(shapes)),
             "gaps": np.tile(contact.parameters[4] + contact.margins.numpy()[shapes], len(triangles) * 3),
-            "mu": np.tile(contact.legacy_mu, len(triangles) * 3) if n else np.empty(0),
+            "mu": contact.legacy_mu if n else np.empty(0),
         }
         a = contact.actor_samples
         self.all_samples, self.samples = samples_type(), samples_type()

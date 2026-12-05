@@ -710,15 +710,16 @@ class ContactObjective:
             else (sum(len(a.body_indices) * a.dof_count for a in arms), 1)
         )
         self.parameters, self.nq, self.count = parameters, q_dof_count, count
-        # Friction coefficient of every sample (P9f PR2): one per legacy target shape (the legacy table tiles
-        # the shapes) and one per actor sample. Without a resolver every sample uses the global coefficient.
+        # Friction coefficient of every sample (P9f PR2): one per legacy sample (its tet body's pair with the
+        # target, in the legacy table's order) and one per actor sample. Without a resolver every sample uses the
+        # global coefficient.
         legacy = self.legacy_count > 0
         if _friction is None:
-            self.legacy_mu = np.full(len(shapes) if legacy else 0, friction_coefficient, dtype=np.float64)
+            self.legacy_mu = np.full(self.legacy_count, friction_coefficient, dtype=np.float64)
             self.sample_mu = np.full(0 if samples is None else samples.count, friction_coefficient, dtype=np.float64)
         else:
-            self.legacy_mu = np.array(
-                [_friction.pair(("tet",), ("shape", int(s)))[0] for s in shapes] if legacy else [], dtype=np.float64
+            self.legacy_mu = (
+                _friction.legacy_mu(np.arange(len(triangles)), shapes) if legacy else np.empty(0, dtype=np.float64)
             )
             self.sample_mu = (
                 np.empty(0)
