@@ -6,6 +6,7 @@ committed recipe and the E4 diagnostic report."""
 
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import subprocess
@@ -95,7 +96,7 @@ class TestFrictionRecipe(unittest.TestCase):
         self.assertEqual(set(recipe["shape_material"]), {"mu", "mu_torsional", "mu_rolling"})
         self.assertEqual(recipe["contact_friction"]["source"], "model")
 
-    def test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_an_e4_run(self):
+    def test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound(self):
         recipe, digest = load_friction_recipe(RECIPE)
         self.assertEqual(digest, hashlib.sha256(RECIPE.read_bytes()).hexdigest())
         clean = {"head": "0" * 40, "git_status": "", "e4_recipe_sha256": digest}
@@ -153,19 +154,35 @@ class TestFrictionRecipe(unittest.TestCase):
             self.assertRegex(identity["error"], f"^git show HEAD:{E4_RECIPE} failed in ")
 
     def test_the_imports_must_come_from_the_checkout(self):
-        # The example's default modules: newton is a regular package, scripts.monolithic_reference a namespace package.
-        self.assertEqual(monolithic_franka.module_problems(ROOT, ("newton", "scripts.monolithic_reference")), [])
+        # The example's own checkout and default modules: newton is a regular package, scripts.monolithic_reference a
+        # namespace package (no __init__.py, so its spec has no origin).
+        self.assertNotIn("is imported from", checkout_identity(ROOT).get("error", ""))
+        defaults = inspect.signature(checkout_identity).parameters["modules"].default
+        self.assertEqual(defaults, ("newton", "scripts.monolithic_reference"))
+        self.assertEqual(monolithic_franka.module_problems(ROOT, defaults), [])
         self.assertEqual(
             monolithic_franka.module_problems(ROOT, ("no_such_module_p9f",)), ["no_such_module_p9f cannot be imported"]
         )
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "inside" / "nspkg_p9f_probe").mkdir(parents=True)
-            with mock.patch("sys.path", [str(Path(tmp) / "inside"), *sys.path]):
-                importlib.invalidate_caches()
-                self.assertEqual(monolithic_franka.module_problems(Path(tmp) / "inside", ("nspkg_p9f_probe",)), [])
-                outside = monolithic_franka.module_problems(Path(tmp) / "other", ("nspkg_p9f_probe", "newton"))
-            self.assertEqual(len(outside), 2)
-            self.assertRegex(outside[0], r"^nspkg_p9f_probe is imported from \[.*inside/nspkg_p9f_probe'\], outside ")
+            inside, other = Path(tmp) / "inside", Path(tmp) / "other"
+            for root in (inside, other):
+                (root / "nspkg_p9f_probe").mkdir(parents=True)
+            # A namespace package spans every directory of it on sys.path: the same one twice is still inside, and a
+            # second checkout's directory is named wherever it stands on the path.
+            for path, expected in (
+                ([inside, inside], []),
+                ([inside, other], [other]),
+                ([other, inside], [other]),
+            ):
+                with self.subTest(path=[p.name for p in path]):
+                    with mock.patch("sys.path", [*map(str, path), *sys.path]):
+                        importlib.invalidate_caches()
+                        problems = monolithic_franka.module_problems(inside, ("nspkg_p9f_probe",))
+                    named = [str(p / "nspkg_p9f_probe") for p in expected]
+                    self.assertEqual(
+                        problems, [f"nspkg_p9f_probe is imported from {named}, outside {inside}"] if named else []
+                    )
+            self.assertRegex(monolithic_franka.module_problems(other, ("newton",))[0], r"^newton is imported from \[")
 
     def test_a_run_binds_its_recipe_from_start_to_end(self):
         def factory(model, **options):
@@ -173,7 +190,15 @@ class TestFrictionRecipe(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = _checkout(tmp)
-            own = mock.patch.object(monolithic_franka, "checkout_identity", lambda r: checkout_identity(r, modules=()))
+            # The temporary checkout holds no newton: only the import check is replaced, after checking that the run
+            # asks it about the example's default modules.
+            asked = []
+
+            def imports(checkout, modules):
+                asked.append(modules)
+                return []
+
+            own = mock.patch.object(monolithic_franka, "module_problems", imports)
             with own, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 recipe, build, identity, hashes = material_mode(repo / E4_RECIPE, factory, repo=repo)
                 self.assertEqual(stderr.getvalue(), "")
@@ -182,7 +207,7 @@ class TestFrictionRecipe(unittest.TestCase):
                 self.assertIs(build.wrapped, factory)
                 self.assertEqual(recipe, json.loads(RECIPE.read_text()))
                 self.assertTrue(end_friction_identity(identity, hashes, repo=repo)["recipe_bound"])
-                # A source file edited during the run ends acceptance.
+                # A source file edited during the run ends the binding.
                 (repo / "newton/x.py").write_text("x = 2\n")
                 end = end_friction_identity(identity, hashes, repo=repo)
                 self.assertFalse(end["recipe_bound"])
@@ -191,7 +216,7 @@ class TestFrictionRecipe(unittest.TestCase):
                     end["not_bound"],
                     ["the checkout changed during the run", "1 source files changed during the run"],
                 )
-                # A changed copy warns and is recorded as no E4 run.
+                # A changed copy warns and is recorded as not bound.
                 copy = Path(tmp) / "copy.json"
                 copy.write_text(json.dumps({**recipe, "shape_material": {**recipe["shape_material"], "mu": 0.8}}))
                 _, _, identity, _ = material_mode(copy, factory, repo=repo)
@@ -200,6 +225,7 @@ class TestFrictionRecipe(unittest.TestCase):
                 f"this run with friction recipe {copy} is not bound to the frozen E4 recipe", stderr.getvalue()
             )
             self.assertIn("the recipe bytes differ from", stderr.getvalue())
+            self.assertEqual(set(asked), {("newton", "scripts.monolithic_reference")})
 
     def test_a_bad_recipe_names_its_field(self):
         good = json.loads(RECIPE.read_text())
@@ -267,22 +293,52 @@ class TestFrictionE4Report(unittest.TestCase):
     def report(self, directory, data=None):
         return friction_e4.report_e4(directory, committed=lambda head: self.data if data is None else data)
 
-    def test_a_bound_run_reports_the_gate_result_and_is_never_accepted(self):
+    def test_a_bound_run_within_the_gates_is_still_no_pass(self):
         report = self.report(self.run_dir("bound", _robot_summary(friction_recipe=self.bound())))
         self.assertEqual(
-            (report["verdict"], report["gate_result"]["status"], report["recipe_bound"], report["not_bound"]),
-            ("DIAGNOSTIC", "PASS", True, []),
+            (
+                report["verdict"],
+                report["gates_diagnostic"]["within_gates"],
+                report["recipe_bound"],
+                report["not_bound"],
+            ),
+            ("DIAGNOSTIC", True, True, []),
         )
+        self.assertNotIn("PASS", json.dumps(report))
         self.assertTrue(report["acceptance"].startswith("NOT_RUN"))
         self.assertEqual(report["head"], "a" * 40)
         failing = _robot_summary(friction_recipe=self.bound(), maximum_penetration_m=0.01)
         report = self.report(self.run_dir("deep", failing))
-        self.assertEqual((report["verdict"], report["gate_result"]["failures"]), ("DIAGNOSTIC", ["penetration"]))
-        missing = _robot_summary(friction_recipe=self.bound())
-        del missing["maximum_penetration_m"]
-        report = self.report(self.run_dir("short", missing))
-        self.assertEqual(report["gate_result"]["status"], "FAIL")
-        self.assertIn("maximum_penetration_m", report["gate_result"]["error"])
+        self.assertEqual(
+            (report["gates_diagnostic"]["within_gates"], report["gates_diagnostic"]["failures"]),
+            (False, ["penetration"]),
+        )
+        for name, change, failures in (
+            ("short", {"maximum_penetration_m": None}, ["missing maximum_penetration_m"]),
+            ("uncounted", {"counts": None}, ["missing counts"]),
+            (
+                "miscounted",
+                {"counts": {"CONVERGED": 1}},
+                ["missing counts (CONVERGED, STOPPED_ACCEPTED and HARD_FAILURE)"],
+            ),
+        ):
+            with self.subTest(case=name):
+                summary = {
+                    k: v for k, v in {**_robot_summary(friction_recipe=self.bound()), **change}.items() if v is not None
+                }
+                report = self.report(self.run_dir(name, summary))
+                self.assertEqual(
+                    report["gates_diagnostic"], {"within_gates": False, "failures": failures, "steps": None}
+                )
+
+    def test_a_gates_file_without_the_franka_gates_is_an_error(self):
+        gates = json.loads(friction_e4.GATES_PATH.read_text())
+        del gates["robot"]["franka-cube"]
+        path = Path(self.tmp.name) / "gates.json"
+        path.write_text(json.dumps(gates))
+        directory = self.run_dir("gates", _robot_summary(friction_recipe=self.bound()))
+        with self.assertRaisesRegex(ValueError, f"{path} has no robot gates for franka-cube"):
+            friction_e4.report_e4(directory, gates_path=path, committed=lambda head: self.data)
 
     def test_an_unbound_run_says_why(self):
         other = json.dumps({**self.recipe, "shape_material": {**self.recipe["shape_material"], "mu": 0.8}}).encode()
@@ -303,7 +359,7 @@ class TestFrictionE4Report(unittest.TestCase):
                 summary = _robot_summary() if identity is None else _robot_summary(friction_recipe=identity)
                 report = self.report(self.run_dir(name, summary, record=record), data=data)
                 self.assertEqual((report["verdict"], report["recipe_bound"]), ("DIAGNOSTIC", False))
-                self.assertEqual(report["gate_result"]["status"], "PASS")
+                self.assertTrue(report["gates_diagnostic"]["within_gates"])
                 self.assertTrue(any(message in p for p in report["not_bound"]), report["not_bound"])
 
     def test_the_committed_recipe_is_read_from_git(self):
