@@ -358,11 +358,34 @@ class TestFrankaMimicRunner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "case.json"
             output.write_text(json.dumps({"verdict": "PASS"}))
+            arguments = ["--precision", "fp16", "--output", str(output)]
             with self.assertRaises(SystemExit):
-                self.runner.main(["--precision", "fp16", "--output", str(output)])
+                self.runner.main(arguments)
             record = json.loads(output.read_text())
             self.assertEqual(record["verdict"], "ERROR")
             self.assertEqual(record["failure"], "invalid arguments")
+            self.assertEqual(record["arguments"], arguments)
+            # From the command line the record carries the same arguments.
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            result = subprocess.run(
+                [sys.executable, "-m", "scripts.monolithic_reference.run_franka_mimic", *arguments],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(json.loads(output.read_text())["arguments"], arguments)
+
+    def test_help_leaves_result_alone(self):
+        """--help runs nothing, exits 0 and does not touch an existing file at --output."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            with self.assertRaises(SystemExit) as stop:
+                self.runner.main(["--help", "--output", str(output)])
+            self.assertIn(stop.exception.code, (0, None))
+            self.assertEqual(json.loads(output.read_text()), {"verdict": "PASS"})
 
     def test_identity_failure_is_recorded(self):
         """Without a usable source identity the run stops and the record says ERROR, not the older verdict."""

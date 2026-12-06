@@ -277,20 +277,21 @@ def main(argv=None):
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--block", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
-    # First replace any older result at --output, before the other arguments are validated, so that nothing that
-    # fails later (a bad argument included) can leave an older verdict in place.
+    tokens = list(sys.argv[1:] if argv is None else argv)
     early = argparse.ArgumentParser(add_help=False)
     early.add_argument("--output", type=Path)
-    output = early.parse_known_args(argv)[0].output
-    if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        write_record(output, {"verdict": "INCOMPLETE", "arguments": list(sys.argv[1:] if argv is None else argv)})
+    output = early.parse_known_args(tokens)[0].output
     try:
-        args = parser.parse_args(argv)
-    except SystemExit:
-        if output is not None:
-            write_record(output, {"verdict": "ERROR", "failure": "invalid arguments", "arguments": list(argv or [])})
+        args = parser.parse_args(tokens)
+    except SystemExit as stop:
+        # Invalid arguments replace any older result at --output with an ERROR record. --help (exit 0) runs nothing
+        # and leaves the file alone.
+        if stop.code not in (0, None) and output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            write_record(output, {"verdict": "ERROR", "failure": "invalid arguments", "arguments": tokens})
         raise
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    # Replace any older result before anything runs, so nothing that happens later can leave it in place.
     record = {"verdict": "INCOMPLETE", "arguments": {k: str(v) for k, v in vars(args).items()}}
     write_record(args.output, record)
     try:
