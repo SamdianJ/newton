@@ -119,6 +119,43 @@ def _counts(counts):
     return {"hard_failures": int(counts["HARD_FAILURE"]), "stopped_steps": int(counts["STOPPED_ACCEPTED"])}
 
 
+def floating_values(counts, criteria):
+    """Gate values of a floating-hand run from its publication counts and floating_hand_criteria.evaluate."""
+    values = _counts(counts)
+    for name, measured in (criteria.get("penetration_m") or {}).items():
+        if isinstance(measured, dict):
+            values[f"penetration_{name}_m"] = measured["max"]
+    if "root_tracking" in criteria:
+        values["root_position_m"] = criteria["root_tracking"]["position_max_m"]
+        values["root_angle_rad"] = criteria["root_tracking"]["angle_max_rad"]
+    grasp = criteria.get("grasp")
+    if grasp and grasp["window_complete"]:
+        values["grasp_ground_force_fraction"] = grasp["max_ground_force_N"] / grasp["weight_N"]
+        values["lift_ratio"] = grasp["lift_ratio_min"]
+        values["com_rise_edge_fraction"] = grasp["min_com_rise_m"] / grasp["object_min_edge_m"]
+    return values
+
+
+def sampled_frames(frames, stride):
+    """Every ``stride``-th frame and the last one, as (kept indices, frames)."""
+    count = len(frames["step"])
+    keep = sorted({*range(0, count, stride), count - 1})
+    return keep, {name: array[keep] for name, array in frames.items()}
+
+
+def solver_min_det_f(rows, published):
+    """The solver's smallest det F over the published steps; None unless every published step reports one."""
+    values = [row["min_det_f"] for row in rows if row.get("min_det_f") is not None]
+    return min(values) if values and len(values) == published else None
+
+
+def layer_separation(z, per_layer):
+    """Smallest mean height of a cloth layer above the layer below it, in one frame of vertex heights ``z`` (the
+    layers' vertices stored layer after layer)."""
+    means = np.asarray(z, dtype=np.float64).reshape(-1, per_layer).mean(axis=1)
+    return float(np.diff(means).min())
+
+
 def _floating_hand(case, run_dir, device, off):
     """Floating Allegro hand scenes (P9d): run_floating_hand, judged by floating_hand_criteria."""
     from scripts.monolithic_reference import floating_hand_criteria, run_floating_hand  # noqa: PLC0415
@@ -132,21 +169,18 @@ def _floating_hand(case, run_dir, device, off):
     manifest = json.loads((run_dir / "manifest.json").read_text())
     counts = manifest["counts"]
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
-    values = _counts(counts)
+    values, details = (
+        _counts(counts),
+        {"runner_exit": code, "status": manifest["status"], "error": manifest.get("error")},
+    )
     if published:
         criteria = floating_hand_criteria.evaluate(run_dir, load_recipe(recipe), stride=case.get("stride", 1))
-        for name, measured in criteria["penetration_m"].items():
-            if isinstance(measured, dict):
-                values[f"penetration_{name}_m"] = measured["max"]
-        if "root_tracking" in criteria:
-            values["root_position_m"] = criteria["root_tracking"]["position_max_m"]
-            values["root_angle_rad"] = criteria["root_tracking"]["angle_max_rad"]
-        grasp = criteria.get("grasp")
-        if grasp and grasp["window_complete"]:
-            values["grasp_ground_force_fraction"] = grasp["max_ground_force_N"] / grasp["weight_N"]
-            values["lift_ratio"] = grasp["lift_ratio_min"]
-            values["com_rise_edge_fraction"] = grasp["min_com_rise_m"] / grasp["object_min_edge_m"]
-    return published, values, {"runner_exit": code, "status": manifest["status"], "error": manifest.get("error")}
+        values = floating_values(counts, criteria)
+        # Penetration maxima are over the frames checked (every stride-th published frame), a lower bound.
+        details.update(frames_checked=criteria.get("frames_checked"), published_frames=criteria.get("published_steps"))
+        details["table_pairs"] = (criteria.get("grasp") or {}).get("table_pairs")
+        details["root_rows_contact_force"] = criteria.get("root_rows_contact_force")
+    return published, values, details
 
 
 def _tet_contact(case, run_dir, device, off):
@@ -162,13 +196,10 @@ def _tet_contact(case, run_dir, device, off):
     counts = run.summary["publication_counts"]
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
     values = _counts(counts)
-    det = [row["min_det_f"] for row in run.steps if row.get("min_det_f") is not None]
-    if det:
-        values["min_det_f"] = min(det)
+    details = {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
+    solver_det = solver_min_det_f([r for r in run.steps if "nonlinear_iterations" in r], published)
     if run.frames is not None and published:
-        count = len(run.frames["step"])
-        keep = sorted({*range(0, count, case.get("stride", 1)), count - 1})
-        frames = {name: array[keep] for name, array in run.frames.items()}
+        keep, frames = sampled_frames(run.frames, case.get("stride", 1))
         sampled = SimpleNamespace(
             manifest=run.manifest, summary=run.summary, topology=run.topology, frames=frames, steps=run.steps
         )
@@ -178,7 +209,13 @@ def _tet_contact(case, run_dir, device, off):
             values["strict_intersections"] = gates["strict_intersection_max_pairs_per_frame"]["value"]
         if "envelope_intrusion_peak_m" in gates:
             values["envelope_intrusion_m"] = gates["envelope_intrusion_peak_m"]["value"]
-    return published, values, {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
+        # det F: the FP64 recompute from published positions on the frames checked (the P9e definition) and the
+        # solver's own value on every published step; the gate takes the smaller.
+        fp64_det = gates.get("min_det_f", {}).get("value")
+        if solver_det is not None and fp64_det is not None:
+            values["min_det_f"] = min(solver_det, fp64_det)
+        details.update(frames_checked=len(keep), min_det_f_fp64=fp64_det, min_det_f_solver=solver_det)
+    return published, values, details
 
 
 def _cloth_stack(case, run_dir, device, off):
@@ -212,16 +249,11 @@ def _cloth_stack(case, run_dir, device, off):
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
     values = _counts(counts)
     chunks = sorted(run_dir.glob("states-*.npz"))
-    if chunks:
-        per_layer = manifest["scene"]["vertices_per_layer"]
-        heights = []
-        for chunk in chunks:
-            with np.load(chunk) as data:
-                z = data["x"][:, :, 2].astype(np.float64)
-                heights.append(z.reshape(len(z), -1, per_layer).mean(axis=2))
-        heights = np.concatenate(heights)
-        # Mean height of each layer above the one below it, in the last published frame (layers start ordered).
-        values["layer_separation_m"] = float(np.diff(heights[-1]).min())
+    if chunks and published:
+        with np.load(chunks[-1]) as data:
+            last = data["x"][-1, :, 2]
+        # The scene's particles are the cloth vertices, layer after layer (ClothStackScene); the layers start ordered.
+        values["layer_separation_m"] = layer_separation(last, manifest["scene"]["vertices_per_layer"])
     quality = [json.loads(line) for line in (run_dir / "quality.jsonl").read_text().splitlines()]
     checked = [row for row in quality if row.get("geometry_checked")]
     details = {"runner_exit": code, "status": summary["status"], "error": summary.get("error")}
@@ -277,8 +309,8 @@ def _admittance_gripper(case, run_dir, device, off):
     try:
         for _ in range(case["steps"]):
             rows.append(scene.step())
-    except Exception as failure:  # the gripper raises on a rollback or an unaccepted publication
-        error = f"{type(failure).__name__}: {failure}"
+    except (RuntimeError, ValueError) as failure:  # the gripper's own refusals: a rollback, an unaccepted
+        error = f"{type(failure).__name__}: {failure}"  # publication or stale feedback; anything else is an ERROR
     (run_dir / "rows.json").write_text(json.dumps(rows) + "\n")
     metrics, _ = gripper.evaluate(rows)
     counts = {**metrics["counts"], "HARD_FAILURE": metrics["counts"]["HARD_FAILURE"] + (error is not None)}
@@ -301,6 +333,7 @@ def _rigid_stack(case, run_dir, device, off):
     from scripts.monolithic_reference.rigid_stack_scene import DT, stack_scene, stack_solver  # noqa: PLC0415
 
     recipe = json.loads((ROOT / case["recipe"]).read_text())
+    run_rigid_stack.check_recipe(recipe)  # the pinned recipe must be the physics the code constants build
     run_dir.mkdir(parents=True)
     columns = [
         (x * recipe["pitch_m"], y * recipe["pitch_m"])
@@ -374,6 +407,8 @@ def run_case(case, output, *, device, feature_off=False):
         "inputs": inputs,
         "feature_off": feature_off,
         **identity(),
+        "device": device,
+        "graph": "production" if device.startswith("cuda") else "none",
         "family": case["family"],
         "scene": case["scene"],
         "stride": case.get("stride", 1),
@@ -393,6 +428,10 @@ def run_case(case, output, *, device, feature_off=False):
         receipt["values"] = {k: v for k, v in values.items() if k not in case["gates"]}
         receipt["details"] = details
         receipt["status"] = "PASS" if all(g["passed"] for g in receipt["gates"].values()) else "FAIL"
+        end = identity()
+        receipt["end"] = {"source_head": end["source_head"], "checkout_status": end["checkout_status"]}
+        if (end["source_head"], end["checkout_status"]) != (receipt["source_head"], receipt["checkout_status"]):
+            raise RuntimeError(f"the checkout changed during the case: {receipt['end']}")
     except Exception as failure:
         receipt.update(status="ERROR", error=f"{type(failure).__name__}: {failure}", traceback=traceback.format_exc())
     receipt["seconds"] = round(time.monotonic() - started, 1)

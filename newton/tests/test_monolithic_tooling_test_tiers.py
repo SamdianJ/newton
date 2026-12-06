@@ -409,6 +409,8 @@ class TestTestTiers(unittest.TestCase):
         self.assertNotIn("TestJoint.test_joint", selected["tests"])
         self.assertIn("TestJoint.test_fixture_cuda", selected["tests"])
         self.assertEqual(selected["expected_skips"], ["TestPipeline.test_cuda_path", "TestPipelineCUDA.test_graph"])
+        # A listed runtime skip carries the text its skip message must contain (ci.py pr checks it).
+        self.assertEqual(selected["skip_messages"], {"TestPipeline.test_cuda_path": "needs CUDA"})
 
     def test_cuda_affected_keeps_cuda_tests_of_affected_files(self):
         head = self.repo.commit("newton/_src/solvers/monolithic/contact_batch.py", "X = 2\n")

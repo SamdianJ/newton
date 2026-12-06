@@ -130,9 +130,8 @@ def step_errors(row, gates):
     return errors
 
 
-def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
-    """Run the frozen recipe; shortened runs remain PARTIAL and failed states remain recorded."""
-    case, identity = json.loads(CASE.read_text()), sha(CASE)
+def check_recipe(case):
+    """Refuse a recipe whose physics or capacities differ from what stack_scene and stack_solver build."""
     if (case["dt"], case["half_extent_m"], case["mass_kg"], case["gap_m"], case["gravity_m_s2"]) != (
         DT,
         HALF_EXTENT,
@@ -141,6 +140,12 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
         9.81,
     ) or case["factor_capacity"] != 3 * case["support_capacity"]:
         raise ValueError("Rigid fixture differs from supported physical/resource recipe")
+
+
+def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
+    """Run the frozen recipe; shortened runs remain PARTIAL and failed states remain recorded."""
+    case, identity = json.loads(CASE.read_text()), sha(CASE)
+    check_recipe(case)
     if max_steps is not None and (type(max_steps) is not int or max_steps <= 0):
         raise ValueError("Prefix length must be positive")
     columns = [

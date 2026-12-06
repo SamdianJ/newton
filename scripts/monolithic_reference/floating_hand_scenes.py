@@ -375,15 +375,14 @@ def convex_hull_asset(spec):
     return data["vertices"].astype(np.float64), data["indices"].astype(np.int32)
 
 
-def add_object(builder, spec, device=None, *, collide=True):
-    """Add the FREE object (box, capsule or convex hull of a capsule) at its recipe pose; with ``collide=False``
-    its shape touches nothing (a negative control: the object falls through the table)."""
+def add_object(builder, spec, device=None):
+    """Add the FREE object (box, capsule or convex hull of a capsule) at its recipe pose."""
     kind = spec["kind"]
     if kind not in ("box", "capsule", "convex"):
         raise ValueError(f"object.kind must be box, capsule or convex, got {kind!r}")
     pose = wp.transform(wp.vec3(*spec["position"]), wp.quat(*spec["quaternion_xyzw"]))
     density = spec["mass_kg"] / _object_volume({**spec, "kind": "box" if kind == "box" else "capsule"})
-    cfg = builder.ShapeConfig(density=density, margin=0.0, has_particle_collision=False, has_shape_collision=collide)
+    cfg = builder.ShapeConfig(density=density, margin=0.0, has_particle_collision=False)
     body = builder.add_link(xform=pose, label="object")
     builder.add_articulation([builder.add_joint_free(body, parent_xform=pose, label="object_free")], label="object")
     if kind == "box":
@@ -464,7 +463,8 @@ class FloatingHandScene:
     E3 negative control and every trunk baseline). Two more negative controls
     (stage TT pr tier): ``root_drive='off'`` zeroes the floating root's drive
     gains, so the root no longer follows the palm path; ``object_collision='off'``
-    makes the object's shape collide with nothing.
+    filters every pair of the object's shapes, so it falls through the table
+    while its shape stays measurable.
     """
 
     def __init__(
@@ -504,12 +504,17 @@ class FloatingHandScene:
         else:
             self._add_hand(builder, recipe)
             if "object" in recipe:
-                self.object_body = add_object(builder, recipe["object"], device, collide=object_collision == "recipe")
+                self.object_body = add_object(builder, recipe["object"], device)
             elif object_collision == "off":
                 raise ValueError(f"object_collision='off' needs an object; scene {self.scene} has none")
         if recipe.get("table", {}).get("kind") == "plane":
             cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=False)
             builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg, label="table")
+        if object_collision == "off":
+            mine = [s for s, b in enumerate(builder.shape_body) if b == self.object_body]
+            builder.shape_collision_filter_pairs.extend(
+                (min(a, b), max(a, b)) for a in mine for b in range(builder.shape_count) if b not in mine
+            )
         self.model = builder.finalize(device=device)
         self._schedule()
         options = dict(recipe["solver"])

@@ -41,7 +41,8 @@ before the first placeholder and a literal file extension). A changed
 Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes, device
 placeholders) and those the expected-skip list (``newton/tests/monolithic_expected_skips.json``) names for the
 kind: tests that skip at run time for an environmental reason (an external asset, a CUDA-only path of a
-CPU-registered test). A skip outside both is unexpected.
+CPU-registered test). A skip outside both is unexpected. A listed entry's ``reason`` is the text its skip message
+must contain; ``skip_messages`` maps each listed test the kind selects to it (``ci.py pr`` checks the junit).
 
 With ``head`` the checkout must be at that commit with a clean tree (the E2 judge also checks this); ``head=None``
 uses the working tree as it is, uncommitted and untracked files included (``ci.py dev`` during development).
@@ -183,9 +184,10 @@ def slow_tests():
 
 
 def runtime_skips(kind):
-    """Test ids the expected-skip list allows to skip at run time in ``kind``."""
+    """{test id: reason} of the runtime skips the expected-skip list allows in ``kind``; the reason is the text the
+    skip message must contain."""
     entries = _load_list(EXPECTED_SKIPS, "skips", ("id", "kinds", "reason"))
-    return {i for i, entry in entries.items() if kind in entry["kinds"]}
+    return {i: entry["reason"] for i, entry in entries.items() if kind in entry["kinds"]}
 
 
 def changed_files(base, head):
@@ -395,6 +397,7 @@ def selection(kind, *, base, head):
     return {
         "tests": [r["id"] for r in selected],
         "expected_skips": sorted(r["id"] for r in selected if r["decorator_skip"] or r["id"] in allowed),
+        "skip_messages": {r["id"]: allowed[r["id"]] for r in selected if r["id"] in allowed},
         "slow": sorted(r["id"] for r in rows if r["id"] in slow),
     }
 
