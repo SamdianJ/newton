@@ -1073,6 +1073,7 @@ class SolverMonolithic(SolverBase):
             selected = [bool(value) for value in mask.numpy()[:count]]
         else:
             # One world: the world its bodies and particles are in, which may be no world (-1, the final entry).
+            # The actor table admits one world only when they all share it.
             if self._home_world is None:
                 worlds = np.r_[self.model.body_world.numpy(), self.model.particle_world.numpy()]
                 self._home_world = int(worlds[0]) if worlds.size else -1
@@ -1084,10 +1085,16 @@ class SolverMonolithic(SolverBase):
             recorded = getattr(history, "last_dt", None)
             if not isinstance(recorded, wp.array) or recorded.shape != (count,):
                 raise ValueError("reset needs a state of this solver to take its recorded step from; pass dt")
-            steps = {float(value) for value, chosen in zip(recorded.numpy(), selected, strict=True) if chosen}
-            if len(steps) != 1:
-                raise ValueError(f"The selected worlds record different steps {sorted(steps)}; pass dt")
-            dt = steps.pop()
+            steps = recorded.numpy()
+            chosen = [world for world in range(count) if selected[world]]
+            unusable = [world for world in chosen if not np.isfinite(steps[world]) or steps[world] <= 0]
+            if unusable:
+                values = [float(steps[world]) for world in unusable]
+                raise ValueError(f"The state records no step for the selected worlds {unusable} ({values}); pass dt")
+            if len({float(steps[world]) for world in chosen}) != 1:
+                values = sorted({float(steps[world]) for world in chosen})
+                raise ValueError(f"The selected worlds record different steps {values}; pass dt")
+            dt = float(steps[chosen[0]])
         if count == 1:
             self.reset_state(state, dt=dt)
             return

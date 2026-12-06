@@ -55,9 +55,10 @@ def mask_of(solver, places, *, also_global=False):
 
 
 def _resetting(places, at, box, *, alone=False):
-    """Return ``(prepare, disturb)``: before step ``at`` the worlds at ``places`` go back to where they started.
+    """Return ``(prepare, disturb)``: before step ``at`` the worlds at ``places`` go back to where they were.
 
-    The caller writes their initial coordinates and rates and resets them: with
+    The caller writes the coordinates and rates they had after the first step,
+    a state in motion that differs from world to world, and resets them: with
     ``reset`` and a mask, or, for a solver of that world alone, with
     ``reset_state``. ``box`` receives what the reset left of every world.
     """
@@ -67,12 +68,12 @@ def _resetting(places, at, box, *, alone=False):
 
     def disturb(step, state):
         solver = box["solver"]
-        if step == 0:
-            box["initial"] = coordinates(solver, state)
+        if step == 1:
+            box["moving"] = coordinates(solver, state)
         if step != at:
             return
         for place in places:
-            write(solver, state, place, box["initial"])
+            write(solver, state, place, box["moving"])
         before = world_slices(solver, state)
         if alone:
             solver.reset_state(state, dt=mws.DT)
@@ -86,8 +87,8 @@ def _resetting(places, at, box, *, alone=False):
 def test_reset_worlds_as_alone(test, device):
     """A reset world goes on as that world alone after ``reset_state``; the others are not touched.
 
-    Before the fourth step the selected worlds are put back to their initial
-    coordinates and reset. The reset writes no byte of any other world, and
+    Before the fourth step the selected worlds are put back to the coordinates
+    and rates they had after the first step, and reset. The reset writes no byte of any other world, and
     from there every world steps as it does alone: a reset world as the world
     alone that was put back and reset with ``reset_state`` before the same
     step, the others as if nothing had happened. The floating scene rebuilds
@@ -262,6 +263,10 @@ def test_reset_arguments(test, device):
         recorded.tolist(), [recorded.dtype.type(mws.DT), recorded.dtype.type(half), recorded.dtype.type(mws.DT)]
     )
     test.assertNotEqual(slices["_monolithic_coupled.joint_vsym"][1], one["_monolithic_coupled.joint_vsym"][1])
+    # Without a step, a world is reset at the step it records itself, not at another world's.
+    kept = states.copy(copy)
+    solver.reset(kept, mask_of(solver, (1,)))
+    test.assertEqual(world_slices(solver, kept), slices)
     # Worlds that record different steps need the step to be given.
     with test.assertRaisesRegex(ValueError, "different steps"):
         solver.reset(states.copy(copy), mask_of(solver, (0, 1)))
@@ -271,9 +276,69 @@ def test_reset_arguments(test, device):
     for name, values in world_slices(solver, again).items():
         test.assertEqual(values[:2], everything[name][:2], name)
         test.assertEqual(values[2], unchanged[name][2], name)
-    # A state that is not this solver's has no step to take.
+    # A state that is not this solver's has no step to take; nor has a world whose record is spoiled.
     with test.assertRaisesRegex(ValueError, "pass dt"):
         solver.reset(solver.model.state())
+    spoiled = states.copy(state)
+    recorded = spoiled._monolithic_coupled.last_dt.numpy().copy()
+    recorded[1] = np.nan
+    spoiled._monolithic_coupled.last_dt.assign(recorded)
+    with test.assertRaisesRegex(ValueError, r"records no step for the selected worlds \[1\]"):
+        solver.reset(spoiled, mask_of(solver, (0, 1)))
+    solver.reset(spoiled, mask_of(solver, (0, 2)))
+
+
+def everything(solver, state):
+    """The bytes of every array of a state, those that describe the whole batch included."""
+    return {name: array.numpy().tobytes() for name, array, _, _ in solver._states.copy_fields(state, state)}
+
+
+def test_reset_of_some_worlds_keeps_the_batch(test, device):
+    """A reset of some worlds does not make a foreign state this solver's; a reset of every world does.
+
+    A state whose configuration or layout identity is another solver's is
+    refused by a step. The reset of one world would leave the other worlds
+    with the history they have under an identity that says it is this
+    solver's: it is refused and nothing is written. ``reset_state`` and the
+    reset of every world rebuild every world's history and adopt the state.
+    """
+    kind, worlds, precision = "floating", (0, 1, 2), "fp64"
+    solver, state, _ = run(device, kind, list(worlds), precision, 2)
+    states = solver._states
+    batch = [name for name, element_class in states.classes.items() if element_class == "batch"]
+    test.assertIn("config_digest", batch)
+    edited_fields = [name for name in ("config_digest", "layout_digest", "schema_version") if name in batch]
+    test.assertGreater(len(edited_fields), 1, batch)
+    for name in edited_fields:
+        with test.subTest(field=name):
+            foreign = states.copy(state)
+            array = getattr(foreign._monolithic_coupled, name)
+            values = array.numpy().copy()
+            values.flat[0] += 1
+            array.assign(values)
+            # The fixture: the state is no longer this solver's.
+            with test.assertRaises(ValueError):
+                states.validate(foreign)
+            before = everything(solver, foreign)
+            for places in ((1,), (0, 2)):
+                with test.assertRaisesRegex(ValueError, "needs a state of this solver"):
+                    solver.reset(foreign, mask_of(solver, places))
+                test.assertEqual(everything(solver, foreign), before)
+            # Every world: the state is adopted, by either entry alike.
+            adopted = states._copy_unchecked(foreign)
+            solver.reset_state(adopted, dt=mws.DT)
+            solver.reset(foreign, mask_of(solver, range(len(worlds))), dt=mws.DT)
+            test.assertEqual(everything(solver, foreign), everything(solver, adopted))
+            states.validate(foreign)
+    # The same solver resets again and again from one scratch state: each reset starts from the state given.
+    first, second = states.copy(state), states.copy(state)
+    solver.reset(first, mask_of(solver, (1,)))
+    write(solver, second, 1, coordinates(solver, state), source=0)
+    solver.reset(second, mask_of(solver, (1,)))
+    again = states.copy(state)
+    solver.reset(again, mask_of(solver, (1,)))
+    test.assertEqual(everything(solver, again), everything(solver, first))
+    test.assertNotEqual(everything(solver, second), everything(solver, first))
 
 
 def test_reset_of_one_world(test, device):
@@ -310,9 +375,21 @@ def test_reset_of_one_world(test, device):
         before = world_slices(solver, bad)
         with test.assertRaises(ValueError) as refused:
             solver.reset_state(solver._states._copy_unchecked(bad), dt=mws.DT)
-        with test.assertRaisesRegex(ValueError, str(refused.exception)):
+        expected_message = str(refused.exception)
+        with test.assertRaises(ValueError) as refused:
             solver.reset(bad)
+        test.assertEqual(str(refused.exception), expected_message)
         test.assertEqual(world_slices(solver, bad), before)
+    # One world is one world: a Model with entities in a world and in none is refused at construction, so the
+    # world of the first body is the world of them all.
+    builder = newton.ModelBuilder(gravity=mws.GRAVITY)
+    builder.replicate(mws.template(kind, device), 1)
+    mws._free_body(builder, wp.transform((0.3, 0.0, 0.2), wp.quat_identity()), "outside")
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    mixed = builder.finalize(device=device)
+    test.assertEqual(sorted(set(mixed.body_world.numpy().tolist())), [-1, 0])
+    with test.assertRaisesRegex(ValueError, "share one valid world"):
+        mws.make_solver(mixed, kind, precision=precision)
 
 
 def test_reset_makes_the_initial_checks(test, device):
@@ -399,6 +476,7 @@ for function in (
     test_reset_worlds_as_alone,
     test_reset_refuses_bad_worlds,
     test_reset_arguments,
+    test_reset_of_some_worlds_keeps_the_batch,
     test_reset_of_one_world,
     test_reset_makes_the_initial_checks,
     test_checkpoint_of_several_worlds,

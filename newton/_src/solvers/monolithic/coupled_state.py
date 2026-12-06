@@ -16,6 +16,9 @@ from .world_fields import keep_first
 class CoupledState(ArticulationState):
     """Extend PR2 ownership with authoritative native-precision particles and force generations."""
 
+    # Kept by ``reset_worlds``: its scratch state, the copy of the selected worlds and their selection.
+    _reset_scratch = _reset_plan = _reset_mask = None
+
     namespace = "_monolithic_coupled"
     version = 4
 
@@ -408,21 +411,44 @@ class CoupledState(ArticulationState):
         values failed a check; if there is one, nothing is taken and ``state``
         is as it was. A world that is not selected may hold anything: its
         failure is not reported. What describes the whole batch is raised.
+
+        A reset of every world makes any state of the right layout this
+        solver's, as ``reset`` does. A reset of some worlds does not: the
+        fields that describe the whole batch (schema version, configuration
+        and layout identity) must already be this solver's, since the worlds
+        left alone keep the history they have.
         """
         count = self.worlds.count
         if len(selected) != count:
             raise ValueError(f"A reset names {count} worlds")
-        scratch = self._copy_unchecked(state)
+        # The scratch state, the copy and the selection are kept: a reset allocates nothing after the first,
+        # and the checks of the scratch state replay their graphs.
+        scratch = self._reset_scratch
+        if scratch is None:
+            scratch = self._reset_scratch = self._copy_unchecked(state)
+            self._reset_mask = wp.zeros(count, dtype=int, device=self.device)
+        else:
+            scratch.assign(state)
         failures = [None] * count
         self._reset(scratch, dt=dt, failures=failures)
         if self.rigid is not None and self.rigid.count:
             self.rigid.initialize(scratch, dt, failures)
         self.bind(scratch, dt=dt)
         keep_first(failures, self.validate(scratch, by_world=True))
+        fields = self.copy_fields(scratch, state)
+        if not all(selected):
+            for name, mine, theirs, element_class in fields:
+                if element_class == "batch" and not np.array_equal(mine.numpy(), theirs.numpy()):
+                    raise ValueError(
+                        f"A reset of some worlds needs a state of this solver: {name} is not this solver's. "
+                        "Reset every world to adopt the state"
+                    )
         refused = {world: failures[world] for world in range(count) if selected[world] and failures[world] is not None}
         if not refused:
-            mask = wp.array(np.asarray(selected, dtype=np.int32), dtype=int, device=self.device)
-            self.worlds.plan(self.copy_fields(scratch, state)).run(mask)
+            self._reset_mask.assign(np.asarray(selected, dtype=np.int32))
+            if self._reset_plan is None or not self._reset_plan.matches(fields):
+                self._reset_plan = self.worlds.plan(fields)
+            self._reset_plan.run(self._reset_mask)
         return refused
 
     def _initialize_roots(self, state, failures=None):
