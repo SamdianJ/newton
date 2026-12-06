@@ -8,12 +8,14 @@ import os
 import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton._src.solvers.monolithic.world_fields import STANDARD
+from newton.tests import test_monolithic_solver_predictor_fallback as fallback
 from newton.tests.test_monolithic_solver_multi_world import PRECISIONS, assert_as_alone, modes, run, world_slices
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import multi_world_scenes as mws
@@ -131,15 +133,28 @@ def test_reset_worlds_as_alone(test, device):
                             )
 
 
+#: Ways a world of the floating scene cannot start a history, each found by another check of a reset.
+SPOILED = ("nonfinite", "root not unit", "hinge too fast", "body too fast")
+
+
 def _spoil(solver, state, world, what):
-    """Give world ``world`` coordinates or rates that cannot start a history."""
+    """Give world ``world`` of the floating scene coordinates or rates that cannot start a history.
+
+    The world's coordinates begin with its floating root (position, then quaternion) and its rates with the
+    root's six, followed by the hinges of the tree; its last coordinates and rates are a free body's.
+    """
     worlds = solver._states.worlds
-    name = "joint_q" if what == "nonfinite" else "joint_qd"
+    name = "joint_q" if what in ("nonfinite", "root not unit") else "joint_qd"
     array = getattr(state, name)
     data = array.numpy().copy()
     own = np.flatnonzero(worlds.world(STANDARD[name]).numpy() == world)
-    # The last coordinate or rate of the world: a hinge of its tree. Too fast: dt * |omega| >= 1.
-    data[own[-1]] = np.nan if what == "nonfinite" else 2.0 / mws.DT
+    if what == "nonfinite":
+        data[own[-1]] = np.nan
+    elif what == "root not unit":
+        data[own[3:7]] *= 2.0
+    else:
+        # dt * |omega| >= 1: of a hinge of the tree, or of the free body.
+        data[own[6] if what == "hinge too fast" else own[-1]] = 2.0 / mws.DT
     array.assign(data)
 
 
@@ -149,7 +164,8 @@ def test_reset_refuses_bad_worlds(test, device):
     for precision in PRECISIONS:
         solver, state, _ = run(device, kind, list(worlds), precision, 2)
         single, alone, _ = run(device, kind, [worlds[1]], precision, 2)
-        for what in ("nonfinite", "too fast"):
+        messages = set()
+        for what in SPOILED:
             with test.subTest(precision=precision, what=what):
                 # Alone, the world's reset is refused; that message is the world's in the batch.
                 bad = single._states.copy(alone)
@@ -157,6 +173,7 @@ def test_reset_refuses_bad_worlds(test, device):
                 with test.assertRaises(ValueError) as refused:
                     single.reset_state(bad, dt=mws.DT)
                 expected = str(refused.exception)
+                messages.add(expected)
                 for selected, bad_places in (((0, 1), (1,)), ((0, 1, 2), (0, 2)), ((1,), (1,))):
                     spoiled = solver._states.copy(state)
                     for place in bad_places:
@@ -180,6 +197,8 @@ def test_reset_refuses_bad_worlds(test, device):
                 for name, values in after.items():
                     test.assertEqual(values[2], before[name][2], name)
                     test.assertEqual(values[:2], reference[name][:2], name)
+        # The fixture: each way is found by a check of its own.
+        test.assertEqual(len(messages), len(SPOILED), messages)
 
 
 def test_reset_arguments(test, device):
@@ -287,13 +306,36 @@ def test_reset_of_one_world(test, device):
                 test.assertEqual(world_slices(solver, copy), result)
         # A refused reset leaves the state as it was, and raises what ``reset_state`` raises.
         bad = solver._states.copy(state)
-        _spoil(solver, bad, 0, "too fast")
+        _spoil(solver, bad, 0, "hinge too fast")
         before = world_slices(solver, bad)
         with test.assertRaises(ValueError) as refused:
             solver.reset_state(solver._states._copy_unchecked(bad), dt=mws.DT)
         with test.assertRaisesRegex(ValueError, str(refused.exception)):
             solver.reset(bad)
         test.assertEqual(world_slices(solver, bad), before)
+
+
+def test_reset_makes_the_initial_checks(test, device):
+    """The reset of one world makes the checks ``reset_state`` makes after it: self-collision and tet contact."""
+    gc.collect()
+    solver = fallback.stacked_impact_solver(device, "fp64")[1]
+    test.assertIsNotNone(solver._tet_contact)
+    with warnings.catch_warnings():
+        # The stacked cubes start pre-compressed, which the check reports as a warning.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        state = solver.create_state(dt=fallback.DT)
+        for entry in (solver.reset_state, solver.reset):
+            with (
+                patch.object(solver._self_collision, "check", wraps=solver._self_collision.check) as overlap,
+                patch.object(solver._tet_contact, "check", wraps=solver._tet_contact.check) as intersection,
+            ):
+                if entry is solver.reset:
+                    entry(state)
+                else:
+                    entry(state, dt=fallback.DT)
+            with test.subTest(entry=entry.__name__):
+                overlap.assert_called_once_with(state)
+                intersection.assert_called_once_with(state.particle_q)
 
 
 def test_checkpoint_of_several_worlds(test, device):
@@ -358,6 +400,7 @@ for function in (
     test_reset_refuses_bad_worlds,
     test_reset_arguments,
     test_reset_of_one_world,
+    test_reset_makes_the_initial_checks,
     test_checkpoint_of_several_worlds,
 ):
     add_function_test(TestMonolithicSolverWorldReset, function.__name__, function, devices=get_test_devices())
