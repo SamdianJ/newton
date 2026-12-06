@@ -13,8 +13,8 @@ the criteria cost grows with the frame count, the case's ``stride`` selects the 
 intersection maxima are then over those frames). Every case also reports ``complete``: published steps, which must
 equal ``steps``.
 
-The manifest (``fixtures/pr_e2e_cases_frozen_v1.json``; ``fixtures/pr_e2e_cases_draft_v1.json`` until the user
-approves the cases) lists per case ``id``, ``precision``, ``steps``, ``inputs`` (repository path: sha256 of the
+The manifest (``fixtures/pr_e2e_cases_frozen_v1.json``, frozen with the user's approval on 2026-12-07; a change
+needs the user's approval again) lists per case ``id``, ``precision``, ``steps``, ``inputs`` (repository path: sha256 of the
 recipe, gate and method files), ``gates``, and the runner fields ``family``, ``scene``, ``recipe``, optional
 ``method``, ``gates_file``, ``stride`` and ``feature_off`` (the runner switches of the negative control). A listed
 input whose file differs from its sha256 is an ERROR before anything runs.
@@ -45,7 +45,6 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).with_name("fixtures")
 MANIFEST = FIXTURES / "pr_e2e_cases_frozen_v1.json"
-DRAFT = FIXTURES / "pr_e2e_cases_draft_v1.json"
 CASE_SCHEMA = "pr-e2e-case/1"
 SUMMARY_SCHEMA = "pr-e2e/1"
 COMPARE = {"le": operator.le, "lt": operator.lt, "ge": operator.ge, "gt": operator.gt, "eq": operator.eq}

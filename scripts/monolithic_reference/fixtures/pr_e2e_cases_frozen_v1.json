@@ -1,7 +1,7 @@
 {
  "version": 1,
- "status": "DRAFT",
- "note": "Stage TT pr tier feature short E2E cases, draft for measurement (TT-3), not approved. Limits are the stage frozen gates where one exists; proposals awaiting the user: stopped_steps (trunk measured + max(50%, 3)), fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the stage gate), cloth-point-cloud layer_separation_m 0.004 (no P9b gate exists), rigid-stack-short 120 steps (the box-pairs-off control hard-fails at step 131).",
+ "status": "FROZEN",
+ "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval.",
  "cases": [
   {
    "id": "floating-hold",

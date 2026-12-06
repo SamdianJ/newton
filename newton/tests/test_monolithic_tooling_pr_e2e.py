@@ -51,8 +51,8 @@ class TestManifest(unittest.TestCase):
         path.write_text(json.dumps({"version": 1, "cases": list(cases)}))
         return path
 
-    def test_draft_manifest_loads_and_pins_its_inputs(self):
-        manifest = run_pr_e2e.load_manifest(run_pr_e2e.DRAFT)
+    def test_frozen_manifest_loads_and_pins_its_inputs(self):
+        manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
         self.assertEqual(len(manifest["cases"]), 9)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
