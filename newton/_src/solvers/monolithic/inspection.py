@@ -53,7 +53,8 @@ _FIELDS = {
         "state",
         "joint",
         "joint",
-        "joint coordinates; m or rad by joint type; a FREE joint is [position 3, quaternion x y z w] of the child joint frame relative to the parent joint frame, inv(X_p) * pose * X_c (rigid.py:88-98 _mirrors)",
+        "joint coordinates in m or rad by joint type. FREE stores the translation and xyzw quaternion of the "
+        "child joint frame relative to the parent joint frame, inv(parent_pose * X_p) * child_pose * X_c.",
         "state.joint_q",
         "always",
     ),
@@ -61,7 +62,8 @@ _FIELDS = {
         "state",
         "joint_rate",
         "joint",
-        "joint velocities; m/s or rad/s by DoF; a FREE joint is [child centre-of-mass velocity 3, angular velocity 3], both in its parent joint frame (rigid.py:91-96 _mirrors)",
+        "joint velocities in m/s or rad/s by DoF. FREE stores relative linear and angular velocity in parent "
+        "joint axes, subtracting the parent body's velocity at the child centre of mass.",
         "state.joint_qd",
         "always",
     ),

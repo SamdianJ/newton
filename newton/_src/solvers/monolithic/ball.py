@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Parent-anchor-frame SO(3) retractions for passive spherical joints."""
+"""Parent-anchor-frame SO(3) retractions shared by BALL and internal FREE joints."""
 
 from typing import Any
 

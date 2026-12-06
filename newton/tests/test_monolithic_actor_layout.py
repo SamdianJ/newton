@@ -205,7 +205,7 @@ class TestActorLayout(unittest.TestCase):
                 _checked_dof_count(counts)
 
     def test_floating_tree(self):
-        """A FREE root with descendant links is a floating-base articulation; a FREE below the root is not."""
+        """Classify both root and internal FREE joints with other links as articulation actors."""
         builder = newton.ModelBuilder()
         inertia = wp.diag(wp.vec3(0.01))
         first = builder.add_link(mass=1, inertia=inertia)
@@ -221,8 +221,8 @@ class TestActorLayout(unittest.TestCase):
             [builder.add_joint_revolute(-1, first), builder.add_joint_free(second, parent=first, label="inner")]
         )
         add_contact_free_tet(builder)
-        with self.assertRaisesRegex(ValueError, "FREE joint 'inner'.*not the world root"):
-            ActorTable.from_model(builder.finalize(device="cpu"))
+        arm = ActorTable.from_model(builder.finalize(device="cpu")).actors[0]
+        self.assertEqual((arm.kind, arm.dof_count, arm.state_count), ("articulation", 7, 8))
 
 
 for _test in (test_model_maps, test_layout_permutation, test_local_articulation, test_input_rejection):

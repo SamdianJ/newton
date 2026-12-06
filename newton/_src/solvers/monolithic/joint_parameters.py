@@ -21,21 +21,25 @@ def _floating_roots(model: Model, joints) -> np.ndarray:
 
 
 def _validate_joint_coordinate_layout(model: Model, actor=None) -> np.ndarray:
-    """Map scalar DOFs to Model coordinates. FREE and BALL tangent rows map to -1."""
+    """Map scalar and internal FREE translation rows to Model coordinates."""
     types, starts, _, _ = _joint_layout(model)
     joints = np.arange(model.joint_count) if actor is None else np.asarray(actor.joint_indices, dtype=np.int32)
     roots = set() if actor is None else set(_floating_roots(model, joints).tolist())
-    scalar = [j for j in joints if j not in roots]
+    internal = set(joints[(types[joints] == JointType.FREE) & (model.joint_parent.numpy()[joints] >= 0)])
+    scalar = [j for j in joints if j not in roots and j not in internal]
     if not np.isin(
         types[scalar], [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.D6]
     ).all():
         raise ValueError(
-            "Monolithic supports FIXED, REVOLUTE, PRISMATIC, BALL, D6 and a FREE world root in an actor view"
+            "Monolithic supports FIXED, REVOLUTE, PRISMATIC, BALL, D6, internal FREE and a FREE world root in an actor view"
         )
     coordinates = []
     for j in joints:
         if j in roots:
             coordinates.extend((-1,) * 6)
+        elif j in internal:
+            coordinates.extend(range(starts[j], starts[j] + 3))
+            coordinates.extend((-1,) * 3)
         elif types[j] == JointType.BALL:
             coordinates.extend((-1,) * 3)
         elif types[j] != JointType.FIXED:
@@ -103,7 +107,9 @@ class JointParameters:
         root_rows = np.array([d in root_dofs for d in dofs], dtype=bool)
         types = model.joint_type.numpy()
         dof_joints = np.repeat(np.arange(len(types)), np.diff(qd_starts))[list(dofs)]
-        self.ball_rows = types[dof_joints] == JointType.BALL
+        self.passive_rows = (types[dof_joints] == JointType.BALL) | (
+            (types[dof_joints] == JointType.FREE) & (model.joint_parent.numpy()[dof_joints] >= 0)
+        )
         self.model, self.device, self.count = model, model.device, len(dofs)
         self.dof_map = wp.array(dofs, dtype=int, device=model.device)
         self.implicit_pd = implicit_pd
@@ -135,17 +141,21 @@ class JointParameters:
                 raise ValueError(f"{name} must be positive finite per-DOF values")
             return result
 
-        if self.ball_rows.any():
+        if self.passive_rows.any():
             for name in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
-                invalid = np.flatnonzero(self.ball_rows & (read(name) != 0))
+                invalid = np.flatnonzero(self.passive_rows & (read(name) != 0))
                 if invalid.size:
-                    label = model.joint_label[dof_joints[invalid[0]]]
-                    raise ValueError(f"Passive BALL joint {label!r} does not support {name}")
+                    j = dof_joints[invalid[0]]
+                    raise ValueError(
+                        f"Passive {JointType(types[j]).name} joint {model.joint_label[j]!r} does not support {name}"
+                    )
             bounded = (read("joint_limit_lower") > -MAXVAL) | (read("joint_limit_upper") < MAXVAL)
-            invalid = np.flatnonzero(self.ball_rows & bounded)
+            invalid = np.flatnonzero(self.passive_rows & bounded)
             if invalid.size:
-                label = model.joint_label[dof_joints[invalid[0]]]
-                raise ValueError(f"BALL joint {label!r} does not support scalar limits")
+                j = dof_joints[invalid[0]]
+                raise ValueError(
+                    f"{JointType(types[j]).name} joint {model.joint_label[j]!r} does not support scalar limits"
+                )
         if root_rows.any():
             names = (
                 "joint_limit_ke",
@@ -201,7 +211,7 @@ class JointParameters:
         if limits:
             low, high = read("joint_limit_lower"), read("joint_limit_upper")
             ke, kd = read("joint_limit_ke"), read("joint_limit_kd")
-            ke[self.ball_rows] = kd[self.ball_rows] = 0
+            ke[self.passive_rows] = kd[self.passive_rows] = 0
             if np.any(low > high) or np.any(ke < 0) or np.any(kd < 0):
                 raise ValueError("Invalid joint limit bounds or gains")
             parameters[:, 3], parameters[:, 4], parameters[:, 5], parameters[:, 6] = low, high, ke, kd

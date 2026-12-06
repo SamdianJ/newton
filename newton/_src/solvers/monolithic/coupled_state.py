@@ -322,7 +322,7 @@ class CoupledState(ArticulationState):
         # Native poses (rigid actors, floating roots) are initialized before validation, so reset
         # them in scratch: a failed reset leaves the state untouched.
         native = (
-            self.kinematics.ball_count
+            self.kinematics.relative_rotation_count
             or (self.rigid is not None and self.rigid.count)
             or (self.floating is not None and self.floating.count)
         )

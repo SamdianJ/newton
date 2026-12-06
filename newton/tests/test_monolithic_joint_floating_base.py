@@ -221,20 +221,6 @@ def test_mirrors_match_newton_fk(test, device):
 def test_rejections(test, device):
     """Unsupported floating-base inputs fail at construction or step with the joint or field named."""
 
-    cases = []
-
-    def free_below_root(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        builder.add_articulation(
-            [
-                builder.add_joint_revolute(-1, parent, axis=(0, 0, 1)),
-                builder.add_joint_free(child, parent=parent, label="inner_free"),
-            ]
-        )
-
-    cases.append((free_below_root, "FREE joint 'inner_free'.*not the world root"))
-
     def distance(builder):
         parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
         child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
@@ -242,11 +228,8 @@ def test_rejections(test, device):
             [builder.add_joint_free(parent), builder.add_joint_distance(parent, child, label="tether")]
         )
 
-    cases.append((distance, "Joint 'tether'.*DISTANCE"))
-    for edit, message in cases:
-        with test.subTest(message=message):
-            with test.assertRaisesRegex(ValueError, message):
-                ActorTable.from_model(floating_chain(device, edit=edit))
+    with test.assertRaisesRegex(ValueError, "Joint 'tether'.*DISTANCE"):
+        ActorTable.from_model(floating_chain(device, edit=distance))
 
     def kinematic(builder):
         builder.body_flags[0] = int(newton.BodyFlags.KINEMATIC)
