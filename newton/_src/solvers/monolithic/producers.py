@@ -12,6 +12,7 @@ import warp as wp
 from ...sim import JointType
 from . import ball
 from . import coupled_kernels as kernels
+from .articulation import D6_AXIS_TOL
 from .articulation_state import _predict, _recover_step
 from .contact import ContactStatus
 from .material_batch import _DeviceRecords
@@ -177,6 +178,31 @@ def _articulation_domain(
             for b in range(3):
                 value += rotations[i][a, b] * rn[i][a, b]
         if not (value > type(q[0])(1.0)):
+            wp.atomic_max(flags, 0, 1)
+
+
+@wp.kernel
+def _d6_domain(
+    joints: wp.array[int],
+    starts: wp.array[int],
+    angular_start: wp.array[int],
+    step: wp.array[Any],
+    axes_n: wp.array[Any],
+    axes: wp.array[Any],
+    half_pi: Any,
+    tol: Any,
+    flags: wp.array[int],
+):
+    j = joints[wp.tid()]
+    a, end = angular_start[j], starts[j + 1]
+    for i in range(a, end):
+        if wp.abs(step[i]) >= half_pi:
+            wp.atomic_max(flags, 0, 1)
+    if end - a == 3:
+        # On this bounded chart step the signed volume changes sign across a gimbal lock.
+        before = wp.dot(axes_n[a], wp.cross(axes_n[a + 1], axes_n[a + 2]))
+        after = wp.dot(axes[a], wp.cross(axes[a + 1], axes[a + 2]))
+        if wp.abs(after) <= tol or before * after <= step.dtype(0):
             wp.atomic_max(flags, 0, 1)
 
 
@@ -463,6 +489,23 @@ class ArticulationProducer(_Producer):
 
     def domain(self, solver, accepted, candidate, flags):
         k, obj = solver._kinematics, solver._objective
+        if k.d6_joints.size:
+            wp.launch(
+                _d6_domain,
+                k.d6_joints.size,
+                [
+                    k.d6_joints,
+                    k.starts,
+                    k.angular_start,
+                    solver._joint_step(candidate),
+                    obj.axes_n,
+                    k.world_axes,
+                    k.dtype(np.pi / 2),
+                    k.dtype(D6_AXIS_TOL),
+                    flags,
+                ],
+                device=k.device,
+            )
         wp.launch(
             _articulation_domain,
             max(k.count, k.bodies),

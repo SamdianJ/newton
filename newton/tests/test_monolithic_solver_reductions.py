@@ -176,7 +176,10 @@ def test_domain_boundary(test, device):
             rotations.assign(mats)
             flag.zero_()
             wp.launch(
-                _articulation_domain, 2, [q, qn, ids, types, rotations, rn, 1, dtype(np.pi / 2), flag], device=device
+                _articulation_domain,
+                2,
+                [q, qn, ids, types, rotations, rn, ids, q, dtype(np.pi / 2), flag],
+                device=device,
             )
             test.assertEqual(bool(flag.numpy()[0]), case in (1, 3, 4))
 
