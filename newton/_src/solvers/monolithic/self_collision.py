@@ -177,7 +177,7 @@ class SelfCollision:
         separator = np.full((1, 2), -1, dtype=np.int32)
         return np.concatenate((pairs, separator, excluded, separator, spacing))
 
-    def bind(self, articulation_actors):
+    def bind(self, articulation_actors, *, mimic=None):
         """Build the FP64 kinematics used for every overlap check (independent of the solver precision).
 
         Its construction evaluates FK at the Model coordinates, which the construction-time check uses.
@@ -186,7 +186,7 @@ class SelfCollision:
             return
         from .articulation import _TreeKinematics  # noqa: PLC0415
 
-        self._kinematics = _TreeKinematics(self.model, actors=articulation_actors, dtype=wp.float64)
+        self._kinematics = _TreeKinematics(self.model, actors=articulation_actors, dtype=wp.float64, mimic=mimic)
         self._model_poses = self._read_poses()
 
     def _read_poses(self):

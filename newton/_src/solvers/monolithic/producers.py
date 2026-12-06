@@ -330,6 +330,8 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
+        if solver._mimic is not None:
+            solver._mimic.expand(accepted, solver._joint_step(accepted))
         solver._floating.begin_step(state_in, accepted, solver._root_steps(accepted), obj, dt)
         solver._floating.begin_drive()
 
@@ -353,6 +355,8 @@ class ArticulationProducer(_Producer):
             ],
             device=solver.model.device,
         )
+        if solver._mimic is not None:
+            solver._mimic.expand(trial, solver._joint_step(trial))
         solver._floating.trial(
             solver._root_steps(accepted), trial, solver._root_steps(trial), direction, solver._problem.alpha
         )

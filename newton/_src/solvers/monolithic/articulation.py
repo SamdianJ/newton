@@ -336,7 +336,7 @@ class _TreeKinematics:
         "shape_flags",
     )
 
-    def __init__(self, model, *, actor=None, actors=None, extra_config=None, dtype=wp.float64):
+    def __init__(self, model, *, actor=None, actors=None, extra_config=None, dtype=wp.float64, mimic=None):
         if actors is not None:
             if actor is not None:
                 raise ValueError("Specify one mechanical view or a collection of trees")
@@ -354,8 +354,8 @@ class _TreeKinematics:
         empty = actor is not None and not actor.joint_indices and not actor.body_indices and not actor.dof_indices
         if not empty and ((actor is None and model.articulation_count != 1) or not model.joint_dof_count):
             raise ValueError("Monolithic articulation requires one nonempty tree")
-        if model.requires_grad or model.constraint_mimic_count or model.actuators:
-            raise ValueError("Monolithic articulation does not support autograd, mimic constraints or model actuators")
+        if model.requires_grad or model.actuators:
+            raise ValueError("Monolithic articulation does not support autograd or model actuators")
         if model.muscle_count:
             raise ValueError("Monolithic articulation does not support muscle forces")
         self.model, self.device = model, model.device
@@ -424,6 +424,15 @@ class _TreeKinematics:
             [(self.bodies, self.joints, self.count)]
             if actors is None and self.count
             else [(len(a.body_indices), len(a.joint_indices), a.dof_count) for a in (actors or ())]
+        )
+        self.projections = (
+            {}
+            if mimic is None
+            else {
+                i: mimic.projections[a.source_index]
+                for i, a in enumerate(actors)
+                if a.source_index in mimic.projections
+            }
         )
         self.tree_count = len(sizes)
         tree_bodies = np.r_[0, np.cumsum([s[0] for s in sizes])].astype(np.int32)
@@ -677,12 +686,15 @@ class _TreeKinematics:
         jt, jw, rotation = self.jt.numpy().reshape(-1, 3), self.jw.numpy().reshape(-1, 3), self.rotations.numpy()
         world_inertia = rotation @ v["body_inertia"].astype(self.numpy_dtype) @ rotation.transpose(0, 2, 1)
         body, dof, offset = 0, 0, 0
-        for bodies, _, count in self._tree_sizes:
+        for tree, (bodies, _, count) in enumerate(self._tree_sizes):
             t = jt[offset : offset + bodies * count].reshape(bodies, count, 3)
             w = jw[offset : offset + bodies * count].reshape(bodies, count, 3)
             effective_inertia = np.einsum("bni,bmi,b->nm", t, t, v["body_mass"][body : body + bodies])
             effective_inertia += np.einsum("bni,bij,bmj->nm", w, world_inertia[body : body + bodies], w)
             effective_inertia += np.diag(v["joint_armature"][dof : dof + count].astype(self.numpy_dtype))
+            if tree in self.projections:
+                projection = self.projections[tree].astype(self.numpy_dtype, copy=False)
+                effective_inertia = projection.T @ effective_inertia @ projection
             if not np.isfinite(effective_inertia).all() or np.linalg.eigvalsh(effective_inertia).min() <= 0:
                 raise ValueError("Articulation inertia must be positive definite on every free DOF")
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
@@ -955,6 +967,7 @@ def _link_variation(
     mass: wp.array[Any],
     second: wp.array[Any],
     force: wp.array[Any],
+    torque: wp.array[Any],
     h_arg: Any,
     energy: wp.array[Any],
     translation_gradient: wp.array[Any],
@@ -971,11 +984,15 @@ def _link_variation(
     dr = (rotation_step[b] - step_r[b]) * rn[b]
     rs = dr * second[b]
     energy[b] = (mass[b] * wp.dot(dt, dt) + _inner(rs, dr)) / (type(h)(2.0) * h * h) - wp.dot(force[b], com_step[b])
+    # Same incremental work estimate as the free rigid body; the residual uses the exact world torque.
+    e = rotation_step[b]
+    spin = type(dt)(e[2, 1] - e[1, 2], e[0, 2] - e[2, 0], e[1, 0] - e[0, 1])
+    energy[b] -= type(h)(0.5) * wp.dot(torque[b], spin)
     translation_gradient[b] = mass[b] * dt / (h * h) - force[b]
     translation_absolute[b] = abs3(mass[b] * dt / (h * h)) + abs3(force[b])
     a = rs * wp.transpose(r[b]) / (h * h)
-    rotation_gradient[b] = type(dt)(a[2, 1] - a[1, 2], a[0, 2] - a[2, 0], a[1, 0] - a[0, 1])
-    rotation_absolute[b] = axial_absolute(a)
+    rotation_gradient[b] = type(dt)(a[2, 1] - a[1, 2], a[0, 2] - a[2, 0], a[1, 0] - a[0, 1]) - torque[b]
+    rotation_absolute[b] = axial_absolute(a) + abs3(torque[b])
     if build_tangent:
         c = r[b] * second[b] * wp.transpose(predicted_r[b])
         local = (wp.identity(n=3, dtype=type(h)) * wp.trace(c) - (c + wp.transpose(c)) * type(h)(0.5)) / (h * h)
@@ -1088,7 +1105,7 @@ class ArticulationObjective:
             setattr(self, name, wp.zeros(n, dtype=k.dtype, device=device))
         # Step-start link poses and world joint axes, and the exact predicted
         # increments step_t = h v and step_r with R_p = (I + step_r) R_n.
-        for name in ("tn", "predicted_t", "step_t", "force", "gt", "gr", "gta", "gra"):
+        for name in ("tn", "predicted_t", "step_t", "force", "torque", "gt", "gr", "gta", "gra"):
             setattr(self, name, wp.zeros(b, dtype=k.vector, device=device))
         for name in ("rn", "predicted_r", "step_r", "kr"):
             setattr(self, name, wp.zeros(b, dtype=k.matrix, device=device))
@@ -1155,6 +1172,7 @@ class ArticulationObjective:
                 k.mass,
                 k.second,
                 self.force,
+                self.torque,
                 k.dtype(h) if dt_buffer is None else dt_buffer,
                 self.link_energy,
                 self.gt,

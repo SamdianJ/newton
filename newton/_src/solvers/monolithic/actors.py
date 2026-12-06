@@ -207,13 +207,38 @@ def _joint_name(model, joint):
     return f"{label!r} (index {joint})" if label else f"index {joint}"
 
 
+def _tree_joint_mask(model):
+    starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
+    if (
+        starts.shape != (model.articulation_count + 1,)
+        or ends.shape != (model.articulation_count,)
+        or starts[-1] != model.joint_count
+        or np.any(starts < 0)
+        or np.any(ends <= starts[:-1])
+        or np.any(ends > starts[1:])
+    ):
+        raise ValueError("Invalid articulation joint ranges")
+    owned = np.zeros(model.joint_count, dtype=bool)
+    for start, end in zip(starts[:-1], ends, strict=True):
+        owned[start:end] = True
+    return owned
+
+
 def _joint_layout(model):
     """Validate Model prefixes before distinguishing scalar joints from FREE coordinates."""
     types = model.joint_type.numpy()
     if types.shape != (model.joint_count,):
         raise ValueError("Invalid joint_type")
     supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.FREE]
-    unsupported = np.flatnonzero(~np.isin(types, supported))
+    owned = _tree_joint_mask(model)
+    active_extra = np.flatnonzero(~owned & model.joint_enabled.numpy())
+    if active_extra.size:
+        j = active_extra[0]
+        parent, child = model.joint_parent.numpy()[j], model.joint_child.numpy()[j]
+        raise ValueError(
+            f"Unsupported Newton loop {JointType(int(types[j])).name} {_joint_name(model, j)}, endpoints ({parent}, {child})"
+        )
+    unsupported = np.flatnonzero(owned & ~np.isin(types, supported))
     if unsupported.size:
         joint = int(unsupported[0])
         raise ValueError(
@@ -223,6 +248,12 @@ def _joint_layout(model):
     free, moving = types == JointType.FREE, types != JointType.FIXED
     widths = np.where(free, 7, moving.astype(int))
     speeds = np.where(free, 6, moving.astype(int))
+    actual_dimensions = model.joint_dof_dim.numpy()
+    if model.joint_count and actual_dimensions.shape != (model.joint_count, 2):
+        raise ValueError("Invalid joint_dof_dim")
+    # A disabled extra edge retains the public Model slots allocated by its type.
+    for j in np.flatnonzero(~owned):
+        speeds[j], widths[j] = JointType(int(types[j])).dof_count(int(sum(actual_dimensions[j])))
     prefixes = []
     for name, sizes, count in (
         ("joint_q_start", widths, model.joint_coord_count),
@@ -237,8 +268,7 @@ def _joint_layout(model):
     dimensions = np.stack(
         (np.where(free, 3, types == JointType.PRISMATIC), np.where(free, 3, types == JointType.REVOLUTE)), axis=1
     )
-    actual_dimensions = model.joint_dof_dim.numpy()
-    if not np.array_equal(actual_dimensions, dimensions) and not (
+    if not np.array_equal(actual_dimensions[owned], dimensions[owned]) and not (
         model.joint_count == 0 and actual_dimensions.size == 0
     ):
         raise ValueError("Invalid joint_dof_dim")
@@ -327,22 +357,16 @@ class ActorTable:
         """Classify mechanical trees and independently owned rigid/material actors."""
         types, qs, vs, ts = _joint_layout(model)
         starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
-        if (
-            starts.shape != (model.articulation_count + 1,)
-            or ends.shape != (model.articulation_count,)
-            or starts[0] != 0
-            or starts[-1] != model.joint_count
-            or not np.array_equal(ends, starts[1:])
-            or np.any(np.diff(starts) <= 0)
-        ):
-            raise ValueError("Every joint must have exactly one articulation owner")
         parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
         flags, worlds = model.body_flags.numpy(), model.body_world.numpy()
         shape_bodies = model.shape_body.numpy()
         if np.any(shape_bodies < -1) or np.any(shape_bodies >= model.body_count):
             raise ValueError("Invalid shape body owner")
         masses, inertias = model.body_mass.numpy(), model.body_inertia.numpy().astype(float)
-        if not model.joint_enabled.numpy().all() or not np.isin(flags, [BodyFlags.DYNAMIC, BodyFlags.KINEMATIC]).all():
+        if (
+            not model.joint_enabled.numpy()[_tree_joint_mask(model)].all()
+            or not np.isin(flags, [BodyFlags.DYNAMIC, BodyFlags.KINEMATIC]).all()
+        ):
             raise ValueError("Actors require enabled joints and supported body flags")
         material_mode = materials is not None and bool(materials.cloth or materials.cable)
         actor_worlds = np.r_[worlds, model.particle_world.numpy()]

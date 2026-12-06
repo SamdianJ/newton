@@ -1,0 +1,325 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check constrained joint dynamics through the public step and state API."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.mujoco.enums import EqType
+from newton._src.solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
+from newton._src.solvers.mujoco.utils import mjc_add_equality_loop_joint
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+
+def sliders(count=2):
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+    joints = [builder.add_joint_fixed(-1, root)]
+    for i in range(count):
+        body = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+        joints.append(builder.add_joint_prismatic(root, body, axis="x", limit_ke=0, limit_kd=0, label=f"slider{i}"))
+    builder.add_articulation(joints)
+    return builder, joints[1:]
+
+
+def test_mimic_load(test, device):
+    """Transfer a follower load to both unit masses and recover its reaction."""
+    builder, (leader, follower) = sliders()
+    builder.add_constraint_mimic(follower, leader)
+    model = builder.finalize(device=device)
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        solver = SolverMonolithic(model, friction_velocity_scale=0.01, precision=precision)
+        state = solver.create_state(dt=0.01)
+        control = model.control()
+        control.joint_f.assign([0, 1])
+        for i in range(1, 101):
+            solver.step(state, state, control, dt=0.01)
+            test.assertEqual(solver.last_stats.status, solver.Status.SUCCESS)
+            np.testing.assert_allclose(state.joint_q.numpy(), 0.000025 * i * (i + 1), rtol=1e-5)
+            np.testing.assert_allclose(state.joint_qd.numpy(), 0.005 * i, rtol=1e-5)
+            np.testing.assert_allclose(state._monolithic_coupled.mimic_force.numpy(), [-0.5], rtol=1e-5)
+
+
+def test_equality_import(test, device):
+    """Reject enabled geometric equalities before stepping and identify the original input."""
+    for kind in (EqType.CONNECT, EqType.WELD):
+        builder, _ = sliders()
+        _register_equality_constraint_attributes(builder)
+        _add_equality_constraint(builder, kind, body1=1, body2=2, label="closure")
+        with test.assertRaisesRegex(ValueError, rf"{kind.name}.*closure.*1.*2"):
+            SolverMonolithic(builder.finalize(device=device), friction_velocity_scale=0.01)
+
+
+def test_chain_and_checkpoint(test, device):
+    """Reduce chained negative ratios, offsets and locked followers, then reject a corrupt checkpoint."""
+    builder, (root, mid, tip, locked) = sliders(4)
+    builder.add_constraint_mimic(tip, mid, -0.125, 0.5)
+    builder.add_constraint_mimic(mid, root, 0.25, -2)
+    builder.add_constraint_mimic(locked, tip, 0.0625, 0)
+    builder.joint_q[:] = [0, 0.25, 0, 0.0625]
+    model = builder.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    control = model.control()
+    control.joint_f.assign([0, 0, 6, 1])
+    solver.step(state, state, control, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_qd.numpy(), [-0.01, 0.02, 0.01, 0], atol=1e-8)
+    np.testing.assert_allclose(solver.get_mimic_forces(state)["force"], [-5, -0.5, -1], atol=1e-6)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "state.npz"
+        solver.save_checkpoint(state, path)
+        with np.load(path) as saved:
+            data = dict(saved)
+        for key in ("joint_q", "history.bound_q"):
+            data[key][1] += 0.01
+        np.savez(path, **data)
+        before = state.joint_q.numpy().copy()
+        with test.assertRaisesRegex(ValueError, "mimic"):
+            solver.load_checkpoint(state, path)
+        np.testing.assert_array_equal(state.joint_q.numpy(), before)
+
+
+def test_import_paths(test, device):
+    """Apply an affine MJCF equality exactly once with and without its projected mimic."""
+    xml = """<mujoco><option gravity="0 0 0"/><worldbody><body name="base"><geom type="sphere" size=".1"/>
+    <body name="a"><joint name="leader" type="slide" axis="1 0 0" ref=".2"/>
+    <geom type="sphere" size=".1" mass="1"/></body>
+    <body name="b"><joint name="follower" type="slide" axis="1 0 0" ref="-.1"/>
+    <geom type="sphere" size=".1" mass="1"/></body></body></worldbody>
+    <equality><joint name="gear" joint1="follower" joint2="leader" polycoef="0 -2 0 0 0"/></equality></mujoco>"""
+    for convert in (False, True):
+        builder = newton.ModelBuilder()
+        _register_equality_constraint_attributes(builder)
+        builder.add_mjcf(xml, convert_mjc_equality_constraints=convert, floating=False)
+        builder.shape_flags[:] = [0] * len(builder.shape_flags)
+        builder.joint_limit_ke[:] = builder.joint_limit_kd[:] = [0] * builder.joint_dof_count
+        model = builder.finalize(device=device)
+        solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+        state = solver.create_state(dt=0.01)
+        ctrl = model.control()
+        ctrl.joint_f.assign([5, 0])
+        solver.step(state, state, ctrl, dt=0.01)
+        test.assertTrue(solver.last_stats.converged)
+        np.testing.assert_allclose(state.joint_qd.numpy(), [0.01, -0.02], atol=1e-7)
+        np.testing.assert_allclose(solver.get_mimic_forces(state)["force"], [-2], rtol=1e-5)
+
+
+def test_invalid_relations(test, device):
+    """Identify topology, position, velocity, and limit conflicts before stepping."""
+    for why in ("Cyclic", "Conflicting", "positions", "velocities", "intersection"):
+        b, (l, f) = sliders()
+        b.add_constraint_mimic(f, l)
+        if why == "Cyclic":
+            b.add_constraint_mimic(l, f)
+        elif why == "Conflicting":
+            b.add_constraint_mimic(f, l)
+        elif why == "positions":
+            b.joint_q[1] = 0.05
+        elif why == "velocities":
+            b.joint_qd[0] = 1
+        else:
+            b.joint_limit_upper[0], b.joint_limit_lower[1] = 0, 1
+        with test.assertRaisesRegex(ValueError, why):
+            SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+
+
+def test_disabled_constraints(test, device):
+    """Skip disabled extra relations while preserving the open-chain step."""
+    b, (l, f) = sliders()
+    b.add_constraint_mimic(f, l, enabled=False)
+    b.add_joint_ball(1, 2, enabled=False)
+    _register_equality_constraint_attributes(b)
+    _add_equality_constraint(b, EqType.WELD, body1=1, body2=2, enabled=False)
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    force = ctrl.joint_f.numpy().copy()
+    force[0] = 1
+    ctrl.joint_f.assign(force)
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_q.numpy()[:2], [0.0001, 0], atol=1e-9)
+
+
+def test_follower_impedance(test, device):
+    """Reflect follower inertia, damping and a saturated drive into the independent coordinate."""
+    b, (leader, follower) = sliders()
+    b.add_constraint_mimic(follower, leader, coef1=-2)
+    b.joint_armature[1], b.joint_damping[1] = 2, 10
+    b.joint_target_mode[1] = int(newton.JointTargetMode.POSITION)
+    b.joint_target_ke[1], b.joint_effort_limit[1] = 8, 0.5
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(
+        model, friction_velocity_scale=0.01, joint_terms=SolverMonolithic.JointTerms(implicit_pd=True)
+    )
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    ctrl.joint_target_q.assign([0, 2])
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    # M = 1 + 4*(1+2), D = 4*10, Q = -2*0.5.
+    rate = -0.01 / (13 + 0.01 * 40)
+    np.testing.assert_allclose(state.joint_qd.numpy(), [rate, -2 * rate], rtol=1e-5)
+
+
+def test_massless_follower(test, device):
+    """Accept positive independent inertia when the full tree inertia is singular."""
+    b, (leader, follower) = sliders()
+    b.body_mass[2], b.body_inertia[2] = 0, wp.mat33(0)
+    b.add_constraint_mimic(follower, leader)
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    ctrl.joint_f.assign([0, 1])
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_q.numpy(), [0.0001, 0.0001], rtol=1e-5)
+
+
+def test_cross_tree_raw_rows(test, device):
+    """Identify every enabled cross-tree equality in the original two-slider reproducer."""
+    for kind in (EqType.CONNECT, EqType.WELD, EqType.JOINT):
+        b = newton.ModelBuilder(gravity=(0, 0, 0))
+        for _ in range(2):
+            body = b.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+            b.add_articulation([b.add_joint_prismatic(-1, body, axis="x", limit_ke=0, limit_kd=0)])
+        _register_equality_constraint_attributes(b)
+        _add_equality_constraint(b, kind, body1=0, body2=1, joint1=0, joint2=1, polycoef=[0, 1, 0, 0, 0], label="cross")
+        with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*cross.*0.*1"):
+            SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+
+
+def test_equal_labels(test, device):
+    """Retain two independent MJCF rows carrying the same label."""
+    b, (leader, a, b_joint) = sliders(3)
+    _register_equality_constraint_attributes(b)
+    for follower in (a, b_joint):
+        _add_equality_constraint(
+            b, EqType.JOINT, joint1=follower, joint2=leader, polycoef=[0, 1, 0, 0, 0], label="gear"
+        )
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    ctrl = model.control()
+    ctrl.joint_f.assign([3, 0, 0])
+    solver.step(state, state, ctrl, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_qd.numpy(), [0.01] * 3, rtol=1e-5)
+    reactions = solver.get_mimic_forces(state)
+    test.assertEqual(len(set(reactions["sources"])), 2)
+    np.testing.assert_allclose(reactions["force"], [1, 1], rtol=1e-5)
+
+
+def test_projected_closures(test, device):
+    """Report the authoring row when a geometric equality also produced a loop joint."""
+    for kind in (EqType.CONNECT, EqType.WELD):
+        b, _ = sliders()
+        _register_equality_constraint_attributes(b)
+        mjc_add_equality_loop_joint(b, kind, 1, 2, wp.vec3(0), wp.transform_identity(), 1, "closure", True, {})
+        with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*closure.*1.*2.*projection"):
+            SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+
+
+def test_offset_wrench(test, device):
+    """Match a point load applied at a fixed child to its equivalent parent COM wrench."""
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    bodies = [b.add_link(mass=1, inertia=wp.diag(wp.vec3(1))) for _ in range(2)]
+    b.add_articulation(
+        [
+            b.add_joint_revolute(-1, bodies[0], axis="z", limit_ke=0, limit_kd=0),
+            b.add_joint_fixed(*bodies, parent_xform=wp.transform((0.2, 0, 0), wp.quat_identity())),
+        ]
+    )
+    b.joint_q[0], b.joint_qd[0] = 0.37, 0.5
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    point, com = (solver.create_state(dt=0.0001) for _ in range(2))
+    arm = point.body_q.numpy()[1, :3] - point.body_q.numpy()[0, :3]
+    force = np.array([-1.0, 2.0, 0.0])
+    torque = np.cross(arm, force)
+    twist = point.body_qd.numpy()
+    np.testing.assert_allclose(force @ twist[1, :3], force @ twist[0, :3] + torque @ twist[0, 3:], rtol=1e-6)
+    point.body_f.assign([np.zeros(6), np.r_[force, np.zeros(3)]])
+    com.body_f.assign([np.r_[force, torque], np.zeros(6)])
+    for state in (point, com):
+        solver.step(state, state, model.control(), dt=0.0001)
+        test.assertTrue(solver.last_stats.converged)
+    # The world's point-force moment arm rotates during the implicit step.
+    # Its first-order change in torque is bounded by |r| |F| |delta angle|.
+    speed_delta = abs(point.joint_qd.numpy()[0] - com.joint_qd.numpy()[0])
+    test.assertLess(speed_delta, 0.0001 * np.linalg.norm(arm) * np.linalg.norm(force) * 0.00006)
+
+
+def test_scalar_modes(test, device):
+    """Compare single-mode, combined and explicit efforts against one implicit Euler step."""
+    modes = newton.JointTargetMode
+    for mode, expected in (
+        (modes.POSITION, 0.01 * 10 / 1.021),
+        (modes.VELOCITY, 0.01 * 2 / 1.02),
+        (modes.POSITION_VELOCITY, 0.01 * 12 / 1.021),
+        (modes.EFFORT, 0.01 * 3),
+    ):
+        b, _ = sliders(1)
+        b.joint_target_mode[0] = int(mode)
+        b.joint_target_ke[0], b.joint_target_kd[0] = 10, 2
+        model = b.finalize(device=device)
+        solver = SolverMonolithic(
+            model, friction_velocity_scale=0.01, joint_terms=SolverMonolithic.JointTerms(implicit_pd=True)
+        )
+        state = solver.create_state(dt=0.01)
+        ctrl = model.control()
+        ctrl.joint_target_q.fill_(1 if mode != modes.VELOCITY else -100)
+        ctrl.joint_target_qd.fill_(1 if mode != modes.POSITION else -100)
+        if mode == modes.EFFORT:
+            ctrl.joint_f.fill_(3)
+        solver.step(state, state, ctrl, dt=0.01)
+        test.assertTrue(solver.last_stats.converged)
+        np.testing.assert_allclose(state.joint_qd.numpy(), [expected], rtol=1e-6)
+
+
+def test_link_torque(test, device):
+    """Transmit a fixed child's pure world torque through its parent hinge."""
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    a, c = [b.add_link(mass=1, inertia=wp.diag(wp.vec3(1))) for _ in range(2)]
+    b.add_articulation([b.add_joint_revolute(-1, a, axis="z", limit_ke=0, limit_kd=0), b.add_joint_fixed(a, c)])
+    model = b.finalize(device=device)
+    solver = SolverMonolithic(model, friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    state.body_f.assign([[0] * 6, [0, 0, 0, 0, 0, 2]])
+    solver.step(state, state, model.control(), dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    np.testing.assert_allclose(state.joint_qd.numpy(), [0.01], rtol=1e-6)
+    test.assertEqual(solver.last_stats.variational["energy_acceptance"], "heuristic")
+
+
+class TestMonolithicJointMimic(unittest.TestCase):
+    pass
+
+
+for fn in (
+    test_mimic_load,
+    test_equality_import,
+    test_chain_and_checkpoint,
+    test_import_paths,
+    test_invalid_relations,
+    test_disabled_constraints,
+    test_follower_impedance,
+    test_massless_follower,
+    test_cross_tree_raw_rows,
+    test_equal_labels,
+    test_projected_closures,
+    test_offset_wrench,
+    test_scalar_modes,
+    test_link_torque,
+):
+    add_function_test(TestMonolithicJointMimic, fn.__name__, fn, devices=get_test_devices())

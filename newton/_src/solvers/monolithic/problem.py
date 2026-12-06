@@ -585,6 +585,8 @@ class _MonolithicProblem:
             solver._complete_a.zero_()
             for producer in self.producers:
                 producer.magnitude(solver, solver._complete_a)
+            if solver._mimic is not None:
+                solver._mimic.reduce(solver._complete_r, solver._complete_a)
             # Refresh packed views only after producers have written this evaluation.
             for source, target in self._evaluation_copies.values():
                 wp.copy(target, source)

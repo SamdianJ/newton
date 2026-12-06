@@ -64,12 +64,13 @@ def _gather_joint_targets(
     v: wp.array[float],
     targets: wp.array[int],
     dofs: wp.array[int],
+    mode: wp.array[int],
     local_q: wp.array[float],
     local_v: wp.array[float],
 ):
     i = wp.tid()
-    local_q[i] = q[targets[i]]
-    local_v[i] = v[dofs[i]]
+    local_q[i] = q[targets[i]] if mode[i] != JointTargetMode.VELOCITY else 0.0
+    local_v[i] = v[dofs[i]] if mode[i] != JointTargetMode.POSITION else 0.0
 
 
 class JointParameters:
@@ -165,12 +166,15 @@ class JointParameters:
                 raise ValueError("Invalid joint_target_mode")
             mode = modes.numpy()[list(dofs)]
             mode[root_rows] = int(JointTargetMode.NONE)
-            if np.any(mode[driven != 0] != int(JointTargetMode.POSITION_VELOCITY)) or np.any(
-                ~np.isin(
-                    mode[driven == 0], [JointTargetMode.NONE, JointTargetMode.EFFORT, JointTargetMode.POSITION_VELOCITY]
-                )
-            ):
-                raise ValueError("Implicit PD requires POSITION_VELOCITY mode")
+            if not np.isin(mode, [int(m) for m in JointTargetMode]).all():
+                raise ValueError("Unknown scalar joint target mode")
+            if np.any((mode == int(JointTargetMode.NONE)) & (driven != 0)):
+                raise ValueError("NONE joint target mode cannot supply implicit gains")
+            position = np.isin(mode, [JointTargetMode.POSITION, JointTargetMode.POSITION_VELOCITY])
+            velocity = position | (mode == int(JointTargetMode.VELOCITY))
+            kp, kd = np.where(position, kp, 0), np.where(velocity, kd, 0)
+            driven = ((kp > 0) | (kd > 0)).astype(np.int32)
+            self.mode = wp.array(mode, dtype=int, device=model.device)
             effort, speed = read("joint_effort_limit"), read("joint_velocity_limit")
             if np.any(effort[driven != 0] <= 0) or np.any(speed[driven != 0] <= 0):
                 raise ValueError("Driven joint effort/velocity limits must be positive")
@@ -255,6 +259,7 @@ class JointParameters:
                 control.joint_target_qd,
                 self.target_map,
                 self.dof_map,
+                self.mode,
                 self.target_q,
                 self.target_qd,
             ],

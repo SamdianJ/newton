@@ -29,7 +29,9 @@ class CoupledState(ArticulationState):
         cable_contact=False,
         tet_contact=False,
         floating=None,
+        mimic=None,
     ):
+        self.mimic = mimic
         self.actors = actors
         self.rigid = rigid
         self.floating = floating
@@ -70,6 +72,8 @@ class CoupledState(ArticulationState):
             force_valid=((1,), wp.int32),
             precision=((1,), wp.int32),
         )
+        if mimic is not None:
+            self.schema["mimic_force"] = ((mimic.rows.size,), self.dtype)
         self.cloth_contact = cloth_contact
         if cloth_contact:
             self.version = 8
@@ -318,7 +322,7 @@ class CoupledState(ArticulationState):
         # Native poses (rigid actors, floating roots) are initialized before validation, so reset
         # them in scratch: a failed reset leaves the state untouched.
         native = (self.rigid is not None and self.rigid.count) or (self.floating is not None and self.floating.count)
-        if self.materials is not None or native:
+        if self.materials is not None or native or self.mimic is not None:
             scratch = self._copy_unchecked(state)
             self._reset(scratch, dt=dt)
             if self.rigid is not None and self.rigid.count:
@@ -334,6 +338,10 @@ class CoupledState(ArticulationState):
             self.floating.initialize(state)
 
     def _reset(self, state, *, dt):
+        if self.mimic is not None:
+            self.mimic.check_state(state)
+            self.mimic.expand(state)
+            getattr(state, self.namespace).mimic_force.zero_()
         super().reset(state, dt=dt)
         history = getattr(state, self.namespace)
         if self.materials is not None:
