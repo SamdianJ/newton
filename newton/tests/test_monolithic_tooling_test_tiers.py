@@ -257,6 +257,62 @@ class TestTestTiers(unittest.TestCase):
         manifest = self.repo.commit("asset/monolithic/files.sha256", "b  x\n")
         self.assertEqual(self.affected(manifest), ["newton/tests/test_monolithic_assets.py"])
 
+    def test_data_file_named_only_by_another_data_file(self):
+        """A recipe that only a frozen gate file names (by hash) selects the test that reads the gate file; a document
+        that mentions the recipe does not pass the change on to what names the document."""
+        write(self.repo.root, "scripts/monolithic_reference/fixtures/recipe_v1.json", "{}\n")
+        write(self.repo.root, "scripts/monolithic_reference/fixtures/README.md", "recipe_v1.json is the recipe.\n")
+        write(self.repo.root, "newton/tests/test_monolithic_readme.py", 'DOC = "fixtures/README.md"\n')
+        write(
+            self.repo.root,
+            "scripts/monolithic_reference/fixtures/gates_frozen_v1.json",
+            '{"recipes_sha256": {"recipe_v1.json": "abc"}}\n',
+        )
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_frozen.py",
+            'GATES = "scripts/monolithic_reference/fixtures/gates_frozen_v1.json"\n',
+        )
+        self.repo.base = self.repo.commit("README", "a gate file naming a recipe\n")
+        recipe = self.repo.commit("scripts/monolithic_reference/fixtures/recipe_v1.json", '{"k": 1}\n')
+        self.assertEqual(self.affected(recipe), ["newton/tests/test_monolithic_frozen.py"])
+
+    def test_file_name_templates_select_their_data_files(self):
+        """A data file an f-string template names selects the template's file; a template without a literal prefix
+        (it would match any file) or without a literal extension (an attribute name) selects nothing."""
+        write(self.repo.root, "scripts/monolithic_reference/fixtures/material_v7.json", "{}\n")
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_versions.py",
+            'def recipe(version):\n    return f"fixtures/material_v{version}.json"\n',
+        )
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_outputs.py",
+            'def output(root, name):\n    return root / f"{name}.json"\n\n\n'
+            'def key(name):\n    return f"material_{name}"\n',
+        )
+        self.repo.base = self.repo.commit("README", "templates\n")
+        material = self.repo.commit("scripts/monolithic_reference/fixtures/material_v7.json", '{"k": 1}\n')
+        self.assertEqual(self.affected(material), ["newton/tests/test_monolithic_versions.py"])
+
+    def test_code_string_imports_count(self):
+        """A code string run in a child interpreter that imports a module outside the expanded packages depends on
+        it; a string that mentions import but is not code adds nothing and does not fail."""
+        write(self.repo.root, "newton/tests/test_monolithic_helper.py", "H = 1\n")
+        write(
+            self.repo.root,
+            "newton/tests/test_monolithic_probe_helper.py",
+            'PROBE = r"""\ndef main():\n    from newton.tests import test_monolithic_helper as helper\n'
+            '    print(helper.H)\n"""\nMESSAGE = "cannot import the solver"\n',
+        )
+        self.repo.base = self.repo.commit("README", "a probe\n")
+        helper = self.repo.commit("newton/tests/test_monolithic_helper.py", "H = 2\n")
+        self.assertEqual(
+            self.affected(helper),
+            ["newton/tests/test_monolithic_helper.py", "newton/tests/test_monolithic_probe_helper.py"],
+        )
+
     def test_untracked_files_make_a_head_selection_refuse(self):
         write(self.repo.root, "newton/tests/test_monolithic_untracked.py", "import unittest\n")
         with self.assertRaisesRegex(RuntimeError, "not a clean"):
@@ -276,6 +332,16 @@ class TestTestTiers(unittest.TestCase):
             ):
                 test_tiers.collect(cuda=True, require_cuda=True)
             self.assertEqual(seen[-1], expected)
+
+    def test_slow_entries_have_a_known_disposition(self):
+        entry = {"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long", "guarded_by": ["x"]}
+        for disposition in (None, "Whole", "split"):
+            with self.subTest(disposition=disposition):
+                self.repo.lists(slow=[{**entry, "disposition": disposition} if disposition else entry])
+                with self.assertRaisesRegex(ValueError, "'disposition' is not one of"):
+                    test_tiers.slow_tests()
+        self.repo.lists(slow=[{**entry, "disposition": "shortened"}])
+        self.assertEqual(list(test_tiers.slow_tests()), ["TestJoint.test_joint"])
 
     def test_whole_slow_entries_name_their_gap(self):
         entry = {"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long", "guarded_by": ["x"]}
@@ -325,7 +391,16 @@ class TestTestTiers(unittest.TestCase):
 
     def test_cpu_unit_drops_slow_tests_and_lists_expected_skips(self):
         self.repo.lists(
-            slow=[{"id": "TestJoint.test_joint", "seconds": {"cpu": 45.0}, "reason": "long", "guarded_by": ["x"]}],
+            slow=[
+                {
+                    "id": "TestJoint.test_joint",
+                    "seconds": {"cpu": 45.0},
+                    "reason": "long",
+                    "guarded_by": ["x"],
+                    "disposition": "whole",
+                    "gap": "none",
+                }
+            ],
             skips=[{"id": "TestPipeline.test_cuda_path", "kinds": ["cpu-unit"], "reason": "needs CUDA"}],
         )
         head = self.repo.commit("README", "lists\n")

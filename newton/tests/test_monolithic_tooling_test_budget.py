@@ -27,7 +27,13 @@ JUNIT = """<?xml version="1.0" encoding="utf-8"?>
 
 
 def entry(test):
-    return {"id": test, "seconds": {"cpu": 100.0}, "reason": "r", "guarded_by": ["TestA.test_fast_cpu"]}
+    return {
+        "id": test,
+        "seconds": {"cpu": 100.0},
+        "reason": "r",
+        "guarded_by": ["TestA.test_fast_cpu"],
+        "disposition": "shortened",
+    }
 
 
 class TestCheckTestBudget(unittest.TestCase):

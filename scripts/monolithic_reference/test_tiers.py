@@ -3,7 +3,8 @@
 
 """Test tiers of the Monolithic component tests: which tests a unit run selects (stage TT, PRD section 3).
 
-    python -m scripts.monolithic_reference.test_tiers select --kind cpu-unit|cpu-affected|cuda-affected [--base B] [--head H]
+    python -m scripts.monolithic_reference.test_tiers select --kind cpu-unit|cpu-affected|cuda-affected \
+        [--base B] [--head H]
     python -m scripts.monolithic_reference.test_tiers affected --base B [--head H]
 
 Every test in ``newton/tests/test_monolithic_*.py`` is a unit test unless the slow list
@@ -20,15 +21,22 @@ Every test in ``newton/tests/test_monolithic_*.py`` is a unit test unless the sl
 
 Test ids are ``Class.test_name``, as the newton.tests junit writes them; a duplicated id raises. A test file is
 affected when it changed, or when it depends on a changed (also added or deleted) Python module directly or through
-other modules at any depth: by an import (function-level imports and the runtime
-``newton.solvers.experimental.monolithic`` alias included), or by a string literal that names the module (dotted,
-as for ``python -m``, or as a path; a string naming a package depends on every module under it, as a code string
-run in a child interpreter or ``pkgutil`` over the package does, for the Monolithic solver and reference script
-packages only; docstrings do not count; a relative
-``import_module(".x", __package__)`` is an import). A changed data file under ``newton/``, ``scripts/`` or
-``asset/`` starts from every Python file whose source names it; a changed ``pyproject.toml`` or ``uv.lock`` affects
-every test. The same rules as the harness's ``affected_tests.py``. ``cuda-affected`` needs CUDA in the collecting
-process (without it no CUDA test is collected).
+other modules at any depth:
+
+- by an import: function-level imports, the runtime ``newton.solvers.experimental.monolithic`` alias, a relative
+  ``import_module(".x", __package__)`` and the imports of a code string (a string literal that parses as Python,
+  run in a child interpreter) included;
+- by a string literal that names the module, dotted (as for ``python -m``) or as a path. A string naming the
+  Monolithic solver or reference script package (or a package under them) depends on every module under it, as a
+  code string or ``pkgutil`` over the package does; other package names are file paths. Docstrings do not count.
+
+A changed data file under ``newton/``, ``scripts/`` or ``asset/`` also changes every tracked data file there that
+names it (a frozen gate file listing recipe hashes; documents such as ``README.md`` only mention files), transitively,
+and starts from every Python file whose source names one of them or holds an f-string file-name template that
+matches (``f"material_acceptance_v{version}.json"``: the last path component, with at least three literal characters
+before the first placeholder and a literal file extension). A changed
+``pyproject.toml`` or ``uv.lock`` affects every test. The same rules as the harness's ``affected_tests.py``.
+``cuda-affected`` needs CUDA in the collecting process (without it no CUDA test is collected).
 
 Expected skips are the selected tests skipped by a decorator where they are collected (CUDA-only classes, device
 placeholders) and those the expected-skip list (``newton/tests/monolithic_expected_skips.json``) names for the
@@ -54,6 +62,8 @@ TEST_PATTERN = "test_monolithic_*.py"
 SLOW_LIST = "newton/tests/monolithic_slow_tests.json"
 EXPECTED_SKIPS = "newton/tests/monolithic_expected_skips.json"
 KINDS = ("cpu-unit", "cpu-affected", "cuda-affected")
+DOCUMENTS = (".md", ".rst")  # data files that mention other files without reading them
+DISPOSITIONS = ("shortened", "whole")  # a long version split off a unit test, or a test kept whole in slow
 REQUIRE_CUDA = True  # cuda-affected refuses a collecting process without CUDA (tooling tests turn it off)
 # Modules a runtime import makes available under another name (newton/solvers.py loads the package lazily).
 ALIASES = {"newton.solvers.experimental.monolithic": "newton._src.solvers.monolithic"}
@@ -160,10 +170,13 @@ def _load_list(path, key, fields):
 
 
 def slow_tests():
-    """{test id: entry} of the slow list (measured seconds, reason, what guards the function in the fast tier); an
-    entry kept whole in slow must also name its fast-tier gap."""
+    """{test id: entry} of the slow list (measured seconds, reason, what guards the function in the fast tier, and a
+    disposition); an entry kept whole in slow must also name its fast-tier gap."""
     entries = _load_list(SLOW_LIST, "tests", ("id", "seconds", "reason", "guarded_by"))
-    missing = sorted(i for i, e in entries.items() if e.get("disposition") == "whole" and not e.get("gap"))
+    unknown = sorted(i for i, e in entries.items() if e.get("disposition") not in DISPOSITIONS)
+    if unknown:
+        raise ValueError(f"{SLOW_LIST}: entries whose 'disposition' is not one of {DISPOSITIONS}: {unknown[:5]}")
+    missing = sorted(i for i, e in entries.items() if e["disposition"] == "whole" and not e.get("gap"))
     if missing:
         raise ValueError(f"{SLOW_LIST}: whole slow entries without a 'gap': {missing[:5]}")
     return entries
@@ -192,43 +205,57 @@ def _module_name(path):
     return ".".join(parts)
 
 
-def _imports(path, module, source):
-    """Module names a file imports, at any level of the file, relative imports resolved; a relative
+def _import_names(node, package):
+    """Module names one node imports, relative imports resolved against ``package``; a relative
     ``importlib.import_module(".x", __package__)`` counts as an import."""
-    package = module if path.endswith("__init__.py") else module.rpartition(".")[0]
-    found = set()
-    for node in ast.walk(ast.parse(source, filename=path)):
-        if (
-            isinstance(node, ast.Call)
-            and getattr(node.func, "attr", getattr(node.func, "id", None)) == "import_module"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and node.args[0].value.startswith(".")
-        ):
-            name = node.args[0].value
-            level = len(name) - len(name.lstrip("."))
+    if (
+        isinstance(node, ast.Call)
+        and getattr(node.func, "attr", getattr(node.func, "id", None)) == "import_module"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value.startswith(".")
+    ):
+        name = node.args[0].value
+        level = len(name) - len(name.lstrip("."))
+        anchor = package.split(".")
+        anchor = anchor[: len(anchor) - (level - 1)] if level > 1 else anchor
+        return {".".join([*anchor, name.lstrip(".")]) if name.lstrip(".") else ".".join(anchor)}
+    if isinstance(node, ast.Import):
+        return {alias.name for alias in node.names}
+    if isinstance(node, ast.ImportFrom):
+        if node.level:
             anchor = package.split(".")
-            anchor = anchor[: len(anchor) - (level - 1)] if level > 1 else anchor
-            found.add(".".join([*anchor, name.lstrip(".")]) if name.lstrip(".") else ".".join(anchor))
-        if isinstance(node, ast.Import):
-            found.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                anchor = package.split(".")
-                anchor = anchor[: len(anchor) - (node.level - 1)] if node.level > 1 else anchor
-                base = ".".join([*anchor, node.module] if node.module else anchor)
-            else:
-                base = node.module or ""
-            found.add(base)
-            found.update(f"{base}.{alias.name}" for alias in node.names)
-    return found
+            anchor = anchor[: len(anchor) - (node.level - 1)] if node.level > 1 else anchor
+            base = ".".join([*anchor, node.module] if node.module else anchor)
+        else:
+            base = node.module or ""
+        return {base, *(f"{base}.{alias.name}" for alias in node.names)}
+    return set()
 
 
-def _docstrings(tree):
-    """The constant nodes that are module, class or function docstrings."""
-    found = set()
-    for node in ast.walk(tree):
+def _template(node):
+    """A pattern for the file name an f-string builds (its last path component), or None when that name has no
+    placeholder, fewer than three literal characters before the first one (``f"{name}.json"`` matches any file) or
+    no literal extension (``f"material_{name}"`` is an attribute name, not a file)."""
+    parts = [str(v.value) if isinstance(v, ast.Constant) else None for v in node.values]
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] is not None and "/" in parts[i]:
+            parts = [parts[i].rsplit("/", 1)[1], *parts[i + 1 :]]
+            break
+    if None not in parts or parts[0] is None or len(parts[0]) < 3 or not re.search(r"\.\w+$", parts[-1] or ""):
+        return None
+    return re.compile("".join("[^/]+" if part is None else re.escape(part) for part in parts))
+
+
+def _scan(path, module, source):
+    """(imports, string names, file-name templates) of one file, from one parse and one walk.
+
+    Imports are at any level of the file, relative ones resolved, the imports of code strings included; string
+    names are the dotted names and repository paths in the string literals other than docstrings."""
+    package = module if path.endswith("__init__.py") else module.rpartition(".")[0]
+    imports, strings, templates, docstrings = set(), [], [], set()
+    for node in ast.walk(ast.parse(source, filename=path)):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
             first = node.body[0]
             if (
@@ -236,21 +263,52 @@ def _docstrings(tree):
                 and isinstance(first.value, ast.Constant)
                 and isinstance(first.value.value, str)
             ):
-                found.add(id(first.value))
-    return found
+                docstrings.add(id(first.value))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.append(node)
+        elif isinstance(node, ast.JoinedStr) and (template := _template(node)):
+            templates.append(template)
+        imports |= _import_names(node, package)
+    names = set()
+    for node in strings:
+        if id(node) in docstrings:
+            continue
+        for token in NAME.findall(node.value):
+            name = token
+            if "/" in token:
+                name = token.rstrip("/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+            names.add(ALIASES.get(name, name))
+        if "import" in node.value:
+            try:
+                code = ast.parse(node.value)
+            except (SyntaxError, ValueError):  # prose or a fragment, not code
+                continue
+            for inner in ast.walk(code):
+                imports |= _import_names(inner, package)
+    return {ALIASES.get(name, name) for name in imports}, names, templates
 
 
-def _string_names(tree):
-    """Dotted names and repository paths in a file's string literals (docstrings left out), as module candidates."""
-    found, docstrings = set(), _docstrings(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
-            for token in NAME.findall(node.value):
-                name = token
-                if "/" in token:
-                    name = token.rstrip("/").removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-                found.add(ALIASES.get(name, name))
-    return found
+def _changed_data_names(changed, *, untracked=False):
+    """File names of the changed data files and of every tracked data file (documents left out) that names one of
+    them, transitively."""
+    data = [p for p in _git("ls-files", *DATA_ROOTS).splitlines() if not p.endswith(".py")]
+    if untracked:
+        data += _git("ls-files", "--others", "--exclude-standard", *DATA_ROOTS).splitlines()
+    data = sorted({p for p in data if not p.endswith((".py", *DOCUMENTS)) and (ROOT / p).is_file()})
+    contents = {}
+    names = {Path(p).name for p in changed if not p.endswith(".py") and p.split("/")[0] in DATA_ROOTS}
+    frontier = sorted(names)
+    while frontier:
+        name = frontier.pop().encode()
+        for path in data:
+            if Path(path).name in names:
+                continue
+            if path not in contents:
+                contents[path] = (ROOT / path).read_bytes()
+            if name in contents[path]:
+                names.add(Path(path).name)
+                frontier.append(Path(path).name)
+    return names
 
 
 def affected_test_files(changed, *, untracked=False):
@@ -269,22 +327,22 @@ def affected_test_files(changed, *, untracked=False):
     if any(p in DEPENDENCY_FILES for p in changed):
         return sorted(tests)
     sources = {p: (ROOT / p).read_text(errors="replace") for p in paths}
-    trees = {p: ast.parse(source, filename=p) for p, source in sources.items()}
+    scans = {p: _scan(p, _module_name(p), source) for p, source in sources.items()}
     origins = {_module_name(p) for p in changed if p.endswith(".py") and p.split("/")[0] in SOURCE_ROOTS}
     known = {_module_name(p) for p in paths} | origins
     packages = {_module_name(p) for p in paths if p.endswith("__init__.py")}
     packages |= {_module_name(p) for p in changed if p.endswith("__init__.py")}
     importers, package_importers = {}, {}
     for path in paths:
-        for imported in _imports(path, _module_name(path), sources[path]):
-            name = ALIASES.get(imported, imported)
+        imports, names, _ = scans[path]
+        for name in imports:
             if name in known:
                 importers.setdefault(name, set()).add(path)
             parts = name.split(".")
             for i in range(1, len(parts)):
                 if ".".join(parts[:i]) in packages:
                     package_importers.setdefault(".".join(parts[:i]), set()).add(path)
-        for name in _string_names(trees[path]):
+        for name in names:
             # A package with or without __init__.py (scripts.monolithic_reference is a namespace package).
             below = [m for m in known if m.startswith(name + ".")] if name.startswith(EXPANDED_PACKAGES) else []
             if below and (name in packages or name not in known):
@@ -300,10 +358,8 @@ def affected_test_files(changed, *, untracked=False):
     queue = [i for origin in origins for i in importers.get(origin, ())]
     queue += [p for p in changed if p in sources]
     queue += [i for p in changed if p.endswith("__init__.py") for i in package_importers.get(_module_name(p), ())]
-    for path in changed:
-        if not path.endswith(".py") and path.split("/")[0] in DATA_ROOTS:
-            name = Path(path).name
-            queue += [p for p, source in sources.items() if name in source]
+    for name in sorted(_changed_data_names(changed, untracked=untracked)):
+        queue += [p for p, source in sources.items() if name in source or any(t.fullmatch(name) for t in scans[p][2])]
     reached = set()
     while queue:
         path = queue.pop()

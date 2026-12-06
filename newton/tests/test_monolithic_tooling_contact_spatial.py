@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.benchmark_workload import benchmark
@@ -61,7 +62,9 @@ def spatial_workload(test, device, *, scene, candidate_capacity, call_ordinals):
                 text=True,
             )
             test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        test.assertEqual(benchmark(root, device=device, warmup=1, repeat=1)["status"], "PASS")
+        # The benchmark's own GPU-exclusivity check is for timing runs; a test job shares the GPU.
+        with patch("scripts.monolithic_reference.benchmark_workload.check_gpu_idle"):
+            test.assertEqual(benchmark(root, device=device, warmup=1, repeat=1)["status"], "PASS")
         for name in manifest["snapshots"]:
             path = root / name
             metadata = json.loads((path / "call.json").read_text())
