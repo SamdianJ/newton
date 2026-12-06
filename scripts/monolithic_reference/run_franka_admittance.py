@@ -61,6 +61,8 @@ class FrankaAdmittance(FrankaGrasp):
             device,
             precision=precision,
             solver_factory=self.factory,
+            # The per-finger admittance commands both fingers, which needs two driven finger joints.
+            frozen_independent_fingers=True,
             material=material,
             paper_stiffness_scale=paper_stiffness_scale,
             linear_max_iterations=linear_max_iterations,
