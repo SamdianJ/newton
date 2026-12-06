@@ -288,6 +288,66 @@ def test_full_system_several_tets(test, device):
         test.assertEqual(list(result["blocks"]), ["global", "tet_0_x", "tet_1_x"])
 
 
+def _mimic_slider_in_contact(device):
+    """A leader slider pushes a follower box (mimic, ratio 1) onto the ground: contact acts on the follower."""
+    import warp as wp  # noqa: PLC0415
+
+    import newton  # noqa: PLC0415
+
+    builder = newton.ModelBuilder()
+    root = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(0.01)))
+    joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))]
+    links = []
+    for offset in (-0.03, 0.03):
+        link = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
+        joints.append(
+            builder.add_joint_prismatic(
+                root,
+                link,
+                axis="z",
+                parent_xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()),
+                limit_ke=0,
+                limit_kd=0,
+            )
+        )
+        links.append(link)
+    builder.add_shape_box(links[1], hx=0.01, hy=0.01, hz=0.01)
+    builder.add_articulation(joints)
+    leader, follower = joints[1:]
+    builder.add_constraint_mimic(follower, leader)
+    builder.joint_q[:] = [-0.0402, -0.0402]  # box bottom 0.2 mm below the ground
+    builder.add_ground_plane()
+    return builder.finalize(device=device)
+
+
+def test_full_system_mimic(test, device):
+    """With a mimic transmission the audited complete residual is the reduced one the solver solves."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+    from scripts.monolithic_reference.contact_routes import pooled_audit_route  # noqa: PLC0415
+
+    options = {"friction_velocity_scale": 0.01, "contact_stiffness": 1e5}
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run = SolverMonolithic(
+                _mimic_slider_in_contact(device), precision=precision, contact_candidate_capacity=4096, **options
+            )
+            with pooled_audit_route():
+                complete = SolverMonolithic(
+                    _mimic_slider_in_contact(device), precision=precision, contact_factor_capacity=0, **options
+                )
+            test.assertIsNotNone(run._mimic)
+            audit = ContactSystemAudit(run, complete)
+            state = run.create_state(dt=0.001)
+            loaded = False
+            for _ in range(3):
+                run.step(state, state, run.model.control(), dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                result = audit.evaluate()
+                test.assertEqual(result["status"], "PASS_FULL_RESIDUAL", result)
+                loaded = loaded or float(np.max(np.abs(run._contact.residual.numpy()))) > 0
+            test.assertTrue(loaded, "the follower box never touched the ground")
+
+
 class TestContactSystemAudit(unittest.TestCase):
     def test_actor_coupling_roles_reject_several_tets(self):
         """Actor coupling roles serve one tet; an actor table with two tet actors is rejected (P9e K15)."""
@@ -307,6 +367,7 @@ for device in get_test_devices():
         "test_actor_system_report",
         "test_actor_contact_trajectories",
         "test_full_system_several_tets",
+        "test_full_system_mimic",
     ):
         add_function_test(TestContactSystemAudit, name, globals()[name], devices=[device])
 
