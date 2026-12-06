@@ -14,7 +14,7 @@ import warp as wp
 
 from ...geometry import ShapeFlags
 from ...sim import BodyFlags, JointType
-from .actors import articulation_view
+from .actors import _joint_motion_types, articulation_view
 from .convergence import abs3, axial_absolute
 from .joint_parameters import _validate_joint_coordinate_layout
 from .numeric_parameters import scalar_value
@@ -377,6 +377,8 @@ class _TreeKinematics:
         self.sources = {name: getattr(model, name) for name in self._fields}
         self._source_values = {name: array.numpy().copy() for name, array in self.sources.items()}
         v = dict(self._source_values)
+        # Kernels consume motion types; checkpoint identity and mutation checks use the authored fields.
+        v["joint_type"] = _joint_motion_types(v["joint_type"], v["joint_dof_dim"])
         if actor is None and (
             v["articulation_start"].tolist() != [0, model.joint_count]
             or v["articulation_end"].tolist() != [model.joint_count]

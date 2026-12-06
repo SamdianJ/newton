@@ -249,10 +249,13 @@ def test_rejections(test, device):
         child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
         axis = newton.ModelBuilder.JointDofConfig(axis=(1.0, 0.0, 0.0))
         builder.add_articulation(
-            [builder.add_joint_free(parent), builder.add_joint_d6(parent, child, linear_axes=[axis], label="slide6")]
+            [
+                builder.add_joint_free(parent),
+                builder.add_joint_d6(parent, child, linear_axes=[axis], angular_axes=[axis], label="cylindrical"),
+            ]
         )
 
-    cases.append((d6, "Joint 'slide6'.*D6"))
+    cases.append((d6, "Joint 'cylindrical'.*D6"))
 
     def distance(builder):
         parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))

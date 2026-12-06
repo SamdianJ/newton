@@ -20,7 +20,7 @@ from scripts.monolithic_reference.articulation_oracle import Kinematics, transfo
 from scripts.monolithic_reference.contact_oracle import geometry, local
 
 
-def static_scene(device, *, kind="plane", static_first=False, filtered=False, root_shape=False):
+def static_scene(device, *, kind="plane", static_first=False, filtered=False, root_shape=False, d6=False):
     """Build a fixed root with revolute/prismatic coordinates and a world target."""
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
     cfg = builder.ShapeConfig(density=0, margin=0.0002, has_particle_collision=False)
@@ -37,21 +37,16 @@ def static_scene(device, *, kind="plane", static_first=False, filtered=False, ro
     root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(0.01)))
     joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((0, 0, 0.01), wp.quat_identity()))]
     parent = root
-    for method in (builder.add_joint_revolute, builder.add_joint_prismatic):
+    for angular in (True, False):
         body = builder.add_link(mass=0.2, com=(0.002, 0.001, 0.001), inertia=wp.diag(wp.vec3(0.001)))
-        joints.append(
-            method(
-                parent,
-                body,
-                axis=newton.Axis.Y if parent == root else newton.Axis.Z,
-                limit_ke=0,
-                limit_kd=0,
-                armature=0,
-                damping=0,
-                friction=0,
-                collision_filter_parent=False,
-            )
-        )
+        axis = builder.JointDofConfig(axis=newton.Axis.Y if angular else newton.Axis.Z, limit_ke=0, limit_kd=0)
+        if d6:
+            axes = {"angular_axes": [axis]} if angular else {"linear_axes": [axis]}
+            joint = builder.add_joint_d6(parent, body, **axes, collision_filter_parent=False)
+        else:
+            method = builder.add_joint_revolute if angular else builder.add_joint_prismatic
+            joint = method(parent, body, axis=axis, collision_filter_parent=False)
+        joints.append(joint)
         parent = body
     builder.add_articulation(joints)
     builder.joint_q[:] = [0.03, 0.0001]
