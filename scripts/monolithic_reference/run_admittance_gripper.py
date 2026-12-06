@@ -26,9 +26,17 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 class AdmittanceGripper:
-    """Drive two prismatic fingers in SI coordinates using signed reaction forces."""
+    """Drive two prismatic fingers in SI coordinates using signed reaction forces.
 
-    def __init__(self, *, device="cpu", precision="fp64"):
+    ``control="off"`` is a negative control (stage TT pr tier): the admittance controllers never advance, so the
+    fingers hold their start position and apply no force."""
+
+    control_mode = "admittance"  # also for scenes built without __init__ (the publication contract tests)
+
+    def __init__(self, *, device="cpu", precision="fp64", control="admittance"):
+        if control not in ("admittance", "off"):
+            raise ValueError(f"control must be 'admittance' or 'off', got {control!r}")
+        self.control_mode = control
         builder = newton.ModelBuilder(gravity=(0, 0, 0))
         cfg = builder.ShapeConfig(density=0, margin=0, has_particle_collision=False)
         self.fingers, self.origins, self.axes = [], [], []
@@ -90,7 +98,7 @@ class AdmittanceGripper:
         target = 0.1 if phase == "low-force" else 0.2 if phase == "high-force" else 0.0
         before = [(controller.position, controller.velocity) for controller in self.controllers]
         guarded = [False, False]
-        if self.feedback is not None:
+        if self.feedback is not None and self.control_mode == "admittance":
             if not self.feedback["valid"] or self.feedback["generation"] <= self.last_generation:
                 raise ValueError("Admittance requires fresh published contact feedback")
             for i, controller in enumerate(self.controllers):

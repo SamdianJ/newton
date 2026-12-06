@@ -100,7 +100,8 @@ def measure(run, state, expected, layers):
             0.5 * MASS * (velocity**2).sum() + MASS * (2 * HALF_EXTENT) ** 2 / 12 * (omega**2).sum()
         ),
         "body_weight_error_relative": float(abs(forces[:, 2] / WEIGHT - 1).max()),
-        "layer_load_error_relative": max(abs(load[key] / value - 1) for key, value in expected.items()),
+        # A pair without a reported reaction (filtered out) carries no load: relative error 1.
+        "layer_load_error_relative": max(abs(load.get(key, 0.0) / value - 1) for key, value in expected.items()),
         "layer_order": bool((np.diff(com[:, 2].reshape(-1, layers), axis=1) > 0).all()),
         "pool": pool,
         "query": query,

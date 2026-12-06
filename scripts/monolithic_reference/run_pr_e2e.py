@@ -1,0 +1,482 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Run the feature short E2E cases of the pr tier and judge each on its gates (stage TT, PRD section 4).
+
+    python -m scripts.monolithic_reference.run_pr_e2e --output DIR [--manifest PATH] [--case ID ...]
+        [--device cuda:0] [--feature-off]
+
+Each case runs its family's existing runner from the recipe's initial state in the case's precision with CUDA
+production graphs (the family scenes hard-code ``pcg_mode="production"``) for the manifest's ``steps``, measures the
+run with the family's offline criteria and compares every manifest gate ``{"limit", "op"}`` with its value. Where
+the criteria cost grows with the frame count, the case's ``stride`` selects the frames checked (penetration and
+intersection maxima are then over those frames). Every case also reports ``complete``: published steps, which must
+equal ``steps``.
+
+The manifest (``fixtures/pr_e2e_cases_frozen_v1.json``; ``fixtures/pr_e2e_cases_draft_v1.json`` until the user
+approves the cases) lists per case ``id``, ``precision``, ``steps``, ``inputs`` (repository path: sha256 of the
+recipe, gate and method files), ``gates``, and the runner fields ``family``, ``scene``, ``recipe``, optional
+``method``, ``gates_file``, ``stride`` and ``feature_off`` (the runner switches of the negative control). A listed
+input whose file differs from its sha256 is an ERROR before anything runs.
+
+Writes ``<output>/<id>/<precision>/receipt.json`` (schema ``pr-e2e-case/1``: case, precision, steps, inputs as read,
+feature_off, source_head, worktree, newton_file, checkout_status, gates ``{name: {value, limit, op, passed}}``,
+status PASS | FAIL | ERROR, error) with the run under ``run/``, and ``summary.json``. With ``--feature-off`` every
+case runs its negative control and ``negative-controls.json`` maps ``<id>/<precision>`` to the record, its sha256,
+the commit and the gates that failed, as the E2 judge reads it; a control that fails no gate is a FAIL. ERROR never
+counts as a skip. Exit 0 when every case passed (or every control failed a gate), 1 otherwise.
+"""
+
+import argparse
+import gc
+import hashlib
+import json
+import math
+import operator
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = Path(__file__).with_name("fixtures")
+MANIFEST = FIXTURES / "pr_e2e_cases_frozen_v1.json"
+DRAFT = FIXTURES / "pr_e2e_cases_draft_v1.json"
+CASE_SCHEMA = "pr-e2e-case/1"
+SUMMARY_SCHEMA = "pr-e2e/1"
+COMPARE = {"le": operator.le, "lt": operator.lt, "ge": operator.ge, "gt": operator.gt, "eq": operator.eq}
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _git(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout
+
+
+def load_manifest(path):
+    """The manifest's cases, checked for the fields every case needs; a malformed case raises naming it."""
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data.get("cases"), list) or not data["cases"]:
+        raise ValueError(f"{path}: expected a non-empty 'cases' list")
+    seen = set()
+    for case in data["cases"]:
+        label = f"{case.get('id')}/{case.get('precision')}"
+        missing = [
+            f for f in ("id", "precision", "steps", "inputs", "gates", "family", "scene", "recipe") if not case.get(f)
+        ]
+        if missing:
+            raise ValueError(f"{path}: case {label} misses {missing}")
+        if label in seen:
+            raise ValueError(f"{path}: case {label} is listed twice")
+        seen.add(label)
+        if case["family"] not in FAMILIES:
+            raise ValueError(f"{path}: case {label} has unknown family {case['family']!r}; expected {sorted(FAMILIES)}")
+        if type(case["steps"]) is not int or case["steps"] < 1:
+            raise ValueError(f"{path}: case {label} steps must be a positive integer")
+        if "complete" in case["gates"]:
+            raise ValueError(f"{path}: case {label} must not define the complete gate (it is always added)")
+        for name, gate in case["gates"].items():
+            if gate.get("op") not in COMPARE or not _number(gate.get("limit")):
+                raise ValueError(
+                    f"{path}: case {label} gate {name} needs a numeric 'limit' and an op in {sorted(COMPARE)}"
+                )
+        for path_key in ("recipe", "method", "gates_file"):
+            if case.get(path_key) and case[path_key] not in case["inputs"]:
+                raise ValueError(f"{path}: case {label} {path_key} {case[path_key]} is not listed in its inputs")
+    return data
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def judge(values, gates, published, steps):
+    """{gate: {value, limit, op, passed}} for the manifest gates plus ``complete``; a missing value fails its gate."""
+    result = {"complete": {"value": published, "limit": steps, "op": "eq", "passed": published == steps}}
+    for name, gate in gates.items():
+        value = values.get(name)
+        value = (
+            float(value) if isinstance(value, np.floating) else int(value) if isinstance(value, np.integer) else value
+        )
+        passed = _number(value) and COMPARE[gate["op"]](value, gate["limit"])
+        result[name] = {"value": value, "limit": gate["limit"], "op": gate["op"], "passed": bool(passed)}
+        if isinstance(value, float) and not math.isfinite(value):  # JSON has no NaN or infinity
+            result[name].update(value=None, nonfinite=repr(value))
+    return result
+
+
+def _runner_args(switches):
+    """Runner command-line options of a case's ``feature_off`` switches (``{"self_collision": "off"}``)."""
+    return [item for name, value in switches.items() for item in (f"--{name.replace('_', '-')}", str(value))]
+
+
+def _counts(counts):
+    return {"hard_failures": int(counts["HARD_FAILURE"]), "stopped_steps": int(counts["STOPPED_ACCEPTED"])}
+
+
+def _floating_hand(case, run_dir, device, off):
+    """Floating Allegro hand scenes (P9d): run_floating_hand, judged by floating_hand_criteria."""
+    from scripts.monolithic_reference import floating_hand_criteria, run_floating_hand  # noqa: PLC0415
+    from scripts.monolithic_reference.floating_hand_scenes import load_recipe  # noqa: PLC0415
+
+    recipe = ROOT / case["recipe"]
+    argv = [case["scene"], "--recipe", str(recipe), "--device", device, "--precision", case["precision"]]
+    argv += ["--use-cuda-graph"] if device.startswith("cuda") else []
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir), *_runner_args(off)]
+    code = run_floating_hand.main(argv)
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    counts = manifest["counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    values = _counts(counts)
+    if published:
+        criteria = floating_hand_criteria.evaluate(run_dir, load_recipe(recipe), stride=case.get("stride", 1))
+        for name, measured in criteria["penetration_m"].items():
+            if isinstance(measured, dict):
+                values[f"penetration_{name}_m"] = measured["max"]
+        if "root_tracking" in criteria:
+            values["root_position_m"] = criteria["root_tracking"]["position_max_m"]
+            values["root_angle_rad"] = criteria["root_tracking"]["angle_max_rad"]
+        grasp = criteria.get("grasp")
+        if grasp and grasp["window_complete"]:
+            values["grasp_ground_force_fraction"] = grasp["max_ground_force_N"] / grasp["weight_N"]
+            values["lift_ratio"] = grasp["lift_ratio_min"]
+            values["com_rise_edge_fraction"] = grasp["min_com_rise_m"] / grasp["object_min_edge_m"]
+    return published, values, {"runner_exit": code, "status": manifest["status"], "error": manifest.get("error")}
+
+
+def _tet_contact(case, run_dir, device, off):
+    """Multi-tet scenes (P9e): run_tet_contact, judged by tet_contact_criteria on every ``stride``-th frame."""
+    from scripts.monolithic_reference import run_tet_contact, tet_contact_criteria  # noqa: PLC0415
+
+    argv = [case["scene"], "--recipe", str(ROOT / case["recipe"]), "--method", str(ROOT / case["method"])]
+    argv += ["--tet-contact", "method", "--precision", case["precision"], "--device", device]
+    argv += ["--graph"] if device.startswith("cuda") else []
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir), *_runner_args(off)]
+    code = run_tet_contact.main(argv)
+    run = tet_contact_criteria.load_run(run_dir)
+    counts = run.summary["publication_counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    values = _counts(counts)
+    det = [row["min_det_f"] for row in run.steps if row.get("min_det_f") is not None]
+    if det:
+        values["min_det_f"] = min(det)
+    if run.frames is not None and published:
+        count = len(run.frames["step"])
+        keep = sorted({*range(0, count, case.get("stride", 1)), count - 1})
+        frames = {name: array[keep] for name, array in run.frames.items()}
+        sampled = SimpleNamespace(
+            manifest=run.manifest, summary=run.summary, topology=run.topology, frames=frames, steps=run.steps
+        )
+        criteria, _ = tet_contact_criteria.evaluate(sampled, json.loads((ROOT / case["gates_file"]).read_text()))
+        gates = criteria["gates"]
+        if "strict_intersection_max_pairs_per_frame" in gates:
+            values["strict_intersections"] = gates["strict_intersection_max_pairs_per_frame"]["value"]
+        if "envelope_intrusion_peak_m" in gates:
+            values["envelope_intrusion_m"] = gates["envelope_intrusion_peak_m"]["value"]
+    return published, values, {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
+
+
+def _cloth_stack(case, run_dir, device, off):
+    """Point-cloud cloth stack (P9b): run_cloth_stack; the layer separation and observer geometry are measured here."""
+    from scripts.monolithic_reference import cloth_contact_run, run_cloth_stack  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser()
+    cloth_contact_run.add_arguments(parser)
+    argv = ["--recipe", str(ROOT / case["recipe"]), "--device", device, "--precision", case["precision"]]
+    argv += ["--use-cuda-graph"] if device.startswith("cuda") else []
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir)]
+    method = off.get("method", "point-cloud")
+    argv += ["--method", method] + (["--method-config", str(ROOT / case["method"])] if method != "off" else [])
+    args = parser.parse_args(argv)
+    recipe = json.loads(args.recipe.read_text())
+    config = json.loads(args.method_config.read_text()) if args.method_config else None
+    code = cloth_contact_run.execute(
+        lambda: run_cloth_stack.ClothStackScene(
+            recipe,
+            device=args.device,
+            precision=args.precision,
+            use_cuda_graph=args.use_cuda_graph,
+            method=args.method,
+            method_config=config,
+        ),
+        args,
+    )
+    summary = json.loads((run_dir / "summary.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    counts = summary["publication_counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    values = _counts(counts)
+    chunks = sorted(run_dir.glob("states-*.npz"))
+    if chunks:
+        per_layer = manifest["scene"]["vertices_per_layer"]
+        heights = []
+        for chunk in chunks:
+            with np.load(chunk) as data:
+                z = data["x"][:, :, 2].astype(np.float64)
+                heights.append(z.reshape(len(z), -1, per_layer).mean(axis=2))
+        heights = np.concatenate(heights)
+        # Mean height of each layer above the one below it, in the last published frame (layers start ordered).
+        values["layer_separation_m"] = float(np.diff(heights[-1]).min())
+    quality = [json.loads(line) for line in (run_dir / "quality.jsonl").read_text().splitlines()]
+    checked = [row for row in quality if row.get("geometry_checked")]
+    details = {"runner_exit": code, "status": summary["status"], "error": summary.get("error")}
+    if checked:
+        # Diagnostics of the geometry observer (every 25th step); a distance is null when no pair lies in its radius.
+        distances = [row["minimum_distance_m"] for row in checked if row.get("minimum_distance_m") is not None]
+        details["observer"] = {
+            "frames": len(checked),
+            "intersections_max": max(len(row.get("intersections") or ()) for row in checked),
+            "inter_owner_events": sum(row.get("inter_owner_events", 0) for row in checked),
+            "minimum_distance_m": min(distances, default=None),
+        }
+    return published, values, details
+
+
+def _cable_contact(case, run_dir, device, off):
+    """Cable self and inter contact scenes (P9c): run_cable_contact, judged by cable_contact_criteria."""
+    from scripts.monolithic_reference import cable_contact_criteria, run_cable_contact  # noqa: PLC0415
+
+    method = off.get("method", "cable-contact")
+    argv = [case["scene"], "--recipe", str(ROOT / case["recipe"]), "--method", method]
+    argv += ["--method-config", str(ROOT / case["method"])] if method != "off" else []
+    argv += ["--device", device, "--precision", case["precision"]]
+    argv += ["--use-cuda-graph"] if device.startswith("cuda") else []
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir)]
+    code = run_cable_contact.main(argv)
+    run = cable_contact_criteria.load_run(run_dir)
+    counts = run.summary["publication_counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    values = _counts(counts)
+    if published:
+        criteria, _ = cable_contact_criteria.evaluate(run, json.loads((ROOT / case["gates_file"]).read_text()))
+        values["penetration_radius_fraction"] = criteria["diagnostics"]["penetration_peak_radius_fraction"]
+        details = {"crossing_events": criteria["diagnostics"]["crossing_events"]}
+    else:
+        details = {}
+    return (
+        published,
+        values,
+        {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error"), **details},
+    )
+
+
+def _admittance_gripper(case, run_dir, device, off):
+    """Two admittance fingers squeezing and releasing a fixed block (admittance E1); its own evaluate, as numbers."""
+    from scripts.monolithic_reference import run_admittance_gripper as gripper  # noqa: PLC0415
+
+    run_dir.mkdir(parents=True)
+    scene = gripper.AdmittanceGripper(
+        device=device, precision=case["precision"], control=off.get("control", "admittance")
+    )
+    rows, error = [], None
+    try:
+        for _ in range(case["steps"]):
+            rows.append(scene.step())
+    except Exception as failure:  # the gripper raises on a rollback or an unaccepted publication
+        error = f"{type(failure).__name__}: {failure}"
+    (run_dir / "rows.json").write_text(json.dumps(rows) + "\n")
+    metrics, _ = gripper.evaluate(rows)
+    counts = {**metrics["counts"], "HARD_FAILURE": metrics["counts"]["HARD_FAILURE"] + (error is not None)}
+    values = _counts(counts)
+    for phase in ("low-force", "high-force"):
+        name = phase.replace("-", "_")
+        values[f"{name}_error_n"] = metrics[phase]["maximum_force_error_N"]
+        values[f"{name}_speed_m_s"] = metrics[phase]["maximum_speed_m_s"]
+    values["penetration_m"] = metrics["maximum_penetration_m"]
+    values["release_force_n"] = metrics["release_force_N"]
+    values["release_gap_m"] = metrics["release_minimum_gap_m"]
+    return len(rows), values, {"error": error, "metrics": metrics}
+
+
+def _rigid_stack(case, run_dir, device, off):
+    """The 64-box stack (nightly recipe): spatial solver only, measured per step by run_rigid_stack.measure."""
+    import itertools  # noqa: PLC0415
+
+    from scripts.monolithic_reference import run_rigid_stack  # noqa: PLC0415
+    from scripts.monolithic_reference.rigid_stack_scene import DT, stack_scene, stack_solver  # noqa: PLC0415
+
+    recipe = json.loads((ROOT / case["recipe"]).read_text())
+    run_dir.mkdir(parents=True)
+    columns = [
+        (x * recipe["pitch_m"], y * recipe["pitch_m"])
+        for x, y in itertools.product(*(range(n) for n in recipe["grid"]))
+    ]
+    model = stack_scene(device, columns=columns, layers=recipe["layers"], box_pairs=off.get("box_pairs", "on") != "off")
+    run = stack_solver(
+        model,
+        spatial=True,
+        graph=model.device.is_cuda,
+        query_capacity=recipe["query_capacity"],
+        support_capacity=recipe["support_capacity"],
+        precision=case["precision"],
+    )
+    state, control = run.create_state(dt=DT), model.control()
+    expected = run_rigid_stack.expected_loads(len(columns), recipe["layers"])
+    counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
+    peaks = {"ground_penetration_m": 0.0, "pair_penetration_m": 0.0, "force_balance_relative": 0.0}
+    disorder, overflow, published, error = 0, 0, 0, None
+    for _ in range(case["steps"]):
+        run.step(state, state, control, dt=DT)
+        stats = run.last_stats
+        label = "CONVERGED" if stats.converged else "HARD_FAILURE" if stats.rolled_back else "STOPPED_ACCEPTED"
+        counts[label] += 1
+        if label == "HARD_FAILURE":
+            error = f"step {published + 1}: {stats.status} {stats.failure_reason}"
+            break
+        published += 1
+        row, _, _ = run_rigid_stack.measure(run, state, expected, recipe["layers"])
+        for name, peak in peaks.items():
+            peaks[name] = max(peak, row[name]) if np.isfinite(row[name]) else math.inf
+        disorder += not row["layer_order"]
+        pool, query = row["pool"], row["query"]
+        overflow += bool(pool["tainted"] or pool["dropped"] or query["tainted"] or query["capacity_dropped"])
+    values = {**_counts(counts), **peaks, "layer_order_violations": disorder, "capacity_overflows": overflow}
+    (run_dir / "rows.json").write_text(json.dumps({"counts": counts, "values": values}) + "\n")
+    return published, values, {"error": error}
+
+
+FAMILIES = {
+    "floating-hand": _floating_hand,
+    "tet-contact": _tet_contact,
+    "cloth-stack": _cloth_stack,
+    "cable-contact": _cable_contact,
+    "admittance-gripper": _admittance_gripper,
+    "rigid-stack": _rigid_stack,
+}
+
+
+def identity():
+    import newton  # noqa: PLC0415
+
+    return {
+        "source_head": _git("rev-parse", "HEAD").strip(),
+        "worktree": str(ROOT),
+        "newton_file": str(Path(newton.__file__).resolve()),
+        "checkout_status": _git("status", "--porcelain").splitlines(),
+    }
+
+
+def run_case(case, output, *, device, feature_off=False):
+    """Run one case and write its receipt; an exception is an ERROR receipt, never a skip."""
+    folder = output / case["id"] / case["precision"]
+    folder.mkdir(parents=True)
+    inputs = {path: sha256(ROOT / path) if (ROOT / path).is_file() else None for path in case["inputs"]}
+    receipt = {
+        "schema": CASE_SCHEMA,
+        "case": case["id"],
+        "precision": case["precision"],
+        "steps": case["steps"],
+        "inputs": inputs,
+        "feature_off": feature_off,
+        **identity(),
+        "family": case["family"],
+        "scene": case["scene"],
+        "stride": case.get("stride", 1),
+        "switches": case.get("feature_off", {}) if feature_off else {},
+    }
+    started = time.monotonic()
+    try:
+        changed = sorted(path for path, digest in case["inputs"].items() if inputs[path] != digest)
+        if changed:
+            raise ValueError(f"inputs differ from the manifest's sha256: {changed}")
+        if feature_off and not case.get("feature_off"):
+            raise ValueError("the case names no feature_off switch for its negative control")
+        published, values, details = FAMILIES[case["family"]](
+            case, folder / "run", device, case.get("feature_off", {}) if feature_off else {}
+        )
+        receipt["gates"] = judge(values, case["gates"], published, case["steps"])
+        receipt["values"] = {k: v for k, v in values.items() if k not in case["gates"]}
+        receipt["details"] = details
+        receipt["status"] = "PASS" if all(g["passed"] for g in receipt["gates"].values()) else "FAIL"
+    except Exception as failure:
+        receipt.update(status="ERROR", error=f"{type(failure).__name__}: {failure}", traceback=traceback.format_exc())
+    receipt["seconds"] = round(time.monotonic() - started, 1)
+    (folder / "receipt.json").write_text(json.dumps(receipt, indent=1, default=str) + "\n")
+    gc.collect()  # free the case's solver before the next one allocates
+    return receipt
+
+
+def run(manifest_path, output, *, device="cuda:0", only=(), feature_off=False):
+    """Run the manifest's cases (or ``only`` those ids); return the summary written to ``summary.json``."""
+    manifest_path, output = Path(manifest_path).resolve(), Path(output).resolve()
+    manifest = load_manifest(manifest_path)
+    unknown = sorted(set(only) - {case["id"] for case in manifest["cases"]})
+    if unknown:
+        raise ValueError(f"cases not in {manifest_path}: {unknown}")
+    output.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
+    cases, controls = [], {}
+    for case in manifest["cases"]:
+        if only and case["id"] not in only:
+            continue
+        receipt = run_case(case, output, device=device, feature_off=feature_off)
+        path = output / case["id"] / case["precision"] / "receipt.json"
+        # Only a gate whose measured number fails it shows the missing feature (a value the criteria could not
+        # measure, None, is no evidence).
+        failed = sorted(
+            n
+            for n, g in receipt.get("gates", {}).items()
+            if n != "complete" and not g["passed"] and _number(g["value"])
+        )
+        status = receipt["status"]
+        if feature_off and status != "ERROR":
+            complete = receipt["gates"]["complete"]["passed"]
+            # A valid control runs every step and fails at least one gate of the case.
+            status = "PASS" if complete and failed else "FAIL"
+            controls[f"{case['id']}/{case['precision']}"] = {
+                "record": str(path),
+                "sha256": sha256(path),
+                "commit": receipt["source_head"],
+                "failed_gates": failed,
+            }
+        cases.append(
+            {
+                "id": case["id"],
+                "precision": case["precision"],
+                "status": status,
+                "gates": receipt.get("gates"),
+                "failed_gates": failed,
+                "error": receipt.get("error"),
+                "seconds": receipt["seconds"],
+                "receipt": str(path),
+            }
+        )
+    summary = {
+        "schema": SUMMARY_SCHEMA,
+        "manifest": str(manifest_path),
+        "manifest_sha256": sha256(manifest_path),
+        "device": device,
+        "feature_off": feature_off,
+        **identity(),
+        "cases": cases,
+        "status": "PASS" if cases and all(c["status"] == "PASS" for c in cases) else "FAIL",
+        "wall_s": round(time.monotonic() - started, 1),
+    }
+    (output / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    if feature_off:
+        (output / "negative-controls.json").write_text(json.dumps({"cases": controls}, indent=1) + "\n")
+    return summary
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--case", action="append", default=[], help="run only this case id (repeatable)")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--feature-off", action="store_true", help="run each case's negative control")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    summary = run(args.manifest, args.output, device=args.device, only=args.case, feature_off=args.feature_off)
+    print(json.dumps({"status": summary["status"], "wall_s": summary["wall_s"], "output": str(args.output)}))
+    print(json.dumps({c["id"]: [c["status"], c["failed_gates"], c["seconds"]] for c in summary["cases"]}))
+    return int(summary["status"] != "PASS")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -375,14 +375,15 @@ def convex_hull_asset(spec):
     return data["vertices"].astype(np.float64), data["indices"].astype(np.int32)
 
 
-def add_object(builder, spec, device=None):
-    """Add the FREE object (box, capsule or convex hull of a capsule) at its recipe pose."""
+def add_object(builder, spec, device=None, *, collide=True):
+    """Add the FREE object (box, capsule or convex hull of a capsule) at its recipe pose; with ``collide=False``
+    its shape touches nothing (a negative control: the object falls through the table)."""
     kind = spec["kind"]
     if kind not in ("box", "capsule", "convex"):
         raise ValueError(f"object.kind must be box, capsule or convex, got {kind!r}")
     pose = wp.transform(wp.vec3(*spec["position"]), wp.quat(*spec["quaternion_xyzw"]))
     density = spec["mass_kg"] / _object_volume({**spec, "kind": "box" if kind == "box" else "capsule"})
-    cfg = builder.ShapeConfig(density=density, margin=0.0, has_particle_collision=False)
+    cfg = builder.ShapeConfig(density=density, margin=0.0, has_particle_collision=False, has_shape_collision=collide)
     body = builder.add_link(xform=pose, label="object")
     builder.add_articulation([builder.add_joint_free(body, parent_xform=pose, label="object_free")], label="object")
     if kind == "box":
@@ -460,19 +461,41 @@ class FloatingHandScene:
 
     ``mount`` overrides the recipe mount (``wrist`` or ``floating``);
     ``self_collision='off'`` drops the recipe's ``self_collision`` block (the
-    E3 negative control and every trunk baseline).
+    E3 negative control and every trunk baseline). Two more negative controls
+    (stage TT pr tier): ``root_drive='off'`` zeroes the floating root's drive
+    gains, so the root no longer follows the palm path; ``object_collision='off'``
+    makes the object's shape collide with nothing.
     """
 
-    def __init__(self, recipe, *, device, precision="fp32", use_cuda_graph=False, mount=None, self_collision="recipe"):
+    def __init__(
+        self,
+        recipe,
+        *,
+        device,
+        precision="fp32",
+        use_cuda_graph=False,
+        mount=None,
+        self_collision="recipe",
+        root_drive="recipe",
+        object_collision="recipe",
+    ):
         from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
 
-        if self_collision not in ("recipe", "off"):
-            raise ValueError(f"self_collision must be 'recipe' or 'off', got {self_collision!r}")
+        for name, value in (
+            ("self_collision", self_collision),
+            ("root_drive", root_drive),
+            ("object_collision", object_collision),
+        ):
+            if value not in ("recipe", "off"):
+                raise ValueError(f"{name} must be 'recipe' or 'off', got {value!r}")
         self.recipe, self.scene = recipe, recipe["scene"]
         self.dt = float(recipe["dt_s"])
         self.phase_steps = {name: round(d / self.dt) for name, d in recipe["phases_s"].items()}
         self.total_steps = sum(self.phase_steps.values())
         self.mount = mount or recipe.get("mount")
+        if root_drive == "off" and self.mount != "floating":
+            raise ValueError(f"root_drive='off' needs the floating mount, not {self.mount!r}")
+        self.root_drive = root_drive
         builder = newton.ModelBuilder(gravity=tuple(recipe.get("gravity", (0.0, 0.0, -9.81))))
         builder.default_shape_cfg.margin = 0.0
         self.layout, self.object_body = None, None
@@ -481,7 +504,9 @@ class FloatingHandScene:
         else:
             self._add_hand(builder, recipe)
             if "object" in recipe:
-                self.object_body = add_object(builder, recipe["object"], device)
+                self.object_body = add_object(builder, recipe["object"], device, collide=object_collision == "recipe")
+            elif object_collision == "off":
+                raise ValueError(f"object_collision='off' needs an object; scene {self.scene} has none")
         if recipe.get("table", {}).get("kind") == "plane":
             cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=False)
             builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg, label="table")
@@ -539,10 +564,11 @@ class FloatingHandScene:
             self.layout = add_allegro(builder, mount="floating", palm_pose=frame)
             root_pd = recipe["root_pd"]
             first = self.layout["first_dof"]
+            drive = 0.0 if self.root_drive == "off" else 1.0
             for k in range(6):
                 linear = k < 3
-                builder.joint_target_ke[first + k] = root_pd["linear_ke" if linear else "angular_ke"]
-                builder.joint_target_kd[first + k] = root_pd["linear_kd" if linear else "angular_kd"]
+                builder.joint_target_ke[first + k] = drive * root_pd["linear_ke" if linear else "angular_ke"]
+                builder.joint_target_kd[first + k] = drive * root_pd["linear_kd" if linear else "angular_kd"]
                 builder.joint_effort_limit[first + k] = root_pd["force_limit_N" if linear else "torque_limit_Nm"]
         effort = recipe.get("hand_import", {}).get("finger_effort_limit_Nm")
         if effort is not None:

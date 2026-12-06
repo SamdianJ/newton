@@ -88,6 +88,15 @@ class TestQuickGates(unittest.TestCase):
         self.assertEqual(result["stopped_steps"]["value"], 1)
         self.assertEqual(result["penetration"]["value"], 0.001)
 
+    def test_grasp_reports_the_weight_its_limit_scales(self):
+        """The grasp gate carries the held object's weight, so a judge recomputes the limit (fraction x weight)."""
+        from scripts.monolithic_reference import tt_acceptance  # noqa: PLC0415
+
+        grasp = {"last_steps": 5, "ground_weight_fraction_max": 0.05}
+        result = evaluate(_rows(10), {**GATES, "grasp": grasp}, weight=2.5, expected_steps=10)
+        self.assertEqual((result["grasp"]["weight"], result["grasp"]["limit"]), (2.5, 0.05 * 2.5))
+        self.assertEqual(tt_acceptance.gate_problems("case", result, {"grasp": (grasp, "grasp")}), [])
+
     def test_failures(self):
         """Fail the stopped, hard-failure, penetration, completeness and grasp gates independently."""
         grasp = {**GATES, "grasp": {"last_steps": 5, "ground_weight_fraction_max": 0.05}}
