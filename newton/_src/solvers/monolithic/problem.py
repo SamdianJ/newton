@@ -338,11 +338,14 @@ class _MonolithicProblem:
         solver, criterion = self.solver, self.solver._criterion
         native = solver._numpy_dtype
         self.coordinates()
+        mimic = solver._mimic
         criterion.round(
             solver._linear.k_global_scalar_bsr,
             solver._coordinates,
             solver._complete_a,
             solver._linear._material_operator,
+            rows=None if mimic is None else mimic.groups,
+            absolute=None if mimic is None else solver._linear.k_global_scalar_absolute,
         )
         packet = iteration_device.assessment(solver, residual, reference)
         linear = packet[: len(self.blocks)]

@@ -644,6 +644,8 @@ class SolverMonolithic(SolverBase):
             # Preconditioner (c): with cable contact the band factor keeps only template slots.
             cable_contact=self._cable_contact is not None,
             dtype=self._dtype,
+            # Mimic leader rows take their rounding |B| |u| from per-triplet absolute values (P11).
+            absolute_tangent=self._mimic is not None,
         )
         self._linear._set_fixed_triplet_pattern(
             global_rows=global_rows,

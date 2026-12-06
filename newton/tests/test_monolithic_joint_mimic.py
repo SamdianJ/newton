@@ -485,6 +485,159 @@ def test_follower_contact(test, device):
             test.assertGreater(loaded, 150)
 
 
+def _spinning_gripper(device, *, mimic=True, omega=1.0):
+    """Hinge arm about z at 1 rad/s carrying two 0.03 kg fingers opened to +-0.04 m at 0.5 m reach; no gravity."""
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    arm = b.add_link(mass=2.0, inertia=wp.diag(wp.vec3(0.1)))
+    joints = [b.add_joint_revolute(-1, arm, axis="z", limit_ke=0, limit_kd=0, label="arm")]
+    for axis in ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0)):
+        finger = b.add_link(mass=0.03, inertia=wp.diag(wp.vec3(1e-6)))
+        joints.append(
+            b.add_joint_prismatic(
+                arm,
+                finger,
+                axis=axis,
+                parent_xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()),
+                limit_ke=0,
+                limit_kd=0,
+            )
+        )
+    b.add_articulation(joints)
+    leader, follower = joints[1:]
+    b.joint_qd[0] = omega
+    b.joint_q[1] = b.joint_q[2] = 0.04
+    # Leader-only drive, as the production Franka mimic hand; independent fingers drive both.
+    for dof, driven in ((1, True), (2, not mimic)):
+        mode = newton.JointTargetMode.POSITION_VELOCITY if driven else newton.JointTargetMode.NONE
+        b.joint_target_mode[dof] = int(mode)
+        b.joint_target_ke[dof], b.joint_target_kd[dof] = (2000.0, 10.0) if driven else (0.0, 0.0)
+    if mimic:
+        b.add_constraint_mimic(follower, leader)
+    return b.finalize(device=device)
+
+
+def _solver_and_control(model, precision):
+    solver = SolverMonolithic(
+        model,
+        friction_velocity_scale=0.01,
+        precision=precision,
+        joint_terms=SolverMonolithic.JointTerms(implicit_pd=True),
+    )
+    control = model.control()
+    control.joint_target_q.assign(np.array([0.0, 0.04, 0.04], dtype=np.float32))
+    control.joint_f.assign(np.array([0.03, 0.0, 0.0], dtype=np.float32))
+    return solver, control
+
+
+def _member_magnitudes(solver):
+    """Rounding magnitude of every unreduced q row: summed contributions plus |B| |u| of the unrestricted tangent."""
+    objective = solver._objective
+    tangent = objective.tangent.numpy().astype(np.float64)
+    rows = solver._linear.q_rows.numpy()
+    coordinates = solver._coordinates.numpy().astype(np.float64)[rows]
+    return objective.absolute.numpy().astype(np.float64) + np.abs(tangent) @ coordinates, rows
+
+
+def test_symmetric_gripper_on_moving_arm(test, device):
+    """Every step of a leader-driven symmetric gripper on a moving arm converges in both precisions.
+
+    Before the P11 fix the FP32 steps stopped at NONLINEAR_MAX_ITERATIONS from the first step, with the leader row
+    1.2-15 times its tolerance while the arm row stayed below 0.02 of its own; FP64 and two driven fingers converged.
+    """
+    model = _spinning_gripper(device)
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            solver, control = _solver_and_control(model, precision)
+            state = solver.create_state(dt=1e-3)
+            for _ in range(30):
+                solver.step(state, state, control, dt=1e-3)
+                stats = solver.last_stats
+                test.assertTrue(stats.converged, (stats.status, stats.variational.get("convergence_groups")))
+                q = state.joint_q.numpy()
+                test.assertEqual(q[1], q[2])
+
+
+def test_reduced_rounding_magnitude(test, device):
+    """A reduced leader row's rounding magnitude bounds the |ratio|-weighted magnitudes of its member rows.
+
+    The residual's absolute contributions are reduced as sum |a_k| m_k (mimic._reduce); the |B| |u| part must be
+    reduced the same way and not taken from the restricted matrix P^T B P, whose leader row sums signed couplings.
+    Before the P11 fix the leader magnitude was about 1e-3 of the bound in this scene (production Franka, FP32:
+    6.6e-6 N against 1.1e-2 N).
+    """
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            # Oracle check: without a mimic the reconstruction reproduces the solver's own row magnitudes.
+            solver, control = _solver_and_control(_spinning_gripper(device, mimic=False), precision)
+            state = solver.create_state(dt=1e-3)
+            solver.step(state, state, control, dt=1e-3)
+            test.assertTrue(solver.last_stats.converged)
+            members, rows = _member_magnitudes(solver)
+            np.testing.assert_allclose(solver._criterion.magnitude.numpy()[rows], members, rtol=1e-5)
+
+            solver, control = _solver_and_control(_spinning_gripper(device), precision)
+            state = solver.create_state(dt=1e-3)
+            solver.step(state, state, control, dt=1e-3)
+            members, rows = _member_magnitudes(solver)
+            leader = rows[1]
+            bound = members[1] + members[2]
+            magnitude = float(solver._criterion.magnitude.numpy()[leader])
+            test.assertGreaterEqual(magnitude, (1 - 1e-5) * bound, (magnitude, bound))
+
+
+def test_reduced_rounding_negative_ratio_two_followers(test, device):
+    """With two followers of one leader, one at ratio -1, the leader magnitude bounds sum |a_k| m_k of all three rows.
+
+    Leader and first follower slide along +y (ratio -1, so they open symmetrically), the second follower along -y
+    (ratio +1). On a spinning arm their couplings to the arm sum to minus one finger's, a third of the bound.
+    """
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    arm = builder.add_link(mass=2.0, inertia=wp.diag(wp.vec3(0.1)))
+    joints = [builder.add_joint_revolute(-1, arm, axis="z", limit_ke=0, limit_kd=0, label="arm")]
+    fingers = (((0.0, 1.0, 0.0), 1.0), ((0.0, 1.0, 0.0), -1.0), ((0.0, -1.0, 0.0), 1.0))
+    for axis, _ in fingers:
+        finger = builder.add_link(mass=0.03, inertia=wp.diag(wp.vec3(1e-6)))
+        joints.append(
+            builder.add_joint_prismatic(
+                arm,
+                finger,
+                axis=axis,
+                parent_xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()),
+                limit_ke=0,
+                limit_kd=0,
+            )
+        )
+    builder.add_articulation(joints)
+    leader = joints[1]
+    for joint, (_, ratio) in zip(joints[2:], fingers[1:], strict=True):
+        builder.add_constraint_mimic(joint, leader, coef1=ratio)
+    builder.joint_qd[0] = 1.0
+    builder.joint_q[1:4] = [0.04 * ratio for _, ratio in fingers]
+    builder.joint_target_mode[1] = int(newton.JointTargetMode.POSITION_VELOCITY)
+    builder.joint_target_ke[1], builder.joint_target_kd[1] = 2000.0, 10.0
+    model = builder.finalize(device=device)
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            solver = SolverMonolithic(
+                model,
+                friction_velocity_scale=0.01,
+                precision=precision,
+                joint_terms=SolverMonolithic.JointTerms(implicit_pd=True),
+            )
+            control = model.control()
+            control.joint_target_q.assign(np.array([0.0, 0.04, -0.04, 0.04], dtype=np.float32))
+            control.joint_f.assign(np.array([0.03, 0.0, 0.0, 0.0], dtype=np.float32))
+            state = solver.create_state(dt=1e-3)
+            solver.step(state, state, control, dt=1e-3)
+            members, rows = _member_magnitudes(solver)
+            bound = sum(abs(ratio) * members[1 + k] for k, (_, ratio) in enumerate(fingers))
+            magnitude = float(solver._criterion.magnitude.numpy()[rows[1]])
+            test.assertGreaterEqual(magnitude, (1 - 1e-5) * bound, (magnitude, bound))
+            q = state.joint_q.numpy()
+            test.assertEqual(q[2], -q[1])
+            test.assertEqual(q[3], q[1])
+
+
 class TestMonolithicJointMimic(unittest.TestCase):
     pass
 
@@ -508,5 +661,8 @@ for fn in (
     test_follower_limit,
     test_follower_contact,
     test_checkpoint_rejects_other_transmissions,
+    test_symmetric_gripper_on_moving_arm,
+    test_reduced_rounding_magnitude,
+    test_reduced_rounding_negative_ratio_two_followers,
 ):
     add_function_test(TestMonolithicJointMimic, fn.__name__, fn, devices=get_test_devices())

@@ -279,6 +279,46 @@ def test_fixed_topology_key_width(test, device):
     test.assertEqual(owner.status.numpy()[0], 0)
 
 
+def test_absolute_companion(test, device):
+    """The optional absolute companion sums |value| per entry through the same tree; the signed build is unchanged.
+
+    Random duplicate groups with cancelling signs: the signed matrix of an absolute-enabled owner equals, bit for
+    bit, that of a default owner; each absolute entry equals the sum of |v| of its triplets, aligned with the
+    signed entry's column; a failed build clears it like the signed values.
+    """
+    capacity, size = 257, 9
+    plain = _FixedScalarBsrReduction(size, capacity, device, use_cuda_graph=device.is_cuda)
+    owner = _FixedScalarBsrReduction(size, capacity, device, use_cuda_graph=device.is_cuda, absolute=True)
+    test.assertIsNone(plain.absolute_values)
+    inputs = _inputs(capacity, device)
+    rng = np.random.default_rng(1207)
+    with patch.object(_FixedScalarBsrReduction, "MAX_WORKERS", 5):
+        for count in (1, 2, 7, 64, 129, capacity, 0):
+            rows, columns = rng.integers(0, size, size=(2, count), dtype=np.int32)
+            values = rng.choice(np.array([0, 1, -1, 3, -3, 2**20, -(2**20), 0.5], np.float32), count)
+            _fill(inputs, rows, columns, values)
+            plain.build(inputs)
+            owner.build(inputs)
+            for name in ("offsets", "columns", "values"):
+                np.testing.assert_array_equal(
+                    getattr(owner.matrix, name).numpy().view(np.uint8),
+                    getattr(plain.matrix, name).numpy().view(np.uint8),
+                )
+            offsets, entry_columns = owner.matrix.offsets.numpy(), owner.matrix.columns.numpy()
+            absolute = owner.absolute_values.numpy().astype(np.float64)
+            expected = np.zeros((size, size))
+            np.add.at(expected, (rows, columns), np.abs(values.astype(np.float64)))
+            for row in range(size):
+                for entry in range(offsets[row], offsets[row + 1]):
+                    test.assertEqual(absolute[entry], expected[row, entry_columns[entry]], (row, entry))
+            test.assertTrue(np.all(absolute[offsets[-1] :] == 0))
+    # A failed build clears the companion as it clears the signed values.
+    _fill(inputs, [0, 1], [0, 1], [1.0, float("nan")])
+    owner.build(inputs)
+    test.assertNotEqual(owner.status.numpy()[0], MonolithicLinearStatus.SUCCESS)
+    test.assertTrue(np.all(owner.absolute_values.numpy() == 0))
+
+
 class TestMonolithicLinearFixedStorage(unittest.TestCase):
     def test_capacity_preflight(self):
         """Check all allocation dimensions before allocating GPU or host transfer storage."""
@@ -300,6 +340,7 @@ for device in get_test_devices():
         test_fixed_topology_storage_guards,
         test_fixed_topology_random_groups,
         test_fixed_topology_key_width,
+        test_absolute_companion,
     ):
         add_function_test(TestMonolithicLinearFixedStorage, function.__name__, function, devices=[device])
 

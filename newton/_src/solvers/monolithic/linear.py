@@ -76,6 +76,7 @@ class MonolithicLinearWorkspace:
         material_operator=None,
         cable_contact=False,
         dtype=wp.float32,
+        absolute_tangent=False,
     ):
         if dtype not in ASSEMBLY_STRUCTS:
             raise ValueError("The linear workspace stores float32 or float64 values")
@@ -93,6 +94,8 @@ class MonolithicLinearWorkspace:
             raise ValueError("Scalar sort scratch exceeds int32 capacity")
         self.use_cuda_graph = use_cuda_graph
         self.dtype = dtype
+        # Also reduce |B| per fixed BSR entry (mimic rounding magnitudes); only with fixed BSR storage.
+        self._absolute_tangent = bool(absolute_tangent)
         """Scalar type of every stored matrix, scaling, factor and PCG value."""
         self.matrix_type = wp.mat33d if dtype == wp.float64 else wp.mat33
         self._native = np.float64 if dtype == wp.float64 else np.float32
@@ -313,6 +316,7 @@ class MonolithicLinearWorkspace:
             self.device,
             use_cuda_graph=self.use_cuda_graph,
             dtype=self.dtype,
+            absolute=self._absolute_tangent,
         )
         internal = _FixedInternalBsrReduction(
             self.layout.dynamic_particle_count,
@@ -324,6 +328,13 @@ class MonolithicLinearWorkspace:
         )
         self._fixed_bsr = scalar, internal
         self.k_global_scalar_bsr, self.ax_internal_bsr3 = scalar.matrix, internal.matrix
+
+    @property
+    def k_global_scalar_absolute(self):
+        """Per entry of ``k_global_scalar_bsr``, the sum of |value| of its triplets; None unless requested."""
+        if self._fixed_bsr is None or not self._absolute_tangent:
+            return None
+        return self._fixed_bsr[0].absolute_values
 
     def begin_assembly(self, generation: MonolithicLinearGeneration) -> MonolithicLinearAssembly:
         if self.layout != self._layout_identity:
