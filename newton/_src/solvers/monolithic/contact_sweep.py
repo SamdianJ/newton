@@ -164,8 +164,21 @@ def _ancestor_displacement(
         elif kind == JointType.BALL or kind == JointType.FREE:
             s = starts[joint]
             angular = angular_start[joint]
-            q_start = wp.quatd(ball.packed_rotation(q0, angular, rotation_w[joint]))
-            q_end = wp.quatd(ball.packed_rotation(q1, angular, rotation_w[joint]))
+            w = rotation_w[joint]
+            # Same defensive bounds as the scalar branch: an inconsistent index invalidates the bound.
+            if (
+                angular < 0
+                or angular + 3 > q0.shape[0]
+                or angular + 3 > q1.shape[0]
+                or w < 0
+                or w >= q0.shape[0]
+                or w >= q1.shape[0]
+                or (kind == JointType.FREE and (s < 0 or s + 3 > q0.shape[0] or s + 3 > q1.shape[0]))
+            ):
+                valid = False
+                break
+            q_start = wp.quatd(ball.packed_rotation(q0, angular, w))
+            q_end = wp.quatd(ball.packed_rotation(q1, angular, w))
             if (
                 not wp.isfinite(q_start)
                 or not wp.isfinite(q_end)

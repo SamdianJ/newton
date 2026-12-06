@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+from newton._src.sim.enums import JointType
 from newton._src.solvers.monolithic import iteration_device as kernels
 from newton._src.solvers.monolithic.producers import _articulation_domain
 from newton._src.solvers.monolithic.reductions import SegmentedReduction
@@ -185,6 +186,47 @@ def test_domain_boundary(test, device):
 
 
 add_function_test(TestReductions, "test_domain_boundary", test_domain_boundary, devices=get_test_devices())
+
+
+def test_rotation_step_domain(test, device):
+    """BALL and internal FREE reject a rotation step of pi/2 or more, read from their rotation rows only.
+
+    Joint 0 is a BALL (rows 0-2), joint 1 an internal FREE (translation rows 3-5, rotation rows 6-8). A step just
+    below pi/2 is accepted; pi/2 itself is rejected; the FREE translation rows never enter the check.
+    """
+    for dtype, native, matrix in ((wp.float32, np.float32, wp.mat33), (wp.float64, np.float64, wp.mat33d)):
+        dof_joint = wp.array([0, 0, 0, 1, 1, 1, 1, 1, 1], dtype=int, device=device)
+        types = wp.array([int(JointType.BALL), int(JointType.FREE)], dtype=int, device=device)
+        starts = wp.array([0, 3], dtype=int, device=device)
+        q = wp.zeros(9, dtype=dtype, device=device)
+        rn = wp.array(np.array([np.eye(3)], dtype=native), dtype=matrix, device=device)
+        rotations = wp.array(np.array([np.eye(3)], dtype=native) * native(1.5), dtype=matrix, device=device)
+        flag = wp.zeros(1, dtype=int, device=device)
+        below = native(np.nextafter(native(np.pi / 2), native(0)))
+        # One nonzero component, so the step length is exactly the given magnitude in either precision.
+        axis = np.array([0.0, 1.0, 0.0], dtype=native)
+        for label, rows, magnitude, rejected in (
+            ("ball below", slice(0, 3), below, False),
+            ("ball at", slice(0, 3), native(np.pi / 2), True),
+            ("free rotation below", slice(6, 9), below, False),
+            ("free rotation at", slice(6, 9), native(np.pi / 2), True),
+            ("free translation", slice(3, 6), native(10.0), False),
+        ):
+            with test.subTest(dtype=dtype.__name__, case=label):
+                values = np.zeros(9, dtype=native)
+                values[rows] = axis * magnitude
+                step = wp.array(values, dtype=dtype, device=device)
+                flag.zero_()
+                wp.launch(
+                    _articulation_domain,
+                    9,
+                    [q, q, dof_joint, types, rotations, rn, starts, step, dtype(np.pi / 2), flag],
+                    device=device,
+                )
+                test.assertEqual(bool(flag.numpy()[0]), rejected)
+
+
+add_function_test(TestReductions, "test_rotation_step_domain", test_rotation_step_domain, devices=get_test_devices())
 
 if __name__ == "__main__":
     unittest.main()

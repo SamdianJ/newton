@@ -154,7 +154,12 @@ def test_torque_projection(test, device):
         M += mass * linear.T @ linear + angular.T @ R @ inertia @ R.T @ angular
     wrench = np.array([0.34, -0.28, 0.19, 0.25, 0.31, -0.17])
     tau = J[tip].T @ wrench
-    run = make_solver(model)
+    for precision, rtol, atol in (("fp64", 8e-5, 2e-5), ("fp32", 4e-4, 1e-4)):
+        with test.subTest(precision=precision):
+            _torque_projection(test, model, joint, tip, wrench, tau, M, make_solver(model, precision), rtol, atol)
+
+
+def _torque_projection(test, model, joint, tip, wrench, tau, M, run, rtol, atol):
     h = 0.001
     outputs = []
     for body_load in (True, False):
@@ -174,9 +179,9 @@ def test_torque_projection(test, device):
         run.step(state, state, control, dt=h)
         test.assertTrue(run.last_stats.converged)
         acceleration = state.joint_qd.numpy() / h
-        np.testing.assert_allclose(acceleration, np.linalg.solve(M, tau), rtol=8e-5, atol=2e-5)
+        np.testing.assert_allclose(acceleration, np.linalg.solve(M, tau), rtol=rtol, atol=atol)
         outputs.append(acceleration)
-    np.testing.assert_allclose(outputs[0], outputs[1], rtol=8e-5, atol=2e-5)
+    np.testing.assert_allclose(outputs[0], outputs[1], rtol=rtol, atol=atol)
 
 
 def test_packed_trees_and_reset(test, device):
@@ -184,7 +189,12 @@ def test_packed_trees_and_reset(test, device):
     first, _ = add_chain(b, floating=True)
     second, _ = add_chain(b)
     model = b.finalize(device=device)
-    run = make_solver(model)
+    for precision, atol in (("fp64", 3e-7), ("fp32", 3e-6)):
+        with test.subTest(precision=precision):
+            _packed_trees_and_reset(test, model, first, second, make_solver(model, precision), atol)
+
+
+def _packed_trees_and_reset(test, model, first, second, run, atol):
     h = 0.001
     state, ctrl = run.create_state(dt=h), model.control()
     force = ctrl.joint_f.numpy()
@@ -195,14 +205,14 @@ def test_packed_trees_and_reset(test, device):
     run.step(state, state, ctrl, dt=h)
     test.assertTrue(run.last_stats.converged)
     pose, twist = reference(model, state.joint_q.numpy(), state.joint_qd.numpy())
-    np.testing.assert_allclose(state.body_q.numpy()[:, :3], pose[:, :3], atol=3e-7)
-    np.testing.assert_allclose(state.body_qd.numpy(), twist, atol=3e-7)
+    np.testing.assert_allclose(state.body_q.numpy()[:, :3], pose[:, :3], atol=atol)
+    np.testing.assert_allclose(state.body_qd.numpy(), twist, atol=atol)
     s = model.joint_q_start.numpy()[second]
     q = state.joint_q.numpy().copy()
     q[s : s + 4] = 0.0
     state.joint_q.assign(q)
     before = state._monolithic_coupled.bound_q.numpy().copy()
-    with test.assertRaisesRegex(ValueError, "unit quaternion"):
+    with test.assertRaisesRegex(ValueError, rf"unit quaternions: joint {second} 'shoulder' has .*norm 0\b"):
         run.reset_state(state, dt=h)
     np.testing.assert_array_equal(before, state._monolithic_coupled.bound_q.numpy())
     np.testing.assert_array_equal(q, state.joint_q.numpy())
@@ -221,17 +231,20 @@ def test_contact_projection(test, device):
     )
     b.add_ground_plane(height=float(center[2] - radius + 0.0012))
     model = b.finalize(device=device)
-    run = make_solver(model, friction_coefficient=0.0, contact_stiffness=1e6)
-    h = 0.001
-    state, control = run.create_state(dt=h), model.control()
-    run.step(state, state, control, dt=h)
-    test.assertTrue(run.last_stats.converged)
-    reaction = run.get_contact_forces(state)
-    test.assertTrue(reaction.force_valid)
-    test.assertGreater(reaction.body_wrench[tip, 2], 1e-4)
-    q = state.joint_q.numpy()
-    expected = [np.sum(reference(model, q, unit)[1] * reaction.body_wrench) for unit in np.eye(model.joint_dof_count)]
-    np.testing.assert_allclose(reaction.joint_force, expected, atol=1e-6, rtol=2e-5)
+    for precision, atol, rtol in (("fp64", 1e-6, 2e-5), ("fp32", 1e-5, 2e-4)):
+        with test.subTest(precision=precision):
+            run = make_solver(model, precision, friction_coefficient=0.0, contact_stiffness=1e6)
+            h = 0.001
+            state, control = run.create_state(dt=h), model.control()
+            run.step(state, state, control, dt=h)
+            test.assertTrue(run.last_stats.converged)
+            reaction = run.get_contact_forces(state)
+            test.assertTrue(reaction.force_valid)
+            test.assertGreater(reaction.body_wrench[tip, 2], 1e-4)
+            q = state.joint_q.numpy()
+            units = np.eye(model.joint_dof_count)
+            expected = [np.sum(reference(model, q, unit)[1] * reaction.body_wrench) for unit in units]
+            np.testing.assert_allclose(reaction.joint_force, expected, atol=atol, rtol=rtol)
 
 
 def test_passive_parameters(test, device):
@@ -239,15 +252,78 @@ def test_passive_parameters(test, device):
     joint, _ = add_chain(b)
     model = b.finalize(device=device)
     dof = model.joint_qd_start.numpy()[joint] + 2
-    for name, value in (("joint_target_kd", 0.5), ("joint_armature", 0.1), ("joint_limit_upper", 0.4)):
-        field = getattr(model, name)
-        original = field.numpy().copy()
-        modified = original.copy()
-        modified[dof] = value
-        field.assign(modified)
-        with test.assertRaisesRegex(ValueError, "BALL joint.*shoulder"):
-            make_solver(model)
-        field.assign(original)
+    for name, value in (
+        ("joint_target_ke", 10.0),
+        ("joint_target_kd", 0.5),
+        ("joint_armature", 0.1),
+        ("joint_damping", 0.2),
+        ("joint_friction", 0.3),
+        ("joint_limit_lower", -0.4),
+        ("joint_limit_upper", 0.4),
+    ):
+        with test.subTest(parameter=name):
+            field = getattr(model, name)
+            original = field.numpy().copy()
+            modified = original.copy()
+            modified[dof] = value
+            field.assign(modified)
+            message = "scalar limits" if name.startswith("joint_limit") else name
+            with test.assertRaisesRegex(ValueError, f"BALL joint.*shoulder.*{message}"):
+                make_solver(model)
+            field.assign(original)
+
+
+def test_ball_torque_uses_heuristic_energy(test, device):
+    """A nonzero BALL joint_f is a nonconservative load: the step accepts with the heuristic energy check."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joint, _ = add_chain(b)
+    model = b.finalize(device=device)
+    run = make_solver(model)
+    h = 0.001
+    for torque, expected in ((0.0, "variational"), (0.2, "heuristic")):
+        with test.subTest(torque=torque):
+            state, control = run.create_state(dt=h), model.control()
+            force = np.zeros(model.joint_dof_count, dtype=np.float32)
+            force[model.joint_qd_start.numpy()[joint] + 1] = torque
+            control.joint_f.assign(force)
+            run.step(state, state, control, dt=h)
+            test.assertTrue(run.last_stats.converged)
+            test.assertEqual(run.last_stats.variational["energy_acceptance"], expected)
+
+
+def test_sweep_short_arc(test, device):
+    """The swept-motion bound covers rotations near pi and an end quaternion with the opposite sign."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joint, tip = add_chain(b)
+    model = b.finalize(device=device)
+    run = make_solver(model)
+    state = run.create_state(dt=0.001)
+    k = run._kinematics
+    qs = model.joint_q_start.numpy()[joint]
+    q = state.joint_q.numpy().copy()
+    sweep = _ArticulationSweep(k, np.full(k.bodies, 0.35))
+    start = wp.clone(k.gather_q(state))
+    local = np.array([0.21, -0.14, 0.19])
+    axis = np.array([1.0, -2.0, 2.0]) / 3.0
+
+    def point(angle, flip=False):
+        trial = q.copy()
+        trial[qs : qs + 4] = left_rotate(q[qs : qs + 4], axis, angle) * (-1.0 if flip else 1.0)
+        state.joint_q.assign(trial)
+        k.evaluate_state(state)
+        return k.poses.numpy()[tip, :3] + k.rotations.numpy()[tip] @ local
+
+    p0 = point(0.0)
+    for angle, flip in ((3.1, False), (np.pi - 1e-6, False), (0.9, True), (3.1, True)):
+        with test.subTest(angle=angle, flip=flip):
+            point(angle, flip)
+            sweep.update(start, k.gather_q(state))
+            bound = sweep.displacement.numpy()[tip] + sweep.numerical.numpy()[tip]
+            test.assertTrue(np.isfinite(bound))
+            # The solver's motion between the two quaternions is the short arc; sample it.
+            arc = angle if angle <= np.pi else 2 * np.pi - angle
+            for t in np.linspace(0.0, arc, 25):
+                test.assertLessEqual(np.linalg.norm(point(t) - p0), bound)
 
 
 class TestBallJoint(unittest.TestCase):
@@ -261,5 +337,7 @@ for fn in (
     test_packed_trees_and_reset,
     test_contact_projection,
     test_passive_parameters,
+    test_ball_torque_uses_heuristic_energy,
+    test_sweep_short_arc,
 ):
     add_function_test(TestBallJoint, fn.__name__, fn, devices=get_test_devices())

@@ -3,7 +3,9 @@
 
 """Exercise passive internal FREE motion with moving ancestors and tilted anchors."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import warp as wp
@@ -214,9 +216,136 @@ def test_packed_trees(test, device):
         make_solver(model)
 
 
+def _combined_tree(device):
+    """One floating tree: a mimic leader, an internal FREE below it, then a BALL, a three-angle D6 with a slide and
+    the mimic follower at the tip; the root and the tip touch the ground."""
+    b = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    inertia = wp.diag(wp.vec3(0.004, 0.005, 0.006))
+    base, arm, mid, ball_child, d6_child, finger = (
+        b.add_link(mass=m, com=c, inertia=inertia)
+        for m, c in (
+            (1.5, (0.01, -0.02, 0.0)),
+            (0.4, (0.05, 0.0, 0.01)),
+            (0.3, (0.02, 0.03, -0.01)),
+            (0.25, (-0.01, 0.02, 0.03)),
+            (0.2, (0.03, -0.01, 0.02)),
+            (0.15, (0.0, 0.02, -0.02)),
+        )
+    )
+
+    def axis(value):
+        return b.JointDofConfig(axis=value, limit_ke=0, limit_kd=0)
+
+    root = b.add_joint_free(base)
+    leader = b.add_joint_revolute(
+        base,
+        arm,
+        axis=(0, 1, 0),
+        limit_ke=0,
+        limit_kd=0,
+        label="leader",
+        parent_xform=wp.transform((0.1, 0, 0), wp.quat_rpy(0.1, 0.2, -0.1)),
+    )
+    free = b.add_joint_free(
+        mid,
+        parent=arm,
+        label="inner_free",
+        parent_xform=wp.transform((0.12, 0.02, -0.03), wp.quat_rpy(0.3, -0.2, 0.4)),
+        child_xform=wp.transform((-0.02, 0.03, 0.01), wp.quat_rpy(-0.1, 0.25, 0.15)),
+    )
+    ball = b.add_joint_ball(
+        mid, ball_child, label="ball", parent_xform=wp.transform((0.06, -0.02, 0.01), wp.quat_rpy(0.2, 0.1, 0.3))
+    )
+    d6 = b.add_joint_d6(
+        ball_child,
+        d6_child,
+        linear_axes=[axis((1, 0, 0))],
+        angular_axes=[axis("x"), axis("z"), axis("y")],
+        parent_xform=wp.transform((0.05, 0.03, -0.02), wp.quat_rpy(-0.2, 0.3, 0.1)),
+        label="wrist",
+    )
+    follower = b.add_joint_revolute(
+        d6_child,
+        finger,
+        axis=(0, 0, 1),
+        limit_ke=0,
+        limit_kd=0,
+        label="follower",
+        parent_xform=wp.transform((0.04, 0, 0), wp.quat_identity()),
+    )
+    b.add_articulation([root, leader, free, ball, d6, follower])
+    b.add_constraint_mimic(follower, leader, coef0=0.05, coef1=-0.8)
+    q = b.joint_q
+    q[b.joint_q_start[root] + 2] = 0.151
+    b.joint_qd[b.joint_qd_start[root] + 2] = -0.5
+    b.joint_qd[b.joint_qd_start[leader]] = 0.4
+    b.joint_qd[b.joint_qd_start[follower]] = -0.32
+    q[b.joint_q_start[leader]] = 0.2
+    s = b.joint_q_start[free]
+    q[s : s + 7] = [0.03, -0.02, 0.04, *wp.quat_rpy(0.2, -0.1, 0.3)]
+    s = b.joint_q_start[ball]
+    q[s : s + 4] = list(wp.quat_rpy(-0.15, 0.2, 0.1))
+    s = b.joint_q_start[d6]
+    q[s : s + 4] = [0.01, 0.3, -0.25, 0.2]
+    q[b.joint_q_start[follower]] = 0.05 - 0.8 * 0.2
+    shape = b.ShapeConfig(density=0, margin=1e-4)
+    b.add_shape_sphere(base, radius=0.15, cfg=shape)
+    b.add_shape_sphere(finger, radius=0.03, cfg=shape)
+    b.add_ground_plane(cfg=shape)
+    return b.finalize(device=device), (leader, follower)
+
+
+def test_combined_joints_with_contact(test, device):
+    """Mimic across an internal FREE, with BALL and three-angle D6 below it, under gravity and ground contact.
+
+    Each step converges; published link poses and twists equal Newton FK of the published coordinates; the mimic
+    relation holds; the generalized contact force equals J^T w of the published wrenches; checkpoint replay is exact.
+    """
+    for precision, tolerance in (("fp64", 1e-6), ("fp32", 2e-6)):
+        with test.subTest(precision=precision):
+            model, (leader, follower) = _combined_tree(device)
+            starts = model.joint_q_start.numpy()
+            run = make_solver(model, precision=precision, contact_stiffness=1e6)
+            h = 1e-3
+            state, control = run.create_state(dt=h), model.control()
+            loaded = 0
+            for _ in range(8):
+                run.step(state, state, control, dt=h)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                q = state.joint_q.numpy()
+                pose, twist = reference(model, q.astype(np.float32), state.joint_qd.numpy().astype(np.float32))
+                np.testing.assert_allclose(state.body_q.numpy(), pose, atol=tolerance)
+                np.testing.assert_allclose(state.body_qd.numpy(), twist, atol=tolerance)
+                test.assertLess(abs(q[starts[follower]] - (0.05 - 0.8 * q[starts[leader]])), 1e-8)
+                reaction = run.get_contact_forces(state)
+                loaded += bool(np.abs(reaction.body_wrench).max() > 0)
+                basis = np.eye(model.joint_dof_count)
+                projected = [np.sum(reference(model, q.astype(np.float32), e)[1] * reaction.body_wrench) for e in basis]
+                scale = max(1e-12, float(np.abs(projected).max()))
+                np.testing.assert_allclose(reaction.joint_force, projected, atol=1e-6 * scale)
+            test.assertGreaterEqual(loaded, 6)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "state.npz"
+                run.save_checkpoint(state, path)
+                run.step(state, state, control, dt=h)
+                expected = [a.copy() for a in (state.joint_q.numpy(), state.joint_qd.numpy(), state.body_qd.numpy())]
+                run.load_checkpoint(state, path)
+                run.step(state, state, control, dt=h)
+                for value, reference_value in zip(
+                    (state.joint_q.numpy(), state.joint_qd.numpy(), state.body_qd.numpy()), expected, strict=True
+                ):
+                    np.testing.assert_array_equal(value, reference_value)
+
+
 class TestInternalFreeJoint(unittest.TestCase):
     pass
 
 
-for fn in (test_kinematics, test_wrench_projection, test_stationary_free_children, test_packed_trees):
+for fn in (
+    test_kinematics,
+    test_wrench_projection,
+    test_stationary_free_children,
+    test_packed_trees,
+    test_combined_joints_with_contact,
+):
     add_function_test(TestInternalFreeJoint, fn.__name__, fn, devices=get_test_devices())

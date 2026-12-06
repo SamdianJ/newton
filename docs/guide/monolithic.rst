@@ -321,8 +321,14 @@ A D6 joint may have up to three linear and three angular axes. Zero axes
 give a fixed connection. Linear coordinates translate the joint along axes in
 the parent anchor frame. Rotations act about that translated point, in the
 declared intrinsic order. Each later angular axis moves with the preceding
-rotations. Two angular axes use Newton's offset-quaternion basis. Three
-angular axes preserve the authored order, including left-handed triples.
+rotations. Two angular axes use Newton's offset-quaternion basis, computed in
+FP32 on the Model device as Newton's own FK does, also for an FP64 solve. For
+oblique axes near a branch of the matrix-to-quaternion conversion, CPU and CUDA
+can select different bases for the same authored axes; the configuration digest
+binds the authored axes only, so do not move a checkpoint of such a joint between
+devices. Three angular axes preserve the authored order, including left-handed
+triples. A torque that drives a three-angle joint into the singular chart is not
+integrated across it: the step that would cross is rejected and rolled back.
 
 Each D6 axis has its own scalar coordinate, speed, drive, limits and generalized
 load in Model order, with translations first. Linear rows carry force in N

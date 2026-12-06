@@ -197,6 +197,36 @@ def test_rank_and_chart(test, device):
         test.assertEqual(run._domain(state), allowed)
 
 
+def test_gimbal_lock_is_not_crossed(test, device):
+    """A torque driving the middle Euler angle into pi/2 never publishes a step across the singular chart.
+
+    The chart cannot represent the crossing, so the step that would cross is rejected and rolled back, reported
+    with a status and reason that say no trial passed; the published state keeps the middle angle below pi/2.
+    """
+    model = chain(device, LINEAR[:2], ANGULAR)
+    q = model.joint_q.numpy().copy()
+    q[-2] = np.pi / 2 - 0.02
+    model.joint_q.assign(q)
+    run = make_solver(model)
+    h = 0.001
+    state, control = run.create_state(dt=h), model.control()
+    load = np.zeros(model.joint_dof_count, dtype=np.float32)
+    load[-2] = 50.0
+    control.joint_f.assign(load)
+    rejected = None
+    for _ in range(200):
+        before = state.joint_q.numpy().copy()
+        run.step(state, state, control, dt=h)
+        test.assertLess(float(state.joint_q.numpy()[-2]), np.pi / 2)
+        if not run.last_stats.converged:
+            rejected = run.last_stats
+            np.testing.assert_array_equal(state.joint_q.numpy(), before)
+            break
+    test.assertIsNotNone(rejected, "the middle angle never reached the singular chart")
+    test.assertNotEqual(rejected.status, run.Status.NONFINITE)
+    test.assertIn(rejected.status, (run.Status.REGULARIZATION_EXHAUSTED, run.Status.NONLINEAR_MAX_ITERATIONS))
+
+
 def test_floating_drives_and_replay(test, device):
     """Verify per-axis targets, relative angular history and checkpoint replay below a FREE root."""
     model = chain(device, LINEAR[:2], OBLIQUE, floating=True, gains=True)
@@ -295,5 +325,6 @@ for fn in (
     test_floating_drives_and_replay,
     test_contact_work,
     test_multitree_layout,
+    test_gimbal_lock_is_not_crossed,
 ):
     add_function_test(TestMultiAxisD6, fn.__name__, fn, devices=get_test_devices())

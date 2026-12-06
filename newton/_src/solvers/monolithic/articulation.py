@@ -770,6 +770,9 @@ class _TreeKinematics:
         qs = self._source_values["joint_q_start"][source_joints] + offsets
         vs = self._source_values["joint_qd_start"][source_joints] + offsets
         self.relative_rotations = array(np.column_stack((self.rotation_starts, w_slots, qs, vs)), int)
+        # Host copies for error messages that name the offending joint.
+        self.relative_rotation_joints = source_joints
+        self.relative_rotation_q_starts = qs
         positions = np.r_[coordinate_dofs, qs + 3]
         for local, start in zip(self.rotation_starts, qs, strict=True):
             positions[local : local + 3] = np.arange(start, start + 3)
@@ -799,13 +802,24 @@ class _TreeKinematics:
             wp.zeros(0, dtype=self.quaternion, device=self.device),
         )
         public_q = model.joint_q.numpy()
-        quats = public_q[qs[:, None] + np.arange(4)]
-        if not np.isfinite(quats).all() or np.any(abs(np.linalg.norm(quats, axis=1) - 1) > 1e-5):
-            raise ValueError("BALL and internal FREE coordinates require finite unit quaternions")
+        self.check_unit_quaternions(public_q, tolerance=1e-5)
         q = np.where(positions >= 0, public_q[np.maximum(positions, 0)], 0)
         q = wp.array(q, dtype=self.dtype, device=self.device)
         self.evaluate(q, roots=self._model_roots(model, joint_ids, root_joints) if self.floating_count else None)
         self.validate_inertia()
+
+    def check_unit_quaternions(self, joint_q, *, tolerance):
+        """Raise for the first BALL or internal FREE quaternion that is nonfinite or not of unit length."""
+        quats = np.asarray(joint_q)[self.relative_rotation_q_starts[:, None] + np.arange(4)]
+        norms = np.linalg.norm(quats, axis=1) if quats.size else np.empty(0)
+        bad = np.flatnonzero(~np.isfinite(quats).all(axis=1) | ~(np.abs(norms - 1) <= tolerance))
+        if bad.size:
+            joint = int(self.relative_rotation_joints[bad[0]])
+            label = self.model.joint_label[joint] if joint < len(self.model.joint_label) else str(joint)
+            raise ValueError(
+                f"BALL and internal FREE coordinates require finite unit quaternions: joint {joint} '{label}' has "
+                f"xyzw {quats[bad[0]].tolist()} (norm {float(norms[bad[0]]):.9g}); {bad.size} of {len(norms)} invalid"
+            )
 
     def coordinate_difference(self, q, qn, step):
         """Recover translation at the relative COM and left rotation increments from two poses."""

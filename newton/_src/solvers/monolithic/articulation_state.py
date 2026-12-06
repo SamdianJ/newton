@@ -350,6 +350,8 @@ class ArticulationState:
             if result[size + index]:
                 raise ValueError(message)
         if k.relative_rotation_count and result[size + 3]:
+            # The device check flagged a quaternion; name it from the host copy (failure path only).
+            k.check_unit_quaternions(state.joint_q.numpy(), tolerance=1.0e-5)  # same bound as ball.check_unit
             raise ValueError("BALL and internal FREE coordinates require unit quaternions")
         k.evaluate_state(state)
         k.validate_inertia()
