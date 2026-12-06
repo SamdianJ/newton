@@ -292,13 +292,28 @@ def test_absolute_companion(test, device):
     test.assertIsNone(plain.absolute_values)
     inputs = _inputs(capacity, device)
     rng = np.random.default_rng(1207)
-    with patch.object(_FixedScalarBsrReduction, "MAX_WORKERS", 5):
-        for count in (1, 2, 7, 64, 129, capacity, 0):
-            rows, columns = rng.integers(0, size, size=(2, count), dtype=np.int32)
-            values = rng.choice(np.array([0, 1, -1, 3, -3, 2**20, -(2**20), 0.5], np.float32), count)
-            _fill(inputs, rows, columns, values)
-            plain.build(inputs)
-            owner.build(inputs)
+    # Worker reuse and the power-of-two active spans the solver uses (build(active_count=...)), as well as the
+    # full capacity.
+    for workers, count, active in (
+        (5, 1, None),
+        (5, 2, None),
+        (7, 7, 7),
+        (1, 64, 64),
+        (7, 129, 129),
+        (5, capacity, None),
+        (1, 3, 3),
+        (7, 0, 0),
+        (5, 0, None),
+    ):
+        rows, columns = rng.integers(0, size, size=(2, count), dtype=np.int32)
+        values = rng.choice(np.array([0, 1, -1, 3, -3, 2**20, -(2**20), 0.5], np.float32), count)
+        _fill(inputs, rows, columns, values)
+        with (
+            test.subTest(workers=workers, count=count, active=active),
+            patch.object(_FixedScalarBsrReduction, "MAX_WORKERS", workers),
+        ):
+            plain.build(inputs, active_count=active)
+            owner.build(inputs, active_count=active)
             for name in ("offsets", "columns", "values"):
                 np.testing.assert_array_equal(
                     getattr(owner.matrix, name).numpy().view(np.uint8),

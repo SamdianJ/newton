@@ -582,7 +582,9 @@ def test_reduced_rounding_magnitude(test, device):
             leader = rows[1]
             bound = members[1] + members[2]
             magnitude = float(solver._criterion.magnitude.numpy()[leader])
+            # Contact-free: no entry has triplets of opposite sign, so the bound is attained, not exceeded.
             test.assertGreaterEqual(magnitude, (1 - 1e-5) * bound, (magnitude, bound))
+            test.assertLessEqual(magnitude, (1 + 1e-5) * bound, (magnitude, bound))
 
 
 def test_reduced_rounding_negative_ratio_two_followers(test, device):
@@ -633,6 +635,7 @@ def test_reduced_rounding_negative_ratio_two_followers(test, device):
             bound = sum(abs(ratio) * members[1 + k] for k, (_, ratio) in enumerate(fingers))
             magnitude = float(solver._criterion.magnitude.numpy()[rows[1]])
             test.assertGreaterEqual(magnitude, (1 - 1e-5) * bound, (magnitude, bound))
+            test.assertLessEqual(magnitude, (1 + 1e-5) * bound, (magnitude, bound))
             q = state.joint_q.numpy()
             test.assertEqual(q[2], -q[1])
             test.assertEqual(q[3], q[1])
