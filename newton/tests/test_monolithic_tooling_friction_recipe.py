@@ -156,7 +156,9 @@ class TestFrictionRecipe(unittest.TestCase):
     def test_the_imports_must_come_from_the_checkout(self):
         # The example's own checkout and default modules: newton is a regular package, scripts.monolithic_reference a
         # namespace package (no __init__.py, so its spec has no origin).
-        self.assertNotIn("is imported from", checkout_identity(ROOT).get("error", ""))
+        identity = checkout_identity(ROOT)
+        self.assertIn("head", identity)  # git ran, so the import check was reached
+        self.assertNotIn("is imported from", identity.get("error", ""))
         defaults = inspect.signature(checkout_identity).parameters["modules"].default
         self.assertEqual(defaults, ("newton", "scripts.monolithic_reference"))
         self.assertEqual(monolithic_franka.module_problems(ROOT, defaults), [])
@@ -313,23 +315,38 @@ class TestFrictionE4Report(unittest.TestCase):
             (report["gates_diagnostic"]["within_gates"], report["gates_diagnostic"]["failures"]),
             (False, ["penetration"]),
         )
-        for name, change, failures in (
-            ("short", {"maximum_penetration_m": None}, ["missing maximum_penetration_m"]),
-            ("uncounted", {"counts": None}, ["missing counts"]),
-            (
-                "miscounted",
-                {"counts": {"CONVERGED": 1}},
-                ["missing counts (CONVERGED, STOPPED_ACCEPTED and HARD_FAILURE)"],
-            ),
+        counts = "counts (CONVERGED, STOPPED_ACCEPTED, HARD_FAILURE)"
+        drop = object()  # removes the key
+        for name, change, problems in (
+            ("short", {"maximum_penetration_m": drop}, ["maximum_penetration_m"]),
+            ("null depth", {"maximum_penetration_m": None}, ["maximum_penetration_m"]),
+            ("uncounted", {"counts": drop}, [counts]),
+            ("null counts", {"counts": None}, [counts]),
+            ("miscounted", {"counts": {"CONVERGED": 1}}, [counts]),
+            ("open", {"complete": None}, ["complete"]),
+            ("no window", {"grasp": {}}, ["grasp.window_steps"]),
+            ("held window", {"grasp": {"window_steps": 500}}, [f"grasp.{f}" for f in friction_e4.GRASP_FIELDS]),
         ):
             with self.subTest(case=name):
-                summary = {
-                    k: v for k, v in {**_robot_summary(friction_recipe=self.bound()), **change}.items() if v is not None
-                }
-                report = self.report(self.run_dir(name, summary))
+                merged = {**_robot_summary(friction_recipe=self.bound()), **change}
+                summary = {k: v for k, v in merged.items() if v is not drop}
+                report = self.report(self.run_dir(name.replace(" ", "-"), summary))
                 self.assertEqual(
-                    report["gates_diagnostic"], {"within_gates": False, "failures": failures, "steps": None}
+                    report["gates_diagnostic"],
+                    {
+                        "within_gates": False,
+                        "failures": [f"missing or invalid {p}" for p in problems],
+                        "steps": None,
+                        "grasp_held": None,
+                        "grasp_required": True,
+                    },
                 )
+        # A run stopped before the grasp window is a grasp not held, not a malformed summary.
+        stopped = {**_robot_summary(friction_recipe=self.bound()), "complete": False}
+        stopped["grasp"] = {**stopped["grasp"], "window_first_step": None, "window_last_step": None, "window_steps": 0}
+        stopped["grasp"].update(min_com_rise_m=None, max_ground_force_N=None, held=False)
+        diagnostic = self.report(self.run_dir("stopped", stopped))["gates_diagnostic"]
+        self.assertEqual((diagnostic["failures"], diagnostic["grasp_held"]), (["complete", "grasp"], False))
 
     def test_a_gates_file_without_the_franka_gates_is_an_error(self):
         gates = json.loads(friction_e4.GATES_PATH.read_text())

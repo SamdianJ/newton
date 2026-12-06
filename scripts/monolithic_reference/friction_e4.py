@@ -20,6 +20,7 @@ Usage: ``python -m scripts.monolithic_reference.friction_e4 <run dir>`` writes `
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -85,18 +86,58 @@ def binding_problems(summary, record, committed=committed_recipe):
     return list(dict.fromkeys(problems))
 
 
-SUMMARY_FIELDS = ("complete", "counts", "maximum_penetration_m", "minimum_det_f")
+COUNT_KEYS = ("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE")
+GRASP_FIELDS = (
+    "window_first_step",
+    "window_last_step",
+    "max_ground_force_N",
+    "weight_N",
+    "min_com_rise_m",
+    "object_min_edge_m",
+)
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def summary_problems(summary, gates):
+    """Each field the Franka gates read that the summary lacks or holds in a form they cannot read. The grasp window
+    fields are read only when the window has the gates' length; a shorter window (a run stopped early) is a grasp
+    that is not held, not a malformed summary."""
+    problems = []
+    if not isinstance(summary.get("complete"), bool):
+        problems.append("complete")
+    counts = summary.get("counts")
+    if not (
+        isinstance(counts, dict)
+        and set(counts) == set(COUNT_KEYS)
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in counts.values())
+    ):
+        problems.append("counts (" + ", ".join(COUNT_KEYS) + ")")
+    problems += [name for name in ("maximum_penetration_m", "minimum_det_f") if not _number(summary.get(name))]
+    grasp = summary.get("grasp")
+    if grasp is not None:
+        steps = grasp.get("window_steps") if isinstance(grasp, dict) else None
+        if not isinstance(steps, int) or isinstance(steps, bool):
+            problems.append("grasp.window_steps")
+        elif steps == gates["grasp"]["window_steps"]:
+            problems += [f"grasp.{name}" for name in GRASP_FIELDS if not _number(grasp.get(name))]
+    return problems
 
 
 def gates_diagnostic(summary, gates):
-    """Where the summary stands against the Franka gates, in words that are not a verdict: ``within_gates`` and the
-    failed gates. A summary without a field the gates read is outside them, with the field named."""
-    counts = summary.get("counts")
-    missing = [name for name in SUMMARY_FIELDS if name not in summary]
-    if counts is not None and set(counts) != {"CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"}:
-        missing.append("counts (CONVERGED, STOPPED_ACCEPTED and HARD_FAILURE)")
-    if missing:
-        return {"within_gates": False, "failures": [f"missing {name}" for name in missing], "steps": None}
+    """Where the summary stands against the Franka gates, in words that are not a verdict: ``within_gates``, the
+    failed gates and the grasp. A summary with a field the gates cannot read is outside them, the field named."""
+    problems = summary_problems(summary, gates)
+    if problems:
+        return {
+            "within_gates": False,
+            "failures": [f"missing or invalid {name}" for name in problems],
+            "steps": None,
+            "grasp_held": None,
+            "grasp_required": gates["grasp"]["required"],
+        }
     result = evaluate_robot(summary, gates)
     return {
         "within_gates": result["status"] == "PASS",
@@ -119,7 +160,7 @@ def report_e4(run_dir, gates_path=GATES_PATH, committed=committed_recipe):
         raise ValueError(f"{run_dir} has no summary.json: the run did not close")
     summary = json.loads(summary_path.read_text())
     record = json.loads(record_path.read_text()) if record_path.is_file() else None
-    franka = load_gates(gates_path)["robot"].get("franka-cube")
+    franka = load_gates(gates_path).get("robot", {}).get("franka-cube")
     if franka is None:
         raise ValueError(f"{gates_path} has no robot gates for franka-cube")
     problems = binding_problems(summary, record, committed)
