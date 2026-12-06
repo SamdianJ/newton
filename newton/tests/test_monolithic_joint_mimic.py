@@ -302,6 +302,154 @@ def test_link_torque(test, device):
     test.assertEqual(solver.last_stats.variational["energy_acceptance"], "heuristic")
 
 
+def _hinges(builder, count):
+    """A fixed root with ``count`` revolute links about z; unit mass and inertia at each joint origin."""
+    root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+    joints = [builder.add_joint_fixed(-1, root)]
+    for i in range(count):
+        body = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+        joints.append(builder.add_joint_revolute(root, body, axis="z", limit_ke=0, limit_kd=0, label=f"hinge{i}"))
+    builder.add_articulation(joints)
+    return joints[1:]
+
+
+def test_revolute_mimic_in_second_tree(test, device):
+    """A revolute transmission (ratio -2) in the second of two trees carries a follower torque analytically.
+
+    Reduced inertia I_l + 4 I_f = 5 kg m^2 and reduced torque (-2)(-1 N m) give the leader 0.4 rad/s^2; the
+    reaction on the follower is I_f qdd_f - tau_f = -0.8 + 1 = 0.2 N m.
+    """
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    _hinges(builder, 1)
+    leader, follower = _hinges(builder, 2)
+    builder.add_constraint_mimic(follower, leader, coef0=0.0, coef1=-2.0)
+    model = builder.finalize(device=device)
+    l, f = (model.joint_qd_start.numpy()[j] for j in (leader, follower))
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            solver = SolverMonolithic(model, friction_velocity_scale=0.01, precision=precision)
+            state = solver.create_state(dt=0.01)
+            control = model.control()
+            load = np.zeros(model.joint_dof_count, dtype=np.float32)
+            load[f] = -1.0
+            control.joint_f.assign(load)
+            for i in range(1, 51):
+                solver.step(state, state, control, dt=0.01)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+                # The analytic constant-acceleration backward-Euler solution is exact for a slider. For hinges the
+                # rotation update differs by O(step angle^2): a single unconstrained hinge at 0.2 rad/s deviates
+                # 4.9e-5 relative (measured, CPU, P11 PR-02), the follower here at 0.4 rad/s up to 1.7e-4.
+                np.testing.assert_allclose(q[[l, f]], [2e-5 * i * (i + 1), -4e-5 * i * (i + 1)], rtol=1e-3)
+                np.testing.assert_allclose(v[[l, f]], [0.004 * i, -0.008 * i], rtol=1e-3)
+                np.testing.assert_allclose(q[f], -2.0 * q[l], rtol=1e-6)
+                test.assertEqual(q[0], 0.0)
+                np.testing.assert_allclose(solver.get_mimic_forces(state)["force"], [0.2], rtol=0, atol=5e-4)
+
+
+def test_follower_limit(test, device):
+    """A follower joint limit stops the transmission; the limit carries the leader torque through the ratio.
+
+    With q_f = -2 q_l and +1 N m on the leader, static balance in the reduced coordinate needs a follower limit
+    torque of +0.5 N m, so the reaction on the follower (constraint force) is -0.5 N m.
+    """
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    _hinges(builder, 1)
+    root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+    joints = [builder.add_joint_fixed(-1, root)]
+    for lower in (-0.5, -0.004):
+        body = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+        joints.append(
+            builder.add_joint_revolute(
+                root, body, axis="z", limit_lower=lower, limit_upper=0.5, limit_ke=1e4, limit_kd=0
+            )
+        )
+    builder.add_articulation(joints)
+    leader, follower = joints[1:]
+    builder.add_constraint_mimic(follower, leader, coef0=0.0, coef1=-2.0)
+    model = builder.finalize(device=device)
+    l, f = (model.joint_qd_start.numpy()[j] for j in (leader, follower))
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            solver = SolverMonolithic(
+                model,
+                friction_velocity_scale=0.01,
+                precision=precision,
+                joint_terms=SolverMonolithic.JointTerms(limits=True, limit_width=(1e-3,) * model.joint_dof_count),
+            )
+            state = solver.create_state(dt=0.01)
+            control = model.control()
+            load = np.zeros(model.joint_dof_count, dtype=np.float32)
+            load[l] = 1.0
+            control.joint_f.assign(load)
+            for _ in range(400):
+                solver.step(state, state, control, dt=0.01)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+            q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+            test.assertLess(q[f], -0.004)
+            test.assertGreater(q[f], -0.006)
+            np.testing.assert_allclose(q[f], -2.0 * q[l], rtol=1e-6)
+            test.assertLess(float(np.max(np.abs(v[[l, f]]))), 1e-4)
+            np.testing.assert_allclose(solver.get_mimic_forces(state)["force"], [-0.5], rtol=1e-3)
+
+
+def test_follower_contact(test, device):
+    """Contact on the follower alone supports both links: the transmission carries the leader's weight.
+
+    Two vertical sliders (ratio 1) under gravity; only the follower has a sphere, pressed into the ground. Every
+    published backward-Euler step balances momentum with a = (v_i - v_{i-1}) / h: the ground force on the follower
+    is (m_l + m_f)(a + g) and the reaction on the follower is -m_l (a + g). Masses include the sphere's density.
+    """
+    builder = newton.ModelBuilder()
+    root = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(0.01)))
+    joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))]
+    links = []
+    for offset in (-0.03, 0.03):
+        link = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
+        joints.append(
+            builder.add_joint_prismatic(
+                root,
+                link,
+                axis="z",
+                parent_xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()),
+                limit_ke=0,
+                limit_kd=0,
+            )
+        )
+        links.append(link)
+    # A sphere is a smooth source: a box face here hits the guard's face-switching rejections (S003-F5).
+    builder.add_shape_sphere(links[1], radius=0.01)
+    builder.add_articulation(joints)
+    leader, follower = joints[1:]
+    builder.add_constraint_mimic(follower, leader)
+    builder.joint_q[:] = [-0.0401, -0.0401]
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    gravity, dt = 9.81, 0.001
+    mass_l, mass_f = (float(model.body_mass.numpy()[b]) for b in links)
+    for precision, tolerance in ((SolverMonolithic.Precision.FP64, 1e-6), (SolverMonolithic.Precision.FP32, 1e-3)):
+        with test.subTest(precision=precision.value):
+            # Contact stiffness is per unit area [Pa/m].
+            solver = SolverMonolithic(model, friction_velocity_scale=0.01, contact_stiffness=1e8, precision=precision)
+            state = solver.create_state(dt=dt)
+            previous, loaded = 0.0, 0
+            for _ in range(200):
+                solver.step(state, state, model.control(), dt=dt)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                q, v = state.joint_q.numpy(), state.joint_qd.numpy()
+                test.assertEqual(q[0], q[1])
+                acceleration, previous = (float(v[1]) - previous) / dt, float(v[1])
+                forces = solver.get_contact_forces(state)
+                test.assertTrue(forces.force_valid)
+                np.testing.assert_allclose(forces.body_wrench[links[0]], 0.0, atol=1e-12)
+                ground = float(forces.body_wrench[links[1], 2])
+                loaded += ground > 0.1
+                test.assertAlmostEqual(ground, (mass_l + mass_f) * (acceleration + gravity), delta=tolerance)
+                reaction = float(solver.get_mimic_forces(state)["force"][0])
+                test.assertAlmostEqual(reaction, -mass_l * (acceleration + gravity), delta=tolerance)
+            test.assertGreater(loaded, 150)
+
+
 class TestMonolithicJointMimic(unittest.TestCase):
     pass
 
@@ -321,5 +469,8 @@ for fn in (
     test_offset_wrench,
     test_scalar_modes,
     test_link_torque,
+    test_revolute_mimic_in_second_tree,
+    test_follower_limit,
+    test_follower_contact,
 ):
     add_function_test(TestMonolithicJointMimic, fn.__name__, fn, devices=get_test_devices())
