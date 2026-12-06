@@ -155,7 +155,7 @@ def _internal_free_translation(
     turn = _rotation_step(ball.exp_rotation(ball.triplet(step, s + 3))) * lever
     for i in range(3):
         if recover:
-            step[s + i] += turn[i]
+            step[s + i] = step[s + i] + turn[i]
         else:
             output[coords[s + i]] = qn[s + i] + (step[s + i] - turn[i])
 
@@ -1264,7 +1264,7 @@ def _link_variation(
     # Same incremental work estimate as the free rigid body; the residual uses the exact world torque.
     e = rotation_step[b]
     spin = type(dt)(e[2, 1] - e[1, 2], e[0, 2] - e[2, 0], e[1, 0] - e[0, 1])
-    energy[b] -= type(h)(0.5) * wp.dot(torque[b], spin)
+    energy[b] = energy[b] - type(h)(0.5) * wp.dot(torque[b], spin)
     translation_gradient[b] = mass[b] * dt / (h * h) - force[b]
     translation_absolute[b] = abs3(mass[b] * dt / (h * h)) + abs3(force[b])
     a = rs * wp.transpose(r[b]) / (h * h)

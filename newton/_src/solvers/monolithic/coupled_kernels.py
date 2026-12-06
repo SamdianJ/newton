@@ -226,8 +226,8 @@ def apply_internal_free_wrenches(
     s, b = starts[j], children[j]
     f = wp.vector(joint_force[s], joint_force[s + 1], joint_force[s + 2])
     t = wp.vector(joint_force[s + 3], joint_force[s + 4], joint_force[s + 5])
-    force[b] += f
-    torque[b] += t
+    force[b] = force[b] + f
+    torque[b] = torque[b] + t
     if t[0] != 0 or t[1] != 0 or t[2] != 0:
         wp.atomic_max(status, 4, 1)
     for i in range(6):
