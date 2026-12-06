@@ -40,6 +40,9 @@ The cube is the existing P3 40 mm r2 tetrahedral fixture: 343 dynamic nodes,
 The hand retains the URDF mimic relation. Only the leader finger receives
 a PD drive. Both fingers contribute mass, damping and contact forces to the
 same independent coordinate, including when one finger meets an object first.
+The one leader drive therefore carries both fingers: at a given position error each
+finger squeezes half as hard as with two independent drives of the same gains, and the
+leader's effort limit bounds the sum of both finger forces.
 
 Arm PD gains are 20000 N·m/rad and 200 N·m·s/rad. The leader gains are
 2000 N/m and 10 N·s/m. Imported effort limits are retained. Each finger opens to 40 mm and

@@ -87,6 +87,41 @@ def test_chain_and_checkpoint(test, device):
         np.testing.assert_array_equal(state.joint_q.numpy(), before)
 
 
+def test_checkpoint_rejects_other_transmissions(test, device):
+    """A checkpoint loads only into a solver with the same mimic relations; the target state is left unchanged."""
+
+    def build(ratio=1.0, mimic=True):
+        builder, (leader, follower) = sliders()
+        if mimic:
+            builder.add_constraint_mimic(follower, leader, coef1=ratio)
+        return builder.finalize(device=device)
+
+    solver = SolverMonolithic(build(), friction_velocity_scale=0.01)
+    state = solver.create_state(dt=0.01)
+    control = solver.model.control()
+    control.joint_f.assign([0, 1])
+    solver.step(state, state, control, dt=0.01)
+    test.assertTrue(solver.last_stats.converged)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "state.npz"
+        solver.save_checkpoint(state, path)
+        for label, model, message in (
+            ("ratio -1", build(ratio=-1.0), "Incompatible articulation state configuration"),
+            ("no mimic", build(mimic=False), "complete articulation state"),
+        ):
+            with test.subTest(target=label):
+                other = SolverMonolithic(model, friction_velocity_scale=0.01)
+                target = other.create_state(dt=0.01)
+                before = target.joint_q.numpy().copy()
+                with test.assertRaisesRegex(ValueError, message):
+                    other.load_checkpoint(target, path)
+                np.testing.assert_array_equal(target.joint_q.numpy(), before)
+        same = SolverMonolithic(build(), friction_velocity_scale=0.01)
+        restored = same.create_state(dt=0.01)
+        same.load_checkpoint(restored, path)
+        np.testing.assert_array_equal(restored.joint_q.numpy(), state.joint_q.numpy())
+
+
 def test_import_paths(test, device):
     """Apply an affine MJCF equality exactly once with and without its projected mimic."""
     xml = """<mujoco><option gravity="0 0 0"/><worldbody><body name="base"><geom type="sphere" size=".1"/>
@@ -472,5 +507,6 @@ for fn in (
     test_revolute_mimic_in_second_tree,
     test_follower_limit,
     test_follower_contact,
+    test_checkpoint_rejects_other_transmissions,
 ):
     add_function_test(TestMonolithicJointMimic, fn.__name__, fn, devices=get_test_devices())

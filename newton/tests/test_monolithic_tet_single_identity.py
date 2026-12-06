@@ -782,7 +782,10 @@ def _test_quick_snapshot_layouts(test, device):
         from newton.examples.softbody.monolithic_franka import build_model  # noqa: PLC0415
         from newton.examples.softbody.monolithic_sharpa_recorded import build_recorded  # noqa: PLC0415
 
-        tables["franka"] = ActorTable.from_model(build_model(INPUTS / "franka/sdf-cache", device=device)[0])
+        # The snapshots were recorded with the historical two-drive fingers.
+        tables["franka"] = ActorTable.from_model(
+            build_model(INPUTS / "franka/sdf-cache", device=device, frozen_independent_fingers=True)[0]
+        )
         payload = json.loads((INPUTS / "sharpa/recorded-control.json").read_text())
         tables["sharpa"] = ActorTable.from_model(build_recorded(payload)[0])
     for case in cases:

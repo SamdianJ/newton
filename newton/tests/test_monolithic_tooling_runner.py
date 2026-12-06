@@ -353,6 +353,17 @@ class TestFrankaMimicRunner(unittest.TestCase):
             self.assertEqual(record["source_commit"], head.stdout.strip())
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["case.json"])
 
+    def test_invalid_arguments_replace_older_result(self):
+        """A rejected argument still replaces an older PASS file at --output with an ERROR record."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            with self.assertRaises(SystemExit):
+                self.runner.main(["--precision", "fp16", "--output", str(output)])
+            record = json.loads(output.read_text())
+            self.assertEqual(record["verdict"], "ERROR")
+            self.assertEqual(record["failure"], "invalid arguments")
+
     def test_identity_failure_is_recorded(self):
         """Without a usable source identity the run stops and the record says ERROR, not the older verdict."""
         with (

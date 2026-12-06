@@ -277,9 +277,20 @@ def main(argv=None):
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--block", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    # First replace any older result, so nothing that happens later can leave it in place.
+    # First replace any older result at --output, before the other arguments are validated, so that nothing that
+    # fails later (a bad argument included) can leave an older verdict in place.
+    early = argparse.ArgumentParser(add_help=False)
+    early.add_argument("--output", type=Path)
+    output = early.parse_known_args(argv)[0].output
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        write_record(output, {"verdict": "INCOMPLETE", "arguments": list(sys.argv[1:] if argv is None else argv)})
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        if output is not None:
+            write_record(output, {"verdict": "ERROR", "failure": "invalid arguments", "arguments": list(argv or [])})
+        raise
     record = {"verdict": "INCOMPLETE", "arguments": {k: str(v) for k, v in vars(args).items()}}
     write_record(args.output, record)
     try:

@@ -364,6 +364,9 @@ armature and contact on either joint act through the transmission. Chained,
 negative and zero ratios are supported. The public coordinates retain Model
 order. ``get_mimic_forces(state)`` returns each enabled follower's signed reaction
 in N or N·m, the corresponding source descriptions, generation and validity.
+The reaction is the transmission's generalized force on the follower: it balances the
+follower's other loads, so a +1 N load on a free unit-mass follower of a unit-mass
+leader (ratio 1) gives -0.5 N.
 Reset clears these reactions and checkpoints restore them.
 
 An affine two-joint MJCF equality uses the same hard coupling, including with

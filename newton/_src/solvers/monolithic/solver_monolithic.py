@@ -975,6 +975,9 @@ class SolverMonolithic(SolverBase):
     def get_mimic_forces(self, state):
         """Return the published generalized reaction on each active follower [N or N·m].
 
+        The reaction is the transmission's generalized force acting on the follower; it balances the
+        follower's other loads (inertia, drives, limits, contact and applied forces).
+
         Entries follow raw equality order, then unprojected Newton mimic order.
         The source descriptions distinguish rows with identical labels.
         Generation and validity follow contact force publication.

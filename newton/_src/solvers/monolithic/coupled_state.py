@@ -73,6 +73,8 @@ class CoupledState(ArticulationState):
             precision=((1,), wp.int32),
         )
         if mimic is not None:
+            # No version change: the checkpoint field set (mimic_force present or not) and the configuration digest
+            # (which carries the mimic relations) already reject a checkpoint from a different transmission.
             self.schema["mimic_force"] = ((mimic.rows.size,), self.dtype)
         self.cloth_contact = cloth_contact
         if cloth_contact:
