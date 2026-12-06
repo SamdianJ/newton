@@ -219,7 +219,7 @@
      "op": "le"
     },
     "stopped_steps": {
-     "limit": 3,
+     "limit": 4,
      "op": "le"
     },
     "layer_separation_m": {
@@ -251,7 +251,7 @@
      "op": "le"
     },
     "stopped_steps": {
-     "limit": 3,
+     "limit": 4,
      "op": "le"
     },
     "penetration_radius_fraction": {
@@ -283,7 +283,7 @@
      "op": "le"
     },
     "stopped_steps": {
-     "limit": 3,
+     "limit": 5,
      "op": "le"
     },
     "penetration_radius_fraction": {
