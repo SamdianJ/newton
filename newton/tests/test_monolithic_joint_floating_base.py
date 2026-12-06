@@ -235,15 +235,6 @@ def test_rejections(test, device):
 
     cases.append((free_below_root, "FREE joint 'inner_free'.*not the world root"))
 
-    def ball(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        builder.add_articulation(
-            [builder.add_joint_free(parent), builder.add_joint_ball(parent, child, label="shoulder")]
-        )
-
-    cases.append((ball, "Joint 'shoulder'.*BALL"))
-
     def d6(builder):
         parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
         child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))

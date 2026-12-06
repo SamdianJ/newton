@@ -14,6 +14,7 @@ import warp as wp
 
 from ...geometry import ShapeFlags
 from ...sim import BodyFlags, JointType
+from . import ball
 from .actors import _joint_motion_types, articulation_view
 from .convergence import abs3, axial_absolute
 from .joint_parameters import _validate_joint_coordinate_layout
@@ -32,6 +33,7 @@ def _forward(
     xc: wp.array[Any],
     local_com: wp.array[Any],
     q: wp.array[Any],
+    ball_w: wp.array[int],
     poses: wp.array[Any],
     rotations: wp.array[Any],
     com: wp.array[Any],
@@ -67,7 +69,9 @@ def _forward(
         motion = type(xp[0])(type(axes[0])(0.0), wp.quat_identity(dtype=q.dtype))
         world_axes[j] = type(axes[0])(0.0)
         pivots[j] = wp.transform_get_translation(joint_frame)
-        if types[j] != JointType.FIXED:
+        if types[j] == JointType.BALL:
+            motion = type(xp[0])(type(axes[0])(0.0), wp.normalize(ball.packed_rotation(q, starts[j], ball_w[j])))
+        elif types[j] != JointType.FIXED:
             i = starts[j]
             axis = axes[i]
             world_axes[j] = wp.transform_vector(joint_frame, axis)
@@ -152,7 +156,11 @@ def _forward_step(
         world = wp.matrix(dtype=type(step[0]), shape=(3, 3))
         local = wp.matrix(dtype=type(step[0]), shape=(3, 3))
         slide, linear = zero, zero
-        if types[j] != JointType.FIXED:
+        if types[j] == JointType.BALL:
+            local = _rotation_step(ball.exp_rotation(ball.triplet(step, starts[j])))
+            anchor = parent_rn * wp.quat_to_matrix(wp.transform_get_rotation(xp[j]))
+            world = anchor * local * wp.transpose(anchor)
+        elif types[j] != JointType.FIXED:
             i = starts[j]
             if types[j] == JointType.REVOLUTE:
                 world = _axis_rotation_step(axes_n[j], step[i])
@@ -178,6 +186,9 @@ def _jacobians(
     body_dof_starts: wp.array[int],
     body_dof_counts: wp.array[int],
     dof_joint: wp.array[int],
+    parents: wp.array[int],
+    xp: wp.array[Any],
+    rotations: wp.array[Any],
     types: wp.array[int],
     starts: wp.array[int],
     axes: wp.array[Any],
@@ -207,6 +218,13 @@ def _jacobians(
                 unit[k - 3] = type(unit[0])(1.0)
                 angular = unit
                 translation = wp.cross(angular, com[body] - pivots[joint])
+        elif types[joint] == JointType.BALL:
+            unit = type(com[0])(0.0)
+            unit[dof - starts[joint]] = type(unit[0])(1.0)
+            angular = wp.transform_vector(xp[joint], unit)
+            if parents[joint] >= 0:
+                angular = rotations[parents[joint]] * angular
+            translation = wp.cross(angular, com[body] - pivots[joint])
         elif types[joint] == JointType.REVOLUTE:
             angular = axes[joint]
             translation = wp.cross(angular, com[body] - pivots[joint])
@@ -413,8 +431,11 @@ class _TreeKinematics:
             # Local DOF prefix: a floating root (FREE with world parent) owns six DOFs.
             widths = (v["joint_type"] != JointType.FIXED).astype(np.int64)
             widths[(v["joint_type"] == JointType.FREE) & (v["joint_parent"] == -1)] = 6
+            widths[v["joint_type"] == JointType.BALL] = 3
             prefix = np.r_[0, np.cumsum(widths)].astype(np.int32)
             v["joint_q_start"] = v["joint_qd_start"] = prefix
+        else:
+            v["joint_q_start"] = v["joint_qd_start"]
         self.values = v
         self.joint_ids = joint_ids
         if not v["joint_enabled"].all() or (not empty and len(np.unique(v["body_world"])) != 1):
@@ -575,13 +596,31 @@ class _TreeKinematics:
         jac_shape = (self.bodies, self.count) if self.tree_count <= 1 else (int(jac_offsets[-1]), 1)
         self.jt = wp.zeros(jac_shape, dtype=self.vector, device=self.device)
         self.jw = wp.zeros_like(self.jt)
+        # Keep tangent rows DOF-aligned. Store the fourth quaternion component after those rows.
+        balls = np.flatnonzero(v["joint_type"] == JointType.BALL)
+        self.ball_count = len(balls)
+        self.position_count = self.count + self.ball_count
+        self.ball_starts = v["joint_qd_start"][balls]
+        w_slots = np.arange(self.count, self.position_count, dtype=np.int32)
+        ball_w = np.full(self.joints, -1, dtype=np.int32)
+        ball_w[balls] = w_slots
+        self.ball_w = array(ball_w, int)
+        source_joints = np.asarray(joint_ids, dtype=np.int32)[balls]
+        qs = self._source_values["joint_q_start"][source_joints]
+        vs = self._source_values["joint_qd_start"][source_joints]
+        self.ball_indices = array(np.column_stack((self.ball_starts, w_slots, qs, vs)), int)
+        positions = np.r_[coordinate_dofs, qs + 3]
+        for local, start in zip(self.ball_starts, qs, strict=True):
+            positions[local : local + 3] = np.arange(start, start + 3)
+        self.coord_map = array(coordinate_dofs, int)
+        self.position_map = array(positions, int) if self.ball_count else self.coord_map
         # Floating roots always gather: their rows have no coordinate and rotate their rates.
-        self._direct_q = coord_ids == list(range(model.joint_coord_count)) and not self.floating_count
+        self._direct_q = coord_ids == list(range(model.joint_coord_count)) and not (
+            self.floating_count or self.ball_count
+        )
         self._direct_qd = dof_ids == list(range(model.joint_dof_count)) and not self.floating_count
-        # Without floating roots every DOF has one scalar coordinate; a root's six map to -1.
-        self.coord_map = array(coordinate_dofs if self.floating_count else coord_ids, int)
-        self.local_q = wp.zeros(self.count, dtype=self.dtype, device=self.device)
-        self.local_qd = wp.zeros_like(self.local_q)
+        self.local_q = wp.zeros(self.position_count, dtype=self.dtype, device=self.device)
+        self.local_qd = wp.zeros(self.count, dtype=self.dtype, device=self.device)
         self.tree_floating = array(tree_floating, int)
         self.root_joints = array(root_joints, int)
         self.root_bodies = array(v["joint_child"][root_joints], int)
@@ -598,8 +637,11 @@ class _TreeKinematics:
             wp.zeros(0, dtype=self.vector, device=self.device),
             wp.zeros(0, dtype=self.quaternion, device=self.device),
         )
-        initial = np.where(np.asarray(coordinate_dofs) >= 0, model.joint_q.numpy()[np.maximum(coordinate_dofs, 0)], 0)
-        q = initial if self.floating_count else model.joint_q.numpy()[coord_ids]
+        public_q = model.joint_q.numpy()
+        quats = public_q[qs[:, None] + np.arange(4)]
+        if not np.isfinite(quats).all() or np.any(abs(np.linalg.norm(quats, axis=1) - 1) > 1e-5):
+            raise ValueError("BALL coordinates require finite unit quaternions")
+        q = np.where(positions >= 0, public_q[np.maximum(positions, 0)], 0)
         q = wp.array(q, dtype=self.dtype, device=self.device)
         self.evaluate(q, roots=self._model_roots(model, joint_ids, root_joints) if self.floating_count else None)
         self.validate_inertia()
@@ -640,11 +682,15 @@ class _TreeKinematics:
         return com, rotation
 
     def gather_q(self, state):
-        """Return native scalar coordinates; floating-root rows are zero (their pose is native state)."""
+        """Gather native positions, including BALL quaternion tails and zero placeholders for FREE."""
         if self._direct_q and state.joint_q.dtype == self.dtype:
             return state.joint_q
-        kernel = _gather_coordinates if self.floating_count else _gather_native
-        wp.launch(kernel, self.count, [state.joint_q, self.coord_map, self.local_q], device=self.device)
+        wp.launch(
+            _gather_coordinates,
+            self.position_count,
+            [state.joint_q, self.position_map, self.local_q],
+            device=self.device,
+        )
         return self.local_q
 
     def gather_qd(self, state):
@@ -716,7 +762,7 @@ class _TreeKinematics:
         ``roots`` holds the native COM and rotation of every floating root, required when the
         trees have one; ``state`` additionally publishes body poses and velocities.
         """
-        if (q.shape, q.dtype, q.device) != ((self.count,), self.dtype, self.device):
+        if (q.shape, q.dtype, q.device) != ((self.position_count,), self.dtype, self.device):
             raise ValueError("Monolithic FK requires owned-shape native coordinates on the model device")
         if not self.joints:
             return
@@ -738,6 +784,7 @@ class _TreeKinematics:
                 self.xc,
                 self.local_com,
                 q,
+                self.ball_w,
                 self.poses,
                 self.rotations,
                 self.com,
@@ -759,6 +806,9 @@ class _TreeKinematics:
                 self.body_dof_starts,
                 self.body_dof_counts,
                 self.dof_joint,
+                self.parents,
+                self.xp,
+                self.rotations,
                 self.types,
                 self.starts,
                 self.world_axes,
@@ -1091,8 +1141,8 @@ class ArticulationObjective:
         self.params = wp.array(parameters, dtype=k.dtype, device=device)
         self.armature = wp.array(k.values["joint_armature"], dtype=k.dtype, device=device)
         self.damping = wp.array(k.values["joint_damping"], dtype=k.dtype, device=device)
+        self.qn = wp.zeros(k.position_count, dtype=k.dtype, device=device)
         for name in (
-            "qn",
             "vn",
             "qt",
             "vt",
@@ -1137,6 +1187,8 @@ class ArticulationObjective:
         if step is None:
             step = self.step
             wp.launch(_difference, k.count, [q, self.qn, step], device=k.device)
+            if k.ball_count:
+                wp.launch(ball.coordinate_difference, k.ball_count, [k.ball_indices, q, self.qn, step], device=k.device)
         k.evaluate(q, roots=roots)
         k.evaluate_step(q, step, self.rn, self.axes_n, root_steps)
         wp.launch(

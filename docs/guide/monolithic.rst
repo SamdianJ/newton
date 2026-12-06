@@ -322,6 +322,17 @@ axis in its parent anchor frame. It uses the same coordinate, speed, drive,
 limits and generalized load as a prismatic or revolute joint, respectively.
 The Model retains its D6 type and public coordinate layout.
 
+An open-chain BALL joint stores its relative orientation as a unit xyzw
+quaternion. Its three velocity components and the torque in
+``control.joint_f`` are expressed in the parent joint anchor frame.
+Newton trials left-multiply the relative orientation by the rotation increment.
+At publication, the relative rotation vector divided by the timestep gives
+``joint_qd``. Link loads and contact wrenches project through the moving
+parent anchor onto all three axes. With a nonzero BALL torque the incremental
+work estimate is heuristic, as for world link torques. BALL supports passive
+motion with zero drive gains, armature,
+damping and friction, and unbounded angular motion.
+
 Monolithic enforces enabled same-tree scalar mimic relations on single-axis D6,
 prismatic and revolute joints. For ``follower = offset + ratio * leader``, the
 initial positions and velocities must satisfy the relation. Drives, limits, friction,
@@ -485,7 +496,7 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
 heuristic. Unsupported, with an error that names the joint: FREE joints below
-the root or several per tree, kinematic floating roots, BALL and DISTANCE
+the root or several per tree, kinematic floating roots, DISTANCE
 joints, and D6 joints declaring zero or multiple axes. Root armature, damping,
 friction and limits must be zero and fail construction otherwise. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its

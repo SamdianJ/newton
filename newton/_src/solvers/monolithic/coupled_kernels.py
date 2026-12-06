@@ -7,6 +7,7 @@ from typing import Any
 
 import warp as wp
 
+from ...sim import JointType
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
@@ -19,6 +20,8 @@ def freeze_step_forces(
     worlds: wp.array[int],
     bodies: wp.array[int],
     dofs: wp.array[int],
+    types: wp.array[int],
+    dof_joint: wp.array[int],
     joint_f: wp.array[float],
     target_q: wp.array[float],
     target_qd: wp.array[float],
@@ -39,6 +42,8 @@ def freeze_step_forces(
             wp.atomic_max(status, 2, 1)
     if i < dofs.shape[0]:
         joint_force[i] = type(joint_force[0])(joint_f[dofs[i]])
+        if types[dof_joint[i]] == JointType.BALL and joint_f[dofs[i]] != 0.0:
+            wp.atomic_max(status, 4, 1)
     if i < gravity.shape[0]:
         if not wp.isfinite(gravity[i]):
             wp.atomic_max(status, 3, 1)

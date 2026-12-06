@@ -309,7 +309,7 @@ class _ContactSpatial:
         if rigid_com is None:
             rigid_com = batch._empty_vector
         for a, dtype, shape in (
-            (q0, k.dtype, (k.count,)),
+            (q0, k.dtype, (k.position_count,)),
             (x0, c.vector, (m.particle_count,)),
             (poses0, c.transform, (k.bodies,)),
             (rigid_com, c.vector, (batch.rigid_count,)),

@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType
+from . import ball
 from . import coupled_kernels as kernels
 from .articulation_state import _predict, _recover_step
 from .contact import ContactStatus
@@ -157,14 +158,19 @@ def _articulation_domain(
     types: wp.array[int],
     rotations: wp.array[Any],
     rn: wp.array[Any],
-    revolute: int,
+    starts: wp.array[int],
+    step: wp.array[Any],
     half_pi: Any,
     flags: wp.array[int],
 ):
     i = wp.tid()
-    if i < q.shape[0] and types[dof_joint[i]] == revolute:
-        if wp.abs(q[i] - qn[i]) >= half_pi:
+    if i < dof_joint.shape[0]:
+        j = dof_joint[i]
+        if types[j] == JointType.REVOLUTE and wp.abs(q[i] - qn[i]) >= half_pi:
             wp.atomic_max(flags, 0, 1)
+        if types[j] == JointType.BALL and i == starts[j]:
+            if wp.length(ball.triplet(step, i)) >= half_pi:
+                wp.atomic_max(flags, 0, 1)
     if i < rotations.shape[0]:
         value = type(q[0])(0.0)
         for a in range(3):
@@ -330,6 +336,8 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
+        if k.ball_count:
+            self._advance_ball(solver, accepted, accepted, solver._delta, predict=True)
         if solver._mimic is not None:
             solver._mimic.expand(accepted, solver._joint_step(accepted))
         solver._floating.begin_step(state_in, accepted, solver._root_steps(accepted), obj, dt)
@@ -355,10 +363,34 @@ class ArticulationProducer(_Producer):
             ],
             device=solver.model.device,
         )
+        if k.ball_count:
+            self._advance_ball(solver, accepted, trial, direction, predict=False)
         if solver._mimic is not None:
             solver._mimic.expand(trial, solver._joint_step(trial))
         solver._floating.trial(
             solver._root_steps(accepted), trial, solver._root_steps(trial), direction, solver._problem.alpha
+        )
+
+    def _advance_ball(self, solver, accepted, trial, direction, *, predict):
+        k, obj = solver._kinematics, solver._objective
+        wp.launch(
+            ball.advance,
+            k.ball_count,
+            [
+                k.ball_indices,
+                obj.qn,
+                obj.vn,
+                solver._joint_step(accepted),
+                solver._linear.q_rows,
+                direction,
+                solver._problem.alpha,
+                solver._problem.dt,
+                predict,
+                trial.joint_q,
+                trial.joint_qd,
+                solver._joint_step(trial),
+            ],
+            device=k.device,
         )
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
@@ -419,6 +451,14 @@ class ArticulationProducer(_Producer):
             [solver._joint_step(accepted), solver._joint_step(trial), solver._linear.q_rows, out],
             device=solver.model.device,
         )
+        k = solver._kinematics
+        if k.ball_count:
+            wp.launch(
+                ball.trial_difference,
+                k.ball_count,
+                [k.ball_indices, solver._linear.q_rows, solver._joint_step(accepted), solver._joint_step(trial), out],
+                device=k.device,
+            )
         solver._floating.difference(solver._root_steps(accepted), solver._root_steps(trial), out)
 
     def domain(self, solver, accepted, candidate, flags):
@@ -433,7 +473,8 @@ class ArticulationProducer(_Producer):
                 k.types,
                 k.rotations,
                 obj.rn,
-                int(JointType.REVOLUTE),
+                k.starts,
+                solver._joint_step(candidate),
                 solver._dtype(np.pi / 2),
                 flags,
             ],

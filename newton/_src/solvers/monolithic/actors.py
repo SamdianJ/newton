@@ -240,7 +240,7 @@ def _joint_layout(model):
     types = model.joint_type.numpy()
     if types.shape != (model.joint_count,):
         raise ValueError("Invalid joint_type")
-    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.FREE]
+    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.FREE]
     owned = _tree_joint_mask(model)
     active_extra = np.flatnonzero(~owned & model.joint_enabled.numpy())
     if active_extra.size:
@@ -264,12 +264,14 @@ def _joint_layout(model):
             )
         raise ValueError(
             f"Joint {_joint_name(model, joint)} is {JointType(int(types[joint])).name}; Monolithic supports only "
-            "FIXED, REVOLUTE, PRISMATIC and single-axis D6 joints, and FREE as a single rigid body "
+            "FIXED, REVOLUTE, PRISMATIC, BALL and single-axis D6 joints, and FREE as a single rigid body "
             "or the world root of a tree"
         )
     free, moving = types == JointType.FREE, types != JointType.FIXED
     widths = np.where(free, 7, moving.astype(int))
     speeds = np.where(free, 6, moving.astype(int))
+    ball = types == JointType.BALL
+    widths[ball], speeds[ball] = 4, 3
     # A disabled extra edge retains the public Model slots allocated by its type.
     for j in np.flatnonzero(~owned):
         speeds[j], widths[j] = JointType(int(types[j])).dof_count(int(sum(actual_dimensions[j])))
@@ -285,7 +287,7 @@ def _joint_layout(model):
             raise ValueError(f"Invalid joint coordinate prefix layout: {name}")
         prefixes.append(expected)
     dimensions = np.stack(
-        (np.where(free, 3, types == JointType.PRISMATIC), np.where(free, 3, types == JointType.REVOLUTE)), axis=1
+        (np.where(free, 3, types == JointType.PRISMATIC), np.where(free | ball, 3, types == JointType.REVOLUTE)), axis=1
     )
     if not np.array_equal(actual_dimensions[owned], dimensions[owned]) and not (
         model.joint_count == 0 and actual_dimensions.size == 0

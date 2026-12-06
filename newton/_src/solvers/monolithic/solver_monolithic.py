@@ -16,7 +16,7 @@ import warp as wp
 
 from ...sim import JointType, Model
 from ..solver import SolverBase
-from . import convergence, iteration_device, state_checks
+from . import ball, convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
 from .actors import ActorTable, articulation_view, tet_view
 from .articulation import ArticulationObjective, _TreeKinematics
@@ -362,9 +362,11 @@ class SolverMonolithic(SolverBase):
         options = {name: getattr(joint_terms, name) for name in joint_terms.__dataclass_fields__}
         self._joint_terms = JointParameters(model, actor=view, **options)
         for name in ("joint_target_ke", "joint_target_kd", "joint_limit_ke", "joint_limit_kd", "joint_friction"):
-            if name not in self._joint_terms.allowed_properties and np.any(
-                getattr(model, name).numpy()[list(view.dof_indices)] != 0
-            ):
+            values = getattr(model, name).numpy()[list(view.dof_indices)]
+            if name in ("joint_limit_ke", "joint_limit_kd"):
+                # BALL's default limit gains have no effect with unbounded axes.
+                values = values[~self._joint_terms.ball_rows]
+            if name not in self._joint_terms.allowed_properties and np.any(values != 0):
                 raise ValueError(f"Disabled joint term has nonzero parameters: {name}")
         parameters = self._joint_terms.params.numpy()
         device = model.device
@@ -712,7 +714,9 @@ class SolverMonolithic(SolverBase):
             np.arange(k.count) - k.starts.numpy()[k.dof_joint.numpy()] >= 3
         )
         units = np.where(
-            (dof_types == int(JointType.REVOLUTE)) | root_rotation, convergence.Unit.TORQUE, convergence.Unit.FORCE
+            np.isin(dof_types, [JointType.REVOLUTE, JointType.BALL]) | root_rotation,
+            convergence.Unit.TORQUE,
+            convergence.Unit.FORCE,
         )
         self._criterion = convergence.Criterion(
             convergence.row_groups(layout, units), self._config.convergence, dtype=self._dtype, device=device
@@ -1079,6 +1083,8 @@ class SolverMonolithic(SolverBase):
                 self.model.body_world,
                 k.body_map,
                 k.dof_map,
+                k.types,
+                k.dof_joint,
                 control.joint_f,
                 control.joint_target_q,
                 control.joint_target_qd,
@@ -1429,9 +1435,12 @@ class SolverMonolithic(SolverBase):
             return steps[2]
         k, obj = self._kinematics, self._objective
         if k.count:
-            wp.launch(
-                kernels.step_displacement, k.count, [k.gather_q(state), obj.qn, obj.step], device=self.model.device
-            )
+            q = k.gather_q(state)
+            wp.launch(kernels.step_displacement, k.count, [q, obj.qn, obj.step], device=k.device)
+            if k.ball_count:
+                wp.launch(
+                    ball.coordinate_difference, k.ball_count, [k.ball_indices, q, obj.qn, obj.step], device=k.device
+                )
         return obj.step
 
     def _rigid_steps(self, state):
@@ -1641,7 +1650,8 @@ class SolverMonolithic(SolverBase):
     def _joint_force_metrics(self, state):
         """Bind scalar force diagnostics to the successfully published state."""
         p = self._joint_parameters_host
-        q, v = self._kinematics.gather_q(state).numpy(), self._kinematics.gather_qd(state).numpy()
+        k = self._kinematics
+        q, v = k.gather_q(state).numpy()[: k.count], k.gather_qd(state).numpy()
         raw = p[:, 0] * (q - self._objective.qt.numpy()) + p[:, 1] * (v - self._objective.vt.numpy())
         pd = -np.clip(raw, -p[:, 2], p[:, 2])
         limit, power = np.zeros_like(q), np.zeros_like(q)
