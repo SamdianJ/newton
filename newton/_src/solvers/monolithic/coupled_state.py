@@ -10,6 +10,7 @@ from ...sim import Model
 from . import state_checks
 from .articulation_state import ArticulationState
 from .material_inputs import _cable_geometry, _rounding_tilt, _shell_geometry
+from .world_fields import keep_first
 
 
 class CoupledState(ArticulationState):
@@ -399,12 +400,37 @@ class CoupledState(ArticulationState):
         else:
             self._reset(state, dt=dt)
 
-    def _initialize_roots(self, state):
-        if self.floating is not None:
-            self.floating.initialize(state)
+    def reset_worlds(self, state, selected, *, dt):
+        """Reset the selected worlds of ``state`` at their coordinates; no byte of any other world is written.
 
-    def _reset(self, state, *, dt):
-        super().reset(state, dt=dt)
+        The whole batch is reset in scratch and the selected worlds are taken
+        from it. Returns ``{world: message}`` for the selected worlds whose
+        values failed a check; if there is one, nothing is taken and ``state``
+        is as it was. A world that is not selected may hold anything: its
+        failure is not reported. What describes the whole batch is raised.
+        """
+        count = self.worlds.count
+        if len(selected) != count:
+            raise ValueError(f"A reset names {count} worlds")
+        scratch = self._copy_unchecked(state)
+        failures = [None] * count
+        self._reset(scratch, dt=dt, failures=failures)
+        if self.rigid is not None and self.rigid.count:
+            self.rigid.initialize(scratch, dt, failures)
+        self.bind(scratch, dt=dt)
+        keep_first(failures, self.validate(scratch, by_world=True))
+        refused = {world: failures[world] for world in range(count) if selected[world] and failures[world] is not None}
+        if not refused:
+            mask = wp.array(np.asarray(selected, dtype=np.int32), dtype=int, device=self.device)
+            self.worlds.plan(self.copy_fields(scratch, state)).run(mask)
+        return refused
+
+    def _initialize_roots(self, state, failures=None):
+        if self.floating is not None:
+            self.floating.initialize(state, failures)
+
+    def _reset(self, state, *, dt, failures=None):
+        super().reset(state, dt=dt, failures=failures)
         history = getattr(state, self.namespace)
         if self.materials is not None:
             history.contact_cable_torque.zero_()

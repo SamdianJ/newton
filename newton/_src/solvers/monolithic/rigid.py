@@ -13,6 +13,7 @@ from .articulation_state import _initial_symmetric, _predict, _skew
 from .convergence import abs3, axial_absolute
 from .numeric_parameters import scalar_value
 from .rigid_pose import _derive_steps, _predict_pose, _recover, _rotation_step, _trial
+from .world_fields import keep_first
 
 
 @wp.kernel
@@ -424,11 +425,26 @@ class RigidObjective:
             if getattr(self.model, name) is not source or not np.array_equal(source.numpy(), self.values[name]):
                 raise ValueError(f"Rigid contact eligibility changed: {name}")
 
-    def initialize(self, state, h):
+    def _refuse(self, bad, message, failures):
+        """Raise ``message`` when a body is ``bad``; with ``failures``, keep it as the first failure of its world."""
+        if not bad.any():
+            return
+        if failures is None:
+            raise ValueError(message)
+        worlds = set(self.world.numpy()[bad].tolist())
+        keep_first(failures, [message if world in worlds else None for world in range(self.world_count)])
+
+    def initialize(self, state, h, failures=None):
+        """Set the native poses and rates of the bodies from their FREE coordinates.
+
+        With ``failures`` (one entry per world), a world whose bodies fail a check keeps its first failure
+        there instead of raising, and every body is initialized.
+        """
         history = state._monolithic_coupled
         q = state.joint_q.numpy()[self.coord_indices]
-        if np.any(abs(np.linalg.norm(q[:, 3:], axis=1) - 1) > 1e-5):
-            raise ValueError("FREE coordinates require unit quaternions")
+        self._refuse(
+            abs(np.linalg.norm(q[:, 3:], axis=1) - 1) > 1e-5, "FREE coordinates require unit quaternions", failures
+        )
         wp.launch(
             _initialize,
             self.count,
@@ -447,8 +463,11 @@ class RigidObjective:
             ],
             device=self.device,
         )
-        if np.any(h * np.linalg.norm(history.rigid_omega.numpy(), axis=1) >= 1):
-            raise ValueError("Initial rigid angular velocity requires dt * |omega| < 1")
+        self._refuse(
+            h * np.linalg.norm(history.rigid_omega.numpy(), axis=1) >= 1,
+            "Initial rigid angular velocity requires dt * |omega| < 1",
+            failures,
+        )
         wp.launch(
             _initial_symmetric, self.count, [history.rigid_omega, self.dtype(h), history.rigid_vsym], device=self.device
         )

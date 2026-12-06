@@ -112,7 +112,8 @@ class TestMonolithicAPI(unittest.TestCase):
         for kw in ({"collision_pipeline": None}, {"collision_frequency": {}}, {"normal_smoothing_width": 0}):
             with self.assertRaises(TypeError):
                 solver(model, **kw)
-        with self.assertRaisesRegex(NotImplementedError, "reset_state"):
+        # ``reset`` takes its step from a state of this solver; a bare Model state has none.
+        with self.assertRaisesRegex(ValueError, "pass dt"):
             run.reset(model.state())
         with self.assertRaises(NotImplementedError):
             run.notify_model_changed(0)

@@ -12,7 +12,7 @@ from ...sim import JointType, Model
 from . import state_checks, world_admission
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
-from .world_fields import STANDARD, WorldPartition
+from .world_fields import STANDARD, WorldPartition, keep_first, world_failures
 
 
 @wp.func
@@ -555,16 +555,31 @@ class ArticulationState:
         k.check_inertia()
         return history, [(status, report), (k.inertia_flags, k.report_inertia)]
 
-    def reset(self, state, *, dt):
-        """Explicitly initialize discrete velocities from physical q/qd and dt."""
+    def reset(self, state, *, dt, failures=None):
+        """Explicitly initialize discrete velocities from physical q/qd and dt.
+
+        With ``failures`` (one entry per world, ``None`` or a message), a world
+        whose values fail a check is not raised: its first failure, in the
+        order the checks are made, is kept there, and every world is reset. The
+        caller takes only the worlds without a failure; it gives a state it may
+        spoil. What describes the whole batch is still raised.
+        """
         k = self.kinematics
         dt = k.timestep(dt)
-        self._initialize_roots(state)
-        history = self.validate(state, bound=False)
+        self._initialize_roots(state, failures)
+        if failures is None:
+            history = self.validate(state, bound=False)
+        else:
+            keep_first(failures, self.validate(state, bound=False, by_world=True))
+            history = getattr(state, self.namespace)
         # Validate before modifying any published state, including on reset failure.
         local_qd = k.gather_qd(state)
         self.check_rates(local_qd, dt)
-        self.report_rates(self._rate_flags.numpy())
+        flags = self._rate_flags.numpy()
+        if failures is None:
+            self.report_rates(flags)
+        else:
+            keep_first(failures, world_failures(self.report_rates, flags, self.worlds.count))
         wp.launch(
             _initial_link_rates,
             k.bodies,
@@ -641,7 +656,7 @@ class ArticulationState:
             or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
         )
 
-    def _initialize_roots(self, state):
+    def _initialize_roots(self, state, failures=None):
         """Initialize native floating-root poses from coordinates before validation reads them."""
 
     def bind(self, state, *, dt):

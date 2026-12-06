@@ -15,7 +15,7 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import warp as wp
 
-from ...sim import JointType, Model
+from ...sim import JointType, Model, StateFlags
 from ..solver import SolverBase
 from . import convergence, iteration_device, state_checks, world_admission
 from . import coupled_kernels as kernels
@@ -749,7 +749,7 @@ class SolverMonolithic(SolverBase):
         # world is selected by a publication or a rollback.
         self._force_worlds = wp.zeros((self._states.worlds.count, 3), dtype=int, device=device)
         self._publish_mask = wp.zeros(self._states.worlds.count, dtype=int, device=device)
-        self._publish_plan = self._parked = None
+        self._publish_plan = self._parked = self._home_world = None
         self._restart_plans = {}
         self._problem = _MonolithicProblem(self)
 
@@ -1034,9 +1034,67 @@ class SolverMonolithic(SolverBase):
         if collision_frequency is not None or collision_frequency_type is not None:
             raise ValueError("SolverMonolithic does not support collision scheduling")
 
-    def reset(self, state, world_mask=None, flags=None):
-        """Require explicit dt when resetting the complete integration history."""
-        raise NotImplementedError("Use reset_state(state, dt=...) for SolverMonolithic")
+    def reset(self, state, world_mask=None, flags=None, *, dt=None):
+        """Reinitialize the integration history of the selected worlds at their current coordinates.
+
+        Write the coordinates and rates of the worlds to reset into ``state``
+        first. Each selected world is then reset as :meth:`reset_state` resets
+        a state: its discrete velocities and native poses are rebuilt from its
+        coordinates, its bound snapshots taken, and its published contact
+        forces, their validity and generation cleared. No byte of any other
+        world is written.
+
+        Args:
+            state: State of this solver, modified in place.
+            world_mask: Boolean mask of shape ``(world_count + 1,)`` selecting
+                the worlds to reset, or ``None`` for every world. The final
+                entry selects the entities of no world (world ``-1``). Beside
+                worlds the solver keeps no history for them and ignores it;
+                a Model whose bodies and particles are all in no world is the
+                solver's one world, which that entry then selects.
+            flags: ``None`` or :attr:`newton.StateFlags.ALL`. The history
+                cannot be reset in part.
+            dt: Time step [s] of the rebuilt history. Defaults to the step the
+                state records for the selected worlds, which must agree.
+
+        Raises:
+            ValueError: If ``flags`` selects a part of the state, the selected
+                worlds record different steps and ``dt`` is not given, or a
+                selected world's coordinates or rates cannot start a history;
+                the message names every such world and ``state`` is unchanged.
+        """
+        mask = self._normalize_reset_world_mask(world_mask)
+        if flags is not None and int(flags) != int(StateFlags.ALL):
+            raise ValueError("SolverMonolithic resets a world's whole history: flags must be None or StateFlags.ALL")
+        count = self._states.worlds.count
+        if mask is None:
+            selected = [True] * count
+        elif count > 1:
+            selected = [bool(value) for value in mask.numpy()[:count]]
+        else:
+            # One world: the world its bodies and particles are in, which may be no world (-1, the final entry).
+            if self._home_world is None:
+                worlds = np.r_[self.model.body_world.numpy(), self.model.particle_world.numpy()]
+                self._home_world = int(worlds[0]) if worlds.size else -1
+            selected = [bool(mask.numpy()[self._home_world])]
+        if not any(selected):
+            return
+        if dt is None:
+            history = getattr(state, self._states.namespace, None)
+            recorded = getattr(history, "last_dt", None)
+            if not isinstance(recorded, wp.array) or recorded.shape != (count,):
+                raise ValueError("reset needs a state of this solver to take its recorded step from; pass dt")
+            steps = {float(value) for value, chosen in zip(recorded.numpy(), selected, strict=True) if chosen}
+            if len(steps) != 1:
+                raise ValueError(f"The selected worlds record different steps {sorted(steps)}; pass dt")
+            dt = steps.pop()
+        if count == 1:
+            self.reset_state(state, dt=dt)
+            return
+        refused = self._states.reset_worlds(state, selected, dt=dt)
+        if refused:
+            listed = "; ".join(f"world {world}: {message}" for world, message in sorted(refused.items()))
+            raise ValueError(f"Cannot reset {len(refused)} of the selected worlds, no world was reset. {listed}")
 
     def notify_model_changed(self, flags):
         """Require reconstruction after changes to the bound model."""

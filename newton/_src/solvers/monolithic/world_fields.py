@@ -108,6 +108,26 @@ class WorldPartition:
         return _SelectedCopy(self, fields)
 
 
+def world_failures(report, flags, count):
+    """Return each world's failure of a check, ``None`` or the message ``report`` raises for its row of ``flags``."""
+    failures = []
+    for world in range(count):
+        try:
+            report(flags[world : world + 1])
+        except ValueError as error:
+            failures.append(str(error))
+        else:
+            failures.append(None)
+    return failures
+
+
+def keep_first(failures, more):
+    """Add the failures ``more`` (one entry per world) to ``failures``; a world keeps its first failure."""
+    for world, message in enumerate(more):
+        if failures[world] is None:
+            failures[world] = message
+
+
 class _SelectedCopy:
     """Copy the elements of selected worlds from source arrays to target arrays of the same layout."""
 

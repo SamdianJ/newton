@@ -27,6 +27,7 @@ from .convergence import abs3
 from .numeric_parameters import scalar_value
 from .rigid import _close, _initialize, _mirrors
 from .rigid_pose import _derive_steps, _pose_coordinates, _pose_difference, _predict_pose, _trial
+from .world_fields import keep_first, world_failures
 
 
 @wp.kernel
@@ -674,13 +675,21 @@ class FloatingRoots:
         rows = np.asarray(local_rows)[self.kinematics.root_rows.numpy().reshape(-1)].reshape(-1, 6)
         self.rows.assign(rows.astype(np.int32))
 
-    def initialize(self, state):
-        """Set native root poses from ``joint_q``; rates stay in the articulation history."""
+    def initialize(self, state, failures=None):
+        """Set native root poses from ``joint_q``; rates stay in the articulation history.
+
+        With ``failures`` (one entry per world), a world whose roots fail the check keeps its first failure
+        there instead of raising, and every root is initialized.
+        """
         if not self.count:
             return
         # Checked on the device before any native pose is written; one read.
         self.check_coordinates(state)
-        self.report_coordinates(self.coordinate_flags.numpy())
+        flags = self.coordinate_flags.numpy()
+        if failures is None:
+            self.report_coordinates(flags)
+        else:
+            keep_first(failures, world_failures(self.report_coordinates, flags, self.world_count))
         history = state._monolithic_coupled
         wp.launch(
             _initialize,
