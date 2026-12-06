@@ -22,11 +22,10 @@ from newton.examples.softbody.monolithic_franka import (
     REPO,
     TIMES,
     FrankaGrasp,
-    checkout_identity,
-    friction_recipe_identity,
-    load_friction_recipe,
-    material_friction,
+    end_friction_identity,
+    material_mode,
     sha,
+    source_hashes,
 )
 from newton.examples.softbody.monolithic_recording import contact_fields as measure_contact_fields
 from newton.examples.softbody.monolithic_recording import (
@@ -54,20 +53,12 @@ class Example:
             solver_factory = FrozenRobotFactory("franka-cube", dataflow="default", precision=precision)
             self.contact_recorder = solver_factory.measure
         friction_recipe = getattr(args, "friction_recipe", None)
-        self.friction_recipe, self.friction_identity = None, None
+        self.friction_recipe, self.friction_identity, self.source_hashes = None, None, None
         if friction_recipe is not None:
             # Material mode (P9f E4): the Model's shape coefficients and contact_friction come from the recipe.
-            self.friction_recipe, digest = load_friction_recipe(friction_recipe)
-            self.friction_identity = friction_recipe_identity(
-                friction_recipe, self.friction_recipe, digest, checkout_identity()
+            self.friction_recipe, solver_factory, self.friction_identity, self.source_hashes = material_mode(
+                friction_recipe, solver_factory
             )
-            solver_factory = material_friction(solver_factory, self.friction_recipe)
-            if not self.friction_identity["e4_acceptance"]:
-                print(
-                    f"warning: this run with friction recipe {friction_recipe} is not an E4 acceptance run: "
-                    + "; ".join(self.friction_identity["not_e4_acceptance"]),
-                    file=sys.stderr,
-                )
         self.case = FrankaGrasp(
             args.asset_cache,
             device=args.device,
@@ -98,14 +89,7 @@ class Example:
             save(self.output / "command.json", {"argv": sys.argv, "cwd": str(Path.cwd())})
             if self.friction_recipe is not None:
                 save(self.output / "friction-recipe.json", {**self.friction_identity, "recipe": self.friction_recipe})
-            save(
-                self.output / "source-hashes.json",
-                {
-                    str(p.relative_to(REPO)): sha(p)
-                    for folder in ("newton", "scripts/monolithic_reference")
-                    for p in (REPO / folder).rglob("*.py")
-                },
-            )
+            save(self.output / "source-hashes.json", self.source_hashes or source_hashes())
             np.savez_compressed(self.output / "initial.npz", **state_arrays(self.case.state))
             np.savez_compressed(
                 self.output / "model.npz",
@@ -264,7 +248,8 @@ class Example:
             "acceptance_scope": "single-scene demonstration; no general precision certification",
         }
         if self.friction_identity is not None:
-            # An E4 verdict on this summary counts only when friction_recipe.e4_acceptance is true.
+            # The E4 judge (scripts.monolithic_reference.friction_e4) checks this binding again.
+            self.friction_identity = end_friction_identity(self.friction_identity, self.source_hashes)
             self.summary["friction_recipe"] = self.friction_identity
         if self.output:
             self.flush()

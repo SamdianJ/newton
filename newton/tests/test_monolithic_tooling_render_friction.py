@@ -107,7 +107,10 @@ class TestRenderFriction(unittest.TestCase):
                     )
                     manifest = json.loads((directory / "manifest.json").read_text())
                     manifest.update(change)
-                    (directory / "manifest.json").write_text(json.dumps({k: v for k, v in manifest.items() if v}))
+                    missing = [k for k, v in change.items() if v is None]
+                    (directory / "manifest.json").write_text(
+                        json.dumps({k: v for k, v in manifest.items() if k not in missing})
+                    )
                     with self.assertRaisesRegex(ValueError, message):
                         render_friction.render(directory)
 

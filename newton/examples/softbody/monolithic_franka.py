@@ -4,8 +4,10 @@
 """Experimental fully dynamic Franka / P3 cube grasp support for the checkout example."""
 
 import hashlib
+import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -232,25 +234,47 @@ def load_friction_recipe(path):
     return recipe, hashlib.sha256(data).hexdigest()
 
 
-def checkout_identity(repo=REPO):
-    """The checkout a run comes from, read with git: HEAD, its uncommitted changes and the sha256 of the E4 recipe
-    committed at HEAD; a git failure gives ``error`` naming the command instead."""
+def source_hashes(repo=REPO):
+    """sha256 of every Python file under ``newton/`` and ``scripts/monolithic_reference/`` of the checkout."""
+    return {
+        str(p.relative_to(repo)): sha(p)
+        for folder in ("newton", "scripts/monolithic_reference")
+        for p in sorted((Path(repo) / folder).rglob("*.py"))
+    }
+
+
+def checkout_identity(repo=REPO, modules=("newton", "scripts.monolithic_reference")):
+    """The checkout a run comes from, read with git: HEAD, its uncommitted changes (untracked files included) and the
+    sha256 of the E4 recipe committed at HEAD. ``error`` names what makes it no acceptance checkout: a git command
+    that failed (the keys read before it stay), ``repo`` not being the top level of its checkout, or one of
+    ``modules`` imported from outside ``repo``."""
     identity = {}
     for key, command in (
+        ("toplevel", ("rev-parse", "--show-toplevel")),
         ("head", ("rev-parse", "HEAD")),
-        ("git_status", ("status", "--porcelain")),
-        ("e4_recipe", ("show", f"HEAD:{E4_RECIPE}")),
+        ("git_status", ("--no-optional-locks", "status", "--porcelain", "--untracked-files=all")),
+        ("e4_recipe_sha256", ("show", f"HEAD:{E4_RECIPE}")),
     ):
-        result = subprocess.run(["git", "-C", str(repo), *command], capture_output=True, check=False)
+        try:
+            result = subprocess.run(["git", "-C", str(repo), *command], capture_output=True, check=False)
+        except OSError as error:
+            return {**identity, "error": f"git {' '.join(command)} could not run in {repo}: {error}"}
         if result.returncode != 0:
             message = result.stderr.decode(errors="replace").strip()
-            return {"error": f"git {' '.join(command)} failed in {repo}: {message}"}
-        identity[key] = result.stdout
-    return {
-        "head": identity["head"].decode().strip(),
-        "git_status": identity["git_status"].decode(),
-        "e4_recipe_sha256": hashlib.sha256(identity["e4_recipe"]).hexdigest(),
-    }
+            return {**identity, "error": f"git {' '.join(command)} failed in {repo}: {message}"}
+        if key == "e4_recipe_sha256":
+            identity[key] = hashlib.sha256(result.stdout).hexdigest()
+        else:
+            identity[key] = result.stdout.decode() if key == "git_status" else result.stdout.decode().strip()
+    errors = []
+    if Path(identity["toplevel"]).resolve() != Path(repo).resolve():
+        errors.append(f"{repo} is not the top level of its git checkout {identity['toplevel']}")
+    for name in modules:
+        spec = importlib.util.find_spec(name)
+        origin = None if spec is None else spec.origin
+        if origin is None or not Path(origin).resolve().is_relative_to(Path(repo).resolve()):
+            errors.append(f"{name} is imported from {origin}, outside {repo}")
+    return {**identity, "error": "; ".join(errors)} if errors else identity
 
 
 def friction_recipe_identity(path, recipe, sha256, checkout):
@@ -264,16 +288,48 @@ def friction_recipe_identity(path, recipe, sha256, checkout):
         reasons.append(f"the recipe status is {recipe.get('status')!r}, not FROZEN")
     if "error" in checkout:
         reasons.append(checkout["error"])
-    else:
-        if sha256 != checkout["e4_recipe_sha256"]:
-            reasons.append(f"the recipe bytes differ from {E4_RECIPE} at HEAD {checkout['head']}")
-        if checkout["git_status"]:
-            reasons.append("the checkout has uncommitted changes")
+    if "e4_recipe_sha256" in checkout and sha256 != checkout["e4_recipe_sha256"]:
+        reasons.append(f"the recipe bytes differ from {E4_RECIPE} at HEAD {checkout['head']}")
+    if checkout.get("git_status"):
+        reasons.append("the checkout has uncommitted changes")
     return {
         "path": str(path),
         "sha256": sha256,
         "status": recipe.get("status"),
         "checkout": checkout,
+        "e4_acceptance": not reasons,
+        "not_e4_acceptance": reasons,
+    }
+
+
+def material_mode(path, factory, repo=REPO):
+    """Material mode of a Franka run (P9f E4): the recipe at ``path``, ``factory`` wrapped for it, the run's friction
+    identity and the source-file hashes at the start. Warns on stderr when the run is not an E4 acceptance run."""
+    recipe, digest = load_friction_recipe(path)
+    identity = friction_recipe_identity(path, recipe, digest, checkout_identity(repo))
+    if not identity["e4_acceptance"]:
+        print(
+            f"warning: this run with friction recipe {path} is not an E4 acceptance run: "
+            + "; ".join(identity["not_e4_acceptance"]),
+            file=sys.stderr,
+        )
+    return recipe, material_friction(factory, recipe), identity, source_hashes(repo)
+
+
+def end_friction_identity(identity, start_hashes, repo=REPO):
+    """The friction identity at the end of a run: the checkout and the source files are read again, and any change
+    during the run ends E4 acceptance."""
+    end, hashes = checkout_identity(repo), source_hashes(repo)
+    changed = sorted(k for k in set(hashes) | set(start_hashes) if hashes.get(k) != start_hashes.get(k))
+    reasons = list(identity["not_e4_acceptance"])
+    if end != identity["checkout"]:
+        reasons.append("the checkout changed during the run")
+    if changed:
+        reasons.append(f"{len(changed)} source files changed during the run")
+    return {
+        **identity,
+        "checkout_end": end,
+        "source_files_changed_during_run": changed,
         "e4_acceptance": not reasons,
         "not_e4_acceptance": reasons,
     }

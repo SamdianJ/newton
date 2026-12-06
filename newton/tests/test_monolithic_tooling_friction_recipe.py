@@ -1,27 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The P9f E4 friction recipe of the Franka grasp example: recipe validation, its binding to the committed recipe and
-the material-mode factory."""
+"""The P9f E4 run of the Franka grasp example: recipe validation, the material-mode factory, the run's binding to the
+committed recipe and the E4 judge."""
 
 import hashlib
+import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 import newton
+from newton.examples.softbody import monolithic_franka
 from newton.examples.softbody.monolithic_franka import (
+    E4_RECIPE,
     checkout_identity,
+    end_friction_identity,
     friction_recipe_identity,
     load_friction_recipe,
     material_friction,
+    material_mode,
 )
+from scripts.monolithic_reference import friction_e4
 
 ROOT = Path(__file__).resolve().parents[2]
-RECIPE = ROOT / "scripts/monolithic_reference/fixtures/friction_e4_franka_v1.json"
+RECIPE = ROOT / E4_RECIPE
 
 
 def _model():
@@ -30,6 +38,52 @@ def _model():
     body = builder.add_body()
     builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, label="box")
     return builder.finalize(device="cpu")
+
+
+def _git(repo, *args):
+    # A fixed identity and no hooks or signing, whatever the user's git configuration.
+    options = ("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
+    subprocess.run(
+        ["git", "-C", str(repo), *options, "-c", "core.hooksPath=/dev/null", *args], check=True, capture_output=True
+    )
+
+
+def _checkout(tmp):
+    """A git checkout holding the committed E4 recipe and one source file under each hashed folder."""
+    repo = Path(tmp) / "repo"
+    for name, text in (
+        (E4_RECIPE, RECIPE.read_text()),
+        ("newton/x.py", "x = 1\n"),
+        ("scripts/monolithic_reference/y.py", ""),
+    ):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fixture")
+    return repo
+
+
+def _robot_summary(**changes):
+    """A summary that passes the Franka gates of physical_gates_v2.json."""
+    grasp = {
+        "window_first_step": 3001,
+        "window_last_step": 3500,
+        "window_steps": 500,
+        "min_com_rise_m": 0.02,
+        "max_ground_force_N": 0.0,
+        "weight_N": 0.64,
+        "object_min_edge_m": 0.04,
+        "held": True,
+    }
+    return {
+        "complete": True,
+        "counts": {"CONVERGED": 5240, "STOPPED_ACCEPTED": 10, "HARD_FAILURE": 0},
+        "maximum_penetration_m": 0.0005,
+        "minimum_det_f": 0.9,
+        "grasp": grasp,
+        **changes,
+    }
 
 
 class TestFrictionRecipe(unittest.TestCase):
@@ -56,16 +110,77 @@ class TestFrictionRecipe(unittest.TestCase):
             identity = friction_recipe_identity(copy, changed, changed_digest, clean)
             self.assertFalse(identity["e4_acceptance"])
             self.assertIn("the recipe bytes differ from", identity["not_e4_acceptance"][0])
-            for checkout, status, message in (
-                ({**clean, "git_status": " M newton/x.py\n"}, "FROZEN", "the checkout has uncommitted changes"),
-                (clean, "PROPOSED", "the recipe status is 'PROPOSED', not FROZEN"),
-                ({"error": "git show failed"}, "FROZEN", "git show failed"),
-            ):
-                with self.subTest(message=message):
-                    identity = friction_recipe_identity(RECIPE, {**recipe, "status": status}, digest, checkout)
-                    self.assertEqual((identity["e4_acceptance"], identity["not_e4_acceptance"]), (False, [message]))
+        for checkout, status, message in (
+            ({**clean, "git_status": " M newton/x.py\n"}, "FROZEN", "the checkout has uncommitted changes"),
+            ({**clean, "git_status": "?? notes.txt\n"}, "FROZEN", "the checkout has uncommitted changes"),
+            (clean, "PROPOSED", "the recipe status is 'PROPOSED', not FROZEN"),
+            ({"error": "git show failed"}, "FROZEN", "git show failed"),
+        ):
+            with self.subTest(message=message, status=checkout.get("git_status")):
+                identity = friction_recipe_identity(RECIPE, {**recipe, "status": status}, digest, checkout)
+                self.assertEqual((identity["e4_acceptance"], identity["not_e4_acceptance"]), (False, [message]))
+
+    def test_the_checkout_is_read_with_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _checkout(tmp)
+            identity = checkout_identity(repo, modules=())
+            head = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertEqual(
+                identity,
+                {
+                    "toplevel": str(repo.resolve()),
+                    "head": head.strip(),
+                    "git_status": "",
+                    "e4_recipe_sha256": hashlib.sha256(RECIPE.read_bytes()).hexdigest(),
+                },
+            )
+            (repo / "notes.txt").write_text("untracked\n")
+            self.assertEqual(checkout_identity(repo, modules=())["git_status"], "?? notes.txt\n")
+            self.assertRegex(checkout_identity(repo / "newton", modules=())["error"], "is not the top level of its git")
+            self.assertRegex(
+                checkout_identity(repo, modules=("json",))["error"], r"^json is imported from .*, outside "
+            )
             # Outside a git checkout the identity names the failed git command instead of raising.
-            self.assertRegex(checkout_identity(tmp)["error"], r"^git rev-parse HEAD failed in ")
+            self.assertRegex(checkout_identity(tmp)["error"], r"^git rev-parse --show-toplevel failed in ")
+            _git(repo, "rm", "-q", E4_RECIPE)
+            _git(repo, "commit", "-q", "-m", "no recipe")
+            identity = checkout_identity(repo, modules=())
+            self.assertEqual(len(identity["head"]), 40)
+            self.assertRegex(identity["error"], f"^git show HEAD:{E4_RECIPE} failed in ")
+
+    def test_a_run_binds_its_recipe_from_start_to_end(self):
+        def factory(model, **options):
+            return "solver"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _checkout(tmp)
+            own = mock.patch.object(monolithic_franka, "checkout_identity", lambda r: checkout_identity(r, modules=()))
+            with own, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                recipe, build, identity, hashes = material_mode(repo / E4_RECIPE, factory, repo=repo)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertTrue(identity["e4_acceptance"])
+                self.assertEqual(sorted(hashes), ["newton/x.py", "scripts/monolithic_reference/y.py"])
+                self.assertIs(build.wrapped, factory)
+                self.assertEqual(recipe, json.loads(RECIPE.read_text()))
+                self.assertTrue(end_friction_identity(identity, hashes, repo=repo)["e4_acceptance"])
+                # A source file edited during the run ends acceptance.
+                (repo / "newton/x.py").write_text("x = 2\n")
+                end = end_friction_identity(identity, hashes, repo=repo)
+                self.assertFalse(end["e4_acceptance"])
+                self.assertEqual(end["source_files_changed_during_run"], ["newton/x.py"])
+                self.assertEqual(
+                    end["not_e4_acceptance"],
+                    ["the checkout changed during the run", "1 source files changed during the run"],
+                )
+                # A changed copy warns and is recorded as no E4 run.
+                copy = Path(tmp) / "copy.json"
+                copy.write_text(json.dumps({**recipe, "shape_material": {**recipe["shape_material"], "mu": 0.8}}))
+                _, _, identity, _ = material_mode(copy, factory, repo=repo)
+            self.assertFalse(identity["e4_acceptance"])
+            self.assertIn(f"this run with friction recipe {copy} is not an E4 acceptance run", stderr.getvalue())
+            self.assertIn("the recipe bytes differ from", stderr.getvalue())
 
     def test_a_bad_recipe_names_its_field(self):
         good = json.loads(RECIPE.read_text())
@@ -105,6 +220,82 @@ class TestFrictionRecipe(unittest.TestCase):
         self.assertEqual(build.wrapped.measure, "recorder")
         with self.assertRaisesRegex(ValueError, "must not set it too"):
             build(_model(), contact_friction={"source": "global"})
+
+
+class TestFrictionE4Judge(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.recipe, self.digest = load_friction_recipe(RECIPE)
+        self.data = RECIPE.read_bytes()
+
+    def run_dir(self, name, summary, record=True):
+        directory = Path(self.tmp.name) / name
+        directory.mkdir()
+        (directory / "summary.json").write_text(json.dumps(summary))
+        if record:
+            (directory / "friction-recipe.json").write_text(json.dumps({"recipe": self.recipe}))
+        return directory
+
+    def bound(self, **changes):
+        """The friction identity of a run bound to the committed recipe, with ``changes`` applied."""
+        checkout = {"toplevel": "/x", "head": "a" * 40, "git_status": "", "e4_recipe_sha256": self.digest}
+        identity = friction_recipe_identity(RECIPE, self.recipe, self.digest, checkout)
+        return {**identity, "checkout_end": checkout, "source_files_changed_during_run": [], **changes}
+
+    def judge(self, directory, data=None):
+        return friction_e4.evaluate_e4(directory, committed=lambda head: self.data if data is None else data)
+
+    def test_a_bound_run_takes_the_gate_result(self):
+        verdict = self.judge(self.run_dir("bound", _robot_summary(friction_recipe=self.bound())))
+        self.assertEqual((verdict["verdict"], verdict["not_e4_acceptance"]), ("PASS", []))
+        self.assertEqual(verdict["head"], "a" * 40)
+        failing = _robot_summary(friction_recipe=self.bound(), maximum_penetration_m=0.01)
+        verdict = self.judge(self.run_dir("deep", failing))
+        self.assertEqual((verdict["verdict"], verdict["gate_result"]["failures"]), ("FAIL", ["penetration"]))
+
+    def test_an_unbound_run_is_diagnostic_even_when_the_gates_pass(self):
+        other = json.dumps({**self.recipe, "shape_material": {**self.recipe["shape_material"], "mu": 0.8}}).encode()
+        dirty = {**self.bound()["checkout"], "git_status": " M newton/x.py\n"}
+        cases = (
+            ("production", {}, True, None, "the summary has no friction_recipe: not a material-mode run"),
+            ("copy", {"e4_acceptance": False, "not_e4_acceptance": ["copy"]}, True, None, "copy"),
+            ("forged", {}, True, other, f"the recipe the run parsed is not {E4_RECIPE} at {'a' * 40}"),
+            ("moved", {"checkout_end": {"head": "b" * 40}}, True, None, "the checkout changed during the run"),
+            ("open", {"checkout_end": None}, True, None, "the run recorded no checkout at its end"),
+            ("dirty", {"checkout": dirty, "checkout_end": dirty}, True, None, "the checkout has uncommitted changes"),
+            ("edited", {"source_files_changed_during_run": ["newton/x.py"]}, True, None, "source files changed"),
+            ("unrecorded", {}, False, None, f"friction-recipe.json does not hold {E4_RECIPE}"),
+        )
+        for name, changes, record, data, message in cases:
+            with self.subTest(case=name):
+                identity = None if name == "production" else self.bound(**changes)
+                summary = _robot_summary() if identity is None else _robot_summary(friction_recipe=identity)
+                verdict = self.judge(self.run_dir(name, summary, record=record), data=data)
+                self.assertEqual((verdict["verdict"], verdict["gate_result"]["status"]), ("DIAGNOSTIC", "PASS"))
+                self.assertTrue(any(message in p for p in verdict["not_e4_acceptance"]), verdict["not_e4_acceptance"])
+
+    def test_the_committed_recipe_is_read_from_git(self):
+        self.assertEqual(json.loads(friction_e4.committed_recipe("HEAD"))["scene"], "E4")
+        with self.assertRaisesRegex(ValueError, f"git show {'0' * 40}:{E4_RECIPE} failed"):
+            friction_e4.committed_recipe("0" * 40)
+        directory = self.run_dir("missing", _robot_summary(friction_recipe=self.bound()))
+
+        def missing(head):
+            raise ValueError(f"git show {head}:{E4_RECIPE} failed in /x: bad object")
+
+        verdict = friction_e4.evaluate_e4(directory, committed=missing)
+        self.assertEqual(verdict["verdict"], "DIAGNOSTIC")
+        self.assertIn(f"git show {'a' * 40}:{E4_RECIPE} failed in /x: bad object", verdict["not_e4_acceptance"])
+
+    def test_the_command_writes_the_verdict(self):
+        directory = self.run_dir("command", _robot_summary())
+        with mock.patch("builtins.print"):
+            self.assertEqual(friction_e4.main([str(directory)]), 1)
+        self.assertEqual(json.loads((directory / "e4-verdict.json").read_text())["verdict"], "DIAGNOSTIC")
+        (directory / "summary.json").unlink()
+        with self.assertRaisesRegex(ValueError, "has no summary.json: the run did not close"):
+            friction_e4.main([str(directory)])
 
 
 if __name__ == "__main__":
