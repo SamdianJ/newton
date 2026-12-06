@@ -248,7 +248,7 @@ class Example:
             "acceptance_scope": "single-scene demonstration; no general precision certification",
         }
         if self.friction_identity is not None:
-            # The E4 judge (scripts.monolithic_reference.friction_e4) checks this binding again.
+            # The E4 report (scripts.monolithic_reference.friction_e4) checks this binding again.
             self.friction_identity = end_friction_identity(self.friction_identity, self.source_hashes)
             self.summary["friction_recipe"] = self.friction_identity
         if self.output:

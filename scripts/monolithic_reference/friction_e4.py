@@ -1,16 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Judge of the P9f E4 run: the production Franka grasp in Model material mode.
+"""Diagnostic report of a P9f E4 run: the production Franka grasp in Model material mode.
 
-An E4 run is ``example_monolithic_franka_grasp --friction-recipe <recipe> --output <dir>``. The judge applies the
-Franka gates of ``physical_gates_v2.json`` to its ``summary.json``, and the verdict is that gate result only when the
-run is bound to the frozen E4 recipe. The binding is checked here again rather than taken from the run's own flag:
-the recipe the run parsed must be the E4 recipe committed at the run's HEAD (sha256 and content), FROZEN there, the
-checkout clean at the start and unchanged at the end, and no source file changed during the run. Otherwise the
-verdict is DIAGNOSTIC with every reason, and the gate result is still reported.
+An E4 run is ``example_monolithic_franka_grasp --friction-recipe <recipe> --output <dir>``. P9f has no E4 acceptance
+judge (user decision 2026-12-06), so the report is always DIAGNOSTIC and never PASS. It gives the Franka gate result of
+``physical_gates_v2.json`` on the run's ``summary.json``, whether the run is bound to the frozen E4 recipe, and the
+run's command. The binding is checked here again rather than taken from the run's own flag: the recipe the run parsed
+must be the E4 recipe committed at the run's HEAD (sha256 and content), FROZEN there, the checkout clean at the start
+and unchanged at the end, and no source file changed during the run.
 
-Usage: ``python -m scripts.monolithic_reference.friction_e4 <run dir>`` writes ``<run dir>/e4-verdict.json``.
+An acceptance judge would also have to bind the gates and the gate code (``physical_gates.py``) to the run's HEAD,
+record its own identity, and bind the run configuration (precision, device, CUDA graph, frozen asset inputs, command
+flags); none of that is done here.
+
+Usage: ``python -m scripts.monolithic_reference.friction_e4 <run dir>`` writes ``<run dir>/e4-report.json``.
 """
 
 import argparse
@@ -48,9 +52,9 @@ def binding_problems(summary, record, committed=committed_recipe):
     identity = summary.get("friction_recipe")
     if identity is None:
         return ["the summary has no friction_recipe: not a material-mode run"]
-    problems = list(identity.get("not_e4_acceptance") or [])
-    if identity.get("e4_acceptance") is not True and not problems:
-        problems.append("the run did not record itself as an E4 acceptance run")
+    problems = list(identity.get("not_bound") or [])
+    if identity.get("recipe_bound") is not True and not problems:
+        problems.append("the run did not record itself as bound")
     checkout, end = identity.get("checkout") or {}, identity.get("checkout_end")
     if "error" in checkout:
         problems.append(f"the run's checkout: {checkout['error']}")
@@ -81,27 +85,38 @@ def binding_problems(summary, record, committed=committed_recipe):
     return list(dict.fromkeys(problems))
 
 
-def evaluate_e4(run_dir, gates_path=GATES_PATH, committed=committed_recipe):
-    """The E4 verdict of a run directory: the Franka gate result when the run is bound, else DIAGNOSTIC."""
+def report_e4(run_dir, gates_path=GATES_PATH, committed=committed_recipe):
+    """The diagnostic report of an E4 run directory: the Franka gate result and the recipe binding."""
     run_dir = Path(run_dir)
-    summary_path, record_path = run_dir / "summary.json", run_dir / "friction-recipe.json"
+    summary_path, record_path, command_path = (
+        run_dir / "summary.json",
+        run_dir / "friction-recipe.json",
+        run_dir / "command.json",
+    )
     if not summary_path.is_file():
         raise ValueError(f"{run_dir} has no summary.json: the run did not close")
     summary = json.loads(summary_path.read_text())
     record = json.loads(record_path.read_text()) if record_path.is_file() else None
     gates = load_gates(gates_path)
-    result = evaluate_robot(summary, gates["robot"]["franka-cube"])
+    try:
+        result = evaluate_robot(summary, gates["robot"]["franka-cube"])
+    except (KeyError, ValueError) as error:
+        # A summary without a gate's field fails that gate; the report says which.
+        result = {"status": "FAIL", "error": f"the summary cannot be judged: {type(error).__name__}: {error}"}
     problems = binding_problems(summary, record, committed)
     return {
         "scene": "E4",
-        "verdict": "DIAGNOSTIC" if problems else result["status"],
-        "not_e4_acceptance": problems,
+        "verdict": "DIAGNOSTIC",
+        "acceptance": "NOT_RUN: P9f has no E4 acceptance judge (user decision 2026-12-06)",
         "gate_result": result,
+        "recipe_bound": not problems,
+        "not_bound": problems,
+        "command": json.loads(command_path.read_text()).get("argv") if command_path.is_file() else None,
         "gates": str(gates_path),
         "gates_sha256": _sha256(gates_path),
         "recipe": E4_RECIPE,
         "head": ((summary.get("friction_recipe") or {}).get("checkout") or {}).get("head"),
-        "judge_sha256": _sha256(__file__),
+        "report_tool_sha256": _sha256(__file__),
     }
 
 
@@ -109,10 +124,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run_dir", type=Path)
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-    verdict = evaluate_e4(args.run_dir)
-    (args.run_dir / "e4-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
-    print(json.dumps({"verdict": verdict["verdict"], "not_e4_acceptance": verdict["not_e4_acceptance"]}))
-    return 0 if verdict["verdict"] == "PASS" else 1
+    report = report_e4(args.run_dir)
+    (args.run_dir / "e4-report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps({k: report[k] for k in ("verdict", "gate_result", "recipe_bound", "not_bound")}))
+    return 0
 
 
 if __name__ == "__main__":

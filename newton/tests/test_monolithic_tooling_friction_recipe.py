@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The P9f E4 run of the Franka grasp example: recipe validation, the material-mode factory, the run's binding to the
-committed recipe and the E4 judge."""
+committed recipe and the E4 diagnostic report."""
 
 import hashlib
+import importlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,8 +101,8 @@ class TestFrictionRecipe(unittest.TestCase):
         clean = {"head": "0" * 40, "git_status": "", "e4_recipe_sha256": digest}
         identity = friction_recipe_identity(RECIPE, recipe, digest, clean)
         self.assertEqual(
-            {k: identity[k] for k in ("path", "sha256", "status", "e4_acceptance", "not_e4_acceptance")},
-            {"path": str(RECIPE), "sha256": digest, "status": "FROZEN", "e4_acceptance": True, "not_e4_acceptance": []},
+            {k: identity[k] for k in ("path", "sha256", "status", "recipe_bound", "not_bound")},
+            {"path": str(RECIPE), "sha256": digest, "status": "FROZEN", "recipe_bound": True, "not_bound": []},
         )
         with tempfile.TemporaryDirectory() as tmp:
             # A copy that keeps status FROZEN but changes a coefficient is not the committed recipe.
@@ -108,8 +110,8 @@ class TestFrictionRecipe(unittest.TestCase):
             copy.write_text(json.dumps({**recipe, "shape_material": {**recipe["shape_material"], "mu": 0.8}}))
             changed, changed_digest = load_friction_recipe(copy)
             identity = friction_recipe_identity(copy, changed, changed_digest, clean)
-            self.assertFalse(identity["e4_acceptance"])
-            self.assertIn("the recipe bytes differ from", identity["not_e4_acceptance"][0])
+            self.assertFalse(identity["recipe_bound"])
+            self.assertIn("the recipe bytes differ from", identity["not_bound"][0])
         for checkout, status, message in (
             ({**clean, "git_status": " M newton/x.py\n"}, "FROZEN", "the checkout has uncommitted changes"),
             ({**clean, "git_status": "?? notes.txt\n"}, "FROZEN", "the checkout has uncommitted changes"),
@@ -118,7 +120,7 @@ class TestFrictionRecipe(unittest.TestCase):
         ):
             with self.subTest(message=message, status=checkout.get("git_status")):
                 identity = friction_recipe_identity(RECIPE, {**recipe, "status": status}, digest, checkout)
-                self.assertEqual((identity["e4_acceptance"], identity["not_e4_acceptance"]), (False, [message]))
+                self.assertEqual((identity["recipe_bound"], identity["not_bound"]), (False, [message]))
 
     def test_the_checkout_is_read_with_git(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -150,6 +152,21 @@ class TestFrictionRecipe(unittest.TestCase):
             self.assertEqual(len(identity["head"]), 40)
             self.assertRegex(identity["error"], f"^git show HEAD:{E4_RECIPE} failed in ")
 
+    def test_the_imports_must_come_from_the_checkout(self):
+        # The example's default modules: newton is a regular package, scripts.monolithic_reference a namespace package.
+        self.assertEqual(monolithic_franka.module_problems(ROOT, ("newton", "scripts.monolithic_reference")), [])
+        self.assertEqual(
+            monolithic_franka.module_problems(ROOT, ("no_such_module_p9f",)), ["no_such_module_p9f cannot be imported"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "inside" / "nspkg_p9f_probe").mkdir(parents=True)
+            with mock.patch("sys.path", [str(Path(tmp) / "inside"), *sys.path]):
+                importlib.invalidate_caches()
+                self.assertEqual(monolithic_franka.module_problems(Path(tmp) / "inside", ("nspkg_p9f_probe",)), [])
+                outside = monolithic_franka.module_problems(Path(tmp) / "other", ("nspkg_p9f_probe", "newton"))
+            self.assertEqual(len(outside), 2)
+            self.assertRegex(outside[0], r"^nspkg_p9f_probe is imported from \[.*inside/nspkg_p9f_probe'\], outside ")
+
     def test_a_run_binds_its_recipe_from_start_to_end(self):
         def factory(model, **options):
             return "solver"
@@ -160,26 +177,28 @@ class TestFrictionRecipe(unittest.TestCase):
             with own, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 recipe, build, identity, hashes = material_mode(repo / E4_RECIPE, factory, repo=repo)
                 self.assertEqual(stderr.getvalue(), "")
-                self.assertTrue(identity["e4_acceptance"])
+                self.assertTrue(identity["recipe_bound"])
                 self.assertEqual(sorted(hashes), ["newton/x.py", "scripts/monolithic_reference/y.py"])
                 self.assertIs(build.wrapped, factory)
                 self.assertEqual(recipe, json.loads(RECIPE.read_text()))
-                self.assertTrue(end_friction_identity(identity, hashes, repo=repo)["e4_acceptance"])
+                self.assertTrue(end_friction_identity(identity, hashes, repo=repo)["recipe_bound"])
                 # A source file edited during the run ends acceptance.
                 (repo / "newton/x.py").write_text("x = 2\n")
                 end = end_friction_identity(identity, hashes, repo=repo)
-                self.assertFalse(end["e4_acceptance"])
+                self.assertFalse(end["recipe_bound"])
                 self.assertEqual(end["source_files_changed_during_run"], ["newton/x.py"])
                 self.assertEqual(
-                    end["not_e4_acceptance"],
+                    end["not_bound"],
                     ["the checkout changed during the run", "1 source files changed during the run"],
                 )
                 # A changed copy warns and is recorded as no E4 run.
                 copy = Path(tmp) / "copy.json"
                 copy.write_text(json.dumps({**recipe, "shape_material": {**recipe["shape_material"], "mu": 0.8}}))
                 _, _, identity, _ = material_mode(copy, factory, repo=repo)
-            self.assertFalse(identity["e4_acceptance"])
-            self.assertIn(f"this run with friction recipe {copy} is not an E4 acceptance run", stderr.getvalue())
+            self.assertFalse(identity["recipe_bound"])
+            self.assertIn(
+                f"this run with friction recipe {copy} is not bound to the frozen E4 recipe", stderr.getvalue()
+            )
             self.assertIn("the recipe bytes differ from", stderr.getvalue())
 
     def test_a_bad_recipe_names_its_field(self):
@@ -222,7 +241,9 @@ class TestFrictionRecipe(unittest.TestCase):
             build(_model(), contact_friction={"source": "global"})
 
 
-class TestFrictionE4Judge(unittest.TestCase):
+class TestFrictionE4Report(unittest.TestCase):
+    """P9f has no E4 acceptance judge: the report is DIAGNOSTIC with the gate result and the recipe binding."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -243,23 +264,32 @@ class TestFrictionE4Judge(unittest.TestCase):
         identity = friction_recipe_identity(RECIPE, self.recipe, self.digest, checkout)
         return {**identity, "checkout_end": checkout, "source_files_changed_during_run": [], **changes}
 
-    def judge(self, directory, data=None):
-        return friction_e4.evaluate_e4(directory, committed=lambda head: self.data if data is None else data)
+    def report(self, directory, data=None):
+        return friction_e4.report_e4(directory, committed=lambda head: self.data if data is None else data)
 
-    def test_a_bound_run_takes_the_gate_result(self):
-        verdict = self.judge(self.run_dir("bound", _robot_summary(friction_recipe=self.bound())))
-        self.assertEqual((verdict["verdict"], verdict["not_e4_acceptance"]), ("PASS", []))
-        self.assertEqual(verdict["head"], "a" * 40)
+    def test_a_bound_run_reports_the_gate_result_and_is_never_accepted(self):
+        report = self.report(self.run_dir("bound", _robot_summary(friction_recipe=self.bound())))
+        self.assertEqual(
+            (report["verdict"], report["gate_result"]["status"], report["recipe_bound"], report["not_bound"]),
+            ("DIAGNOSTIC", "PASS", True, []),
+        )
+        self.assertTrue(report["acceptance"].startswith("NOT_RUN"))
+        self.assertEqual(report["head"], "a" * 40)
         failing = _robot_summary(friction_recipe=self.bound(), maximum_penetration_m=0.01)
-        verdict = self.judge(self.run_dir("deep", failing))
-        self.assertEqual((verdict["verdict"], verdict["gate_result"]["failures"]), ("FAIL", ["penetration"]))
+        report = self.report(self.run_dir("deep", failing))
+        self.assertEqual((report["verdict"], report["gate_result"]["failures"]), ("DIAGNOSTIC", ["penetration"]))
+        missing = _robot_summary(friction_recipe=self.bound())
+        del missing["maximum_penetration_m"]
+        report = self.report(self.run_dir("short", missing))
+        self.assertEqual(report["gate_result"]["status"], "FAIL")
+        self.assertIn("maximum_penetration_m", report["gate_result"]["error"])
 
-    def test_an_unbound_run_is_diagnostic_even_when_the_gates_pass(self):
+    def test_an_unbound_run_says_why(self):
         other = json.dumps({**self.recipe, "shape_material": {**self.recipe["shape_material"], "mu": 0.8}}).encode()
         dirty = {**self.bound()["checkout"], "git_status": " M newton/x.py\n"}
         cases = (
             ("production", {}, True, None, "the summary has no friction_recipe: not a material-mode run"),
-            ("copy", {"e4_acceptance": False, "not_e4_acceptance": ["copy"]}, True, None, "copy"),
+            ("copy", {"recipe_bound": False, "not_bound": ["copy"]}, True, None, "copy"),
             ("forged", {}, True, other, f"the recipe the run parsed is not {E4_RECIPE} at {'a' * 40}"),
             ("moved", {"checkout_end": {"head": "b" * 40}}, True, None, "the checkout changed during the run"),
             ("open", {"checkout_end": None}, True, None, "the run recorded no checkout at its end"),
@@ -271,9 +301,10 @@ class TestFrictionE4Judge(unittest.TestCase):
             with self.subTest(case=name):
                 identity = None if name == "production" else self.bound(**changes)
                 summary = _robot_summary() if identity is None else _robot_summary(friction_recipe=identity)
-                verdict = self.judge(self.run_dir(name, summary, record=record), data=data)
-                self.assertEqual((verdict["verdict"], verdict["gate_result"]["status"]), ("DIAGNOSTIC", "PASS"))
-                self.assertTrue(any(message in p for p in verdict["not_e4_acceptance"]), verdict["not_e4_acceptance"])
+                report = self.report(self.run_dir(name, summary, record=record), data=data)
+                self.assertEqual((report["verdict"], report["recipe_bound"]), ("DIAGNOSTIC", False))
+                self.assertEqual(report["gate_result"]["status"], "PASS")
+                self.assertTrue(any(message in p for p in report["not_bound"]), report["not_bound"])
 
     def test_the_committed_recipe_is_read_from_git(self):
         self.assertEqual(json.loads(friction_e4.committed_recipe("HEAD"))["scene"], "E4")
@@ -284,15 +315,17 @@ class TestFrictionE4Judge(unittest.TestCase):
         def missing(head):
             raise ValueError(f"git show {head}:{E4_RECIPE} failed in /x: bad object")
 
-        verdict = friction_e4.evaluate_e4(directory, committed=missing)
-        self.assertEqual(verdict["verdict"], "DIAGNOSTIC")
-        self.assertIn(f"git show {'a' * 40}:{E4_RECIPE} failed in /x: bad object", verdict["not_e4_acceptance"])
+        report = friction_e4.report_e4(directory, committed=missing)
+        self.assertFalse(report["recipe_bound"])
+        self.assertIn(f"git show {'a' * 40}:{E4_RECIPE} failed in /x: bad object", report["not_bound"])
 
-    def test_the_command_writes_the_verdict(self):
+    def test_the_command_writes_the_report(self):
         directory = self.run_dir("command", _robot_summary())
+        (directory / "command.json").write_text(json.dumps({"argv": ["example", "--precision", "fp32"]}))
         with mock.patch("builtins.print"):
-            self.assertEqual(friction_e4.main([str(directory)]), 1)
-        self.assertEqual(json.loads((directory / "e4-verdict.json").read_text())["verdict"], "DIAGNOSTIC")
+            self.assertEqual(friction_e4.main([str(directory)]), 0)
+        report = json.loads((directory / "e4-report.json").read_text())
+        self.assertEqual((report["verdict"], report["command"]), ("DIAGNOSTIC", ["example", "--precision", "fp32"]))
         (directory / "summary.json").unlink()
         with self.assertRaisesRegex(ValueError, "has no summary.json: the run did not close"):
             friction_e4.main([str(directory)])

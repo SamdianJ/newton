@@ -245,9 +245,9 @@ def source_hashes(repo=REPO):
 
 def checkout_identity(repo=REPO, modules=("newton", "scripts.monolithic_reference")):
     """The checkout a run comes from, read with git: HEAD, its uncommitted changes (untracked files included) and the
-    sha256 of the E4 recipe committed at HEAD. ``error`` names what makes it no acceptance checkout: a git command
+    sha256 of the E4 recipe committed at HEAD. ``error`` names what keeps a run from being bound to it: a git command
     that failed (the keys read before it stay), ``repo`` not being the top level of its checkout, or one of
-    ``modules`` imported from outside ``repo``."""
+    ``modules`` imported from outside ``repo`` (see ``module_problems``)."""
     identity = {}
     for key, command in (
         ("toplevel", ("rev-parse", "--show-toplevel")),
@@ -269,19 +269,32 @@ def checkout_identity(repo=REPO, modules=("newton", "scripts.monolithic_referenc
     errors = []
     if Path(identity["toplevel"]).resolve() != Path(repo).resolve():
         errors.append(f"{repo} is not the top level of its git checkout {identity['toplevel']}")
+    errors += module_problems(repo, modules)
+    return {**identity, "error": "; ".join(errors)} if errors else identity
+
+
+def module_problems(repo, modules):
+    """Each of ``modules`` that is not imported from ``repo``. A module or regular package is located by its file; a
+    namespace package (no ``__init__.py``, as ``scripts.monolithic_reference``) by every directory it spans."""
+    problems = []
     for name in modules:
         spec = importlib.util.find_spec(name)
-        origin = None if spec is None else spec.origin
-        if origin is None or not Path(origin).resolve().is_relative_to(Path(repo).resolve()):
-            errors.append(f"{name} is imported from {origin}, outside {repo}")
-    return {**identity, "error": "; ".join(errors)} if errors else identity
+        if spec is None:
+            problems.append(f"{name} cannot be imported")
+            continue
+        locations = [spec.origin] if spec.origin is not None else list(spec.submodule_search_locations or [])
+        outside = [str(p) for p in locations if not Path(p).resolve().is_relative_to(Path(repo).resolve())]
+        if not locations or outside:
+            problems.append(f"{name} is imported from {outside or 'nowhere'}, outside {repo}")
+    return problems
 
 
 def friction_recipe_identity(path, recipe, sha256, checkout):
     """What a run records about its friction recipe: path, the sha256 of the bytes it parsed, status and checkout.
 
-    Only a FROZEN recipe whose bytes are the E4 recipe committed at the checkout's HEAD, in a checkout without
-    uncommitted changes, makes an E4 acceptance run (``e4_acceptance``); ``not_e4_acceptance`` says why not.
+    The run is bound to the frozen E4 recipe (``recipe_bound``) only when the recipe is FROZEN, its bytes are the E4
+    recipe committed at the checkout's HEAD and the checkout has no uncommitted changes; ``not_bound`` says why not.
+    P9f has no E4 acceptance judge, so a bound run is still diagnostic (``scripts.monolithic_reference.friction_e4``).
     """
     reasons = []
     if recipe.get("status") != "FROZEN":
@@ -297,20 +310,21 @@ def friction_recipe_identity(path, recipe, sha256, checkout):
         "sha256": sha256,
         "status": recipe.get("status"),
         "checkout": checkout,
-        "e4_acceptance": not reasons,
-        "not_e4_acceptance": reasons,
+        "recipe_bound": not reasons,
+        "not_bound": reasons,
     }
 
 
 def material_mode(path, factory, repo=REPO):
     """Material mode of a Franka run (P9f E4): the recipe at ``path``, ``factory`` wrapped for it, the run's friction
-    identity and the source-file hashes at the start. Warns on stderr when the run is not an E4 acceptance run."""
+    identity and the source-file hashes at the start. Warns on stderr when the run is not bound to the frozen E4
+    recipe."""
     recipe, digest = load_friction_recipe(path)
     identity = friction_recipe_identity(path, recipe, digest, checkout_identity(repo))
-    if not identity["e4_acceptance"]:
+    if not identity["recipe_bound"]:
         print(
-            f"warning: this run with friction recipe {path} is not an E4 acceptance run: "
-            + "; ".join(identity["not_e4_acceptance"]),
+            f"warning: this run with friction recipe {path} is not bound to the frozen E4 recipe: "
+            + "; ".join(identity["not_bound"]),
             file=sys.stderr,
         )
     return recipe, material_friction(factory, recipe), identity, source_hashes(repo)
@@ -318,10 +332,10 @@ def material_mode(path, factory, repo=REPO):
 
 def end_friction_identity(identity, start_hashes, repo=REPO):
     """The friction identity at the end of a run: the checkout and the source files are read again, and any change
-    during the run ends E4 acceptance."""
+    during the run ends the binding."""
     end, hashes = checkout_identity(repo), source_hashes(repo)
     changed = sorted(k for k in set(hashes) | set(start_hashes) if hashes.get(k) != start_hashes.get(k))
-    reasons = list(identity["not_e4_acceptance"])
+    reasons = list(identity["not_bound"])
     if end != identity["checkout"]:
         reasons.append("the checkout changed during the run")
     if changed:
@@ -330,8 +344,8 @@ def end_friction_identity(identity, start_hashes, repo=REPO):
         **identity,
         "checkout_end": end,
         "source_files_changed_during_run": changed,
-        "e4_acceptance": not reasons,
-        "not_e4_acceptance": reasons,
+        "recipe_bound": not reasons,
+        "not_bound": reasons,
     }
 
 
