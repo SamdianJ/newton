@@ -285,8 +285,22 @@ def _perturbed(key="quick-sharpa-close/cuda:0/fp32", step=3):
 REFERENCE_SUITE_PLAN = ["cpu::TestA.test_x", "cuda::TestB.test_z_cuda_0", "cpu::TestA.test_asset"]
 REFERENCE_STAGE_PLAN = ["stage::fp64::nightly", "stage::fp32::nightly", "stage::fp32::materials"]
 STAGE_GATES = ["stage::fp32::nightly::franka-cube::penetration", "stage::fp64::nightly::franka-cube::penetration"]
-REGISTRY = {"features": [{"id": "tet-tet", "daily": {"job": "stage::fp32::tet-e3", "inputs": ["fixtures/e3.json"]}}]}
+TET_E3_COMMAND = [["run_tet_contact", "E3", "--recipe", "fixtures/e3.json", "--output", "{output}"]]
+REGISTRY = {
+    "features": [
+        {
+            "id": "tet-tet",
+            "daily": {
+                "job": "stage::fp32::tet-e3",
+                "inputs": ["fixtures/e3.json"],
+                "command": TET_E3_COMMAND,
+                "assets": ["inputs/tet"],
+            },
+        }
+    ]
+}
 REGISTRY_INPUTS = {"fixtures/e3.json": "9" * 64}
+REGISTRY_ASSETS = {"inputs/tet": "a" * 64}
 APPROVAL = {"approved_by": "user", "date": "2026-12-05", "source": "TT/D2.md"}
 
 
@@ -306,7 +320,7 @@ def _record(tier, verdict="KNOWN_ONLY", known=("stage::fp32::cable-cantilever",)
         if p == "cpu::TestA.test_asset":
             item.update(outcome="SKIPPED", classification="SKIPPED")
         if p == "stage::fp32::tet-e3":
-            item["inputs"] = dict(REGISTRY_INPUTS)
+            item.update(inputs=dict(REGISTRY_INPUTS), command=TET_E3_COMMAND, assets=dict(REGISTRY_ASSETS))
         items.append(item)
     items += [{"id": g, "kind": "gate", "role": "gate", "outcome": "PASS", "classification": "PASS"} for g in gates]
     if tier != "suite":
@@ -959,6 +973,7 @@ class TestE4(unittest.TestCase):
         refusals=(),
         registry="default",
         show_sha=REGISTRY_INPUTS.get,
+        asset_sha=REGISTRY_ASSETS.get,
     ):
         reference_stage = _record("stage", known=("stage::fp32::cable-cantilever", "stage::fp64::helix"))
         reference_suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
@@ -973,6 +988,7 @@ class TestE4(unittest.TestCase):
             refusals,
             REGISTRY if registry == "default" else registry,
             show_sha,
+            asset_sha,
         )
         return tt._conclusion(fail, diagnostic), fail, details
 
@@ -1058,6 +1074,34 @@ class TestE4(unittest.TestCase):
         bare = {"features": [{"id": "x", "daily": {"job": "stage::fp32::tet-e3", "inputs": []}}]}
         self.assertFails("lists no gate or method file", registry=bare)
 
+    def test_registry_jobs_ran_their_registered_command_and_assets(self):
+        """A registered job passes only with the registered command (no other flags, steps or precision) and each
+        registered asset at its digest in the asset manifest committed at the judged commit."""
+        cases = {
+            "not the registered command": {"command": [[*TET_E3_COMMAND[0], "--max-steps", "100"]]},
+            "used assets []": {"assets": {}},
+            "not used at its asset/monolithic/files.sha256 digest": {"assets": {"inputs/tet": "b" * 64}},
+        }
+        for message, change in cases.items():
+            with self.subTest(message):
+                nightly = _record("nightly")
+                next(i for i in nightly["items"] if i["id"] == "stage::fp32::tet-e3").update(change)
+                self.assertFails(message, nightly=nightly)
+        self.assertFails("asset inputs/tet has no file in asset/monolithic/files.sha256", asset_sha={}.get)
+        bare = {"features": [{"id": "x", "daily": {"job": "stage::fp32::tet-e3", "inputs": ["fixtures/e3.json"]}}]}
+        self.assertFails("registry job stage::fp32::tet-e3 lists no command", registry=bare)
+
+    def test_asset_digest_covers_a_file_or_a_directory(self):
+        rows = (("1", "inputs/a/x.npy"), ("2", "inputs/a/y.npy"), ("3", "inputs/ab/z.npy"), ("4", "inputs/t.json"))
+        manifest = "".join(f"{c * 64}  data/{p}\n" for c, p in rows)
+        directory = f"{'1' * 64}  data/inputs/a/x.npy\n{'2' * 64}  data/inputs/a/y.npy\n"
+        self.assertEqual(tt.asset_digest(manifest, "inputs/a"), hashlib.sha256(directory.encode()).hexdigest())
+        single = f"{'4' * 64}  data/inputs/t.json\n"
+        self.assertEqual(tt.asset_digest(manifest, "inputs/t.json"), hashlib.sha256(single.encode()).hexdigest())
+        self.assertIsNone(tt.asset_digest(manifest, "inputs/missing"))
+        grown = manifest + f"{'5' * 64}  data/inputs/a/w.npy\n"
+        self.assertNotEqual(tt.asset_digest(manifest, "inputs/a"), tt.asset_digest(grown, "inputs/a"))
+
     def test_inconclusive_or_not_run_is_fail(self):
         self.assertFails("nightly verdict INCONCLUSIVE", nightly=_record("nightly", verdict="INCONCLUSIVE"))
         nightly = _record("nightly")
@@ -1134,20 +1178,26 @@ class TestE4(unittest.TestCase):
         stage::fp32::nightly) and every registered daily job passing on its committed inputs: E4 PASS. (TT-4 review:
         registering stage::fp32::nightly as a daily job made that diagnostic item fail E4.)"""
         committed = json.loads((tt.ROOT / tt.FEATURE_REGISTRY).read_text())
-        jobs = {f["daily"]["job"]: f["daily"]["inputs"] for f in committed["features"] if f.get("daily")}
-        shas = {p: f"{i:064x}" for i, p in enumerate(sorted({p for paths in jobs.values() for p in paths}))}
+        jobs = {f["daily"]["job"]: f["daily"] for f in committed["features"] if f.get("daily")}
+        shas = {p: f"{i:064x}" for i, p in enumerate(sorted({p for d in jobs.values() for p in d["inputs"]}))}
+        digests = {a: f"{i:064x}" for i, a in enumerate(sorted({a for d in jobs.values() for a in d["assets"]}))}
         planned = list(dict.fromkeys([p for p in REFERENCE_STAGE_PLAN if "fp32" in p] + sorted(jobs)))
         nightly = _record("nightly", planned=planned)
         for item in nightly["items"]:
             if item["id"] in jobs:
-                item["inputs"] = {p: shas[p] for p in jobs[item["id"]]}
+                daily = jobs[item["id"]]
+                item.update(
+                    inputs={p: shas[p] for p in daily["inputs"]},
+                    command=daily["command"],
+                    assets={a: digests[a] for a in daily["assets"]},
+                )
         self.assertTrue(
             any(i["role"] == "diagnostic" and i["id"].startswith("stage::fp32::nightly::") for i in nightly["items"])
         )
         exempt = sorted(f["id"] for f in committed["features"] if f.get("daily") is None)
         approved = {**APPROVAL, "daily_exempt": exempt}
         conclusion, fail, details = self.judge(
-            nightly=nightly, approved=approved, registry=committed, show_sha=shas.get
+            nightly=nightly, approved=approved, registry=committed, show_sha=shas.get, asset_sha=digests.get
         )
         self.assertEqual(conclusion, "PASS", fail)
         self.assertEqual(details["registry_jobs"], sorted(jobs))
@@ -1432,10 +1482,15 @@ class TestCommandLine(unittest.TestCase):
         self.assertTrue(any("no merge base" in f for f in verdict["fail"]), verdict["fail"])
 
     def test_e4_reads_the_registry_and_refuses_other_approval_paths(self):
+        assets = f"{'7' * 64}  data/inputs/tet/bin.obj\n"
+        (self.repo / tt.ASSET_MANIFEST).write_text(assets)
+        _git(self.repo, "commit", "-q", "-am", "publish the tet asset")
+        self.head = _git(self.repo, "rev-parse", "HEAD")
         nightly = _record("nightly", sha=self.head)
-        next(i for i in nightly["items"] if i["id"] == "stage::fp32::tet-e3")["inputs"] = {
-            "fixtures/e3.json": _digest(b"e3 gates")
-        }
+        next(i for i in nightly["items"] if i["id"] == "stage::fp32::tet-e3").update(
+            inputs={"fixtures/e3.json": _digest(b"e3 gates")},
+            assets={"inputs/tet": tt.asset_digest(assets, "inputs/tet")},
+        )
         paths = {
             "suite": self.write("suite.json", _record("suite", "CLEAN_WITH_RETRIES", known=(), sha=self.head)),
             "nightly": self.write("nightly.json", nightly),

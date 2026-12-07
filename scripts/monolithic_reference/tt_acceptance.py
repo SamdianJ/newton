@@ -810,8 +810,31 @@ def _gate_items(record, precision=None):
     }
 
 
+def asset_digest(manifest_text, asset):
+    """sha256 of the asset manifest lines (``<sha256>  data/<path>``) of ``asset``, a path under asset/monolithic/data
+    naming one file or a directory: the matching lines sorted, each ending in a newline. None when no line matches.
+    The CI records the same digest for each asset a registered job used."""
+    lines = sorted(
+        line
+        for line in manifest_text.splitlines()
+        if len(parts := line.split(None, 1)) == 2
+        and (parts[1] == f"data/{asset}" or parts[1].startswith(f"data/{asset}/"))
+    )
+    return hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest() if lines else None
+
+
 def judge_e4(
-    suite, nightly, reference_suite, reference_stage, approved, head, ci_sha, reference_refusals, registry, show_sha
+    suite,
+    nightly,
+    reference_suite,
+    reference_stage,
+    approved,
+    head,
+    ci_sha,
+    reference_refusals,
+    registry,
+    show_sha,
+    asset_sha,
 ):
     """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details).
 
@@ -821,7 +844,9 @@ def judge_e4(
     ``planned_removed``, ``skips_allowed``, ``diagnostic_allowed`` and ``daily_exempt`` (plan, gate-item, skip,
     role and registry changes against the reference), ``approved_by``, ``date`` and ``source``; its path is checked by the caller. ``registry`` is the feature registry
     committed at ``head`` (None when absent); ``show_sha(path)`` is the sha256 of ``path`` committed at ``head`` (None
-    when absent)."""
+    when absent) and ``asset_sha(asset)`` the ``asset_digest`` of an asset in the asset manifest committed at ``head``
+    (None when it lists no file of it). Each registered daily job's nightly item must carry the registered ``command``
+    and ``assets: {asset: digest}`` for exactly the registered assets, besides its ``inputs``."""
     fail = _head_fail(head) + list(reference_refusals)
     if not ci_sha or not FULL_SHA.match(ci_sha):
         fail.append(f"--ci-sha must be a full 40-hex SHA, got {ci_sha!r}")
@@ -848,7 +873,11 @@ def judge_e4(
         for feature in features:
             daily = feature.get("daily")
             if isinstance(daily, dict) and daily.get("job"):
-                registry_jobs[daily["job"]] = list(daily.get("inputs") or [])
+                registry_jobs[daily["job"]] = {
+                    "inputs": list(daily.get("inputs") or []),
+                    "command": daily.get("command"),
+                    "assets": list(daily.get("assets") or []),
+                }
             elif feature.get("id") not in daily_exempt:
                 fail.append(f"registry feature {feature.get('id')} has no daily job and no approved exemption")
         if not registry_jobs:
@@ -989,14 +1018,30 @@ def judge_e4(
             f"known_removed names items that are not reference KNOWN_FAIL: {sorted(known_removed - reference_known)}"
         )
     nightly_items = {i["id"]: i for i in nightly.get("items", [])}
-    for job, paths in sorted(registry_jobs.items()):
-        read = (nightly_items.get(job) or {}).get("inputs") or {}
-        for path in paths:
+    for job, entry in sorted(registry_jobs.items()):
+        item = nightly_items.get(job) or {}
+        read = item.get("inputs") or {}
+        for path in entry["inputs"]:
             committed_sha = show_sha(path)
             if committed_sha is None or read.get(path) != committed_sha:
                 fail.append(f"registry job {job}: {path} not read at its sha256 committed at the judged commit")
-        if not paths:
+        if not entry["inputs"]:
             fail.append(f"registry job {job} lists no gate or method file")
+        if not entry["command"]:
+            fail.append(f"registry job {job} lists no command")
+        elif item.get("command") != entry["command"]:
+            fail.append(f"registry job {job}: ran {str(item.get('command'))[:300]}, not the registered command")
+        used = item.get("assets") if isinstance(item.get("assets"), dict) else {}
+        if set(used) != set(entry["assets"]):
+            fail.append(f"registry job {job}: used assets {sorted(used)}, registered {sorted(entry['assets'])}")
+        for asset in entry["assets"]:
+            digest = asset_sha(asset)
+            if digest is None:
+                fail.append(f"registry job {job}: asset {asset} has no file in {ASSET_MANIFEST} at the judged commit")
+            elif asset in used and used[asset] != digest:
+                fail.append(
+                    f"registry job {job}: asset {asset} not used at its {ASSET_MANIFEST} digest at the judged commit"
+                )
     if (nightly.get("options") or {}).get("precisions") != ["fp32"]:
         fail.append(f"nightly stage precisions {(nightly.get('options') or {}).get('precisions')}, expected ['fp32']")
     return fail, [], details
@@ -1113,6 +1158,11 @@ def main(argv=None):
                 data = committed(args.head, path, root=root)
                 return None if data is None else hashlib.sha256(data).hexdigest()
 
+            asset_text = committed(args.head, ASSET_MANIFEST, root=root)
+
+            def asset_sha(asset):
+                return None if asset_text is None else asset_digest(asset_text.decode(), asset)
+
             fail, diagnostic, details = judge_e4(
                 load(args.suite),
                 load(args.nightly),
@@ -1124,6 +1174,7 @@ def main(argv=None):
                 refusals,
                 manifest(FEATURE_REGISTRY),
                 show_sha,
+                asset_sha,
             )
     except (KeyError, TypeError, AttributeError, ValueError, OSError) as error:
         fail, diagnostic = [f"record field missing or malformed: {error!r}"], []
