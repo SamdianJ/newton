@@ -124,6 +124,10 @@ def _check_head(head):
         raise RuntimeError(f"the checkout {ROOT} is at {current} with changes {status[:3]}, not a clean {head}")
 
 
+class NoCudaError(RuntimeError):
+    """The collecting process sees no CUDA device, so it collects no CUDA test."""
+
+
 def collect(cuda, *, require_cuda=False):
     """[{"id", "full", "module", "decorator_skip"}] of every Monolithic test, collected with CUDA visible or hidden;
     with ``require_cuda`` a collecting process that sees no CUDA device raises (it would collect no CUDA test)."""
@@ -146,7 +150,7 @@ def collect(cuda, *, require_cuda=False):
     rows = json.loads(lines[0][len("COLLECT ") :])
     cuda_seen = [line for line in done.stdout.splitlines() if line.startswith("TT_COLLECT_CUDA ")]
     if require_cuda and cuda_seen != ["TT_COLLECT_CUDA true"]:
-        raise RuntimeError("cuda-affected needs CUDA: the collecting process sees no CUDA device, so no CUDA test runs")
+        raise NoCudaError("cuda-affected needs CUDA: the collecting process sees no CUDA device, so no CUDA test runs")
     seen = {}
     for row in rows:
         seen[row["id"]] = seen.get(row["id"], 0) + 1

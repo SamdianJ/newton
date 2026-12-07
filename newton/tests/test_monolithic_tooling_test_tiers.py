@@ -363,7 +363,7 @@ class TestTestTiers(unittest.TestCase):
             mock.patch.object(test_tiers, "collect") as fake,
         ):
             fake.side_effect = lambda cuda, require_cuda=False: real_collect(cuda=False, require_cuda=require_cuda)
-            with self.assertRaisesRegex(RuntimeError, "sees no CUDA device"):
+            with self.assertRaisesRegex(test_tiers.NoCudaError, "sees no CUDA device"):
                 test_tiers.selection("cuda-affected", base=self.repo.base, head=head)
 
     def test_changed_package_init_affects_importers_of_its_modules(self):

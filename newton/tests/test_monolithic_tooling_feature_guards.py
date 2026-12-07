@@ -21,6 +21,8 @@ CASES = {"case-a/fp32"}
 M = cfg.MODULES
 TRACKED = {"fixtures/a.json", "fixtures/g.json", f"{M}/run_a.py", f"{M}/run_b.py", f"{M}/check_b.py"}
 APPROVED = {"reason": "no E2E of its own", "approved": "user 2026-12-07"}
+ASSETS = {"data/inputs/a/mesh.obj", "data/inputs/a/sdf.npz", "data/inputs/tolerances.json"}
+SLOW = {"cpu": {"TestA.test_y", "TestB.test_slow"}, "cuda": set()}
 
 
 def registry(**changes):
@@ -72,7 +74,7 @@ def daily(**changes):
 
 
 def check(data, collected=COLLECTED):
-    return cfg.problems(data, collected, CASES, TRACKED)
+    return cfg.problems(data, collected, CASES, TRACKED, ASSETS, SLOW)
 
 
 class TestRegistryCheck(unittest.TestCase):
@@ -82,7 +84,7 @@ class TestRegistryCheck(unittest.TestCase):
         self.assertEqual(
             summary,
             [
-                "FEATURE a unit cpu=2 cuda=1 pr=1 daily=stage::fp32::feature/a",
+                "FEATURE a unit cpu=2 (1 slow or skipped) cuda=1 pr=1 daily=stage::fp32::feature/a",
                 "FEATURE b unit cpu=1 cuda=0 pr=exempt daily=exempt weekly=stage::fp64::feature/b",
             ],
         )
@@ -136,11 +138,53 @@ class TestRegistryCheck(unittest.TestCase):
                 "1__daily": registry()["features"][0]["daily"],
                 "1__exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED)},
             },
+            "asset inputs/b has no file in asset/monolithic/files.sha256": daily(assets=["inputs/a", "inputs/b"]),
+            "asset inputs/a/mes has no file": daily(assets=["inputs/a", "inputs/a/mes"]),
+            "pending asset inputs/a is published": daily(pending_assets={"inputs/a": dict(APPROVED)}),
+            "pending asset inputs/c needs to be a listed asset": daily(pending_assets={"inputs/c": dict(APPROVED)}),
+            "pending asset inputs/b needs to be a listed asset with a reason": daily(
+                assets=["inputs/a", "inputs/b"], pending_assets={"inputs/b": {"reason": "later"}}
+            ),
+            "argument {assets}/external/hand is in no listed asset": daily(
+                command=[["run_a", "fixtures/a.json", "fixtures/g.json", "--asset-dir", "{assets}/external/hand"]]
+            ),
+            "step 1 reads --negative {output}/off, which no earlier step evaluates": daily(
+                command=[
+                    ["run_a", "fixtures/a.json", "--output", "{output}/off"],
+                    ["run_a", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
+                ]
+            ),
+            "daily has unknown keys ['asset']": daily(asset=["inputs/a"]),
+            "a: unknown keys ['weekley']": {"0__weekley": {"job": "stage::fp64::feature/a"}},
+            "known_failures must be open-item ids": {"0__known_failures": ["self collision"]},
+            "known_failures must be a non-empty list": {"0__known_failures": "P9d-SELF-01"},
+            "pr must be a list of cases": {"0__pr": ""},
+            "unit cpu must be a list of test ids": {"0__unit": {"cpu": "", "cuda": ["TestA.test_x_cuda_0"]}},
+            "unit cpu ids are all slow or expected skips": {
+                "0__unit": {"cpu": ["TestA.test_y"], "cuda": ["TestA.test_x_cuda_0"]}
+            },
         }
         for message, change in cases.items():
             with self.subTest(message):
                 _, problems = check(registry(**change))
                 self.assertTrue(any(message in p for p in problems), problems)
+
+    def test_a_negative_control_evaluated_first_and_an_approved_pending_asset_pass(self):
+        command = [
+            ["run_a", "fixtures/a.json", "--asset-dir", "{assets}/external/hand", "--output", "{output}/off"],
+            ["check_b", "{output}/off"],
+            ["run_a", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
+        ]
+        job = {
+            "command": command,
+            "assets": ["inputs/a", "external/hand"],
+            "inputs": ["fixtures/a.json", "fixtures/g.json", f"{M}/check_b.py"],
+        }
+        change = daily(**job, pending_assets={"external/hand": dict(APPROVED)})
+        _, problems = check(registry(**change, **{"0__known_failures": ["P9d-SELF-01"]}))
+        self.assertEqual(problems, [])
+        before = registry(**daily(**job))
+        self.assertEqual(cfg.weakened(before, registry(**change)), ["a adds exempt:daily-pending-asset:external/hand"])
 
     def test_runner_gate_binding_and_default_inputs_pass(self):
         """A job whose gates are runner constants binds no .json file; a default input needs no argument."""
@@ -261,6 +305,7 @@ class TestBase(unittest.TestCase):
             with (
                 mock.patch.object(cfg, "base_registry", return_value=None),
                 mock.patch.object(cfg, "collected_ids", return_value={"cpu": COLLECTED["cpu"]}),
+                mock.patch.object(cfg, "asset_manifest_paths", return_value=ASSETS),
                 redirect_stdout(stdout),
             ):
                 cfg.main(["--registry", str(path), "--base", "abc"])
@@ -268,6 +313,24 @@ class TestBase(unittest.TestCase):
         self.assertIn(f"BASE abc has no {cfg.REGISTRY}: nothing to compare", out)
         self.assertIn("NOTE no CUDA on this machine", out)
         self.assertNotIn("WEAKENED", out)
+
+    def test_a_failed_cuda_collection_is_an_error_not_a_machine_without_cuda(self):
+        """Only a collecting process that sees no CUDA skips the CUDA ids; a failing collection exits 2."""
+        rows = [{"id": "TestA.test_x", "decorator_skip": False}]
+
+        def collect(cuda, require_cuda=False):
+            if cuda:
+                raise failure
+            return rows
+
+        failure = cfg.test_tiers.NoCudaError("sees no CUDA device")
+        with mock.patch.object(cfg.test_tiers, "collect", side_effect=collect):
+            self.assertEqual(cfg.collected_ids(), {"cpu": ["TestA.test_x"]})
+        failure = RuntimeError("test collection failed (1): ImportError")
+        stderr = io.StringIO()
+        with mock.patch.object(cfg.test_tiers, "collect", side_effect=collect), redirect_stderr(stderr):
+            self.assertEqual(cfg.main([]), 2)
+        self.assertIn("test collection failed", stderr.getvalue())
 
     def test_an_unreadable_base_registry_is_an_error(self):
         def git(*args):
@@ -280,14 +343,16 @@ class TestBase(unittest.TestCase):
 
 class TestCommittedRegistry(unittest.TestCase):
     def test_the_committed_registry_checks_clean_on_cpu(self):
-        """Every CPU id, case, input and command module of fixtures/feature_guards.json exists (the CUDA ids are
-        checked by the checker itself on a CUDA machine)."""
+        """Every CPU id, case, input, asset and command module of fixtures/feature_guards.json exists and every
+        --negative control is evaluated before it is read (the CUDA ids are checked by the checker itself on a CUDA
+        machine)."""
         collected = {"cpu": [r["id"] for r in cfg.test_tiers.collect(cuda=False) if not r["decorator_skip"]]}
         data = json.loads((cfg.ROOT / cfg.REGISTRY).read_text())
         manifest = json.loads((cfg.ROOT / cfg.PR_E2E_MANIFEST).read_text())
         cases = {f"{c['id']}/{c['precision']}" for c in manifest["cases"]}
         tracked = set(cfg._git("ls-files").stdout.splitlines()) | {cfg.REGISTRY}
-        summary, problems = cfg.problems(data, collected, cases, tracked)
+        excluded = cfg.not_in_unit_tier()
+        summary, problems = cfg.problems(data, collected, cases, tracked, cfg.asset_manifest_paths(), excluded)
         self.assertEqual(problems, [])
         self.assertEqual(len(summary), len(data["features"]))
 

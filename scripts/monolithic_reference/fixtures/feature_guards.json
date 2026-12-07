@@ -1,6 +1,6 @@
 {
  "version": 1,
- "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} and {assets} are filled by the job), the assets and the expected seconds (null until measured). gate_binding 'runner' marks the admittance jobs whose gates are runner constants until TT-5 freezes gate files.",
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (null until measured). gate_binding 'runner' marks the admittance jobs whose gates are runner constants until TT-5 freezes gate files.",
  "features": [
   {
    "id": "actor-owned-problem",
@@ -169,7 +169,8 @@
      "TestAxisAdmittance.test_protection_overrides_inward_velocity",
      "TestAxisAdmittance.test_saturated_state_can_be_restored",
      "TestAxisAdmittance.test_spring_equilibrium_and_energy_decay",
-     "TestAxisAdmittance.test_velocity_limit_and_zero_error_damping"
+     "TestAxisAdmittance.test_velocity_limit_and_zero_error_damping",
+     "TestFeatureSwitches.test_admittance_off_never_moves_the_fingers"
     ],
     "cuda": [
      "TestAdmittanceFeedbackCUDA.test_published_trace_is_serializable",
@@ -369,7 +370,13 @@
      "external/graspit_human_hand"
     ],
     "expected_s": null,
-    "gate_binding": "runner"
+    "gate_binding": "runner",
+    "pending_assets": {
+     "external/graspit_human_hand": {
+      "reason": "published to the CI asset server with its license in TT-5 (D3); E4 fails this job until then",
+      "approved": "user 2026-12-07"
+     }
+    }
    },
    "exempt": {
     "pr": {
@@ -424,7 +431,13 @@
      "external/graspit_human_hand"
     ],
     "expected_s": null,
-    "gate_binding": "runner"
+    "gate_binding": "runner",
+    "pending_assets": {
+     "external/graspit_human_hand": {
+      "reason": "published to the CI asset server with its license in TT-5 (D3)",
+      "approved": "user 2026-12-07"
+     }
+    }
    },
    "known_failures": [
     "ADMITTANCE-HOLD-01"
@@ -610,7 +623,8 @@
    "weekly": {
     "job": "stage::fp64::nightly",
     "inputs": [
-     "scripts/monolithic_reference/fixtures/physical_gates_v2.json"
+     "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
+     "asset/monolithic/references.json"
     ],
     "command": [
      [
@@ -625,11 +639,17 @@
     ],
     "assets": [
      "inputs/franka",
-     "inputs/sharpa"
+     "inputs/sharpa",
+     "inputs/controls",
+     "inputs/comparison-tolerances.json",
+     "inputs/frozen-inputs-rebuilt.json",
+     "reference/franka-cube--ArmijoOrResNorm--C-IE--production--graph1--fp64",
+     "reference/sharpa-recorded-10mm--ArmijoOrResNorm--C-IE--production--graph1--fp64"
     ],
     "expected_s": null,
     "default_inputs": [
-     "scripts/monolithic_reference/fixtures/physical_gates_v2.json"
+     "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
+     "asset/monolithic/references.json"
     ]
    },
    "exempt": {
@@ -964,6 +984,7 @@
      "TestConvexDepth.test_spheres",
      "TestFeatureInventory.test_classifies_link_capsule_and_free_capsule",
      "TestFeatureOffTrace.test_digest_detects_one_bit_and_compare_reports_first_step",
+     "TestFeatureSwitches.test_hand_root_drive_and_object_collision_switches",
      "TestFloatingHandControl.test_floating_finger_targets_use_coordinate_indices",
      "TestFloatingHandRecipes.test_frozen_recipes_load",
      "TestFloatingHandRecipes.test_recipe_errors_name_the_field",
@@ -1111,7 +1132,8 @@
      "TestContactUnsupportedShapes.test_plane_is_unchanged_cpu",
      "TestContactUnsupportedShapes.test_unhandled_type_is_nonfinite_cpu",
      "TestContactUnsupportedShapes.test_unqueried_particle_box_skips_target_checks_cpu",
-     "TestContactUnsupportedShapes.test_unsupported_particle_target_still_raises_cpu"
+     "TestContactUnsupportedShapes.test_unsupported_particle_target_still_raises_cpu",
+     "TestFeatureSwitches.test_hand_root_drive_and_object_collision_switches"
     ],
     "cuda": [
      "TestContactCapsule.test_capsule_rejected_as_material_target_cuda_0",
@@ -1263,6 +1285,10 @@
       "--self-collision",
       "off",
       "--output",
+      "{output}/off"
+     ],
+     [
+      "floating_hand_criteria",
       "{output}/off"
      ],
      [
@@ -1604,6 +1630,8 @@
    "stage": "P6b",
    "unit": {
     "cpu": [
+     "TestFeatureSwitches.test_stack_measure_counts_a_missing_pair_reaction_as_no_load",
+     "TestFeatureSwitches.test_stack_without_box_pairs_keeps_only_ground_pairs",
      "TestMonolithicRigidStack.test_rigid_stack_e2e_cpu",
      "TestMonolithicRigidStack.test_rigid_stack_query_capture_cpu",
      "TestRigidStackMonitoring.test_box_penetration",

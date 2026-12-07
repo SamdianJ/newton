@@ -7,29 +7,37 @@ exemption, and every test, case, file and command the registry names exists (sta
     python -m scripts.monolithic_reference.check_feature_guards [--registry PATH] [--base REF]
 
 The registry (``fixtures/feature_guards.json``) lists per feature an ``id``, the ``stage`` that delivered it, ``unit``
-test ids per device (``{"cpu": [Class.method, ...], "cuda": [...]}``: the CPU ids run with CUDA hidden, the CUDA ids
-are the CUDA tests the pr tier's CUDA part runs), ``pr`` cases of the frozen pr-e2e manifest (``<id>/<precision>``),
-one ``daily`` CI job and an optional ``weekly`` FP64 job: ``{"job": "stage::fp32::<job>", "inputs": [repository
-paths], "command": [[module, arg, ...], ...], "assets": [...], "expected_s": seconds | null}``. The command steps run
-``scripts.monolithic_reference.<module>`` (``{output}`` and ``{assets}`` are filled by the CI job); every input must
-be a command argument, a step's module file or listed in ``default_inputs`` (a file a step's module reads through
-its constants), and an input must bind a gate or recipe (a ``.json`` file) unless
-``gate_binding`` is ``"runner"`` (gates that are runner constants). A tier without a guard (an empty ``unit``
-device list, an empty ``pr`` list, a null ``daily``) needs ``exempt[<tier>] = {"reason", "approved"}`` with tiers
-``unit-cpu``, ``unit-cuda``, ``pr`` and ``daily``; an exemption beside a guard is an error, as is a repeated feature
-id or daily job (the E4 judge refuses both).
+test ids per device (``{"cpu": [Class.method, ...], "cuda": [...]}``: CPU ids are collected with CUDA hidden, CUDA ids
+are CUDA tests in the sense of the pr tier's CUDA part; neither may be decorator-skipped), ``pr`` cases of the frozen
+pr-e2e manifest (``<id>/<precision>``), one ``daily`` CI job, an optional ``weekly`` FP64 job and optional
+``known_failures`` (open-item ids): ``{"job": "stage::fp32::<job>", "inputs": [repository paths], "command": [[module,
+arg, ...], ...], "assets": [...], "expected_s": seconds | null}``. The command steps run
+``scripts.monolithic_reference.<module>``; the CI job fills ``{output}`` and ``{assets}`` (the asset root
+``asset/monolithic/data``). Every input must be a command argument, a step's module file or listed in
+``default_inputs`` (a file a step's module reads through its constants), and an input must bind a gate or recipe (a
+``.json`` file) unless ``gate_binding`` is ``"runner"`` (gates that are runner constants). Every asset (a path under
+the asset root) must have files in ``asset/monolithic/files.sha256``, unless ``pending_assets[<asset>] = {"reason",
+"approved"}`` says it is not published yet; every ``{assets}/<path>`` argument must lie in a listed asset, and a
+``--negative <dir>`` argument needs an earlier step that evaluates ``<dir>``. A tier without a guard (an empty
+``unit`` device list, an empty ``pr`` list, a null ``daily``) needs ``exempt[<tier>] = {"reason", "approved"}`` with
+tiers ``unit-cpu``, ``unit-cuda``, ``pr`` and ``daily``; an exemption beside a guard is an error, as is a repeated
+feature id or daily job (the E4 judge refuses both), an unknown key or a tier value of the wrong type.
 
-Prints ``FEATURE <id> unit cpu=<n> cuda=<n> pr=<n|exempt> daily=<job|exempt>`` per feature, then ``PROBLEM`` lines:
-a unit id not collected on its device (CUDA ids are checked only on a machine with CUDA; otherwise a ``NOTE`` says
-so), a pr case not in the manifest, an input that is not a tracked file or not used by the command, a malformed
-entry. With ``--base REF``, ``WEAKENED`` lines list what the registry committed at REF guarded that this one does not
+Prints ``FEATURE <id> unit cpu=<n> cuda=<n> pr=<n|exempt> daily=<job|exempt>`` per feature (a unit count is followed
+by ``(<n> slow or skipped)`` when that many of its ids are on the slow list or the expected runtime skips, which the
+unit tier does not run), ``NOTE`` lines (no CUDA on this machine: the CUDA ids were not checked; an asset pending
+publication), then ``PROBLEM`` lines: a unit id not collected on its device, a device whose ids the unit tier runs
+none of, a pr case not in the manifest, an input that is not a tracked file or not used by the command, an asset not
+in the asset manifest, a malformed entry. With ``--base REF``, ``WEAKENED`` lines list what the registry committed at REF guarded that this one does not
 (a feature, a unit id, a pr case, a daily or weekly job, input, command step or asset, a new exemption): reported,
 not errors, since the guard hook asks the user before such a change; a base without a registry is said so. Exit 1
-when there is a PROBLEM, 2 when REF does not resolve or a file cannot be read.
+when there is a PROBLEM, 2 when REF does not resolve, a file cannot be read or test collection fails.
 """
 
 import argparse
+import itertools
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,9 +48,15 @@ ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = "scripts/monolithic_reference/fixtures/feature_guards.json"
 PR_E2E_MANIFEST = "scripts/monolithic_reference/fixtures/pr_e2e_cases_frozen_v1.json"
 MODULES = "scripts/monolithic_reference"
+ASSET_MANIFEST = "asset/monolithic/files.sha256"  # its paths are relative to asset/monolithic: data/<asset>/...
 DEVICES = ("cpu", "cuda")
+UNIT_KIND = {"cpu": "cpu-unit", "cuda": "cuda-affected"}  # the expected-skip kinds of each device's unit part
 TIERS = ("unit-cpu", "unit-cuda", "pr", "daily")
 JOB_PREFIX = {"daily": "stage::fp32::", "weekly": "stage::fp64::"}
+TOP_KEYS = {"version", "note", "features"}
+FEATURE_KEYS = {"id", "stage", "unit", "pr", "daily", "weekly", "exempt", "known_failures"}
+JOB_KEYS = {"job", "inputs", "command", "assets", "expected_s", "default_inputs", "gate_binding", "pending_assets"}
+OPEN_ITEM = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)+")
 
 
 def _git(*args):
@@ -55,7 +69,8 @@ def _strings(value):
 
 
 def guards(registry):
-    """{feature id: (set of guard strings, set of exempted tiers)}; the guard hook compares the same strings."""
+    """{feature id: (set of guard strings, set of exemptions)}: exempted tiers and ``<tier>-pending-asset:<asset>``
+    for an asset not yet published; the guard hook compares the same strings."""
     found = {}
     for feature in registry.get("features", []) if isinstance(registry, dict) else []:
         if not isinstance(feature, dict) or not isinstance(feature.get("id"), str):
@@ -71,8 +86,12 @@ def guards(registry):
                 items |= {f"{tier}-asset:{a}" for a in _strings(job.get("assets"))}
                 command = job.get("command") if isinstance(job.get("command"), list) else []
                 items |= {f"{tier}-command:{json.dumps(s)}" for s in command}
-        exempt = feature.get("exempt") if isinstance(feature.get("exempt"), dict) else {}
-        found[feature["id"]] = (items, set(exempt))
+        exempt = set(feature.get("exempt")) if isinstance(feature.get("exempt"), dict) else set()
+        for tier in ("daily", "weekly"):
+            job = feature.get(tier) if isinstance(feature.get(tier), dict) else {}
+            pending = job.get("pending_assets") if isinstance(job.get("pending_assets"), dict) else {}
+            exempt |= {f"{tier}-pending-asset:{a}" for a in pending}
+        found[feature["id"]] = (items, exempt)
     return found
 
 
@@ -90,11 +109,50 @@ def weakened(before, after):
     return lines
 
 
-def _job_problems(label, tier, job, tracked):
+def published(asset, asset_paths):
+    """Whether the asset manifest has files of ``asset`` (one file or a directory under the asset root)."""
+    return f"data/{asset}" in asset_paths or any(p.startswith(f"data/{asset}/") for p in asset_paths)
+
+
+def _asset_problems(label, tier, job, steps, asset_paths):
+    """Problems of a job's assets: listed, published or approved as pending, and covering ``{assets}/`` arguments."""
+    found = []
+    assets, pending = job.get("assets"), job.get("pending_assets", {})
+    if not isinstance(assets, list) or len(_strings(assets)) != len(assets):
+        found.append(f"{label}: {tier} assets must be a list of asset paths")
+        assets = _strings(assets)
+    if not isinstance(pending, dict):
+        found.append(f"{label}: {tier} pending_assets must map assets to {{'reason', 'approved'}}")
+        pending = {}
+    for asset, approval in pending.items():
+        if (
+            asset not in assets
+            or not isinstance(approval, dict)
+            or not approval.get("reason")
+            or not approval.get("approved")
+        ):
+            found.append(
+                f"{label}: {tier} pending asset {asset} needs to be a listed asset with a reason and an approval"
+            )
+        elif published(asset, asset_paths):
+            found.append(
+                f"{label}: {tier} pending asset {asset} is published in {ASSET_MANIFEST}: drop it from pending_assets"
+            )
+    for asset in assets:
+        if asset not in pending and not published(asset, asset_paths):
+            found.append(f"{label}: {tier} asset {asset} has no file in {ASSET_MANIFEST}")
+    for argument in (a for s in steps for a in s[1:]):
+        for path in re.findall(r"\{assets\}/([^\s]+)", argument):
+            if not any(path == a or path.startswith(f"{a}/") for a in assets):
+                found.append(f"{label}: {tier} argument {{assets}}/{path} is in no listed asset")
+    return found
+
+
+def _job_problems(label, tier, job, tracked, asset_paths):
     """Problems of one daily or weekly entry."""
     if not isinstance(job, dict) or not str(job.get("job", "")).startswith(JOB_PREFIX[tier]):
         return [f"{label}: {tier} must be {{'job': '{JOB_PREFIX[tier]}<job>', ...}} or null"]
-    found = []
+    found = [f"{label}: {tier} has unknown keys {sorted(set(job) - JOB_KEYS)}"] if set(job) - JOB_KEYS else []
     inputs, command = job.get("inputs"), job.get("command")
     if not isinstance(inputs, list) or not inputs:
         found.append(f"{label}: {tier} job {job['job']} lists no input")
@@ -104,9 +162,12 @@ def _job_problems(label, tier, job, tracked):
     if not command or len(steps) != len(command):
         found.append(f"{label}: {tier} job {job['job']} needs a command: a list of [module, arg, ...] steps")
     used = {a for s in steps for a in s[1:]} | {f"{MODULES}/{s[0]}.py" for s in steps}
-    for step in steps:
+    for index, step in enumerate(steps):
         if f"{MODULES}/{step[0]}.py" not in tracked:
             found.append(f"{label}: {tier} command module {step[0]} is not {MODULES}/{step[0]}.py")
+        for flag, value in itertools.pairwise(step):
+            if flag == "--negative" and not any(len(s) > 1 and s[1] == value for s in steps[:index]):
+                found.append(f"{label}: {tier} step {index} reads --negative {value}, which no earlier step evaluates")
     defaults = job.get("default_inputs", [])  # read by a step's module through its constants, not an argument
     strings = _strings(defaults)
     if not isinstance(defaults, list) or len(strings) != len(defaults) or not set(strings) <= set(_strings(inputs)):
@@ -121,21 +182,24 @@ def _job_problems(label, tier, job, tracked):
         found.append(
             f"{label}: {tier} job {job['job']} binds no gate or recipe file (gate_binding 'runner' or a .json input)"
         )
-    if not isinstance(job.get("assets"), list) or not all(isinstance(a, str) for a in job["assets"]):
-        found.append(f"{label}: {tier} assets must be a list of asset paths")
+    found += _asset_problems(label, tier, job, steps, asset_paths)
     seconds = job.get("expected_s")
     if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0):
         found.append(f"{label}: {tier} expected_s must be positive seconds or null")
     return found
 
 
-def problems(registry, collected, pr_cases, tracked):
+def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_tier=None):
     """(per-feature summary lines, problem lines) of a registry against the collected test ids ({device: ids}; a
-    device absent from ``collected`` is not checked), the pr-e2e manifest keys and the tracked repository paths."""
+    device absent from ``collected`` is not checked), the pr-e2e manifest keys, the tracked repository paths, the
+    paths of the asset manifest and the ids the unit tier does not run ({device: ids}: slow or expected skips)."""
     summary, found = [], []
+    not_in_unit_tier = not_in_unit_tier or {}
     features = registry.get("features") if isinstance(registry, dict) else None
     if not isinstance(registry, dict) or registry.get("version") != 1 or not isinstance(features, list) or not features:
         return summary, ["the registry needs version 1 and a non-empty features list"]
+    if set(registry) - TOP_KEYS:
+        found.append(f"the registry has unknown keys {sorted(set(registry) - TOP_KEYS)}")
     ids, jobs = [], []
     for feature in features:
         label = feature.get("id") if isinstance(feature, dict) else None
@@ -143,8 +207,15 @@ def problems(registry, collected, pr_cases, tracked):
             found.append(f"a feature without an id: {feature!r}"[:200])
             continue
         ids.append(label)
+        if set(feature) - FEATURE_KEYS:
+            found.append(f"{label}: unknown keys {sorted(set(feature) - FEATURE_KEYS)}")
         if not feature.get("stage"):
             found.append(f"{label}: no stage")
+        known = feature.get("known_failures", [])
+        if not isinstance(known, list) or (not known and "known_failures" in feature):
+            found.append(f"{label}: known_failures must be a non-empty list of open-item ids")
+        elif not all(isinstance(k, str) and OPEN_ITEM.fullmatch(k) for k in known):
+            found.append(f"{label}: known_failures must be open-item ids such as P9d-SELF-01, got {known}")
         exempt = feature.get("exempt", {})
         if not isinstance(exempt, dict):
             found.append(f"{label}: exempt must map tiers to {{'reason', 'approved'}}")
@@ -161,20 +232,25 @@ def problems(registry, collected, pr_cases, tracked):
         if not isinstance(unit, dict) or set(unit) - set(DEVICES):
             found.append(f"{label}: unit must be {{'cpu': [ids], 'cuda': [ids]}}")
             unit = {}
-        guarded = {}
+        guarded, skipped = {}, {}
         for device in DEVICES:
-            tests = unit.get(device) or []
+            tests = unit.get(device, [])
             if not isinstance(tests, list) or not all(isinstance(t, str) for t in tests):
                 found.append(f"{label}: unit {device} must be a list of test ids")
                 tests = []
             guarded[f"unit-{device}"] = bool(tests)
+            skipped[device] = sum(t in not_in_unit_tier.get(device, ()) for t in tests)
+            if tests and skipped[device] == len(tests):
+                found.append(
+                    f"{label}: unit {device} ids are all slow or expected skips: the unit tier runs none of them"
+                )
             if device in collected:
                 gone = [t for t in tests if t not in collected[device]]
                 if gone:
                     found.append(f"{label}: unit {device} ids not collected: {gone[:5]}")
             if len(set(tests)) != len(tests):
                 found.append(f"{label}: unit {device} repeats ids")
-        cases = feature.get("pr") or []
+        cases = feature.get("pr", [])
         if not isinstance(cases, list):
             found.append(f"{label}: pr must be a list of cases")
             cases = []
@@ -184,7 +260,7 @@ def problems(registry, collected, pr_cases, tracked):
         guarded["pr"] = bool(cases)
         for tier in ("daily", "weekly"):
             if feature.get(tier) is not None:
-                found += _job_problems(label, tier, feature[tier], tracked)
+                found += _job_problems(label, tier, feature[tier], tracked, asset_paths)
                 if tier == "daily" and isinstance(feature[tier], dict) and isinstance(feature[tier].get("job"), str):
                     jobs.append(feature[tier]["job"])
         guarded["daily"] = feature.get("daily") is not None
@@ -193,7 +269,10 @@ def problems(registry, collected, pr_cases, tracked):
                 found.append(f"{label}: no {tier} guard and no approved exemption")
             if guarded[tier] and tier in exempt:
                 found.append(f"{label}: {tier} has a guard and an exemption")
-        counts = " ".join(f"{d}={len(unit.get(d) or [])}" for d in DEVICES)
+        counts = " ".join(
+            f"{d}={len(_strings(unit.get(d)))}" + (f" ({skipped[d]} slow or skipped)" if skipped[d] else "")
+            for d in DEVICES
+        )
         pr = len(cases) if cases else "exempt"
         daily = feature["daily"].get("job") if isinstance(feature.get("daily"), dict) else "exempt"
         weekly = f" weekly={feature['weekly'].get('job')}" if isinstance(feature.get("weekly"), dict) else ""
@@ -211,10 +290,21 @@ def collected_ids():
     ids = {"cpu": [r["id"] for r in test_tiers.collect(cuda=False) if not r["decorator_skip"]]}
     try:
         rows = test_tiers.collect(cuda=True, require_cuda=True)
-    except RuntimeError:  # no CUDA here: the CUDA variants (``_cuda_0``) are not collected
+    except test_tiers.NoCudaError:  # no CUDA here: the CUDA variants (``_cuda_0``) are not collected
         return ids
     ids["cuda"] = [r["id"] for r in rows if test_tiers._cuda_name(r) and not r["decorator_skip"]]
     return ids
+
+
+def not_in_unit_tier():
+    """{device: ids} the unit tier does not run: the slow list and the expected runtime skips of its kind."""
+    slow = set(test_tiers.slow_tests())
+    return {d: slow | set(test_tiers.runtime_skips(kind)) for d, kind in UNIT_KIND.items()}
+
+
+def asset_manifest_paths():
+    """The paths listed in the asset manifest (``<sha256>  <path>`` lines)."""
+    return {line.split(None, 1)[1] for line in (ROOT / ASSET_MANIFEST).read_text().splitlines() if line.strip()}
 
 
 def base_registry(ref):
@@ -238,17 +328,21 @@ def main(argv=None):
         registry = json.loads(args.registry.read_text())
         manifest = json.loads((ROOT / PR_E2E_MANIFEST).read_text())
         before = base_registry(args.base) if args.base else None
-    except (OSError, ValueError) as error:
+        asset_paths = asset_manifest_paths()
+        collected, excluded = collected_ids(), not_in_unit_tier()
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"check_feature_guards: {error}", file=sys.stderr)
         return 2
     pr_cases = {f"{c['id']}/{c['precision']}" for c in manifest.get("cases", [])}
     tracked = set(_git("ls-files").stdout.splitlines())
-    collected = collected_ids()
-    summary, found = problems(registry, collected, pr_cases, tracked)
+    summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded)
     for line in summary:
         print(line)
     if "cuda" not in collected:
         print("NOTE no CUDA on this machine: the CUDA unit ids were not checked")
+    for feature, (_, exempt) in sorted(guards(registry).items()):
+        for item in sorted(e for e in exempt if "-pending-asset:" in e):
+            print(f"NOTE {feature} {item}: not in {ASSET_MANIFEST} yet (approved as pending)")
     for line in found:
         print(f"PROBLEM {line}")
     if args.base and before is None:
