@@ -845,7 +845,12 @@ class PointConnections:
             inv_g[ids[3:]] = np.linalg.solve(inertia, g[:, ids[3:]].T)
         schur = g @ inv_g
         if self.distance is None:
-            impulse = _schur_direction(g, schur, gap_rate, self.dtype)
+            try:
+                impulse = _schur_direction(g, schur, gap_rate, self.dtype)
+            except np.linalg.LinAlgError as exc:
+                raise _StepFailure(
+                    solver.Status.NONLINEAR_STAGNATION, f"Hard constraint velocity projection: {exc} ({self.sources()})"
+                ) from exc
         else:
             available = ~self.distance.unilateral | (gap >= -self.tolerance)
             try:

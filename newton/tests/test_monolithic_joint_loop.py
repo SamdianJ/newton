@@ -257,6 +257,29 @@ def test_constrained_direction_failure_is_named(test, device):
     test.assertTrue(all(str(a["failure_reason"]).startswith("constraint_schur_factorization") for a in attempts))
 
 
+def test_projection_failure_is_named(test, device):
+    """A velocity projection whose Schur matrix does not factor rolls the step back with the constraint named."""
+    model, _, _, _ = pair_model(device, newton.JointType.REVOLUTE)
+    solver = make_solver(model)
+    state = solver.create_state(dt=1e-3)
+    state.body_f.assign([[0.0, 0.0, 0.0, 0.3, -0.2, 0.1], [0.0, 0.0, 0.0, -0.1, 0.2, 0.25]])
+    before = snapshot(state)
+    projection = constraints.PointConnections.velocity_projection
+
+    def singular_projection(self, solver_, state_):
+        with patch.object(constraints, "_schur_direction", side_effect=np.linalg.LinAlgError("not positive definite")):
+            return projection(self, solver_, state_)
+
+    with patch.object(constraints.PointConnections, "velocity_projection", singular_projection):
+        solver.step(state, state, model.control(), dt=1e-3)
+    stats = solver.last_stats
+    test.assertTrue(stats.rolled_back)
+    test.assertEqual(stats.status, solver.Status.NONLINEAR_STAGNATION)
+    test.assertIn("velocity projection", stats.failure_reason)
+    test.assertIn("Newton REVOLUTE 'guide'", stats.failure_reason)
+    assert_snapshot(test, state, before)
+
+
 # Planar four-bar: crank O_A-B (a), coupler B-C (b), rocker O_D-C (c), ground O_A-O_D (d).
 FOUR_BAR = {"a": 0.4, "b": 1.0, "c": 0.8, "d": 1.0, "masses": (0.5, 1.0, 0.8)}
 
@@ -408,6 +431,7 @@ for fn in (
     test_reversed_hinge_assembly,
     test_reversed_hinge_trial_is_rejected,
     test_constrained_direction_failure_is_named,
+    test_projection_failure_is_named,
     test_four_bar,
     test_loop_rollback,
 ):
