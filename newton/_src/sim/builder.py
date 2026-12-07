@@ -6588,12 +6588,11 @@ class ModelBuilder:
                 if original in body_merged_parent:
                     edge[f"{end}_xform"] = body_merged_transform[original] * edge[f"{end}_xform"]
                     edge[end] = body_merged_parent[original]
-            if (
-                edge["parent"] == edge["child"]
-                and edge["type"] == JointType.FIXED
-                and edge["original_id"] not in projected_joints
-            ):
-                # Both ends were merged into one body, which already holds them rigidly.
+            if edge["parent"] == edge["child"] and edge["type"] == JointType.FIXED:
+                # Both ends were merged into one body, which already holds them rigidly. A WELD
+                # projected onto this joint loses its target below and keeps its equality row, as
+                # before converted loop joints existed. A BALL self-edge still fails in finalize():
+                # it is redundant only if its two points coincide.
                 if verbose:
                     print(f"Remove fixed loop joint {edge['label']}: both ends were merged into one body")
                 continue

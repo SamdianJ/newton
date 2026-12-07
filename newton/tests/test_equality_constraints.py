@@ -417,6 +417,39 @@ class TestEqualityConstraints(unittest.TestCase):
             rtol=1e-6,
         )
 
+    def test_collapse_keeps_weld_to_merged_child(self):
+        """A weld to a jointless child collapses to the same equality row with or without conversion.
+
+        The converted loop joint merges away with the child instead of becoming a self-referential joint.
+        SolverMuJoCo rejects the resulting body-to-itself equality on both routes, as before converted
+        loop joints existed, so the test stops at the finalized model.
+        """
+        xml = """<mujoco><worldbody>
+          <body name="A" pos="0 0 1"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/></body>
+          <body name="B" pos="1 0 1"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <body name="C" pos=".3 0 0"><inertial pos="0 0 0" mass="0.5" diaginertia=".05 .05 .05"/></body></body>
+          </worldbody><equality><weld name="w" body1="B" body2="C"/></equality></mujoco>"""
+        rows = {}
+        for convert in (False, True):
+            with self.subTest(convert=convert):
+                builder = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(xml, convert_mjc_equality_constraints=convert, collapse_fixed_joints=True)
+                model = builder.finalize(device="cpu")
+                self.assertEqual(model.body_count, 2)
+                np.testing.assert_array_equal(model.joint_type.numpy(), [newton.JointType.FREE] * 2)
+                ns = model.mujoco
+                b = 1  # A, then B with C merged into it
+                np.testing.assert_array_equal(ns.equality_constraint_body1.numpy(), [b])
+                np.testing.assert_array_equal(ns.equality_constraint_body2.numpy(), [b])
+                np.testing.assert_array_equal(ns.equality_constraint_target.numpy(), [-1])
+                np.testing.assert_array_equal(
+                    ns.equality_constraint_target_kind.numpy(), [int(MjcEqualityTargetKind.NONE)]
+                )
+                rows[convert] = (ns.equality_constraint_anchor.numpy(), ns.equality_constraint_relpose.numpy())
+        for unconverted, converted in zip(rows[False], rows[True], strict=True):
+            np.testing.assert_allclose(converted, unconverted, atol=1e-6)
+
     def test_collapse_fixed_joints_with_equality_constraints(self):
         """Test that equality constraints are properly remapped after collapse_fixed_joints,
         including correct transformation of anchor points and relpose."""
