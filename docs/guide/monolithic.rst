@@ -375,10 +375,20 @@ follower's other loads, so a +1 N load on a free unit-mass follower of a unit-ma
 leader (ratio 1) gives -0.5 N.
 Reset clears these reactions and checkpoints restore them.
 
-An affine two-joint MJCF equality uses the same hard coupling, including with
-a projected Newton mimic. MuJoCo compliance parameters do not enter this hard
-constraint. Active polynomial and single-joint equalities and cross-tree mimic
-currently produce a construction error.
+An affine two-joint MJCF equality uses the same elimination within a tree. A
+cross-tree mimic or a higher-order MJCF JOINT equality enters the hard constraint
+solve alongside the geometric connections. For a polynomial relation
+``y = P(x)``, the follower and leader coordinates are relative to their MJCF
+reference values. A single-ended JOINT row fixes the follower to the constant
+term. A converted row uses all five authored coefficients and contributes once.
+The velocity projection enforces ``v_y = P'(x) v_x`` in the mechanical mass
+metric. The hard equations use no MuJoCo compliance parameters.
+
+``get_mimic_forces(state)`` includes the velocity impulse divided by the time
+step in the reported follower reaction. The ``leader_force`` entry is
+``-P'(x) * force``, or zero for a single-ended row. The entries
+``position_error`` and ``velocity_error`` are signed follower errors in its
+joint units. Rows follow raw equality order, then unprojected native mimic order.
 
 Hard point and frame connections
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
