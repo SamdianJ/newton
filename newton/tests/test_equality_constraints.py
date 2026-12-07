@@ -668,6 +668,114 @@ class TestEqualityConstraints(unittest.TestCase):
             self.assertGreater(np.ptp(offsets[:, 0]), 1.0)
             check(model, [wp.transform(wp.vec3(*offset), wp.quat_identity()) for offset in offsets])
 
+    def test_weld_targets_stay_consistent(self):
+        """MJCF welds authored at the reference pose stay satisfied there after scaling and collapsing.
+
+        The oracle uses only the finalized body poses: relpose.p on body1 and anchor on body2 are the
+        same world point, and relpose.q maps body2 axes into body1 axes. Body C has no joint, so
+        collapse_fixed_joints merges it into B and rewrites the weld rows that reference it.
+        """
+        pose_a = wp.transform((0.2, -0.1, 0.3), wp.normalize(wp.quat(0.1, 0.3, 0.2, 0.9)))
+        pose_b = wp.transform((1.0, 0.5, -0.2), wp.normalize(wp.quat(0.2, -0.1, 0.3, 0.8)))
+        local_c = wp.transform((0.3, 0.1, 0.2), wp.normalize(wp.quat(0.0, 0.2, 0.1, 0.95)))
+        pose_c = pose_b * local_c
+        site_c = wp.transform((0.05, -0.02, 0.1), wp.normalize(wp.quat(0.3, 0.0, -0.2, 0.9)))
+        site_a = wp.transform_inverse(pose_a) * pose_c * site_c
+
+        def mjcf_pose(xform):
+            p, q = xform.p, xform.q
+            return f'pos="{p[0]:.9g} {p[1]:.9g} {p[2]:.9g}" quat="{q[3]:.9g} {q[0]:.9g} {q[1]:.9g} {q[2]:.9g}"'
+
+        def relpose(first, second, anchor):
+            """Point on ``first`` and rotation from ``second`` axes into ``first`` axes for an anchor on ``second``."""
+            point = wp.transform_point(wp.transform_inverse(first) * second, anchor)
+            q = wp.quat_inverse(first.q) * second.q
+            return f"{point[0]:.9g} {point[1]:.9g} {point[2]:.9g} {q[3]:.9g} {q[0]:.9g} {q[1]:.9g} {q[2]:.9g}"
+
+        anchor = wp.vec3(0.05, -0.02, 0.1)
+        xml = f"""<mujoco><worldbody>
+          <body name="A" {mjcf_pose(pose_a)}><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <site name="sa" {mjcf_pose(site_a)}/></body>
+          <body name="B" {mjcf_pose(pose_b)}><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <body name="C" {mjcf_pose(local_c)}><inertial pos="0 0 0" mass="0.5" diaginertia=".05 .05 .05"/>
+              <site name="sc" {mjcf_pose(site_c)}/></body></body>
+          </worldbody><equality>
+            <weld name="a_c" body1="A" body2="C" anchor="0.05 -0.02 0.1" relpose="{relpose(pose_a, pose_c, anchor)}"/>
+            <weld name="c_a" body1="C" body2="A" anchor="0.05 -0.02 0.1" relpose="{relpose(pose_c, pose_a, anchor)}"/>
+            <weld name="sites" site1="sa" site2="sc"/>
+          </equality></mujoco>"""
+
+        def check(model):
+            ns = model.mujoco
+            body_q = model.body_q.numpy()
+            bodies = zip(ns.equality_constraint_body1.numpy(), ns.equality_constraint_body2.numpy(), strict=True)
+            anchors, relposes = ns.equality_constraint_anchor.numpy(), ns.equality_constraint_relpose.numpy()
+            self.assertEqual(len(anchors), 3)
+            for (body1, body2), point, target in zip(bodies, anchors, relposes, strict=True):
+                first, second = (wp.transform(*body_q[b]) for b in (body1, body2))
+                np.testing.assert_allclose(
+                    np.asarray(wp.transform_point(first, wp.vec3(*target[:3]))),
+                    np.asarray(wp.transform_point(second, wp.vec3(*point))),
+                    atol=1e-5,
+                )
+                rotation = first.q * wp.quat(*target[3:])
+                self.assertAlmostEqual(abs(float(np.dot(np.asarray(rotation), np.asarray(second.q)))), 1.0, places=5)
+
+        for scale in (1.0, 2.0):
+            for collapse in (False, True):
+                with self.subTest(scale=scale, collapse=collapse):
+                    builder = newton.ModelBuilder()
+                    newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                    builder.add_mjcf(xml, scale=scale, convert_mjc_equality_constraints=False)
+                    if collapse:
+                        builder.collapse_fixed_joints()
+                        self.assertEqual(builder.body_count, 2)
+                    model = builder.finalize(device="cpu")
+                    check(model)
+
+        with self.subTest("SolverMuJoCo keeps the collapsed welds at rest"):
+            solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+            state, out, control = model.state(), model.state(), model.control()
+            start = model.body_q.numpy()
+            relative = wp.transform_inverse(wp.transform(*start[0])) * wp.transform(*start[1])
+            for _ in range(200):
+                solver.step(state, out, control, None, 0.002)
+                state, out = out, state
+            final = state.body_q.numpy()
+            moved = wp.transform_inverse(wp.transform(*final[0])) * wp.transform(*final[1])
+            self.assertGreater(float(np.linalg.norm(final[0, :3] - start[0, :3])), 0.5)
+            np.testing.assert_allclose(np.asarray(moved.p), np.asarray(relative.p), atol=1e-3)
+
+    def test_site_connect_keeps_both_site_points(self):
+        """A site CONNECT stores the second site's point; its converted BALL joint uses both site points."""
+        xml = """<mujoco><worldbody>
+          <body name="A"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <site name="sa" pos=".1 .2 .3"/></body>
+          <body name="B" pos="1 0 0"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <site name="sb" pos="-.4 .25 .3"/></body>
+          </worldbody><equality><connect name="pin" site1="sa" site2="sb"/></equality></mujoco>"""
+        for convert in (False, True):
+            with self.subTest(convert=convert):
+                builder = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_mjcf(xml, convert_mjc_equality_constraints=convert)
+                model = builder.finalize(device="cpu")
+                ns = model.mujoco
+                np.testing.assert_allclose(ns.equality_constraint_anchor.numpy()[0], (0.1, 0.2, 0.3), atol=1e-6)
+                self.assertTrue(ns.equality_constraint_has_anchor2.numpy()[0])
+                np.testing.assert_allclose(ns.equality_constraint_anchor2.numpy()[0], (-0.4, 0.25, 0.3), atol=1e-6)
+                balls = np.flatnonzero(model.joint_type.numpy() == int(newton.JointType.BALL))
+                if not convert:
+                    self.assertEqual(len(balls), 0)
+                    continue
+                self.assertEqual(len(balls), 1)
+                joint = int(balls[0])
+                self.assertEqual(int(ns.equality_constraint_target.numpy()[0]), joint)
+                ends = {int(model.joint_parent.numpy()[joint]): model.joint_X_p.numpy()[joint, :3]}
+                ends[int(model.joint_child.numpy()[joint])] = model.joint_X_c.numpy()[joint, :3]
+                np.testing.assert_allclose(ends[0], (0.1, 0.2, 0.3), atol=1e-6)
+                np.testing.assert_allclose(ends[1], (-0.4, 0.25, 0.3), atol=1e-6)
+
     def test_placed_world_connect_holds_pivot_in_mujoco(self):
         """SolverMuJoCo pins a placed body-form world CONNECT at the placed point, not the authored one."""
         xml = """<mujoco><worldbody>
