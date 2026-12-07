@@ -949,7 +949,17 @@ class TestE3(unittest.TestCase):
 
 
 class TestE4(unittest.TestCase):
-    def judge(self, suite=None, nightly=None, approved=None, head=HEAD, ci_sha=CI_SHA, refusals=(), registry="default"):
+    def judge(
+        self,
+        suite=None,
+        nightly=None,
+        approved=None,
+        head=HEAD,
+        ci_sha=CI_SHA,
+        refusals=(),
+        registry="default",
+        show_sha=REGISTRY_INPUTS.get,
+    ):
         reference_stage = _record("stage", known=("stage::fp32::cable-cantilever", "stage::fp64::helix"))
         reference_suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
         fail, diagnostic, details = tt.judge_e4(
@@ -962,7 +972,7 @@ class TestE4(unittest.TestCase):
             ci_sha,
             refusals,
             REGISTRY if registry == "default" else registry,
-            REGISTRY_INPUTS.get,
+            show_sha,
         )
         return tt._conclusion(fail, diagnostic), fail, details
 
@@ -1118,6 +1128,29 @@ class TestE4(unittest.TestCase):
         self.assertFails("known_removed and planned_removed but still in the record", nightly=kept, approved=retired)
         both = {**APPROVAL, "items": removed, "known_removed": removed}
         self.assertFails("both as added and as removed KNOWN_FAIL", approved=both)
+
+    def test_the_committed_registry_passes_a_reference_shaped_nightly(self):
+        """The committed registry, a nightly shaped like the reference (with its diagnostic FP32 Sharpa grasp item under
+        stage::fp32::nightly) and every registered daily job passing on its committed inputs: E4 PASS. (TT-4 review:
+        registering stage::fp32::nightly as a daily job made that diagnostic item fail E4.)"""
+        committed = json.loads((tt.ROOT / tt.FEATURE_REGISTRY).read_text())
+        jobs = {f["daily"]["job"]: f["daily"]["inputs"] for f in committed["features"] if f.get("daily")}
+        shas = {p: f"{i:064x}" for i, p in enumerate(sorted({p for paths in jobs.values() for p in paths}))}
+        planned = list(dict.fromkeys([p for p in REFERENCE_STAGE_PLAN if "fp32" in p] + sorted(jobs)))
+        nightly = _record("nightly", planned=planned)
+        for item in nightly["items"]:
+            if item["id"] in jobs:
+                item["inputs"] = {p: shas[p] for p in jobs[item["id"]]}
+        self.assertTrue(
+            any(i["role"] == "diagnostic" and i["id"].startswith("stage::fp32::nightly::") for i in nightly["items"])
+        )
+        exempt = sorted(f["id"] for f in committed["features"] if f.get("daily") is None)
+        approved = {**APPROVAL, "daily_exempt": exempt}
+        conclusion, fail, details = self.judge(
+            nightly=nightly, approved=approved, registry=committed, show_sha=shas.get
+        )
+        self.assertEqual(conclusion, "PASS", fail)
+        self.assertEqual(details["registry_jobs"], sorted(jobs))
 
     def test_a_diagnostic_item_under_a_registered_daily_job_fails(self):
         """A registered daily job's sub-items are gates: a diagnostic one fails E4 even with diagnostic_allowed, so
