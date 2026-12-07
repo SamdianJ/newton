@@ -3239,6 +3239,32 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.joint_parent[loop_i], builder.body_label.index("b2"))
         self.assertEqual(builder.joint_child[loop_i], builder.body_label.index("b0"))
 
+    def test_collapse_fixed_joints_drops_fixed_loop_within_merged_body(self):
+        """A fixed loop joint whose two ends merge into one body is redundant and is removed."""
+        # world --(free)--> p --(fixed)--> c1, p --(fixed)--> c2, plus a fixed c1 --> c2
+        # outside the articulation. All three bodies merge into p.
+        builder = ModelBuilder(gravity=0.0)
+        p = builder.add_link(mass=1.0, label="p")
+        c1 = builder.add_link(xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, label="c1")
+        c2 = builder.add_link(xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity()), mass=1.0, label="c2")
+        joints = [
+            builder.add_joint_free(p),
+            builder.add_joint_fixed(p, c1, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())),
+            builder.add_joint_fixed(p, c2, parent_xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity())),
+        ]
+        builder.add_articulation(joints)
+        builder.add_joint_fixed(c1, c2, parent_xform=wp.transform((-1.0, 1.0, 0.0), wp.quat_identity()), label="loop")
+
+        builder.collapse_fixed_joints()
+
+        self.assertEqual(builder.body_count, 1)
+        self.assertEqual(builder.joint_count, 1)
+        self.assertNotIn("loop", builder.joint_label)
+        self.assertAlmostEqual(builder.body_mass[0], 3.0)
+        np.testing.assert_allclose(builder.body_com[0], (1.0 / 3.0, 1.0 / 3.0, 0.0), atol=1e-6)
+        model = builder.finalize(device="cpu")
+        self.assertEqual(model.joint_count, 1)
+
     def test_articulation_validation_contiguous(self):
         """Test that articulation requires contiguous joint indices"""
         builder = ModelBuilder()

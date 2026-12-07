@@ -6563,6 +6563,15 @@ class ModelBuilder:
                 if original in body_merged_parent:
                     edge[f"{end}_xform"] = body_merged_transform[original] * edge[f"{end}_xform"]
                     edge[end] = body_merged_parent[original]
+            if (
+                edge["parent"] == edge["child"]
+                and edge["type"] == JointType.FIXED
+                and edge["original_id"] not in projected_joints
+            ):
+                # Both ends were merged into one body, which already holds them rigidly.
+                if verbose:
+                    print(f"Remove fixed loop joint {edge['label']}: both ends were merged into one body")
+                continue
             retained_joints.append(edge)
 
         # Reindex retained bodies in their original relative order: DFS discovery order
