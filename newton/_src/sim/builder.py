@@ -6244,6 +6244,7 @@ class ModelBuilder:
         joints_to_keep = set(joints_to_keep or ())
         # Projected equalities and extra edges to an already-owned child do not
         # define its kinematic parent. Attach them after the tree has been collapsed.
+        # A projection target inside an articulation is a tree edge and collapses as one.
         tree_children = {c for c, a in zip(self.joint_child, self.joint_articulation, strict=True) if a >= 0}
         projected_joints = {
             target
@@ -6253,6 +6254,8 @@ class ModelBuilder:
                 strict=True,
             )
             if kind == MjcEqualityTargetKind.JOINT
+            and 0 <= target < self.joint_count
+            and self.joint_articulation[target] < 0
         }
         loop_edges = []
 
