@@ -1,0 +1,610 @@
+{
+  "version": 2,
+  "status": "FROZEN",
+  "acceptance_branch": "SamiulJ/monolithic-p9f",
+  "approval": "FROZEN by the user on 2026-11-30 (P9f PR0 decisions). E1 physical limits are those of the fork test (354827ad). E1 step status (U1): the stopped steps are registered under P9c-TAN-01 and limited to a stopped fraction of 0.80 and 8 rollbacks per run (baseline at 265109c5 without e62345a4: 0.728 / 0.742 and 1 / 4); they are tightened after the tangent spike. E2 and E3 limits are analytic and were set before any E2 or E3 result (U3): 5% relative error on fitted rates, creep at most 1.2 times the regularized-law rate plus 0.2 mm (the R-R plate's own creep likewise), penetration at most 0.1 mm (user decision, instead of 5% of the smallest dimension), stopped fraction 1% and no rollback. Version 2, FROZEN by the user on 2026-12-06 (P9f PR4 E2 decision): the same checks and limits, regrouped for E2 recipe v2: tet_stick's checks join case material (both tet blocks run together, plan U20) and stack_slide's move to case material_stack_slide with the same step checks; E1 and E3 unchanged.",
+  "acceptance": "FP32 CUDA production graph; FP64, CPU and graph-off runs are diagnostic",
+  "scenes": {
+    "E1": {
+      "cases": {
+        "lock": {
+          "checks": [
+            {
+              "metric": "e1.passages",
+              "op": "==",
+              "limit": [
+                3,
+                2,
+                1
+              ]
+            },
+            {
+              "metric": "e1.end_separation_gain_mm",
+              "op": ">=",
+              "limit": 10.0
+            },
+            {
+              "metric": "e1.simultaneous_end_tension_mN",
+              "op": ">",
+              "limit": 3.0
+            },
+            {
+              "metric": "e1.rope_overlap_mm",
+              "op": "<=",
+              "limit": 0.32
+            },
+            {
+              "metric": "e1.core_overlap_mm",
+              "op": "<=",
+              "limit": 0.32
+            },
+            {
+              "metric": "e1.centerline_bound_mm",
+              "op": ">",
+              "limit": 0.0
+            },
+            {
+              "metric": "e1.max_released_fixture_force_N",
+              "op": "<",
+              "limit": 1e-08
+            },
+            {
+              "metric": "e1.full_load_12mN",
+              "op": "==",
+              "limit": true
+            },
+            {
+              "metric": "e1.full_load_duration_s",
+              "op": ">=",
+              "limit": 3.0
+            },
+            {
+              "metric": "e1.min_released_turns",
+              "op": ">=",
+              "limit": 0.8
+            },
+            {
+              "metric": "e1.max_wrap_change_turns",
+              "op": "<=",
+              "limit": 0.15
+            },
+            {
+              "metric": "e1.end_excursion_last_half_s_mm",
+              "op": "<=",
+              "limit": 1.0
+            },
+            {
+              "metric": "e1.opposing_reaction_last_half_s_mN",
+              "op": "within",
+              "limit": [
+                10.8,
+                13.2
+              ]
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.8
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 8
+            }
+          ],
+          "negative_control": {
+            "case": "control",
+            "allowed_recipe_differences": [
+              "cable_friction_coefficient"
+            ],
+            "checks": [
+              {
+                "metric": "e1.passages",
+                "op": "==",
+                "limit": [
+                  3,
+                  2,
+                  1
+                ]
+              },
+              {
+                "metric": "e1.end_separation_gain_mm",
+                "op": ">=",
+                "limit": 10.0
+              },
+              {
+                "metric": "e1.simultaneous_end_tension_mN",
+                "op": ">",
+                "limit": 3.0
+              },
+              {
+                "metric": "e1.rope_overlap_mm",
+                "op": "<=",
+                "limit": 0.32
+              },
+              {
+                "metric": "e1.core_overlap_mm",
+                "op": "<=",
+                "limit": 0.32
+              },
+              {
+                "metric": "e1.centerline_bound_mm",
+                "op": ">",
+                "limit": 0.0
+              },
+              {
+                "metric": "e1.max_released_fixture_force_N",
+                "op": "<",
+                "limit": 1e-08
+              },
+              {
+                "metric": "e1.full_load_12mN",
+                "op": "==",
+                "limit": true
+              },
+              {
+                "metric": "e1.full_load_duration_s",
+                "op": ">=",
+                "limit": 3.0
+              },
+              {
+                "metric": "e1.end_turns",
+                "op": "<",
+                "limit": 0.8
+              },
+              {
+                "metric": "e1.end_excursion_last_half_s_mm",
+                "op": ">",
+                "limit": 1.0
+              }
+            ],
+            "proves": "With cable-to-cable friction off and everything else equal, the same hitch still forms and then slips, so the held load comes from cable-to-cable friction."
+          }
+        },
+        "control": {
+          "checks": [
+            {
+              "metric": "e1.passages",
+              "op": "==",
+              "limit": [
+                3,
+                2,
+                1
+              ]
+            },
+            {
+              "metric": "e1.end_separation_gain_mm",
+              "op": ">=",
+              "limit": 10.0
+            },
+            {
+              "metric": "e1.simultaneous_end_tension_mN",
+              "op": ">",
+              "limit": 3.0
+            },
+            {
+              "metric": "e1.rope_overlap_mm",
+              "op": "<=",
+              "limit": 0.32
+            },
+            {
+              "metric": "e1.core_overlap_mm",
+              "op": "<=",
+              "limit": 0.32
+            },
+            {
+              "metric": "e1.centerline_bound_mm",
+              "op": ">",
+              "limit": 0.0
+            },
+            {
+              "metric": "e1.max_released_fixture_force_N",
+              "op": "<",
+              "limit": 1e-08
+            },
+            {
+              "metric": "e1.full_load_12mN",
+              "op": "==",
+              "limit": true
+            },
+            {
+              "metric": "e1.full_load_duration_s",
+              "op": ">=",
+              "limit": 3.0
+            },
+            {
+              "metric": "e1.end_turns",
+              "op": "<",
+              "limit": 0.8
+            },
+            {
+              "metric": "e1.end_excursion_last_half_s_mm",
+              "op": ">",
+              "limit": 1.0
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.8
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 8
+            }
+          ]
+        }
+      }
+    },
+    "E2": {
+      "cases": {
+        "material": {
+          "checks": [
+            {
+              "metric": "e2.groups.rigid_stick.creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.rigid_stick.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.rigid_stick.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.rigid_slide.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e2.groups.rigid_slide.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.stack_stick.creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.stack_stick.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.stack_stick.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.stack_stick.carrier_creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.stack_stick.carrier_creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.tree_stick.creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.tree_stick.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.tree_stick.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.tree_slide.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e2.groups.tree_slide.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.tet_slide.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e2.groups.tet_slide.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.tet_stick.creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.tet_stick.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e2.groups.tet_stick.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "material_stack_slide": {
+          "checks": [
+            {
+              "metric": "e2.groups.stack_slide.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e2.groups.stack_slide.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "e2.groups.stack_slide.carrier_creep_m",
+              "op": "<=",
+              "scale_of": "e2.groups.stack_slide.carrier_creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        }
+      }
+    },
+    "E3": {
+      "cases": {
+        "spin_sphere": {
+          "checks": [
+            {
+              "metric": "e3.deceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.stop_time_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ],
+          "negative_control": {
+            "case": "spin_sphere_off",
+            "allowed_recipe_differences": [
+              "mu_torsional_m"
+            ],
+            "checks": [
+              {
+                "metric": "e3.relative_change",
+                "op": "<=",
+                "limit": 0.01
+              }
+            ],
+            "proves": "With mu_torsional = 0 and everything else equal, the sphere keeps spinning, so its deceleration comes from the torsional friction term."
+          }
+        },
+        "spin_disc": {
+          "checks": [
+            {
+              "metric": "e3.deceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.stop_time_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "spin_disc_face": {
+          "checks": [
+            {
+              "metric": "e3.deceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "spin_sphere_off": {
+          "checks": [
+            {
+              "metric": "e3.relative_change",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "roll": {
+          "checks": [
+            {
+              "metric": "e3.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ],
+          "negative_control": {
+            "case": "roll_off",
+            "allowed_recipe_differences": [
+              "mu_rolling_m"
+            ],
+            "checks": [
+              {
+                "metric": "e3.relative_change",
+                "op": "<=",
+                "limit": 0.01
+              }
+            ],
+            "proves": "With mu_rolling = 0 and everything else equal, the sphere keeps rolling, so its deceleration comes from the rolling friction term."
+          }
+        },
+        "roll_off": {
+          "checks": [
+            {
+              "metric": "e3.relative_change",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "incline_hold": {
+          "checks": [
+            {
+              "metric": "e3.creep_m",
+              "op": "<=",
+              "scale_of": "e3.creep_analytic_m",
+              "factor": 1.2,
+              "offset": 0.0002
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        },
+        "incline_roll": {
+          "checks": [
+            {
+              "metric": "e3.acceleration_relative_error",
+              "op": "<=",
+              "limit": 0.05
+            },
+            {
+              "metric": "e3.penetration_m",
+              "op": "<=",
+              "limit": 0.0001
+            },
+            {
+              "metric": "steps.stopped_fraction",
+              "op": "<=",
+              "limit": 0.01
+            },
+            {
+              "metric": "steps.rollbacks",
+              "op": "<=",
+              "limit": 0
+            }
+          ]
+        }
+      }
+    }
+  }
+}

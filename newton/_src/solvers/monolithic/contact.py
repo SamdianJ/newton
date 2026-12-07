@@ -22,7 +22,7 @@ from .contact_roundoff import friction_magnitude, frozen_weight_magnitude, norma
 from .contact_sampling import ContactSamples, _canonical_shapes, _checked_contact_capacity
 from .contact_smoothing import orientation_weight
 from .linear_types import MonolithicLinearLayout
-from .numeric_parameters import scalar_value
+from .numeric_parameters import sample_value, scalar_value
 from .smooth_sdf import _sdf_type
 
 
@@ -184,7 +184,7 @@ def _law(
     radius: Any,
     stiffness: Any,
     smoothing: Any,
-    mu: Any,
+    mu_arg: Any,
     falloff_arg: Any,
     alignment_mask: int,
     flags: wp.array[int],
@@ -211,6 +211,8 @@ def _law(
     key = wp.tid()
     if direct >= 2 and key >= batch_count[0]:
         return
+    # A scalar or one coefficient per (batch) sample (P9f PR2).
+    mu = sample_value(mu_arg, key)
     if flags[0] != 0:
         return
     face = key / (3 * shapes.shape[0])
@@ -486,6 +488,7 @@ class ContactObjective:
         _materials=None,
         _self_pairs=frozenset(),
         _self_box_spacing=None,
+        _friction=None,
     ):
         self._materials = _materials
         if dtype not in (wp.float64, wp.float32):
@@ -707,12 +710,42 @@ class ContactObjective:
             else (sum(len(a.body_indices) * a.dof_count for a in arms), 1)
         )
         self.parameters, self.nq, self.count = parameters, q_dof_count, count
+        # Friction coefficient of every sample (P9f PR2): one per legacy sample (its tet body's pair with the
+        # target, in the legacy table's order) and one per actor sample. Without a resolver every sample uses the
+        # global coefficient.
+        legacy = self.legacy_count > 0
+        if _friction is None:
+            self.legacy_mu = np.full(self.legacy_count, friction_coefficient, dtype=np.float64)
+            self.sample_mu = np.full(0 if samples is None else samples.count, friction_coefficient, dtype=np.float64)
+        else:
+            self.legacy_mu = (
+                _friction.legacy_mu(np.arange(len(triangles)), shapes) if legacy else np.empty(0, dtype=np.float64)
+            )
+            self.sample_mu = (
+                np.empty(0)
+                if samples is None or not samples.count
+                else _friction.sample_mu(
+                    samples.source_shapes, samples.targets, samples.faces, getattr(samples, "cable_edges", None)
+                )
+            )
+        resolved = np.concatenate((self.legacy_mu, self.sample_mu))
+        native_mu = resolved.astype(self.numpy_dtype)
+        if np.any((resolved != 0) & (native_mu == 0)) or not np.isfinite(native_mu).all():
+            raise ValueError(f"Unrepresentable contact friction coefficient in {self.numpy_dtype.__name__}")
+        self.friction_active = (
+            bool(resolved.size and resolved.max() > 0) if _friction is not None else friction_coefficient > 0
+        )
+        if self.friction_active and not friction_velocity_scale > 0:
+            raise ValueError(
+                f"Contact friction coefficients up to {resolved.max()!r} (contact_friction) need friction_velocity_scale "
+                f"> 0, got {friction_velocity_scale!r}"
+            )
         self._descriptors = descriptors.copy() if descriptors is not None else None
         # C-IE lags only the friction load at the frozen start. Without contact
         # samples, or with zero friction on guarded normals and no material face
         # selection, the remaining normal penalty is a true potential.
         self.conservative_energy = count == 0 or (
-            parameters[1] == 0
+            not self.friction_active
             and alignment_policy in ("guard", "frozen")
             and (_materials is None or samples.material_start == samples.count or alignment_policy == "frozen")
         )

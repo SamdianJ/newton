@@ -222,7 +222,7 @@ def _point_candidates(
     length: Any,
     stiffness: Any,
     smoothing: Any,
-    mu: Any,
+    mu_table: wp.array[Any],
     falloff: Any,
     candidates: Any,
     flags: wp.array[int],
@@ -239,6 +239,8 @@ def _point_candidates(
     p = nodes[node] + 0
     owner = triangle_owners[face] + 0
     other = node_owners[node] + 0
+    # One friction coefficient per (cloth input, cloth input) pair, row-major (P9f PR2).
+    mu = mu_table[owner * thickness.shape[0] + other]
     y0 = type(start[0])(type(length)(0.0))
     u = type(start[0])(type(length)(0.0))
     for j in range(3):
@@ -321,7 +323,7 @@ def _finish_summary(flags: wp.array[int], counts: wp.array[int], loads: wp.array
 class _PointCloudContact:
     """Bounded point pairs evaluated inside the existing monolithic transaction."""
 
-    def __init__(self, solver, config, *, mu, smoothing, velocity_scale, use_cuda_graph):
+    def __init__(self, solver, config, *, mu, smoothing, velocity_scale, use_cuda_graph, mu_table=None):
         allowed = {
             "inter",
             "self",
@@ -421,6 +423,17 @@ class _PointCloudContact:
         self.node_owners = array(node_owners, int)
         self.node_area = array(node_areas, self.dtype)
         self.thickness = array(thickness, self.dtype)
+        inputs = len(thickness)
+        table = np.full(inputs * inputs, float(mu)) if mu_table is None else np.asarray(mu_table, dtype=np.float64)
+        if table.shape != (inputs * inputs,):
+            raise ValueError(f"Cloth contact friction table needs {inputs * inputs} entries, got {table.shape}")
+        native_table = table.astype(self.numpy_dtype)
+        if np.any((table != 0) & (native_table == 0)) or not np.isfinite(native_table).all():
+            raise ValueError(f"Unrepresentable cloth contact friction coefficient in {self.numpy_dtype.__name__}")
+        self.mu_values = array(table, self.dtype)
+        self.friction_active = bool(table.size and table.max() > 0)
+        if self.friction_active and not velocity_scale > 0:
+            raise ValueError(f"Cloth contact friction needs friction_velocity_scale > 0, got {velocity_scale!r}")
         self.worlds = array(worlds, int)
         self.rows = array(solver._actors.maps["particle_to_global"], int)
         self.width = self.length + max(thickness) + self.smoothing + self.padding
@@ -570,6 +583,7 @@ class _PointCloudContact:
             self.node_owners,
             self.node_area,
             self.thickness,
+            self.mu_values,
             self.rows,
             self.pairs,
             self.flags,
@@ -613,7 +627,7 @@ class _PointCloudContact:
                 self.dtype(self.length),
                 self.dtype(self.stiffness),
                 self.dtype(self.smoothing),
-                self.dtype(self.mu),
+                self.mu_values,
                 self.dtype(self.velocity_scale * dt),
                 self.pool.candidates,
                 self.flags,

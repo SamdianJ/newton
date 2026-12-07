@@ -17,7 +17,16 @@ import numpy as np
 import warp as wp
 
 import newton.examples
-from newton.examples.softbody.monolithic_franka import DT, REPO, TIMES, FrankaGrasp, sha
+from newton.examples.softbody.monolithic_franka import (
+    DT,
+    REPO,
+    TIMES,
+    FrankaGrasp,
+    end_friction_identity,
+    material_mode,
+    sha,
+    source_hashes,
+)
 from newton.examples.softbody.monolithic_recording import contact_fields as measure_contact_fields
 from newton.examples.softbody.monolithic_recording import (
     grasp_metrics,
@@ -43,6 +52,13 @@ class Example:
 
             solver_factory = FrozenRobotFactory("franka-cube", dataflow="default", precision=precision)
             self.contact_recorder = solver_factory.measure
+        friction_recipe = getattr(args, "friction_recipe", None)
+        self.friction_recipe, self.friction_identity, self.source_hashes = None, None, None
+        if friction_recipe is not None:
+            # Material mode (P9f E4): the Model's shape coefficients and contact_friction come from the recipe.
+            self.friction_recipe, solver_factory, self.friction_identity, self.source_hashes = material_mode(
+                friction_recipe, solver_factory
+            )
         self.case = FrankaGrasp(
             args.asset_cache,
             device=args.device,
@@ -59,6 +75,9 @@ class Example:
         self.frames = []
         self.chunks = []
         self.closed = False
+        if self.friction_identity is not None:
+            # configuration.json then tells a material-mode run from the production one.
+            self.case.metadata["friction_recipe"] = self.friction_identity
         self.weights = self.case.model.particle_mass.numpy().astype(float)
         self.initial_com = np.average(self.case.state.particle_q.numpy(), axis=0, weights=self.weights)
         self.object_weight, self.object_edge = object_weight_and_edge(
@@ -68,14 +87,9 @@ class Example:
             self.log = gzip.open(self.output / "steps.jsonl.gz", "wt")
             save(self.output / "configuration.json", self.case.metadata)
             save(self.output / "command.json", {"argv": sys.argv, "cwd": str(Path.cwd())})
-            save(
-                self.output / "source-hashes.json",
-                {
-                    str(p.relative_to(REPO)): sha(p)
-                    for folder in ("newton", "scripts/monolithic_reference")
-                    for p in (REPO / folder).rglob("*.py")
-                },
-            )
+            if self.friction_recipe is not None:
+                save(self.output / "friction-recipe.json", {**self.friction_identity, "recipe": self.friction_recipe})
+            save(self.output / "source-hashes.json", self.source_hashes or source_hashes())
             np.savez_compressed(self.output / "initial.npz", **state_arrays(self.case.state))
             np.savez_compressed(
                 self.output / "model.npz",
@@ -94,6 +108,11 @@ class Example:
         )
         parser.add_argument("--output", type=Path, help="New directory for complete trajectory and diagnostics")
         parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64", help="Solver precision")
+        parser.add_argument(
+            "--friction-recipe",
+            type=Path,
+            help="Material-mode friction recipe (contact_friction option and Model shape coefficients, P9f E4)",
+        )
         parser.set_defaults(device="cuda:0", num_frames=525)
         return parser
 
@@ -228,6 +247,10 @@ class Example:
             "solve_seconds": sum(r["solve_seconds"] for r in self.rows),
             "acceptance_scope": "single-scene demonstration; no general precision certification",
         }
+        if self.friction_identity is not None:
+            # The E4 report (scripts.monolithic_reference.friction_e4) checks this binding again.
+            self.friction_identity = end_friction_identity(self.friction_identity, self.source_hashes)
+            self.summary["friction_recipe"] = self.friction_identity
         if self.output:
             self.flush()
             self.log.close()

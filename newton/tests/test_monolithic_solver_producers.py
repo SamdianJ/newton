@@ -35,7 +35,18 @@ class TestProducerRows(unittest.TestCase):
             validate_row_partition([_Rows("a", [0, 2])], 2)
 
     def test_protocol_lists_the_step_contract(self):
-        for name in ("begin_step", "candidate", "evaluate", "assemble", "scale", "difference", "domain", "publish"):
+        names = (
+            "begin_step",
+            "candidate",
+            "accept",
+            "evaluate",
+            "assemble",
+            "scale",
+            "difference",
+            "domain",
+            "publish",
+        )
+        for name in names:
             self.assertTrue(hasattr(Producer, name), name)
 
 

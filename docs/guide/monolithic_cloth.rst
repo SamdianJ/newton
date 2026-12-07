@@ -152,12 +152,12 @@ Static USD material authoring
 
    ``import_materials_usd`` and ``export_materials_usd`` in
    ``newton.solvers.experimental.monolithic`` implement project-specific version 1
-   attributes. These are not registered USD schemas. They describe rest materials;
+   and 2 attributes. These are not registered USD schemas. They describe rest materials;
    dynamic continuation still requires a solver checkpoint.
 
 Each object is a triangular ``Mesh`` or a single nonperiodic linear
 ``BasisCurves``. Custom attributes use the ``newton:monolithic:`` prefix:
-``kind`` (token, ``cloth`` or ``cable``), ``version`` (int, 1) and
+``kind`` (token, ``cloth`` or ``cable``), ``version`` (int, 1 or 2) and
 ``fixedVertices`` (int array of local vertex IDs). Every point must participate
 in the object's topology. Cloth faces must be consistently right-handed,
 connected and manifold, without holes. Cable vertex order defines edge direction.
@@ -169,7 +169,13 @@ alpha and beta [N m]), ``thickness`` (double [m]) and ``surfaceDensity``
 ``GJ`` (double [N m²]), ``radius`` (double [m]), ``linearDensity``
 (double [kg/m]), ``restTheta`` (double array [rad]), ``restDirector``
 (vector3d array of unit perpendicular directions) and ``fixedTheta``
-(bool array). The last three cable attributes have one entry per edge.
+(bool array). The last three cable attributes have one entry per edge. In
+version 2 both kinds may carry ``frictionCoefficient`` (double, dimensionless,
+nonnegative), the input's own side of its shape contact pairs; without it the
+solver's ``friction_coefficient`` applies (cable-cable friction keeps
+``cable_contact["friction_coefficient"]``). Export writes version 2 only for an
+object with its own coefficient. Attributes in the ``newton:monolithic:``
+namespace that the object's kind does not use are rejected.
 
 Import bakes world transforms and converts points using ``metersPerUnit``;
 other physical values remain SI. Directors rotate, and angles remain unwrapped.

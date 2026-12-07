@@ -11,7 +11,7 @@ Experimental monolithic cables
    anisotropic bending and natural curvature/twist. Closed loops, branches,
    connectors, and cable–cloth and cable–tet contacts are outside this
    interface. Cable surfaces contact supported articulation, free rigid and
-   static shapes; experimental frictionless cable self and inter-cable contact
+   static shapes; experimental cable self and inter-cable contact
    is available through ``cable_contact``.
    Cloth can share the solve; see :doc:`monolithic_cloth`.
 
@@ -69,7 +69,7 @@ Cable contact
 -------------
 
 ``cable_contact=None`` (the default) adds nothing to the solve. An experimental
-configuration dictionary enables frictionless contact between cables and within
+configuration dictionary enables contact between cables and within
 one cable, on centerline positions only, for example ``{"self": True, "inter": True,
 "normal_stiffness": 1e5}``. Each cable's ``radius`` is its contact radius.
 
@@ -241,3 +241,39 @@ and the cross-EA shape/decay gates remain open. Their original recipes and
 failures are retained. The full matrix command still requests those experiments
 and must not be interpreted as a completed PASS. No STOP acceptance or change
 to the physical thresholds is used to grant the concession.
+
+Cable-to-cable friction
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Set the experimental cable-contact dictionary's ``friction_coefficient`` to
+a nonnegative value (default zero). This coefficient is separate from shape
+friction. Both self and inter-cable contacts use it. The optional
+``friction_velocity_scale`` sets the transition to sliding in m/s (default
+0.01). For each Gauss or end sample, connected loaded target segments form
+one patch. Its normal load is the sum of segment loads less the shared
+vertex contributions. The closest target feature represents the patch. Its
+material interpolation, normal and load are lagged at step start. The two
+tangential displacement components contribute to the objective, residual,
+contact reaction and implicit tangent. The tangent is the exact Hessian,
+which reaches a sliding answer quickly, except at a patch whose slip points
+against its slip at the previous Newton iterate: the last step crossed the
+narrow stick zone. That patch uses, along the slip, the curvature of the
+quadratic upper bound of the friction energy (the curvature across it), which
+pulls the next iterate back towards the stick zone instead of across it again.
+The maximum shear is the coefficient times the lagged load. A newly formed
+patch gains friction next step. Near zero slip the response is regularized,
+so there is no static friction: under a tangential load :math:`F_t` below
+:math:`\mu N` a contact creeps at the steady speed
+
+.. math::
+
+   v = v_s \left(1 - \sqrt{1 - F_t / (\mu N)}\right),
+
+where :math:`v_s` is ``friction_velocity_scale``. At the default 0.01 m/s a
+load at half the friction limit creeps at about 2.9 mm/s; holding a load
+(a knot, a wrap) needs a smaller scale, for example 0.0005 m/s. Within a step
+the friction is a potential of the positions (its load, normal and material
+points are frozen at the step start), so the energy acceptance stays
+variational. Cable-to-cable friction acts on the centerlines: it applies no
+spin torque about the centerline (shape contact on the sampled surface does,
+above), no rolling torque, and keeps no static-friction anchor.
