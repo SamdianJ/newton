@@ -624,8 +624,15 @@ class _TreeKinematics:
             )
         if np.any((v["body_flags"] == int(BodyFlags.KINEMATIC)) & np.array([a.any() for a in ancestors], dtype=bool)):
             raise ValueError("Monolithic articulation does not support kinematic bodies with movable ancestors")
+        radial_joints = self._source_values["joint_type"][joint_ids] == JointType.DISTANCE
+        radial_slots = v["joint_qd_start"][: self.joints][radial_joints]
         for name, value in v.items():
-            if not np.isfinite(value).all():
+            finite = np.isfinite(value)
+            if len(radial_slots) and name in ("joint_limit_lower", "joint_limit_upper"):
+                # The distance constraint validates its own bounds, including
+                # disabled sides. The articulation only integrates the FREE coordinates.
+                finite[radial_slots] = True
+            if not finite.all():
                 raise ValueError(f"Nonfinite articulation configuration: {name}")
         inertia = v["body_inertia"].astype(self.numpy_dtype)
         second = (

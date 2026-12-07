@@ -423,7 +423,7 @@ Only locked directions generate force or torque. A fully free six-axis loop
 publishes coordinates and zero reaction. Rank-deficient axes and singular
 rotational readback fail with the joint identity.
 
-A native tree-external DISTANCE joint measures the distance between the two
+A native DISTANCE joint measures the distance between the two
 authored anchors. A negative minimum or maximum disables that side. Equal
 positive limits fix the separation, and a zero maximum joins the points.
 Within an interval, the radial force is zero. At the upper limit it pulls the
@@ -433,6 +433,13 @@ metric. A positive minimum with coincident anchors requires a previously
 defined normal. Each accepted state carries this direction through checkpoint
 and restart. The public seven coordinates hold the relative anchor pose.
 The six velocities give the relative child COM twist in the parent anchor frame.
+
+Within a mechanical tree, DISTANCE gives its child the same seven coordinates,
+six velocity components and inertia as FREE. The radial constraint acts at the
+two joint anchors, including their moments about the COM. A moving parent's
+motion contributes to both endpoint velocities. A tree-owned joint accepts a
+world-space child COM wrench in ``control.joint_f``. An additional tree-external
+distance edge carries the constraint reaction and reads back relative motion.
 
 When a fast step crosses the lower sphere and passes the closest point of its
 relative anchor chord, the first intersection supplies a supporting plane for
@@ -608,8 +615,9 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 ``step`` raises), and ``joint_target_qd`` the target COM linear and angular
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
-heuristic. Kinematic floating roots and tree-owned DISTANCE joints raise a construction error. Root armature, damping,
-friction and limits must be zero and fail construction otherwise. Each published step
+heuristic. Kinematic floating roots raise a construction error. Root armature, damping,
+friction and scalar limit gains must be zero. A DISTANCE root uses its first-axis
+bounds for the hard radial constraint described above. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.
 
