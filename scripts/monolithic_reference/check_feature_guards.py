@@ -17,8 +17,9 @@ arg, ...], ...], "assets": [...], "expected_s": seconds | null}``. The command s
 ``default_inputs`` (a file a step's module reads through its constants), and an input must bind a gate or recipe (a
 ``.json`` file) unless ``gate_binding`` is ``"runner"`` (gates that are runner constants). Every asset (a path under
 the asset root) must have files in ``asset/monolithic/files.sha256``, unless ``pending_assets[<asset>] = {"reason",
-"approved"}`` says it is not published yet; every ``{assets}/<path>`` argument must lie in a listed asset, and a
-``--negative <dir>`` argument needs an earlier step that evaluates ``<dir>``. A tier without a guard (an empty
+"approved"}`` says it is not published yet; every ``{assets}/<path>`` argument must lie in a listed asset (no bare
+``{assets}``, no ``.`` or ``..`` segment), and a ``--negative <dir>`` (or ``--negative=<dir>``) argument needs an
+earlier step of the same module whose first argument is ``<dir>`` (the evaluation it reads). A tier without a guard (an empty
 ``unit`` device list, an empty ``pr`` list, a null ``daily``) needs ``exempt[<tier>] = {"reason", "approved"}`` with
 tiers ``unit-cpu``, ``unit-cuda``, ``pr`` and ``daily``; an exemption beside a guard is an error, as is a repeated
 feature id or daily job (the E4 judge refuses both), an unknown key or a tier value of the wrong type.
@@ -142,8 +143,13 @@ def _asset_problems(label, tier, job, steps, asset_paths):
         if asset not in pending and not published(asset, asset_paths):
             found.append(f"{label}: {tier} asset {asset} has no file in {ASSET_MANIFEST}")
     for argument in (a for s in steps for a in s[1:]):
-        for path in re.findall(r"\{assets\}/([^\s]+)", argument):
-            if not any(path == a or path.startswith(f"{a}/") for a in assets):
+        for match in re.finditer(r"\{assets\}(/\S*)?", argument):
+            path = (match.group(1) or "")[1:]
+            if not path:
+                found.append(f"{label}: {tier} argument {argument} names the whole asset root, not a listed asset")
+            elif any(part in ("", ".", "..") for part in path.split("/")):
+                found.append(f"{label}: {tier} argument {{assets}}/{path} has an empty, '.' or '..' path segment")
+            elif not any(path == a or path.startswith(f"{a}/") for a in assets):
                 found.append(f"{label}: {tier} argument {{assets}}/{path} is in no listed asset")
     return found
 
@@ -165,9 +171,13 @@ def _job_problems(label, tier, job, tracked, asset_paths):
     for index, step in enumerate(steps):
         if f"{MODULES}/{step[0]}.py" not in tracked:
             found.append(f"{label}: {tier} command module {step[0]} is not {MODULES}/{step[0]}.py")
-        for flag, value in itertools.pairwise(step):
-            if flag == "--negative" and not any(len(s) > 1 and s[1] == value for s in steps[:index]):
-                found.append(f"{label}: {tier} step {index} reads --negative {value}, which no earlier step evaluates")
+        negatives = [value for flag, value in itertools.pairwise(step) if flag == "--negative"]
+        negatives += [a.split("=", 1)[1] for a in step[1:] if a.startswith("--negative=")]
+        for value in negatives:  # the evaluation it reads (criteria.json) is written by the same module run on it
+            if not any(len(s) > 1 and s[0] == step[0] and s[1] == value for s in steps[:index]):
+                found.append(
+                    f"{label}: {tier} step {index} reads --negative {value}, which no earlier {step[0]} step evaluates"
+                )
     defaults = job.get("default_inputs", [])  # read by a step's module through its constants, not an argument
     strings = _strings(defaults)
     if not isinstance(defaults, list) or len(strings) != len(defaults) or not set(strings) <= set(_strings(inputs)):

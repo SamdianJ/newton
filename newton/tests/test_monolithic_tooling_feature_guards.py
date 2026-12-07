@@ -148,11 +148,27 @@ class TestRegistryCheck(unittest.TestCase):
             "argument {assets}/external/hand is in no listed asset": daily(
                 command=[["run_a", "fixtures/a.json", "fixtures/g.json", "--asset-dir", "{assets}/external/hand"]]
             ),
-            "step 1 reads --negative {output}/off, which no earlier step evaluates": daily(
+            "step 1 reads --negative {output}/off, which no earlier run_a step evaluates": daily(
                 command=[
                     ["run_a", "fixtures/a.json", "--output", "{output}/off"],
                     ["run_a", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
                 ]
+            ),
+            "step 1 reads --negative {output}/off, which no earlier check_b step evaluates": daily(
+                command=[
+                    ["run_b", "{output}/off", "fixtures/a.json"],
+                    ["check_b", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
+                ],
+                inputs=["fixtures/a.json", "fixtures/g.json", f"{M}/check_b.py"],
+            ),
+            "step 0 reads --negative {output}/x, which no earlier run_a step evaluates": daily(
+                command=[["run_a", "fixtures/a.json", "fixtures/g.json", "--negative={output}/x"]]
+            ),
+            "argument {assets} names the whole asset root": daily(
+                command=[["run_a", "fixtures/a.json", "fixtures/g.json", "--asset-dir", "{assets}"]]
+            ),
+            "argument {assets}/inputs/a/../../external/x has an empty, '.' or '..' path segment": daily(
+                command=[["run_a", "fixtures/a.json", "fixtures/g.json", "{assets}/inputs/a/../../external/x"]]
             ),
             "daily has unknown keys ['asset']": daily(asset=["inputs/a"]),
             "a: unknown keys ['weekley']": {"0__weekley": {"job": "stage::fp64::feature/a"}},
@@ -173,7 +189,7 @@ class TestRegistryCheck(unittest.TestCase):
         command = [
             ["run_a", "fixtures/a.json", "--asset-dir", "{assets}/external/hand", "--output", "{output}/off"],
             ["check_b", "{output}/off"],
-            ["run_a", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
+            ["check_b", "{output}/run", "--gates", "fixtures/g.json", "--negative", "{output}/off"],
         ]
         job = {
             "command": command,

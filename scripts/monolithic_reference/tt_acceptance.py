@@ -813,7 +813,9 @@ def _gate_items(record, precision=None):
 def asset_digest(manifest_text, asset):
     """sha256 of the asset manifest lines (``<sha256>  data/<path>``) of ``asset``, a path under asset/monolithic/data
     naming one file or a directory: the matching lines sorted, each ending in a newline. None when no line matches.
-    The CI records the same digest for each asset a registered job used."""
+    The CI computes the same digest from the files it has under ``{assets}/<asset>`` when it runs a registered job,
+    each line from the sha256 of that file's bytes (not copied from a manifest), so a missing, extra or changed file
+    gives another digest."""
     lines = sorted(
         line
         for line in manifest_text.splitlines()
@@ -1031,7 +1033,10 @@ def judge_e4(
             fail.append(f"registry job {job} lists no command")
         elif item.get("command") != entry["command"]:
             fail.append(f"registry job {job}: ran {str(item.get('command'))[:300]}, not the registered command")
-        used = item.get("assets") if isinstance(item.get("assets"), dict) else {}
+        used = item.get("assets")
+        if not isinstance(used, dict):
+            fail.append(f"registry job {job}: no assets object (an empty one when the job registers no asset)")
+            used = {}
         if set(used) != set(entry["assets"]):
             fail.append(f"registry job {job}: used assets {sorted(used)}, registered {sorted(entry['assets'])}")
         for asset in entry["assets"]:

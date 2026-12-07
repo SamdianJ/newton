@@ -624,7 +624,9 @@
     "job": "stage::fp64::nightly",
     "inputs": [
      "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
-     "asset/monolithic/references.json"
+     "asset/monolithic/references.json",
+     "asset/monolithic/relocations.json",
+     "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json"
     ],
     "command": [
      [
@@ -649,7 +651,9 @@
     "expected_s": null,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
-     "asset/monolithic/references.json"
+     "asset/monolithic/references.json",
+     "asset/monolithic/relocations.json",
+     "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json"
     ]
    },
    "exempt": {
@@ -1303,7 +1307,7 @@
     "assets": [
      "inputs/allegro_left"
     ],
-    "expected_s": 170
+    "expected_s": null
    },
    "known_failures": [
     "P9d-SELF-01"

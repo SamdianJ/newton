@@ -1080,6 +1080,7 @@ class TestE4(unittest.TestCase):
         cases = {
             "not the registered command": {"command": [[*TET_E3_COMMAND[0], "--max-steps", "100"]]},
             "used assets []": {"assets": {}},
+            "no assets object": {"assets": None},
             "not used at its asset/monolithic/files.sha256 digest": {"assets": {"inputs/tet": "b" * 64}},
         }
         for message, change in cases.items():
