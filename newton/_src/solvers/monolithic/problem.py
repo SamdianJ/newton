@@ -374,13 +374,16 @@ class _MonolithicProblem:
             for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
         }
         merit = native(np.sqrt(merit_square / native(max(1, criterion.tau.size))))
-        return Assessment(bool(ratios[0] <= 1), merit, caps)
+        feasible = solver._connections.feasibility(solver._accepted) if solver._connections is not None else 0.0
+        return Assessment(bool(ratios[0] <= 1 and feasible <= 1.0), max(merit, feasible), caps)
 
     def merit(self):
         solver, criterion = self.solver, self.solver._criterion
         criterion.assess(solver._complete_r)
         native = solver._numpy_dtype
-        return native(np.sqrt(criterion.square_sum.numpy()[0] / native(max(1, criterion.tau.size))))
+        force_merit = native(np.sqrt(criterion.square_sum.numpy()[0] / native(max(1, criterion.tau.size))))
+        feasible = solver._connections.feasibility(solver._trial) if solver._connections is not None else 0.0
+        return max(force_merit, feasible)
 
     def posterior_norms(self, error):
         return iteration_device.posterior(self.solver, error)
@@ -413,6 +416,8 @@ class _MonolithicProblem:
             solver._cable_target_theta,
         ]
         solver._graphs.run("problem_candidate", (), buffers, execute)
+        if solver._connections is not None:
+            solver._connections.trial(solver._accepted, solver._trial, alpha)
 
     def evaluate_trial(self, dt):
         solver = self.solver
@@ -584,10 +589,15 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
+        if solver._connections is not None:
+            solver._connections.prepare_residual(state)
+
         def summarize():
             solver._complete_a.zero_()
             for producer in self.producers:
                 producer.magnitude(solver, solver._complete_a)
+            if solver._connections is not None:
+                solver._connections.add_residual(solver._complete_r, solver._complete_a)
             if solver._mimic is not None:
                 solver._mimic.reduce(solver._complete_r, solver._complete_a)
             # Refresh packed views only after producers have written this evaluation.
@@ -610,6 +620,8 @@ class _MonolithicProblem:
                 wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
 
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        if solver._connections is not None:
+            result_buffers.append(solver._connections.full_force)
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)

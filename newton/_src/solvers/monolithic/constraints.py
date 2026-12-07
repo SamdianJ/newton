@@ -1,0 +1,537 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hard point connections between rigid endpoints of the coupled step."""
+
+from dataclasses import dataclass, replace
+from typing import Any
+
+import numpy as np
+import warp as wp
+
+from ...sim import JointType
+from ..mujoco.enums import EqType
+from ..mujoco.equality import MjcEqualityTargetKind
+from .actors import _tree_joint_mask, articulation_support
+from .articulation import _packed_column
+from .articulation_state import _initial_joint_rates
+from .linear_types import MonolithicPcgWarmStart
+from .solver_types import _StepFailure
+
+
+@dataclass(frozen=True)
+class Connection:
+    source: str
+    bodies: tuple[int, int]
+    anchors: tuple
+    joint: int = -1
+
+
+def connections(model):
+    """Resolve active MJCF CONNECT rows and native tree-external BALL edges exactly once."""
+    rows = []
+    if not model.joint_count and not getattr(getattr(model, "mujoco", None), "equality_constraint_type", None):
+        return rows
+    outside = ~_tree_joint_mask(model)
+    kinds = model.joint_type.numpy()
+    parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+    enabled = model.joint_enabled.numpy()
+    xp, xc = model.joint_X_p.numpy(), model.joint_X_c.numpy()
+    sources = set()
+    ns = getattr(model, "mujoco", None)
+    raw = getattr(ns, "equality_constraint_type", None)
+    if raw is not None and raw.size:
+        targets = ns.equality_constraint_target.numpy()
+        target_kinds = ns.equality_constraint_target_kind.numpy()
+        active = ns.equality_constraint_enabled.numpy()
+        a, b = ns.equality_constraint_body1.numpy(), ns.equality_constraint_body2.numpy()
+        local = ns.equality_constraint_anchor.numpy()
+        second = getattr(ns, "equality_constraint_has_anchor2", None)
+        have_anchor2 = second.numpy() if second is not None else np.zeros(raw.size, dtype=bool)
+        anchor2 = ns.equality_constraint_anchor2.numpy() if np.any(have_anchor2) else None
+        body_ref = model.body_q.numpy()
+
+        def reference(body):
+            if body == -1:
+                return wp.transformd(wp.vec3d(0.0), wp.quatd(0.0, 0.0, 0.0, 1.0))
+            if not 0 <= body < model.body_count:
+                raise ValueError(f"Invalid CONNECT body {body}")
+            pose = body_ref[body]
+            return wp.transformd(wp.vec3d(pose[:3]), wp.normalize(wp.quatd(pose[3:])))
+
+        for i in np.flatnonzero(raw.numpy() == EqType.CONNECT):
+            ends = int(a[i]), int(b[i])
+            label = f"MJCF CONNECT {ns.equality_constraint_label[i]!r} row {i}, endpoints {ends}"
+            j = int(targets[i])
+            if target_kinds[i] == MjcEqualityTargetKind.JOINT:
+                if j in sources or not 0 <= j < len(kinds) or not outside[j] or kinds[j] != JointType.BALL:
+                    raise ValueError(f"Invalid or repeated loop projection {j} for {label}")
+                if {parents[j], children[j]} != set(ends):
+                    raise ValueError(f"Loop projection endpoints disagree for {label}")
+                sources.add(j)
+            elif target_kinds[i] != MjcEqualityTargetKind.NONE or j != -1:
+                raise ValueError(f"Invalid loop projection for {label}")
+            if active[i]:
+                anchor = wp.vec3d(local[i])
+                other = (
+                    anchor2[i]
+                    if have_anchor2[i]
+                    else wp.transform_point(wp.transform_inverse(reference(ends[1])) * reference(ends[0]), anchor)
+                )
+                rows.append(Connection(label, ends, (local[i].astype(float), np.asarray(other, dtype=float)), j))
+    for j in np.flatnonzero(outside & enabled & (kinds == JointType.BALL)):
+        if j not in sources:
+            ends = int(parents[j]), int(children[j])
+            rows.append(
+                Connection(
+                    f"Newton BALL {model.joint_label[j]!r} index {j}, endpoints {ends}",
+                    ends,
+                    (xp[j, :3], xc[j, :3]),
+                    int(j),
+                )
+            )
+    for row in rows:
+        a, b = row.bodies
+        if min(a, b) < -1 or max(a, b) >= model.body_count:
+            raise ValueError(f"Invalid body index for {row.source}")
+        if min(a, b) >= 0 and model.body_world.numpy()[a] != model.body_world.numpy()[b]:
+            raise ValueError(f"Constraint endpoints belong to different worlds for {row.source}")
+        if a == b or not np.isfinite(row.anchors).all():
+            raise ValueError(f"Invalid endpoints or anchors for {row.source}")
+    return rows
+
+
+@wp.kernel
+def _points(
+    kind: wp.array[int],
+    index: wp.array[int],
+    anchor: wp.array[Any],
+    poses: wp.array[Any],
+    rigid_com: wp.array[Any],
+    rigid_rotation: wp.array[Any],
+    local_com: wp.array[Any],
+    points: wp.array[Any],
+):
+    e = wp.tid()
+    k, b = kind[e], index[e]
+    p = anchor[e]
+    if k == 0:
+        p = wp.transform_point(poses[b], anchor[e])
+    elif k == 1:
+        p = rigid_com[b] + wp.quat_rotate(rigid_rotation[b], anchor[e] - local_com[b])
+    points[e] = p
+
+
+@wp.kernel
+def _columns(
+    ends: wp.array[int],
+    entries: wp.array[int],
+    kind: wp.array[int],
+    index: wp.array[int],
+    points: wp.array[Any],
+    com: wp.array[Any],
+    jt: wp.array2d[Any],
+    jw: wp.array2d[Any],
+    rigid_com: wp.array[Any],
+    columns: wp.array[Any],
+):
+    i = wp.tid()
+    e, col = ends[i], entries[i]
+    b = index[e]
+    v = type(com[0])(0.0)
+    if kind[e] == 0:
+        v = _packed_column(jt, col) + wp.cross(_packed_column(jw, col), points[e] - com[b])
+    else:
+        v[col % 3] = type(v[0])(1.0)
+        if col >= 3:
+            v = wp.cross(v, points[e] - rigid_com[b])
+    columns[i] = v
+
+
+@wp.kernel
+def _add_full_force(load: wp.array[Any], residual: wp.array[Any], magnitude: wp.array[Any]):
+    i = wp.tid()
+    residual[i] += load[i]
+    magnitude[i] += wp.abs(load[i])
+
+
+def _schur_direction(jac, schur, rhs, dtype):
+    # Geometric dependence is determined by J. A heavy and a light endpoint can
+    # have independent unit rows and very different constraint-space compliance.
+    u, singular, _ = np.linalg.svd(jac.astype(float), full_matrices=False)
+    threshold = (singular[0] if singular.size else 0.0) * 32 * np.finfo(dtype).eps
+    basis = u[:, singular > threshold]
+    if not basis.shape[1]:
+        return np.zeros_like(rhs)
+    projected = basis.T @ schur @ basis
+    factor = np.linalg.cholesky(0.5 * (projected + projected.T))
+    return basis @ np.linalg.solve(factor.T, np.linalg.solve(factor, basis.T @ rhs))
+
+
+class PointConnections:
+    """Evaluate endpoint residuals and their sparse signed Jacobian in solver row order."""
+
+    def __init__(self, rows, solver):
+        self.rows, self.model = rows, solver.model
+        k, rigid = solver._kinematics, solver._rigid
+        self.k, self.rigid = k, rigid
+        self.q_rows = np.array(solver._layout.articulation_indices(), dtype=int)
+        self.loop_joints = [r.joint for r in rows if r.joint >= 0]
+        self.loop_data = []
+        self.loop_dofs = np.empty((0, 3), dtype=int)
+        if self.loop_joints:
+            joint = self.loop_joints
+            xp, xc = solver.model.joint_X_p.numpy()[joint], solver.model.joint_X_c.numpy()[joint]
+            ps, cs = solver.model.joint_parent.numpy()[joint], solver.model.joint_child.numpy()[joint]
+            qs, vs = solver.model.joint_q_start.numpy()[joint], solver.model.joint_qd_start.numpy()[joint]
+            self.loop_data = list(zip(ps, cs, xp, xc, qs, vs, strict=True))
+            self.loop_dofs = vs[:, None] + np.arange(3)
+            for field in ("joint_target_ke", "joint_target_kd", "joint_armature", "joint_damping", "joint_friction"):
+                if np.any(getattr(solver.model, field).numpy()[self.loop_dofs]):
+                    raise ValueError(f"Passive BALL loop does not support {field} on {self.loop_joints}")
+        support = articulation_support(self.model, solver._articulation_actors)
+        rigid_map = {body: i for i, body in enumerate(rigid.body_indices)}
+        self.support, self.rigid_map = support, rigid_map
+        master = np.arange(solver._actors.scalar_dof_count)
+        ratio = np.ones(len(master))
+        if solver._mimic is not None:
+            master, ratio = solver._mimic.master.numpy(), solver._mimic.ratio.numpy()
+        kinds, indices, anchors, ends, columns, global_rows, weights = [], [], [], [], [], [], []
+        raw_rows, signs = [], []
+        for row in rows:
+            for side, body in enumerate(row.bodies):
+                e = len(kinds)
+                if body == -1:
+                    kind, local, cols = -1, -1, ()
+                elif body in support:
+                    kind = 0
+                    local, cols = support[body]
+                elif body in rigid_map:
+                    kind, local = 1, rigid_map[body]
+                    cols = zip(rigid.rows_numpy[local], range(6), strict=True)
+                else:
+                    raise ValueError(f"Unowned body {body} in {row.source}")
+                kinds.append(kind)
+                indices.append(local)
+                anchors.append(row.anchors[side])
+                for col, entry in cols:
+                    ends.append(e)
+                    columns.append(entry)
+                    raw_rows.append(col)
+                    signs.append(1 if side == 0 else -1)
+                    global_rows.append(master[col])
+                    weights.append((1 if side == 0 else -1) * ratio[col])
+
+        def arr(data, dtype):
+            return wp.array(data, dtype=dtype, device=k.device)
+
+        self.kinds, self.indices, self.anchors = arr(kinds, int), arr(indices, int), arr(anchors, k.vector)
+        self.ends, self.entries = arr(ends, int), arr(columns, int)
+        self.points = wp.zeros(len(kinds), dtype=k.vector, device=k.device)
+        self.columns = wp.zeros(len(ends), dtype=k.vector, device=k.device)
+        self.indices_host = np.asarray(ends, dtype=int) // 2, np.asarray(global_rows, dtype=int)
+        self.weights = np.asarray(weights, dtype=k.numpy_dtype)
+        self.raw_rows = np.asarray(raw_rows, dtype=int)
+        self.signs = np.asarray(signs, dtype=k.numpy_dtype)
+        # A velocity impulse couples every DoF in either endpoint's mechanical tree.
+        self.actor_blocks = []
+        bodies = {b for row in rows for b in row.bodies}
+        local_start, body_start = 0, 0
+        for actor in solver._articulation_actors:
+            n, nb = actor.dof_count, len(actor.body_indices)
+            block = np.arange(actor.dof_start, actor.dof_start + n)
+            if bodies.intersection(actor.body_indices):
+                masters = np.unique(master[block])
+                transform = (master[block, None] == masters) * ratio[block, None]
+                self.actor_blocks.append((actor, masters, transform, local_start, body_start))
+            local_start += n
+            body_start += nb
+        self.rigid_ids = [i for i, body in enumerate(rigid.body_indices) if body in bodies]
+        self.size = len(master)
+        self.dtype = k.numpy_dtype
+        # Model anchors are authored in FP32, even for a native FP64 step.
+        self.tolerance = 5e-7 if self.dtype == np.float32 else 5e-8
+        self.rhs = wp.zeros(self.size, dtype=k.dtype, device=k.device)
+        self.full_force = wp.zeros_like(self.rhs)
+        self.solution = wp.zeros_like(self.rhs)
+        self.response = wp.zeros_like(self.rhs)
+        self.loads = {}
+        self.geometry = {}
+        self.dlambda = np.zeros(3 * len(rows), dtype=self.dtype)
+
+    def evaluate(self, state):
+        k, r = self.k, self.rigid
+        h = state._monolithic_coupled
+        c, rotation = h.rigid_com, h.rigid_rotation
+        wp.launch(
+            _points,
+            self.points.size,
+            [self.kinds, self.indices, self.anchors, k.poses, c, rotation, r.local_com, self.points],
+            device=k.device,
+        )
+        wp.launch(
+            _columns,
+            self.ends.size,
+            [self.ends, self.entries, self.kinds, self.indices, self.points, k.com, k.jt, k.jw, c, self.columns],
+            device=k.device,
+        )
+        points = self.points.numpy().reshape(-1, 2, 3)
+        jac = np.zeros((len(self.rows), self.size, 3), dtype=self.dtype)
+        np.add.at(jac, self.indices_host, self.weights[:, None] * self.columns.numpy())
+        return points[:, 0] - points[:, 1], jac.transpose(0, 2, 1).reshape(-1, self.size)
+
+    def check_control(self, control):
+        if self.loop_dofs.size and np.any(control.joint_f.numpy()[self.loop_dofs]):
+            raise ValueError(f"Passive BALL loop does not support joint_f on joints {self.loop_joints}")
+
+    def native_velocity(self, state):
+        v = np.zeros(self.size)
+        if self.k.count:
+            v[self.q_rows] = self.k.gather_qd(state).numpy()
+        if self.rigid.count:
+            h = state._monolithic_coupled
+            v[self.rigid.rows_numpy] = np.column_stack((h.rigid_v_com.numpy(), h.rigid_omega.numpy()))
+        return v
+
+    def reset(self, state):
+        self.k.evaluate_state(state)
+        gap, jac = self.evaluate(state)
+        speed = (jac @ self.native_velocity(state)).reshape(-1, 3)
+        for row, g, v in zip(self.rows, gap, speed, strict=True):
+            if np.max(abs(g)) > max(2e-7, self.tolerance) or np.max(abs(v)) > 2e-6:
+                raise ValueError(f"Incompatible initial position or velocity for {row.source}: gap {g}, velocity {v}")
+        self.publish_loop_coordinates(state)
+
+    def publish_loop_coordinates(self, state):
+        if not self.loop_data:
+            return
+        k = self.k
+        h = state._monolithic_coupled
+        poses = k.poses.numpy()
+        jw = k.jw.numpy().reshape(-1, 3)
+        velocity = self.native_velocity(state)
+        rr, rw = h.rigid_rotation.numpy(), h.rigid_omega.numpy()
+
+        def orientation_and_rate(body):
+            if body < 0:
+                return wp.quatd(0.0, 0.0, 0.0, 1.0), np.zeros(3)
+            if body in self.rigid_map:
+                i = self.rigid_map[body]
+                return wp.quatd(rr[i]), rw[i]
+            i, cols = self.support[body]
+            w = sum((jw[col] * velocity[d] for d, col in cols), start=np.zeros(3))
+            return wp.quatd(poses[i, 3:]), w
+
+        q, v = state.joint_q.numpy().copy(), state.joint_qd.numpy().copy()
+        for p, c, xp, xc, qs, vs in self.loop_data:
+            rp, wp_world = orientation_and_rate(p)
+            rc, wc_world = orientation_and_rate(c)
+            ra = wp.normalize(rp * wp.quatd(xp[3:]))
+            rel = np.asarray(wp.normalize(wp.quat_inverse(ra) * rc * wp.quatd(xc[3:])), dtype=float)
+            if rel @ q[qs : qs + 4] < 0:
+                rel = -rel
+            q[qs : qs + 4] = rel
+            v[vs : vs + 3] = np.asarray(wp.quat_rotate_inv(ra, wp.vec3d(wc_world - wp_world)), dtype=float)
+        state.joint_q.assign(q)
+        state.joint_qd.assign(v)
+
+    def begin(self, accepted, trial):
+        self.geometry.clear()
+        self.loads = {id(state): np.zeros_like(self.dlambda) for state in (accepted, trial)}
+        self.dlambda.fill(0)
+
+    def prepare_residual(self, state):
+        c, jac = self.evaluate(state)
+        self.geometry[id(state)] = c.ravel(), jac
+        self.full_force.assign(self.project_load(self.loads[id(state)]))
+
+    def project_load(self, load):
+        multipliers = load.reshape(-1, 3)[self.indices_host[0]]
+        force = np.zeros(self.size, dtype=self.dtype)
+        np.add.at(force, self.raw_rows, self.signs * np.einsum("ij,ij->i", self.columns.numpy(), multipliers))
+        return force
+
+    def add_residual(self, residual, magnitude):
+        wp.launch(_add_full_force, self.size, [self.full_force, residual, magnitude], device=self.k.device)
+
+    def feasibility(self, state):
+        return np.max(np.abs(self.geometry[id(state)][0]), initial=0.0) / self.tolerance
+
+    def trial(self, accepted, trial, alpha):
+        self.loads[id(trial)][:] = self.loads[id(accepted)] + alpha * self.dlambda
+
+    def constrain(self, solver, scale, pcg, residual, limits):
+        """Eliminate the physical direction using the same regularized SPD operator as the free step."""
+        c, jac = self.geometry[id(solver._accepted)]
+        d = solver._delta.numpy().copy()
+        diag = scale.numpy()
+        columns = np.zeros_like(jac.T)
+        relative = min(pcg.linear_tolerance, 2e-6 if self.dtype == np.float32 else 1e-10)
+        for i, row in enumerate(jac):
+            if not np.any(row):
+                continue
+            rhs = diag * row
+            target = float(relative * np.linalg.norm(rhs))
+            cfg = replace(
+                pcg,
+                linear_tolerance=relative,
+                linear_absolute_tolerance=target,
+                group_norm_limits=(target,) * len(solver._problem.blocks),
+            )
+            self.rhs.assign(rhs)
+            result = solver._linear.solve_pcg(
+                self.rhs,
+                self.solution,
+                generation=solver._generation,
+                warm_start=MonolithicPcgWarmStart.ZERO,
+                config=cfg,
+                delta=self.response,
+            )
+            solver._metrics["linear_iterations"] += result.iterations
+            solver._metrics["linear_scheduled_slots"] += result.scheduled_slots
+            if not result.output_valid or result.status.value != 0:
+                return False
+            columns[:, i] = self.response.numpy()
+        # Solve only the range of the constraint matrix. The minimum-norm multiplier
+        # gives zero reaction along unsupported axes of a parallel-slider connection.
+        schur = jac.astype(np.float64) @ columns.astype(np.float64)
+        rhs = c + jac @ d
+        try:
+            multiplier = _schur_direction(jac, schur, rhs, self.dtype)
+        except np.linalg.LinAlgError:
+            return False
+        if np.max(abs(rhs - schur @ multiplier), initial=0.0) > max(
+            self.tolerance, 128 * np.finfo(self.dtype).eps * np.linalg.norm(rhs)
+        ):
+            names = ", ".join(r.source for r in self.rows)
+            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraint rows: {names}")
+        self.dlambda[:] = multiplier
+        solver._delta.assign(d - columns @ multiplier)
+        # Recheck the regularized primal system with the multiplier load included.
+        reaction = jac.T @ self.dlambda
+        self.rhs.assign(residual.numpy() + reaction)
+        error = solver._physical_linear_error(None, solver._delta, self.rhs, scale, device_result=True)
+        norms = solver._problem.posterior_norms(error)
+        return all(
+            row[0] <= max(limits[name], 128 * np.finfo(self.dtype).eps * row[2])
+            for (name, _), row in zip(solver._problem.blocks, norms, strict=True)
+        )
+
+    def velocity_projection(self, solver, state):
+        """Project the endpoint twist in the mechanical mass metric and return the B-end impulse."""
+        k, rigid = solver._kinematics, solver._rigid
+        hist = state._monolithic_coupled
+        _, g = self.geometry[id(state)]
+        v = self.native_velocity(state)
+        local = v[self.q_rows]
+        gap_rate = g @ v
+        impulse = np.zeros(len(g))
+        if np.max(abs(gap_rate), initial=0.0) < (2e-7 if self.dtype == np.float32 else 1e-12):
+            return impulse
+        # Invert one mass block per participating actor. The Schur matrix alone
+        # couples actors. A same-tree affine transmission reduces both M and G.
+        inv_g = np.zeros((self.size, len(g)))
+        jt, jw = k.jt.numpy().reshape(-1, 3), k.jw.numpy().reshape(-1, 3)
+        starts = k.jac_offsets.numpy()
+        rotations, second, masses = k.rotations.numpy(), k.second.numpy(), k.mass.numpy()
+        armature = k.values["joint_armature"]
+        body_jac = []
+        for actor, masters, transform, s, b in self.actor_blocks:
+            n, nb = actor.dof_count, len(actor.body_indices)
+            trans = jt[starts[b] : starts[b + nb]].reshape(nb, n, 3).transpose(0, 2, 1)
+            angular = jw[starts[b] : starts[b + nb]].reshape(nb, n, 3).transpose(0, 2, 1)
+            m = np.diag(armature[s : s + n].astype(float))
+            for j in range(nb):
+                inertia = np.eye(3) * np.trace(second[b + j]) - second[b + j]
+                wr = rotations[b + j].T @ angular[j]
+                m += masses[b + j] * trans[j].T @ trans[j] + wr.T @ inertia @ wr
+            inv_g[masters] = np.linalg.solve(transform.T @ m @ transform, g[:, masters].T)
+            body_jac.append((trans, angular, m))
+        for i in self.rigid_ids:
+            ids = rigid.rows_numpy[i]
+            sec = rigid.second.numpy()[i]
+            rot = np.asarray(wp.quat_to_matrix(wp.quatd(hist.rigid_rotation.numpy()[i])), dtype=float).reshape(3, 3)
+            inertia = rot @ (np.eye(3) * np.trace(sec) - sec) @ rot.T
+            inv_g[ids[:3]] = g[:, ids[:3]].T / rigid.mass.numpy()[i]
+            inv_g[ids[3:]] = np.linalg.solve(inertia, g[:, ids[3:]].T)
+        schur = g @ inv_g
+        impulse = _schur_direction(g, schur, gap_rate, self.dtype)
+        dv = -inv_g @ impulse
+        if np.max(abs(gap_rate + g @ dv), initial=0.0) > (2e-6 if self.dtype == np.float32 else 1e-9):
+            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, "Inconsistent hard constraint endpoint velocities")
+        full_impulse = self.project_load(impulse) if solver._mimic is not None else None
+        local_delta = np.zeros_like(local)
+        link_v, link_w = np.zeros((k.bodies, 3)), np.zeros((k.bodies, 3))
+        for (actor, masters, transform, s, b), (trans, angular, m) in zip(self.actor_blocks, body_jac, strict=True):
+            delta = transform @ dv[masters]
+            n, nb = actor.dof_count, len(actor.body_indices)
+            local_delta[s : s + n] = delta
+            if full_impulse is not None:
+                full_impulse[actor.dof_start : actor.dof_start + n] += m @ delta
+            link_v[b : b + nb], link_w[b : b + nb] = trans @ delta, angular @ delta
+        if full_impulse is not None:
+            solver._mimic.raw.assign(solver._mimic.raw.numpy() + full_impulse / solver._dt)
+        self.apply_impulse(solver, state, local_delta, link_v, link_w, dv)
+        return impulse
+
+    def apply_impulse(self, solver, state, local, link_v, link_w, delta):
+        k, r = solver._kinematics, solver._rigid
+        hist = state._monolithic_coupled
+        dt = solver._dt
+
+        def add_history(prefix, dv, dw):
+            if not len(dv):
+                return
+            va = getattr(hist, prefix + "_v_com" if prefix != "joint" else "joint_v")
+            wa, sa = getattr(hist, prefix + "_omega"), getattr(hist, prefix + "_vsym")
+            va.assign(va.numpy() + dv)
+            omega = wa.numpy() + dw
+            ids = np.flatnonzero(np.any(dw != 0, axis=1))
+            if len(ids):
+                w = omega[ids]
+                ww = np.sum(w * w, axis=1)
+                if np.any(dt * dt * ww >= 1):
+                    raise _StepFailure(
+                        solver.Status.NONLINEAR_STAGNATION, "Constraint impulse left the angular velocity domain"
+                    )
+                sym = (np.eye(3) * ww[:, None, None] - w[:, :, None] * w[:, None, :]) * (
+                    dt / (1 + np.sqrt(1 - dt * dt * ww))
+                )[:, None, None]
+                packed = sa.numpy().copy()
+                packed[ids] = sym[:, (0, 1, 2, 0, 0, 1), (0, 1, 2, 1, 2, 2)]
+                sa.assign(packed)
+            wa.assign(omega)
+
+        add_history("link", link_v, link_w)
+        if r.count:
+            rigid_delta = delta[r.rows_numpy]
+            add_history("rigid", rigid_delta[:, :3], rigid_delta[:, 3:])
+            r.publish(state)
+        if k.count:
+            jd, jw = wp.zeros_like(hist.joint_v), wp.zeros_like(hist.joint_omega)
+            wp.launch(
+                _initial_joint_rates,
+                k.joints,
+                [
+                    k.types,
+                    k.starts,
+                    k.angular_start,
+                    k.axes,
+                    k.gather_q(state),
+                    wp.array(local, dtype=k.dtype, device=k.device),
+                    jd,
+                    jw,
+                ],
+                device=k.device,
+            )
+            add_history("joint", jd.numpy(), jw.numpy())
+            public = state.joint_qd.numpy().copy()
+            public[k.dof_map.numpy()] += local
+            state.joint_qd.assign(public)
+            solver._floating.publish(state)
+            k.evaluate_state(state, publish=True)
+
+    def publish(self, solver, state):
+        impulse = self.velocity_projection(solver, state)
+        self.publish_loop_coordinates(state)
+        state._monolithic_coupled.connection_force.assign((self.loads[id(state)] + impulse / solver._dt).reshape(-1, 3))

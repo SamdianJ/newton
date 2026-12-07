@@ -16,7 +16,7 @@ import warp as wp
 
 from ...sim import Model
 from ..solver import SolverBase
-from . import convergence, iteration_device, state_checks
+from . import constraints, convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
 from .actors import ActorTable, articulation_view, tet_view
 from .articulation import ArticulationObjective, _TreeKinematics
@@ -311,6 +311,7 @@ class SolverMonolithic(SolverBase):
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
         cloth_inputs, cable_inputs = tuple(cloth_inputs), tuple(cable_inputs)
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
+        point_rows = constraints.connections(model)
         relations = scalar_relations(model)
         self._actors = ActorTable.from_model(model, materials=self._materials)
         layout = MonolithicLinearLayout.from_actors(self._actors)
@@ -582,6 +583,10 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["self_collision"] = self._self_collision.identity
         if self._mimic is not None:
             self._coupled_config["mimic"] = self._mimic.identity
+        if point_rows:
+            self._coupled_config["connections"] = np.array(
+                [(*r.bodies, r.joint, *r.anchors[0], *r.anchors[1]) for r in point_rows]
+            )
         self._kinematics = self._make_kinematics(
             model,
             extra_config={
@@ -592,6 +597,7 @@ class SolverMonolithic(SolverBase):
             },
         )
         SolverBase.__init__(self, model)
+        self._connections = constraints.PointConnections(point_rows, self) if point_rows else None
         self._floating = FloatingRoots(self._kinematics, model, implicit_pd=self._joint_terms.implicit_pd)
         self._self_collision.bind(self._articulation_actors, mimic=self._mimic)
         self._self_collision.check()
@@ -833,6 +839,7 @@ class SolverMonolithic(SolverBase):
             tet_contact=self._tet_contact is not None,
             floating=self._floating,
             mimic=self._mimic,
+            connections=self._connections,
         )
 
     def get_cloth_contact_diagnostics(self, state):
@@ -974,6 +981,18 @@ class SolverMonolithic(SolverBase):
             state.assign(backup)
             raise
 
+    def get_constraint_forces(self, state):
+        """Return the accepted world forces acting on the second endpoint of each point connection [N]."""
+        history = self._states.validate(state)
+        return {
+            "sources": () if self._connections is None else tuple(c.source for c in self._connections.rows),
+            "force": np.empty((0, 3), dtype=self._numpy_dtype)
+            if self._connections is None
+            else _diagnostic_snapshot(history.connection_force),
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
+
     def get_mimic_forces(self, state):
         """Return the published generalized reaction on each active follower [N or N·m].
 
@@ -1101,6 +1120,8 @@ class SolverMonolithic(SolverBase):
                 [k.internal_free, k.starts, k.children, obj.joint_force, obj.force, obj.torque, self._input_status],
                 device=k.device,
             )
+        if self._connections is not None:
+            self._connections.check_control(control)
         input_status = self._input_status.numpy()
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
             if input_status[index]:
@@ -1127,6 +1148,8 @@ class SolverMonolithic(SolverBase):
             self._steps[id(state)][4].fill_(wp.quat_identity(self._dtype))
             self._steps[id(state)][6].fill_(wp.quat_identity(self._dtype))
         self._prepare_step(state_in, state_out, dt)
+        if self._connections is not None:
+            self._connections.begin(self._accepted, self._trial)
         self._step_generation += 1
         self._metrics = {
             "matrix_assembly_count": 0,
@@ -1589,6 +1612,10 @@ class SolverMonolithic(SolverBase):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
         if not self._domain(self._accepted):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
+        if self._connections is not None and self._connections.feasibility(self._accepted) > 1:
+            raise _StepFailure(
+                self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed hard constraint geometry"
+            )
         if not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
             raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
 
@@ -1600,10 +1627,13 @@ class SolverMonolithic(SolverBase):
             arrays.append(torque)
         for array in arrays:
             array.zero_()
+        self._problem.publish(state)
+        if self._connections is not None:
+            self._connections.publish(self, state)
+            arrays.append(history.connection_force)
         if self._mimic is not None:
             self._mimic.publish(history.mimic_force)
             arrays.append(history.mimic_force)
-        self._problem.publish(state)
         if self._cloths or self._cables:
             self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)

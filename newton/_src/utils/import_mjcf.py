@@ -2430,6 +2430,7 @@ def parse_mjcf(
             torquescale: float,
             common: dict[str, Any],
             custom_attrs: dict[str, Any],
+            anchor2: wp.vec3 | None = None,
         ) -> None:
             try:
                 mjc_add_equality_loop_joint(
@@ -2443,6 +2444,7 @@ def parse_mjcf(
                     equality_label(common),
                     common["active"],
                     custom_attrs,
+                    anchor2=anchor2,
                 )
             except ValueError:
                 if verbose:
@@ -2500,7 +2502,7 @@ def parse_mjcf(
                             print(f"Warning: Connect constraint '{common['name']}' failed.")
                         continue
                     body1_idx, anchor_vec = site1_info
-                    body2_idx, _ = site2_info
+                    body2_idx, anchor2 = site2_info
                     if verbose:
                         print(
                             f"Connect constraint (site-based): site '{site1}' on body {body1_idx} to body {body2_idx}"
@@ -2515,6 +2517,7 @@ def parse_mjcf(
                             0.0,
                             common,
                             custom_attrs,
+                            anchor2=anchor2,
                         )
                     else:
                         _add_equality_constraint(
@@ -2523,6 +2526,7 @@ def parse_mjcf(
                             body1=body1_idx,
                             body2=body2_idx,
                             anchor=anchor_vec,
+                            anchor2=anchor2,
                             label=equality_label(common),
                             enabled=common["active"],
                             custom_attributes=custom_attrs,
