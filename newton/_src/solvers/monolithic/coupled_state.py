@@ -78,6 +78,8 @@ class CoupledState(ArticulationState):
             self.schema["connection_force"] = ((len(connections.rows),), self.vector)
             if connections.scalar is not None:
                 self.schema["scalar_force"] = ((len(connections.scalar.rows),), self.dtype)
+            if connections.distance is not None:
+                self.schema["distance_normal"] = ((len(connections.distance.rows),), self.vector)
             if connections.has_weld:
                 self.schema["connection_torque"] = ((len(connections.rows),), self.vector)
         if mimic is not None:
@@ -358,6 +360,8 @@ class CoupledState(ArticulationState):
             getattr(state, self.namespace).connection_force.zero_()
             if self.connections.scalar is not None:
                 getattr(state, self.namespace).scalar_force.zero_()
+            if self.connections.distance is not None:
+                getattr(state, self.namespace).distance_normal.zero_()
             if self.connections.has_weld:
                 getattr(state, self.namespace).connection_torque.zero_()
         if self.mimic is not None:

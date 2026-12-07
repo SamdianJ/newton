@@ -423,6 +423,28 @@ Only locked directions generate force or torque. A fully free six-axis loop
 publishes coordinates and zero reaction. Rank-deficient axes and singular
 rotational readback fail with the joint identity.
 
+A native tree-external DISTANCE joint measures the distance between the two
+authored anchors. A negative minimum or maximum disables that side. Equal
+positive limits fix the separation, and a zero maximum joins the points.
+Within an interval, the radial force is zero. At the upper limit it pulls the
+endpoints together, and at the lower limit it pushes them apart. A step that
+reaches a bound also projects the approaching radial velocity in the mass
+metric. A positive minimum with coincident anchors requires a previously
+defined normal. Each accepted state carries this direction through checkpoint
+and restart. The public seven coordinates hold the relative anchor pose.
+The six velocities give the relative child COM twist in the parent anchor frame.
+
+When a fast step crosses the lower sphere and passes the closest point of its
+relative anchor chord, the first intersection supplies a supporting plane for
+that step. An exactly tangent chord passes freely. The reported force includes
+the impact impulse divided by the step duration, even if the anchors finish
+separating beyond the bound.
+
+``get_distance_limits(state)`` reports both authored bounds, length in metres,
+separation rate in m/s and signed tension in N. Positive tension pulls B toward
+A along the world normal. A zero-length pin can also carry a tangential force,
+which is available as the full vector from ``get_constraint_forces(state)``.
+
 The solver reuses the current positive-definite mechanical operator for the
 constraint directions and solves a small dense Schur system. Dependent rows
 share the minimum-norm reaction. Each step also projects the endpoint velocities
@@ -586,7 +608,7 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 ``step`` raises), and ``joint_target_qd`` the target COM linear and angular
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
-heuristic. Kinematic floating roots and DISTANCE joints raise a construction error. Root armature, damping,
+heuristic. Kinematic floating roots and tree-owned DISTANCE joints raise a construction error. Root armature, damping,
 friction and limits must be zero and fail construction otherwise. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.

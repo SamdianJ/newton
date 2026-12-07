@@ -246,7 +246,17 @@ def _joint_layout(model):
     active_extra = np.flatnonzero(
         ~owned
         & model.joint_enabled.numpy()
-        & ~np.isin(types, [JointType.BALL, JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.D6])
+        & ~np.isin(
+            types,
+            [
+                JointType.BALL,
+                JointType.FIXED,
+                JointType.REVOLUTE,
+                JointType.PRISMATIC,
+                JointType.D6,
+                JointType.DISTANCE,
+            ],
+        )
     )
     if active_extra.size:
         j = active_extra[0]
