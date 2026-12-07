@@ -205,7 +205,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": null,
+    "expected_s": 40,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ]
@@ -407,7 +407,7 @@
     "assets": [
      "external/graspit_human_hand"
     ],
-    "expected_s": null,
+    "expected_s": 25,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ]
@@ -673,7 +673,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 60,
      "role": "gate"
     },
     {
@@ -711,7 +711,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 65,
      "role": "gate"
     },
     {
@@ -785,7 +785,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 25,
      "role": "gate"
     }
    ]
@@ -1106,7 +1106,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 355,
      "role": "gate"
     },
     {
@@ -1149,7 +1149,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 360,
      "role": "gate"
     }
    ]
@@ -1453,7 +1453,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 90,
      "role": "gate",
      "open_items": [
       "P9d-BOX-01"
@@ -1670,7 +1670,7 @@
     "assets": [
      "inputs/allegro_left"
     ],
-    "expected_s": null
+    "expected_s": 440
    },
    "known_failures": [
     "P9d-SELF-01"
@@ -2039,7 +2039,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 200,
      "role": "gate",
      "open_items": [
       "P9e-STACK-01"
@@ -2085,7 +2085,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 105,
      "role": "diagnostic",
      "open_items": [
       "P9e-E2-01"

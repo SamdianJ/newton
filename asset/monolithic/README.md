@@ -7,7 +7,7 @@
 - `data/external/graspit_human_hand/`：GraspIt 人手（导纳 R4、R5 的外部资产，连同 `GRASPIT-LICENSE.txt` 与上游 `LICENSE`，不含上游 `.git`），从 workspace `assets/graspit_human_hand` 加入清单，供 CI 资产发布（stage TT，TT-5，用户 D3）。加入它的工作树的 `data/` 是自己的目录（主干 `data/` 的硬链接副本加此资产），不是指向主干的链接。
 - `trajectories/`：两份独立的早期 Sharpa 控制输入，保留为研究来源，不参与默认十条回归。根目录的 10 mm 副本已与正式 `data/inputs/sharpa/recorded-control.json` 核对哈希并去重，三个旧路径均已加入迁移表。
 - [references.json](references.json)：每条轨迹的来源、原回执身份、物理 digest、当前相对位置及录制格式。
-- [files.sha256](files.sha256)：1088个保留文件的SHA-256，可从本目录用 `sha256sum -c files.sha256` 核对。
+- [files.sha256](files.sha256)：保留文件与外部资产的 SHA-256（1194 行），可从本目录用 `sha256sum -c files.sha256` 核对。
 - [relocations.json](relocations.json)：旧位置到本目录的迁移表。原路径保留相对符号链接；文件搬迁没有重算物理身份或改写历史清单。
 
 Franka 保持原 P3 recording 格式，回放入口使用各 case 的 `recording/` 目录。Sharpa 保持原 P5 native state chunks 格式；没有假装转换成 P3 回放格式。状态块、初末状态、模型及原始回执未修改。每个 `steps.jsonl.gz` 仅保留原有标量统计，去掉嵌套迭代细节；相邻 `log-compaction.json` 记录原/新哈希。这些精简日志不能代替原始独立数值审计数据。

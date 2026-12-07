@@ -9,7 +9,8 @@ The last step of each job command in ``fixtures/feature_guards.json``. The runne
 formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
 CI daily and weekly jobs read, so a newly registered E2E needs no CI change:
 
-    {"schema": "feature-verdict/1", "family": ..., "result": {"path", "sha256"} | null,
+    {"schema": "feature-verdict/1", "family": ..., "evaluator": {"path", "sha256"},
+     "result": {"path", "sha256"} | null, "run": {source_sha, precision, device, run_status when recorded},
      "status": "PASS" | "FAIL" | "ERROR", "reason": "..." | null,
      "gates": {name: {"passed": true | false | null, "value": ..., "limit": ...}}}
 
@@ -19,10 +20,11 @@ configuration verdict such as a dirty source, draft gates or a non-acceptance ru
 feature. A gate the result could not evaluate has ``passed: null``. Families:
 
 - ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
-  (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; tet ``missing_gates`` as unevaluated gates);
+  (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; ``complete`` from ``run_status``; tet ``missing_gates``
+  fail, as the judge counts them);
 - ``floating-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` (``verdict``; ``checks``);
-- ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``;
-  ``physical_status: NOT_RUN`` on an identity error);
+- ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
+  identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
   on completing with no hard failure (user D2, 2026-12-07).
 
@@ -37,6 +39,8 @@ import sys
 from pathlib import Path
 
 SCHEMA = "feature-verdict/1"
+EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied from the result when it records them
 
 
 def _number(value):
@@ -51,9 +55,11 @@ def _gate(passed, value=None, limit=None):
 
 
 def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
-    """Tet and cable criteria: their ``verdict`` and ``gates``; PARTIAL (an incomplete run) fails ``complete``."""
+    """Tet and cable criteria: their ``verdict`` and ``gates``. ``complete`` is the judged run's status (a hard failure
+    is a FAIL verdict but not a complete run); a gate the record cannot support (tet ``missing_gates``) fails, as the
+    judge counts it."""
     verdict = data.get("verdict")
-    gates = {"complete": _gate(verdict != "PARTIAL")}
+    gates = {"complete": _gate(data.get("run_status") == "COMPLETE", data.get("run_status"), "COMPLETE")}
     for name, gate in (data.get("gates") or {}).items():
         if isinstance(gate, dict) and gate.get("status") == "NOT_APPLICABLE":
             continue  # a gate the scene does not have
@@ -62,7 +68,7 @@ def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
         else:
             gates[name] = _gate(None)
     for name in data.get("missing_gates") or {}:
-        gates[name] = _gate(None)
+        gates[name] = _gate(False, "NOT_AVAILABLE")
     if verdict in accepted:
         return "PASS", None, gates
     if verdict in failed:
@@ -89,6 +95,13 @@ def _admittance(data):
     gates = {name: _gate(passed) for name, passed in (data.get("gates") or {}).items()}
     if data.get("physical_status") == "NOT_RUN":
         return "ERROR", f"identity check failed: {data.get('failure') or data.get('error')}", gates
+    changed = [k for k in ("source_unchanged", "identity_unchanged") if data.get(k) is False]
+    if changed or data.get("identity_error"):
+        return (
+            "ERROR",
+            f"source or asset identity changed during the run: {changed or data.get('identity_error')}",
+            gates,
+        )
     if not gates:
         return "ERROR", "the summary lists no gate", gates
     if data.get("passed") is True and all(g["passed"] for g in gates.values()):
@@ -121,7 +134,16 @@ FAMILIES = {
 
 def verdict(family, result):
     """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``."""
-    record = {"schema": SCHEMA, "family": family, "result": None, "status": "ERROR", "reason": None, "gates": {}}
+    record = {
+        "schema": SCHEMA,
+        "family": family,
+        "evaluator": {"path": "scripts/monolithic_reference/feature_verdict.py", "sha256": EVALUATOR_SHA256},
+        "result": None,
+        "run": {},
+        "status": "ERROR",
+        "reason": None,
+        "gates": {},
+    }
     path = Path(result)
     try:
         raw = path.read_bytes()
@@ -133,6 +155,7 @@ def verdict(family, result):
     if not isinstance(data, dict):
         record["reason"] = f"result {path} is not a JSON object"
         return record
+    record["run"] = {key: data[key] for key in RUN_KEYS if key in data}
     status, reason, gates = FAMILIES[family](data)
     if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
         status, reason = "FAIL", "a gate failed or was not evaluated"

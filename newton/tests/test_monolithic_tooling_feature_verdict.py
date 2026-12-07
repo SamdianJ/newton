@@ -34,28 +34,38 @@ class TestFeatureVerdict(unittest.TestCase):
         }
         for family in ("tet-criteria", "cable-criteria"):
             with self.subTest(family):
-                record = self.read(family, {"verdict": "PASS", "gates": gates})
+                record = self.read(family, {"verdict": "PASS", "run_status": "COMPLETE", "gates": gates})
                 self.assertVerdict(record, "PASS", {"complete": True, "hard_failures": True, "min_det_f": True})
                 self.assertEqual(record["gates"]["min_det_f"], {"passed": True, "value": 0.2, "limit": 0.1})
                 failed = {**gates, "min_det_f": {"value": 0.05, "limit": 0.1, "pass": False}}
-                record = self.read(family, {"verdict": "FAIL", "gates": failed})
+                record = self.read(family, {"verdict": "FAIL", "run_status": "COMPLETE", "gates": failed})
                 self.assertVerdict(record, "FAIL", {"complete": True, "hard_failures": True, "min_det_f": False})
-                record = self.read(family, {"verdict": "PARTIAL", "gates": gates})
+                record = self.read(family, {"verdict": "PARTIAL", "run_status": "PARTIAL", "gates": gates})
                 self.assertVerdict(record, "FAIL", {"complete": False, "hard_failures": True, "min_det_f": True})
+                # A hard failure is a FAIL verdict, not a complete run (P9e E1 publishes 530 of 2000 steps).
+                record = self.read(family, {"verdict": "FAIL", "run_status": "HARD_FAILURE", "gates": failed})
+                self.assertVerdict(record, "FAIL", {"complete": False, "hard_failures": True, "min_det_f": False})
+                self.assertEqual(record["gates"]["complete"]["value"], "HARD_FAILURE")
+                passing = {"verdict": "PASS", "gates": gates}  # no run status: not shown complete
+                self.assertEqual(self.read(family, passing)["status"], "FAIL")
                 for other in ("DIRTY_SOURCE", "PASS_ON_DRAFT_GATES", "NOT_FROZEN_RECIPE", "BROKEN_RECORD", None):
-                    self.assertEqual(self.read(family, {"verdict": other, "gates": gates})["status"], "ERROR")
+                    data = {"verdict": other, "run_status": "COMPLETE", "gates": gates}
+                    self.assertEqual(self.read(family, data)["status"], "ERROR")
 
     def test_tet_missing_and_not_applicable_gates(self):
-        """A gate the record cannot support is unevaluated (the runner fails it); a gate the scene does not have is
-        left out, so it does not fail a PASS."""
+        """A gate the record cannot support fails, as the tet judge counts it (the accepted P9e E1 record lists
+        force_balance and energy_nonincrease there); a gate the scene does not have is left out of a PASS."""
         data = {
             "verdict": "FAIL",
-            "gates": {"hard_failures": {"value": 0, "limit": 0, "pass": True}},
-            "missing_gates": {"energy_nonincrease": "law not bound"},
+            "run_status": "HARD_FAILURE",
+            "gates": {"hard_failures": {"value": 1, "limit": 0, "pass": False}},
+            "missing_gates": {"force_balance": "after the hard failure", "energy_nonincrease": "law not bound"},
         }
         record = self.read("tet-criteria", data)
-        self.assertVerdict(record, "FAIL", {"complete": True, "hard_failures": True, "energy_nonincrease": None})
-        data = {"verdict": "PASS", "gates": {"force_balance": {"status": "NOT_APPLICABLE"}}}
+        expected = {"complete": False, "hard_failures": False, "force_balance": False, "energy_nonincrease": False}
+        self.assertVerdict(record, "FAIL", expected)
+        self.assertEqual(record["gates"]["force_balance"]["value"], "NOT_AVAILABLE")
+        data = {"verdict": "PASS", "run_status": "COMPLETE", "gates": {"force_balance": {"status": "NOT_APPLICABLE"}}}
         self.assertVerdict(self.read("tet-criteria", data), "PASS", {"complete": True})
 
     def test_floating_checks(self):
@@ -84,6 +94,11 @@ class TestFeatureVerdict(unittest.TestCase):
         identity = {"passed": False, "physical_status": "NOT_RUN", "gates": {}, "failure": "dirty tree"}
         self.assertEqual(self.read("admittance-summary", identity)["status"], "ERROR")
         self.assertEqual(self.read("admittance-summary", {"passed": True, "gates": {}})["status"], "ERROR")
+        # A source or asset change during the run is not a physical result, even with every gate passed.
+        for change in ({"source_unchanged": False}, {"identity_unchanged": False}, {"identity_error": "hash differs"}):
+            with self.subTest(change):
+                record = self.read("admittance-summary", {"passed": False, "gates": gates, **change})
+                self.assertEqual(record["status"], "ERROR")
 
     def test_cloth_observation_gates_completion_and_hard_failures(self):
         """User D2: the observation-only cloth E2E passes on completing with no hard failure; STOPPED does not fail."""
@@ -105,13 +120,16 @@ class TestFeatureVerdict(unittest.TestCase):
 
     def test_command_line_writes_the_record_and_exits_zero(self):
         result = Path(self.folder.name) / "criteria.json"
-        result.write_text(json.dumps({"verdict": "FAIL", "gates": {"x": {"value": float("nan"), "pass": False}}}))
+        data = {"verdict": "FAIL", "run_status": "COMPLETE", "source_sha": "a" * 40, "precision": "fp32"}
+        result.write_text(json.dumps({**data, "gates": {"x": {"value": float("nan"), "pass": False}}}))
         output = Path(self.folder.name) / "out" / "verdict.json"
         self.assertEqual(fv.main(["cable-criteria", str(result), "--output", str(output)]), 0)
         record = json.loads(output.read_text())
         self.assertEqual(record["status"], "FAIL")
+        self.assertEqual(record["evaluator"]["sha256"], fv.EVALUATOR_SHA256)
         self.assertEqual(record["gates"]["x"]["value"], "nan")
         self.assertEqual(len(record["result"]["sha256"]), 64)
+        self.assertEqual(record["run"], {"source_sha": "a" * 40, "precision": "fp32", "run_status": "COMPLETE"})
 
 
 if __name__ == "__main__":
