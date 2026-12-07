@@ -315,7 +315,8 @@
     "control": "off"
    },
    "inputs": {
-    "scripts/monolithic_reference/run_admittance_gripper.py": "6f29bbee71506bda81825deb4b62f48417caa1e40e3f322acd705359b128c75f"
+    "scripts/monolithic_reference/run_admittance_gripper.py": "7c778dabb7988963da39e6bd078464d7cf18d7cffbd4644878a184115a021a1e",
+    "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json": "af65b9cf49444e6ff62610425235c0ce57d586df688bf5e214ea034594cf85d8"
    },
    "gates": {
     "hard_failures": {
