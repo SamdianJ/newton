@@ -359,7 +359,7 @@ def test_articulated_endpoint(test, device):
             inertia = model.body_inertia.numpy()[body].astype(float)
             wrench = np.zeros((model.body_count, 6))
             wrench[body] = np.r_[force, torque]
-            for n in range(20):
+            for _ in range(20):
                 previous = state.body_qd.numpy()[body].astype(float).copy()
                 state.body_f.assign(wrench)
                 solver.step(state, state, control, dt=h)
@@ -388,15 +388,18 @@ def test_articulated_endpoint(test, device):
                 np.testing.assert_allclose(
                     mass * (twists[body, :3] - previous[:3]) / h, force + weld_force, atol=balance_tol, rtol=balance_tol
                 )
-                if n == 0:
-                    rotation = rotation_matrix(poses[body, 3:])
-                    world_inertia = rotation @ inertia @ rotation.T
-                    arm = rotation @ (np.asarray(on_body.p) - local_com)
-                    np.testing.assert_allclose(
-                        world_inertia @ (twists[body, 3:] - previous[3:]) / h,
-                        torque + np.cross(arm, weld_force) + weld_couple,
-                        atol=20 * balance_tol,
-                    )
+                # Angular balance about B's COM, every step. Measured residual <= 7.8e-6 N m in both precisions
+                # over 20 steps (gyroscopic and inertia-rotation terms), against moments of about 0.022 N m; a
+                # wrong sign or frame of the weld couple or anchor moment changes it by order 0.02 N m.
+                rotation = rotation_matrix(poses[body, 3:])
+                world_inertia = rotation @ inertia @ rotation.T
+                arm = rotation @ (np.asarray(on_body.p) - local_com)
+                np.testing.assert_allclose(
+                    world_inertia @ (twists[body, 3:] - previous[3:]) / h,
+                    torque + np.cross(arm, weld_force) + weld_couple,
+                    rtol=0,
+                    atol=3e-5,
+                )
             test.assertGreater(float(np.linalg.norm(twists[link, 3:])), 1e-2)
 
 

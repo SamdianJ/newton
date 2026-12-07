@@ -344,10 +344,12 @@ def test_four_bar(test, device):
     c, d = FOUR_BAR["c"], FOUR_BAR["d"]
     mass = FOUR_BAR["masses"][2]
     pivot_inertia = mass * c * c / 12 + mass * (c / 2) ** 2
-    # I_D (w_new - w_old) / h matches the moment of the published load to about 0.065 * w * h relative: the
-    # integrator's first-order discretization of the pivot balance (measured at h = 2e-3 and 1e-3, both
-    # precisions; P11 PR-03). Here w * h <= 1e-3, so 2e-4 (FP64) and 3e-4 (FP32) leave a factor of three.
-    # The absolute part is twice Newton's row tolerance, rtol (1e-6, 1e-4) times the 5 N m drive.
+    # I_D (w_new - w_old) / h differs from the moment of the published load by a first-order-in-h term of the
+    # step's inertial prediction in maximal coordinates (the velocity projection's impulse is published exactly).
+    # Over this 80-step window the largest relative gap was 1.1e-4, 5.9e-5 and 3.0e-5 at h = 2e-3, 1e-3 and 5e-4
+    # (FP64) and 8.0e-5 at h = 1e-3 (FP32); it grows roughly as w^3, so the bounds below hold for this drive and
+    # window only (P11 PR-03, measured). The absolute part is twice Newton's row tolerance, rtol (1e-6,
+    # 1e-4) times the 5 N m drive.
     drive = 5.0
     h = 1e-3
     for precision, angle_tol, rtol, atol in (
