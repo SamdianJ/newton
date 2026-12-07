@@ -40,7 +40,7 @@ from pathlib import Path
 
 SCHEMA = "feature-verdict/1"
 EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied from the result when it records them
+RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied when the run records them (_run_identity)
 
 
 def _number(value):
@@ -123,6 +123,29 @@ def _cloth(data):
     return "FAIL", data.get("error") or f"run status {data.get('status')}", gates
 
 
+def _run_identity(data, path):
+    """The run's source sha, precision, device and status as the result records them: top-level keys (tet, cable,
+    admittance), the nested ``run`` of a floating-hand verdict, or the ``manifest.json`` beside a cloth summary."""
+    found = {key: data[key] for key in RUN_KEYS if key in data}
+    nested = data.get("run") if isinstance(data.get("run"), dict) else {}
+    found.update({key: nested[key] for key in RUN_KEYS if key in nested and key not in found})
+    manifest_path = Path(path).with_name("manifest.json")
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except ValueError:
+            manifest = {}
+        arguments = manifest.get("arguments") if isinstance(manifest.get("arguments"), dict) else {}
+        for key, value in (
+            ("source_sha", manifest.get("source_sha")),
+            ("precision", arguments.get("precision")),
+            ("device", manifest.get("device")),
+        ):
+            if value is not None and key not in found:
+                found[key] = value
+    return found
+
+
 FAMILIES = {
     "tet-criteria": _criteria,
     "cable-criteria": _criteria,
@@ -155,7 +178,7 @@ def verdict(family, result):
     if not isinstance(data, dict):
         record["reason"] = f"result {path} is not a JSON object"
         return record
-    record["run"] = {key: data[key] for key in RUN_KEYS if key in data}
+    record["run"] = _run_identity(data, path)
     status, reason, gates = FAMILIES[family](data)
     if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
         status, reason = "FAIL", "a gate failed or was not evaluated"

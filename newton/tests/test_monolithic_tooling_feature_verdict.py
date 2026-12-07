@@ -112,6 +112,30 @@ class TestFeatureVerdict(unittest.TestCase):
         self.assertVerdict(self.read("cloth-observation", partial), "FAIL", {"complete": False, "hard_failures": True})
         self.assertEqual(self.read("cloth-observation", dict(complete, status="RUNNING"))["status"], "ERROR")
 
+    def test_run_identity_from_each_family_layout(self):
+        """The run identity comes from top-level keys, a floating verdict's nested run, or a cloth manifest."""
+        floating = {
+            "verdict": "PASS",
+            "checks": [],
+            "run": {"source_sha": "f" * 40, "precision": "fp32", "device": "cuda:0"},
+        }
+        self.assertEqual(
+            self.read("floating-verdict", floating)["run"],
+            {"source_sha": "f" * 40, "precision": "fp32", "device": "cuda:0"},
+        )
+        manifest = {"source_sha": "c" * 40, "device": "cuda:0", "arguments": {"precision": "fp32"}}
+        Path(self.folder.name, "manifest.json").write_text(json.dumps(manifest))
+        cloth = {
+            "status": "COMPLETE",
+            "published_steps": 1,
+            "planned_steps": 1,
+            "publication_counts": {"HARD_FAILURE": 0},
+        }
+        self.assertEqual(
+            self.read("cloth-observation", cloth)["run"],
+            {"source_sha": "c" * 40, "precision": "fp32", "device": "cuda:0"},
+        )
+
     def test_missing_or_unreadable_result_is_an_error(self):
         record = fv.verdict("tet-criteria", Path(self.folder.name) / "absent.json")
         self.assertEqual((record["status"], record["result"]), ("ERROR", None))
