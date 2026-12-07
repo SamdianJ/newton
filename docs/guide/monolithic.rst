@@ -406,6 +406,13 @@ with the reported reaction couple, give zero work for allowed sliding and
 transport with the rotating parent. The public scalar coordinate and speed are
 reconstructed from both endpoints. Hinge angles follow their continuous branch.
 
+A tree-external D6 joint uses its declared linear axes in the parent frame
+and the same ordered intrinsic rotations as the tree joint. Linear velocity
+is measured at the child anchor, including transport by the rotating parent.
+Only locked directions generate force or torque. A fully free six-axis loop
+publishes coordinates and zero reaction. Rank-deficient axes and singular
+rotational readback fail with the joint identity.
+
 The solver reuses the current positive-definite mechanical operator for the
 constraint directions and solves a small dense Schur system. Dependent rows
 share the minimum-norm reaction. Each step also projects the endpoint velocities
