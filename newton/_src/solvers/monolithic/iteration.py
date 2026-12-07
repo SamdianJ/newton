@@ -126,8 +126,12 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
         attempt["failure_reason"] = "nonfinite_posterior"
         return False
     if all(row["residual"] <= row["limit"] for row in postchecks.values()):
-        if getattr(self, "_connections", None) is not None:
-            return self._connections.constrain(self, scale, pcg, residual, limits)
+        connections = getattr(self, "_connections", None)
+        if connections is not None:
+            if connections.constrain(self, scale, pcg, residual, limits):
+                return True
+            attempt["failure_reason"] = connections.failure
+            return False
         return True
     # A direction whose true residual misses a limit is a linear failure; the
     # caller retries with the next regularization rather than correcting it.
@@ -291,7 +295,13 @@ def iterate(solver, dt):
             if accepted:
                 break
         if not accepted:
-            raise _StepFailure(
-                self.Status.REGULARIZATION_EXHAUSTED, "No direction/trial passed unchanged physical gates"
-            )
+            message = "No direction/trial passed unchanged physical gates"
+            reasons = [
+                a["failure_reason"]
+                for a in self._variational.get("linear_direction_attempts", [])
+                if a["iteration"] == iteration and str(a["failure_reason"]).startswith("constraint_")
+            ]
+            if reasons:
+                message += f"; last hard-constraint direction failure: {reasons[-1]}"
+            raise _StepFailure(self.Status.REGULARIZATION_EXHAUSTED, message)
     raise AssertionError("Unreachable")

@@ -4,11 +4,13 @@
 """Five locked directions and the signed free coordinate of native scalar loop joints."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import constraints
 from newton.tests.test_monolithic_joint_ball import left_rotate
 from newton.tests.test_monolithic_joint_connect import endpoint_kinematics
 from newton.tests.test_monolithic_joint_floating_base import make_solver, rotation_matrix
@@ -205,9 +207,64 @@ def test_reversed_hinge_assembly(test, device):
         make_solver(b.finalize(device=device)).create_state(dt=0.001)
 
 
+def test_reversed_hinge_trial_is_rejected(test, device):
+    """A line-search trial on the reversed-axis singularity of a hinge loop is rejected, not raised."""
+    model, _, _, _ = pair_model(device, newton.JointType.REVOLUTE)
+    solver = make_solver(model)
+    state = solver.create_state(dt=1e-3)
+    state.body_f.assign([[0.0, 0.0, 0.0, 0.3, -0.2, 0.1], [0.0, 0.0, 0.0, -0.1, 0.2, 0.25]])
+    evaluate = constraints.PointConnections.evaluate
+    hits = []
+
+    def singular_first_trial(self, state_):
+        if state_ is solver._trial and not hits:
+            hits.append(True)
+            raise getattr(constraints, "_ReversedHingeAxes", ValueError)(
+                f"Reversed hinge axes for {self.rows[0].source}"
+            )
+        return evaluate(self, state_)
+
+    with patch.object(constraints.PointConnections, "evaluate", singular_first_trial):
+        solver.step(state, state, model.control(), dt=1e-3)
+    test.assertTrue(hits)
+    test.assertTrue(solver.last_stats.converged, solver.last_stats)
+    rejected = [t for t in solver.last_stats.variational["trials"] if "domain_failure" in t]
+    test.assertEqual(len(rejected), 1)
+    test.assertIn("Reversed hinge axes for Newton REVOLUTE 'guide'", rejected[0]["domain_failure"])
+
+
+def test_constrained_direction_failure_is_named(test, device):
+    """A step whose constrained direction cannot be formed names the hard constraint and the cause."""
+    model, _, _, _ = pair_model(device, newton.JointType.REVOLUTE)
+    solver = make_solver(model)
+    state = solver.create_state(dt=1e-3)
+    state.body_f.assign([[0.0, 0.0, 0.0, 0.3, -0.2, 0.1], [0.0, 0.0, 0.0, -0.1, 0.2, 0.25]])
+
+    def singular(*args, **kwargs):
+        raise np.linalg.LinAlgError("Matrix is not positive definite")
+
+    with patch.object(constraints, "_schur_direction", singular):
+        solver.step(state, state, model.control(), dt=1e-3)
+    stats = solver.last_stats
+    test.assertFalse(stats.converged)
+    test.assertEqual(stats.status, solver.Status.REGULARIZATION_EXHAUSTED)
+    test.assertIn("constraint_schur_factorization", stats.failure_reason)
+    test.assertIn("Newton REVOLUTE 'guide'", stats.failure_reason)
+    attempts = stats.variational["linear_direction_attempts"]
+    test.assertTrue(attempts)
+    test.assertTrue(all(str(a["failure_reason"]).startswith("constraint_schur_factorization") for a in attempts))
+
+
 class TestScalarLoopJoint(unittest.TestCase):
     pass
 
 
-for fn in (test_loaded_loop, test_finite_pose_jacobian, test_hinge_angle_crossing, test_reversed_hinge_assembly):
+for fn in (
+    test_loaded_loop,
+    test_finite_pose_jacobian,
+    test_hinge_angle_crossing,
+    test_reversed_hinge_assembly,
+    test_reversed_hinge_trial_is_rejected,
+    test_constrained_direction_failure_is_named,
+):
     add_function_test(TestScalarLoopJoint, fn.__name__, fn, devices=get_test_devices())

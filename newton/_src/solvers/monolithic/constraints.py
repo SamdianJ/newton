@@ -19,7 +19,11 @@ from .articulation import _packed_column
 from .articulation_state import _initial_joint_rates
 from .linear_types import MonolithicPcgWarmStart
 from .loop_d6 import D6Axes
-from .solver_types import _StepFailure
+from .solver_types import Status, _StepFailure
+
+
+class _ReversedHingeAxes(ValueError):
+    """A hinge loop whose child axis points opposite to its parent axis; its swing chart is singular."""
 
 
 @dataclass(frozen=True)
@@ -362,6 +366,7 @@ class PointConnections:
         self.rhs = wp.zeros(self.size, dtype=k.dtype, device=k.device)
         self.full_force = wp.zeros_like(self.rhs)
         self.full_magnitude = wp.zeros_like(self.rhs)
+        self.failure = None
         self.solution = wp.zeros_like(self.rhs)
         self.response = wp.zeros_like(self.rhs)
         self.loads = {}
@@ -484,7 +489,7 @@ class PointConnections:
                     m = rot_a.T @ rot_b @ e
                     denom = 1 + e @ m
                     if denom < 1e-10:
-                        raise ValueError(f"Reversed hinge axes for {row.source}")
+                        raise _ReversedHingeAxes(f"Reversed hinge axes for {row.source}")
                     cross = np.cross(e, m)
                     gaps[i] = 2 * cross / denom
                     dm = np.cross(np.eye(3), m) @ rot_a.T
@@ -541,6 +546,13 @@ class PointConnections:
         jw = k.jw.numpy().reshape(-1, 3)
         velocity = self.native_velocity(state)
         rr, rw = h.rigid_rotation.numpy(), h.rigid_omega.numpy()
+        host = {}
+
+        def endpoint_data():
+            # Read the endpoint points and Jacobian columns back once per publication.
+            if not host:
+                host["points"], host["columns"] = self.points.numpy(), self.columns.numpy()
+            return host["points"], host["columns"]
 
         def orientation_and_rate(body):
             if body < 0:
@@ -563,11 +575,10 @@ class PointConnections:
                 nl, na = len(row.d6.linear), len(row.d6.angular)
                 inv_r = np.asarray(wp.quat_to_matrix(ra), dtype=float).reshape(3, 3).T
                 if nl:
-                    pa, pb = self.points.numpy()[2 * i : 2 * i + 2]
+                    points, columns = endpoint_data()
+                    pa, pb = points[2 * i : 2 * i + 2]
                     sel = self.indices_host[0] == i
-                    relative = (
-                        self.weights[sel, None] * self.columns.numpy()[sel] * velocity[self.indices_host[1][sel], None]
-                    )
+                    relative = self.weights[sel, None] * columns[sel] * velocity[self.indices_host[1][sel], None]
                     inverse = np.linalg.pinv(row.d6.linear.T)
                     q[qs : qs + nl] = inverse @ inv_r @ (pb - pa)
                     v[vs : vs + nl] = -inverse @ inv_r @ relative.sum(axis=0)
@@ -584,12 +595,11 @@ class PointConnections:
                 axis = np.asarray(row.axis)
                 world_axis = np.asarray(wp.quat_rotate(ra, wp.vec3d(axis)))
                 if row.motion == JointType.PRISMATIC:
-                    pa, pb = self.points.numpy()[2 * i : 2 * i + 2]
+                    points, columns = endpoint_data()
+                    pa, pb = points[2 * i : 2 * i + 2]
                     q[qs] = world_axis @ (pb - pa)
                     sel = self.indices_host[0] == i
-                    relative = (
-                        self.weights[sel, None] * self.columns.numpy()[sel] * velocity[self.indices_host[1][sel], None]
-                    )
+                    relative = self.weights[sel, None] * columns[sel] * velocity[self.indices_host[1][sel], None]
                     v[vs] = -world_axis @ relative.sum(axis=0)
                 else:
                     angle = 2 * np.arctan2(axis @ rel[:3], rel[3])
@@ -620,7 +630,11 @@ class PointConnections:
         self.dlambda.fill(0)
 
     def prepare_residual(self, state):
-        c, jac = self.evaluate(state)
+        try:
+            c, jac = self.evaluate(state)
+        except _ReversedHingeAxes as error:
+            # A line-search trial may rotate a hinge loop onto its chart singularity; reject that state.
+            raise _StepFailure(Status.NONLINEAR_STAGNATION, str(error)) from error
         c = c.ravel()
         if self.scalar is not None:
             gap, tangent = self.scalar.evaluate(state)
@@ -698,7 +712,12 @@ class PointConnections:
         self.loads[id(trial)][:] = self.loads[id(accepted)] + alpha * self.dlambda
 
     def constrain(self, solver, scale, pcg, residual, limits):
-        """Eliminate the physical direction using the same regularized SPD operator as the free step."""
+        """Eliminate the physical direction using the same regularized SPD operator as the free step.
+
+        Returns False, with the cause in ``self.failure``, when this regularization cannot give a
+        constrained direction; the caller then tries the next regularization.
+        """
+        self.failure = None
         c, jac = self.geometry[id(solver._accepted)]
         if not len(c):
             return True
@@ -729,6 +748,7 @@ class PointConnections:
             solver._metrics["linear_iterations"] += result.iterations
             solver._metrics["linear_scheduled_slots"] += result.scheduled_slots
             if not result.output_valid or result.status.value != 0:
+                self.failure = f"constraint_column_pcg: {result.status.name} on constraint row {i} ({self.sources()})"
                 return False
             columns[:, i] = self.response.numpy()
         # Solve only the range of the constraint matrix. The minimum-norm multiplier
@@ -753,15 +773,19 @@ class PointConnections:
                 )
                 multiplier = total - old
                 remaining = self.distance.violation(rhs - schur @ multiplier, total)
+        except np.linalg.LinAlgError as exc:
+            # LinAlgError subclasses ValueError, so it must be caught first. A Schur complement
+            # that does not factor under this regularization is retried with the next one.
+            self.failure = f"constraint_schur_factorization: {exc} ({self.sources()})"
+            return False
         except ValueError as exc:
             raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraints: {exc}") from exc
-        except np.linalg.LinAlgError:
-            return False
         if np.max(abs(remaining), initial=0.0) > max(
             self.tolerance, 128 * np.finfo(self.dtype).eps * np.linalg.norm(rhs)
         ):
-            names = ", ".join([r.source for r in self.rows] + (list(self.scalar.sources) if self.scalar else []))
-            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraint rows: {names}")
+            raise _StepFailure(
+                solver.Status.NONLINEAR_STAGNATION, f"Incompatible hard constraint rows: {self.sources()}"
+            )
         self.dlambda[:] = multiplier
         solver._delta.assign(d - columns @ multiplier)
         # Recheck the regularized primal system with the multiplier load included.
@@ -769,10 +793,18 @@ class PointConnections:
         self.rhs.assign(residual.numpy() + reaction)
         error = solver._physical_linear_error(None, solver._delta, self.rhs, scale, device_result=True)
         norms = solver._problem.posterior_norms(error)
-        return all(
-            row[0] <= max(limits[name], 128 * np.finfo(self.dtype).eps * row[2])
+        missed = [
+            name
             for (name, _), row in zip(solver._problem.blocks, norms, strict=True)
-        )
+            if not row[0] <= max(limits[name], 128 * np.finfo(self.dtype).eps * row[2])
+        ]
+        if missed:
+            self.failure = f"constraint_posterior: blocks {missed} ({self.sources()})"
+        return not missed
+
+    def sources(self):
+        """Names of every hard constraint row, for failure messages."""
+        return ", ".join([r.source for r in self.rows] + (list(self.scalar.sources) if self.scalar else []))
 
     def velocity_projection(self, solver, state):
         """Project the endpoint twist in the mechanical mass metric and return the B-end impulse."""
