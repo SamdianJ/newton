@@ -651,6 +651,82 @@
    },
    "extra": [
     {
+     "job": "stage::fp32::feature/cloth-point-cloud/e1-pair",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+      "scripts/monolithic_reference/cloth_contact_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_contact",
+       "pair",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/cloth_contact_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e2-self-fold",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_contact_self_fold_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_contact",
+       "self-fold",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_contact_self_fold_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    },
+    {
      "job": "stage::fp32::feature/cloth-point-cloud/e4-sphere",
      "inputs": [
       "scripts/monolithic_reference/fixtures/cloth_stack_sphere_v1.json",
