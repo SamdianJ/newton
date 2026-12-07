@@ -410,13 +410,7 @@
     "expected_s": null,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
-    ],
-    "pending_assets": {
-     "external/graspit_human_hand": {
-      "reason": "published to the CI asset server with its license in TT-5 (D3); E4 fails this job until then",
-      "approved": "user 2026-12-07"
-     }
-    }
+    ]
    },
    "exempt": {
     "pr": {
@@ -481,13 +475,7 @@
     "expected_s": null,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
-    ],
-    "pending_assets": {
-     "external/graspit_human_hand": {
-      "reason": "published to the CI asset server with its license in TT-5 (D3)",
-      "approved": "user 2026-12-07"
-     }
-    }
+    ]
    },
    "known_failures": [
     "ADMITTANCE-HOLD-01"
