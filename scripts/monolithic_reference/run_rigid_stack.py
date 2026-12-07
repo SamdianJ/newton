@@ -138,6 +138,18 @@ def step_errors(row, gates):
     return errors
 
 
+def hold_errors(row, gates):
+    """Errors of a step in the hold window: body weight and layer load carried, boxes at rest. A non-finite value is an
+    error (NaN never compares greater than a limit, and ``max`` may skip it)."""
+    errors = []
+    support = (row["body_weight_error_relative"], row["layer_load_error_relative"])
+    if not all(np.isfinite(value) for value in support) or max(support) > gates["support_relative"]:
+        errors.append("static_support")
+    if not np.isfinite(row["surface_speed_m_s"]) or row["surface_speed_m_s"] > gates["surface_speed_m_s"]:
+        errors.append("settling_speed")
+    return errors
+
+
 def check_recipe(case):
     """Refuse a recipe whose physics or capacities differ from what stack_scene and stack_solver build."""
     if (case["dt"], case["half_extent_m"], case["mass_kg"], case["gap_m"], case["gravity_m_s2"]) != (
@@ -237,13 +249,7 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
                     errors = step_errors(row, case["gates"])
                     if step > case["steps"] - case["hold_steps"]:
                         hold.append(pose["com"].copy())
-                        if (
-                            max(row["body_weight_error_relative"], row["layer_load_error_relative"])
-                            > case["gates"]["support_relative"]
-                        ):
-                            errors.append("static_support")
-                        if row["surface_speed_m_s"] > case["gates"]["surface_speed_m_s"]:
-                            errors.append("settling_speed")
+                        errors += hold_errors(row, case["gates"])
                     if not errors and (
                         step in case["audit_steps"] or step % case["audit_stride"] == 0 or step == limit
                     ):
