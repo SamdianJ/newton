@@ -209,12 +209,12 @@ def _columns(
 
 
 @wp.kernel
-def _add_full_force(load: wp.array[Any], residual: wp.array[Any], magnitude: wp.array[Any]):
+def _add_full_force(load: wp.array[Any], absolute: wp.array[Any], residual: wp.array[Any], magnitude: wp.array[Any]):
     i = wp.tid()
     # One thread per row: plain read-modify-write keeps the determinism guard's
     # ban on floating-point atomics (Warp compiles ``a[i] += v`` to an atomic).
     residual[i] = residual[i] + load[i]
-    magnitude[i] = magnitude[i] + wp.abs(load[i])
+    magnitude[i] = magnitude[i] + absolute[i]
 
 
 def _schur_direction(jac, schur, rhs, dtype):
@@ -361,6 +361,7 @@ class PointConnections:
         self.tolerance = 5e-7 if self.dtype == np.float32 else 5e-8
         self.rhs = wp.zeros(self.size, dtype=k.dtype, device=k.device)
         self.full_force = wp.zeros_like(self.rhs)
+        self.full_magnitude = wp.zeros_like(self.rhs)
         self.solution = wp.zeros_like(self.rhs)
         self.response = wp.zeros_like(self.rhs)
         self.loads = {}
@@ -625,22 +626,36 @@ class PointConnections:
             gap, tangent = self.scalar.evaluate(state)
             c, jac = np.concatenate((c, gap)), np.vstack((jac, tangent))
         self.geometry[id(state)] = c, jac
-        self.full_force.assign(self.project_load(self.loads[id(state)]))
+        force, magnitude = self.project_load(self.loads[id(state)], magnitude=True)
+        self.full_force.assign(force)
+        self.full_magnitude.assign(magnitude)
 
-    def project_load(self, load):
+    def project_load(self, load, magnitude=False):
+        """Return ``J^T load`` on the raw rows.
+
+        With ``magnitude``, also return each row's rounding magnitude ``sum |J_ij load_j|`` over the
+        individual products. Endpoint terms cancel on rows shared by both ends of a same-tree loop,
+        and the components of one endpoint's product cancel when its lever arm is parallel to the
+        force; ``|J^T load|`` would then understate the rounding error of the summed row.
+        """
         force = np.zeros(self.size, dtype=self.dtype)
+        absolute = np.zeros_like(force) if magnitude else None
         if self.scalar is not None:
-            self.scalar.add_load(force, load[self.geometric_count :])
-        if not self.rows:
-            return force
-        load = load[: self.geometric_count]
-        multipliers = self.world_forces(load)[self.indices_host[0]]
-        np.add.at(force, self.raw_rows, self.signs * np.einsum("ij,ij->i", self.columns.numpy(), multipliers))
-        if self.welds:
-            couples = self.world_couples(load)
-            contribution = self.signs * np.einsum("ij,ij->i", self.angular_columns, couples[self.indices_host[0]])
-            np.add.at(force, self.raw_rows, contribution)
-        return force
+            self.scalar.add_load(force, load[self.geometric_count :], absolute)
+        if self.rows:
+            load = load[: self.geometric_count]
+            multipliers = self.world_forces(load)[self.indices_host[0]]
+            columns = self.columns.numpy()
+            np.add.at(force, self.raw_rows, self.signs * np.einsum("ij,ij->i", columns, multipliers))
+            if magnitude:
+                np.add.at(absolute, self.raw_rows, np.abs(columns * multipliers).sum(axis=1))
+            if self.welds:
+                couples = self.world_couples(load)[self.indices_host[0]]
+                contribution = self.signs * np.einsum("ij,ij->i", self.angular_columns, couples)
+                np.add.at(force, self.raw_rows, contribution)
+                if magnitude:
+                    np.add.at(absolute, self.raw_rows, np.abs(self.angular_columns * couples).sum(axis=1))
+        return (force, absolute) if magnitude else force
 
     def expand_load(self, load):
         expanded = np.zeros((len(self.rows) + len(self.welds), 3), dtype=self.dtype)
@@ -664,7 +679,12 @@ class PointConnections:
         return result
 
     def add_residual(self, residual, magnitude):
-        wp.launch(_add_full_force, self.size, [self.full_force, residual, magnitude], device=self.k.device)
+        wp.launch(
+            _add_full_force,
+            self.size,
+            [self.full_force, self.full_magnitude, residual, magnitude],
+            device=self.k.device,
+        )
 
     def feasibility(self, state):
         c = self.geometry[id(state)][0]

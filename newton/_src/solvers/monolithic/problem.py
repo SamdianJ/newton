@@ -621,7 +621,7 @@ class _MonolithicProblem:
 
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
         if solver._connections is not None:
-            result_buffers.append(solver._connections.full_force)
+            result_buffers.extend((solver._connections.full_force, solver._connections.full_magnitude))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)

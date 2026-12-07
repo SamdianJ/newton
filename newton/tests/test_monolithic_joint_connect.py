@@ -414,6 +414,75 @@ def test_mimic_and_endpoint_force_balance(test, device):
         np.testing.assert_allclose(mimic["force"][0], expected, rtol=2e-3, atol=3e-4)
 
 
+def _preloaded_loop(device, angle=0.3, arm=0.37, offset=0.61):
+    """A root hinge carrying a slide and a hinge, closed by a BALL; the slide's drive preloads the loop.
+
+    The second hinge's arm to the anchor is parallel to the slide, so in static equilibrium the loop
+    carries the drive force along the slide while every coordinate stays at zero.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    direction = np.array((np.cos(angle), np.sin(angle), 0.0))
+    slide_origin = arm * direction
+    hinge_origin = offset * np.array((-direction[1], direction[0], 0.0))
+    anchor = slide_origin + hinge_origin
+    identity = wp.quat_identity()
+    inertia = wp.diag(wp.vec3(0.01))
+    options = {"limit_ke": 0, "limit_kd": 0, "armature": 0, "damping": 0, "friction": 0}
+    base = builder.add_link(mass=1.0, inertia=inertia)
+    slider = builder.add_link(xform=wp.transform(wp.vec3(*slide_origin), identity), mass=0.2, inertia=inertia)
+    arm_link = builder.add_link(xform=wp.transform(wp.vec3(*hinge_origin), identity), mass=0.2, inertia=inertia)
+    joints = [
+        builder.add_joint_revolute(-1, base, axis="z", **options),
+        builder.add_joint_prismatic(
+            base, slider, axis=tuple(direction), parent_xform=wp.transform(wp.vec3(*slide_origin), identity), **options
+        ),
+        builder.add_joint_revolute(
+            base, arm_link, axis="z", parent_xform=wp.transform(wp.vec3(*hinge_origin), identity), **options
+        ),
+    ]
+    builder.add_articulation(joints)
+    builder.add_joint_ball(
+        slider,
+        arm_link,
+        parent_xform=wp.transform(wp.vec3(*(anchor - slide_origin)), identity),
+        child_xform=wp.transform(wp.vec3(*(anchor - hinge_origin)), identity),
+        label="loop",
+    )
+    return builder.finalize(device=device), direction, anchor, hinge_origin
+
+
+def test_same_tree_load_rounding_magnitude(test, device):
+    """Loop load terms that cancel within a row still bound its rounding error.
+
+    On the root hinge the two endpoints' terms cancel; on the second hinge the two components of
+    (arm x force) cancel because the arm is parallel to the force. Before P11 the rows counted
+    |J^T lambda|: about 1e-16 of the products here, so their tolerance fell to the absolute floor.
+    FP32 at 100 N then failed every step; FP64 at 1e4 N still converged.
+    """
+    for precision, push in (("fp32", 100.0), ("fp64", 1e4)):
+        with test.subTest(precision=precision):
+            model, direction, anchor, hinge_origin = _preloaded_loop(device)
+            solver = make_solver(model, precision=precision)
+            state = solver.create_state(dt=1e-3)
+            control = slider_control(model, 0.0)
+            force = np.zeros(model.joint_dof_count)
+            force[1] = push
+            control.joint_f.assign(force)
+            rows = np.asarray(solver._layout.articulation_indices())
+            for _ in range(3):
+                solver.step(state, state, control, dt=1e-3)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                published = solver.get_constraint_forces(state)
+                test.assertTrue(published["valid"])
+                np.testing.assert_allclose(published["force"][0], push * direction, rtol=1e-5)
+                # Independent products |column_k force_k| of each hinge column at the anchor.
+                on_b = push * direction
+                root = 2.0 * np.abs(np.cross((0.0, 0.0, 1.0), anchor) * on_b).sum()
+                hinge = np.abs(np.cross((0.0, 0.0, 1.0), anchor - hinge_origin) * on_b).sum()
+                magnitude = solver._criterion.magnitude.numpy()[rows[[0, 2]]]
+                np.testing.assert_allclose(magnitude, [root, hinge], rtol=1e-5)
+
+
 class TestConnectJoint(unittest.TestCase):
     pass
 
@@ -426,5 +495,6 @@ for fn in (
     test_world_pinned_rigid_actor,
     test_pinned_sliders_with_disparate_masses,
     test_mimic_and_endpoint_force_balance,
+    test_same_tree_load_rounding_magnitude,
 ):
     add_function_test(TestConnectJoint, fn.__name__, fn, devices=get_test_devices())

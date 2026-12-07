@@ -119,6 +119,10 @@ class HardScalarRows(ScalarCoordinates):
         np.add.at(jac, (self.indices, self.masters[:, 1]), self.ratio[:, 1] * self.slope)
         return gap, jac
 
-    def add_load(self, out, load):
+    def add_load(self, out, load, magnitude=None):
+        """Add the row loads to ``out`` and, if given, their absolute values to ``magnitude``."""
         np.add.at(out, self.raw[:, 0], -load)
         np.add.at(out, self.raw[:, 1], self.slope * load)
+        if magnitude is not None:
+            np.add.at(magnitude, self.raw[:, 0], np.abs(load))
+            np.add.at(magnitude, self.raw[:, 1], np.abs(self.slope * load))
