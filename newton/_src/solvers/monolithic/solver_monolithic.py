@@ -587,6 +587,10 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["connections"] = np.array(
                 [(*r.bodies, r.joint, *r.anchors[0], *r.anchors[1]) for r in point_rows]
             )
+        if any(r.axis is not None for r in point_rows):
+            self._coupled_config["loop_axes"] = np.array(
+                [(i, int(r.motion), *r.axis) for i, r in enumerate(point_rows) if r.axis is not None]
+            )
         if any(r.frames is not None for r in point_rows):
             self._coupled_config["weld_frames"] = np.array(
                 [
