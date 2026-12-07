@@ -38,6 +38,7 @@ PR_E2E = {
         },
     ],
 }
+PR_E2E_SHA = "f0" * 32  # the sha256 of the pr-e2e manifest committed at the judged commit
 WORKTREE = "/ws/worktrees/Monolithic-tt"
 CACHE = "/ws/dev/monolithic/test/cache/tt-"
 RUN_DIR = Path("/r")
@@ -76,6 +77,11 @@ def _control_record(spec, **changes):
         "worktree": WORKTREE,
         "newton_file": WORKTREE + "/newton/__init__.py",
         "checkout_status": [],
+        "end": {"source_head": "e" * 40, "checkout_status": []},
+        "device": "cuda:0",
+        "graph": "production",
+        "status": "FAIL",
+        "manifest_sha256": PR_E2E_SHA,
         "gates": {
             "complete": {"value": spec["steps"], "limit": spec["steps"], "passed": True},
             **{name: {"value": 1.0, "limit": gate["limit"], "passed": False} for name, gate in spec["gates"].items()},
@@ -341,6 +347,7 @@ class TestE2(unittest.TestCase):
             PR_E2E if pr == "default" else pr,
             _controls(files) if controls == "default" else controls,
             asset_manifest_sha=assets,
+            pr_manifest_sha=PR_E2E_SHA,
             select=select,
             run_dir=RUN_DIR,
             base=base,
@@ -553,7 +560,7 @@ class TestE2(unittest.TestCase):
         self.assertFails(_pr_result(), "not at its stated sha256", controls=controls)
         controls = _controls()
         controls["cases"]["tet-stack/fp32"]["failed_gates"] = ["made-up"]
-        self.assertFails(_pr_result(), "are not gates of the case", controls=controls)
+        self.assertFails(_pr_result(), "are not feature gates of the case", controls=controls)
         controls = _controls()
         controls["cases"]["tet-stack/fp32"]["commit"] = "0" * 40
         self.assertFails(_pr_result(), "not an ancestor", controls=controls)
@@ -604,6 +611,30 @@ class TestE2(unittest.TestCase):
         result = _pr_result()
         result["schema"] = "pr-local/0"
         self.assertFails(result, "not a pr-local/1 result")
+
+    def test_negative_control_must_show_the_feature_on_the_judged_setup(self):
+        """A control counts only with a failed feature gate (not a hard failure or a Stopped step), run on the
+        pr-e2e part's device and graph to a judged end, with an unchanged checkout and the judged manifest."""
+        tet = _case("tet-stack")
+        changes = {
+            "on cpu": {"device": "cpu"},
+            "with graph none": {"graph": "none"},
+            "did not run to a judged end": {"status": "ERROR"},
+            "checkout changed during the case": {"end": {"source_head": "e" * 40, "checkout_status": [" M x.py"]}},
+            "another pr-e2e manifest content": {"manifest_sha256": "0" * 64},
+        }
+        for text, change in changes.items():
+            with self.subTest(text):
+                files = _files()
+                files["/c/tet-stack-off.json"] = _control_record(tet, **change)
+                self.assertFails(_pr_result(files), text, files=files)
+        struggle = copy.deepcopy(PR_E2E)
+        struggle["cases"][0]["gates"]["hard_failures"] = {"limit": 0, "op": "le"}
+        files = _files()
+        files["/c/tet-stack-off.json"] = _control_record(struggle["cases"][0])
+        controls = _controls(files)
+        controls["cases"]["tet-stack/fp32"]["failed_gates"] = ["hard_failures"]
+        self.assertFails(_pr_result(), "are not feature gates", files=files, controls=controls, pr=struggle)
 
     def test_negative_control_gate_must_fail_the_manifest_limit(self):
         """A control's failed gate is recomputed: a missing value, a passing value or another limit is refused."""
@@ -1270,6 +1301,9 @@ class TestCommandLine(unittest.TestCase):
             control["commit"] = self.head
             record = json.loads((Path(control["record"])).read_text())
             record["source_head"] = self.head
+            record["end"] = {"source_head": self.head, "checkout_status": []}
+            # The control ran the pr-e2e manifest committed in this repository.
+            record["manifest_sha256"] = _digest((self.repo / tt.PR_E2E_MANIFEST).read_bytes())
             Path(control["record"]).write_text(json.dumps(record))
             control["sha256"] = _digest(Path(control["record"]).read_bytes())
         controls = self.write("controls.json", controls_payload)

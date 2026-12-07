@@ -5,6 +5,7 @@
 
 import copy
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,11 +98,11 @@ class TestRun(unittest.TestCase):
             raise self.result
         return copy.deepcopy(self.result)
 
-    def run_manifest(self, *cases, feature_off=False, name="out"):
+    def run_manifest(self, *cases, feature_off=False, name="out", device="cpu"):
         path = Path(self.tmp.name) / f"{name}.json"
         path.write_text(json.dumps({"version": 1, "cases": list(cases)}))
         output = Path(self.tmp.name) / name
-        return run_pr_e2e.run(path, output, device="cpu", feature_off=feature_off), path
+        return run_pr_e2e.run(path, output, device=device, feature_off=feature_off), path
 
     def receipt(self, summary, index=0):
         return json.loads(Path(summary["cases"][index]["receipt"]).read_text())
@@ -124,6 +125,7 @@ class TestRun(unittest.TestCase):
         summary, _ = self.run_manifest(manifest_case(), name="device")
         receipt = self.receipt(summary)
         self.assertEqual((receipt["device"], receipt["graph"]), ("cpu", "none"))
+        self.assertEqual(receipt["manifest_sha256"], run_pr_e2e.sha256(Path(self.tmp.name) / "device.json"))
         self.assertEqual(receipt["end"], {"source_head": CLEAN["source_head"], "checkout_status": []})
         dirty = {**CLEAN, "checkout_status": [" M scripts/monolithic_reference/run_pr_e2e.py"]}
         with mock.patch.object(run_pr_e2e, "identity", side_effect=[dict(CLEAN), dirty, dict(CLEAN)]):
@@ -162,7 +164,8 @@ class TestRun(unittest.TestCase):
 
     def test_negative_controls_name_failed_gates_for_the_judge(self):
         self.result = (4, {"hard_failures": 0, "penetration_m": 0.02}, {})
-        summary, path = self.run_manifest(manifest_case(), feature_off=True, name="off")
+        # The stub family never touches the device; the receipt names the pr-e2e part's device and graph.
+        summary, path = self.run_manifest(manifest_case(), feature_off=True, name="off", device="cuda:0")
         self.assertEqual(summary["status"], "PASS")
         self.assertEqual(self.calls, [{"contact": "off"}])
         controls = json.loads((Path(self.tmp.name) / "off/negative-controls.json").read_text())["cases"]
@@ -171,7 +174,13 @@ class TestRun(unittest.TestCase):
         self.assertEqual(control["commit"], CLEAN["source_head"])
         expected = tt_acceptance.pr_e2e_expectations(json.loads(path.read_text()))["stub-case/fp32"]
         problems = tt_acceptance.control_problems(
-            control, "stub-case", "fp32", expected, lambda p: Path(p).read_bytes(), lambda commit: True
+            control,
+            "stub-case",
+            "fp32",
+            expected,
+            lambda p: Path(p).read_bytes(),
+            lambda commit: True,
+            run_pr_e2e.sha256(path),
         )
         self.assertEqual(problems, [])
         self.assertTrue(self.receipt(summary)["feature_off"])
@@ -241,6 +250,57 @@ class TestAdapterValues(unittest.TestCase):
         rows = [{"min_det_f": 0.9}, {"min_det_f": 0.7}, {"min_det_f": None}]
         self.assertIsNone(run_pr_e2e.solver_min_det_f(rows, 3))
         self.assertEqual(run_pr_e2e.solver_min_det_f(rows[:2], 2), 0.7)
+
+    def test_window_max_takes_the_last_steps_of_a_complete_run(self):
+        loads = [1.0, 0.5, 0.04, 0.02, 0.03]
+        self.assertEqual(run_pr_e2e.window_max(loads, 5, 5, 3), 0.04)  # the large errors before the window drop out
+        self.assertIsNone(run_pr_e2e.window_max(loads, 4, 5, 3))  # a run that stopped early has no value
+        self.assertEqual(run_pr_e2e.window_max([0.0, 0.02, float("nan"), 0.03], 4, 4, 3), math.inf)
+
+    def test_stack_measure_keeps_a_nan_load(self):
+        from scripts.monolithic_reference import run_rigid_stack  # noqa: PLC0415
+
+        self.assertTrue(math.isnan(run_rigid_stack._max_or_nan([0.02, float("nan"), 0.03])))
+        self.assertEqual(run_rigid_stack._max_or_nan([0.02, 0.03]), 0.03)
+
+    def test_admittance_errors_are_classified(self):
+        """The gripper's own refusal is a hard failure of a short run; any other exception is an ERROR."""
+        from scripts.monolithic_reference import run_admittance_gripper as gripper  # noqa: PLC0415
+
+        def fake(error):
+            class Gripper:
+                def __init__(self, **kwargs):
+                    self.steps = 0
+
+                def step(self):
+                    self.steps += 1
+                    if self.steps == 3:
+                        raise error
+                    return {
+                        "step": self.steps,
+                        "publication": "CONVERGED",
+                        "target_force_N": 0.1,
+                        "force_N": [0.1, 0.1],
+                        "joint_velocity_m_s": [0.0, 0.0],
+                        "gap_m": [0.001, 0.001],
+                    }
+
+            return Gripper
+
+        case = {"steps": 5, "precision": "fp32"}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(gripper, "AdmittanceGripper", fake(RuntimeError("rollback"))),
+        ):
+            published, values, details = run_pr_e2e._admittance_gripper(case, Path(tmp) / "run", "cpu", {})
+        self.assertEqual((published, values["hard_failures"]), (2, 1))
+        self.assertIn("rollback", details["error"])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(gripper, "AdmittanceGripper", fake(KeyError("bug"))),
+            self.assertRaises(KeyError),
+        ):
+            run_pr_e2e._admittance_gripper(case, Path(tmp) / "run", "cpu", {})
 
     def test_layer_separation_of_stacked_and_crossed_layers(self):
         z = np.r_[np.full(4, 0.20), np.full(4, 0.208)]

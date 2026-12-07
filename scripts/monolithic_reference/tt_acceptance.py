@@ -102,6 +102,8 @@ TRUNK_BRANCH = "SamiulJ/monolithic-refactor"
 # The pr tier keeps the transitive CUDA selection since the trunk merge base, which a stage touching solver modules
 # makes nearly the whole CUDA unit set (29 min at TT-3); user decision 2026-12-07: 60 min, full coverage.
 E2_BUDGET_S = 3600.0
+# Gates a solver struggle alone can fail: a negative control must fail a gate of the feature itself.
+CONTROL_NOT_EVIDENCE = ("complete", "hard_failures", "stopped_steps")
 PR_LOCAL_SCHEMA = "pr-local/1"
 PR_CASE_SCHEMA = "pr-e2e-case/1"
 PR_PARTS = ("cpu-unit", "cuda-unit", "quick", "pr-e2e")
@@ -359,8 +361,11 @@ def unit_part_problems(name, part, select, read, run_dir, base, notes):
     return problems
 
 
-def control_problems(control, case_id, precision, expectation, read, ancestor):
-    """Why a feature-off negative control does not show that its case's gates detect the missing feature."""
+def control_problems(control, case_id, precision, expectation, read, ancestor, manifest_sha):
+    """Why a feature-off negative control does not show that its case's gates detect the missing feature.
+
+    ``manifest_sha`` is the sha256 of the pr-e2e manifest committed at the judged commit: the control must have run
+    that content, on the part's device and graph mode, to a clean end with an unchanged checkout."""
     steps, inputs, gates = expectation
     try:
         data = read(control["record"])
@@ -384,10 +389,22 @@ def control_problems(control, case_id, precision, expectation, read, ancestor):
         problems.append(f"record commit {commit!r} is not the stated commit or not an ancestor of the judged commit")
     if record.get("checkout_status") != [] or not _inside(record.get("newton_file"), record.get("worktree")):
         problems.append("record is not from a clean checkout with its own newton import")
+    if record.get("end") != {"source_head": record.get("source_head"), "checkout_status": []}:
+        problems.append(f"record's checkout changed during the case or is unrecorded: end {record.get('end')}")
+    if record.get("device") != PART_DEVICE["pr-e2e"] or record.get("graph") != PART_GRAPH["pr-e2e"]:
+        problems.append(
+            f"record ran on {record.get('device')} with graph {record.get('graph')}, not the pr-e2e part's "
+            f"{PART_DEVICE['pr-e2e']} with {PART_GRAPH['pr-e2e']}"
+        )
+    if record.get("status") not in ("PASS", "FAIL"):
+        problems.append(f"record status {record.get('status')!r}: the control did not run to a judged end")
+    if not manifest_sha or record.get("manifest_sha256") != manifest_sha:
+        problems.append("record ran another pr-e2e manifest content than the one committed at the judged commit")
     listed = control.get("failed_gates") or []
     record_gates = record.get("gates") or {}
-    if not listed or not set(listed) <= set(gates) - {"complete"}:
-        problems.append(f"listed gates {listed} are not gates of the case {sorted(set(gates) - {'complete'})}")
+    feature = set(gates) - set(CONTROL_NOT_EVIDENCE)
+    if not listed or not set(listed) <= feature:
+        problems.append(f"listed gates {listed} are not feature gates of the case {sorted(feature)}")
         return problems
     for gate in listed:
         limit, op = gates[gate]
@@ -478,6 +495,7 @@ def judge_e2(
     negative_controls,
     *,
     asset_manifest_sha,
+    pr_manifest_sha,
     select,
     run_dir,
     base,
@@ -489,7 +507,8 @@ def judge_e2(
 
     ``select(kind, base=...)`` recomputes a unit part's selection at ``head``; ``run_dir`` is the directory of the
     result file; ``base`` is the merge base the judge computed; ``asset_manifest_sha`` is the sha256 of the asset
-    manifest committed at ``head`` (None when absent); ``ancestor(commit)`` tells whether ``commit`` is an ancestor of
+    manifest committed at ``head`` (None when absent); ``pr_manifest_sha`` that of the pr-e2e manifest at ``head``, which
+    every negative control must have run; ``ancestor(commit)`` tells whether ``commit`` is an ancestor of
     ``head``; ``notes`` (a dict) receives each unit part's selection size and expected skips."""
     ancestor = ancestor or (lambda commit: is_ancestor(commit, head))
     notes = {} if notes is None else notes
@@ -586,7 +605,7 @@ def judge_e2(
             continue
         fail += [
             f"pr-e2e {key}: negative control {problem}"
-            for problem in control_problems(control, case_id, precision, expectation, read, ancestor)
+            for problem in control_problems(control, case_id, precision, expectation, read, ancestor, pr_manifest_sha)
         ]
     if result.get("conclusion") != "CLEAN":
         fail.append(f"overall conclusion {result.get('conclusion')}")
@@ -1048,6 +1067,7 @@ def main(argv=None):
                 manifest(PR_E2E_MANIFEST),
                 controls,
                 asset_manifest_sha=read_at_head[ASSET_MANIFEST],
+                pr_manifest_sha=read_at_head[PR_E2E_MANIFEST],
                 select=select,
                 run_dir=args.result.resolve().parent,
                 base=base,

@@ -159,6 +159,15 @@ def solver_min_det_f(rows, published):
     return min(values) if values and len(values) == published else None
 
 
+def window_max(values, published, steps, window):
+    """Largest of the last ``window`` per-step values of a run that published every step: None for a short run,
+    infinity when one of them is not finite (Python's max would skip a NaN that is not first)."""
+    if published != steps or len(values) < window:
+        return None
+    tail = [float(v) for v in values[-window:]]
+    return max(tail) if all(math.isfinite(v) for v in tail) else math.inf
+
+
 def layer_separation(z, per_layer):
     """Smallest mean height of a cloth layer above the layer below it, in one frame of vertex heights ``z`` (the
     layers' vertices stored layer after layer)."""
@@ -380,9 +389,8 @@ def _rigid_stack(case, run_dir, device, off):
         pool, query = row["pool"], row["query"]
         overflow += bool(pool["tainted"] or pool["dropped"] or query["tainted"] or query["capacity_dropped"])
     values = {**_counts(counts), **peaks, "layer_order_violations": disorder, "capacity_overflows": overflow}
-    if published == case["steps"]:
-        # Layer loads against the supported weights over the last LOAD_WINDOW steps: the stack carries its load.
-        values["layer_load_error"] = float(max(load[-LOAD_WINDOW:]))
+    # Layer loads against the supported weights over the last LOAD_WINDOW steps: the stack carries its load.
+    values["layer_load_error"] = window_max(load, published, case["steps"], LOAD_WINDOW)
     (run_dir / "rows.json").write_text(json.dumps({"counts": counts, "values": values}) + "\n")
     return published, values, {"error": error}
 
@@ -408,7 +416,7 @@ def identity():
     }
 
 
-def run_case(case, output, *, device, feature_off=False):
+def run_case(case, output, *, device, feature_off=False, manifest_sha256=None):
     """Run one case and write its receipt; an exception is an ERROR receipt, never a skip."""
     folder = output / case["id"] / case["precision"]
     folder.mkdir(parents=True)
@@ -421,6 +429,7 @@ def run_case(case, output, *, device, feature_off=False):
         "inputs": inputs,
         "feature_off": feature_off,
         **identity(),
+        "manifest_sha256": manifest_sha256,
         "device": device,
         "graph": "production" if device.startswith("cuda") else "none",
         "family": case["family"],
@@ -462,12 +471,12 @@ def run(manifest_path, output, *, device="cuda:0", only=(), feature_off=False):
     if unknown:
         raise ValueError(f"cases not in {manifest_path}: {unknown}")
     output.mkdir(parents=True, exist_ok=False)
-    started = time.monotonic()
+    started, digest = time.monotonic(), sha256(manifest_path)
     cases, controls = [], {}
     for case in manifest["cases"]:
         if only and case["id"] not in only:
             continue
-        receipt = run_case(case, output, device=device, feature_off=feature_off)
+        receipt = run_case(case, output, device=device, feature_off=feature_off, manifest_sha256=digest)
         path = output / case["id"] / case["precision"] / "receipt.json"
         # Only a feature gate whose measured number fails it shows the missing feature (a value the criteria could
         # not measure, None, is no evidence; neither is a hard failure or a Stopped step).
