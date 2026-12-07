@@ -628,13 +628,20 @@ class TestE2(unittest.TestCase):
                 files = _files()
                 files["/c/tet-stack-off.json"] = _control_record(tet, **change)
                 self.assertFails(_pr_result(files), text, files=files)
-        struggle = copy.deepcopy(PR_E2E)
-        struggle["cases"][0]["gates"]["hard_failures"] = {"limit": 0, "op": "le"}
-        files = _files()
-        files["/c/tet-stack-off.json"] = _control_record(struggle["cases"][0])
-        controls = _controls(files)
-        controls["cases"]["tet-stack/fp32"]["failed_gates"] = ["hard_failures"]
-        self.assertFails(_pr_result(), "are not feature gates", files=files, controls=controls, pr=struggle)
+        for gate in ("hard_failures", "stopped_steps"):  # a solver struggle alone is not feature evidence
+            with self.subTest(gate):
+                struggle = copy.deepcopy(PR_E2E)
+                struggle["cases"][0]["gates"][gate] = {"limit": 0, "op": "le"}
+                files = _files()
+                files["/c/tet-stack-off.json"] = _control_record(struggle["cases"][0])
+                controls = _controls(files)
+                controls["cases"]["tet-stack/fp32"]["failed_gates"] = [gate]
+                result = _pr_result(files)
+                result["parts"]["pr-e2e"]["cases"] = _part_cases(tt.pr_e2e_expectations(struggle))
+                conclusion, reasons = self.judge(result, files=files, controls=controls, pr=struggle)
+                self.assertEqual(conclusion, "FAIL", reasons)
+                self.assertEqual(len(reasons), 1, reasons)  # the control is the only failure
+                self.assertIn("are not feature gates", reasons[0])
 
     def test_negative_control_gate_must_fail_the_manifest_limit(self):
         """A control's failed gate is recomputed: a missing value, a passing value or another limit is refused."""
