@@ -1,7 +1,7 @@
 {
  "version": 1,
  "status": "FROZEN",
- "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval.",
+ "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks).",
  "cases": [
   {
    "id": "floating-hold",
@@ -61,6 +61,10 @@
     },
     "com_rise_edge_fraction": {
      "limit": 0.25,
+     "op": "ge"
+    },
+    "grasp_table_pairs": {
+     "limit": 1,
      "op": "ge"
     }
    }
@@ -124,6 +128,10 @@
     "com_rise_edge_fraction": {
      "limit": 0.25,
      "op": "ge"
+    },
+    "grasp_table_pairs": {
+     "limit": 1,
+     "op": "ge"
     }
    }
   },
@@ -153,6 +161,10 @@
     },
     "penetration_self_m": {
      "limit": 0.004,
+     "op": "le"
+    },
+    "root_rows_contact_force_max_n": {
+     "limit": 0,
      "op": "le"
     }
    }
@@ -374,16 +386,16 @@
      "limit": 0.002,
      "op": "le"
     },
-    "force_balance_relative": {
-     "limit": 1e-05,
-     "op": "le"
-    },
     "layer_order_violations": {
      "limit": 0,
      "op": "le"
     },
     "capacity_overflows": {
      "limit": 0,
+     "op": "le"
+    },
+    "layer_load_error": {
+     "limit": 0.05,
      "op": "le"
     }
    }

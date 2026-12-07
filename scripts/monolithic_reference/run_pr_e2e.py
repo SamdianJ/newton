@@ -47,6 +47,10 @@ FIXTURES = Path(__file__).with_name("fixtures")
 MANIFEST = FIXTURES / "pr_e2e_cases_frozen_v1.json"
 CASE_SCHEMA = "pr-e2e-case/1"
 SUMMARY_SCHEMA = "pr-e2e/1"
+# Steps at the end of the rigid stack case over which the layer loads must match the supported weights.
+LOAD_WINDOW = 10
+# Gates a solver struggle alone can fail; a negative control must fail a gate of the feature itself.
+NOT_FEATURE_EVIDENCE = ("complete", "hard_failures", "stopped_steps")
 COMPARE = {"le": operator.le, "lt": operator.lt, "ge": operator.ge, "gt": operator.gt, "eq": operator.eq}
 
 
@@ -133,6 +137,12 @@ def floating_values(counts, criteria):
         values["grasp_ground_force_fraction"] = grasp["max_ground_force_N"] / grasp["weight_N"]
         values["lift_ratio"] = grasp["lift_ratio_min"]
         values["com_rise_edge_fraction"] = grasp["min_com_rise_m"] / grasp["object_min_edge_m"]
+    if grasp:
+        # Object-table pairs that feed the ground force; without one the force reads 0 vacuously (P9d gate_verdict).
+        values["grasp_table_pairs"] = grasp["table_pairs"]
+    if "root_rows_contact_force" in criteria:
+        # E3: internal self contact puts no force on the root rows (P9d gate_verdict: all zero).
+        values["root_rows_contact_force_max_n"] = criteria["root_rows_contact_force"]["max_abs"]
     return values
 
 
@@ -352,7 +362,7 @@ def _rigid_stack(case, run_dir, device, off):
     expected = run_rigid_stack.expected_loads(len(columns), recipe["layers"])
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     peaks = {"ground_penetration_m": 0.0, "pair_penetration_m": 0.0, "force_balance_relative": 0.0}
-    disorder, overflow, published, error = 0, 0, 0, None
+    disorder, overflow, published, error, load = 0, 0, 0, None, []
     for _ in range(case["steps"]):
         run.step(state, state, control, dt=DT)
         stats = run.last_stats
@@ -366,9 +376,13 @@ def _rigid_stack(case, run_dir, device, off):
         for name, peak in peaks.items():
             peaks[name] = max(peak, row[name]) if np.isfinite(row[name]) else math.inf
         disorder += not row["layer_order"]
+        load.append(row["layer_load_error_relative"])
         pool, query = row["pool"], row["query"]
         overflow += bool(pool["tainted"] or pool["dropped"] or query["tainted"] or query["capacity_dropped"])
     values = {**_counts(counts), **peaks, "layer_order_violations": disorder, "capacity_overflows": overflow}
+    if published == case["steps"]:
+        # Layer loads against the supported weights over the last LOAD_WINDOW steps: the stack carries its load.
+        values["layer_load_error"] = float(max(load[-LOAD_WINDOW:]))
     (run_dir / "rows.json").write_text(json.dumps({"counts": counts, "values": values}) + "\n")
     return published, values, {"error": error}
 
@@ -455,12 +469,12 @@ def run(manifest_path, output, *, device="cuda:0", only=(), feature_off=False):
             continue
         receipt = run_case(case, output, device=device, feature_off=feature_off)
         path = output / case["id"] / case["precision"] / "receipt.json"
-        # Only a gate whose measured number fails it shows the missing feature (a value the criteria could not
-        # measure, None, is no evidence).
+        # Only a feature gate whose measured number fails it shows the missing feature (a value the criteria could
+        # not measure, None, is no evidence; neither is a hard failure or a Stopped step).
         failed = sorted(
             n
             for n, g in receipt.get("gates", {}).items()
-            if n != "complete" and not g["passed"] and _number(g["value"])
+            if n not in NOT_FEATURE_EVIDENCE and not g["passed"] and _number(g["value"])
         )
         status = receipt["status"]
         if feature_off and status != "ERROR":

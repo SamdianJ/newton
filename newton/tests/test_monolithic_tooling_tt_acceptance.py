@@ -583,8 +583,8 @@ class TestE2(unittest.TestCase):
 
     def test_over_budget_on_a_warm_exclusive_run_is_fail(self):
         result = _pr_result()
-        result["wall_s"] = 1900.0
-        self.assertFails(result, "over 1800")
+        result["wall_s"] = tt.E2_BUDGET_S + 100.0
+        self.assertFails(result, f"over {tt.E2_BUDGET_S:.0f}")
         for wall in (True, float("nan"), -5.0, None):
             with self.subTest(wall=wall):
                 result["wall_s"] = wall

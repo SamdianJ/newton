@@ -181,6 +181,7 @@ class TestRun(unittest.TestCase):
             ("passes", (4, {"hard_failures": 0, "penetration_m": 0.001}, {})),
             ("short", (2, {"hard_failures": 0, "penetration_m": 0.02}, {})),
             ("unmeasured", (4, {"hard_failures": 0}, {})),  # a missing value is no evidence of the missing feature
+            ("struggled", (4, {"hard_failures": 1, "penetration_m": 0.001}, {})),  # nor is a hard failure alone
         ):
             with self.subTest(name):
                 self.result = result
@@ -206,7 +207,9 @@ class TestAdapterValues(unittest.TestCase):
                 "lift_ratio_min": 0.9,
                 "min_com_rise_m": 0.02,
                 "object_min_edge_m": 0.04,
+                "table_pairs": 1,
             },
+            "root_rows_contact_force": {"max_abs": 0.0, "all_zero": True},
         }
         values = run_pr_e2e.floating_values(counts, criteria)
         self.assertEqual(
@@ -220,6 +223,8 @@ class TestAdapterValues(unittest.TestCase):
                 "grasp_ground_force_fraction": 0.05,
                 "lift_ratio": 0.9,
                 "com_rise_edge_fraction": 0.5,
+                "grasp_table_pairs": 1,
+                "root_rows_contact_force_max_n": 0.0,
             },
         )  # a category the criteria could not measure gives no value, so its gate fails
         criteria["grasp"]["window_complete"] = False

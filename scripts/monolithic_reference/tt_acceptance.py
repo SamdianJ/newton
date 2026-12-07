@@ -99,7 +99,9 @@ ROOT = TOOL.parents[2]
 TOOL_PATH = "scripts/monolithic_reference/tt_acceptance.py"
 REFERENCE_SHA = "765ac1e11869895bbc6edffdb6605846aaac964e"
 TRUNK_BRANCH = "SamiulJ/monolithic-refactor"
-E2_BUDGET_S = 1800.0
+# The pr tier keeps the transitive CUDA selection since the trunk merge base, which a stage touching solver modules
+# makes nearly the whole CUDA unit set (29 min at TT-3); user decision 2026-12-07: 60 min, full coverage.
+E2_BUDGET_S = 3600.0
 PR_LOCAL_SCHEMA = "pr-local/1"
 PR_CASE_SCHEMA = "pr-e2e-case/1"
 PR_PARTS = ("cpu-unit", "cuda-unit", "quick", "pr-e2e")
