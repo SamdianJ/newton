@@ -815,7 +815,8 @@ def judge_e4(
 ):
     """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details).
 
-    ``approved`` is the user's frozen approval file (or None): ``items`` (added KNOWN_FAIL ids), ``planned_added``,
+    ``approved`` is the user's frozen approval file (or None): ``items`` (added KNOWN_FAIL ids), ``known_removed``
+    (reference KNOWN_FAIL ids the user approves removing, a fixed failure that must now pass), ``planned_added``,
     ``planned_removed``, ``skips_allowed``, ``diagnostic_allowed`` and ``daily_exempt`` (plan, gate-item, skip,
     role and registry changes against the reference), ``approved_by``, ``date`` and ``source``; its path is checked by the caller. ``registry`` is the feature registry
     committed at ``head`` (None when absent); ``show_sha(path)`` is the sha256 of ``path`` committed at ``head`` (None
@@ -829,6 +830,7 @@ def judge_e4(
         fail.append("approval file lacks approved_by=user, a date or the source document")
     approved = approved or {}
     added = set(approved.get("items", []))
+    known_removed = set(approved.get("known_removed", []))
     removed = set(approved.get("planned_removed", []))
     skips_allowed = set(approved.get("skips_allowed", []))
     diagnostic_allowed = set(approved.get("diagnostic_allowed", []))
@@ -867,6 +869,7 @@ def judge_e4(
             k: sorted(approved.get(k, []))
             for k in (
                 "items",
+                "known_removed",
                 "planned_added",
                 "planned_removed",
                 "skips_allowed",
@@ -960,7 +963,7 @@ def judge_e4(
         if bad:
             fail.append(f"{name}: {len(bad)} gate item(s) missing, weaker or not passing: {sorted(set(bad))[:5]}")
         got_known = known_set(record)
-        want = ref_known | {i for i in added if i.startswith("stage::") == (name == "nightly")}
+        want = (ref_known - known_removed) | {i for i in added if i.startswith("stage::") == (name == "nightly")}
         details["known_fail"][name] = sorted(got_known)
         if got_known != want:
             fail.append(
@@ -969,6 +972,11 @@ def judge_e4(
         details["needs_user_disposition"] += [
             k for k, i in items.items() if i.get("classification") == "PASS_AFTER_RETRY"
         ]
+    reference_known = set().union(*(reference[name][2] for name in ("suite", "nightly")))
+    if known_removed - reference_known:
+        fail.append(
+            f"known_removed names items that are not reference KNOWN_FAIL: {sorted(known_removed - reference_known)}"
+        )
     nightly_items = {i["id"]: i for i in nightly.get("items", [])}
     for job, paths in sorted(registry_jobs.items()):
         read = (nightly_items.get(job) or {}).get("inputs") or {}

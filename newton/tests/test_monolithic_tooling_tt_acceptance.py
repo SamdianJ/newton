@@ -1064,6 +1064,27 @@ class TestE4(unittest.TestCase):
         self.assertFails("absent", nightly=_record("nightly", known=()))
         self.assertFails("suite KNOWN_FAIL set differs", suite=_record("suite", known=("cuda::test_y",)))
 
+    def test_an_approved_removal_of_a_fixed_known_failure(self):
+        """known_removed takes a fixed failure out of the expected KNOWN_FAIL set: it must then pass, and only a
+        reference KNOWN_FAIL can be removed."""
+        fixed = _record("nightly", known=())
+        fixed["items"].append(
+            {
+                "id": "stage::fp32::cable-cantilever",
+                "kind": "gate",
+                "role": "gate",
+                "outcome": "PASS",
+                "classification": "PASS",
+            }
+        )  # the fixed item now passes
+        approved = {**APPROVAL, "known_removed": ["stage::fp32::cable-cantilever"]}
+        conclusion, fail, details = self.judge(nightly=fixed, approved=approved)
+        self.assertEqual(conclusion, "PASS", fail)
+        self.assertEqual(details["approved_changes"]["known_removed"], ["stage::fp32::cable-cantilever"])
+        self.assertFails("new ['stage::fp32::cable-cantilever']", approved=approved)  # removed but still failing
+        unknown = {**APPROVAL, "known_removed": ["stage::fp32::tet-e3"]}
+        self.assertFails("not reference KNOWN_FAIL", approved=unknown)
+
     def test_approval_without_provenance_is_refused(self):
         new = _record("nightly", known=("stage::fp32::cable-cantilever", "stage::fp32::tet-e3-extra"))
         self.assertFails("approved_by=user", nightly=new, approved={"items": ["stage::fp32::tet-e3-extra"]})

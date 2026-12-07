@@ -1,0 +1,359 @@
+{
+ "version": 1,
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit tests (class or method patterns), its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard.",
+ "features": [
+  {
+   "id": "actor-owned-problem",
+   "stage": "P9a",
+   "unit": [
+    "TestProblem.*",
+    "TestPackets.*",
+    "TestSolverStats.*",
+    "TestGraphParameters.*",
+    "TestMaterialBatching.*",
+    "TestPcgPlanLifecycle.*",
+    "TestCableGauge.*",
+    "TestRobotBenchmark.*"
+   ],
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "a solver-wide refactor with no feature scene: every quick window and pr-e2e case exercises it",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E of its own (P9a's E2E was the whole stage set); every daily job exercises it",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "state-capture",
+   "stage": "S-001",
+   "unit": [
+    "TestToolingInspection.*"
+   ],
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "a diagnostic capture tool, not a solver feature; no scene",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E (stage run waived by the user on 2026-11-06)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-axis",
+   "stage": "admittance",
+   "unit": [
+    "TestAxisAdmittance.*",
+    "TestAdmittanceFeedback.*",
+    "TestAdmittanceFeedbackCUDA.*"
+   ],
+   "pr": [
+    "admittance-hold/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/admittance-axis",
+    "inputs": [
+     "scripts/monolithic_reference/run_admittance_gripper.py"
+    ]
+   }
+  },
+  {
+   "id": "admittance-franka",
+   "stage": "admittance",
+   "unit": [
+    "TestFrankaAdmittance.*"
+   ],
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/admittance-franka",
+    "inputs": [
+     "scripts/monolithic_reference/run_franka_admittance.py"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case: the Franka sponge task needs 5250 steps (admittance E2)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-paper-box",
+   "stage": "admittance",
+   "unit": [
+    "TestPaperBox.*"
+   ],
+   "pr": [],
+   "daily": null,
+   "weekly": {
+    "job": "stage::fp64::feature/admittance-paper-box",
+    "inputs": [
+     "scripts/monolithic_reference/run_franka_admittance.py"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case (admittance E3, 5250 steps, FP64 only)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "accepted in FP64 only; runs in the weekly FP64 job (user D2, 2026-12-07)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "graspit-hand",
+   "stage": "admittance",
+   "unit": [
+    "TestGraspItAsset.*",
+    "TestHandRecords.*"
+   ],
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/graspit-hand",
+    "inputs": [
+     "scripts/monolithic_reference/run_graspit_hand.py"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case; needs the external GraspIt asset",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-hand-bottle",
+   "stage": "admittance",
+   "unit": [
+    "TestHandAdmittance.*",
+    "TestPlasticBottle.*"
+   ],
+   "pr": [],
+   "daily": null,
+   "weekly": {
+    "job": "stage::fp64::feature/admittance-hand-bottle",
+    "inputs": [
+     "scripts/monolithic_reference/run_hand_bottle.py"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case (admittance E5, FP64 only, known failure ADMITTANCE-HOLD-01)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "accepted in FP64 only and a known failure (ADMITTANCE-HOLD-01); weekly FP64 job (user D2)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "cloth-point-cloud",
+   "stage": "P9b",
+   "unit": [
+    "TestPointCloudResponse.*",
+    "TestPointCloudSolver.*",
+    "TestPointCloudRuntime.*",
+    "TestPointCloudSelfContact.*",
+    "TestClothSphereQuery.*",
+    "TestClothContactGeometry.*",
+    "TestClothPublication.*"
+   ],
+   "pr": [
+    "cloth-point-cloud/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-point-cloud",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_stack_sphere_mesh_v1.json",
+     "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "contact-tangent-curvature",
+   "stage": "S-002",
+   "unit": [
+    "TestSolverSlidingContact.test_curved_sliding_converges_*",
+    "TestContactComponents.test_curved_normal_tangent_*",
+    "TestSmoothSDF.test_smooth_contact_*"
+   ],
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::nightly",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/physical_gates_v2.json"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "guarded by the quick Sharpa windows (sharpa-close, sharpa-lift), not a pr-e2e case",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "cable-contact-self",
+   "stage": "P9c",
+   "unit": [
+    "TestMonolithicCableContact.*",
+    "TestCableContactGeometry.*",
+    "TestCableContactRuntime.*",
+    "TestMonolithicCableContactCUDA.*",
+    "TestCablePreconditioner.*"
+   ],
+   "pr": [
+    "cable-pile/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cable-contact-self",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "cable-contact-inter",
+   "stage": "P9c",
+   "unit": [
+    "TestCableContactRuntime.*"
+   ],
+   "pr": [
+    "cable-cross/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cable-contact-inter",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cable_contact_e4_cross_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "floating-base",
+   "stage": "P9d",
+   "unit": [
+    "TestJointFloatingBase.*",
+    "TestSolverFloatingBase.*",
+    "TestJointFloatingDrive.*"
+   ],
+   "pr": [
+    "floating-hold/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/floating-base",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "capsule-convex-contact",
+   "stage": "P9d",
+   "unit": [
+    "TestContactCapsule.*",
+    "TestContactConvexMesh.*",
+    "TestContactUnsupportedShapes.*"
+   ],
+   "pr": [
+    "convex-capsule-drop/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/capsule-convex-contact",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e1b_convex_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "same-tree-self-collision",
+   "stage": "P9d",
+   "unit": [
+    "TestContactSelfCollision.*",
+    "TestAllegroAsset.*"
+   ],
+   "pr": [
+    "fist-self/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/same-tree-self-collision",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "predictor-fallback",
+   "stage": "S-003",
+   "unit": [
+    "TestMonolithicSolverPredictorFallback.*"
+   ],
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no scene of its own: a restart path every pr case may take (quick reports fallbacks as a diagnostic)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E of its own (S-003 added none); every daily job may take the path",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "tet-contact",
+   "stage": "P9e",
+   "unit": [
+    "TestMonolithicTetMultibody.*",
+    "TestMonolithicContactTet.*",
+    "TestMonolithicContactTetGeometry.*"
+   ],
+   "pr": [
+    "tet-stack/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/tet-contact",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tet_contact_e3_bin_frozen_v2.json",
+     "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+    ]
+   }
+  },
+  {
+   "id": "rigid-stack",
+   "stage": "P6b",
+   "unit": [
+    "TestMonolithicRigidStack.*",
+    "TestRigidStackMonitoring.*"
+   ],
+   "pr": [
+    "rigid-stack-short/fp32"
+   ],
+   "daily": null,
+   "exempt": {
+    "daily": {
+     "reason": "the 64-box scene runs inside stage::fp32::nightly, registered for contact-tangent-curvature",
+     "approved": "user 2026-12-07"
+    }
+   }
+  }
+ ]
+}
