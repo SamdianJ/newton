@@ -3,6 +3,7 @@
 
 """Verify geometric welds and their signed world wrenches at the second anchor."""
 
+import itertools
 import unittest
 
 import numpy as np
@@ -125,10 +126,16 @@ def test_spatial_wrench(test, device):
         ("raw", "explicit", 0.0, pure),
         ("converted", "explicit", 0.0, pure),
     )
-    for route, target, scale, wrench in cases:
-        with test.subTest(route=route, target=target, torquescale=scale):
+    # FP32 widens the geometric and kinematic bounds by its rounding; the reaction bounds are unchanged.
+    tolerances = {
+        "fp64": {"gap": 1e-6, "rate": 2e-4, "frame": 2e-6, "force": 3e-4, "twist": 3e-3, "momentum": 2e-3},
+        "fp32": {"gap": 4e-6, "rate": 1e-3, "frame": 2e-5, "force": 1e-3, "twist": 5e-3, "momentum": 1e-2},
+    }
+    for (route, target, scale, wrench), precision in itertools.product(cases, tolerances):
+        tol = tolerances[precision]
+        with test.subTest(route=route, target=target, torquescale=scale, precision=precision):
             model, frames = pair_model(device, route, target=target, torquescale=scale)
-            solver = make_solver(model)
+            solver = make_solver(model, precision)
             h = 0.001
             state = solver.create_state(dt=h)
             poses = state.body_q.numpy().astype(float).copy()
@@ -156,15 +163,15 @@ def test_spatial_wrench(test, device):
                 poses = state.body_q.numpy().astype(float)
                 twist = state.body_qd.numpy().astype(float).ravel()
                 gap, point_jac_now = endpoint_kinematics(poses, anchors, local_com)
-                test.assertLess(np.linalg.norm(gap), 1e-6)
-                test.assertLess(np.linalg.norm(point_jac_now @ twist), 2e-4)
+                test.assertLess(np.linalg.norm(gap), tol["gap"])
+                test.assertLess(np.linalg.norm(point_jac_now @ twist), tol["rate"])
                 if scale:
                     orientation = [
                         rotation_matrix(p[3:]) @ rotation_matrix(np.array(s.q))
                         for p, s in zip(poses, frames, strict=True)
                     ]
-                    np.testing.assert_allclose(orientation[0], orientation[1], atol=2e-6)
-                    test.assertLess(np.linalg.norm(angular_jac @ twist), 2e-4)
+                    np.testing.assert_allclose(orientation[0], orientation[1], atol=tol["frame"])
+                    test.assertLess(np.linalg.norm(angular_jac @ twist), tol["rate"])
                 else:
                     test.assertGreater(np.linalg.norm(angular_jac @ twist), 1e-4)
                 if n == 0:
@@ -173,11 +180,13 @@ def test_spatial_wrench(test, device):
                     test.assertEqual(result["force"].shape, (1, 3))
                     test.assertEqual(result["torque"].shape, (1, 3))
                     force, couple = result["force"][0], result["torque"][0]
-                    np.testing.assert_allclose(force, reaction[:3], rtol=4e-3, atol=3e-4)
-                    np.testing.assert_allclose(couple, pure_couple, rtol=4e-3, atol=3e-4)
-                    test.assertLess(np.linalg.norm(twist / h - expected) / np.linalg.norm(expected), 3e-3)
+                    np.testing.assert_allclose(force, reaction[:3], rtol=4e-3, atol=tol["force"])
+                    np.testing.assert_allclose(couple, pure_couple, rtol=4e-3, atol=tol["force"])
+                    test.assertLess(np.linalg.norm(twist / h - expected) / np.linalg.norm(expected), tol["twist"])
                     inferred = M @ (twist / h) - wrench.ravel()
-                    np.testing.assert_allclose(inferred, point_jac.T @ force + angular_jac.T @ couple, atol=2e-3)
+                    np.testing.assert_allclose(
+                        inferred, point_jac.T @ force + angular_jac.T @ couple, atol=tol["momentum"]
+                    )
 
 
 def test_weld_frame_compatibility(test, device):
@@ -301,6 +310,96 @@ def test_off_manifold_rotation_columns(test, device):
     np.testing.assert_allclose(flipped_jac[-3:], jac[-3:], atol=1e-12)
 
 
+def articulated_weld(device):
+    """A two-hinge chain at finite angles whose second link is welded (native FIXED loop) to a free body B."""
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    options = {"armature": 0, "friction": 0, "damping": 0, "limit_ke": 0, "limit_kd": 0}
+    first = builder.add_link(mass=1.0, com=(0.2, 0.0, 0.0), inertia=wp.diag(wp.vec3(0.01, 0.02, 0.02)))
+    second = builder.add_link(mass=0.6, com=(0.0, 0.15, 0.0), inertia=wp.diag(wp.vec3(0.01, 0.005, 0.01)))
+    joints = [
+        builder.add_joint_revolute(-1, first, axis="z", **options),
+        builder.add_joint_revolute(
+            first, second, axis="x", parent_xform=wp.transform((0.4, 0.0, 0.0), wp.quat_identity()), **options
+        ),
+    ]
+    builder.add_articulation(joints)
+    builder.joint_q[:2] = [0.4, -0.7]
+    chain = builder.finalize(device="cpu")
+    fk = chain.state()
+    newton.eval_fk(chain, chain.joint_q, chain.joint_qd, fk)
+    link_poses = fk.body_q.numpy()
+    for body, pose in enumerate(link_poses):
+        builder.body_q[body] = wp.transform(*pose)
+    on_link = wp.transform((0.05, 0.3, 0.02), wp.quat_rpy(0.3, -0.2, 0.5))
+    on_body = wp.transform((-0.1, 0.04, 0.06), wp.quat_rpy(-0.4, 0.1, 0.2))
+    body_pose = wp.transform(*link_poses[second]) * on_link * wp.transform_inverse(on_body)
+    body = builder.add_body(
+        xform=body_pose, mass=0.8, com=(0.02, -0.01, 0.03), inertia=wp.diag(wp.vec3(0.004, 0.006, 0.005))
+    )
+    builder.add_joint_fixed(second, body, parent_xform=on_link, child_xform=on_body, label="weld")
+    return builder.finalize(device=device), second, body, on_link, on_body
+
+
+def test_articulated_endpoint(test, device):
+    """A weld endpoint on a rotating articulated link uses its angular columns with the right frame and sign."""
+    h = 1e-3
+    force, torque = np.array([0.6, -0.4, 0.9]), np.array([0.05, 0.08, -0.06])
+    tolerances = {"fp64": (1e-6, 2e-5, 1e-6, 2e-4), "fp32": (4e-6, 2e-4, 2e-5, 2e-3)}
+    for precision, (gap_tol, rate_tol, frame_tol, balance_tol) in tolerances.items():
+        with test.subTest(precision=precision):
+            model, link, body, on_link, on_body = articulated_weld(device)
+            solver = make_solver(model, precision)
+            state = solver.create_state(dt=h)
+            control = model.control()
+            drive = np.zeros(model.joint_dof_count)
+            drive[:2] = [0.8, -0.5]
+            control.joint_f.assign(drive)
+            mass = float(model.body_mass.numpy()[body])
+            local_com = model.body_com.numpy()[body].astype(float)
+            inertia = model.body_inertia.numpy()[body].astype(float)
+            wrench = np.zeros((model.body_count, 6))
+            wrench[body] = np.r_[force, torque]
+            for n in range(20):
+                previous = state.body_qd.numpy()[body].astype(float).copy()
+                state.body_f.assign(wrench)
+                solver.step(state, state, control, dt=h)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                poses, twists = state.body_q.numpy().astype(float), state.body_qd.numpy().astype(float)
+                frames = []
+                velocities = []
+                for index, local in ((link, on_link), (body, on_body)):
+                    pose = wp.transform(*poses[index])
+                    frame = pose * local
+                    frames.append(frame)
+                    arm = np.asarray(
+                        wp.transform_vector(pose, wp.vec3(*(np.asarray(local.p) - model.body_com.numpy()[index])))
+                    )
+                    velocities.append(twists[index, :3] + np.cross(twists[index, 3:], arm))
+                np.testing.assert_allclose(np.asarray(frames[1].p), np.asarray(frames[0].p), atol=gap_tol)
+                test.assertAlmostEqual(
+                    abs(float(np.dot(np.asarray(frames[1].q), np.asarray(frames[0].q)))), 1.0, delta=frame_tol
+                )
+                np.testing.assert_allclose(velocities[1], velocities[0], atol=rate_tol)
+                np.testing.assert_allclose(twists[body, 3:], twists[link, 3:], atol=rate_tol)
+                reaction = solver.get_constraint_forces(state)
+                test.assertTrue(reaction["valid"])
+                weld_force, weld_couple = reaction["force"][0], reaction["torque"][0]
+                # B is the second endpoint: the published wrench acts on it at its anchor.
+                np.testing.assert_allclose(
+                    mass * (twists[body, :3] - previous[:3]) / h, force + weld_force, atol=balance_tol, rtol=balance_tol
+                )
+                if n == 0:
+                    rotation = rotation_matrix(poses[body, 3:])
+                    world_inertia = rotation @ inertia @ rotation.T
+                    arm = rotation @ (np.asarray(on_body.p) - local_com)
+                    np.testing.assert_allclose(
+                        world_inertia @ (twists[body, 3:] - previous[3:]) / h,
+                        torque + np.cross(arm, weld_force) + weld_couple,
+                        atol=20 * balance_tol,
+                    )
+            test.assertGreater(float(np.linalg.norm(twists[link, 3:])), 1e-2)
+
+
 class TestWeldJoint(unittest.TestCase):
     def test_unknown_equality_endpoints(self):
         for kind in ("weld", "connect"):
@@ -327,5 +426,6 @@ for fn in (
     test_weld_frame_compatibility,
     test_world_support_wrench,
     test_off_manifold_rotation_columns,
+    test_articulated_endpoint,
 ):
     add_function_test(TestWeldJoint, fn.__name__, fn, devices=get_test_devices())

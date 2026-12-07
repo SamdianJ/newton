@@ -3,6 +3,7 @@
 
 """Check allowed D6 twists and constrained motion against independent rigid-body statics."""
 
+import itertools
 import unittest
 
 import numpy as np
@@ -71,13 +72,20 @@ def test_d6_reaction(test, device):
         _, _, vh = np.linalg.svd(axes, full_matrices=True)
         return vh[len(axes) :]
 
-    for linear, angular, q0 in cases:
-        with test.subTest(linear=len(linear), angular=len(angular)):
+    # FP32 bounds: coordinates by the 5e-7 m feasibility and FP32 rounding of the angles; reactions and
+    # accelerations by FP32 Newton's 1e-4 relative row tolerance.
+    tolerances = {
+        "fp64": {"q": 4e-7, "load": 2e-4, "twist": 4e-4, "rate": 5e-8, "free": 3e-6},
+        "fp32": {"q": 4e-6, "load": 1e-3, "twist": 2e-3, "rate": 2e-5, "free": 3e-5},
+    }
+    for (linear, angular, q0), precision in itertools.product(cases, tolerances):
+        tol = tolerances[precision]
+        with test.subTest(linear=len(linear), angular=len(angular), precision=precision):
             model, anchors, lt, at, j = fixture(device, linear, angular, q0)
-            solver = make_solver(model)
+            solver = make_solver(model, precision)
             st = solver.create_state(dt=h)
             qs, vs = model.joint_q_start.numpy()[j], model.joint_qd_start.numpy()[j]
-            np.testing.assert_allclose(st.joint_q.numpy()[qs:], q0, atol=4e-7)
+            np.testing.assert_allclose(st.joint_q.numpy()[qs:], q0, atol=tol["q"])
             poses = st.body_q.numpy().astype(float)
             travel, pj = endpoint_kinematics(poses, anchors, model.body_com.numpy())
             pj[:, 3:6] -= np.cross(np.eye(3), travel).T
@@ -99,16 +107,16 @@ def test_d6_reaction(test, device):
             solver.step(st, st, model.control(), dt=h)
             test.assertTrue(solver.last_stats.converged, solver.last_stats)
             reaction = solver.get_constraint_forces(st)
-            np.testing.assert_allclose(reaction["force"][0], force, atol=2e-4)
-            np.testing.assert_allclose(reaction["torque"][0], torque, atol=2e-4)
+            np.testing.assert_allclose(reaction["force"][0], force, atol=tol["load"])
+            np.testing.assert_allclose(reaction["torque"][0], torque, atol=tol["load"])
             twist = st.body_qd.numpy().astype(float).ravel()
-            np.testing.assert_allclose(twist / h, free + response @ lamb, atol=4e-4)
+            np.testing.assert_allclose(twist / h, free + response @ lamb, atol=tol["twist"])
             rates = np.r_[
                 np.linalg.lstsq(lt.T, pj @ twist, rcond=None)[0], np.linalg.lstsq(at.T, aj @ twist, rcond=None)[0]
             ]
-            np.testing.assert_allclose(st.joint_qd.numpy()[vs:], rates, atol=5e-8)
-            np.testing.assert_allclose(lt @ reaction["force"][0], 0, atol=3e-6)
-            np.testing.assert_allclose(at @ reaction["torque"][0], 0, atol=3e-6)
+            np.testing.assert_allclose(st.joint_qd.numpy()[vs:], rates, atol=tol["rate"])
+            np.testing.assert_allclose(lt @ reaction["force"][0], 0, atol=tol["free"])
+            np.testing.assert_allclose(at @ reaction["torque"][0], 0, atol=tol["free"])
             if not len(g):
                 test.assertEqual(solver._connections.dlambda.size, 0)
 

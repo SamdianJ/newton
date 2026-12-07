@@ -11,9 +11,11 @@ import warp as wp
 
 import newton
 from newton._src.solvers.monolithic import constraints
+from newton._src.solvers.monolithic.solver_monolithic import _StepFailure
 from newton.tests.test_monolithic_joint_ball import left_rotate
 from newton.tests.test_monolithic_joint_connect import endpoint_kinematics
 from newton.tests.test_monolithic_joint_floating_base import make_solver, rotation_matrix
+from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -255,6 +257,146 @@ def test_constrained_direction_failure_is_named(test, device):
     test.assertTrue(all(str(a["failure_reason"]).startswith("constraint_schur_factorization") for a in attempts))
 
 
+# Planar four-bar: crank O_A-B (a), coupler B-C (b), rocker O_D-C (c), ground O_A-O_D (d).
+FOUR_BAR = {"a": 0.4, "b": 1.0, "c": 0.8, "d": 1.0, "masses": (0.5, 1.0, 0.8)}
+
+
+def four_bar_point(theta):
+    """Joint C and the coupler and rocker angles for crank angle ``theta`` (upper assembly branch)."""
+    a, b, c, d = (FOUR_BAR[k] for k in "abcd")
+    crank = np.array([a * np.cos(theta), a * np.sin(theta)])
+    span = np.array([d, 0.0]) - crank
+    length = np.linalg.norm(span)
+    along = (b * b - c * c + length * length) / (2 * length)
+    point = crank + along * span / length + np.sqrt(b * b - along * along) * np.array([-span[1], span[0]]) / length
+    phi = np.arctan2(*(point - crank)[::-1])
+    psi = np.arctan2(point[1], point[0] - d)
+    return point, phi, psi
+
+
+def four_bar(device, theta=np.pi / 3):
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    a, b, c, d = (FOUR_BAR[k] for k in "abcd")
+    _, phi, psi = four_bar_point(theta)
+    options = {"axis": "z", "armature": 0, "friction": 0, "damping": 0, "limit_ke": 0, "limit_kd": 0}
+
+    def link(origin, angle, length, mass):
+        pose = wp.transform((*origin, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), float(angle)))
+        inertia = wp.diag(wp.vec3(1e-3, mass * length * length / 12, mass * length * length / 12))
+        return builder.add_link(xform=pose, mass=mass, com=(length / 2, 0.0, 0.0), inertia=inertia)
+
+    masses = FOUR_BAR["masses"]
+    crank = link((0.0, 0.0), theta, a, masses[0])
+    coupler = link((a * np.cos(theta), a * np.sin(theta)), phi, b, masses[1])
+    rocker = link((d, 0.0), psi, c, masses[2])
+    tip = wp.transform((a, 0.0, 0.0), wp.quat_identity())
+    joints = [
+        builder.add_joint_revolute(-1, crank, **options),
+        builder.add_joint_revolute(crank, coupler, parent_xform=tip, **options),
+    ]
+    builder.add_articulation(joints)
+    rocker_joint = builder.add_joint_revolute(
+        -1, rocker, parent_xform=wp.transform((d, 0.0, 0.0), wp.quat_identity()), **options
+    )
+    builder.add_articulation([rocker_joint])
+    builder.add_joint_revolute(
+        coupler,
+        rocker,
+        parent_xform=wp.transform((b, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform((c, 0.0, 0.0), wp.quat_identity()),
+        label="closure",
+        **options,
+    )
+    # The closure coordinate is the rocker's angle relative to the coupler.
+    builder.joint_q[:4] = [theta, phi - theta, psi, psi - phi]
+    return builder.finalize(device=device)
+
+
+def test_four_bar(test, device):
+    """A driven four-bar follows the circle-intersection kinematics; the rocker balances the loop force.
+
+    The rocker turns about its fixed pivot and carries only the closure force at C, so its discrete angular
+    momentum change per step equals the moment of the published force about the pivot.
+    """
+    c, d = FOUR_BAR["c"], FOUR_BAR["d"]
+    mass = FOUR_BAR["masses"][2]
+    pivot_inertia = mass * c * c / 12 + mass * (c / 2) ** 2
+    # I_D (w_new - w_old) / h matches the moment of the published load to about 0.065 * w * h relative: the
+    # integrator's first-order discretization of the pivot balance (measured at h = 2e-3 and 1e-3, both
+    # precisions; P11 PR-03). Here w * h <= 1e-3, so 2e-4 (FP64) and 3e-4 (FP32) leave a factor of three.
+    # The absolute part is twice Newton's row tolerance, rtol (1e-6, 1e-4) times the 5 N m drive.
+    drive = 5.0
+    h = 1e-3
+    for precision, angle_tol, rtol, atol in (
+        ("fp64", 2e-7, 2e-4, 2 * 1e-6 * drive),
+        ("fp32", 2e-5, 3e-4, 2 * 1e-4 * drive),
+    ):
+        with test.subTest(precision=precision):
+            model = four_bar(device)
+            solver = make_solver(model, precision)
+            state = solver.create_state(dt=h)
+            control = model.control()
+            torque = np.zeros(model.joint_dof_count)
+            torque[0] = drive
+            control.joint_f.assign(torque)
+            for _ in range(80):
+                rate = float(state.joint_qd.numpy()[2])
+                solver.step(state, state, control, dt=h)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                q = state.joint_q.numpy().astype(float)
+                point, phi, psi = four_bar_point(q[0])
+                np.testing.assert_allclose([q[0] + q[1], q[2], q[3]], [phi, psi, psi - phi], atol=angle_tol)
+                reaction = solver.get_constraint_forces(state)
+                test.assertTrue(reaction["valid"])
+                force = reaction["force"][0]
+                np.testing.assert_allclose(force[2], 0.0, atol=atol)
+                arm = point - np.array([d, 0.0])
+                moment = arm[0] * force[1] - arm[1] * force[0] + reaction["torque"][0][2]
+                change = pivot_inertia * (float(state.joint_qd.numpy()[2]) - rate) / h
+                np.testing.assert_allclose(change, moment, rtol=rtol, atol=atol)
+            # The crank turned far enough for the coupler to swing through a finite angle.
+            test.assertGreater(abs(q[0] - np.pi / 3), 0.05)
+
+
+def test_loop_rollback(test, device):
+    """A rejected candidate leaves no trace: the next step equals that of an identical run that never failed."""
+    applied = np.array([[1.2, -0.83, 0.61, 0.27, 0.47, -0.31], [-0.19, 0.62, 0.33, -0.12, 0.23, 0.17]])
+    for kind in (newton.JointType.REVOLUTE, newton.JointType.PRISMATIC):
+        with test.subTest(kind=kind):
+            runs = []
+            for fail in (False, True):
+                model, *_ = pair_model(device, kind)
+                solver = make_solver(model)
+                state = solver.create_state(dt=1e-3)
+                state.body_f.assign(applied)
+                solver.step(state, state, model.control(), dt=1e-3)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                if fail:
+                    before = snapshot(state)
+                    prior = solver.get_constraint_forces(state)
+                    with patch.object(
+                        solver, "_validate_final", side_effect=_StepFailure(solver.Status.NONFINITE, "rejected")
+                    ):
+                        solver.step(state, state, model.control(), dt=1e-3)
+                    test.assertTrue(solver.last_stats.rolled_back)
+                    assert_snapshot(test, state, before)
+                    after = solver.get_constraint_forces(state)
+                    test.assertEqual(after["generation"], prior["generation"])
+                    np.testing.assert_array_equal(after["force"], prior["force"])
+                    np.testing.assert_array_equal(after["torque"], prior["torque"])
+                solver.step(state, state, model.control(), dt=1e-3)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                runs.append((snapshot(state), solver.get_constraint_forces(state)))
+            (plain, plain_force), (retried, retried_force) = runs
+            test.assertEqual(plain.keys(), retried.keys())
+            # The publication counter also advances on the rejected attempt; every other array is identical.
+            test.assertGreater(retried.pop("history.force_generation")[0], plain.pop("history.force_generation")[0])
+            for name, value in plain.items():
+                np.testing.assert_array_equal(retried[name], value, err_msg=name)
+            np.testing.assert_array_equal(retried_force["force"], plain_force["force"])
+            np.testing.assert_array_equal(retried_force["torque"], plain_force["torque"])
+
+
 class TestScalarLoopJoint(unittest.TestCase):
     pass
 
@@ -266,5 +408,7 @@ for fn in (
     test_reversed_hinge_assembly,
     test_reversed_hinge_trial_is_rejected,
     test_constrained_direction_failure_is_named,
+    test_four_bar,
+    test_loop_rollback,
 ):
     add_function_test(TestScalarLoopJoint, fn.__name__, fn, devices=get_test_devices())

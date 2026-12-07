@@ -122,31 +122,35 @@ def test_moving_parent(test, device):
 
 
 def test_root_distance(test, device):
-    for has_tip in (False, True):
-        builder = newton.ModelBuilder(gravity=(0, 0, 0))
-        body = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(0.2)))
-        root = builder.add_joint_distance(-1, body, min_distance=-1.0, max_distance=1.0, label="root_rope")
-        joints = [root]
-        if has_tip:
-            tip = builder.add_link(mass=0.5, inertia=wp.diag(wp.vec3(0.1)))
-            joints.append(builder.add_joint_fixed(body, tip))
-        builder.add_articulation(joints)
-        builder.joint_q[:3] = [1.0, 0.0, 0.0]
-        model = builder.finalize(device=device)
-        solver = make_solver(model)
-        state = solver.create_state(dt=0.01)
-        ctrl = model.control()
-        ctrl.joint_f.assign([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        solver.step(state, state, ctrl, dt=0.01)
-        test.assertTrue(solver.last_stats.converged, solver.last_stats)
-        reaction = solver.get_distance_limits(state)
-        np.testing.assert_allclose(reaction["tension"], 2.0, atol=2e-5)
-        np.testing.assert_allclose(state.joint_qd.numpy(), 0.0, atol=2e-7)
-        ctrl.joint_f.assign([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        solver.step(state, state, ctrl, dt=0.01)
-        test.assertTrue(solver.last_stats.converged, solver.last_stats)
-        np.testing.assert_allclose(solver.get_distance_limits(state)["tension"], 0.0, atol=1e-5)
-        np.testing.assert_allclose(state.joint_qd.numpy()[0], -0.01 / (1.0 + 0.5 * has_tip), atol=2e-6)
+    # FP32: the active-set and crossing-plane tolerances of the rope, both directions of the load.
+    tolerances = {"fp64": (2e-5, 2e-7, 1e-5, 2e-6), "fp32": (2e-4, 2e-6, 1e-4, 2e-5)}
+    for precision, (tension_tol, rest_tol, slack_tol, rate_tol) in tolerances.items():
+        for has_tip in (False, True):
+            with test.subTest(precision=precision, has_tip=has_tip):
+                builder = newton.ModelBuilder(gravity=(0, 0, 0))
+                body = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(0.2)))
+                root = builder.add_joint_distance(-1, body, min_distance=-1.0, max_distance=1.0, label="root_rope")
+                joints = [root]
+                if has_tip:
+                    tip = builder.add_link(mass=0.5, inertia=wp.diag(wp.vec3(0.1)))
+                    joints.append(builder.add_joint_fixed(body, tip))
+                builder.add_articulation(joints)
+                builder.joint_q[:3] = [1.0, 0.0, 0.0]
+                model = builder.finalize(device=device)
+                solver = make_solver(model, precision)
+                state = solver.create_state(dt=0.01)
+                ctrl = model.control()
+                ctrl.joint_f.assign([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                solver.step(state, state, ctrl, dt=0.01)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                reaction = solver.get_distance_limits(state)
+                np.testing.assert_allclose(reaction["tension"], 2.0, atol=tension_tol)
+                np.testing.assert_allclose(state.joint_qd.numpy(), 0.0, atol=rest_tol)
+                ctrl.joint_f.assign([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                solver.step(state, state, ctrl, dt=0.01)
+                test.assertTrue(solver.last_stats.converged, solver.last_stats)
+                np.testing.assert_allclose(solver.get_distance_limits(state)["tension"], 0.0, atol=slack_tol)
+                np.testing.assert_allclose(state.joint_qd.numpy()[0], -0.01 / (1.0 + 0.5 * has_tip), atol=rate_tol)
 
 
 def test_tree_distance_lower_with_scalar_limits(test, device):

@@ -114,6 +114,13 @@ def test_single_joint_and_restart(test, device):
 
 
 def test_native_with_eliminated_endpoint(test, device):
+    """A hard cross-tree row whose leader is the follower of an eliminated same-tree mimic, both precisions."""
+    for precision, tol in (("fp64", 1e-6), ("fp32", 2e-5)):
+        with test.subTest(precision=precision):
+            _eliminated_endpoint(test, device, precision, tol)
+
+
+def _eliminated_endpoint(test, device, precision, tol):
     b = newton.ModelBuilder(gravity=(0, 0, 0))
     root = b.add_link()
     fixed = b.add_joint_fixed(-1, root)
@@ -127,18 +134,18 @@ def test_native_with_eliminated_endpoint(test, device):
     b.add_constraint_mimic(c, follower, coef1=-0.5, label="cross")
     b.add_constraint_mimic(follower, a, coef1=2, label="same")
     m = b.finalize(device=device)
-    s = make_solver(m)
+    s = make_solver(m, precision=precision)
     st = s.create_state(dt=0.01)
     ctrl = m.control()
     ctrl.joint_f.assign([6, 0, 0])
     s.step(st, st, ctrl, dt=0.01)
     test.assertTrue(s.last_stats.converged)
-    np.testing.assert_allclose(st.joint_qd.numpy(), [0.01, 0.02, -0.01], atol=1e-6)
+    np.testing.assert_allclose(st.joint_qd.numpy(), [0.01, 0.02, -0.01], atol=tol)
     result = s.get_mimic_forces(st)
     test.assertIn("cross", result["sources"][0])
     test.assertIn("same", result["sources"][1])
-    np.testing.assert_allclose(result["force"], [-1, 2.5], atol=1e-6)
-    np.testing.assert_allclose(result["leader_force"], [-0.5, -5], atol=1e-6)
+    np.testing.assert_allclose(result["force"], [-1, 2.5], atol=tol)
+    np.testing.assert_allclose(result["leader_force"], [-0.5, -5], atol=tol)
 
 
 def test_invalid_scalar_and_rollback(test, device):
