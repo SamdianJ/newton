@@ -19,7 +19,15 @@ from scripts.monolithic_reference import check_feature_guards as cfg
 COLLECTED = {"cpu": ["TestA.test_x", "TestA.test_y", "TestB.test_z"], "cuda": ["TestA.test_x_cuda_0"]}
 CASES = {"case-a/fp32"}
 M = cfg.MODULES
-TRACKED = {"fixtures/a.json", "fixtures/g.json", f"{M}/run_a.py", f"{M}/run_b.py", f"{M}/check_b.py"}
+TRACKED = {
+    "fixtures/a.json",
+    "fixtures/g.json",
+    f"{M}/run_a.py",
+    f"{M}/run_b.py",
+    f"{M}/check_b.py",
+    f"{M}/feature_verdict.py",
+}
+VERDICT_STEP = ["feature_verdict", "cable-criteria", "{output}/run/criteria.json", "--output", "{output}/verdict.json"]
 APPROVED = {"reason": "no E2E of its own", "approved": "user 2026-12-07"}
 ASSETS = {"data/inputs/a/mesh.obj", "data/inputs/a/sdf.npz", "data/inputs/tolerances.json"}
 SLOW = {"cpu": {"TestA.test_y", "TestB.test_slow"}, "cuda": set()}
@@ -33,7 +41,7 @@ def registry(**changes):
             "unit": {"cpu": ["TestA.test_x", "TestA.test_y"], "cuda": ["TestA.test_x_cuda_0"]},
             "pr": ["case-a/fp32"],
             "daily": {
-                "job": "stage::fp32::feature/a",
+                "job": "stage::fp32::other/a",
                 "inputs": ["fixtures/a.json", "fixtures/g.json"],
                 "command": [
                     ["run_a", "--recipe", "fixtures/a.json", "--gates", "fixtures/g.json", "--out", "{output}"]
@@ -50,7 +58,7 @@ def registry(**changes):
             "daily": None,
             "exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED), "daily": dict(APPROVED)},
             "weekly": {
-                "job": "stage::fp64::feature/b",
+                "job": "stage::fp64::other/b",
                 "inputs": ["fixtures/a.json", f"{M}/check_b.py"],
                 "command": [["run_b", "--out", "{output}"], ["check_b", "{output}"]],
                 "default_inputs": ["fixtures/a.json"],
@@ -84,8 +92,8 @@ class TestRegistryCheck(unittest.TestCase):
         self.assertEqual(
             summary,
             [
-                "FEATURE a unit cpu=2 (1 slow or skipped) cuda=1 pr=1 daily=stage::fp32::feature/a",
-                "FEATURE b unit cpu=1 cuda=0 pr=exempt daily=exempt weekly=stage::fp64::feature/b",
+                "FEATURE a unit cpu=2 (1 slow or skipped) cuda=1 pr=1 daily=stage::fp32::other/a",
+                "FEATURE b unit cpu=1 cuda=0 pr=exempt daily=exempt weekly=stage::fp64::other/b",
             ],
         )
 
@@ -134,7 +142,7 @@ class TestRegistryCheck(unittest.TestCase):
             },
             "assets must be a list": daily(assets="inputs/a"),
             "expected_s must be positive": daily(expected_s=0),
-            "repeated daily jobs": {
+            "repeated jobs": {
                 "1__daily": registry()["features"][0]["daily"],
                 "1__exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED)},
             },
@@ -202,6 +210,59 @@ class TestRegistryCheck(unittest.TestCase):
         before = registry(**daily(**job))
         self.assertEqual(cfg.weakened(before, registry(**change)), ["a adds exempt:daily-pending-asset:external/hand"])
 
+    def test_a_feature_job_ends_with_the_feature_verdict(self):
+        """A stage::<p>::feature/ job must write {output}/verdict.json with feature_verdict as its last step."""
+        command = [["run_a", "--recipe", "fixtures/a.json", "--gates", "fixtures/g.json", "--out", "{output}/run"]]
+        _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=command)))
+        self.assertIn(
+            "a: daily job stage::fp32::feature/a must end with feature_verdict ... --output {output}/verdict.json",
+            problems,
+        )
+        _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=[*command, VERDICT_STEP])))
+        self.assertEqual(problems, [])
+        wrong = [*command, [*VERDICT_STEP[:-1], "{output}/run/verdict.json"]]
+        _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=wrong)))
+        self.assertTrue(any("must end with feature_verdict" in p for p in problems), problems)
+
+    def test_extra_jobs(self):
+        """Extra jobs (a feature's other stage E2Es) are named under the feature, carry a role and open items, and are
+        checked like daily jobs."""
+        extra = {
+            "job": "stage::fp32::feature/a/e9",
+            "inputs": ["fixtures/a.json", "fixtures/g.json"],
+            "command": [["run_a", "fixtures/a.json", "fixtures/g.json", "--output", "{output}/run"], VERDICT_STEP],
+            "assets": [],
+            "expected_s": None,
+            "role": "gate",
+            "open_items": ["P9d-BOX-01"],
+        }
+        summary, problems = check(registry(**{"0__extra": [extra]}))
+        self.assertEqual(problems, [])
+        self.assertTrue(summary[0].endswith("daily=stage::fp32::other/a extra=1"), summary)
+        cases = {
+            "extra must be {'job': 'stage::fp32::feature/a/<job>'": dict(extra, job="stage::fp32::feature/b/e9"),
+            "role must be 'gate' or 'diagnostic'": dict(extra, role="observation"),
+            "open_items must be open-item ids": dict(extra, open_items=["box sinks"]),
+            "is diagnostic without an open item": dict(extra, role="diagnostic", open_items=[]),
+            "extra has unknown keys ['roles']": dict(extra, roles="gate"),
+            "must end with feature_verdict": dict(extra, command=extra["command"][:1]),
+            "extra input fixtures/x.json is not a tracked file": dict(
+                extra, inputs=[*extra["inputs"], "fixtures/x.json"]
+            ),
+        }
+        for message, job in cases.items():
+            with self.subTest(message):
+                _, problems = check(registry(**{"0__extra": [job]}))
+                self.assertTrue(any(message in p for p in problems), problems)
+        _, problems = check(registry(**{"0__extra": [dict(extra, job="stage::fp32::feature/a/e9"), extra]}))
+        self.assertIn("repeated jobs: ['stage::fp32::feature/a/e9']", problems)
+        _, problems = check(registry(**{"0__extra": "e9"}))
+        self.assertIn("a: extra must be a list of jobs", problems)
+        before = registry(**{"0__extra": [extra]})
+        self.assertIn("a drops extra:stage::fp32::feature/a/e9", cfg.weakened(before, registry()))
+        diagnostic = registry(**{"0__extra": [dict(extra, role="diagnostic")]})
+        self.assertEqual(cfg.weakened(before, diagnostic), ["a adds exempt:extra-diagnostic:stage::fp32::feature/a/e9"])
+
     def test_runner_gate_binding_and_default_inputs_pass(self):
         """A job whose gates are runner constants binds no .json file; a default input needs no argument."""
         weekly = dict(
@@ -223,7 +284,7 @@ class TestRegistryCheck(unittest.TestCase):
             {"version": 2, "features": [registry()["features"][0]]},
             {"version": 1, "features": "a"},
             {"version": 1, "features": ["a", {"stage": "P0"}]},
-            registry(**{"0__exempt": ["pr"], "0__daily": "stage::fp32::feature/a", "0__pr": "case-a/fp32"}),
+            registry(**{"0__exempt": ["pr"], "0__daily": "stage::fp32::other/a", "0__pr": "case-a/fp32"}),
             registry(
                 **{
                     "0__unit": {"cpu": "TestA.test_x", "cuda": [1]},
@@ -249,7 +310,7 @@ class TestRegistryCheck(unittest.TestCase):
         twin["features"].append(copy.deepcopy(twin["features"][0]))
         _, problems = check(twin)
         self.assertIn("repeated feature ids: ['a']", problems)
-        self.assertIn("repeated daily jobs: ['stage::fp32::feature/a']", problems)
+        self.assertIn("repeated jobs: ['stage::fp32::other/a']", problems)
         _, problems = check({"version": 1, "features": []})
         self.assertEqual(problems, ["the registry needs version 1 and a non-empty features list"])
 
@@ -284,7 +345,7 @@ class TestWeakening(unittest.TestCase):
                     ]
                 ]
             ),
-            "b drops weekly:stage::fp64::feature/b": {"1__weekly": None},
+            "b drops weekly:stage::fp64::other/b": {"1__weekly": None},
             "a adds exempt:pr": {"0__pr": [], "0__exempt": {"pr": dict(APPROVED)}},
         }
         for line, change in cases.items():

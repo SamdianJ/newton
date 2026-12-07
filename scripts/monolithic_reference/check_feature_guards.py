@@ -9,8 +9,10 @@ exemption, and every test, case, file and command the registry names exists (sta
 The registry (``fixtures/feature_guards.json``) lists per feature an ``id``, the ``stage`` that delivered it, ``unit``
 test ids per device (``{"cpu": [Class.method, ...], "cuda": [...]}``: CPU ids are collected with CUDA hidden, CUDA ids
 are CUDA tests in the sense of the pr tier's CUDA part; neither may be decorator-skipped), ``pr`` cases of the frozen
-pr-e2e manifest (``<id>/<precision>``), one ``daily`` CI job, an optional ``weekly`` FP64 job and optional
-``known_failures`` (open-item ids): ``{"job": "stage::fp32::<job>", "inputs": [repository paths], "command": [[module,
+pr-e2e manifest (``<id>/<precision>``), one ``daily`` CI job, an optional ``weekly`` FP64 job, optional
+``extra`` jobs (the feature's other stage E2Es: ``stage::fp32::feature/<id>/<name>``, each with ``role`` ``gate`` or
+``diagnostic`` and ``open_items`` naming a known failure or why it is diagnostic) and optional ``known_failures``
+(open-item ids): ``{"job": "stage::fp32::<job>", "inputs": [repository paths], "command": [[module,
 arg, ...], ...], "assets": [...], "expected_s": seconds | null}``. The command steps run
 ``scripts.monolithic_reference.<module>``; the CI job fills ``{output}`` and ``{assets}`` (the asset root
 ``asset/monolithic/data``). Every input must be a command argument, a step's module file or listed in
@@ -19,7 +21,9 @@ arg, ...], ...], "assets": [...], "expected_s": seconds | null}``. The command s
 the asset root) must have files in ``asset/monolithic/files.sha256``, unless ``pending_assets[<asset>] = {"reason",
 "approved"}`` says it is not published yet; every ``{assets}/<path>`` argument must lie in a listed asset (no bare
 ``{assets}``, no ``.`` or ``..`` segment), and a ``--negative <dir>`` (or ``--negative=<dir>``) argument needs an
-earlier step of the same module whose first argument is ``<dir>`` (the evaluation it reads). A tier without a guard (an empty
+earlier step of the same module whose first argument is ``<dir>`` (the evaluation it reads). A feature job
+(``stage::<precision>::feature/...``) must end with ``feature_verdict ... --output {output}/verdict.json``, the one
+file the CI reads. A tier without a guard (an empty
 ``unit`` device list, an empty ``pr`` list, a null ``daily``) needs ``exempt[<tier>] = {"reason", "approved"}`` with
 tiers ``unit-cpu``, ``unit-cuda``, ``pr`` and ``daily``; an exemption beside a guard is an error, as is a repeated
 feature id or daily job (the E4 judge refuses both), an unknown key or a tier value of the wrong type.
@@ -53,10 +57,12 @@ ASSET_MANIFEST = "asset/monolithic/files.sha256"  # its paths are relative to as
 DEVICES = ("cpu", "cuda")
 UNIT_KIND = {"cpu": "cpu-unit", "cuda": "cuda-affected"}  # the expected-skip kinds of each device's unit part
 TIERS = ("unit-cpu", "unit-cuda", "pr", "daily")
-JOB_PREFIX = {"daily": "stage::fp32::", "weekly": "stage::fp64::"}
+JOB_PREFIX = {"daily": "stage::fp32::", "weekly": "stage::fp64::", "extra": "stage::fp32::feature/"}
 TOP_KEYS = {"version", "note", "features"}
-FEATURE_KEYS = {"id", "stage", "unit", "pr", "daily", "weekly", "exempt", "known_failures"}
+FEATURE_KEYS = {"id", "stage", "unit", "pr", "daily", "weekly", "extra", "exempt", "known_failures"}
 JOB_KEYS = {"job", "inputs", "command", "assets", "expected_s", "default_inputs", "gate_binding", "pending_assets"}
+EXTRA_KEYS = JOB_KEYS | {"role", "open_items"}
+VERDICT = "{output}/verdict.json"  # the feature_verdict record every feature job writes; the CI reads only it
 OPEN_ITEM = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)+")
 
 
@@ -70,8 +76,9 @@ def _strings(value):
 
 
 def guards(registry):
-    """{feature id: (set of guard strings, set of exemptions)}: exempted tiers and ``<tier>-pending-asset:<asset>``
-    for an asset not yet published; the guard hook compares the same strings."""
+    """{feature id: (set of guard strings, set of exemptions)}: unit ids, pr cases, daily, weekly and extra jobs with
+    their inputs, assets and command steps; exempted tiers, ``<tier>-pending-asset:<asset>`` for an asset not yet
+    published and ``extra-diagnostic:<job>`` for a diagnostic extra job. The guard hook compares the same strings."""
     found = {}
     for feature in registry.get("features", []) if isinstance(registry, dict) else []:
         if not isinstance(feature, dict) or not isinstance(feature.get("id"), str):
@@ -92,6 +99,18 @@ def guards(registry):
             job = feature.get(tier) if isinstance(feature.get(tier), dict) else {}
             pending = job.get("pending_assets") if isinstance(job.get("pending_assets"), dict) else {}
             exempt |= {f"{tier}-pending-asset:{a}" for a in pending}
+        extras = feature.get("extra") if isinstance(feature.get("extra"), list) else []
+        for job in (e for e in extras if isinstance(e, dict) and isinstance(e.get("job"), str)):
+            name = job["job"]
+            items.add(f"extra:{name}")
+            items |= {f"extra-input:{name}:{p}" for p in _strings(job.get("inputs"))}
+            items |= {f"extra-asset:{name}:{a}" for a in _strings(job.get("assets"))}
+            command = job.get("command") if isinstance(job.get("command"), list) else []
+            items |= {f"extra-command:{name}:{json.dumps(s)}" for s in command}
+            if job.get("role") == "diagnostic":  # a gate job turned diagnostic no longer guards
+                exempt.add(f"extra-diagnostic:{name}")
+            pending = job.get("pending_assets") if isinstance(job.get("pending_assets"), dict) else {}
+            exempt |= {f"extra-pending-asset:{name}:{a}" for a in pending}
         found[feature["id"]] = (items, exempt)
     return found
 
@@ -155,10 +174,12 @@ def _asset_problems(label, tier, job, steps, asset_paths):
 
 
 def _job_problems(label, tier, job, tracked, asset_paths):
-    """Problems of one daily or weekly entry."""
-    if not isinstance(job, dict) or not str(job.get("job", "")).startswith(JOB_PREFIX[tier]):
-        return [f"{label}: {tier} must be {{'job': '{JOB_PREFIX[tier]}<job>', ...}} or null"]
-    found = [f"{label}: {tier} has unknown keys {sorted(set(job) - JOB_KEYS)}"] if set(job) - JOB_KEYS else []
+    """Problems of one daily, weekly or extra entry."""
+    prefix = f"{JOB_PREFIX[tier]}{label}/" if tier == "extra" else JOB_PREFIX[tier]
+    if not isinstance(job, dict) or not str(job.get("job", "")).startswith(prefix):
+        return [f"{label}: {tier} must be {{'job': '{prefix}<job>', ...}}" + ("" if tier == "extra" else " or null")]
+    keys = EXTRA_KEYS if tier == "extra" else JOB_KEYS
+    found = [f"{label}: {tier} has unknown keys {sorted(set(job) - keys)}"] if set(job) - keys else []
     inputs, command = job.get("inputs"), job.get("command")
     if not isinstance(inputs, list) or not inputs:
         found.append(f"{label}: {tier} job {job['job']} lists no input")
@@ -193,6 +214,10 @@ def _job_problems(label, tier, job, tracked, asset_paths):
             f"{label}: {tier} job {job['job']} binds no gate or recipe file (gate_binding 'runner' or a .json input)"
         )
     found += _asset_problems(label, tier, job, steps, asset_paths)
+    if "::feature/" in job["job"] and (
+        not steps or steps[-1][0] != "feature_verdict" or steps[-1][-2:] != ["--output", VERDICT]
+    ):
+        found.append(f"{label}: {tier} job {job['job']} must end with feature_verdict ... --output {VERDICT}")
     seconds = job.get("expected_s")
     if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0):
         found.append(f"{label}: {tier} expected_s must be positive seconds or null")
@@ -271,8 +296,25 @@ def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_ti
         for tier in ("daily", "weekly"):
             if feature.get(tier) is not None:
                 found += _job_problems(label, tier, feature[tier], tracked, asset_paths)
-                if tier == "daily" and isinstance(feature[tier], dict) and isinstance(feature[tier].get("job"), str):
+                if isinstance(feature[tier], dict) and isinstance(feature[tier].get("job"), str):
                     jobs.append(feature[tier]["job"])
+        extras = feature.get("extra", [])
+        if not isinstance(extras, list):
+            found.append(f"{label}: extra must be a list of jobs")
+            extras = []
+        for job in extras:
+            found += _job_problems(label, "extra", job, tracked, asset_paths)
+            if not isinstance(job, dict):
+                continue
+            if isinstance(job.get("job"), str):
+                jobs.append(job["job"])
+            items = job.get("open_items", [])
+            if job.get("role") not in ("gate", "diagnostic"):
+                found.append(f"{label}: extra {job.get('job')} role must be 'gate' or 'diagnostic'")
+            if not isinstance(items, list) or not all(isinstance(i, str) and OPEN_ITEM.fullmatch(i) for i in items):
+                found.append(f"{label}: extra {job.get('job')} open_items must be open-item ids")
+            elif job.get("role") == "diagnostic" and not items:
+                found.append(f"{label}: extra {job.get('job')} is diagnostic without an open item saying why")
         guarded["daily"] = feature.get("daily") is not None
         for tier in TIERS:
             if not guarded[tier] and tier not in exempt:
@@ -286,8 +328,9 @@ def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_ti
         pr = len(cases) if cases else "exempt"
         daily = feature["daily"].get("job") if isinstance(feature.get("daily"), dict) else "exempt"
         weekly = f" weekly={feature['weekly'].get('job')}" if isinstance(feature.get("weekly"), dict) else ""
-        summary.append(f"FEATURE {label} unit {counts} pr={pr} daily={daily}{weekly}")
-    for name, values in (("feature ids", ids), ("daily jobs", jobs)):
+        extra = f" extra={len(extras)}" if extras else ""
+        summary.append(f"FEATURE {label} unit {counts} pr={pr} daily={daily}{weekly}{extra}")
+    for name, values in (("feature ids", ids), ("jobs", jobs)):
         repeated = sorted({v for v in values if values.count(v) > 1}, key=str)
         if repeated:
             found.append(f"repeated {name}: {repeated}")

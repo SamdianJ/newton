@@ -194,6 +194,13 @@
       "fp32",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [],
@@ -243,6 +250,13 @@
       "5250",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -306,6 +320,13 @@
       "5250",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -364,6 +385,13 @@
       "contact",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -425,6 +453,13 @@
       "1400",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -587,11 +622,94 @@
       "25",
       "--output",
       "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-observation",
+      "{output}/summary.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [],
     "expected_s": 76
-   }
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e4-sphere",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_stack_sphere_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_stack",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_stack_sphere_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e5-table",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_stack",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    }
+   ]
   },
   {
    "id": "contact-tangent-curvature",
@@ -856,11 +974,106 @@
       "{output}/run",
       "--gates",
       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "cable-criteria",
+      "{output}/run/criteria.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [],
     "expected_s": 52
-   }
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cable-contact-self/e1-coil",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cable_contact_e1_coil_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_cable_contact",
+       "E1",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cable_contact_e1_coil_v1.json",
+       "--method",
+       "cable-contact",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "cable_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "cable-criteria",
+       "{output}/run/criteria.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cable-contact-self/e3-plectoneme",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cable_contact_e3_plectoneme_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_cable_contact",
+       "E3",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cable_contact_e3_plectoneme_v1.json",
+       "--method",
+       "cable-contact",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "cable_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "cable-criteria",
+       "{output}/run/criteria.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate"
+    }
+   ]
   },
   {
    "id": "cable-contact-inter",
@@ -965,6 +1178,13 @@
       "{output}/run",
       "--gates",
       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "cable-criteria",
+      "{output}/run/criteria.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [],
@@ -1104,13 +1324,63 @@
       "{output}/run",
       "--gates",
       "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
      "inputs/allegro_left"
     ],
     "expected_s": 220
-   }
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/floating-base/e2-chain",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/floating_chain_e2_v1.json",
+      "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_floating_hand",
+       "E2",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/floating_chain_e2_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "floating_hand_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "floating-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate",
+     "open_items": [
+      "P9d-BOX-01"
+     ]
+    }
+   ]
   },
   {
    "id": "capsule-convex-contact",
@@ -1193,6 +1463,13 @@
       "{output}/run",
       "--gates",
       "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -1302,6 +1579,13 @@
       "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json",
       "--negative",
       "{output}/off"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [
@@ -1623,11 +1907,112 @@
       "{output}/run",
       "--gates",
       "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     [
+      "feature_verdict",
+      "tet-criteria",
+      "{output}/run/criteria.json",
+      "--output",
+      "{output}/verdict.json"
      ]
     ],
     "assets": [],
     "expected_s": 1080
-   }
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/tet-contact/e1-stack",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/tet_contact_e1_stack_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "run_tet_contact",
+       "E1",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/tet_contact_e1_stack_frozen_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+       "--tet-contact",
+       "method",
+       "--precision",
+       "fp32",
+       "--device",
+       "cuda:0",
+       "--graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "tet_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "tet-criteria",
+       "{output}/run/criteria.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "gate",
+     "open_items": [
+      "P9e-STACK-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/tet-contact/e2-balls",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/tet_contact_e2_balls_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "run_tet_contact",
+       "E2",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/tet_contact_e2_balls_frozen_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+       "--tet-contact",
+       "method",
+       "--precision",
+       "fp32",
+       "--device",
+       "cuda:0",
+       "--graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "tet_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "tet-criteria",
+       "{output}/run/criteria.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": null,
+     "role": "diagnostic",
+     "open_items": [
+      "P9e-E2-01"
+     ]
+    }
+   ]
   },
   {
    "id": "rigid-stack",
