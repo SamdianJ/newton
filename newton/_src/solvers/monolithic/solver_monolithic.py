@@ -587,6 +587,14 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["connections"] = np.array(
                 [(*r.bodies, r.joint, *r.anchors[0], *r.anchors[1]) for r in point_rows]
             )
+        if any(r.frames is not None for r in point_rows):
+            self._coupled_config["weld_frames"] = np.array(
+                [
+                    (i, *r.frames[0], *r.frames[1], r.torque_scale)
+                    for i, r in enumerate(point_rows)
+                    if r.frames is not None
+                ]
+            )
         self._kinematics = self._make_kinematics(
             model,
             extra_config={
@@ -982,13 +990,18 @@ class SolverMonolithic(SolverBase):
             raise
 
     def get_constraint_forces(self, state):
-        """Return the accepted world forces acting on the second endpoint of each point connection [N]."""
+        """Return world force [N] and pure couple [N m] on the second anchor of each accepted connection."""
         history = self._states.validate(state)
         return {
             "sources": () if self._connections is None else tuple(c.source for c in self._connections.rows),
             "force": np.empty((0, 3), dtype=self._numpy_dtype)
             if self._connections is None
             else _diagnostic_snapshot(history.connection_force),
+            "torque": _diagnostic_snapshot(history.connection_torque)
+            if hasattr(history, "connection_torque")
+            else np.zeros(
+                (len(self._connections.rows) if self._connections is not None else 0, 3), dtype=self._numpy_dtype
+            ),
             "generation": int(history.force_generation.numpy()[0]),
             "valid": bool(history.force_valid.numpy()[0]),
         }
@@ -1631,6 +1644,8 @@ class SolverMonolithic(SolverBase):
         if self._connections is not None:
             self._connections.publish(self, state)
             arrays.append(history.connection_force)
+            if self._connections.has_weld:
+                arrays.append(history.connection_torque)
         if self._mimic is not None:
             self._mimic.publish(history.mimic_force)
             arrays.append(history.mimic_force)

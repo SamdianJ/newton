@@ -243,7 +243,9 @@ def _joint_layout(model):
         raise ValueError("Invalid joint_type")
     supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.FREE, JointType.D6]
     owned = _tree_joint_mask(model)
-    active_extra = np.flatnonzero(~owned & model.joint_enabled.numpy() & (types != JointType.BALL))
+    active_extra = np.flatnonzero(
+        ~owned & model.joint_enabled.numpy() & ~np.isin(types, [JointType.BALL, JointType.FIXED])
+    )
     if active_extra.size:
         j = active_extra[0]
         parent, child = model.joint_parent.numpy()[j], model.joint_child.numpy()[j]

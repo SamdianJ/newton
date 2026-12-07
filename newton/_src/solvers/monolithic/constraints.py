@@ -25,10 +25,12 @@ class Connection:
     bodies: tuple[int, int]
     anchors: tuple
     joint: int = -1
+    frames: tuple | None = None
+    torque_scale: float = 0.0
 
 
 def connections(model):
-    """Resolve active MJCF CONNECT rows and native tree-external BALL edges exactly once."""
+    """Resolve geometric equalities and native loop joints, deduplicating importer projections."""
     rows = []
     if not model.joint_count and not getattr(getattr(model, "mujoco", None), "equality_constraint_type", None):
         return rows
@@ -59,19 +61,39 @@ def connections(model):
             pose = body_ref[body]
             return wp.transformd(wp.vec3d(pose[:3]), wp.normalize(wp.quatd(pose[3:])))
 
-        for i in np.flatnonzero(raw.numpy() == EqType.CONNECT):
+        identity = np.array([0.0, 0.0, 0.0, 1.0])
+        raw_types = raw.numpy()
+        relposes = ns.equality_constraint_relpose.numpy()
+        scales = ns.equality_constraint_torquescale.numpy()
+        for i in np.flatnonzero(np.isin(raw_types, [EqType.CONNECT, EqType.WELD])):
+            kind = EqType(int(raw_types[i]))
+            weld = kind == EqType.WELD
             ends = int(a[i]), int(b[i])
-            label = f"MJCF CONNECT {ns.equality_constraint_label[i]!r} row {i}, endpoints {ends}"
+            label = f"MJCF {kind.name} {ns.equality_constraint_label[i]!r} row {i}, endpoints {ends}"
             j = int(targets[i])
             if target_kinds[i] == MjcEqualityTargetKind.JOINT:
-                if j in sources or not 0 <= j < len(kinds) or not outside[j] or kinds[j] != JointType.BALL:
+                expected = JointType.FIXED if weld else JointType.BALL
+                if j in sources or not 0 <= j < len(kinds) or not outside[j] or kinds[j] != expected:
                     raise ValueError(f"Invalid or repeated loop projection {j} for {label}")
                 if {parents[j], children[j]} != set(ends):
                     raise ValueError(f"Loop projection endpoints disagree for {label}")
                 sources.add(j)
             elif target_kinds[i] != MjcEqualityTargetKind.NONE or j != -1:
                 raise ValueError(f"Invalid loop projection for {label}")
-            if active[i]:
+            if active[i] and weld:
+                rel = relposes[i].astype(float)
+                if not np.isfinite(rel).all() or not np.isfinite(scales[i]) or scales[i] < 0:
+                    raise ValueError(f"Invalid weld target or torquescale for {label}")
+                # A weld anchor is on body2. An all-zero target quaternion selects the reference pose.
+                norm = np.linalg.norm(rel[3:])
+                if norm == 0:
+                    ref = wp.transform_inverse(reference(ends[0])) * reference(ends[1])
+                    first = np.asarray(wp.transform_point(ref, wp.vec3d(local[i])), dtype=float)
+                    orient = np.asarray(ref.q, dtype=float)
+                else:
+                    first, orient = rel[:3], rel[3:] / norm
+                rows.append(Connection(label, ends, (first, local[i]), j, (orient, identity), float(scales[i])))
+            elif active[i]:
                 anchor = wp.vec3d(local[i])
                 other = (
                     anchor2[i]
@@ -79,15 +101,17 @@ def connections(model):
                     else wp.transform_point(wp.transform_inverse(reference(ends[1])) * reference(ends[0]), anchor)
                 )
                 rows.append(Connection(label, ends, (local[i].astype(float), np.asarray(other, dtype=float)), j))
-    for j in np.flatnonzero(outside & enabled & (kinds == JointType.BALL)):
+    for j in np.flatnonzero(outside & enabled & np.isin(kinds, [JointType.BALL, JointType.FIXED])):
         if j not in sources:
             ends = int(parents[j]), int(children[j])
             rows.append(
                 Connection(
-                    f"Newton BALL {model.joint_label[j]!r} index {j}, endpoints {ends}",
+                    f"Newton {JointType(int(kinds[j])).name} {model.joint_label[j]!r} index {j}, endpoints {ends}",
                     ends,
                     (xp[j, :3], xc[j, :3]),
                     int(j),
+                    (xp[j, 3:], xc[j, 3:]) if kinds[j] == JointType.FIXED else None,
+                    1.0 if kinds[j] == JointType.FIXED else 0.0,
                 )
             )
     for row in rows:
@@ -96,6 +120,10 @@ def connections(model):
             raise ValueError(f"Invalid body index for {row.source}")
         if min(a, b) >= 0 and model.body_world.numpy()[a] != model.body_world.numpy()[b]:
             raise ValueError(f"Constraint endpoints belong to different worlds for {row.source}")
+        if row.frames is not None:
+            frames = np.asarray(row.frames, dtype=float)
+            if not np.isfinite(frames).all() or np.any(abs(np.linalg.norm(frames, axis=1) - 1.0) > 1e-5):
+                raise ValueError(f"Invalid weld frame for {row.source}")
         if a == b or not np.isfinite(row.anchors).all():
             raise ValueError(f"Invalid endpoints or anchors for {row.source}")
     return rows
@@ -176,7 +204,9 @@ class PointConnections:
         k, rigid = solver._kinematics, solver._rigid
         self.k, self.rigid = k, rigid
         self.q_rows = np.array(solver._layout.articulation_indices(), dtype=int)
-        self.loop_joints = [r.joint for r in rows if r.joint >= 0]
+        self.loop_joints = [r.joint for r in rows if r.joint >= 0 and r.frames is None]
+        self.welds = [i for i, r in enumerate(rows) if r.frames is not None and r.torque_scale > 0]
+        self.has_weld = any(r.frames is not None for r in rows)
         self.loop_data = []
         self.loop_dofs = np.empty((0, 3), dtype=int)
         if self.loop_joints:
@@ -231,6 +261,9 @@ class PointConnections:
         self.columns = wp.zeros(len(ends), dtype=k.vector, device=k.device)
         self.indices_host = np.asarray(ends, dtype=int) // 2, np.asarray(global_rows, dtype=int)
         self.weights = np.asarray(weights, dtype=k.numpy_dtype)
+        self.end_ids = np.asarray(ends, dtype=int)
+        self.col_ids = np.asarray(columns, dtype=int)
+        self.kind_ids = np.asarray(kinds, dtype=int)
         self.raw_rows = np.asarray(raw_rows, dtype=int)
         self.signs = np.asarray(signs, dtype=k.numpy_dtype)
         # A velocity impulse couples every DoF in either endpoint's mechanical tree.
@@ -257,7 +290,7 @@ class PointConnections:
         self.response = wp.zeros_like(self.rhs)
         self.loads = {}
         self.geometry = {}
-        self.dlambda = np.zeros(3 * len(rows), dtype=self.dtype)
+        self.dlambda = np.zeros(3 * (len(rows) + len(self.welds)), dtype=self.dtype)
 
     def evaluate(self, state):
         k, r = self.k, self.rigid
@@ -278,7 +311,56 @@ class PointConnections:
         points = self.points.numpy().reshape(-1, 2, 3)
         jac = np.zeros((len(self.rows), self.size, 3), dtype=self.dtype)
         np.add.at(jac, self.indices_host, self.weights[:, None] * self.columns.numpy())
-        return points[:, 0] - points[:, 1], jac.transpose(0, 2, 1).reshape(-1, self.size)
+        gap = points[:, 0] - points[:, 1]
+        if self.welds:
+            angular_gap, angular_jac = self.rotation_rows(state)
+            gap, jac = np.concatenate((gap, angular_gap)), np.concatenate((jac, angular_jac))
+        return gap, jac.transpose(0, 2, 1).reshape(-1, self.size)
+
+    def rotation_rows(self, state):
+        # Normalize each positive torquescale row into angular units. Hard equality and the world
+        # reaction are invariant to that scaling. Zero torquescale has no rotational rows.
+        k = self.k
+        poses, rigid = k.poses.numpy(), state._monolithic_coupled.rigid_rotation.numpy()
+
+        def orientation(b):
+            if b < 0:
+                return wp.quatd(0.0, 0.0, 0.0, 1.0)
+            if b in self.rigid_map:
+                return wp.quatd(rigid[self.rigid_map[b]])
+            return wp.quatd(poses[self.support[b][0], 3:])
+
+        jw = k.jw.numpy().reshape(-1, 3)
+        angular = np.zeros((len(self.end_ids), 3), dtype=self.dtype)
+        art = self.kind_ids[self.end_ids] == 0
+        angular[art] = jw[self.col_ids[art]]
+        rot = ~art & (self.col_ids >= 3)
+        angular[rot] = np.eye(3)[self.col_ids[rot] - 3]
+        self.angular_columns = angular
+        self.couple_maps = np.zeros((len(self.welds), 3, 3), dtype=self.dtype)
+        gaps = np.empty((len(self.welds), 3), dtype=self.dtype)
+        jac = np.zeros((len(self.welds), self.size, 3), dtype=self.dtype)
+        for i, j in enumerate(self.welds):
+            row = self.rows[j]
+            a, b = [
+                wp.normalize(orientation(body) * wp.quatd(frame))
+                for body, frame in zip(row.bodies, row.frames, strict=True)
+            ]
+            q = np.asarray(wp.normalize(wp.quat_inverse(b) * a), dtype=float)
+            if q[3] < 0:
+                q = -q
+            v, w = q[:3], q[3]
+            skew = np.cross(np.eye(3), v)
+            # d(2 vec(q)) = (wI - [v]x) R_B^T (omega_A - omega_B).
+            rot_b = np.asarray(wp.quat_to_matrix(b), dtype=float).reshape(3, 3)
+            matrix = (w * np.eye(3) - skew) @ rot_b.T
+            self.couple_maps[i] = matrix.T
+            gaps[i] = 2 * v
+            selected = self.indices_host[0] == j
+            np.add.at(
+                jac[i], self.indices_host[1][selected], self.weights[selected, None] * (angular[selected] @ matrix.T)
+            )
+        return gaps, jac
 
     def check_control(self, control):
         if self.loop_dofs.size and np.any(control.joint_f.numpy()[self.loop_dofs]):
@@ -297,7 +379,8 @@ class PointConnections:
         self.k.evaluate_state(state)
         gap, jac = self.evaluate(state)
         speed = (jac @ self.native_velocity(state)).reshape(-1, 3)
-        for row, g, v in zip(self.rows, gap, speed, strict=True):
+        groups = [*self.rows, *(self.rows[i] for i in self.welds)]
+        for row, g, v in zip(groups, gap, speed, strict=True):
             if np.max(abs(g)) > max(2e-7, self.tolerance) or np.max(abs(v)) > 2e-6:
                 raise ValueError(f"Incompatible initial position or velocity for {row.source}: gap {g}, velocity {v}")
         self.publish_loop_coordinates(state)
@@ -349,7 +432,17 @@ class PointConnections:
         multipliers = load.reshape(-1, 3)[self.indices_host[0]]
         force = np.zeros(self.size, dtype=self.dtype)
         np.add.at(force, self.raw_rows, self.signs * np.einsum("ij,ij->i", self.columns.numpy(), multipliers))
+        if self.welds:
+            couples = self.world_couples(load)
+            contribution = self.signs * np.einsum("ij,ij->i", self.angular_columns, couples[self.indices_host[0]])
+            np.add.at(force, self.raw_rows, contribution)
         return force
+
+    def world_couples(self, load):
+        result = np.zeros((len(self.rows), 3), dtype=self.dtype)
+        if self.welds:
+            result[self.welds] = np.einsum("nij,nj->ni", self.couple_maps, load.reshape(-1, 3)[len(self.rows) :])
+        return result
 
     def add_residual(self, residual, magnitude):
         wp.launch(_add_full_force, self.size, [self.full_force, residual, magnitude], device=self.k.device)
@@ -534,4 +627,7 @@ class PointConnections:
     def publish(self, solver, state):
         impulse = self.velocity_projection(solver, state)
         self.publish_loop_coordinates(state)
-        state._monolithic_coupled.connection_force.assign((self.loads[id(state)] + impulse / solver._dt).reshape(-1, 3))
+        load = self.loads[id(state)] + impulse / solver._dt
+        state._monolithic_coupled.connection_force.assign(load.reshape(-1, 3)[: len(self.rows)])
+        if self.has_weld:
+            state._monolithic_coupled.connection_torque.assign(self.world_couples(load))

@@ -377,17 +377,26 @@ Reset clears these reactions and checkpoints restore them.
 
 An affine two-joint MJCF equality uses the same hard coupling, including with
 a projected Newton mimic. MuJoCo compliance parameters do not enter this hard
-constraint. Active WELD, polynomial and single-joint equalities and cross-tree mimic
+constraint. Active polynomial and single-joint equalities and cross-tree mimic
 currently produce a construction error.
 
-Hard point connections
-^^^^^^^^^^^^^^^^^^^^^^
+Hard point and frame connections
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 An MJCF CONNECT or a native tree-external BALL joint constrains two anchor
 points to coincide and leaves their relative rotation free. The endpoints can
 belong to the same tree, separate trees, independent rigid actors or the world.
 A converted MJCF row and its projected joint contribute one constraint.
 Initialize both anchors at the same world point with matching point velocities.
+
+An MJCF WELD or a tree-external FIXED joint also aligns the two constraint
+frames and their angular velocities. Native FIXED uses both authored joint
+transforms. A body-based WELD places its anchor on body2. If the reference
+quaternion is all zero, the reference body poses supply the matching point on
+body1 and the relative rotation. An explicit target gives the point on body1
+and body2's orientation relative to body1. A site-based WELD aligns the two
+local site frames. A zero ``torquescale`` leaves the relative rotation free.
+Positive values enforce the same hard orientation after row normalization.
 
 The solver reuses the current positive-definite mechanical operator for the
 constraint directions and solves a small dense Schur system. Dependent rows
@@ -399,7 +408,9 @@ hard connection law.
 ``get_constraint_forces(state)`` returns a world force in N on each second
 endpoint, ordered by source. The first endpoint receives its opposite. Both
 forces act at their own anchor, with the corresponding moment about the body COM.
-Generation and validity follow contact force publication. A native or converted
+The ``torque`` entry is the world-space pure couple in N·m acting on the
+second anchor. Add the moment of the anchor force to obtain its torque about
+the body COM. Generation and validity follow contact force publication. A native or converted
 BALL loop also publishes its relative quaternion and relative angular velocity.
 
 With scalar implicit drives enabled, POSITION damps the actual velocity toward

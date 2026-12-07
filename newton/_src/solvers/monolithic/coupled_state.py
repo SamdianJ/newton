@@ -76,6 +76,8 @@ class CoupledState(ArticulationState):
         )
         if connections is not None:
             self.schema["connection_force"] = ((len(connections.rows),), self.vector)
+            if connections.has_weld:
+                self.schema["connection_torque"] = ((len(connections.rows),), self.vector)
         if mimic is not None:
             # No version change: the checkpoint field set (mimic_force present or not) and the configuration digest
             # (which carries the mimic relations) already reject a checkpoint from a different transmission.
@@ -352,6 +354,8 @@ class CoupledState(ArticulationState):
     def _reset(self, state, *, dt):
         if self.connections is not None:
             getattr(state, self.namespace).connection_force.zero_()
+            if self.connections.has_weld:
+                getattr(state, self.namespace).connection_torque.zero_()
         if self.mimic is not None:
             self.mimic.check_state(state)
             self.mimic.expand(state)

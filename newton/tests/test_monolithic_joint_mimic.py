@@ -48,13 +48,13 @@ def test_mimic_load(test, device):
 
 
 def test_equality_import(test, device):
-    """Reject enabled geometric equalities before stepping and identify the original input."""
+    """Keep an active geometric equality alongside a native mimic."""
     kind = EqType.WELD
     builder, _ = sliders()
     _register_equality_constraint_attributes(builder)
     _add_equality_constraint(builder, kind, body1=1, body2=2, label="closure")
-    with test.assertRaisesRegex(ValueError, rf"{kind.name}.*closure.*1.*2"):
-        SolverMonolithic(builder.finalize(device=device), friction_velocity_scale=0.01)
+    solver = SolverMonolithic(builder.finalize(device=device), friction_velocity_scale=0.01)
+    test.assertEqual(len(solver._connections.rows), 1)
 
 
 def test_chain_and_checkpoint(test, device):
@@ -223,15 +223,15 @@ def test_massless_follower(test, device):
 
 def test_cross_tree_raw_rows(test, device):
     """Identify every enabled cross-tree equality in the original two-slider reproducer."""
-    for kind in (EqType.WELD, EqType.JOINT):
-        b = newton.ModelBuilder(gravity=(0, 0, 0))
-        for _ in range(2):
-            body = b.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
-            b.add_articulation([b.add_joint_prismatic(-1, body, axis="x", limit_ke=0, limit_kd=0)])
-        _register_equality_constraint_attributes(b)
-        _add_equality_constraint(b, kind, body1=0, body2=1, joint1=0, joint2=1, polycoef=[0, 1, 0, 0, 0], label="cross")
-        with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*cross.*0.*1"):
-            SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+    kind = EqType.JOINT
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    for _ in range(2):
+        body = b.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+        b.add_articulation([b.add_joint_prismatic(-1, body, axis="x", limit_ke=0, limit_kd=0)])
+    _register_equality_constraint_attributes(b)
+    _add_equality_constraint(b, kind, body1=0, body2=1, joint1=0, joint2=1, polycoef=[0, 1, 0, 0, 0], label="cross")
+    with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*cross.*0.*1"):
+        SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
 
 
 def test_equal_labels(test, device):
@@ -261,8 +261,9 @@ def test_projected_closures(test, device):
     b, _ = sliders()
     _register_equality_constraint_attributes(b)
     mjc_add_equality_loop_joint(b, kind, 1, 2, wp.vec3(0), wp.transform_identity(), 1, "closure", True, {})
-    with test.assertRaisesRegex(ValueError, rf"MJCF {kind.name}.*closure.*1.*2.*projection"):
-        SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+    solver = SolverMonolithic(b.finalize(device=device), friction_velocity_scale=0.01)
+    test.assertEqual(len(solver._connections.rows), 1)
+    test.assertIn("MJCF WELD", solver._connections.rows[0].source)
 
 
 def test_offset_wrench(test, device):
