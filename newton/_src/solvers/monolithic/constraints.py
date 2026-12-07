@@ -211,8 +211,10 @@ def _columns(
 @wp.kernel
 def _add_full_force(load: wp.array[Any], residual: wp.array[Any], magnitude: wp.array[Any]):
     i = wp.tid()
-    residual[i] += load[i]
-    magnitude[i] += wp.abs(load[i])
+    # One thread per row: plain read-modify-write keeps the determinism guard's
+    # ban on floating-point atomics (Warp compiles ``a[i] += v`` to an atomic).
+    residual[i] = residual[i] + load[i]
+    magnitude[i] = magnitude[i] + wp.abs(load[i])
 
 
 def _schur_direction(jac, schur, rhs, dtype):
