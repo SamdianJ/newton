@@ -2462,6 +2462,9 @@ def parse_mjcf(
 
                 body1_idx = equality_body(body1_name, common)
                 body2_idx = equality_body(body2_name, common)
+                if body1_idx == -1:
+                    # The anchor is a world point; body2's point follows from its placed pose.
+                    anchor_vec = wp.transform_point(xform, anchor_vec)
 
                 if convert_mjc_equality_constraints:
                     add_converted_loop_joint(

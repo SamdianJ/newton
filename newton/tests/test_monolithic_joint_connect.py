@@ -483,6 +483,67 @@ def test_same_tree_load_rounding_magnitude(test, device):
                 np.testing.assert_allclose(magnitude, [root, hinge], rtol=1e-5)
 
 
+# The tool rotates (x, y, z) into (z, x, y); its site and the world site both lie at (1.5, 2.25, -0.5).
+CONNECTED_MODEL = """<mujoco><option gravity="0 0 0"/><worldbody>
+  <site name="support" pos="1.5 2.25 -.5"/>
+  <body name="tool" pos="1 2 -1" quat=".5 .5 .5 .5"><freejoint/>
+    <inertial pos="0 0 0" mass="1" diaginertia=".2 .3 .4"/>
+    <site name="tool_site" pos=".25 .5 .5"/>
+  </body></worldbody><equality>
+    <connect name="world_body" body1="world" body2="tool" anchor="1.5 2.25 -.5"/>
+    <connect name="tool_body" body1="tool" body2="world" anchor=".25 .5 .5"/>
+    <connect name="world_B" site1="tool_site" site2="support"/>
+    <connect name="world_A" site1="support" site2="tool_site"/>
+  </equality></mujoco>"""
+
+
+def test_world_connect_placement(test, device):
+    """World-side CONNECT points move with add_mjcf, add_builder and add_world placements."""
+
+    def check(model, placements):
+        solver = make_solver(model)
+        state = solver.create_state(dt=1e-3)
+        force = np.array([0.8, -0.6, 1.2])
+        wrenches = []
+        for placement in placements:
+            point = np.asarray(wp.transform_point(placement, wp.vec3(1.5, 2.25, -0.5)))
+            com = np.asarray(wp.transform_point(placement, wp.vec3(1.0, 2.0, -1.0)))
+            np.testing.assert_allclose(state.body_q.numpy()[len(wrenches), :3], com, atol=1e-6)
+            # No moment about the pivot: the tool stays at rest and the pins carry the force.
+            wrenches.append(np.r_[force, np.cross(point - com, force)])
+        state.body_f.assign(np.asarray(wrenches))
+        solver.step(state, state, model.control(), dt=1e-3)
+        test.assertTrue(solver.last_stats.converged, solver.last_stats)
+        np.testing.assert_allclose(state.body_qd.numpy(), 0.0, atol=1e-6)
+        reaction = solver.get_constraint_forces(state)
+        test.assertEqual(len(reaction["sources"]), 4 * len(placements))
+        # The world is the second endpoint of tool_body and world_B: it receives +force.
+        signs = np.tile([[-1], [1], [1], [-1]], (len(placements), 1))
+        np.testing.assert_allclose(reaction["force"], signs * force / 4, atol=2e-5)
+
+    placement = wp.transform((3.0, 2.0, 1.0), wp.quat(0.5, -0.5, 0.5, 0.5))
+    second = wp.transform((-1.0, 0.25, 2.0), wp.quat(-0.5, 0.5, 0.5, 0.5))
+    for converted in (False, True):
+        options = {"convert_mjc_equality_constraints": converted}
+        with test.subTest(route="import", converted=converted):
+            direct = newton.ModelBuilder(gravity=(0, 0, 0))
+            direct.add_mjcf(CONNECTED_MODEL, xform=placement, **options)
+            check(direct.finalize(device=device), [placement])
+        source = newton.ModelBuilder(gravity=(0, 0, 0))
+        source.add_mjcf(CONNECTED_MODEL, **options)
+        with test.subTest(route="add_builder", converted=converted):
+            copies = newton.ModelBuilder(gravity=(0, 0, 0))
+            copies.add_builder(source, xform=placement, label_prefix="one")
+            copies.add_builder(source, xform=second, label_prefix="two")
+            check(copies.finalize(device=device), [placement, second])
+        with test.subTest(route="add_world", converted=converted):
+            world = newton.ModelBuilder(gravity=(0, 0, 0))
+            world.add_world(source, xform=second)
+            check(world.finalize(device=device), [second])
+        with test.subTest(route="original", converted=converted):
+            check(source.finalize(device=device), [wp.transform_identity()])
+
+
 class TestConnectJoint(unittest.TestCase):
     pass
 
@@ -496,5 +557,6 @@ for fn in (
     test_pinned_sliders_with_disparate_masses,
     test_mimic_and_endpoint_force_balance,
     test_same_tree_load_rounding_magnitude,
+    test_world_connect_placement,
 ):
     add_function_test(TestConnectJoint, fn.__name__, fn, devices=get_test_devices())

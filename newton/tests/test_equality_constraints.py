@@ -612,6 +612,89 @@ class TestEqualityConstraints(unittest.TestCase):
         model = builder.finalize()
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
 
+    def test_world_equality_points_follow_placement(self):
+        """World-side WELD and CONNECT points move with add_mjcf, add_builder and replicate placements."""
+        xml = """<mujoco><worldbody>
+          <site name="support" pos="1.5 2.25 -.5"/>
+          <body name="tool" pos="1 2 -1" quat=".5 .5 .5 .5"><freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia=".2 .3 .4"/>
+            <site name="tool_site" pos=".25 .5 .5"/>
+          </body></worldbody><equality>
+            <weld name="weld" body1="tool" anchor="1.5 2.25 -.5" relpose=".25 .5 .5 .5 -.5 -.5 -.5"/>
+            <connect name="pin" body1="world" body2="tool" anchor="1.5 2.25 -.5"/>
+            <connect name="site_pin" site1="tool_site" site2="support"/>
+          </equality></mujoco>"""
+        point = wp.vec3(1.5, 2.25, -0.5)
+        relpose_q = wp.quat(-0.5, -0.5, -0.5, 0.5)
+        placement = wp.transform((3.0, 2.0, 1.0), wp.quat(0.5, -0.5, 0.5, 0.5))
+
+        def builder():
+            result = newton.ModelBuilder()
+            newton.solvers.SolverMuJoCo.register_custom_attributes(result)
+            return result
+
+        def check(model, placements):
+            ns = model.mujoco
+            anchor, anchor2 = ns.equality_constraint_anchor.numpy(), ns.equality_constraint_anchor2.numpy()
+            relpose = ns.equality_constraint_relpose.numpy()
+            labels = [str(label).rsplit("/", 1)[-1] for label in ns.equality_constraint_label]
+            self.assertEqual(len(anchor), 3 * len(placements))
+            for world, place in enumerate(placements):
+                block = labels[3 * world : 3 * world + 3]
+                weld, pin, site_pin = (3 * world + block.index(name) for name in ("weld", "pin", "site_pin"))
+                placed = np.asarray(wp.transform_point(place, point))
+                np.testing.assert_allclose(anchor[weld], placed, atol=1e-5)
+                np.testing.assert_allclose(relpose[weld, :3], (0.25, 0.5, 0.5), atol=1e-6)
+                target = np.asarray(relpose_q * wp.quat_inverse(place.q))
+                self.assertAlmostEqual(abs(float(np.dot(relpose[weld, 3:], target))), 1.0, places=6)
+                np.testing.assert_allclose(anchor[pin], placed, atol=1e-5)
+                np.testing.assert_allclose(anchor2[site_pin], placed, atol=1e-5)
+
+        source = builder()
+        source.add_mjcf(xml, convert_mjc_equality_constraints=False)
+        with self.subTest(route="add_mjcf"):
+            direct = builder()
+            direct.add_mjcf(xml, xform=placement, convert_mjc_equality_constraints=False)
+            check(direct.finalize(device="cpu"), [placement])
+        with self.subTest(route="add_builder"):
+            placed = builder()
+            placed.add_builder(source, xform=placement)
+            check(placed.finalize(device="cpu"), [placement])
+        with self.subTest(route="replicate"):
+            copies = builder()
+            copies.replicate(source, 2, spacing=(2.0, 0.0, 0.0))
+            model = copies.finalize(device="cpu")
+            offsets = model.body_q.numpy()[:, :3] - np.array([1.0, 2.0, -1.0])
+            self.assertGreater(np.ptp(offsets[:, 0]), 1.0)
+            check(model, [wp.transform(wp.vec3(*offset), wp.quat_identity()) for offset in offsets])
+
+    def test_placed_world_connect_holds_pivot_in_mujoco(self):
+        """SolverMuJoCo pins a placed body-form world CONNECT at the placed point, not the authored one."""
+        xml = """<mujoco><worldbody>
+          <body name="tool" pos="1 2 -1" quat=".5 .5 .5 .5"><freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia=".2 .3 .4"/>
+          </body></worldbody><equality>
+            <connect name="pin" body1="world" body2="tool" anchor="1.5 2.25 -.5"/>
+          </equality></mujoco>"""
+        source = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(source)
+        source.add_mjcf(xml, convert_mjc_equality_constraints=False)
+        placement = wp.transform((3.0, 2.0, 1.0), wp.quat(0.5, -0.5, 0.5, 0.5))
+        placed = newton.ModelBuilder()
+        newton.solvers.SolverMuJoCo.register_custom_attributes(placed)
+        placed.add_builder(source, xform=placement)
+        model = placed.finalize(device="cpu")
+        solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+        state, out, control = model.state(), model.state(), model.control()
+        for _ in range(250):
+            solver.step(state, out, control, None, 0.002)
+            state, out = out, state
+        # The tool's point at the pivot is (0.25, 0.5, 0.5) in its own frame.
+        pose = state.body_q.numpy()[0]
+        tool_point = wp.transform_point(wp.transform(wp.vec3(*pose[:3]), wp.quat(*pose[3:])), wp.vec3(0.25, 0.5, 0.5))
+        pivot = wp.transform_point(placement, wp.vec3(1.5, 2.25, -0.5))
+        self.assertLess(float(np.linalg.norm(np.asarray(tool_point - pivot))), 0.02)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

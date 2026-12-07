@@ -170,6 +170,19 @@ def _place_world_weld(
     return anchor, relpose
 
 
+def _place_world_connect(
+    placement: wp.transform, body1: int, body2: int, anchor: wp.vec3, anchor2: wp.vec3, has_anchor2: bool
+) -> dict[str, wp.vec3]:
+    """Place the world-side point of a MuJoCo CONNECT; return the attribute values that change."""
+    # anchor is the point on body1 and anchor2, when authored, the point on body2. A body-form
+    # CONNECT to the world infers its world point from the placed body pose and needs no change.
+    if body1 == -1:
+        return {"mujoco:equality_constraint_anchor": wp.transform_point(placement, anchor)}
+    if body2 == -1 and has_anchor2:
+        return {"mujoco:equality_constraint_anchor2": wp.transform_point(placement, anchor2)}
+    return {}
+
+
 def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
     """Build a collision-only mesh containing each exact vertex position once."""
     vertices = source.vertices
@@ -3389,16 +3402,19 @@ class ModelBuilder:
         self.joint_constraint_count += world_count * counts["joint_constraint"]
 
         world_welds = []
+        world_connects = []
         if builder._equality_constraint_count and any(xform is not None for xform in xforms):
             from ..solvers.mujoco.enums import EqType  # noqa: PLC0415
 
-            fields = ("type", "body1", "body2", "anchor", "relpose")
+            fields = ("type", "body1", "body2", "anchor", "relpose", "anchor2", "has_anchor2")
             rows = zip(*(builder._eq_list(f"equality_constraint_{field}") for field in fields), strict=True)
-            world_welds = [
-                (i, body1, body2, wp.vec3(anchor), wp.transform(*relpose))
-                for i, (kind, body1, body2, anchor, relpose) in enumerate(rows)
-                if kind == EqType.WELD and (body1 == -1 or body2 == -1)
-            ]
+            for i, (kind, body1, body2, anchor, relpose, anchor2, has_anchor2) in enumerate(rows):
+                if body1 != -1 and body2 != -1:
+                    continue
+                if kind == EqType.WELD:
+                    world_welds.append((i, body1, body2, wp.vec3(anchor), wp.transform(*relpose)))
+                elif kind == EqType.CONNECT:
+                    world_connects.append((i, body1, body2, wp.vec3(anchor), wp.vec3(anchor2), bool(has_anchor2)))
 
         for world_index, world in enumerate(worlds.tolist()):
             entity_offsets = {kind: int(starts(kind)[world_index]) for kind in counts}
@@ -3413,6 +3429,12 @@ class ModelBuilder:
                         {"mujoco:equality_constraint_anchor": point, "mujoco:equality_constraint_relpose": target},
                         expected_frequency="mujoco:equality_constraint",
                     )
+                for i, *row in world_connects:
+                    values = _place_world_connect(placement, *row)
+                    if values:
+                        self._process_custom_attributes(
+                            first_equality + i, values, expected_frequency="mujoco:equality_constraint"
+                        )
             self._merge_builder_actuators(
                 builder,
                 int(joint_dof_starts[world_index]),
