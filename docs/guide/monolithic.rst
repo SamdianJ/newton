@@ -459,6 +459,30 @@ in the mechanical mass metric. For models with point connections, the small
 constraint solves run on the host. MJCF compliance parameters do not enter the
 hard connection law.
 
+Hard constraints have these known limits:
+
+- Feasibility uses absolute tolerances: 5e-7 m (FP32) and 5e-8 m (FP64) for
+  positions, 2e-6 m/s and 2e-7 m/s for velocities. They do not scale with the
+  coordinates. In FP32, a constraint whose anchors lie more than about 4 m
+  from the origin can stop at the iteration limit, because one rounding step
+  of the world anchor exceeds the tolerance. Scalar rows behave the same at
+  large joint coordinates. Keep constrained mechanisms near the origin in FP32
+  or use FP64.
+- The tangent omits the constraint curvature (for example the
+  ``lambda (I - n n^T) / L`` term of a DISTANCE row), so Newton converges
+  linearly while a constraint carries load. The converged state is correct.
+  Steps with large constraint loads on light bodies may need more iterations.
+- Each Newton direction solves one extra PCG system for every nonzero
+  constraint row. These solves rebuild the PCG plan and, on CUDA, recapture its
+  graph. Hard constraints are therefore much more expensive per iteration than
+  tree joints.
+- The velocity projection does not include contact. When a constrained body is
+  in contact, the published velocity at that contact can point into the
+  surface by about ``v^2 h / L`` per step, where ``v`` is the endpoint speed, ``h`` the
+  step and ``L`` the constraint length. The published contact force does not
+  include this impulse. Penetration does not accumulate, because the next
+  step's contact solve absorbs the velocity.
+
 ``get_constraint_forces(state)`` returns a world force in N on each second
 endpoint, ordered by source. The first endpoint receives its opposite. For coincident-point connections, both
 forces act at their own anchor, with the corresponding moment about the body COM.
