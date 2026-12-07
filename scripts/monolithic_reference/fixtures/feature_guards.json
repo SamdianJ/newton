@@ -1,6 +1,6 @@
 {
  "version": 1,
- "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (null until measured). gate_binding 'runner' marks the admittance jobs whose gates are runner constants until TT-5 freezes gate files.",
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads; extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
  "features": [
   {
    "id": "actor-owned-problem",
@@ -183,7 +183,8 @@
    "daily": {
     "job": "stage::fp32::feature/admittance-axis",
     "inputs": [
-     "scripts/monolithic_reference/run_admittance_gripper.py"
+     "scripts/monolithic_reference/run_admittance_gripper.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ],
     "command": [
      [
@@ -205,7 +206,9 @@
     ],
     "assets": [],
     "expected_s": null,
-    "gate_binding": "runner"
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
    }
   },
   {
@@ -235,7 +238,8 @@
    "daily": {
     "job": "stage::fp32::feature/admittance-franka",
     "inputs": [
-     "scripts/monolithic_reference/run_franka_admittance.py"
+     "scripts/monolithic_reference/run_franka_admittance.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ],
     "command": [
      [
@@ -263,7 +267,9 @@
      "inputs/franka"
     ],
     "expected_s": null,
-    "gate_binding": "runner"
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
    },
    "exempt": {
     "pr": {
@@ -293,7 +299,8 @@
    "weekly": {
     "job": "stage::fp64::feature/admittance-paper-box",
     "inputs": [
-     "scripts/monolithic_reference/run_franka_admittance.py"
+     "scripts/monolithic_reference/run_franka_admittance.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ],
     "command": [
      [
@@ -333,7 +340,9 @@
      "inputs/franka"
     ],
     "expected_s": null,
-    "gate_binding": "runner"
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
    },
    "exempt": {
     "pr": {
@@ -370,7 +379,8 @@
    "daily": {
     "job": "stage::fp32::feature/graspit-hand",
     "inputs": [
-     "scripts/monolithic_reference/run_graspit_hand.py"
+     "scripts/monolithic_reference/run_graspit_hand.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ],
     "command": [
      [
@@ -398,7 +408,9 @@
      "external/graspit_human_hand"
     ],
     "expected_s": null,
-    "gate_binding": "runner",
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
     "pending_assets": {
      "external/graspit_human_hand": {
       "reason": "published to the CI asset server with its license in TT-5 (D3); E4 fails this job until then",
@@ -436,7 +448,8 @@
    "weekly": {
     "job": "stage::fp64::feature/admittance-hand-bottle",
     "inputs": [
-     "scripts/monolithic_reference/run_hand_bottle.py"
+     "scripts/monolithic_reference/run_hand_bottle.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ],
     "command": [
      [
@@ -466,7 +479,9 @@
      "external/graspit_human_hand"
     ],
     "expected_s": null,
-    "gate_binding": "runner",
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
     "pending_assets": {
      "external/graspit_human_hand": {
       "reason": "published to the CI asset server with its license in TT-5 (D3)",

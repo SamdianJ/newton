@@ -19,6 +19,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 
 import newton
 from scripts.monolithic_reference.admittance_control import AxisAdmittance
+from scripts.monolithic_reference.admittance_gates import limits
 
 DT = 0.002
 STEPS = 1000
@@ -184,16 +185,21 @@ def evaluate(rows):
             for r in rows
         )
     }
+    limit = limits("gripper")
     for phase in ("low-force", "high-force"):
         values = metrics[phase]
         gates[phase] = (
             values["samples"] == 75
-            and values["maximum_force_error_N"] <= 0.005
-            and values["maximum_speed_m_s"] <= 0.001
+            and values["maximum_force_error_N"] <= limit["force_error_max_N"]
+            and values["maximum_speed_m_s"] <= limit["speed_max_m_s"]
         )
-    gates["penetration"] = metrics["maximum_penetration_m"] is not None and metrics["maximum_penetration_m"] <= 0.001
+    gates["penetration"] = (
+        metrics["maximum_penetration_m"] is not None and metrics["maximum_penetration_m"] <= limit["penetration_max_m"]
+    )
     gates["release"] = (
-        len(release) == 75 and metrics["release_force_N"] <= 0.005 and metrics["release_minimum_gap_m"] >= 0.0005
+        len(release) == 75
+        and metrics["release_force_N"] <= limit["release_force_max_N"]
+        and metrics["release_minimum_gap_m"] >= limit["release_gap_min_m"]
     )
     return metrics, gates
 

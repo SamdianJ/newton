@@ -31,6 +31,7 @@ from newton.examples.softbody.monolithic_recording import (
     serial,
     state_arrays,
 )
+from scripts.monolithic_reference.admittance_gates import limits
 from scripts.monolithic_reference.franka_admittance import FrankaFingerAdmittance
 from scripts.monolithic_reference.robot_contact_acceptance import FrozenRobotFactory
 
@@ -155,6 +156,7 @@ def evaluate(rows, *, initial_com_z, weight, edge, material="reference"):
             maximum_area_ratio=max((r["area_ratio_max"] for r in rows), default=None),
             maximum_self_intersections=max((r["self_intersections"] for r in rows), default=None),
         )
+    limit = limits("franka")
     gates = {
         "complete_published": [r["step"] for r in rows] == list(range(1, STEPS + 1))
         and all(
@@ -163,22 +165,24 @@ def evaluate(rows, *, initial_com_z, weight, edge, material="reference"):
             for r in rows
         ),
         "grasp": grasp["held"],
-        "penetration": bool(rows) and metrics["maximum_penetration_m"] <= 0.002,
+        "penetration": bool(rows) and metrics["maximum_penetration_m"] <= limit["penetration_max_m"],
         "deformation": bool(rows)
         and (
-            metrics["minimum_area_ratio"] >= 0.2 and metrics["maximum_area_ratio"] <= 2.0
+            metrics["minimum_area_ratio"] >= limit["area_ratio_min"]
+            and metrics["maximum_area_ratio"] <= limit["area_ratio_max"]
             if material == "paper-box"
-            else metrics["minimum_det_f"] >= 0.2
+            else metrics["minimum_det_f"] >= limit["det_f_min"]
         ),
-        "force_projection": bool(rows) and metrics["maximum_force_projection_error_N"] <= 1e-4,
+        "force_projection": bool(rows)
+        and metrics["maximum_force_projection_error_N"] <= limit["force_projection_error_max_N"],
         "force_tracking": len(steady) == 200
-        and metrics["hold_force_error_N"] <= 0.1
-        and metrics["hold_speed_m_s"] <= 0.001,
+        and metrics["hold_force_error_N"] <= limit["hold_force_error_max_N"]
+        and metrics["hold_speed_m_s"] <= limit["hold_speed_max_m_s"],
         "release": len(release) == 200
-        and metrics["release_force_N"] <= 0.05
-        and metrics["release_opening_m"] >= 0.039
-        and metrics["release_height_error_m"] <= 0.005
-        and metrics["release_ground_force_N"] >= 0.9 * weight,
+        and metrics["release_force_N"] <= limit["release_force_max_N"]
+        and metrics["release_opening_m"] >= limit["release_opening_min_m"]
+        and metrics["release_height_error_m"] <= limit["release_height_error_max_m"]
+        and metrics["release_ground_force_N"] >= limit["release_ground_force_min_weight_fraction"] * weight,
     }
     if material == "paper-box":
         gates["no_self_intersections"] = bool(rows) and metrics["maximum_self_intersections"] == 0
