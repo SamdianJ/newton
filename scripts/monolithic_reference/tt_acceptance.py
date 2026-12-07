@@ -816,7 +816,8 @@ def judge_e4(
     """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details).
 
     ``approved`` is the user's frozen approval file (or None): ``items`` (added KNOWN_FAIL ids), ``known_removed``
-    (reference KNOWN_FAIL ids the user approves removing, a fixed failure that must now pass), ``planned_added``,
+    (reference KNOWN_FAIL ids the user approves removing: a fixed failure that must now pass as a gate, or, when also
+    in ``planned_removed``, be absent from the record; never also in ``items``), ``planned_added``,
     ``planned_removed``, ``skips_allowed``, ``diagnostic_allowed`` and ``daily_exempt`` (plan, gate-item, skip,
     role and registry changes against the reference), ``approved_by``, ``date`` and ``source``; its path is checked by the caller. ``registry`` is the feature registry
     committed at ``head`` (None when absent); ``show_sha(path)`` is the sha256 of ``path`` committed at ``head`` (None
@@ -960,6 +961,14 @@ def judge_e4(
             if was in PASSED and now not in PASSED and not (now == "KNOWN_FAIL" and key in added):
                 if not (now == "SKIPPED" and key in skips_allowed):
                     bad.append(f"{key}: {was} -> {now}")
+        for key in sorted(known_removed & ref_known):
+            got = items.get(key)
+            if key in removed:  # retired: the fixed item left the plan with its failure
+                if got is not None or key in planned:
+                    bad.append(f"{key}: known_removed and planned_removed but still in the record")
+            elif got is None or got.get("role") != "gate" or got.get("classification") not in PASSED:
+                state = "absent" if got is None else f"{got.get('role')} {got.get('classification')}"
+                bad.append(f"{key}: known_removed (fixed) must pass as a gate, got {state}")
         if bad:
             fail.append(f"{name}: {len(bad)} gate item(s) missing, weaker or not passing: {sorted(set(bad))[:5]}")
         got_known = known_set(record)
@@ -972,6 +981,8 @@ def judge_e4(
         details["needs_user_disposition"] += [
             k for k, i in items.items() if i.get("classification") == "PASS_AFTER_RETRY"
         ]
+    if added & known_removed:
+        fail.append(f"approval lists ids both as added and as removed KNOWN_FAIL: {sorted(added & known_removed)}")
     reference_known = set().union(*(reference[name][2] for name in ("suite", "nightly")))
     if known_removed - reference_known:
         fail.append(

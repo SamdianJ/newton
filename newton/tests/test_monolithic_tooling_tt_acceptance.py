@@ -1085,6 +1085,49 @@ class TestE4(unittest.TestCase):
         unknown = {**APPROVAL, "known_removed": ["stage::fp32::tet-e3"]}
         self.assertFails("not reference KNOWN_FAIL", approved=unknown)
 
+    def test_a_removed_known_failure_cannot_be_skipped_kept_or_re_added(self):
+        """A known_removed item must pass as a gate (an allowed skip or a diagnostic role is not a pass); with
+        planned_removed it must be gone from the record; an id cannot be both added and removed."""
+        removed = ["stage::fp32::cable-cantilever"]
+        for change in (
+            {"role": "gate", "outcome": "SKIPPED", "classification": "SKIPPED"},
+            {"role": "diagnostic", "outcome": "FAIL", "classification": None},
+        ):
+            with self.subTest(change["role"]):
+                nightly = _record("nightly", known=())
+                nightly["items"].append({"id": removed[0], "kind": "gate", **change})
+                approved = {
+                    **APPROVAL,
+                    "known_removed": removed,
+                    "skips_allowed": removed,
+                    "diagnostic_allowed": removed,
+                }
+                self.assertFails("known_removed (fixed) must pass as a gate", nightly=nightly, approved=approved)
+        self.assertFails(
+            "must pass as a gate, got absent",
+            nightly=_record("nightly", known=()),
+            approved={**APPROVAL, "known_removed": removed},
+        )
+        retired = {**APPROVAL, "known_removed": removed, "planned_removed": removed}
+        conclusion, fail, _ = self.judge(nightly=_record("nightly", known=()), approved=retired)
+        self.assertEqual(conclusion, "PASS", fail)
+        kept = _record("nightly", known=())
+        kept["items"].append(
+            {"id": removed[0], "kind": "gate", "role": "gate", "outcome": "PASS", "classification": "PASS"}
+        )
+        self.assertFails("known_removed and planned_removed but still in the record", nightly=kept, approved=retired)
+        both = {**APPROVAL, "items": removed, "known_removed": removed}
+        self.assertFails("both as added and as removed KNOWN_FAIL", approved=both)
+
+    def test_a_diagnostic_item_under_a_registered_daily_job_fails(self):
+        """A registered daily job's sub-items are gates: a diagnostic one fails E4 even with diagnostic_allowed, so
+        a TT-5 runner must not emit diagnostic sub-items under a registered job."""
+        nightly = _record("nightly")
+        sub = "stage::fp32::tet-e3::penetration"
+        nightly["items"].append({"id": sub, "kind": "gate", "role": "diagnostic", "outcome": "FAIL"})
+        self.assertFails(f"{sub}: diagnostic without the reference or an approval", nightly=nightly)
+        self.assertFails(f"{sub}: diagnostic", nightly=nightly, approved={**APPROVAL, "diagnostic_allowed": [sub]})
+
     def test_approval_without_provenance_is_refused(self):
         new = _record("nightly", known=("stage::fp32::cable-cantilever", "stage::fp32::tet-e3-extra"))
         self.assertFails("approved_by=user", nightly=new, approved={"items": ["stage::fp32::tet-e3-extra"]})

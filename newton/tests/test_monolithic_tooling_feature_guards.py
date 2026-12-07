@@ -1,19 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""check_feature_guards: every feature guarded in the unit, pr and daily tiers or exempted, and the registry's names
-exist; weakening against a base is reported."""
+"""check_feature_guards: every feature guarded in the unit (per device), pr and daily tiers or exempted, and the
+registry's test ids, cases, inputs and command modules exist; weakening against a base is reported."""
 
 import copy
+import io
 import json
+import subprocess
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from scripts.monolithic_reference import check_feature_guards as cfg
 
-COLLECTED = {"cpu": ["TestA.test_x_cpu", "TestA.test_y_cpu", "TestB.test_z"], "cuda": ["TestA.test_x_cuda_0"]}
+COLLECTED = {"cpu": ["TestA.test_x", "TestA.test_y", "TestB.test_z"], "cuda": ["TestA.test_x_cuda_0"]}
 CASES = {"case-a/fp32"}
-TRACKED = {"fixtures/a.json", "fixtures/g.json"}
+M = cfg.MODULES
+TRACKED = {"fixtures/a.json", "fixtures/g.json", f"{M}/run_a.py", f"{M}/run_b.py", f"{M}/check_b.py"}
 APPROVED = {"reason": "no E2E of its own", "approved": "user 2026-12-07"}
 
 
@@ -22,18 +28,33 @@ def registry(**changes):
         {
             "id": "a",
             "stage": "P0",
-            "unit": ["TestA.*"],
+            "unit": {"cpu": ["TestA.test_x", "TestA.test_y"], "cuda": ["TestA.test_x_cuda_0"]},
             "pr": ["case-a/fp32"],
-            "daily": {"job": "stage::fp32::feature/a", "inputs": ["fixtures/a.json", "fixtures/g.json"]},
+            "daily": {
+                "job": "stage::fp32::feature/a",
+                "inputs": ["fixtures/a.json", "fixtures/g.json"],
+                "command": [
+                    ["run_a", "--recipe", "fixtures/a.json", "--gates", "fixtures/g.json", "--out", "{output}"]
+                ],
+                "assets": ["inputs/a"],
+                "expected_s": 600,
+            },
         },
         {
             "id": "b",
             "stage": "P0",
-            "unit": ["TestB.test_z"],
+            "unit": {"cpu": ["TestB.test_z"], "cuda": []},
             "pr": [],
             "daily": None,
-            "exempt": {"pr": dict(APPROVED), "daily": dict(APPROVED)},
-            "weekly": {"job": "stage::fp64::feature/b", "inputs": ["fixtures/a.json"]},
+            "exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED), "daily": dict(APPROVED)},
+            "weekly": {
+                "job": "stage::fp64::feature/b",
+                "inputs": ["fixtures/a.json", f"{M}/check_b.py"],
+                "command": [["run_b", "--out", "{output}"], ["check_b", "{output}"]],
+                "default_inputs": ["fixtures/a.json"],
+                "assets": [],
+                "expected_s": None,
+            },
         },
     ]
     data = {"version": 1, "features": features}
@@ -43,8 +64,15 @@ def registry(**changes):
     return data
 
 
-def check(data):
-    return cfg.problems(data, COLLECTED, CASES, TRACKED)
+def daily(**changes):
+    """Feature a's daily entry with ``changes``."""
+    entry = copy.deepcopy(registry()["features"][0]["daily"])
+    entry.update(changes)
+    return {"0__daily": entry}
+
+
+def check(data, collected=COLLECTED):
+    return cfg.problems(data, collected, CASES, TRACKED)
 
 
 class TestRegistryCheck(unittest.TestCase):
@@ -61,22 +89,100 @@ class TestRegistryCheck(unittest.TestCase):
 
     def test_each_problem_is_named(self):
         cases = {
-            "matches no collected test": {"0__unit": ["TestA.*", "TestGone.*"]},
-            "is not in": {"0__pr": ["case-x/fp32"]},
-            "is not a tracked file": {"0__daily": {"job": "stage::fp32::feature/a", "inputs": ["fixtures/x.json"]}},
-            "lists no input": {"0__daily": {"job": "stage::fp32::feature/a", "inputs": []}},
-            "must be {'job': 'stage::fp32::": {
-                "0__daily": {"job": "stage::fp64::feature/a", "inputs": ["fixtures/a.json"]}
+            "unit cpu ids not collected: ['TestA.test_gone']": {
+                "0__unit": {"cpu": ["TestA.test_x", "TestA.test_gone"], "cuda": ["TestA.test_x_cuda_0"]}
             },
+            "unit cuda ids not collected: ['TestA.test_y_cuda_0']": {
+                "0__unit": {"cpu": ["TestA.test_x"], "cuda": ["TestA.test_y_cuda_0"]}
+            },
+            "unit cpu repeats ids": {
+                "0__unit": {"cpu": ["TestA.test_x", "TestA.test_x"], "cuda": ["TestA.test_x_cuda_0"]}
+            },
+            "unit must be {'cpu': [ids], 'cuda': [ids]}": {"0__unit": ["TestA.*"]},
+            "no unit-cuda guard and no approved exemption": {"0__unit": {"cpu": ["TestA.test_x"], "cuda": []}},
+            "is not in": {"0__pr": ["case-x/fp32"]},
             "no pr guard and no approved exemption": {"0__pr": []},
-            "has a guard and an exemption": {"0__exempt": {"pr": dict(APPROVED)}},
-            "needs a tier": {"1__exempt": {"pr": {"reason": "x"}, "daily": dict(APPROVED)}},
+            "pr has a guard and an exemption": {"0__exempt": {"pr": dict(APPROVED)}},
+            "exemption pr needs a tier": {
+                "1__exempt": {"unit-cuda": dict(APPROVED), "pr": {"reason": "x"}, "daily": dict(APPROVED)}
+            },
+            "exemption weekly needs a tier": {
+                "1__exempt": {
+                    "unit-cuda": dict(APPROVED),
+                    "pr": dict(APPROVED),
+                    "daily": dict(APPROVED),
+                    "weekly": dict(APPROVED),
+                }
+            },
             "no stage": {"0__stage": ""},
+            "daily must be {'job': 'stage::fp32::": daily(job="stage::fp64::feature/a"),
+            "weekly must be {'job': 'stage::fp64::": {"1__weekly": {"job": "stage::fp32::feature/b"}},
+            "lists no input": daily(inputs=[]),
+            "input fixtures/x.json is not a tracked file": daily(
+                inputs=["fixtures/a.json", "fixtures/g.json", "fixtures/x.json"]
+            ),
+            "input fixtures/g.json is not used by the command": daily(
+                command=[["run_a", "--recipe", "fixtures/a.json"]]
+            ),
+            "needs a command": daily(command=[]),
+            "command module run_gone is not": daily(command=[["run_gone", "fixtures/a.json", "fixtures/g.json"]]),
+            "default_inputs must be a subset": daily(default_inputs=["fixtures/x.json"]),
+            "binds no gate or recipe file": {
+                "1__weekly": dict(registry()["features"][1]["weekly"], inputs=[f"{M}/check_b.py"], default_inputs=[])
+            },
+            "assets must be a list": daily(assets="inputs/a"),
+            "expected_s must be positive": daily(expected_s=0),
+            "repeated daily jobs": {
+                "1__daily": registry()["features"][0]["daily"],
+                "1__exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED)},
+            },
         }
         for message, change in cases.items():
             with self.subTest(message):
                 _, problems = check(registry(**change))
                 self.assertTrue(any(message in p for p in problems), problems)
+
+    def test_runner_gate_binding_and_default_inputs_pass(self):
+        """A job whose gates are runner constants binds no .json file; a default input needs no argument."""
+        weekly = dict(
+            registry()["features"][1]["weekly"], inputs=[f"{M}/check_b.py"], default_inputs=[], gate_binding="runner"
+        )
+        _, problems = check(registry(**{"1__weekly": weekly}))
+        self.assertEqual(problems, [])
+
+    def test_a_device_absent_from_the_collection_is_not_checked(self):
+        _, problems = check(
+            registry(**{"0__unit": {"cpu": ["TestA.test_x"], "cuda": ["TestA.test_new_cuda_0"]}}),
+            {"cpu": COLLECTED["cpu"]},
+        )
+        self.assertEqual(problems, [])
+
+    def test_malformed_entries_are_problems_not_exceptions(self):
+        for data in (
+            None,
+            {"version": 2, "features": [registry()["features"][0]]},
+            {"version": 1, "features": "a"},
+            {"version": 1, "features": ["a", {"stage": "P0"}]},
+            registry(**{"0__exempt": ["pr"], "0__daily": "stage::fp32::feature/a", "0__pr": "case-a/fp32"}),
+            registry(
+                **{
+                    "0__unit": {"cpu": "TestA.test_x", "cuda": [1]},
+                    "1__weekly": {"job": "stage::fp64::b", "command": "run_b"},
+                }
+            ),
+            registry(
+                **{"0__daily": dict(registry()["features"][0]["daily"], command=[["run_a"], "run_a", []], inputs=[3])}
+            ),
+            registry(**daily(inputs=5, command=7, assets=3, default_inputs=[["x"]]), **{"0__pr": [["case-a/fp32"]]}),
+            registry(
+                **{"1__daily": {"job": {"x": 1}}, "1__exempt": {"unit-cuda": dict(APPROVED), "pr": dict(APPROVED)}}
+            ),
+        ):
+            with self.subTest(repr(data)[:60]):
+                _, problems = check(data)
+                self.assertTrue(problems)
+                cfg.guards(data)
+                cfg.weakened(data, registry())
 
     def test_repeated_ids_and_daily_jobs_are_refused(self):
         twin = registry()
@@ -87,23 +193,96 @@ class TestRegistryCheck(unittest.TestCase):
         _, problems = check({"version": 1, "features": []})
         self.assertEqual(problems, ["the registry needs version 1 and a non-empty features list"])
 
-    def test_weakening_is_listed_and_additions_are_not(self):
+
+class TestWeakening(unittest.TestCase):
+    def test_additions_are_not_listed(self):
+        more = registry(
+            **{"0__unit": {"cpu": ["TestA.test_x", "TestA.test_y", "TestB.test_z"], "cuda": ["TestA.test_x_cuda_0"]}}
+        )
+        self.assertEqual(cfg.weakened(registry(), more), [])
+        self.assertEqual(cfg.weakened(registry(), registry(**daily(assets=["inputs/a", "inputs/b"]))), [])
+
+    def test_each_dropped_guard_and_new_exemption_is_listed(self):
         before = registry()
-        self.assertEqual(cfg.weakened(before, registry(**{"0__unit": ["TestA.*", "TestC.*"]})), [])
-        after = registry(**{"0__daily": {"job": "stage::fp32::feature/a", "inputs": ["fixtures/a.json"]}})
-        self.assertEqual(cfg.weakened(before, after), ["a drops daily-input:fixtures/g.json"])
-        after = registry(**{"0__pr": [], "0__exempt": {"pr": dict(APPROVED)}})
-        self.assertEqual(cfg.weakened(before, after), ["a drops pr:case-a/fp32", "a adds exempt:pr"])
+        cases = {
+            "a drops unit:cpu:TestA.test_y": {"0__unit": {"cpu": ["TestA.test_x"], "cuda": ["TestA.test_x_cuda_0"]}},
+            "a drops unit:cuda:TestA.test_x_cuda_0": {"0__unit": {"cpu": ["TestA.test_x", "TestA.test_y"], "cuda": []}},
+            "a drops daily-input:fixtures/g.json": daily(inputs=["fixtures/a.json"]),
+            "a drops daily-asset:inputs/a": daily(assets=[]),
+            'a drops daily-command:["run_a", "--recipe", "fixtures/a.json", "--gates", "fixtures/g.json", "--out", "{output}"]': daily(
+                command=[
+                    [
+                        "run_a",
+                        "--recipe",
+                        "fixtures/a.json",
+                        "--gates",
+                        "fixtures/g.json",
+                        "--out",
+                        "{output}",
+                        "--max-steps",
+                        "10",
+                    ]
+                ]
+            ),
+            "b drops weekly:stage::fp64::feature/b": {"1__weekly": None},
+            "a adds exempt:pr": {"0__pr": [], "0__exempt": {"pr": dict(APPROVED)}},
+        }
+        for line, change in cases.items():
+            with self.subTest(line):
+                self.assertIn(line, cfg.weakened(before, registry(**change)))
         removed = registry()
         del removed["features"][1]
         self.assertEqual(cfg.weakened(before, removed), ["feature b removed"])
 
 
+def _done(returncode, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+class TestBase(unittest.TestCase):
+    def test_a_ref_that_names_no_commit_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "does not name a commit"):
+            cfg.base_registry("no-such-ref-tt4")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(cfg.main(["--base", "no-such-ref-tt4"]), 2)
+        self.assertIn("--base 'no-such-ref-tt4' does not name a commit", stderr.getvalue())
+
+    def test_a_base_without_a_registry_is_said_so(self):
+        def git(*args):
+            return _done(0) if args[0] == "rev-parse" else _done(128, stderr="path does not exist")
+
+        with mock.patch.object(cfg, "_git", side_effect=git):
+            self.assertIsNone(cfg.base_registry("abc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "registry.json"
+            path.write_text(json.dumps(registry()))
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(cfg, "base_registry", return_value=None),
+                mock.patch.object(cfg, "collected_ids", return_value={"cpu": COLLECTED["cpu"]}),
+                redirect_stdout(stdout),
+            ):
+                cfg.main(["--registry", str(path), "--base", "abc"])
+        out = stdout.getvalue()
+        self.assertIn(f"BASE abc has no {cfg.REGISTRY}: nothing to compare", out)
+        self.assertIn("NOTE no CUDA on this machine", out)
+        self.assertNotIn("WEAKENED", out)
+
+    def test_an_unreadable_base_registry_is_an_error(self):
+        def git(*args):
+            return _done(0) if args[0] in ("rev-parse", "cat-file") else _done(128, stderr="bad object")
+
+        with mock.patch.object(cfg, "_git", side_effect=git):
+            with self.assertRaisesRegex(ValueError, "cannot be read: bad object"):
+                cfg.base_registry("abc")
+
+
 class TestCommittedRegistry(unittest.TestCase):
-    def test_the_committed_registry_checks_clean(self):
-        """Every pattern, case and input of fixtures/feature_guards.json exists (CUDA hidden: CPU collection)."""
-        with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": ""}):
-            collected = {"cpu": [r["id"] for r in cfg.test_tiers.collect(cuda=False)]}
+    def test_the_committed_registry_checks_clean_on_cpu(self):
+        """Every CPU id, case, input and command module of fixtures/feature_guards.json exists (the CUDA ids are
+        checked by the checker itself on a CUDA machine)."""
+        collected = {"cpu": [r["id"] for r in cfg.test_tiers.collect(cuda=False) if not r["decorator_skip"]]}
         data = json.loads((cfg.ROOT / cfg.REGISTRY).read_text())
         manifest = json.loads((cfg.ROOT / cfg.PR_E2E_MANIFEST).read_text())
         cases = {f"{c['id']}/{c['precision']}" for c in manifest["cases"]}
