@@ -348,6 +348,55 @@ def test_full_system_mimic(test, device):
             test.assertTrue(loaded, "the follower box never touched the ground")
 
 
+def _connected_sliders_in_contact(device):
+    """Two vertical sliders in separate trees joined by a hard CONNECT; only the first one touches the ground."""
+    import newton  # noqa: PLC0415
+
+    xml = """<mujoco><worldbody>
+      <body name="a" pos="-0.03 0 0.05"><joint name="a_slide" type="slide" axis="0 0 1"/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+        <geom type="box" size=".01 .01 .01"/></body>
+      <body name="b" pos="0.03 0 0.05"><joint name="b_slide" type="slide" axis="0 0 1"/>
+        <inertial pos="0 0 0" mass="0.3" diaginertia="1e-4 1e-4 1e-4"/></body>
+      </worldbody><equality><connect name="pin" body1="a" body2="b" anchor="0.03 0 0"/></equality></mujoco>"""
+    builder = newton.ModelBuilder()
+    builder.add_mjcf(xml, convert_mjc_equality_constraints=False)
+    builder.joint_limit_ke[:] = builder.joint_limit_kd[:] = [0.0] * builder.joint_dof_count
+    builder.joint_q[:] = [-0.0402, -0.0402]  # box bottom 0.2 mm below the ground
+    builder.add_ground_plane()
+    return builder.finalize(device=device)
+
+
+def test_full_system_hard_constraint(test, device):
+    """A hard constraint load is part of the audited complete residual, with and without contact."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+    from scripts.monolithic_reference.contact_routes import pooled_audit_route  # noqa: PLC0415
+
+    options = {"friction_velocity_scale": 0.01, "contact_stiffness": 1e5}
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run = SolverMonolithic(
+                _connected_sliders_in_contact(device), precision=precision, contact_candidate_capacity=4096, **options
+            )
+            with pooled_audit_route():
+                complete = SolverMonolithic(
+                    _connected_sliders_in_contact(device), precision=precision, contact_factor_capacity=0, **options
+                )
+            test.assertIsNotNone(run._connections)
+            audit = ContactSystemAudit(run, complete)
+            state = run.create_state(dt=0.001)
+            loaded = constrained = False
+            for _ in range(3):
+                run.step(state, state, run.model.control(), dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                result = audit.evaluate()
+                test.assertEqual(result["status"], "PASS_FULL_RESIDUAL", result)
+                loaded = loaded or float(np.max(np.abs(run._contact.residual.numpy()))) > 0
+                constrained = constrained or float(np.max(np.abs(run._connections.full_force.numpy()))) > 0
+            test.assertTrue(loaded, "the box never touched the ground")
+            test.assertTrue(constrained, "the connection never carried a load")
+
+
 class TestContactSystemAudit(unittest.TestCase):
     def test_actor_coupling_roles_reject_several_tets(self):
         """Actor coupling roles serve one tet; an actor table with two tet actors is rejected (P9e K15)."""
@@ -368,6 +417,7 @@ for device in get_test_devices():
         "test_actor_contact_trajectories",
         "test_full_system_several_tets",
         "test_full_system_mimic",
+        "test_full_system_hard_constraint",
     ):
         add_function_test(TestContactSystemAudit, name, globals()[name], devices=[device])
 

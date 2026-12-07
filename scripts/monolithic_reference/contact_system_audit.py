@@ -135,9 +135,15 @@ class ContactSystemAudit:
         if self.shell_residual is not None:
             owned += self.shell_residual.numpy()
 
+        connections = run._connections
+        load = None if connections is None else connections.full_force.numpy()
+
         def total(contact):
-            # This offline oracle adds contact once to the native owned rows.
+            # This offline oracle adds contact once to the native owned rows, then the
+            # hard-constraint load J^T lambda in the solver's order.
             result = owned + contact.numpy()
+            if load is not None:
+                result = result + load
             self.residual.assign(result)
             mimic = run._mimic
             if mimic is not None:
