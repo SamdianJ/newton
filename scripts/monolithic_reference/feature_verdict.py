@@ -1,0 +1,157 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""One verdict format for every registered feature E2E job (stage TT, TT-5).
+
+    python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT --output VERDICT
+
+The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
+formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
+CI daily and weekly jobs read, so a newly registered E2E needs no CI change:
+
+    {"schema": "feature-verdict/1", "family": ..., "result": {"path", "sha256"} | null,
+     "status": "PASS" | "FAIL" | "ERROR", "reason": "..." | null,
+     "gates": {name: {"passed": true | false | null, "value": ..., "limit": ...}}}
+
+``PASS`` needs the runner's own verdict to be its acceptance pass and every gate passed; ``FAIL`` is a failed gate or
+an incomplete run; ``ERROR`` is a missing or unreadable result or a verdict that is not a physical one (an identity or
+configuration verdict such as a dirty source, draft gates or a non-acceptance run): the run says nothing about the
+feature. A gate the result could not evaluate has ``passed: null``. Families:
+
+- ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
+  (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; tet ``missing_gates`` as unevaluated gates);
+- ``floating-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` (``verdict``; ``checks``);
+- ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``;
+  ``physical_status: NOT_RUN`` on an identity error);
+- ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
+  on completing with no hard failure (user D2, 2026-12-07).
+
+Exit 0 when the verdict was written (whatever its status), 2 on a usage error.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+
+SCHEMA = "feature-verdict/1"
+
+
+def _number(value):
+    """A JSON-safe value: non-finite floats become their string names."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _gate(passed, value=None, limit=None):
+    return {"passed": passed if passed is None else bool(passed), "value": _number(value), "limit": _number(limit)}
+
+
+def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
+    """Tet and cable criteria: their ``verdict`` and ``gates``; PARTIAL (an incomplete run) fails ``complete``."""
+    verdict = data.get("verdict")
+    gates = {"complete": _gate(verdict != "PARTIAL")}
+    for name, gate in (data.get("gates") or {}).items():
+        if isinstance(gate, dict) and gate.get("status") == "NOT_APPLICABLE":
+            continue  # a gate the scene does not have
+        if isinstance(gate, dict) and "pass" in gate:
+            gates[name] = _gate(gate["pass"], gate.get("value"), gate.get("limit"))
+        else:
+            gates[name] = _gate(None)
+    for name in data.get("missing_gates") or {}:
+        gates[name] = _gate(None)
+    if verdict in accepted:
+        return "PASS", None, gates
+    if verdict in failed:
+        return "FAIL", f"runner verdict {verdict}", gates
+    return "ERROR", f"runner verdict {verdict!r} is not a physical PASS or FAIL", gates
+
+
+def _floating(data):
+    gates = {}
+    for check in data.get("checks") or []:
+        result = check.get("result")
+        gates[check.get("name")] = _gate(
+            None if result == "NOT_RUN" else result == "PASS", check.get("value"), check.get("limit")
+        )
+    verdict = data.get("verdict")
+    if verdict == "PASS":
+        return "PASS", None, gates
+    if verdict == "FAIL":
+        return "FAIL", "runner verdict FAIL", gates
+    return "ERROR", f"runner verdict {verdict!r} is not a physical PASS or FAIL", gates
+
+
+def _admittance(data):
+    gates = {name: _gate(passed) for name, passed in (data.get("gates") or {}).items()}
+    if data.get("physical_status") == "NOT_RUN":
+        return "ERROR", f"identity check failed: {data.get('failure') or data.get('error')}", gates
+    if not gates:
+        return "ERROR", "the summary lists no gate", gates
+    if data.get("passed") is True and all(g["passed"] for g in gates.values()):
+        return "PASS", None, gates
+    return "FAIL", data.get("error") or "a gate failed", gates
+
+
+def _cloth(data):
+    counts = data.get("publication_counts") or {}
+    hard = counts.get("HARD_FAILURE")
+    gates = {
+        "complete": _gate(data.get("status") == "COMPLETE", data.get("published_steps"), data.get("planned_steps")),
+        "hard_failures": _gate(None if hard is None else hard == 0 and not data.get("error"), hard, 0),
+    }
+    if data.get("status") not in ("COMPLETE", "PARTIAL", "HARD_FAILURE"):
+        return "ERROR", f"run status {data.get('status')!r}", gates
+    if all(g["passed"] for g in gates.values()):
+        return "PASS", None, gates
+    return "FAIL", data.get("error") or f"run status {data.get('status')}", gates
+
+
+FAMILIES = {
+    "tet-criteria": _criteria,
+    "cable-criteria": _criteria,
+    "floating-verdict": _floating,
+    "admittance-summary": _admittance,
+    "cloth-observation": _cloth,
+}
+
+
+def verdict(family, result):
+    """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``."""
+    record = {"schema": SCHEMA, "family": family, "result": None, "status": "ERROR", "reason": None, "gates": {}}
+    path = Path(result)
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError) as error:
+        record["reason"] = f"no readable result {path}: {type(error).__name__}: {error}"
+        return record
+    record["result"] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+    if not isinstance(data, dict):
+        record["reason"] = f"result {path} is not a JSON object"
+        return record
+    status, reason, gates = FAMILIES[family](data)
+    if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
+        status, reason = "FAIL", "a gate failed or was not evaluated"
+    record.update(status=status, reason=reason, gates=gates)
+    return record
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("family", choices=sorted(FAMILIES))
+    parser.add_argument("result", type=Path, help="the runner's or judge's result file")
+    parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
+    args = parser.parse_args(argv)
+    record = verdict(args.family, args.result)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    print(f"FEATURE_VERDICT {record['status']} {args.output}" + (f": {record['reason']}" if record["reason"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

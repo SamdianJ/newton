@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""feature_verdict: each runner's or judge's result becomes one feature-verdict/1 record; only a physical PASS with
+every gate passed is PASS, a failed gate or incomplete run is FAIL, anything else is ERROR."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.monolithic_reference import feature_verdict as fv
+
+
+class TestFeatureVerdict(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def read(self, family, data):
+        path = Path(self.folder.name) / "result.json"
+        path.write_text(json.dumps(data))
+        return fv.verdict(family, path)
+
+    def assertVerdict(self, record, status, gates):
+        self.assertEqual(record["schema"], "feature-verdict/1")
+        self.assertEqual(record["status"], status, record["reason"])
+        self.assertEqual({name: gate["passed"] for name, gate in record["gates"].items()}, gates)
+
+    def test_criteria_families(self):
+        gates = {
+            "hard_failures": {"value": 0, "limit": 0, "pass": True},
+            "min_det_f": {"value": 0.2, "limit": 0.1, "pass": True},
+        }
+        for family in ("tet-criteria", "cable-criteria"):
+            with self.subTest(family):
+                record = self.read(family, {"verdict": "PASS", "gates": gates})
+                self.assertVerdict(record, "PASS", {"complete": True, "hard_failures": True, "min_det_f": True})
+                self.assertEqual(record["gates"]["min_det_f"], {"passed": True, "value": 0.2, "limit": 0.1})
+                failed = {**gates, "min_det_f": {"value": 0.05, "limit": 0.1, "pass": False}}
+                record = self.read(family, {"verdict": "FAIL", "gates": failed})
+                self.assertVerdict(record, "FAIL", {"complete": True, "hard_failures": True, "min_det_f": False})
+                record = self.read(family, {"verdict": "PARTIAL", "gates": gates})
+                self.assertVerdict(record, "FAIL", {"complete": False, "hard_failures": True, "min_det_f": True})
+                for other in ("DIRTY_SOURCE", "PASS_ON_DRAFT_GATES", "NOT_FROZEN_RECIPE", "BROKEN_RECORD", None):
+                    self.assertEqual(self.read(family, {"verdict": other, "gates": gates})["status"], "ERROR")
+
+    def test_tet_missing_and_not_applicable_gates(self):
+        """A gate the record cannot support is unevaluated (the runner fails it); a gate the scene does not have is
+        left out, so it does not fail a PASS."""
+        data = {
+            "verdict": "FAIL",
+            "gates": {"hard_failures": {"value": 0, "limit": 0, "pass": True}},
+            "missing_gates": {"energy_nonincrease": "law not bound"},
+        }
+        record = self.read("tet-criteria", data)
+        self.assertVerdict(record, "FAIL", {"complete": True, "hard_failures": True, "energy_nonincrease": None})
+        data = {"verdict": "PASS", "gates": {"force_balance": {"status": "NOT_APPLICABLE"}}}
+        self.assertVerdict(self.read("tet-criteria", data), "PASS", {"complete": True})
+
+    def test_floating_checks(self):
+        checks = [
+            {"name": "penetration.self", "value": 0.003, "limit": 0.0008, "op": "<=", "result": "FAIL"},
+            {"name": "hard_failures", "value": 0, "limit": 0, "op": "<=", "result": "PASS"},
+            {"name": "negative_control.self", "value": None, "limit": 0.0008, "op": ">", "result": "NOT_RUN"},
+        ]
+        record = self.read("floating-verdict", {"verdict": "FAIL", "checks": checks})
+        self.assertVerdict(
+            record, "FAIL", {"penetration.self": False, "hard_failures": True, "negative_control.self": None}
+        )
+        self.assertEqual(record["gates"]["penetration.self"]["limit"], 0.0008)
+        passing = [dict(c, result="PASS") for c in checks]
+        self.assertEqual(self.read("floating-verdict", {"verdict": "PASS", "checks": passing})["status"], "PASS")
+        for other in ("DIAGNOSTIC", "NOT_RUN"):
+            self.assertEqual(self.read("floating-verdict", {"verdict": other, "checks": passing})["status"], "ERROR")
+
+    def test_admittance_summary(self):
+        gates = {"complete": True, "penetration": True, "release": True}
+        self.assertVerdict(self.read("admittance-summary", {"passed": True, "gates": gates}), "PASS", gates)
+        failed = {**gates, "release": False}
+        self.assertVerdict(self.read("admittance-summary", {"passed": False, "gates": failed}), "FAIL", failed)
+        record = self.read("admittance-summary", {"passed": True, "gates": failed})
+        self.assertEqual(record["status"], "FAIL")  # passed=True with a failed gate is not a pass
+        identity = {"passed": False, "physical_status": "NOT_RUN", "gates": {}, "failure": "dirty tree"}
+        self.assertEqual(self.read("admittance-summary", identity)["status"], "ERROR")
+        self.assertEqual(self.read("admittance-summary", {"passed": True, "gates": {}})["status"], "ERROR")
+
+    def test_cloth_observation_gates_completion_and_hard_failures(self):
+        """User D2: the observation-only cloth E2E passes on completing with no hard failure; STOPPED does not fail."""
+        counts = {"CONVERGED": 615, "STOPPED_ACCEPTED": 135, "HARD_FAILURE": 0}
+        complete = {"status": "COMPLETE", "published_steps": 750, "planned_steps": 750, "publication_counts": counts}
+        self.assertVerdict(self.read("cloth-observation", complete), "PASS", {"complete": True, "hard_failures": True})
+        hard = dict(complete, status="HARD_FAILURE", error="RuntimeError: x", published_steps=300)
+        hard["publication_counts"] = {**counts, "HARD_FAILURE": 1}
+        self.assertVerdict(self.read("cloth-observation", hard), "FAIL", {"complete": False, "hard_failures": False})
+        partial = dict(complete, status="PARTIAL", published_steps=600)
+        self.assertVerdict(self.read("cloth-observation", partial), "FAIL", {"complete": False, "hard_failures": True})
+        self.assertEqual(self.read("cloth-observation", dict(complete, status="RUNNING"))["status"], "ERROR")
+
+    def test_missing_or_unreadable_result_is_an_error(self):
+        record = fv.verdict("tet-criteria", Path(self.folder.name) / "absent.json")
+        self.assertEqual((record["status"], record["result"]), ("ERROR", None))
+        self.assertIn("no readable result", record["reason"])
+        self.assertEqual(self.read("cloth-observation", [1, 2])["status"], "ERROR")
+
+    def test_command_line_writes_the_record_and_exits_zero(self):
+        result = Path(self.folder.name) / "criteria.json"
+        result.write_text(json.dumps({"verdict": "FAIL", "gates": {"x": {"value": float("nan"), "pass": False}}}))
+        output = Path(self.folder.name) / "out" / "verdict.json"
+        self.assertEqual(fv.main(["cable-criteria", str(result), "--output", str(output)]), 0)
+        record = json.loads(output.read_text())
+        self.assertEqual(record["status"], "FAIL")
+        self.assertEqual(record["gates"]["x"]["value"], "nan")
+        self.assertEqual(len(record["result"]["sha256"]), 64)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
