@@ -1,6 +1,6 @@
 {
  "version": 1,
- "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads; extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads; extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
  "features": [
   {
    "id": "actor-owned-problem",
@@ -205,7 +205,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 40,
+    "expected_s": 24,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ]
@@ -266,7 +266,7 @@
     "assets": [
      "inputs/franka"
     ],
-    "expected_s": null,
+    "expected_s": 267,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ]
@@ -407,7 +407,7 @@
     "assets": [
      "external/graspit_human_hand"
     ],
-    "expected_s": 25,
+    "expected_s": 37,
     "default_inputs": [
      "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
     ]
@@ -635,7 +635,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 76
+    "expected_s": 29
    },
    "extra": [
     {
@@ -673,7 +673,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 60,
+     "expected_s": 73,
      "role": "gate"
     },
     {
@@ -711,7 +711,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 65,
+     "expected_s": 78,
      "role": "gate"
     },
     {
@@ -748,7 +748,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": null,
+     "expected_s": 29,
      "role": "gate"
     },
     {
@@ -785,7 +785,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 25,
+     "expected_s": 28,
      "role": "gate"
     }
    ]
@@ -1063,7 +1063,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 52
+    "expected_s": 62
    },
    "extra": [
     {
@@ -1106,7 +1106,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 355,
+     "expected_s": 324,
      "role": "gate"
     },
     {
@@ -1149,7 +1149,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 360,
+     "expected_s": 350,
      "role": "gate"
     }
    ]
@@ -1267,7 +1267,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 86
+    "expected_s": 104
    }
   },
   {
@@ -1415,7 +1415,7 @@
     "assets": [
      "inputs/allegro_left"
     ],
-    "expected_s": 220
+    "expected_s": 239
    },
    "extra": [
     {
@@ -1453,7 +1453,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 90,
+     "expected_s": 57,
      "role": "gate",
      "open_items": [
       "P9d-BOX-01"
@@ -1555,7 +1555,7 @@
      "inputs/allegro_left",
      "inputs/p9d_convex_capsule"
     ],
-    "expected_s": 222
+    "expected_s": 282
    }
   },
   {
@@ -1670,7 +1670,7 @@
     "assets": [
      "inputs/allegro_left"
     ],
-    "expected_s": 440
+    "expected_s": 323
    },
    "known_failures": [
     "P9d-SELF-01"
@@ -1996,7 +1996,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 1080
+    "expected_s": 957
    },
    "extra": [
     {
@@ -2039,7 +2039,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 200,
+     "expected_s": 256,
      "role": "gate",
      "open_items": [
       "P9e-STACK-01"
@@ -2085,7 +2085,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 105,
+     "expected_s": 150,
      "role": "diagnostic",
      "open_items": [
       "P9e-E2-01"
@@ -2286,7 +2286,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 720
+    "expected_s": 744
    },
    "extra": [
     {
@@ -2323,7 +2323,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 300,
+     "expected_s": 307,
      "role": "gate"
     }
    ],
@@ -2473,7 +2473,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 30
+    "expected_s": 39
    },
    "extra": [
     {
@@ -2510,7 +2510,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 15,
+     "expected_s": 28,
      "role": "gate",
      "open_items": [
       "P9f-EDGE-01"
@@ -2709,7 +2709,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": 15
+    "expected_s": 34
    },
    "extra": [
     {
@@ -2759,7 +2759,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 15,
+     "expected_s": 32,
      "role": "gate",
      "open_items": [
       "P9f-TAU-01"
@@ -2799,7 +2799,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 15,
+     "expected_s": 23,
      "role": "gate",
      "open_items": [
       "P9f-TAU-01"
@@ -2839,7 +2839,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 15,
+     "expected_s": 21,
      "role": "gate"
     },
     {
@@ -2876,7 +2876,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 10,
+     "expected_s": 18,
      "role": "gate"
     },
     {
@@ -2913,7 +2913,7 @@
       ]
      ],
      "assets": [],
-     "expected_s": 20,
+     "expected_s": 32,
      "role": "gate"
     }
    ],
