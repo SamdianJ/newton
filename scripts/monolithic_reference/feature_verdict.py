@@ -22,7 +22,8 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
   (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; ``complete`` from ``run_status``; tet ``missing_gates``
   fail, as the judge counts them);
-- ``floating-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` (``verdict``; ``checks``);
+- ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
+  ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
@@ -150,6 +151,7 @@ FAMILIES = {
     "tet-criteria": _criteria,
     "cable-criteria": _criteria,
     "floating-verdict": _floating,
+    "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,
     "cloth-observation": _cloth,
 }

@@ -84,6 +84,20 @@ class TestFeatureVerdict(unittest.TestCase):
         for other in ("DIAGNOSTIC", "NOT_RUN"):
             self.assertEqual(self.read("floating-verdict", {"verdict": other, "checks": passing})["status"], "ERROR")
 
+    def test_friction_verdict(self):
+        """friction_criteria writes the floating layout: only its PASS is a pass (P9f E1 lock fails one check)."""
+        checks = [
+            {"name": "steps.window_complete", "value": True, "op": "==", "limit": True, "result": "PASS"},
+            {"name": "steps.stopped_fraction", "value": 0.892, "op": "<=", "limit": 0.8, "result": "FAIL"},
+        ]
+        record = self.read("friction-verdict", {"verdict": "FAIL", "checks": checks, "run": {"source_sha": "d" * 40}})
+        self.assertVerdict(record, "FAIL", {"steps.window_complete": True, "steps.stopped_fraction": False})
+        self.assertEqual(record["run"], {"source_sha": "d" * 40})
+        passing = [dict(c, result="PASS") for c in checks]
+        self.assertEqual(self.read("friction-verdict", {"verdict": "PASS", "checks": passing})["status"], "PASS")
+        for other in ("DIAGNOSTIC", "NOT_RUN", "REFUSED"):
+            self.assertEqual(self.read("friction-verdict", {"verdict": other, "checks": passing})["status"], "ERROR")
+
     def test_admittance_summary(self):
         gates = {"complete": True, "penetration": True, "release": True}
         self.assertVerdict(self.read("admittance-summary", {"passed": True, "gates": gates}), "PASS", gates)

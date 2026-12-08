@@ -2122,6 +2122,805 @@
      "approved": "user 2026-12-07"
     }
    }
+  },
+  {
+   "id": "cable-friction",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestCableHitchRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestCableHitchRollout.test_halving_growth_and_bookkeeping",
+     "TestCableHitchRollout.test_last_step_is_clamped_to_the_end",
+     "TestCableHitchRollout.test_minimum_step_is_the_forks_rule",
+     "TestCableHitchRunnerRecord.test_a_failed_rollout_is_recorded_with_its_reason",
+     "TestCableHitchRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestCableHitchRunnerRecord.test_unknown_case_is_an_error",
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestFixture.test_core_clearance_and_overlap",
+     "TestFixture.test_still_rod_reports_no_passage_and_no_load",
+     "TestFixture.test_straight_start_and_guides",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestMonolithicCableFriction.test_lagged_planar_sliding",
+     "TestMonolithicCableFriction.test_published_sliding_force_and_zero_identity",
+     "TestMonolithicCableFriction.test_published_sliding_force_fp32",
+     "TestMonolithicCableFriction.test_published_sliding_force_fp32_completes",
+     "TestMonolithicCableFriction.test_self_contact_and_tangent",
+     "TestMonolithicCableFriction.test_unloaded_pair_has_no_shear",
+     "TestMonolithicCableFrictionGaps.test_disconnected_strands_of_one_cable_are_separate_patches",
+     "TestMonolithicCableFrictionGaps.test_fp32_near_zero_slip_is_finite_and_continuous",
+     "TestMonolithicCableFrictionGaps.test_friction_energy_counts_as_conservative",
+     "TestMonolithicCableFrictionGaps.test_invalid_step_size_is_rejected",
+     "TestMonolithicCableFrictionGaps.test_lagged_patches_survive_a_mid_step_refresh",
+     "TestMonolithicCableFrictionGaps.test_majorized_tangent_bounds_the_friction_energy",
+     "TestMonolithicCableFrictionGaps.test_patch_load_counts_a_straight_polyline_once",
+     "TestMonolithicCableFrictionGaps.test_patch_load_on_a_bent_target",
+     "TestMonolithicCableFrictionGaps.test_residual_is_the_energy_gradient",
+     "TestMonolithicCableFrictionGaps.test_reversal_is_measured_on_the_tangential_relative_slip",
+     "TestMonolithicCableFrictionGaps.test_tangent_majorizes_only_where_the_slip_reversed",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes",
+     "TestMonolithicCableFrictionPull.test_creep_below_the_limit",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_converges",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes",
+     "TestMonolithicCableFrictionSlidingOnset.test_final_validation_reproduces_the_loop_tangent",
+     "TestMonolithicCableFrictionSlidingOnset.test_sliding_strand_is_captured_within_the_iteration_budget",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecipe.test_a_recipe_that_disagrees_with_the_fixture_names_the_field",
+     "TestRecipe.test_recipe_matches_the_fixture_and_cases_differ_only_in_rope_friction",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestSpotTieFixture.test_an_incomplete_rollout_is_refused",
+     "TestSpotTieFixture.test_the_lace_starts_on_its_guides",
+     "TestSpotTieFixture.test_three_proof_pulls_then_rest",
+     "TestSpotTieLauncher.test_a_bad_frame_interval_is_refused",
+     "TestSpotTieLauncher.test_a_failed_rollout_is_recorded_with_its_reason_and_frames",
+     "TestSpotTieLauncher.test_the_record_names_its_source_and_keeps_frames",
+     "TestTraceReplay.test_replay_bound",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestMonolithicCableFriction.test_lagged_planar_sliding_cuda",
+     "TestMonolithicCableFrictionGaps.test_step_size_change_reuses_the_graph_cuda",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges_cuda",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes_cuda",
+     "TestMonolithicCableFrictionPull.test_creep_below_the_limit_cuda",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes_cuda",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64_cuda",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_converges_cuda",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes_cuda",
+     "TestMonolithicCableFrictionSlidingOnset.test_sliding_strand_is_captured_within_the_iteration_budget_cuda"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/cable-friction",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "cable_hitch",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "lock",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "cable_hitch",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "control",
+      "--output",
+      "{output}/control"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+      "--control",
+      "{output}/control"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 720
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cable-friction/e1-control",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "cable_hitch",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "control",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 300,
+     "role": "gate"
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   },
+   "known_failures": [
+    "P9c-TAN-01"
+   ]
+  },
+  {
+   "id": "contact-friction-coefficients",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestContactFrictionCoverage.test_cloth_friction_from_the_table_decides_energy_acceptance",
+     "TestContactFrictionCoverage.test_each_tet_body_has_its_own_key",
+     "TestContactFrictionCoverage.test_every_tet_body_shares_the_tet_coefficient",
+     "TestContactFrictionCoverage.test_fixed_triangles_without_tets_take_the_tet_side",
+     "TestContactFrictionCoverage.test_fp32_rejects_an_unrepresentable_cloth_coefficient",
+     "TestContactFrictionCoverage.test_fp32_rejects_unrepresentable_coefficients",
+     "TestContactFrictionCoverage.test_legacy_tet_samples_take_their_target",
+     "TestContactFrictionCoverage.test_self_collision_pairs",
+     "TestContactFrictionCoverage.test_tet_against_a_rigid_actor",
+     "TestContactFrictionCoverage.test_tet_body_keys_are_checked",
+     "TestContactFrictionCoverage.test_tet_contact_stays_frictionless",
+     "TestContactFrictionCoverage.test_two_cables_take_their_own_coefficient",
+     "TestContactFrictionCoverage.test_two_cloth_inputs_against_a_shape",
+     "TestContactFrictionCoverage.test_unreachable_cloth_override_is_rejected",
+     "TestContactFrictionCoverage.test_unused_tet_overrides_are_rejected",
+     "TestContactFrictionIdentity.test_the_table_binds_states_and_checkpoints",
+     "TestContactFrictionNumerics.test_cloth_pairs_take_their_table_entry",
+     "TestContactFrictionNumerics.test_each_pair_moves_with_its_own_coefficient",
+     "TestContactFrictionNumerics.test_pair_coefficient_sets_friction_and_rounding",
+     "TestContactFrictionNumerics.test_uniform_table_matches_global_mode",
+     "TestContactFrictionResolution.test_cloth_point_cloud_table",
+     "TestContactFrictionResolution.test_combination_rules_and_override_by_pair_kind",
+     "TestContactFrictionResolution.test_default_mode_adds_nothing",
+     "TestContactFrictionResolution.test_deformable_inputs_use_their_own_coefficient",
+     "TestContactFrictionResolution.test_friction_needs_a_velocity_scale",
+     "TestContactFrictionResolution.test_global_source_uses_the_global_coefficient_and_overrides",
+     "TestContactFrictionResolution.test_input_pairs_and_coefficients_are_validated",
+     "TestContactFrictionResolution.test_invalid_options_name_the_input",
+     "TestContactFrictionResolverChecks.test_bad_sample_tables_name_the_sample",
+     "TestContactFrictionResolverChecks.test_cloth_override_needs_inter_contact_and_shared_worlds",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionInclineRollout.test_bookkeeping_and_group_columns",
+     "TestFrictionInclineRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestFrictionInclineRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestFrictionInclineRunnerRecord.test_unknown_case_is_an_error",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestScene.test_clearance_sees_a_sunken_corner",
+     "TestScene.test_clearance_sees_each_support",
+     "TestScene.test_drawing_names_every_box_and_the_incline",
+     "TestScene.test_groups_start_on_their_surfaces",
+     "TestTraceReplay.test_replay_bound",
+     "TestUnreadMaterialWarning.test_warns_once_and_only_when_reading_the_model",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestContactFrictionNumerics.test_each_pair_moves_with_its_own_coefficient_cuda",
+     "TestContactFrictionNumerics.test_uniform_table_matches_global_mode_cuda"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/contact-friction-coefficients",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "friction_incline",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "material",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 30
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/contact-friction-coefficients/e2-material-stack-slide",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_incline",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "material_stack_slide",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 15,
+     "role": "gate",
+     "open_items": [
+      "P9f-EDGE-01"
+     ]
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   }
+  },
+  {
+   "id": "angular-friction",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestAngularFrictionLaw.test_energy_and_residual_match_finite_differences",
+     "TestAngularFrictionLaw.test_negative_coefficients_are_reported",
+     "TestAngularFrictionLaw.test_negative_weights_are_rejected_by_the_pool",
+     "TestAngularFrictionLaw.test_reversed_components_take_the_upper_bound",
+     "TestAngularFrictionLaw.test_single_pair_torque",
+     "TestAngularFrictionLaw.test_tangent_at_rest_is_exact",
+     "TestAngularFrictionLaw.test_tangent_is_the_gauss_newton_block",
+     "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude",
+     "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude_when_turning_together",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates",
+     "TestAngularFrictionMagnitude.test_pair_without_torsion_factor_does_not_raise_coordinates",
+     "TestAngularFrictionSolver.test_angular_failure_does_not_restart",
+     "TestAngularFrictionSolver.test_checkpoint_identity",
+     "TestAngularFrictionSolver.test_contact_start_failure_restarts_as_without_angular_friction",
+     "TestAngularFrictionSolver.test_coulomb_torque_per_step",
+     "TestAngularFrictionSolver.test_energy_acceptance_stays_variational",
+     "TestAngularFrictionSolver.test_final_validation_reproduces_the_loop_tangent",
+     "TestAngularFrictionSolver.test_floating_root_rows_are_world_torques",
+     "TestAngularFrictionSolver.test_link_publication_adds_joint_force",
+     "TestAngularFrictionSolver.test_new_contact_waits_for_the_next_step",
+     "TestAngularFrictionSolver.test_publication_adds_pair_torques",
+     "TestAngularFrictionSolver.test_restart_paths_agree",
+     "TestAngularFrictionSolver.test_same_tree_pairs_carry_no_common_row_torque",
+     "TestAngularFrictionSolver.test_scenes_without_angular_coefficients_build_nothing",
+     "TestAngularFrictionSolver.test_spin_stops_and_creeps",
+     "TestAngularFrictionSolver.test_stiff_stick_converges_in_one_step",
+     "TestAngularFrictionSolver.test_translational_friction_adds_to_the_pair_torque",
+     "TestAngularFrictionSolver.test_velocity_scale_is_validated",
+     "TestAngularKinematics.test_fp32_kinematics_follow_fp64",
+     "TestAngularKinematics.test_jacobian_matches_finite_differences",
+     "TestAngularKinematics.test_kinematics_failure_is_reported_per_call",
+     "TestAngularKinematics.test_relative_rotation",
+     "TestAngularKinematics.test_same_tree_pairs_drop_their_common_columns",
+     "TestAngularPairLoad.test_failed_contact_start_zeroes_every_pair",
+     "TestAngularPairLoad.test_resting_pairs_by_policy",
+     "TestAngularPairLoad.test_rotated_frames",
+     "TestAngularPairLoad.test_sample_weights_and_cancelling_normals",
+     "TestAngularPairLoad.test_two_patches_of_one_pair_merge",
+     "TestAngularPairTable.test_global_source_and_zero_coefficients_build_no_pairs",
+     "TestAngularPairTable.test_pair_kinds_coefficients_and_support",
+     "TestAngularPairTable.test_split_pair_samples_are_rejected",
+     "TestAngularPairTable.test_unrepresentable_coefficients_name_the_pair",
+     "TestAngularPairTable.test_velocity_scale_and_falloff_are_validated",
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestFrictionSpinRollRollout.test_angular_diagnostics_follow_the_pairs",
+     "TestFrictionSpinRollRollout.test_bookkeeping_and_the_clamped_last_step",
+     "TestFrictionSpinRollRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestFrictionSpinRollRollout.test_settle_arrays_join_the_record",
+     "TestFrictionSpinRollRunnerRecord.test_a_failed_rollout_or_scene_is_recorded_with_its_reason",
+     "TestFrictionSpinRollRunnerRecord.test_a_stop_before_the_end_is_partial",
+     "TestFrictionSpinRollRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestFrictionSpinRollRunnerRecord.test_unknown_case_is_an_error",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestScene.test_a_nonfinite_settle_state_fails_the_scene",
+     "TestScene.test_a_settle_step_that_does_not_converge_fails_the_scene",
+     "TestScene.test_disc_clearance_is_its_lowest_vertex",
+     "TestScene.test_disc_needs_cuda_and_an_unknown_body_is_named",
+     "TestScene.test_incline_starts_at_rest_on_the_tilted_plane",
+     "TestScene.test_roll_starts_without_slip",
+     "TestScene.test_rollout_records_the_angular_pair",
+     "TestScene.test_settle_runs_before_the_initial_motion",
+     "TestScene.test_spin_starts_on_the_plane_turning_about_the_normal",
+     "TestTraceReplay.test_replay_bound",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestAngularFrictionDevices.test_checkpoints_move_between_cpu_and_cuda",
+     "TestAngularFrictionDevices.test_cpu_and_cuda_agree",
+     "TestAngularFrictionDevices.test_new_contact_waits_for_the_next_step_cuda",
+     "TestAngularFrictionDevices.test_publication_cuda",
+     "TestAngularFrictionDevices.test_restart_paths_agree_cuda_graph",
+     "TestAngularFrictionDevices.test_stiff_stick_converges_in_one_step_cuda_graph",
+     "TestAngularFrictionLaw.test_single_pair_torque_cuda",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates_cuda",
+     "TestAngularFrictionSolver.test_coulomb_torque_per_step_cuda",
+     "TestAngularKinematics.test_jacobian_matches_finite_differences_cuda",
+     "TestAngularKinematics.test_relative_rotation_cuda",
+     "TestAngularPairLoad.test_resting_pairs_cuda",
+     "TestAngularPairLoad.test_rotated_frames_cuda",
+     "TestScene.test_disc_needs_cuda_and_an_unknown_body_is_named",
+     "TestSceneCUDA.test_disc_starts_flat_on_the_plane"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/angular-friction",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "friction_spin_roll",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "spin_sphere",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "friction_spin_roll",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "spin_sphere_off",
+      "--output",
+      "{output}/control"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+      "--control",
+      "{output}/control"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 15
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-roll",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "roll",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "roll_off",
+       "--output",
+       "{output}/control"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+       "--control",
+       "{output}/control"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 15,
+     "role": "gate",
+     "open_items": [
+      "P9f-TAU-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-incline-roll",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "incline_roll",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 15,
+     "role": "gate",
+     "open_items": [
+      "P9f-TAU-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-spin-disc",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "spin_disc",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 15,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-spin-disc-face",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "spin_disc_face",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 10,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-incline-hold",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "incline_hold",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 20,
+     "role": "gate"
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   }
   }
  ]
 }
