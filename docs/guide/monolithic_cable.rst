@@ -137,8 +137,10 @@ natural curvature the tangent gives a common change of the edge angles no
 stiffness either. Anisotropic or coupled bending keeps the per-edge frame, whose
 Gauss-Newton tangent gives that change a stiffness the energy does not have, so
 such cables converge linearly when bent. A rest curvature within the direction
-error that rounding the Model's rest positions can give its two edges counts as
-zero, so a straight cable laid along any direction has zero natural curvature.
+error that rounding the Model's rest positions can give its two edges is rounding
+of a straight shape: the energy keeps it, so the stored shape is at rest, but it
+does not constrain the common angle, so a straight cable laid along any direction
+gets the same gauge and common-spin tangent as one laid along an axis.
 Only Dirichlet constraints and the specified permanent isotropic gauge are
 eliminated when contact is absent. A temporary common angle mode is rechecked at
 each assembly and released when natural curvature, anisotropic bending or contact
