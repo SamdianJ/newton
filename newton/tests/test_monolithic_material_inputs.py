@@ -238,7 +238,10 @@ class TestMaterialInputs(unittest.TestCase):
         np.testing.assert_array_equal(value["free_theta"], [0, 1])
 
     def test_straight_rest_within_rounding(self):
-        """Treat the rounding-level rest curvature of a straight cable stored in float32 as straight."""
+        """Give a straight cable stored in float32 along a general direction the permanent gauge.
+
+        Its rest curvature is rounding of a straight line: the energy keeps it, so the stored shape stays at rest,
+        but it marks the cable straight for the common-spin gauge. A real 1e-3 bend is not straight."""
         direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
         normal = np.cross(direction, (0.0, 0.0, 1.0))
         normal /= np.linalg.norm(normal)
@@ -253,18 +256,17 @@ class TestMaterialInputs(unittest.TestCase):
             q[3:] = points
             model.particle_q.data = q
             with self.subTest(offset=offset):
-                value = _MaterialInputs(model, (), (item,)).cable[0]
+                materials = _MaterialInputs(model, (), (item,))
+                value = materials.cable[0]
                 curvature = np.abs(value["rest_curvature"]).max()
+                self.assertEqual(bool(value["gauge"]), straight)
+                np.testing.assert_array_equal(materials.cable_straight[0], [straight])
                 if straight:
-                    # The float32 positions are not collinear: the edges turn by the rounding of a straight line.
-                    edges = np.diff(q[3:].astype(float), axis=0)
-                    edges /= np.linalg.norm(edges, axis=1)[:, None]
-                    self.assertGreater(np.linalg.norm(np.cross(edges[0], edges[1])), 0)
-                    self.assertEqual(curvature, 0)
-                    self.assertTrue(value["gauge"])
+                    # The float32 points are not collinear, and the rest strain is that of the stored points.
+                    self.assertGreater(curvature, 0)
+                    self.assertLess(curvature, 1e-6)
                 else:
                     self.assertGreater(curvature, 1e-4)
-                    self.assertFalse(value["gauge"])
 
     def test_nonfinite_fixed_mass_rejected(self):
         """Reject invalid Model mass even on a vertex with zero inverse mass."""

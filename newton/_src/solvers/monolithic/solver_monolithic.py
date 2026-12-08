@@ -449,7 +449,16 @@ class SolverMonolithic(SolverBase):
             elif actor.kind == "cable":
                 obj = self._materials.cable[actor.source_index]
                 phi_offset = sum(len(c["ref_twist"]) for c in self._materials.cable[: actor.source_index])
-                self._cables.append(CableBlock(obj, actor, dtype=self._dtype, device=device, phi_offset=phi_offset))
+                self._cables.append(
+                    CableBlock(
+                        obj,
+                        actor,
+                        dtype=self._dtype,
+                        device=device,
+                        phi_offset=phi_offset,
+                        straight=self._materials.cable_straight[actor.source_index],
+                    )
+                )
 
         # Fixed triplet pattern: articulation, tet, rigid, cloth and cable owners.
         global_rows = [

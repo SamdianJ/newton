@@ -159,6 +159,8 @@ class _MaterialInputs:
 
     def __init__(self, model, cloth_inputs=(), cable_inputs=()):
         self.cloth, self.cable = [], []
+        # Per cable, interior vertices whose rest curvature is rounding of a straight shape; outside the identity.
+        self.cable_straight = []
         self.theta_count = 0
         stored = model.particle_q.numpy()
         positions = stored.astype(np.float64)
@@ -291,14 +293,14 @@ class _MaterialInputs:
                 / 2
             )
             # A straight rest shape stored in rounded positions keeps a curvature within its edges' direction error.
-            # That rounding is not natural curvature: it would deny the free common spin both gauges.
+            # The energy keeps it (the stored shape is at rest), but it does not constrain the free common spin.
             tilt = _rounding_tilt(positions[ids], roundoff)
-            curvature[np.linalg.norm(curvature, axis=1) <= 2 * (tilt[:-1] + tilt[1:])] = 0
+            straight = np.linalg.norm(curvature, axis=1) <= 2 * (tilt[:-1] + tilt[1:])
             mass = np.zeros(len(ids))
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2
             fields.update(common(ids, mass))
-            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(curvature == 0) and not fixed.any()
+            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(straight) and not fixed.any()
             # Surface friction and finite quadrature can constrain common spin.
             if np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)):
                 gauge = False
@@ -324,7 +326,9 @@ class _MaterialInputs:
                 fields["friction_coefficient"] = mu
             self.theta_count += ne
             self.cable.append(_freeze(fields))
+            self.cable_straight.append(straight)
         self.cloth, self.cable = tuple(self.cloth), tuple(self.cable)
+        self.cable_straight = tuple(self.cable_straight)
         digest = hashlib.sha256()
         for kind, objects in (("cloth", self.cloth), ("cable", self.cable)):
             for index, fields in enumerate(objects):

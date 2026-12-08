@@ -150,6 +150,7 @@ def _bend_twist(
     lengths: wp.array[Any],
     dual: wp.array[Any],
     rest_strain: wp.array[Any],
+    straight: wp.array[int],
     bending: wp.array2d[Any],
     isotropic: int,
     gj: Any,
@@ -295,6 +296,9 @@ def _bend_twist(
         # Differentiate the isotropic bending strain in the mean-angle frame.
         # Equal rotations leave only the derivative of the rotated rest curvature.
         common = type(t0)(rest_strain[i][1], -rest_strain[i][0], type(gj)(0.0))
+        if straight[i] != 0:
+            # Rounding of a straight rest shape is not natural curvature: leave the common spin free.
+            common = type(t0)(type(gj)(0.0), type(gj)(0.0), type(gj)(0.0))
         for row in range(2):
             relative = jacobian[i, row, 9] - jacobian[i, row, 10]
             jacobian[i, row, 9] = type(gj)(0.5) * (common[row] + relative)
@@ -311,9 +315,9 @@ def _bend_twist(
 class CableObjective:
     """Own one cable's reference strains and fixed-size device element buffers."""
 
-    def __init__(self, positions, theta, directors, stiffness, *, dtype, device, rest_curvature=None):
-        """``rest_curvature`` replaces the bending strains computed from ``positions`` (the material inputs' value,
-        in which rounding-level curvature of a straight rest shape is zero)."""
+    def __init__(self, positions, theta, directors, stiffness, *, dtype, device, straight=None):
+        """``straight`` marks the interior vertices whose rest curvature is rounding of a straight shape (the
+        material inputs' mask); the tangent leaves the common spin free there. None marks none."""
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         lengths, tangents, kb, phi = _cable_geometry(np.asarray(positions), np.asarray(directors))
@@ -328,11 +332,12 @@ class CableObjective:
                 np.diff(theta) + phi,
             )
         )
-        if rest_curvature is not None:
-            rest_curvature = np.asarray(rest_curvature, dtype=float)
-            if rest_curvature.shape != (len(strain), 2):
-                raise ValueError(f"Cable rest curvature needs shape {(len(strain), 2)}, got {rest_curvature.shape}")
-            strain[:, :2] = rest_curvature
+        straight = np.zeros(len(strain), dtype=bool) if straight is None else np.asarray(straight)
+        if straight.shape != (len(strain),) or straight.dtype != np.bool_:
+            raise ValueError(
+                f"Cable straight-rest mask needs {len(strain)} booleans, got {straight.dtype} {straight.shape}"
+            )
+        self.straight = wp.array(straight.astype(np.int32), dtype=int, device=device)
         bending = np.asarray(stiffness[1], dtype=float)
         # Decided once in float64, as the permanent gauge is, so every precision uses the same bending frame.
         self.isotropic = int(np.array_equal(bending, np.eye(2) * bending[0, 0]))
@@ -425,6 +430,7 @@ class CableObjective:
                 self.lengths,
                 self.dual,
                 self.rest_strain,
+                self.straight,
                 self.bending,
                 self.isotropic,
                 self.gj,
