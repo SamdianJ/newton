@@ -58,6 +58,13 @@ def _record_type(dtype):
 
 
 @wp.kernel
+def _gauge_lift(rows: wp.array[int], lift: wp.array[Any]):
+    row = rows[wp.tid()]
+    if row >= 0:
+        lift[row] = lift.dtype(1.0)
+
+
+@wp.kernel
 def _assemble_rows(
     offsets: wp.array[int],
     columns: wp.array[int],
@@ -625,6 +632,9 @@ class CablePreconditioner:
         self.spans = wp.array(np.asarray(spans, dtype=np.int32).reshape(-1, 2), dtype=int, device=device)
         self.gauge_rows = wp.full(len(spans), -1, dtype=int, device=device)
         self.dtype = dtype
+        # Unit lift of each pinned common-angle row, in scaled units: the preconditioner adds it to its factor and
+        # PCG to its operator, so the pinned system is nonsingular and keeps the pinned row's increment at zero.
+        self.gauge_lift = wp.zeros(layout.scalar_dof_count, dtype=dtype, device=device)
         # Each band row's element part plus its assembled matrix entries (``band`` keeps the element part).
         self.assembled = wp.zeros((count, 11), dtype=dtype, device=device)
         self.row_actor = wp.array(
@@ -748,6 +758,7 @@ class CablePreconditioner:
             self.inverse,
             self.spans,
             self.gauge_rows,
+            self.gauge_lift,
             self.active,
             self.shifts,
             self.used_shift,
@@ -783,6 +794,12 @@ class CablePreconditioner:
             self._records.bind(self._views())
             arrays += self._records.buffers()
         return arrays
+
+    def set_gauge_rows(self, pins):
+        """Take the pinned common-angle row of each cable (-1 for none) and lift those rows."""
+        wp.copy(self.gauge_rows, pins)
+        self.gauge_lift.zero_()
+        wp.launch(_gauge_lift, self.gauge_rows.size, [self.gauge_rows, self.gauge_lift], device=self.device)
 
     def signature(self):
         """Bind cached plans to owned topology and numerical storage."""

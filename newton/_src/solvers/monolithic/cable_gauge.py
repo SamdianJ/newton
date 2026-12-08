@@ -184,6 +184,8 @@ class CableGauges:
         # Preserve the existing float64 mean, including for an FP32 direction.
         self.direction_terms = wp.zeros((1, n), dtype=wp.float64, device=self.device)
         self.direction_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
+        self.residual_terms = wp.zeros((1, n), dtype=wp.float64, device=self.device)
+        self.residual_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
         counts = [max(c.theta_fixed.size, np.prod(c.objective.jacobian.shape[:2])) for c in self.cables]
         self._records = _DeviceRecords(_record_type(self.dtype), self._views(), counts, device=self.device)
 
@@ -248,6 +250,19 @@ class CableGauges:
             raise _StepFailure(
                 solver.Status.CABLE_SPIN_INCOMPATIBLE, "Cable common-angle mode has incompatible net torque"
             )
+        # A pinned common spin is an exact null mode of the operator. Its net residual is the rounding of internal
+        # torques that cancel on it (or of a straight rest shape's rounding-level curvature) plus the applied and
+        # contact load just checked against the torque target. Remove it, as the permanent gauge does by
+        # eliminating one angle: the Newton system stays consistent and every row measures the remaining
+        # equilibrium.
+        self._remove_mean(
+            solver,
+            solver._complete_r,
+            self.pins,
+            self.residual_terms,
+            self.residual_reduction,
+            "cable_gauge_residual",
+        )
 
     def commit(self, preconditioner):
         """Freeze pins for the operator that PCG is about to solve."""
@@ -255,20 +270,28 @@ class CableGauges:
             return
         wp.copy(self.accepted_pins, self.pins)
         if preconditioner is not None:
-            wp.copy(preconditioner.gauge_rows, self.pins)
+            preconditioner.set_gauge_rows(self.pins)
 
     def project(self, solver):
         if not self.cables:
             return
-        reduction = self.direction_reduction
-        buffers = [self.row_actor, self.counts, self.accepted_pins, reduction.result, solver._delta]
+        self._remove_mean(
+            solver,
+            solver._delta,
+            self.accepted_pins,
+            self.direction_terms,
+            self.direction_reduction,
+            "cable_gauge_project",
+        )
+
+    def _remove_mean(self, solver, values, pins, terms, reduction, segment):
+        """Subtract, in FP64, each pinned cable's mean over its free-angle rows of ``values``."""
+        buffers = [self.row_actor, self.counts, pins, reduction.result, values]
 
         def execute():
-            wp.launch(_direction_terms, solver._delta.size, [solver._delta, self.direction_terms], device=self.device)
-            reduction.reduce(self.direction_terms)
-            wp.launch(_project, solver._delta.size, buffers, device=self.device)
+            wp.launch(_direction_terms, values.size, [values, terms], device=self.device)
+            reduction.reduce(terms)
+            wp.launch(_project, values.size, buffers, device=self.device)
 
-        # Projection changes delta; a warmup would apply it an extra time.
-        solver._graphs.run(
-            "cable_gauge_project", (), [*buffers, self.direction_terms, *reduction.buffers()], execute, warmup=False
-        )
+        # Removing the mean changes values; a warmup would apply it an extra time.
+        solver._graphs.run(segment, (), [*buffers, terms, *reduction.buffers()], execute, warmup=False)
