@@ -2644,6 +2644,8 @@
     "cuda": [
      "TestAngularFrictionDevices.test_checkpoints_move_between_cpu_and_cuda",
      "TestAngularFrictionDevices.test_cpu_and_cuda_agree",
+     "TestAngularFrictionDevices.test_disc_face_adds_its_lever_to_the_pair_torque_cuda",
+     "TestAngularFrictionDevices.test_graph_keys_and_storage_hold_across_dt_cuda",
      "TestAngularFrictionDevices.test_new_contact_waits_for_the_next_step_cuda",
      "TestAngularFrictionDevices.test_publication_cuda",
      "TestAngularFrictionDevices.test_restart_paths_agree_cuda_graph",

@@ -1048,7 +1048,7 @@ class TestAngularFrictionSolver(unittest.TestCase):
 
 @unittest.skipUnless(CUDA, "CUDA unavailable")
 class TestAngularFrictionDevices(unittest.TestCase):
-    def test_graph_keys_and_storage_hold_across_dt(self):
+    def test_graph_keys_and_storage_hold_across_dt_cuda(self):
         """T11: CUDA graphs keep their count and match the eager path bit for bit across three dt values (FP32 and
         FP64)."""
         for precision in ("fp32", "fp64"):
@@ -1106,7 +1106,7 @@ class TestAngularFrictionDevices(unittest.TestCase):
                     np.testing.assert_array_equal(loaded.joint_q.numpy(), state.joint_q.numpy())
                     np.testing.assert_array_equal(loaded.joint_qd.numpy(), state.joint_qd.numpy())
 
-    def test_disc_face_adds_its_lever_to_the_pair_torque(self):
+    def test_disc_face_adds_its_lever_to_the_pair_torque_cuda(self):
         """T9 (U7, D6): a flat disc spinning on its face with mu > 0 carries mu_t N + (2/3) mu R N about the normal:
         the pair torque plus the distributed translational friction of the face, N the step-start load both carry
         (CUDA texture SDF, FP32 graph; measured 0.1-0.2% low, the 48-gon face's sampled lever)."""
