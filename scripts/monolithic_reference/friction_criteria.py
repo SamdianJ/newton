@@ -30,8 +30,8 @@ commit, recipe or method, or whose case differs beyond the allowed fields.
 Otherwise every gate check is PASS, FAIL or NOT_RUN: a missing value or a
 missing control fails, a PENDING limit is NOT_RUN. A run that is not an
 acceptance run (recipe, method or gates PROPOSED rather than FROZEN at the
-run's commit, an evaluator at another commit, a commit off the acceptance
-branch, FP64, CPU or no CUDA graph) is DIAGNOSTIC whatever the gates say;
+run's commit, an evaluator at another commit, a commit that does not contain
+the accepted commit, FP64, CPU or no CUDA graph) is DIAGNOSTIC whatever the gates say;
 ``gate_outcome`` keeps their result.
 """
 
@@ -158,11 +158,13 @@ def binding_problems(manifest, *, gates_sha256, evaluator):
     return problems
 
 
-def _on_branch(commit, branch):
+def _contains_accepted(commit, accepted, root=None):
+    """Whether ``commit`` contains the accepted commit (it is ``accepted`` or a descendant: the trunk and stage
+    branches after the P9f merge, and their CI runs); ``root`` is the repository (default: this checkout)."""
     try:
         subprocess.run(
-            ["git", "merge-base", "--is-ancestor", commit, branch],
-            cwd=Path(__file__).resolve().parents[2],
+            ["git", "merge-base", "--is-ancestor", accepted, commit],
+            cwd=root or Path(__file__).resolve().parents[2],
             capture_output=True,
             check=True,
         )
@@ -187,9 +189,9 @@ def acceptance_problems(manifest, gates, *, evaluator, method):
             problems.append(f"{name} at {commit} has status {committed.get('status')!r}, not FROZEN")
     if evaluator.get("head") != commit:
         problems.append(f"the evaluator checkout is at {evaluator.get('head')}, not the run's {commit}")
-    branch = gates.get("acceptance_branch")
-    if not branch or not commit or not _on_branch(commit, branch):
-        problems.append(f"the run's commit {commit} is not on the acceptance branch {branch!r}")
+    accepted = gates.get("acceptance_commit")
+    if not accepted or not commit or not _contains_accepted(commit, accepted):
+        problems.append(f"the run's commit {commit} does not contain the accepted commit {accepted!r}")
     configuration = manifest.get("configuration") or {}
     for key, value in ACCEPTANCE.items():
         if configuration.get(key) != value:
@@ -522,7 +524,7 @@ def _pending(value):
 
 def validate_gates(gates):
     """Reject gates the verdict cannot judge: unknown keys or ops, malformed limits, PENDING in a FROZEN file."""
-    unknown = set(gates) - {"version", "status", "approval", "acceptance", "acceptance_branch", "scenes"}
+    unknown = set(gates) - {"version", "status", "approval", "acceptance", "acceptance_commit", "scenes"}
     if unknown:
         raise ValueError(f"Gates have top-level keys the verdict does not judge: {sorted(unknown)}")
     if gates.get("status") not in ("FROZEN", "PROPOSED"):

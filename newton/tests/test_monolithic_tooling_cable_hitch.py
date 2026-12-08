@@ -265,11 +265,11 @@ class TestCableHitchRunnerRecord(unittest.TestCase):
             frozen = {"status": "FROZEN"}
             with (
                 mock.patch.object(friction_criteria, "committed_fixture", lambda name, commit: ("x", frozen)),
-                mock.patch.object(friction_criteria, "_on_branch", lambda commit, branch: True),
+                mock.patch.object(friction_criteria, "_contains_accepted", lambda commit, accepted: True),
             ):
                 issues = friction_criteria.acceptance_problems(
                     manifest,
-                    {"acceptance_branch": "SamiulJ/monolithic-p9f"},
+                    {"acceptance_commit": "d4bd66188144687072d733864f1568cf0abb4b82"},
                     evaluator={"head": manifest["source_sha"], "git_status": ""},
                     method=method,
                 )
