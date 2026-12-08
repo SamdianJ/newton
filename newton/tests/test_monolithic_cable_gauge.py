@@ -273,24 +273,28 @@ def test_bent_straight_cable_pins_common_spin(test, device):
     """Pin the free common spin of a bent cable whose rest shape is straight but which has no permanent gauge.
 
     Isotropic bending about a straight rest shape does not constrain a common rotation of the material angles,
-    however the cable is bent, so the gauge pins one angle; a net axial torque on that spin is rejected."""
-    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
-        with test.subTest(precision=precision.name):
-            solver, force = _clamped_cable(device, precision, (1.0, 0.0, 0.0), far_shape=True)
-            test.assertFalse(bool(solver._materials.cable[0]["gauge"]))
-            state, control = solver.create_state(dt=0.01), solver.create_control()
-            for step in range(3):
+    however the cable is bent, so the gauge pins one angle. The step must then solve without regularized retries,
+    along an axis and along a general direction (whose rounding-level rest curvature counts as straight), and a
+    net axial torque on the spin is rejected."""
+    for direction in ((1.0, 0.0, 0.0), (1.0, 2.0, 3.0)):
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            with test.subTest(direction=direction, precision=precision.name):
+                solver, force = _clamped_cable(device, precision, direction, far_shape=True)
+                test.assertFalse(bool(solver._materials.cable[0]["gauge"]))
+                state, control = solver.create_state(dt=0.01), solver.create_control()
+                gauges = solver._gauges
+                for step in range(8):
+                    state.particle_f.assign(force)
+                    solver.step(state, state, control, dt=0.01)
+                    stats = solver.last_stats
+                    test.assertTrue(stats.converged, f"step {step}: {stats.status.value}: {stats.failure_reason}")
+                    test.assertEqual(stats.regularization_retries, 0, f"step {step}")
+                    test.assertEqual(int(gauges.pins.numpy()[0]), int(gauges.first_rows.numpy()[0]), f"step {step}")
+                control._monolithic_cable.torque.assign(np.r_[np.zeros(4), 1e-3, np.zeros(3)])
                 state.particle_f.assign(force)
                 solver.step(state, state, control, dt=0.01)
-                stats = solver.last_stats
-                test.assertTrue(stats.converged, f"step {step}: {stats.status.value}: {stats.failure_reason}")
-            gauges = solver._gauges
-            test.assertEqual(int(gauges.pins.numpy()[0]), int(gauges.first_rows.numpy()[0]))
-            control._monolithic_cable.torque.assign(np.r_[np.zeros(4), 1e-3, np.zeros(3)])
-            state.particle_f.assign(force)
-            solver.step(state, state, control, dt=0.01)
-            test.assertTrue(solver.last_stats.rolled_back)
-            test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
+                test.assertTrue(solver.last_stats.rolled_back)
+                test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
 
 
 class TestCableGauge(unittest.TestCase):
