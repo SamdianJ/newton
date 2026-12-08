@@ -390,8 +390,9 @@ def test_gauge_binding(test, device):
         torque = run._cable_torque.numpy()
         torque[cable.theta_offset] = 1
         run._cable_torque.assign(torque)
-        with test.assertRaisesRegex(_StepFailure, "incompatible net torque"):
+        with test.assertRaisesRegex(_StepFailure, "incompatible net torque") as raised:
             run._settle_cable_gauges()
+        test.assertEqual(raised.exception.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
         np.testing.assert_array_equal(gauges.accepted_pins.numpy(), accepted)
 
 

@@ -195,6 +195,8 @@ def test_fp32_applied_axial_torque_is_still_rejected(test, device):
     solver, state, control = _free_spin_cable(device, SolverMonolithic.Precision.FP32, torque=1e-3)
     solver.step(state, state, control, dt=0.01)
     test.assertTrue(_gauge_rejection(solver.last_stats), solver.last_stats)
+    # An evaluation rejection, not a linear-solver failure.
+    test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
 
 
 class TestCableGauge(unittest.TestCase):
