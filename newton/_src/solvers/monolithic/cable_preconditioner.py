@@ -201,9 +201,9 @@ def _load_block(
                 d[g, p, q] = assembled[i, p - q]
             value = assembled[i, 0]
             value = value + regularization + shift * wp.abs(value)
-            # Lift only a verified instantaneous null direction in the PRECONDITIONER.
-            # The physical matrix/residual are unchanged; the delivered theta increment
-            # is projected to zero mean by the common-angle constraint.
+            # Lift only a verified instantaneous null direction. PCG adds the same unit lift to
+            # its operator and the gauge removed the mode's net from the residual; the physical
+            # matrix is unchanged and the delivered theta increment is projected to zero mean.
             if rows[i] == gauge_row:
                 value = value + d.dtype(1.0)
             d[g, p, p] = value

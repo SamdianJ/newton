@@ -251,10 +251,11 @@ class CableGauges:
                 solver.Status.CABLE_SPIN_INCOMPATIBLE, "Cable common-angle mode has incompatible net torque"
             )
         # A pinned common spin is an exact null mode of the operator. Its net residual is the rounding of internal
-        # torques that cancel on it (or of a straight rest shape's rounding-level curvature) plus the applied and
-        # contact load just checked against the torque target. Remove it, as the permanent gauge does by
-        # eliminating one angle: the Newton system stays consistent and every row measures the remaining
-        # equilibrium.
+        # torques that cancel on it (or the bending of a straight rest shape's rounding-level curvature) plus the
+        # applied and contact load just checked against the torque target. Removing it keeps the Newton system
+        # consistent, and every row then measures the remaining equilibrium. Like the permanent gauge it leaves
+        # that net to a reaction, but spread evenly over the free angles (the multiplier of a fixed angle sum)
+        # rather than at one edge; the two differ only by the size of that net.
         self._remove_mean(
             solver,
             solver._complete_r,

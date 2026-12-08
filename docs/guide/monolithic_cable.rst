@@ -142,21 +142,26 @@ edges is rounding of a straight shape: the energy keeps it, so the stored shape 
 at rest, but it does not constrain the common angle, so a straight cable laid along
 any direction gets the same gauge and common-spin tangent as one laid along an
 axis. Positions rounded more than once (for example local points offset into
-another world) can exceed that bound; such a cable is then treated as curved.
+another world) can exceed that bound; such a cable is then treated as curved, and
+its common spin gets neither gauge, only the stiffness of that rounding.
 Only Dirichlet constraints and the specified permanent isotropic gauge are
 eliminated when contact is absent. A temporary common angle mode is rechecked at
 each assembly and released when natural curvature, anisotropic bending or contact
 constrains it. While a mode is pinned, its net residual is removed from the
-cable's free-angle rows and PCG lifts the pinned row as the preconditioner does,
-so the linear system is consistent and nonsingular and the pinned angle's
-increment is zero before the direction is projected to zero mean.
+cable's free-angle rows, so convergence, the line search and the published
+residual measure that cable's equilibrium apart from the common spin; the net is
+left to a reaction spread evenly over the free angles. PCG lifts the pinned row as
+the preconditioner does, so the linear system is consistent and nonsingular;
+without regularization the pinned angle's increment is zero before the direction
+is projected to zero mean.
 
 The matrix, preconditioner and PCG vectors use the solver precision. Per-cable
 band Cholesky uses interleaved vertex and angle rows only in the
 preconditioner; cross-object entries remain in the global operator. The fixed
 angle unit scale is the inverse median rest-edge length. A matrix that loses
 positive definiteness can retry with diagonal regularization; the original
-energy and residual remain the convergence criteria. Apart from the tensile
+energy and residual (with a pinned common spin's net removed) remain the
+convergence criteria. Apart from the tensile
 term, the tangent omits the stress-weighted second derivatives of the strains,
 so strongly loaded or twisted cables can converge linearly. Each published reference director is
 projected onto the normal plane of its edge and normalized, so transport
