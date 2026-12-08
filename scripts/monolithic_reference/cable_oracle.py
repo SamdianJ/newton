@@ -177,6 +177,10 @@ def cable_derivatives(rest, positions, theta, frame):
     per edge. No gauge or physical boundary is eliminated by this oracle.
     The tangent retains the positive part of the axial geometric stiffness
     and uses Gauss-Newton bending and twist in the weighted strain frame.
+    Unlike the solver, it keeps the rotated rest-curvature term at vertices
+    whose rest curvature is rounding of a straight stored shape, so on such a
+    cable its tangent differs from the solver's by O(|rest curvature|);
+    energy and gradient are the same.
     """
     positions, theta = _prepare(rest, positions, theta, frame)
     state = np.r_[positions.ravel(), theta]

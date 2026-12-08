@@ -164,7 +164,7 @@ class _MaterialInputs:
         self.theta_count = 0
         stored = model.particle_q.numpy()
         positions = stored.astype(np.float64)
-        # Unit roundoff of the stored rest positions; integer coordinates are exact.
+        # Unit roundoff of the stored rest positions (Model positions are float32; integer test data is exact).
         roundoff = np.finfo(stored.dtype).eps / 2 if np.issubdtype(stored.dtype, np.floating) else 0.0
         inv_mass, masses = model.particle_inv_mass.numpy(), model.particle_mass.numpy()
         worlds = model.particle_world.numpy()
@@ -294,8 +294,11 @@ class _MaterialInputs:
             )
             # A straight rest shape stored in rounded positions keeps a curvature within its edges' direction error.
             # The energy keeps it (the stored shape is at rest), but it does not constrain the free common spin.
+            # The bound assumes one rounding of each stored coordinate; a shape rounded more than once (local points
+            # offset into another world) can exceed it and is then treated as curved, as before.
             tilt = _rounding_tilt(positions[ids], roundoff)
             straight = np.linalg.norm(curvature, axis=1) <= 2 * (tilt[:-1] + tilt[1:])
+            straight.setflags(write=False)
             mass = np.zeros(len(ids))
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2

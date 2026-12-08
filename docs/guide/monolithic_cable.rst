@@ -136,15 +136,20 @@ bending energy does not depend on the angle of the strain frame, and at zero
 natural curvature the tangent gives a common change of the edge angles no
 stiffness either. Anisotropic or coupled bending keeps the per-edge frame, whose
 Gauss-Newton tangent gives that change a stiffness the energy does not have, so
-such cables converge linearly when bent. A rest curvature within the direction
-error that rounding the Model's rest positions can give its two edges is rounding
-of a straight shape: the energy keeps it, so the stored shape is at rest, but it
-does not constrain the common angle, so a straight cable laid along any direction
-gets the same gauge and common-spin tangent as one laid along an axis.
+such cables converge linearly when bent. A rest curvature within twice the
+direction error that one rounding of the Model's rest positions can give its two
+edges is rounding of a straight shape: the energy keeps it, so the stored shape is
+at rest, but it does not constrain the common angle, so a straight cable laid along
+any direction gets the same gauge and common-spin tangent as one laid along an
+axis. Positions rounded more than once (for example local points offset into
+another world) can exceed that bound; such a cable is then treated as curved.
 Only Dirichlet constraints and the specified permanent isotropic gauge are
 eliminated when contact is absent. A temporary common angle mode is rechecked at
 each assembly and released when natural curvature, anisotropic bending or contact
-constrains it.
+constrains it. While a mode is pinned, its net residual is removed from the
+cable's free-angle rows and PCG lifts the pinned row as the preconditioner does,
+so the linear system is consistent and nonsingular and the pinned angle's
+increment is zero before the direction is projected to zero mean.
 
 The matrix, preconditioner and PCG vectors use the solver precision. Per-cable
 band Cholesky uses interleaved vertex and angle rows only in the
@@ -164,8 +169,10 @@ Every cable position and free-angle row must satisfy the solver's per-row force
 [N] and torque [N m] tolerance described in :doc:`monolithic`. A common-angle
 null mode additionally requires the net load on it to stay within the absolute
 torque target: the applied control torques and the shape-contact torques on its
-free angles, summed in FP64. Internal bend-twist torques do no work on it and are
-not summed, so their rounding cannot reject an FP32 step. A net load rolls the
+free angles, summed in FP64. Internal bend-twist torques do no work on it, up to
+their rounding and, on a straight cable stored along a general direction, the
+bending of its rounding-level rest curvature; they are not summed, so they cannot
+reject a step. A net load rolls the
 step back with ``Status.CABLE_SPIN_INCOMPATIBLE``. Prescribed boundary reactions
 are excluded from free equilibrium.
 FP32 cables are not yet qualified: the cantilever's terminal velocity and
