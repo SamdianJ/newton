@@ -237,6 +237,33 @@ class TestMaterialInputs(unittest.TestCase):
         self.assertFalse(value["gauge"])
         np.testing.assert_array_equal(value["free_theta"], [0, 1])
 
+    def test_straight_rest_within_rounding(self):
+        """Treat the rounding-level rest curvature of a straight cable stored in float32 as straight."""
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        normal = np.cross(direction, (0.0, 0.0, 1.0))
+        normal /= np.linalg.norm(normal)
+        item = cable_input(bending=((2, 0), (0, 2)), rest_director=(normal, normal), fixed_theta=(False, False))
+        for offset, straight in ((0.0, True), (1e-3, False)):
+            model = material_model()
+            points = 0.37 * np.arange(3)[:, None] * direction + (0.11, 0.23, 0.05)
+            # A real bend, in the plane normal to the directors so they stay perpendicular to both edges.
+            points[1] += offset * np.cross(direction, normal)
+            q = model.particle_q.data.astype(np.float32)
+            q[3:] = points
+            model.particle_q.data = q
+            with self.subTest(offset=offset):
+                value = _MaterialInputs(model, (), (item,)).cable[0]
+                curvature = np.abs(value["rest_curvature"]).max()
+                if straight:
+                    # The float32 positions are not collinear; their curvature is the rounding of a straight line.
+                    exact = CableReference(q[3:].astype(float), item.rest_theta, item.rest_director, (2.0, 2.0, 1.0))
+                    self.assertGreater(np.abs(exact.curvature).max(), 0)
+                    self.assertEqual(curvature, 0)
+                    self.assertTrue(value["gauge"])
+                else:
+                    self.assertGreater(curvature, 1e-4)
+                    self.assertFalse(value["gauge"])
+
     def test_nonfinite_fixed_mass_rejected(self):
         """Reject invalid Model mass even on a vertex with zero inverse mass."""
         for mass in (np.nan, -1):

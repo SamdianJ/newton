@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from scripts.monolithic_reference import cable_hitch
 from scripts.monolithic_reference.cable_hitch_fixture import DT, LockingHitch, smooth
 
@@ -60,14 +61,33 @@ def hold_step(precision, scratch):
 
 @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
 class TestCableHitchHoldCUDA(unittest.TestCase):
-    """The locked hitch's hold step converges within the frozen Newton limit (16)."""
+    """The locked hitch's hold step converges within the frozen Newton limit (16).
+
+    The step runs once per precision outside the expected failures: a missing asset, a rejected checkpoint or
+    a step that rolls back fails the class instead of passing as an expected failure."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not CHECKPOINT.is_file():
+            raise AssertionError(f"missing test asset {CHECKPOINT}")
+        cls.stats = {}
+        with tempfile.TemporaryDirectory() as scratch:
+            for precision in ("fp32", "fp64"):
+                cls.stats[precision] = hold_step(precision, scratch)
+
+    def test_hold_step_publishes_cuda(self):
+        """Publish the hold step in both precisions: converged, or stopped at the iteration limit."""
+        for precision, stats in self.stats.items():
+            with self.subTest(precision=precision):
+                self.assertFalse(stats.rolled_back, f"{stats.status.value}: {stats.failure_reason}")
+                self.assertIn(
+                    stats.status,
+                    (SolverMonolithic.Status.SUCCESS, SolverMonolithic.Status.NONLINEAR_MAX_ITERATIONS),
+                )
 
     def check(self, precision):
-        self.assertTrue(CHECKPOINT.is_file(), f"missing test asset {CHECKPOINT}")
-        with tempfile.TemporaryDirectory() as scratch:
-            stats = hold_step(precision, scratch)
+        stats = self.stats[precision]
         groups = (stats.variational or {}).get("convergence_groups", {})
-        self.assertFalse(stats.rolled_back, f"{precision}: {stats.status.value}: {stats.failure_reason}")
         self.assertTrue(
             stats.converged,
             f"{precision}: {stats.status.value} after {stats.nonlinear_iterations} iterations, "

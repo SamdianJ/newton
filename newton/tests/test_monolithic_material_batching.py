@@ -394,6 +394,17 @@ def test_gauge_binding(test, device):
             run._settle_cable_gauges()
         test.assertEqual(raised.exception.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
         np.testing.assert_array_equal(gauges.accepted_pins.numpy(), accepted)
+        # Shape contact on a free angle does work on the common spin too, in the residual's sign: a contact
+        # residual that balances the applied torque is compatible, one that adds to it is not.
+        contact = run._contact.residual.numpy()
+        contact[cable.rows_host[start]] = 1
+        run._contact.residual.assign(contact)
+        run._settle_cable_gauges()
+        contact[cable.rows_host[start]] = -1
+        run._contact.residual.assign(contact)
+        with test.assertRaisesRegex(_StepFailure, "incompatible net torque"):
+            run._settle_cable_gauges()
+        np.testing.assert_array_equal(gauges.accepted_pins.numpy(), accepted)
 
 
 class TestMaterialBatching(unittest.TestCase):

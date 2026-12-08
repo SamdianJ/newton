@@ -69,6 +69,27 @@ class TestMonolithicCableObjective(unittest.TestCase):
         self.assertGreater(tangent[-2, -2] - tangent[-2, -1], 1)
         self.assertGreaterEqual(np.linalg.eigvalsh(tangent).min(), -1e-11)
 
+    def test_near_isotropic_bending_uses_one_frame_in_both_precisions(self):
+        """Choose the bending frame from the float64 input, so FP32 and FP64 linearize the same way.
+
+        diag(b, b (1 + 1e-10)) is anisotropic, but its FP32 entries are equal; an FP32-only mean-angle frame
+        would drop the common-spin stiffness that FP64 keeps."""
+        x = np.column_stack((np.arange(3.0), np.zeros((3, 2))))
+        theta = np.array([0.21, -0.36])
+        d = np.tile([0.0, 0.0, 1.0], (2, 1))
+        stiffness = (10.0, np.diag([1.0, 1.0 + 1e-10]), 2.0)
+        frame = CableFrame(x, d)
+        trial = x.copy()
+        trial[-1] += [0.1, 0.55, -0.24]
+        common = np.r_[np.zeros(x.size), 1.0, 1.0]
+        actions = {}
+        for dtype in (wp.float64, wp.float32):
+            objective = CableObjective(x, theta, d, stiffness, dtype=dtype, device=self.device)
+            _, _, tangent = objective.evaluate_host(trial, theta, frame)
+            actions[dtype] = np.asarray(tangent, dtype=float) @ common
+        self.assertGreater(np.abs(actions[wp.float64]).max(), 1e-2)
+        np.testing.assert_allclose(actions[wp.float32], actions[wp.float64], rtol=1e-4, atol=1e-5)
+
     def test_isotropic_bent_rod_frame_window_rotation(self):
         """Leave interior rows unchanged under a common rotation of a window of material frames.
 

@@ -199,6 +199,100 @@ def test_fp32_applied_axial_torque_is_still_rejected(test, device):
     test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
 
 
+def _clamped_cable(device, precision, direction, *, far_shape=False):
+    """A straight-rest isotropic cable along ``direction`` with vertex 0 clamped and every angle free.
+
+    The Model stores positions in float32, so a straight cable along a general direction keeps a rest curvature
+    at rounding level. ``far_shape`` adds a static particle-colliding sphere out of reach, which rules out the
+    permanent gauge without ever touching the cable."""
+    d = np.asarray(direction, dtype=float)
+    d /= np.linalg.norm(d)
+    normal = np.cross(d, (0.0, 0.0, 1.0) if abs(d[2]) < 0.9 else (1.0, 0.0, 0.0))
+    normal /= np.linalg.norm(normal)
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    if far_shape:
+        builder.add_shape_sphere(-1, xform=wp.transform((0.0, 0.0, -10.0), wp.quat_identity()), radius=0.1)
+    nodes, spacing = 9, 0.05
+    ids = tuple(
+        builder.add_particle(
+            tuple(spacing * i * d), (0, 0, 0), mass=0.0 if i == 0 else 0.1 * spacing * (0.5 if i == nodes - 1 else 1.0)
+        )
+        for i in range(nodes)
+    )
+    model = builder.finalize(device=device)
+    rod = SolverMonolithic.CableInput(
+        particle_ids=ids,
+        EA=100.0,
+        bending=np.eye(2) * 0.01,
+        GJ=0.01,
+        radius=0.005,
+        linear_density=0.1,
+        rest_theta=np.zeros(nodes - 1),
+        rest_director=np.tile(normal, (nodes - 1, 1)),
+        fixed_theta=np.zeros(nodes - 1, dtype=bool),
+    )
+    solver = SolverMonolithic(
+        model,
+        cable_inputs=[rod],
+        precision=precision,
+        newton_max_iterations=30,
+        publish_policy="strict",
+        friction_velocity_scale=0.1,
+        mass_mode="lumped",
+    )
+    force = np.zeros((nodes, 3))
+    force[-1] = 0.02 * normal + 0.01 * np.cross(d, normal)
+    return solver, force
+
+
+def test_generic_direction_straight_cable(test, device):
+    """Bend a straight cable laid along a general direction as well as one laid along an axis.
+
+    Its float32 rest positions leave a rest curvature of about 2e-7 that must count as straight: otherwise the
+    common spin gets neither the permanent gauge nor a temporary pin and only the stiffness of that rounding,
+    which costs regularized retries and stops the step. A net axial torque must still be rejected."""
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.name):
+            solver, force = _clamped_cable(device, precision, (1.0, 2.0, 3.0))
+            state, control = solver.create_state(dt=0.01), solver.create_control()
+            for step in range(8):
+                state.particle_f.assign(force)
+                solver.step(state, state, control, dt=0.01)
+                stats = solver.last_stats
+                test.assertTrue(stats.converged, f"step {step}: {stats.status.value}: {stats.failure_reason}")
+                test.assertEqual(stats.regularization_retries, 0, f"step {step}")
+            solver, _ = _clamped_cable(device, precision, (1.0, 2.0, 3.0))
+            state, control = solver.create_state(dt=0.01), solver.create_control()
+            control._monolithic_cable.torque.assign(np.r_[np.zeros(4), 1e-3, np.zeros(3)])
+            solver.step(state, state, control, dt=0.01)
+            test.assertTrue(solver.last_stats.rolled_back)
+            test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
+
+
+def test_bent_straight_cable_pins_common_spin(test, device):
+    """Pin the free common spin of a bent cable whose rest shape is straight but which has no permanent gauge.
+
+    Isotropic bending about a straight rest shape does not constrain a common rotation of the material angles,
+    however the cable is bent, so the gauge pins one angle; a net axial torque on that spin is rejected."""
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.name):
+            solver, force = _clamped_cable(device, precision, (1.0, 0.0, 0.0), far_shape=True)
+            test.assertFalse(bool(solver._materials.cable[0]["gauge"]))
+            state, control = solver.create_state(dt=0.01), solver.create_control()
+            for step in range(3):
+                state.particle_f.assign(force)
+                solver.step(state, state, control, dt=0.01)
+                stats = solver.last_stats
+                test.assertTrue(stats.converged, f"step {step}: {stats.status.value}: {stats.failure_reason}")
+            gauges = solver._gauges
+            test.assertEqual(int(gauges.pins.numpy()[0]), int(gauges.first_rows.numpy()[0]))
+            control._monolithic_cable.torque.assign(np.r_[np.zeros(4), 1e-3, np.zeros(3)])
+            state.particle_f.assign(force)
+            solver.step(state, state, control, dt=0.01)
+            test.assertTrue(solver.last_stats.rolled_back)
+            test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
+
+
 class TestCableGauge(unittest.TestCase):
     pass
 
@@ -215,6 +309,18 @@ add_function_test(
     TestCableGauge,
     "test_fp32_applied_axial_torque_is_still_rejected",
     test_fp32_applied_axial_torque_is_still_rejected,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestCableGauge,
+    "test_generic_direction_straight_cable",
+    test_generic_direction_straight_cable,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestCableGauge,
+    "test_bent_straight_cable_pins_common_spin",
+    test_bent_straight_cable_pins_common_spin,
     devices=get_test_devices(),
 )
 
