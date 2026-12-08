@@ -245,7 +245,8 @@ class TestMaterialInputs(unittest.TestCase):
         item = cable_input(bending=((2, 0), (0, 2)), rest_director=(normal, normal), fixed_theta=(False, False))
         for offset, straight in ((0.0, True), (1e-3, False)):
             model = material_model()
-            points = 0.37 * np.arange(3)[:, None] * direction + (0.11, 0.23, 0.05)
+            # Unit edges match the reference lumped masses of material_model.
+            points = np.arange(3)[:, None] * direction + (0.11, 0.23, 0.05)
             # A real bend, in the plane normal to the directors so they stay perpendicular to both edges.
             points[1] += offset * np.cross(direction, normal)
             q = model.particle_q.data.astype(np.float32)
@@ -255,9 +256,10 @@ class TestMaterialInputs(unittest.TestCase):
                 value = _MaterialInputs(model, (), (item,)).cable[0]
                 curvature = np.abs(value["rest_curvature"]).max()
                 if straight:
-                    # The float32 positions are not collinear; their curvature is the rounding of a straight line.
-                    exact = CableReference(q[3:].astype(float), item.rest_theta, item.rest_director, (2.0, 2.0, 1.0))
-                    self.assertGreater(np.abs(exact.curvature).max(), 0)
+                    # The float32 positions are not collinear: the edges turn by the rounding of a straight line.
+                    edges = np.diff(q[3:].astype(float), axis=0)
+                    edges /= np.linalg.norm(edges, axis=1)[:, None]
+                    self.assertGreater(np.linalg.norm(np.cross(edges[0], edges[1])), 0)
                     self.assertEqual(curvature, 0)
                     self.assertTrue(value["gauge"])
                 else:
