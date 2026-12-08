@@ -31,6 +31,7 @@ FIXTURES = SOURCE / "scripts/monolithic_reference/fixtures"
 CONFIGS = {
     "quick-windows": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
     "default": (("cpu", "fp64", False), ("cuda:0", "fp32", True)),
+    "cuda-fp32": (("cuda:0", "fp32", True),),
 }
 
 
@@ -192,6 +193,35 @@ def _cable_contact_recipe(name):
     return build
 
 
+def _floating_self(device, precision, graph):
+    """P9d floating-hand fist (A-self): replay to the self-contact window start, then trace."""
+    from scripts.monolithic_reference.floating_hand_scenes import FloatingHandScene, load_recipe  # noqa: PLC0415
+
+    window = json.loads((FIXTURES / "floating_hand_fixed_fist_self_v1.json").read_text())
+    recipe = load_recipe(SOURCE / window["recipe"])
+    scene = FloatingHandScene(recipe, device=device, precision=precision, use_cuda_graph=graph, mount="floating")
+    # A step that rolls back does not advance; a bounded replay turns a stuck one into NOT_RUN.
+    start, attempts = window["window_steps"][0], 0
+    while scene.steps < start and attempts < 2 * start:
+        scene.step()
+        attempts += 1
+    if scene.steps < start:
+        raise RuntimeError(f"Floating-hand replay reached step {scene.steps} of {start} in {attempts} attempts")
+    return scene.solver, scene.state, scene.step
+
+
+def _friction_incline(device, precision, graph):
+    """P9f E2 incline in global-friction mode: every pair has the recipe's global mu (trunk behaviour)."""
+    from scripts.monolithic_reference.friction_incline_scene import FrictionInclineScene  # noqa: PLC0415
+
+    recipe = json.loads((FIXTURES / "friction_e2_incline_v1.json").read_text())
+    method = json.loads((FIXTURES / "friction_method_frozen_v1.json").read_text())["scenes"]["E2"]
+    scene = FrictionInclineScene(
+        recipe, method, case="global", device=device, precision=precision, use_cuda_graph=graph
+    )
+    return scene.solver, scene.state, scene.step
+
+
 SCENES = {
     "quick-sharpa-close": (_quick("sharpa-close"), "quick-windows"),
     "quick-sharpa-lift": (_quick("sharpa-lift"), "quick-windows"),
@@ -206,6 +236,8 @@ SCENES = {
     "cable-bend-twist": (_cable_contact, "default"),
     "cable-contact-e1": (_cable_contact_recipe("cable_contact_e1_coil_v1.json"), "default"),
     "cable-contact-e4": (_cable_contact_recipe("cable_contact_e4_cross_v1.json"), "default"),
+    "floating-hand-self": (_floating_self, "cuda-fp32"),
+    "friction-incline-global": (_friction_incline, "default"),
 }
 
 

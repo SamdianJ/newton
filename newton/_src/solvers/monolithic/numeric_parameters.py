@@ -21,3 +21,19 @@ def scalar_value(value: wp.float64):
 @wp.func
 def scalar_value(value: wp.array[Any]):
     return value[0]
+
+
+@wp.func
+def sample_value(value: wp.float32, key: int):
+    return value
+
+
+@wp.func
+def sample_value(value: wp.float64, key: int):
+    return value
+
+
+@wp.func
+def sample_value(value: wp.array[Any], key: int):
+    """A per-sample parameter: the value of sample ``key``; a scalar parameter is the same for every sample."""
+    return value[key]

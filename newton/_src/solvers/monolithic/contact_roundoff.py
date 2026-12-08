@@ -323,3 +323,63 @@ def friction_magnitude(
     ar += type(gap)(5.0) * wp.abs(amplitude * factor) * _abs_vector(v)
     ae = wp.abs(amplitude) * apsi + wp.abs(psi) * aamplitude + type(gap)(3.0) * wp.abs(amplitude * psi)
     return ae, ar
+
+
+@wp.func
+def _mollifier_magnitude(x: Any, ax: Any, falloff: Any, eps: Any):
+    """Factor h = psi'(x) / x, energy psi(x) of the C-IE mollifier and their magnitudes, for x >= 0 with magnitude
+    ax. The structure follows friction_magnitude."""
+    h, psi = type(x)(0.0), type(x)(0.0)
+    if x < falloff:
+        h = type(x)(2.0) / falloff - x / (falloff * falloff)
+        psi = x * x / falloff - x * x * x / (type(x)(3.0) * falloff * falloff)
+    else:
+        h = type(x)(1.0) / x
+        psi = x - falloff / type(x)(3.0)
+    lower = wp.max(falloff, x - eps * ax)
+    ah = ax / (lower * lower) + type(x)(6.0) * wp.abs(h)
+    apsi = wp.min(type(x)(1.0), (x + eps * ax) * type(x)(2.0) / falloff) * ax + type(x)(10.0) * wp.abs(psi)
+    return h, psi, ah, apsi
+
+
+@wp.func
+def angular_friction_magnitude(
+    phi: Any,
+    phi_magnitude: Any,
+    n: Any,
+    mu_torsional: Any,
+    mu_rolling: Any,
+    load: Any,
+    falloff: Any,
+    eps: Any,
+):
+    """Return A_E [J] and A_g [N m] for the pair energy mu_t N psi(|n.phi|) + mu_r N psi(|phi - (n.phi) n|).
+
+    ``phi`` is the relative rotation vector with magnitude ``phi_magnitude``; the stored step-start load N,
+    unit normal n and coefficients define this Newton equation, so they carry no magnitude of their own (the
+    products with them do). A_g is in rotation-vector space; the Jacobian maps it to residual rows.
+    """
+    zero = type(load)(0.0)
+    if load == zero or wp.length(n) == zero:
+        return zero, type(phi)(0.0)
+    absolute_n = _abs_vector(n)
+    twist = wp.dot(n, phi)
+    atwist = wp.dot(absolute_n, phi_magnitude) + type(load)(3.0) * wp.dot(absolute_n, _abs_vector(phi))
+    ae, ag = zero, type(phi)(0.0)
+    if mu_torsional > zero:
+        amplitude = mu_torsional * load
+        x = wp.abs(twist)
+        h, psi, ah, apsi = _mollifier_magnitude(x, atwist, falloff, eps)
+        gradient = wp.abs(amplitude) * (wp.abs(h) * atwist + x * ah + type(load)(11.0) * wp.abs(h) * x)
+        ag += gradient * absolute_n
+        ae += wp.abs(amplitude) * (apsi + type(load)(9.0) * wp.abs(psi))
+    if mu_rolling > zero:
+        amplitude = mu_rolling * load
+        v = phi - twist * n
+        av = phi_magnitude + absolute_n * atwist + _abs_vector(phi) + wp.abs(twist) * absolute_n
+        rho = wp.length(v)
+        arho = wp.length(av) + type(load)(5.0) * rho
+        h, psi, ah, apsi = _mollifier_magnitude(rho, arho, falloff, eps)
+        ag += wp.abs(amplitude) * (wp.abs(h) * av + _abs_vector(v) * (ah + type(load)(11.0) * wp.abs(h)))
+        ae += wp.abs(amplitude) * (apsi + type(load)(9.0) * wp.abs(psi))
+    return ae, ag

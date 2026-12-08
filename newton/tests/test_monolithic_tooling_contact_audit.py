@@ -173,6 +173,18 @@ def test_independent_alignment_policy(test, device):
         evaluate_stream(run.model, run._actors, frame, start, **options, alignment_policy="guard")
 
 
+class TestAuditRefusesPerPairFriction(unittest.TestCase):
+    def test_audits_refuse_a_friction_table(self):
+        """The full oracle evaluates one friction coefficient, so per-pair coefficients are refused (P9f PR2)."""
+        from newton.tests.test_monolithic_contact_material_mu import rigid_scene, solver_for  # noqa: PLC0415
+
+        model, _shapes = rigid_scene()
+        run = solver_for(model, contact_friction={"combine": "max"})
+        for audit in (comparison.audit_contact_state, comparison.audit_spatial_contact_state):
+            with self.subTest(audit=audit.__name__), self.assertRaisesRegex(ValueError, "contact_friction"):
+                audit(run, None, None, 0.001)
+
+
 class TestNativeContactAudit(unittest.TestCase):
     def test_missing_cross_block(self):
         """Reject a missing A-R cross block using all sparse matrix coordinates."""

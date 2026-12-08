@@ -28,10 +28,11 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 3: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
-# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields. The
+# Frozen schema version 4: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields;
+# version 4 (P9f PR3b) the angular friction pair fields. The
 # P9d-INSP-01 trunk change also targets 2, so the stage merged later keeps the next number (user 2026-11-29).
-FIELDS_V3 = {
+FIELDS_V4 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -68,8 +69,16 @@ FIELDS_V3 = {
     "pair_target": ("last_evaluation", "1", "none"),
     "pair_tet": ("last_evaluation", "1", "none"),
     "pair_wrench": ("last_evaluation", "N|N m", "world"),
+    "angular_pair_shapes": ("static", "1", "none"),
+    "angular_pair_mu": ("static", "m", "none"),
+    "angular_pair_load": ("last_evaluation", "N", "none"),
+    "angular_pair_coherence": ("last_evaluation", "1", "none"),
+    "angular_pair_normal": ("last_evaluation", "1", "world"),
+    "angular_pair_rotation": ("last_evaluation", "rad", "world"),
+    "angular_pair_torque": ("last_evaluation", "N m", "world"),
 }
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V3.items() if binding in ("last_evaluation", "derived")}
+ANGULAR = tuple(name for name in FIELDS_V4 if name.startswith("angular_"))
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V4.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -91,8 +100,8 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 3 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields) and
-    round-trip it through disk."""
+    """Freeze schema version 4 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; P9f: 4 the
+    angular friction pair fields and the angular_cancelled_pairs scalar) and round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -100,15 +109,18 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 3)
-            test.assertEqual(inspection.SCHEMA_VERSION, 3)
+            test.assertEqual(schema["schema_version"], 4)
+            test.assertEqual(inspection.SCHEMA_VERSION, 4)
             for name in ("tet_contact_particle_force", "tet_contact_summary"):
                 test.assertEqual(schema["absent"][name], "tet contact not enabled")
+            for name in ANGULAR:
+                test.assertEqual(schema["absent"][name], "angular friction not enabled")
+            test.assertIsNone(schema["scalars"]["angular_cancelled_pairs"])
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V3))
+            test.assertEqual(names, set(FIELDS_V4))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -116,7 +128,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V3[name][0]
+                binding = FIELDS_V4[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):
@@ -380,6 +392,8 @@ def check_unpublished(test, run, state):
     test.assertTrue(STEP_BOUND <= set(schema["absent"]), STEP_BOUND - set(schema["absent"]))
     test.assertFalse(STEP_BOUND & set(schema["fields"]))
     for name in STEP_BOUND & set(schema["absent"]):
+        if name in ANGULAR and schema["absent"][name] == "angular friction not enabled":
+            continue  # absent by structure: the solver has no angular friction pairs
         test.assertIn("published", schema["absent"][name], name)
 
 
@@ -640,7 +654,7 @@ def test_tet_contact_capture(test, device):
     for name in ("tet_contact_particle_force", "tet_contact_summary"):
         test.assertNotIn(name, schema["absent"])
         spec = schema["fields"][name]
-        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V3[name])
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name])
         test.assertIn("tet_contact enabled", spec["valid_when"])
         np.testing.assert_array_equal(arrays[name], getattr(history, name).numpy())
     test.assertIn("tet-tet", schema["fields"]["tet_contact_summary"]["meaning"])
@@ -669,7 +683,7 @@ def test_several_tets_capture(test, device):
     test.assertTrue(run.last_stats.converged, run.last_stats)
     result = inspection.capture(run, state)
     schema, arrays = result["schema"], result["arrays"]
-    test.assertEqual(schema["schema_version"], 3)
+    test.assertEqual(schema["schema_version"], 4)
     # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
     centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
     element_tet = np.where(centers < 0.05, 0, 1)
@@ -707,6 +721,107 @@ def test_several_tets_capture(test, device):
         )
 
 
+def test_angular_friction_capture(test, device):
+    """T16: with angular friction the pair fields hold the final evaluation's values, the torques are opposite on
+    the two ends, unpublished steps list the step-bound fields as absent, and capturing after every step leaves
+    later steps bit for bit unchanged."""
+    from newton.tests.test_monolithic_contact_angular_friction import (  # noqa: PLC0415
+        _settle,
+        _spin,
+        sphere_scene,
+        sphere_solver,
+    )
+
+    model = sphere_scene(device)
+    run = sphere_solver(model, device)
+    state, control = _settle(run, steps=5)
+    _spin(run, state, (0.0, 0.0, 2.0))
+    unpublished = inspection.capture(run, state)["schema"]["absent"]
+    for name in ANGULAR:
+        if FIELDS_V4[name][0] == "last_evaluation":
+            test.assertIn("not the published step", unpublished[name], name)
+    run.step(state, state, control, dt=0.002)
+    result = inspection.capture(run, state)
+    schema, arrays = result["schema"], result["arrays"]
+    angular = run._angular
+    test.assertEqual(set(ANGULAR) - set(arrays), set())
+    np.testing.assert_array_equal(arrays["angular_pair_shapes"], angular.pair_shapes.numpy())
+    np.testing.assert_array_equal(arrays["angular_pair_load"], angular.load.numpy())
+    np.testing.assert_array_equal(arrays["angular_pair_rotation"], angular.rotation.numpy())
+    torque = arrays["angular_pair_torque"]
+    test.assertEqual(torque.shape, (angular.count, 2, 3))
+    test.assertGreater(np.abs(torque[:, 0]).max(), 0.0)
+    np.testing.assert_array_equal(torque[:, 1], -torque[:, 0])
+    test.assertEqual(schema["scalars"]["angular_cancelled_pairs"], 0)
+    test.assertEqual(schema["producers"][-1], "angular_friction")
+
+    def run_frames(hook):
+        model = sphere_scene(device)
+        run = sphere_solver(model, device)
+        state, control = _settle(run, steps=3)
+        _spin(run, state, (0.0, 0.0, 2.0))
+        rows = []
+        for _ in range(4):
+            run.step(state, state, control, dt=0.002)
+            if hook:
+                inspection.capture(run, state)
+            rows.append(state.joint_qd.numpy().copy())
+        return rows
+
+    for a, b in zip(run_frames(False), run_frames(True), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_angular_cancelled_pair_capture(test, device):
+    """U14: a pair whose step-start loads cancel (two equal loads on opposite normals) is exported with load N > 0,
+    zero normal, coherence 0 and no torque, and counted in the scalar angular_cancelled_pairs."""
+    from newton.tests.test_monolithic_contact_angular_kinematics import resting_scene, solver_for  # noqa: PLC0415
+
+    model, _ = resting_scene(device)
+    run = solver_for(model)
+    state, control = run.create_state(dt=0.002), run.create_control()
+    run.step(state, state, control, dt=0.002)
+    angular, batch = run._angular, run._contact._batch
+    start, samples = batch.start, batch.all_samples
+    begin_step = angular.begin_step
+
+    def cancelling_start(begin_step=begin_step):
+        # Two loaded samples of equal load and opposite normals, every other sample far away, for the pair load
+        # only: the shape contact keeps its own step start.
+        keys = angular.sample_keys.numpy()
+        arrays = (start.distance, start.gradient, start.soft_normal, start.uncertified, start.orientation)
+        arrays += (samples.area, samples.gaps)
+        saved = [a.numpy().copy() for a in arrays]
+        distance, gradient, soft_normal, uncertified, orientation, area, gaps = (v.copy() for v in saved)
+        first, second = keys[np.argsort(distance[keys])[:2]]
+        depth = distance[first]
+        distance[:] = 1.0
+        distance[first] = distance[second] = depth
+        gradient[second] = -gradient[first]
+        soft_normal[[first, second]] = -gradient[[first, second]]
+        uncertified[:] = 0
+        orientation[:] = 1.0
+        area[second], gaps[second] = area[first], gaps[first]
+        for array, values in zip(
+            arrays, (distance, gradient, soft_normal, uncertified, orientation, area, gaps), strict=True
+        ):
+            array.assign(values)
+        begin_step()
+        for array, values in zip(arrays, saved, strict=True):
+            array.assign(values)
+
+    with patch.object(angular, "begin_step", side_effect=cancelling_start):
+        run.step(state, state, control, dt=0.002)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    result = inspection.capture(run, state)
+    arrays = result["arrays"]
+    test.assertEqual(result["schema"]["scalars"]["angular_cancelled_pairs"], 1)
+    test.assertGreater(float(arrays["angular_pair_load"][0]), 0.0)
+    np.testing.assert_array_equal(arrays["angular_pair_normal"][0], 0.0)
+    test.assertEqual(float(arrays["angular_pair_coherence"][0]), 0.0)
+    np.testing.assert_array_equal(arrays["angular_pair_torque"][0], 0.0)
+
+
 class TestToolingInspection(unittest.TestCase):
     pass
 
@@ -726,6 +841,8 @@ for function in (
     test_several_tets_capture,
     test_tet_contact_capture,
     test_predictor_fallback_scalar,
+    test_angular_friction_capture,
+    test_angular_cancelled_pair_capture,
 ):
     add_function_test(TestToolingInspection, function.__name__, function, devices=get_test_devices())
 

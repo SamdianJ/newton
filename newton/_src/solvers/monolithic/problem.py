@@ -82,6 +82,7 @@ class _MonolithicProblem:
             for name in (
                 "begin_step",
                 "candidate",
+                "accept",
                 "difference",
                 "evaluate",
                 "magnitude",
@@ -459,6 +460,8 @@ class _MonolithicProblem:
     def accept(self):
         solver = self.solver
         solver._accepted, solver._trial = solver._trial, solver._accepted
+        for producer in self.producers:
+            producer.accept(solver)
 
     def refresh(self):
         if self.solver._contact_spatial:

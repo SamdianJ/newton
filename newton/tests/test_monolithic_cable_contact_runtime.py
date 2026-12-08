@@ -188,11 +188,11 @@ def test_candidates_stay_frozen_within_trials(test, device, *, precision, graph)
     trial, refresh, evaluate = solver._problem.evaluate_trial, contact.refresh, contact.evaluate
     seen = {}
 
-    def recording(steps, dt):
+    def recording(steps, dt, build_tangent=True):
         # Every evaluation of one candidate generation sees the same pair list.
         pairs = contact.pairs.numpy()[: contact._candidate_count].copy()
         seen.setdefault(contact.candidate_generation, []).append(pairs)
-        evaluate(steps, dt)
+        evaluate(steps, dt, build_tangent)
 
     def trial_evaluation(*args, **kwargs):
         calls["trials"] += 1
@@ -276,7 +276,7 @@ def test_status_selects_the_failure(test, device):
         ((0, 0, 0), None),
     ):
 
-        def evaluate(steps, dt, status=status):
+        def evaluate(steps, dt, build_tangent=True, status=status):
             contact.pool.status.assign(np.asarray(status, dtype=np.int32))
 
         with test.subTest(status=status), mock.patch.object(contact, "evaluate", evaluate):
