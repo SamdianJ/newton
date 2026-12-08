@@ -9,7 +9,9 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic.cable_gauge import _factor_modes
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_material_state import scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -105,12 +107,114 @@ def test_factor_modes(test, device):
             np.testing.assert_array_equal(blocked.numpy(), expected)
 
 
+FREE_SPIN_NODES = 9
+FREE_SPIN_SPACING = 0.1
+
+
+def _free_spin_cable(device, precision, *, torque=None):
+    """A straight-rest, isotropic, all-free-theta cable whose step-start state is twisted and whose prediction is
+    bent, so the step starts with internal bend-twist torques far above the 1e-13 N m torque target."""
+    nodes, spacing = FREE_SPIN_NODES, FREE_SPIN_SPACING
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    masses = np.full(nodes, 0.1 * spacing)
+    masses[[0, -1]] *= 0.5
+    ids = tuple(builder.add_particle((spacing * i, 0.0, 0.0), (0, 0, 0), mass=float(m)) for i, m in enumerate(masses))
+    model = builder.finalize(device=device)
+    rod = SolverMonolithic.CableInput(
+        particle_ids=ids,
+        EA=100.0,
+        bending=np.eye(2) * 0.05,
+        GJ=0.05,
+        radius=0.005,
+        linear_density=0.1,
+        rest_theta=np.zeros(nodes - 1),
+        rest_director=np.tile((0.0, 1.0, 0.0), (nodes - 1, 1)),
+        fixed_theta=np.zeros(nodes - 1, dtype=bool),
+    )
+    solver = SolverMonolithic(
+        model,
+        cable_inputs=[rod],
+        precision=precision,
+        newton_max_iterations=30,
+        publish_policy="strict",
+        friction_velocity_scale=0.1,
+        mass_mode="lumped",
+    )
+    dt = 0.01
+    state = solver.create_state(dt=dt)
+    history = state._monolithic_coupled
+    rng = np.random.default_rng(7)
+    theta = history.cable_theta.numpy().astype(np.float64)
+    # Differential twist on every free angle; edge 0 keeps the permanent gauge value.
+    theta[1:] += rng.uniform(-0.6, 0.6, nodes - 2)
+    history.cable_theta.assign(theta.astype(history.cable_theta.numpy().dtype))
+    s = np.linspace(0.0, 1.0, nodes)
+    velocity = np.column_stack((np.zeros(nodes), 0.8 * np.sin(np.pi * s), 0.3 * np.sin(2 * np.pi * s)))
+    state.particle_qd.assign(velocity.astype(np.float32))
+    solver.reset_state(state, dt=dt)
+    control = solver.create_control()
+    if torque is not None:
+        values = np.zeros(nodes - 1)
+        values[nodes // 2] = torque
+        control._monolithic_cable.torque.assign(values)
+    return solver, state, control
+
+
+def _gauge_rejection(stats):
+    return stats.rolled_back and "incompatible net torque" in str(stats.failure_reason)
+
+
+def test_fp32_compatible_spin_is_not_rejected(test, device):
+    """Publish a free common spin without axial load although its internal bend-twist torques are large.
+
+    The internal torques cancel on the common spin in exact arithmetic; their FP32 sum does not. FP64 on the same
+    scene is the control that the configuration is compatible and solvable."""
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.name):
+            solver, state, control = _free_spin_cable(device, precision)
+            theta = state._monolithic_coupled.cable_theta.numpy().astype(np.float64)
+            twist_torque = 0.05 * np.abs(np.diff(theta)).max() / FREE_SPIN_SPACING
+            test.assertGreater(twist_torque, 1e-3)
+            solver.step(state, state, control, dt=0.01)
+            stats = solver.last_stats
+            raw = solver._cables[0].raw.numpy()[3 * FREE_SPIN_NODES :].astype(np.float64)
+            test.assertFalse(
+                _gauge_rejection(stats),
+                f"{precision.name}: compatible common spin rejected: {stats.status.value}: {stats.failure_reason}; "
+                f"sum raw theta {raw.sum():.3e} N m, sum |raw| {np.abs(raw).sum():.3e} N m",
+            )
+            test.assertFalse(stats.rolled_back, f"{precision.name}: {stats.status.value}: {stats.failure_reason}")
+            if precision == SolverMonolithic.Precision.FP64:
+                test.assertTrue(stats.converged, f"{stats.status.value}: {stats.failure_reason}")
+            # The permanent gauge angle stays on its rest value.
+            test.assertEqual(float(state._monolithic_coupled.cable_theta.numpy()[0]), 0.0)
+
+
+def test_fp32_applied_axial_torque_is_still_rejected(test, device):
+    """Roll back a net applied axial torque on a free common spin in FP32: it has no static solution."""
+    solver, state, control = _free_spin_cable(device, SolverMonolithic.Precision.FP32, torque=1e-3)
+    solver.step(state, state, control, dt=0.01)
+    test.assertTrue(_gauge_rejection(solver.last_stats), solver.last_stats)
+
+
 class TestCableGauge(unittest.TestCase):
     pass
 
 
 add_function_test(TestCableGauge, "test_gauge_device", test_gauge_device, devices=get_test_devices())
 add_function_test(TestCableGauge, "test_factor_modes", test_factor_modes, devices=get_test_devices())
+add_function_test(
+    TestCableGauge,
+    "test_fp32_compatible_spin_is_not_rejected",
+    test_fp32_compatible_spin_is_not_rejected,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestCableGauge,
+    "test_fp32_applied_axial_torque_is_still_rejected",
+    test_fp32_applied_axial_torque_is_still_rejected,
+    devices=get_test_devices(),
+)
 
 
 if __name__ == "__main__":
