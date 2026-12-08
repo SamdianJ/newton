@@ -68,6 +68,7 @@ class Status(enum.Enum):
     NONFINITE = "nonfinite"
     TET_INVERSION = "tet_inversion"
     TET_PROJECTION_FAILURE = "tet_projection_failure"
+    CABLE_SPIN_INCOMPATIBLE = "cable_spin_incompatible"
     LINEAR_NON_POSITIVE_CURVATURE = "linear_non_positive_curvature"
     LINEAR_PRECONDITIONER_NOT_SPD = "linear_preconditioner_not_spd"
     PRECONDITIONER_FACTORIZATION_FAILED = "preconditioner_factorization_failed"

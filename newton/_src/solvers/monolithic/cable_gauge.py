@@ -244,8 +244,9 @@ class CableGauges:
             for index, cable in enumerate(self.cables)
         }
         if np.any(summary[:, 1]):
+            # An evaluation rejection: the free common spin carries a net load and has no static solution.
             raise _StepFailure(
-                solver.Status.LINEAR_NON_POSITIVE_CURVATURE, "Cable common-angle mode has incompatible net torque"
+                solver.Status.CABLE_SPIN_INCOMPATIBLE, "Cable common-angle mode has incompatible net torque"
             )
 
     def commit(self, preconditioner):
