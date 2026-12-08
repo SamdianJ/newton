@@ -493,6 +493,110 @@
     "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_cuda_0"
    ],
    "disposition": "shortened"
+  },
+  {
+   "id": "TestAngularFrictionSolver.test_coulomb_torque_per_step",
+   "seconds": {
+    "cpu": 70.2
+   },
+   "reason": "whole: P9f torsional Coulomb torque checked over every solver step of a spin rollout (seconds: local ci.py dev at 8a07a550, parallel workers)",
+   "guarded_by": [
+    "TestAngularFrictionLaw.test_single_pair_torque",
+    "TestAngularFrictionLaw.test_energy_and_residual_match_finite_differences",
+    "TestAngularFrictionSolver.test_publication_adds_pair_torques"
+   ],
+   "disposition": "whole",
+   "gap": "no fast CPU test checks the per-step torque over a rollout; the CUDA variant stays in the CUDA unit tier and the daily runs P9f E3 (user 2026-12-08)"
+  },
+  {
+   "id": "TestAngularFrictionSolver.test_same_tree_pairs_carry_no_common_row_torque",
+   "seconds": {
+    "cpu": 42.6
+   },
+   "reason": "whole: solver-level same-tree pair without torque on the common joint rows (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestAngularKinematics.test_same_tree_pairs_drop_their_common_columns"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks the dropped columns in the kinematics, not the published joint torques of a stepped same-tree pair (user 2026-12-08)"
+  },
+  {
+   "id": "TestAngularFrictionSolver.test_spin_stops_and_creeps",
+   "seconds": {
+    "cpu": 32.8
+   },
+   "reason": "whole: a spin stops and then creeps under a small torque over a rollout (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestAngularFrictionLaw.test_tangent_at_rest_is_exact",
+    "TestAngularFrictionSolver.test_stiff_stick_converges_in_one_step"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test follows stop-then-creep over many steps; the daily runs P9f E3 spin cases (user 2026-12-08)"
+  },
+  {
+   "id": "TestContactFrictionNumerics.test_each_pair_moves_with_its_own_coefficient",
+   "seconds": {
+    "cpu": 52.9
+   },
+   "reason": "whole: several pairs with different per-pair coefficients each slide at their own rate (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestContactFrictionNumerics.test_pair_coefficient_sets_friction_and_rounding",
+    "TestContactFrictionNumerics.test_uniform_table_matches_global_mode",
+    "TestContactFrictionNumerics.test_cloth_pairs_take_their_table_entry"
+   ],
+   "disposition": "whole",
+   "gap": "no fast CPU rollout with distinct per-pair coefficients; the CUDA variant stays in the CUDA unit tier and the daily runs P9f E2 material (user 2026-12-08)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64",
+   "seconds": {
+    "cpu": 42.7
+   },
+   "reason": "whole: FP64 cable pull above the Coulomb limit slides (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32",
+    "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks the slide in FP32 only (user 2026-12-08)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionPull.test_creep_below_the_limit",
+   "seconds": {
+    "cpu": 39.3
+   },
+   "reason": "whole: cable pull below the Coulomb limit only creeps (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestMonolithicCableFriction.test_lagged_planar_sliding",
+    "TestMonolithicCableFriction.test_published_sliding_force_and_zero_identity"
+   ],
+   "disposition": "whole",
+   "gap": "no fast CPU test holds a cable below the limit over a rollout; the CUDA variant stays in the CUDA unit tier and the daily runs P9f E1 (user 2026-12-08)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges",
+   "seconds": {
+    "cpu": 34.9
+   },
+   "reason": "whole: FP64 pull just above the limit converges (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks completion in FP32, not FP64 convergence near the limit (user 2026-12-08)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionReversal.test_reversed_slide_converges",
+   "seconds": {
+    "cpu": 34.2
+   },
+   "reason": "whole: FP64 slide after a reversal converges (seconds: local ci.py dev at 8a07a550)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes",
+    "TestMonolithicCableFrictionGaps.test_tangent_majorizes_only_where_the_slip_reversed"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks completion in FP32 and the reversal tangent, not FP64 convergence after a reversal (user 2026-12-08)"
   }
  ]
 }
