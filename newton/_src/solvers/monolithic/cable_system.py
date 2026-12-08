@@ -201,6 +201,7 @@ class CableBlock:
             (obj["EA"], obj["bending"], obj["GJ"]),
             dtype=dtype,
             device=device,
+            rest_curvature=obj["rest_curvature"],
         )
         nv = len(obj["particle_ids"])
         rows = np.full(3 * nv + nv - 1, -1, dtype=np.int32)

@@ -151,6 +151,7 @@ def _bend_twist(
     dual: wp.array[Any],
     rest_strain: wp.array[Any],
     bending: wp.array2d[Any],
+    isotropic: int,
     gj: Any,
     phi_out: wp.array[Any],
     energy: wp.array[Any],
@@ -290,7 +291,7 @@ def _bend_twist(
         )
         for row in range(3):
             jacobian[i, row, a] = ds[row]
-    if bending[0, 0] == bending[1, 1] and bending[0, 1] == type(gj)(0.0):
+    if isotropic != 0:
         # Differentiate the isotropic bending strain in the mean-angle frame.
         # Equal rotations leave only the derivative of the rotated rest curvature.
         common = type(t0)(rest_strain[i][1], -rest_strain[i][0], type(gj)(0.0))
@@ -310,7 +311,9 @@ def _bend_twist(
 class CableObjective:
     """Own one cable's reference strains and fixed-size device element buffers."""
 
-    def __init__(self, positions, theta, directors, stiffness, *, dtype, device):
+    def __init__(self, positions, theta, directors, stiffness, *, dtype, device, rest_curvature=None):
+        """``rest_curvature`` replaces the bending strains computed from ``positions`` (the material inputs' value,
+        in which rounding-level curvature of a straight rest shape is zero)."""
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         lengths, tangents, kb, phi = _cable_geometry(np.asarray(positions), np.asarray(directors))
@@ -325,6 +328,14 @@ class CableObjective:
                 np.diff(theta) + phi,
             )
         )
+        if rest_curvature is not None:
+            rest_curvature = np.asarray(rest_curvature, dtype=float)
+            if rest_curvature.shape != (len(strain), 2):
+                raise ValueError(f"Cable rest curvature needs shape {(len(strain), 2)}, got {rest_curvature.shape}")
+            strain[:, :2] = rest_curvature
+        bending = np.asarray(stiffness[1], dtype=float)
+        # Decided once in float64, as the permanent gauge is, so every precision uses the same bending frame.
+        self.isotropic = int(np.array_equal(bending, np.eye(2) * bending[0, 0]))
         self.ea, self.gj = dtype(stiffness[0]), dtype(stiffness[2])
         self.lengths0 = wp.array(lengths, dtype=dtype, device=device)
         self.rest_edges = wp.array(
@@ -415,6 +426,7 @@ class CableObjective:
                 self.dual,
                 self.rest_strain,
                 self.bending,
+                self.isotropic,
                 self.gj,
                 self.phi,
                 self.bend_twist_energy,

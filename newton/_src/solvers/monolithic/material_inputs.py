@@ -160,7 +160,10 @@ class _MaterialInputs:
     def __init__(self, model, cloth_inputs=(), cable_inputs=()):
         self.cloth, self.cable = [], []
         self.theta_count = 0
-        positions = model.particle_q.numpy().astype(np.float64)
+        stored = model.particle_q.numpy()
+        positions = stored.astype(np.float64)
+        # Unit roundoff of the stored rest positions; integer coordinates are exact.
+        roundoff = np.finfo(stored.dtype).eps / 2 if np.issubdtype(stored.dtype, np.floating) else 0.0
         inv_mass, masses = model.particle_inv_mass.numpy(), model.particle_mass.numpy()
         worlds = model.particle_world.numpy()
         flags = model.particle_flags.numpy()
@@ -287,6 +290,10 @@ class _MaterialInputs:
                 np.stack((np.sum(kb * (m2[:-1] + m2[1:]), axis=1), -np.sum(kb * (m1[:-1] + m1[1:]), axis=1)), axis=1)
                 / 2
             )
+            # A straight rest shape stored in rounded positions keeps a curvature within its edges' direction error.
+            # That rounding is not natural curvature: it would deny the free common spin both gauges.
+            tilt = _rounding_tilt(positions[ids], roundoff)
+            curvature[np.linalg.norm(curvature, axis=1) <= 2 * (tilt[:-1] + tilt[1:])] = 0
             mass = np.zeros(len(ids))
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2
