@@ -68,6 +68,8 @@ class Status(enum.Enum):
     NONFINITE = "nonfinite"
     TET_INVERSION = "tet_inversion"
     TET_PROJECTION_FAILURE = "tet_projection_failure"
+    # A free cable common angle carries a net applied or shape-contact torque: no static solution, found while
+    # evaluating the residual, before any linear solve.
     CABLE_SPIN_INCOMPATIBLE = "cable_spin_incompatible"
     LINEAR_NON_POSITIVE_CURVATURE = "linear_non_positive_curvature"
     LINEAR_PRECONDITIONER_NOT_SPD = "linear_preconditioner_not_spd"

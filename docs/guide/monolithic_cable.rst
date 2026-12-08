@@ -127,16 +127,22 @@ position and massless material-angle coordinates share one Newton direction,
 line search and publication transaction. There is no separate theta equilibration
 loop and no theta inertia. The tangent is the strain-Jacobian Gauss-Newton
 matrix with position/angle cross terms, plus the tensile geometric stiffness
-``k (l - l0) / l (I - t t^T)`` of every stretched edge (zero in compression), so it
-stays positive semidefinite. Isotropic, uncoupled bending is differentiated in the
-mean material-angle frame of its two edges: a common rotation of the material
-frames changes neither energy nor residual, and at zero natural curvature the
-tangent gives it no stiffness either. Anisotropic or coupled bending keeps the
-per-edge frame, whose Gauss-Newton tangent gives that rotation a stiffness the
-energy does not have, so such cables converge linearly when bent. Only Dirichlet
-constraints and the specified permanent isotropic gauge are eliminated when
-contact is absent. A temporary common angle mode is rechecked at each assembly
-and released when natural curvature, anisotropic bending or contact constrains it.
+``k (l - l0) / l (I - t t^T)`` of every stretched edge, where ``k = EA / l0``
+[N/m], ``l`` and ``l0`` are the current and rest edge lengths and ``t`` is the
+unit edge tangent; it is zero in compression, so the tangent stays positive
+semidefinite. Isotropic, uncoupled bending (decided once from the float64 input)
+is differentiated in the mean material-angle frame of its two edges: an isotropic
+bending energy does not depend on the angle of the strain frame, and at zero
+natural curvature the tangent gives a common change of the edge angles no
+stiffness either. Anisotropic or coupled bending keeps the per-edge frame, whose
+Gauss-Newton tangent gives that change a stiffness the energy does not have, so
+such cables converge linearly when bent. A rest curvature within the direction
+error that rounding the Model's rest positions can give its two edges counts as
+zero, so a straight cable laid along any direction has zero natural curvature.
+Only Dirichlet constraints and the specified permanent isotropic gauge are
+eliminated when contact is absent. A temporary common angle mode is rechecked at
+each assembly and released when natural curvature, anisotropic bending or contact
+constrains it.
 
 The matrix, preconditioner and PCG vectors use the solver precision. Per-cable
 band Cholesky uses interleaved vertex and angle rows only in the
