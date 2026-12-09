@@ -108,6 +108,13 @@
    "reason": "Set real Sharpa assets for attachment checks"
   },
   {
+   "id": "TestDistanceJoint.test_graph_distance_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph capture requires CUDA"
+  },
+  {
    "id": "TestGraspItAsset.test_fp32_initial_sweep",
    "kinds": [
     "cpu-unit"
@@ -232,6 +239,13 @@
     "cpu-unit"
    ],
    "reason": "Full mesh contact keeps the existing CUDA texture prerequisite"
+  },
+  {
+   "id": "TestTreeDistance.test_tree_distance_graph_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph capture requires CUDA"
   }
  ]
 }
