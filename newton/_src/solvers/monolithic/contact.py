@@ -851,6 +851,7 @@ def _declare_overloads():
                     "jacobians": vectors,
                     "response": response,
                     "energy_magnitude": scalars2d,
+                    "gap_and_force": scalars2d,
                     "eps": dtype,
                 },
             )

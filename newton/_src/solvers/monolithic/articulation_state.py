@@ -455,7 +455,9 @@ def _declare_overloads():
         wp.overload(
             _initial_link_rates, {"jt": vectors2d, "jw": vectors2d, "qd": scalars, "v": vectors, "omega": vectors}
         )
-        wp.overload(_initial_joint_rates, {"axes": vectors, "qd": scalars, "v": vectors, "omega": vectors})
+        wp.overload(
+            _initial_joint_rates, {"axes": vectors, "q": scalars, "qd": scalars, "v": vectors, "omega": vectors}
+        )
         wp.overload(_initial_symmetric, {"omega": vectors, "h": dtype, "sym": scalars2d})
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for h in (dtype, scalars):

@@ -1093,6 +1093,10 @@ def _declare_overloads():
         wp.overload(_fixed_bsr_value_keys, {"values": scalars, "bits": words})
         wp.overload(_fixed_bsr_work, {"values": scalars, "work": scalars})
         wp.overload(_fixed_bsr_pair, {"work": scalars})
+        # Rounding magnitudes of the same reduction (P11).
+        wp.overload(_fixed_bsr_work_absolute, {"values": scalars, "work": scalars})
+        wp.overload(_fixed_bsr_pair_absolute, {"work": scalars})
+        wp.overload(_fixed_bsr_entries_absolute, {"work": scalars, "values": scalars})
         wp.overload(_fixed_bsr_entries, {"work": scalars, "values": scalars})
         wp.overload(_fixed_internal_validate, {"values": matrices})
         wp.overload(_fixed_internal_finite, {"values": matrices})

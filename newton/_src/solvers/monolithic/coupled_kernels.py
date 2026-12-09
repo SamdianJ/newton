@@ -289,7 +289,8 @@ def _declare_overloads():
         vectors = wp.array[vector]
         matrices = wp.array[matrix]
         vectors2d = wp.array2d[vector]
-        wp.overload(freeze_step_forces, {"mass": scalars, "force": vectors, "joint_force": scalars})
+        wp.overload(freeze_step_forces, {"mass": scalars, "force": vectors, "torque": vectors, "joint_force": scalars})
+        wp.overload(apply_internal_free_wrenches, {"joint_force": scalars, "force": vectors, "torque": vectors})
         wp.overload(
             particle_trial,
             {

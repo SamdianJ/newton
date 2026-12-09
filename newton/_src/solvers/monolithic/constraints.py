@@ -21,6 +21,8 @@ from .linear_types import MonolithicPcgWarmStart
 from .loop_d6 import D6Axes
 from .solver_types import Status, _StepFailure
 
+wp.set_module_options({"enable_backward": False})
+
 
 class _ReversedHingeAxes(ValueError):
     """A hinge loop whose child axis points opposite to its parent axis; its swing chart is singular."""
@@ -962,3 +964,40 @@ class PointConnections:
             self.distance.publish_mirrors(self.model, state)
         if self.has_weld:
             state._monolithic_coupled.connection_torque.assign(self.world_couples(load))
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, quat, transform in (
+        (wp.float32, wp.vec3f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.quatd, wp.transformd),
+    ):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        vectors2d = wp.array2d[vector]
+        wp.overload(
+            _points,
+            {
+                "anchor": vectors,
+                "poses": wp.array[transform],
+                "rigid_com": vectors,
+                "rigid_rotation": wp.array[quat],
+                "local_com": vectors,
+                "points": vectors,
+            },
+        )
+        wp.overload(
+            _columns,
+            {
+                "points": vectors,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rigid_com": vectors,
+                "columns": vectors,
+            },
+        )
+        wp.overload(_add_full_force, {"load": scalars, "absolute": scalars, "residual": scalars, "magnitude": scalars})
+
+
+_declare_overloads()

@@ -12,7 +12,10 @@ from ...sim import JointType
 from ..mujoco.enums import EqType
 from ..mujoco.equality import MjcEqualityTargetKind
 from .actors import _joint_motion_types
+from .bsr import ASSEMBLY_STRUCTS
 from .scalar_constraints import ScalarRelation
+
+wp.set_module_options({"enable_backward": False})
 
 
 def scalar_relations(model):
@@ -300,3 +303,17 @@ class ScalarMimic:
         wp.launch(
             _reaction, 1, [self.rows, self.order, self.parents, self.direct_ratio, self.raw, out], device=self.device
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        wp.overload(_expand_state, {"coeff": wp.array2d[dtype], "q": scalars, "v": scalars, "step": scalars})
+        wp.overload(_reduce, {"ratio": scalars, "raw": scalars, "absolute": scalars, "result": scalars})
+        wp.overload(_scale_diagonal, {"ratio": scalars, "diagonal": scalars})
+        wp.overload(_restrict_triplets, {"triplets": ASSEMBLY_STRUCTS[dtype].scalar, "ratio": scalars})
+        wp.overload(_reaction, {"coef": scalars, "raw": scalars, "out": scalars})
+
+
+_declare_overloads()

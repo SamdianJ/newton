@@ -380,6 +380,10 @@ def _declare_overloads():
         scalars = wp.array[dtype]
         wp.overload(_group_reference, {"reference": scalars, "block": scalars})
         wp.overload(
+            _rounding_rows,
+            {"absolute": scalars, "coordinates": scalars, "contributions": scalars, "magnitude": scalars},
+        )
+        wp.overload(
             _row_tolerance,
             {
                 "magnitude": scalars,

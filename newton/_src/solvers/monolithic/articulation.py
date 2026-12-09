@@ -1589,10 +1589,36 @@ def _declare_overloads():
                 "root_rotation_steps": quats,
             },
         )
-        wp.overload(_jacobians, {"axes": vectors, "pivots": vectors, "com": vectors, "jt": vectors2d, "jw": vectors2d})
+        wp.overload(
+            _jacobians,
+            {
+                "xp": transforms,
+                "rotations": matrices,
+                "axes": vectors,
+                "pivots": vectors,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+            },
+        )
         # Newton authors joint axes in FP32; the basis is written in the solver precision.
         wp.overload(_initialize_d6_basis, {"axes": vectors})
         wp.overload(_root_world_rates, {"xp": transforms, "qd": scalars})
+        wp.overload(
+            _internal_free_translation,
+            {"xc": transforms, "local_com": vectors, "qn": scalars, "step": scalars, "output": scalars},
+        )
+        wp.overload(
+            _recover_internal_free_rates,
+            {
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "link_v": vectors,
+                "link_w": vectors,
+                "rates": scalars,
+                "public_rates": scalars,
+            },
+        )
         wp.overload(_difference, {"a": scalars, "b": scalars, "out": scalars})
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for h in (dtype, scalars):
@@ -1629,6 +1655,7 @@ def _declare_overloads():
                     "mass": scalars,
                     "second": matrices,
                     "force": vectors,
+                    "torque": vectors,
                     "h_arg": h,
                     "energy": scalars,
                     "translation_gradient": vectors,

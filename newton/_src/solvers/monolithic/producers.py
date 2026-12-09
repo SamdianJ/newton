@@ -1522,9 +1522,11 @@ def _declare_overloads():
             _material_difference, {"a": vectors, "b": vectors, "theta_a": scalars, "theta_b": scalars, "out": scalars}
         )
         wp.overload(
-            _articulation_domain, {"q": scalars, "qn": scalars, "rotations": matrices, "rn": matrices, "half_pi": dtype}
+            _articulation_domain,
+            {"q": scalars, "qn": scalars, "rotations": matrices, "rn": matrices, "step": scalars, "half_pi": dtype},
         )
         wp.overload(_rotation_domain, {"rotations": matrices, "original": matrices})
+        wp.overload(_d6_domain, {"step": scalars, "axes_n": vectors, "axes": vectors, "half_pi": dtype, "tol": dtype})
         wp.overload(_contact_reaction, {"materials": wp.array[material], "residual": scalars, "forces": scalars})
         wp.overload(_particle_coordinates, {"x": vectors, "output": scalars})
         wp.overload(_material_coordinates, {"x": vectors, "theta": scalars, "output": scalars})

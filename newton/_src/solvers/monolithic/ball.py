@@ -9,6 +9,8 @@ import warp as wp
 
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.func
 def exp_rotation(v: Any):
@@ -102,3 +104,30 @@ def check_unit(indices: wp.array2d[int], q: wp.array[Any], status: wp.array[int]
     n = wp.length(packed_rotation(q, qs, qs + 3))
     if not wp.isfinite(n) or wp.abs(n - q.dtype(1.0)) > q.dtype(1.0e-5):
         wp.atomic_max(status, slot, 1)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        # Step parameters (``*_arg``) are one-element device arrays.
+        wp.overload(
+            advance,
+            {
+                "qn": scalars,
+                "vn": scalars,
+                "accepted_step": scalars,
+                "direction": scalars,
+                "alpha_arg": scalars,
+                "dt_arg": scalars,
+                "q": scalars,
+                "qd": scalars,
+                "step": scalars,
+            },
+        )
+        wp.overload(coordinate_difference, {"q": scalars, "qn": scalars, "step": scalars})
+        wp.overload(trial_difference, {"a": scalars, "b": scalars, "out": scalars})
+        wp.overload(check_unit, {"q": scalars})
+
+
+_declare_overloads()
