@@ -445,6 +445,7 @@ def test_recorded_gap_and_normal_force(test, device):
             residual = wp.zeros(1, dtype=vector, device=device)
             response = _response(dtype, 1, device)
             recorded = wp.zeros((1, 2), dtype=dtype, device=device)
+            declared = set(_law.overloads)
             wp.launch(
                 _law,
                 1,
@@ -457,7 +458,7 @@ def test_recorded_gap_and_normal_force(test, device):
                     dtype(0),
                     dtype(stiffness),
                     dtype(0),
-                    dtype(0),
+                    wp.zeros(1, dtype=dtype, device=device),  # per-sample friction coefficients
                     dtype(1e-5),
                     2,
                     flags,
@@ -483,6 +484,8 @@ def test_recorded_gap_and_normal_force(test, device):
                 ],
                 device=device,
             )
+            # A launch outside the overloads declared at import rebuilds the contact module (stage TT E1).
+            test.assertEqual(set(_law.overloads), declared, "_law launched with undeclared types")
             test.assertEqual(flags.numpy()[0], 0, flags.numpy())
             weight = float(response.orientation.numpy()[0])
             test.assertGreater(weight, 0.05)
