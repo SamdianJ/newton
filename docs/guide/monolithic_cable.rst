@@ -150,7 +150,10 @@ each assembly and released when natural curvature, anisotropic bending or contac
 constrains it. While a mode is pinned, its net residual is removed from the
 cable's free-angle rows, so convergence, the line search and the published
 residual measure that cable's equilibrium apart from the common spin; the net is
-left to a reaction spread evenly over the free angles. PCG lifts the pinned row as
+left to a reaction spread evenly over the free angles.
+``Stats.variational["cable_pinned_net_torque"]`` reports, per cable, the net [N m]
+removed at the step's last evaluation (NaN when the cable was not pinned), so a
+removed load stays visible. PCG lifts the pinned row as
 the preconditioner does, so the linear system is consistent and nonsingular;
 without regularization the pinned angle's increment is zero before the direction
 is projected to zero mean.

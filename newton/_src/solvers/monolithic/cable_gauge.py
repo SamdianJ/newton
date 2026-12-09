@@ -145,6 +145,12 @@ def _project(
             delta[i] = delta.dtype(wp.float64(delta[i]) - mean)
 
 
+@wp.kernel
+def _removed_net(pins: wp.array[int], sums: wp.array2d[wp.float64], removed: wp.array[wp.float64]):
+    i = wp.tid()
+    removed[i] = wp.where(pins[i] >= 0, sums[i, 0], wp.float64(wp.nan))
+
+
 class CableGauges:
     """Keep trial qualification separate from the accepted operator's pins."""
 
@@ -186,6 +192,8 @@ class CableGauges:
         self.direction_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
         self.residual_terms = wp.zeros((1, n), dtype=wp.float64, device=self.device)
         self.residual_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
+        # Net common-spin residual [N m] removed from each pinned cable at the last evaluation; NaN when not pinned.
+        self.removed_net = wp.full(count, wp.nan, dtype=wp.float64, device=self.device)
         counts = [max(c.theta_fixed.size, np.prod(c.objective.jacobian.shape[:2])) for c in self.cables]
         self._records = _DeviceRecords(_record_type(self.dtype), self._views(), counts, device=self.device)
 
@@ -263,6 +271,7 @@ class CableGauges:
             self.residual_terms,
             self.residual_reduction,
             "cable_gauge_residual",
+            removed=self.removed_net,
         )
 
     def commit(self, preconditioner):
@@ -285,14 +294,18 @@ class CableGauges:
             "cable_gauge_project",
         )
 
-    def _remove_mean(self, solver, values, pins, terms, reduction, segment):
-        """Subtract, in FP64, each pinned cable's mean over its free-angle rows of ``values``."""
+    def _remove_mean(self, solver, values, pins, terms, reduction, segment, *, removed=None):
+        """Subtract, in FP64, each pinned cable's mean over its free-angle rows of ``values``; ``removed``
+        receives each pinned cable's removed sum (NaN when not pinned)."""
         buffers = [self.row_actor, self.counts, pins, reduction.result, values]
+        recorded = [] if removed is None else [removed]
 
         def execute():
             wp.launch(_direction_terms, values.size, [values, terms], device=self.device)
             reduction.reduce(terms)
+            if removed is not None:
+                wp.launch(_removed_net, pins.size, [pins, reduction.result, removed], device=self.device)
             wp.launch(_project, values.size, buffers, device=self.device)
 
         # Removing the mean changes values; a warmup would apply it an extra time.
-        solver._graphs.run(segment, (), [*buffers, terms, *reduction.buffers()], execute, warmup=False)
+        solver._graphs.run(segment, (), [*buffers, *recorded, terms, *reduction.buffers()], execute, warmup=False)

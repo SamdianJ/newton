@@ -245,6 +245,18 @@ def _clamped_cable(device, precision, direction, *, far_shape=False):
     return solver, force
 
 
+def _removed_net_bound(solver):
+    """Largest common-spin net the gauge may remove from cable 0: the rounding of its free-angle rows plus the
+    bending stress acting on its rest curvature (zero for an exactly straight rest shape)."""
+    cable, reference = solver._cables[0], solver._materials.cable[0]
+    rounding = 64 * np.finfo(solver._numpy_dtype).eps * cable.absolute.numpy()[3 * cable.ids.size :].astype(float).sum()
+    objective = cable.objective
+    energy = np.maximum(objective.bend_twist_energy.numpy().astype(float)[:, 0], 0)
+    stress = np.sqrt(2 * float(np.asarray(reference["bending"])[0, 0]) * energy / objective.dual.numpy().astype(float))
+    rest = np.linalg.norm(np.asarray(reference["rest_curvature"], dtype=float), axis=1)
+    return rounding + 2 * float(np.sum(stress * rest))
+
+
 def test_generic_direction_straight_cable(test, device):
     """Bend a straight cable laid along a general direction as well as one laid along an axis.
 
@@ -290,6 +302,9 @@ def test_bent_straight_cable_pins_common_spin(test, device):
                     test.assertTrue(stats.converged, f"step {step}: {stats.status.value}: {stats.failure_reason}")
                     test.assertEqual(stats.regularization_retries, 0, f"step {step}")
                     test.assertEqual(int(gauges.pins.numpy()[0]), int(gauges.first_rows.numpy()[0]), f"step {step}")
+                    # The removed net is rounding, plus the bending of a rounding-level rest curvature: no load hides.
+                    net = stats.variational["cable_pinned_net_torque"]["cable_0"]
+                    test.assertLessEqual(abs(net), _removed_net_bound(solver), f"step {step}")
                 control._monolithic_cable.torque.assign(np.r_[np.zeros(4), 1e-3, np.zeros(3)])
                 state.particle_f.assign(force)
                 solver.step(state, state, control, dt=0.01)
