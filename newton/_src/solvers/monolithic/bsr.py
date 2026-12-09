@@ -11,6 +11,8 @@ import warp as wp
 
 from .linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
 
+wp.set_module_options({"enable_backward": False})
+
 
 def _struct(name, fields):
     return wp.struct(type(name, (), {"__annotations__": fields, "__module__": __name__, "__qualname__": name}))
@@ -556,3 +558,51 @@ def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
         ],
         device=self.device,
     )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, matrix in ((wp.float32, wp.mat33f), (wp.float64, wp.mat33d)):
+        scalars = wp.array[dtype]
+        matrices = wp.array[matrix]
+        scalars2d = wp.array2d[dtype]
+        assembly = ASSEMBLY_STRUCTS[dtype]
+        wp.overload(
+            _pack_assembly_counts,
+            {"global_triplets": assembly.scalar, "internal_triplets": assembly.mat33, "factors": assembly.factors},
+        )
+        for values in (scalars, matrices):
+            wp.overload(_validate_triplets, {"values": values})
+            wp.overload(_validate_bsr_finite, {"values": values})
+        wp.overload(_validate_aq_finite, {"values": scalars2d})
+        wp.overload(_extract_scalar_diagonal, {"values": scalars, "diagonal": scalars})
+        wp.overload(
+            _build_monolithic_symmetric_scaling,
+            {
+                "matrix_diagonal": scalars,
+                "dynamic_diagonal": scalars,
+                "epsilon_d": dtype,
+                "diagonal": scalars,
+                "scale": scalars,
+            },
+        )
+        wp.overload(
+            _build_mixed_scaling,
+            {
+                "matrix_diagonal": scalars,
+                "dynamic_input": scalars,
+                "coordinate_scale": scalars,
+                "epsilon_d": dtype,
+                "dynamic_diagonal": scalars,
+                "diagonal": scalars,
+                "scale": scalars,
+            },
+        )
+        wp.overload(
+            _scaled_matvec,
+            {"values": scalars, "scale": scalars, "x": scalars, "y": scalars, "z": scalars, "regularization": dtype},
+        )
+        wp.overload(_combine_scaled, {"product": scalars, "y": scalars, "z": scalars})
+
+
+_declare_overloads()

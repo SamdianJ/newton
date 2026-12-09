@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -36,6 +37,93 @@ def imported_reference_modules(name):
 
 class TestMonolithicCableBenchmark(unittest.TestCase):
     def test_progress_resume_and_identity_rejection(self):
+        """Shortened ``test_progress_resume_and_identity_rejection_long``: progress every 2 steps, resumed to 3.
+
+        Keeps every assertion of the long test: a fresh-process run saves progress at step 2, a fresh-process
+        resume to step 3 matches a 3-step continuous run bitwise, the PARTIAL receipt records the resumed step
+        and precision and covers every reference module the benchmark imports, and changed EA or precision, a
+        failed receipt and a corrupted checkpoint are rejected without touching the receipt. The four rejections
+        run in this process through ``main()`` with the module inventory of the recorded receipt, so their identity
+        differs only in the argument under test (the corrupted checkpoint is reached only when the rest of the
+        identity matches). Only the long version uses the default progress cadence (100 steps) and rejects in
+        fresh processes. 2/3/3 steps: with 10/11/11 the fresh processes (4-5 s each) and steps took 31.5 s on CPU,
+        over the unit budget (user decision 2026-12-06).
+        """
+        from scripts.monolithic_reference import run_cable_benchmark  # noqa: PLC0415
+
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arguments = ("cantilever", "--segments", "32", "--progress-every", "2")
+
+            def run(name, *options):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "scripts.monolithic_reference.run_cable_benchmark",
+                        *arguments,
+                        "--output",
+                        str(root / name),
+                        *options,
+                    ],
+                    cwd=source,
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+            run("resumed", "--max-steps", "2")
+            self.assertEqual(json.loads((root / "resumed/progress.json").read_text())["step"], 2)
+            run("resumed", "--resume", "--max-steps", "3")
+            run("continuous", "--max-steps", "3")
+            receipt = root / "resumed/receipt.json"
+            original = receipt.read_bytes()
+            record = json.loads(original)
+            self.assertEqual(record["status"], "PARTIAL")
+            self.assertEqual(record["metrics"]["steps"], 3)
+            self.assertEqual(record["resumed_from_step"], 2)
+            self.assertEqual(record["precision"], "fp64")
+            # The receipt identity covers every reference module the benchmark imports.
+            self.assertLessEqual(
+                imported_reference_modules("scripts.monolithic_reference.cable_benchmarks"), record["sha256"].keys()
+            )
+            with np.load(root / "resumed/final.npz") as resumed, np.load(root / "continuous/final.npz") as continuous:
+                for key in resumed.files:
+                    np.testing.assert_array_equal(resumed[key], continuous[key])
+            # This process has loaded other reference modules; hash the recorded runner's inventory instead.
+            modules = [
+                source / name
+                for name in record["sha256"]
+                if name.startswith("scripts/monolithic_reference/") and name.endswith(".py")
+            ]
+
+            def reject(*options):
+                argv = ["run_cable_benchmark", *arguments, "--output", str(root / "resumed"), "--resume", *options]
+                with (
+                    patch("sys.argv", argv),
+                    patch.object(run_cable_benchmark, "loaded_reference_modules", return_value=modules),
+                    self.assertRaises(ValueError) as caught,
+                ):
+                    run_cable_benchmark.main()
+                return str(caught.exception)
+
+            for options in (("--ea-multiplier", "10"), ("--precision", "fp32")):
+                self.assertIn("identical source, recipe and execution arguments", reject(*options))
+            self.assertEqual(receipt.read_bytes(), original)
+            record["status"] = "FAIL"
+            receipt.write_text(json.dumps(record))
+            self.assertIn("failed experiment cannot be resumed", reject())
+            receipt.write_bytes(original)
+            checkpoint = root / "resumed/progress.npz"
+            checkpoint.write_bytes(checkpoint.read_bytes() + b"corrupted")
+            self.assertIn("checkpoint and metadata do not match", reject())
+            self.assertEqual(receipt.read_bytes(), original)
+
+    def test_progress_resume_and_identity_rejection_long(self):
         """Resume actual steps exactly and reject mismatched, corrupt or failed evidence."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

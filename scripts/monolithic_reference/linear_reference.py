@@ -6,6 +6,9 @@
 import warp as wp
 from warp.optim.linear import LinearOperator
 
+# Offline checks never differentiate through these kernels.
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _build_diagonal_inverse(

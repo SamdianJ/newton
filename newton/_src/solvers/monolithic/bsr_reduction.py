@@ -15,6 +15,8 @@ from .contact_pool import _CONTACT_WORKERS
 from .linear_types import MonolithicLinearStatus
 from .segment_graph import _SegmentGraphCache
 
+wp.set_module_options({"enable_backward": False})
+
 
 def _value_bits(dtype):
     """Return the unsigned integer type holding the bit pattern of ``dtype`` values."""
@@ -1074,3 +1076,31 @@ class _FixedInternalBsrReduction:
                 wp.launch(_fixed_bsr_clear_failed, array.size, [array, self.status], device=self.device)
         wp.launch(_fixed_bsr_publish_status, 1, [self.status, triplets.status], device=self.device)
         matrix.notify_nnz_changed(nnz=self.output_capacity, nnz_capacity=self.output_capacity)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    # Value keys are the bits of the values as unsigned integers of the same width.
+    for dtype, matrix, word in ((wp.float32, wp.mat33f, wp.uint32), (wp.float64, wp.mat33d, wp.uint64)):
+        scalars = wp.array[dtype]
+        matrices = wp.array[matrix]
+        words = wp.array[word]
+        wp.overload(_value_keys, {"bits": words, "keys": words})
+        wp.overload(_topology_rows, {"values": scalars})
+        wp.overload(_gather, {"values": scalars, "work": scalars})
+        wp.overload(_pair_level, {"work": scalars})
+        wp.overload(_write_bsr, {"work": scalars, "values": scalars})
+        wp.overload(_fixed_bsr_value_keys, {"values": scalars, "bits": words})
+        wp.overload(_fixed_bsr_work, {"values": scalars, "work": scalars})
+        wp.overload(_fixed_bsr_pair, {"work": scalars})
+        wp.overload(_fixed_bsr_entries, {"work": scalars, "values": scalars})
+        wp.overload(_fixed_internal_validate, {"values": matrices})
+        wp.overload(_fixed_internal_finite, {"values": matrices})
+        wp.overload(_fixed_internal_values, {"inputs": matrices, "work": wp.array3d[dtype]})
+        wp.overload(_fixed_internal_entries, {"work": matrices, "out_values": matrices})
+        # Failed reductions clear the integer index arrays and the values.
+        for values in (wp.array[wp.int32], scalars, matrices):
+            wp.overload(_fixed_bsr_clear_failed, {"values": values})
+
+
+_declare_overloads()

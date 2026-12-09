@@ -29,6 +29,8 @@ from .numeric_parameters import scalar_value
 from .rigid import _initialize, _mirrors
 from .rigid_pose import _derive_steps, _pose_coordinates, _pose_difference, _predict_pose, _trial
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _gather_root_prediction(
@@ -683,3 +685,80 @@ class FloatingRoots:
         """Overwrite the root rows of ``out`` with coordinate magnitudes of the increments."""
         if self.count:
             wp.launch(_pose_coordinates, (self.count, 6), [*steps, self.rows, out], device=self.device)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, quat, transform in (
+        (wp.float32, wp.vec3f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.quatd, wp.transformd),
+    ):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        quats = wp.array[quat]
+        transforms = wp.array[transform]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(
+            _gather_root_prediction,
+            {
+                "predicted_t": vectors,
+                "step_t": vectors,
+                "omega": vectors,
+                "out_predicted": vectors,
+                "out_step": vectors,
+                "out_omega": vectors,
+            },
+        )
+        wp.overload(_gather_root_rates, {"v": vectors, "omega": vectors, "out_v": vectors, "out_omega": vectors})
+        wp.overload(_scatter_mirrors, {"qlocal": scalars2d, "vlocal": scalars2d, "q": scalars, "qd": scalars})
+        wp.overload(
+            _snapshot_controls,
+            {
+                "params": scalars2d,
+                "pose": scalars2d,
+                "rate": scalars2d,
+                "force": vectors,
+                "torque": vectors,
+                "joint_force": scalars,
+            },
+        )
+        wp.overload(
+            _drive_start,
+            {
+                "pose": scalars2d,
+                "rate": scalars2d,
+                "xp": transforms,
+                "xc": transforms,
+                "local_com": vectors,
+                "tn": vectors,
+                "quat_n": quats,
+                "error_t": vectors,
+                "error_r": vectors,
+                "target_v": vectors,
+                "target_w": vectors,
+            },
+        )
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for h in (dtype, scalars):
+            wp.overload(
+                _drive_terms,
+                {
+                    "steps": vectors,
+                    "rotation_steps": quats,
+                    "params": scalars2d,
+                    "error_t": vectors,
+                    "error_r": vectors,
+                    "target_v": vectors,
+                    "target_w": vectors,
+                    "force": vectors,
+                    "torque": vectors,
+                    "h_arg": h,
+                    "energy": scalars,
+                    "residual": scalars,
+                    "absolute": scalars,
+                    "tangent": scalars,
+                },
+            )
+
+
+_declare_overloads()

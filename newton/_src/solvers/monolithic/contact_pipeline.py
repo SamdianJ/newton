@@ -14,11 +14,14 @@ import numpy as np
 import warp as wp
 
 from . import state_checks
+from .bsr import ASSEMBLY_STRUCTS
 from .contact import ContactObjective
 from .contact_batch import _ContactBatch
-from .contact_pool import _CONTACT_WORKERS
+from .contact_pool import _CONTACT_WORKERS, _pool_types
 from .contact_spatial import _ContactSpatial
 from .segment_graph import _SegmentGraphCache
+
+wp.set_module_options({"enable_backward": False})
 
 # Contact samples per batch on every device; CUDA geometry needs more than one row-reduction block.
 CONTACT_BATCH_CAPACITY = 8192
@@ -101,6 +104,7 @@ class _PooledContactObjective(ContactObjective):
             capacity=None,
             contact_factor_capacity=factor_capacity,
             use_cuda_graph=use_cuda_graph,
+            owned=True,
         )
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
@@ -405,3 +409,18 @@ class _SpatialContactObjective(_PooledContactObjective):
         result = super().evaluation_diagnostics()
         result["tainted"] |= bool(self._query_dropped)
         return result
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        records = _pool_types(dtype)[1]
+        assembly = ASSEMBLY_STRUCTS[dtype]
+        wp.overload(_reserve_pool_triplets, {"records": records, "triplets": assembly.scalar})
+        wp.overload(_copy_pool_triplets, {"records": records, "triplets": assembly.scalar})
+        wp.overload(_pool_counts, {"records": records})
+        wp.overload(_publish_pool_joint_force, {"residual": scalars, "result": scalars})
+
+
+_declare_overloads()

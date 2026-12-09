@@ -24,6 +24,8 @@ from .tet_material import (
     _shape_gradient,
 )
 
+wp.set_module_options({"enable_backward": False})
+
 
 @dataclass(frozen=True, slots=True)
 class TetTripletPattern:
@@ -468,3 +470,46 @@ def assemble_tet_residual_tangent(
         [scatter.global_values, workspace.failure_flags],
         device=model.device,
     )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for inv_dt_sq in (dtype, scalars):
+            wp.overload(
+                _assemble_inertia_tangent, {"inv_dt_sq_arg": inv_dt_sq, "ax_values": matrices, "global_values": scalars}
+            )
+        wp.overload(_initialize_consistent_residual, {"residual": vectors})
+        for dt in (dtype, scalars):
+            wp.overload(
+                _add_consistent_inertia, {"dt_arg": dt, "x": vectors, "xn": vectors, "vn": vectors, "terms": vectors}
+            )
+        for dt in (dtype, scalars):
+            wp.overload(
+                _evaluate_inertia_residual,
+                {"dt_arg": dt, "xn": vectors, "vn": vectors, "x": vectors, "residual": vectors},
+            )
+        for inv_dt_sq in (dtype, scalars):
+            wp.overload(
+                _assemble_elastic_residual_tangent,
+                {
+                    "inv_dt_sq_arg": inv_dt_sq,
+                    "epsilon": dtype,
+                    "min_det_f_guard": dtype,
+                    "candidate_particle_q": vectors,
+                    "residual_terms": vectors,
+                    "ax_values": matrices,
+                    "global_values": scalars,
+                    "tet_energy": scalars,
+                    "min_det_f": scalars,
+                },
+            )
+        wp.overload(_check_residual_finite, {"residual": vectors})
+        wp.overload(_check_scatter_finite, {"values": scalars})
+
+
+_declare_overloads()

@@ -9,8 +9,33 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import warp as wp
+
 from scripts.monolithic_reference.admittance_control import AxisAdmittance
 from scripts.monolithic_reference.run_admittance_gripper import AdmittanceGripper, evaluate
+
+
+def published_trace_is_serializable(test, device):
+    """Serialize real observations after the first feedback-driven physical step."""
+    scene = AdmittanceGripper(device=device)
+    for _ in range(2):
+        row = scene.step()
+        test.assertTrue(row["converged"])
+        test.assertEqual(json.loads(json.dumps(row)), row)
+
+
+def stopped_step_publishes_feedback_and_continues(test, device):
+    """Consume fresh forces after a real budget-limited publication without claiming convergence."""
+    scene = AdmittanceGripper(device=device)
+    scene.step()
+    scene.solver.newton_max_iterations = 0
+    for expected in (2, 3):
+        row = scene.step()
+        test.assertFalse(row["converged"])
+        test.assertEqual(row["publication"], "STOPPED_ACCEPTED")
+        test.assertEqual(row["force_generation"], expected)
+        test.assertEqual(scene.steps, expected)
+        test.assertTrue(scene.feedback["valid"])
 
 
 class TestAxisAdmittance(unittest.TestCase):
@@ -191,25 +216,21 @@ class TestAdmittanceFeedback(unittest.TestCase):
         self.assertFalse(evaluate(rows)[1]["release"])
 
     def test_published_trace_is_serializable(self):
-        """Serialize real observations after the first feedback-driven physical step."""
-        scene = AdmittanceGripper(device="cpu")
-        for _ in range(2):
-            row = scene.step()
-            self.assertTrue(row["converged"])
-            self.assertEqual(json.loads(json.dumps(row)), row)
+        published_trace_is_serializable(self, "cpu")
 
     def test_stopped_step_publishes_feedback_and_continues(self):
-        """Consume fresh forces after a real budget-limited publication without claiming convergence."""
-        scene = AdmittanceGripper(device="cpu")
-        scene.step()
-        scene.solver.newton_max_iterations = 0
-        for expected in (2, 3):
-            row = scene.step()
-            self.assertFalse(row["converged"])
-            self.assertEqual(row["publication"], "STOPPED_ACCEPTED")
-            self.assertEqual(row["force_generation"], expected)
-            self.assertEqual(scene.steps, expected)
-            self.assertTrue(scene.feedback["valid"])
+        stopped_step_publishes_feedback_and_continues(self, "cpu")
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+class TestAdmittanceFeedbackCUDA(unittest.TestCase):
+    """The physical gripper on CUDA (production PCG with CUDA graphs)."""
+
+    def test_published_trace_is_serializable(self):
+        published_trace_is_serializable(self, "cuda:0")
+
+    def test_stopped_step_publishes_feedback_and_continues(self):
+        stopped_step_publishes_feedback_and_continues(self, "cuda:0")
 
 
 if __name__ == "__main__":

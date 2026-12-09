@@ -12,6 +12,8 @@ from .cable_system import _gather
 from .cloth import ClothObjective
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _residual(
@@ -314,3 +316,45 @@ class ClothBlock:
             ],
             device=self.device,
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for dt in (dtype, scalars):
+            wp.overload(
+                _residual,
+                {
+                    "step": vectors,
+                    "vn": vectors,
+                    "mass": scalars,
+                    "local": scalars2d,
+                    "rounding": scalars2d,
+                    "dt_arg": dt,
+                    "raw": scalars,
+                    "absolute": scalars,
+                    "output": scalars,
+                    "energy": scalars,
+                },
+            )
+        wp.overload(_tangent, {"mass": scalars, "matrix": scalars3d, "dt_arg": scalars, "output": scalars})
+        wp.overload(_path, {"original": vectors, "accepted": vectors, "trial": vectors, "areas": scalars2d})
+        candidate = {
+            "accepted": vectors,
+            "original": vectors,
+            "velocity": vectors,
+            "delta": scalars,
+            "trial": vectors,
+            "trial_velocity": vectors,
+            "trial_step": vectors,
+        }
+        for alpha, dt in ((dtype, scalars), (scalars, scalars), (dtype, dtype)):
+            wp.overload(_candidate, candidate | {"alpha_arg": alpha, "dt_arg": dt})
+
+
+_declare_overloads()

@@ -63,6 +63,7 @@ def local_law(device, alignment, current_alignment=None):
     flags = wp.zeros(2, dtype=int, device=device)
     empty = wp.empty(0, dtype=wp.float64, device=device)
     ints = wp.zeros(1, dtype=int, device=device)
+    declared = set(_law.overloads)
     wp.launch(
         _law,
         1,
@@ -75,7 +76,7 @@ def local_law(device, alignment, current_alignment=None):
             wp.float64(0),
             wp.float64(1),
             wp.float64(0),
-            wp.float64(0),
+            wp.zeros(1, dtype=wp.float64, device=device),  # per-sample friction coefficients
             wp.float64(1e-5),
             2,
             flags,
@@ -101,6 +102,9 @@ def local_law(device, alignment, current_alignment=None):
         ],
         device=device,
     )
+    if set(_law.overloads) != declared:
+        # A launch outside the overloads declared at import rebuilds the contact module (stage TT E1).
+        raise AssertionError(f"_law launched with undeclared types: {sorted(set(_law.overloads) - declared)}")
     if flags.numpy()[0]:
         raise AssertionError(flags.numpy())
     return energy.numpy()[0, 0], residual.numpy()[0]

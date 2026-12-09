@@ -330,8 +330,17 @@ def test_step_group_units(test, device):
         np.testing.assert_allclose(moved, expected, rtol=tolerance)
 
 
-def test_composed_continuation(test, device):
-    """Run load/hold/unload through mixed owners, checkpoint continuation and rollback."""
+COMPOSED_KINDS = ("trees", "materials", "rigid")
+
+
+def composed_continuation(test, device, kinds, *, ramp, hold, unload, checkpoint):
+    """Run load/hold/unload through mixed owners, checkpoint continuation and rollback.
+
+    The load ramps up over ``ramp`` steps, holds for ``hold`` and ramps down over ``unload``; a checkpoint written
+    after step index ``checkpoint`` restores into a fresh solver that must then match the original bitwise on every
+    later step.
+    """
+    steps = ramp + hold + unload
     for precision in ("fp32", "fp64"):
         for graph in (False, True) if device.is_cuda else (False,):
             options = {"precision": precision, "pcg_mode": "production", "use_cuda_graph": graph}
@@ -346,7 +355,8 @@ def test_composed_continuation(test, device):
                     free_box_scene(device), friction_velocity_scale=0.01, **options
                 ),
             }
-            for kind, factory in factories.items():
+            for kind in kinds:
+                factory = factories[kind]
                 with (
                     test.subTest(precision=precision, graph=graph, kind=kind),
                     tempfile.TemporaryDirectory() as directory,
@@ -365,10 +375,15 @@ def test_composed_continuation(test, device):
                         particle_load[:, 1] = 1e-4
                         particle_load[fixed] = 0
                     restored = restored_state = restored_control = None
-                    path = Path(directory) / "step32.npz"
+                    path = Path(directory) / f"step{checkpoint + 1}.npz"
                     updates, contact_seen = 0, False
-                    for step in range(64):
-                        factor = (step + 1) / 16 if step < 16 else 1.0 if step < 48 else (63 - step) / 16
+                    for step in range(steps):
+                        if step < ramp:
+                            factor = (step + 1) / ramp
+                        elif step < ramp + hold:
+                            factor = 1.0
+                        else:
+                            factor = (steps - 1 - step) / unload
                         active = [(run, state, control)]
                         if restored is not None:
                             active.append((restored, restored_state, restored_control))
@@ -389,7 +404,7 @@ def test_composed_continuation(test, device):
                             expected = snapshot(state)
                             for name, values in snapshot(restored_state).items():
                                 np.testing.assert_array_equal(values, expected[name], err_msg=f"{kind}/{step}/{name}")
-                        if step == 31:
+                        if step == checkpoint:
                             run.save_checkpoint(state, path)
                             restored = factory()
                             restored_state, restored_control = (
@@ -423,6 +438,26 @@ def test_composed_continuation(test, device):
                             np.testing.assert_array_equal(values, expected[name], err_msg=name)
 
 
+def test_composed_continuation_long(test, device):
+    """Run load/hold/unload through mixed owners, checkpoint continuation and rollback.
+
+    64 steps per kind (ramp 16, hold 32, unload 16) with the checkpoint after step 31, so the restored solver is
+    compared on 32 steps through the hold and the whole unload.
+    """
+    composed_continuation(test, device, COMPOSED_KINDS, ramp=16, hold=32, unload=16, checkpoint=31)
+
+
+def test_composed_continuation(test, device, kind):
+    """Shortened ``test_composed_continuation_long`` for one owner kind: 8 steps (ramp 2, hold 4, unload 2).
+
+    Keeps every assertion of the long test: convergence without rollback on each step, fixed particles, bitwise
+    equality of a solver restored from the checkpoint after step 3 on the four following steps (hold and unload),
+    contact in the trees scene, and the two failed steps that must not publish state or history. Only the long
+    version runs the 16-step ramps and compares the restored solver over 32 steps of accumulated history.
+    """
+    composed_continuation(test, device, (kind,), ramp=2, hold=4, unload=2, checkpoint=3)
+
+
 class TestProblem(unittest.TestCase):
     pass
 
@@ -436,9 +471,17 @@ for name, function in (
     ("test_mixed_iteration_payloads", test_mixed_iteration_payloads),
     ("test_step_inputs", test_step_inputs),
     ("test_step_group_units", test_step_group_units),
-    ("test_composed_continuation", test_composed_continuation),
+    ("test_composed_continuation_long", test_composed_continuation_long),
 ):
     add_function_test(TestProblem, name, function, devices=get_test_devices())
+for kind in COMPOSED_KINDS:
+    add_function_test(
+        TestProblem,
+        f"test_composed_continuation_{kind}",
+        test_composed_continuation,
+        devices=get_test_devices(),
+        kind=kind,
+    )
 
 
 if __name__ == "__main__":

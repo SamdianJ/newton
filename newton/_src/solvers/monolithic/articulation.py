@@ -21,6 +21,8 @@ from .convergence import abs3, axial_absolute
 from .joint_parameters import _validate_joint_coordinate_layout
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 # Model axes and initial coordinates are authored in FP32.
 D6_AXIS_TOL = float(8 * np.finfo(np.float32).eps)
 
@@ -1533,3 +1535,150 @@ class ArticulationObjective:
             ],
             device=k.device,
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix, quat, transform in (
+        (wp.float32, wp.vec3f, wp.mat33f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.mat33d, wp.quatd, wp.transformd),
+    ):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        quats = wp.array[quat]
+        transforms = wp.array[transform]
+        scalars2d = wp.array2d[dtype]
+        vectors2d = wp.array2d[vector]
+        wp.overload(
+            _forward,
+            {
+                "axes": vectors,
+                "xp": transforms,
+                "xc": transforms,
+                "local_com": vectors,
+                "q": scalars,
+                "poses": transforms,
+                "rotations": matrices,
+                "com": vectors,
+                "world_axes": vectors,
+                "pivots": vectors,
+                "joint_rotations": matrices,
+                "joint_translations": vectors,
+                "root_com": vectors,
+                "root_rotation": quats,
+            },
+        )
+        wp.overload(
+            _forward_step,
+            {
+                "axes": vectors,
+                "xp": transforms,
+                "xc": transforms,
+                "local_com": vectors,
+                "q": scalars,
+                "step": scalars,
+                "rn": matrices,
+                "axes_n": vectors,
+                "rotation_steps": matrices,
+                "translation_steps": vectors,
+                "com_steps": vectors,
+                "joint_rotation_steps": matrices,
+                "joint_translation_steps": vectors,
+                "root_steps": vectors,
+                "root_rotation_steps": quats,
+            },
+        )
+        wp.overload(_jacobians, {"axes": vectors, "pivots": vectors, "com": vectors, "jt": vectors2d, "jw": vectors2d})
+        # Newton authors joint axes in FP32; the basis is written in the solver precision.
+        wp.overload(_initialize_d6_basis, {"axes": vectors})
+        wp.overload(_root_world_rates, {"xp": transforms, "qd": scalars})
+        wp.overload(_difference, {"a": scalars, "b": scalars, "out": scalars})
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for h in (dtype, scalars):
+            wp.overload(
+                _joint_variation,
+                {
+                    "step": scalars,
+                    "qn": scalars,
+                    "vn": scalars,
+                    "params": scalars2d,
+                    "armature": scalars,
+                    "damping": scalars,
+                    "qt": scalars,
+                    "vt": scalars,
+                    "force": scalars,
+                    "h_arg": h,
+                    "energy": scalars,
+                    "residual": scalars,
+                    "absolute": scalars,
+                    "tangent": scalars,
+                },
+            )
+        for h in (dtype, scalars):
+            wp.overload(
+                _link_variation,
+                {
+                    "com_step": vectors,
+                    "rotation_step": matrices,
+                    "r": matrices,
+                    "rn": matrices,
+                    "step_t": vectors,
+                    "step_r": matrices,
+                    "predicted_r": matrices,
+                    "mass": scalars,
+                    "second": matrices,
+                    "force": vectors,
+                    "h_arg": h,
+                    "energy": scalars,
+                    "translation_gradient": vectors,
+                    "rotation_gradient": vectors,
+                    "translation_absolute": vectors,
+                    "rotation_absolute": vectors,
+                    "rotation_tangent": matrices,
+                },
+            )
+        for h in (dtype, scalars):
+            wp.overload(
+                _reduced_variation,
+                {
+                    "jt": vectors2d,
+                    "jw": vectors2d,
+                    "mass": scalars,
+                    "gt": vectors,
+                    "gr": vectors,
+                    "kr": matrices,
+                    "joint_r": scalars,
+                    "joint_b": scalars,
+                    "gta": vectors,
+                    "gra": vectors,
+                    "joint_absolute": scalars,
+                    "h_arg": h,
+                    "residual": scalars,
+                    "absolute": scalars,
+                    "tangent": scalars2d,
+                },
+            )
+        wp.overload(
+            _reduced_residual,
+            {
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "gt": vectors,
+                "gr": vectors,
+                "joint_r": scalars,
+                "gta": vectors,
+                "gra": vectors,
+                "joint_absolute": scalars,
+                "residual": scalars,
+                "absolute": scalars,
+            },
+        )
+        # Coordinates and rates come from the FP32 Newton state or from native arrays.
+        for source in (wp.array[wp.float32], scalars):
+            wp.overload(_body_outputs, {"poses": transforms, "jt": vectors2d, "jw": vectors2d, "qd": source})
+            wp.overload(_gather_coordinates, {"source": source, "target": scalars})
+            wp.overload(_gather_native, {"source": source, "target": scalars})
+
+
+_declare_overloads()

@@ -11,6 +11,8 @@ import warp as wp
 from .cable import CableObjective
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _gather(source: wp.array[Any], ids: wp.array[int], target: wp.array[Any]):
@@ -394,3 +396,68 @@ class CableBlock:
             [self.ids, original.particle_q, accepted_step, trial_step, self.objective.lengths0, flags],
             device=self.device,
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(_gather, {"source": vectors, "target": vectors})
+        wp.overload(
+            _residual,
+            {
+                "step": vectors,
+                "vn": vectors,
+                "theta_step": scalars,
+                "torque": scalars,
+                "mass": scalars,
+                "stretch": scalars2d,
+                "stretch_rounding": scalars2d,
+                "bend": scalars2d,
+                "bend_rounding": scalars2d,
+                "dt_arg": scalars,
+                "raw": scalars,
+                "absolute": scalars,
+                "complete": scalars,
+                "external_energy": scalars,
+            },
+        )
+        wp.overload(_scatter_mass, {"mass": scalars, "dt_arg": scalars, "output": scalars})
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for alpha in (dtype, scalars):
+            wp.overload(
+                _candidate,
+                {
+                    "target_x": vectors,
+                    "target_theta": scalars,
+                    "accepted_step": vectors,
+                    "original_x": vectors,
+                    "original_v": vectors,
+                    "accepted_theta_step": scalars,
+                    "original_theta": scalars,
+                    "delta": scalars,
+                    "alpha_arg": alpha,
+                    "dt_arg": scalars,
+                    "trial_x": vectors,
+                    "trial_v": vectors,
+                    "trial_step": vectors,
+                    "trial_theta": scalars,
+                    "trial_theta_step": scalars,
+                },
+            )
+        wp.overload(
+            _publish_frame,
+            {
+                "director": vectors,
+                "tangent": vectors,
+                "phi": scalars,
+                "history_director": vectors,
+                "history_phi": scalars,
+            },
+        )
+        wp.overload(_path_domain, {"original": vectors, "accepted": vectors, "trial": vectors, "lengths0": scalars})
+
+
+_declare_overloads()

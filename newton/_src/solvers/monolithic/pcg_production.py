@@ -23,6 +23,7 @@ import hashlib
 import itertools
 import math
 import time
+import weakref
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -186,7 +187,8 @@ class MaskedPcgPlan:
     Workspace assemblies may change sparse contents within those capacities;
     standalone plans authenticate their external layout during preparation.
     Rebind (construct another plan) when a BSR rebuild reallocates storage. Calls on a plan must be
-    serialized on one stream; it is not reentrant.
+    serialized on one stream; it is not reentrant. A workspace that binds a plan owns it; the plan
+    refers back to the workspace weakly, so the pair is not a reference cycle.
     """
 
     def __init__(
@@ -358,7 +360,7 @@ class MaskedPcgPlan:
             else None
         )
         self.graph = None
-        self._workspace = None
+        self._workspace_ref = None
         self._generation = None
         self._stream = self._stream_id()
         self._in_flight = False
@@ -411,9 +413,19 @@ class MaskedPcgPlan:
             cloth_preconditioner=workspace._cloth_preconditioner,
             material_operator=workspace._material_operator,
         )
-        plan._workspace = workspace
+        plan._workspace_ref = weakref.ref(workspace)
         plan._generation = workspace._generation
         return plan
+
+    @property
+    def _workspace(self):
+        """The bound linear workspace, or None for a standalone plan."""
+        if self._workspace_ref is None:
+            return None
+        workspace = self._workspace_ref()
+        if workspace is None:
+            raise RuntimeError("The linear workspace this PCG plan was bound to no longer exists")
+        return workspace
 
     def _stream_id(self):
         return wp.get_stream(self.device).cuda_stream if self.device.is_cuda else None
@@ -793,9 +805,11 @@ class MaskedPcgPlan:
         self._prepared_regularization = None
         if submitted:
             self._in_flight = True
-        if self._workspace is not None:
-            self._workspace._warm_start_key = None
-            self._workspace._last_masked_pcg_result = None
+        # A workspace that no longer exists has nothing to reset; the original error must propagate.
+        workspace = None if self._workspace_ref is None else self._workspace_ref()
+        if workspace is not None:
+            workspace._warm_start_key = None
+            workspace._last_masked_pcg_result = None
         # A failed launch/read does not prove that nothing reached the GPU.
         # If draining also fails, leave the plan busy and failed: neither reuse
         # nor collecting an old packet may release its bound buffers.

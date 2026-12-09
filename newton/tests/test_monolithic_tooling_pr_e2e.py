@@ -1,0 +1,388 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""run_pr_e2e runs the pr tier's feature short E2E cases: manifest checks, receipts, errors and negative controls."""
+
+import copy
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+from scripts.monolithic_reference import run_pr_e2e, tt_acceptance
+
+RECIPE = "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json"
+CLEAN = {
+    "source_head": "0" * 40,
+    "worktree": str(run_pr_e2e.ROOT),
+    "newton_file": str(run_pr_e2e.ROOT / "newton/__init__.py"),
+    "checkout_status": [],
+}
+
+
+def manifest_case(**overrides):
+    case = {
+        "id": "stub-case",
+        "precision": "fp32",
+        "steps": 4,
+        "family": "stub",
+        "scene": "S",
+        "recipe": RECIPE,
+        "feature_off": {"contact": "off"},
+        "inputs": {RECIPE: run_pr_e2e.sha256(run_pr_e2e.ROOT / RECIPE)},
+        "gates": {"hard_failures": {"limit": 0, "op": "le"}, "penetration_m": {"limit": 0.002, "op": "le"}},
+    }
+    return {**case, **overrides}
+
+
+class TestManifest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        families = mock.patch.dict(run_pr_e2e.FAMILIES, {"stub": None})
+        families.start()
+        self.addCleanup(families.stop)
+
+    def write(self, *cases):
+        path = Path(self.tmp.name) / "manifest.json"
+        path.write_text(json.dumps({"version": 1, "cases": list(cases)}))
+        return path
+
+    def test_frozen_manifest_loads_and_pins_its_inputs(self):
+        manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
+        self.assertEqual(len(manifest["cases"]), 9)
+        for case in manifest["cases"]:
+            for path, digest in case["inputs"].items():
+                self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
+            self.assertTrue(case["feature_off"], case["id"])
+
+    def test_malformed_cases_are_refused_by_name(self):
+        good = manifest_case()
+        bad = {
+            r"misses \['gates'\]": manifest_case(gates={}),
+            "listed twice": None,
+            "unknown family": manifest_case(family="nope"),
+            "positive integer": manifest_case(steps=-1),
+            "complete gate": manifest_case(gates={"complete": {"limit": 4, "op": "eq"}}),
+            "numeric 'limit'": manifest_case(gates={"x": {"limit": True, "op": "le"}}),
+            "not listed in its inputs": manifest_case(method="scripts/monolithic_reference/fixtures/other.json"),
+        }
+        for message, case in bad.items():
+            with self.subTest(message):
+                cases = (good, good) if case is None else (case,)
+                with self.assertRaisesRegex(ValueError, message):
+                    run_pr_e2e.load_manifest(self.write(*cases))
+        self.assertEqual(len(run_pr_e2e.load_manifest(self.write(good))["cases"]), 1)
+
+
+class TestRun(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+        self.result = (4, {"hard_failures": 0, "penetration_m": 0.001, "extra": 1.5}, {})
+        families = mock.patch.dict(run_pr_e2e.FAMILIES, {"stub": self.stub})
+        families.start()
+        self.addCleanup(families.stop)
+        ident = mock.patch.object(run_pr_e2e, "identity", return_value=dict(CLEAN))
+        ident.start()
+        self.addCleanup(ident.stop)
+
+    def stub(self, case, run_dir, device, off):
+        self.calls.append(off)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return copy.deepcopy(self.result)
+
+    def run_manifest(self, *cases, feature_off=False, name="out", device="cpu"):
+        path = Path(self.tmp.name) / f"{name}.json"
+        path.write_text(json.dumps({"version": 1, "cases": list(cases)}))
+        output = Path(self.tmp.name) / name
+        return run_pr_e2e.run(path, output, device=device, feature_off=feature_off), path
+
+    def receipt(self, summary, index=0):
+        return json.loads(Path(summary["cases"][index]["receipt"]).read_text())
+
+    def test_passing_case_writes_a_receipt_the_judge_accepts(self):
+        summary, path = self.run_manifest(manifest_case())
+        self.assertEqual(summary["status"], "PASS")
+        receipt = self.receipt(summary)
+        self.assertEqual(receipt["schema"], "pr-e2e-case/1")
+        self.assertEqual((receipt["case"], receipt["precision"], receipt["steps"]), ("stub-case", "fp32", 4))
+        self.assertFalse(receipt["feature_off"])
+        self.assertEqual(receipt["gates"]["complete"], {"value": 4, "limit": 4, "op": "eq", "passed": True})
+        self.assertEqual(receipt["values"], {"extra": 1.5})  # measured, but not a gate of the case
+        expected = tt_acceptance.pr_e2e_expectations(json.loads(path.read_text()))["stub-case/fp32"]
+        self.assertEqual(receipt["inputs"], expected[1])
+        self.assertEqual(tt_acceptance.gate_problems("stub-case/fp32", receipt["gates"], expected[2]), [])
+        self.assertEqual(self.calls, [{}])  # no feature switch in a normal run
+
+    def test_receipt_names_device_graph_and_a_changed_checkout_is_an_error(self):
+        summary, _ = self.run_manifest(manifest_case(), name="device")
+        receipt = self.receipt(summary)
+        self.assertEqual((receipt["device"], receipt["graph"]), ("cpu", "none"))
+        self.assertEqual(receipt["manifest_sha256"], run_pr_e2e.sha256(Path(self.tmp.name) / "device.json"))
+        self.assertEqual(receipt["end"], {"source_head": CLEAN["source_head"], "checkout_status": []})
+        dirty = {**CLEAN, "checkout_status": [" M scripts/monolithic_reference/run_pr_e2e.py"]}
+        with mock.patch.object(run_pr_e2e, "identity", side_effect=[dict(CLEAN), dirty, dict(CLEAN)]):
+            summary, _ = self.run_manifest(manifest_case(), name="changed")
+        self.assertEqual(summary["cases"][0]["status"], "ERROR")
+        self.assertIn("checkout changed during the case", summary["cases"][0]["error"])
+
+    def test_failed_gate_short_run_and_missing_value_fail(self):
+        for result, failed in (
+            ((4, {"hard_failures": 0, "penetration_m": 0.003}, {}), ["penetration_m"]),
+            ((3, {"hard_failures": 1, "penetration_m": 0.001}, {}), ["complete", "hard_failures"]),
+            ((4, {"hard_failures": 0, "penetration_m": np.nan}, {}), ["penetration_m"]),
+            ((4, {"hard_failures": 0}, {}), ["penetration_m"]),
+            ((4, {"hard_failures": False, "penetration_m": 0.001}, {}), ["hard_failures"]),
+        ):
+            with self.subTest(failed=failed, values=result[1]):
+                self.result = result
+                summary, _ = self.run_manifest(manifest_case(), name=f"fail-{len(self.calls)}")
+                self.assertEqual(summary["status"], "FAIL")
+                gates = self.receipt(summary)["gates"]
+                self.assertEqual(sorted(n for n, g in gates.items() if not g["passed"]), failed)
+
+    def test_errors_are_recorded_and_never_skipped(self):
+        self.result = RuntimeError("solver exploded")
+        summary, _ = self.run_manifest(manifest_case(), manifest_case(id="second"), name="error")
+        self.assertEqual([c["status"] for c in summary["cases"]], ["ERROR", "ERROR"])  # one error stops nothing
+        self.assertEqual(summary["status"], "FAIL")
+        self.assertIn("RuntimeError: solver exploded", self.receipt(summary)["error"])
+        self.calls.clear()
+        self.result = (4, {"hard_failures": 0, "penetration_m": 0.001}, {})
+        stale = manifest_case(inputs={RECIPE: "0" * 64})
+        summary, _ = self.run_manifest(stale, name="stale")
+        self.assertEqual(summary["cases"][0]["status"], "ERROR")
+        self.assertIn("inputs differ", summary["cases"][0]["error"])
+        self.assertEqual(self.calls, [])  # nothing ran on a changed input
+
+    def test_negative_controls_name_failed_gates_for_the_judge(self):
+        self.result = (4, {"hard_failures": 0, "penetration_m": 0.02}, {})
+        # The stub family never touches the device; the receipt names the pr-e2e part's device and graph.
+        summary, path = self.run_manifest(manifest_case(), feature_off=True, name="off", device="cuda:0")
+        self.assertEqual(summary["status"], "PASS")
+        self.assertEqual(self.calls, [{"contact": "off"}])
+        controls = json.loads((Path(self.tmp.name) / "off/negative-controls.json").read_text())["cases"]
+        control = controls["stub-case/fp32"]
+        self.assertEqual(control["failed_gates"], ["penetration_m"])
+        self.assertEqual(control["commit"], CLEAN["source_head"])
+        expected = tt_acceptance.pr_e2e_expectations(json.loads(path.read_text()))["stub-case/fp32"]
+        problems = tt_acceptance.control_problems(
+            control,
+            "stub-case",
+            "fp32",
+            expected,
+            lambda p: Path(p).read_bytes(),
+            lambda commit: True,
+            run_pr_e2e.sha256(path),
+        )
+        self.assertEqual(problems, [])
+        self.assertTrue(self.receipt(summary)["feature_off"])
+
+    def test_a_control_must_complete_and_fail_a_gate(self):
+        for name, result in (
+            ("passes", (4, {"hard_failures": 0, "penetration_m": 0.001}, {})),
+            ("short", (2, {"hard_failures": 0, "penetration_m": 0.02}, {})),
+            ("unmeasured", (4, {"hard_failures": 0}, {})),  # a missing value is no evidence of the missing feature
+            ("struggled", (4, {"hard_failures": 1, "penetration_m": 0.001}, {})),  # nor is a hard failure alone
+        ):
+            with self.subTest(name):
+                self.result = result
+                summary, _ = self.run_manifest(manifest_case(), feature_off=True, name=f"control-{name}")
+                self.assertEqual(summary["cases"][0]["status"], "FAIL")
+        summary, _ = self.run_manifest(manifest_case(feature_off={}), feature_off=True, name="no-switch")
+        self.assertEqual(summary["cases"][0]["status"], "ERROR")
+        self.assertIn("no feature_off switch", summary["cases"][0]["error"])
+
+
+class TestAdapterValues(unittest.TestCase):
+    """The gate values the family adapters compute from their runs' records."""
+
+    def test_floating_values_map_the_criteria(self):
+        counts = {"CONVERGED": 9, "STOPPED_ACCEPTED": 1, "HARD_FAILURE": 0}
+        criteria = {
+            "penetration_m": {"hand_object": {"max": 1e-3, "p99": 5e-4}, "self": "NOT_APPLICABLE"},
+            "root_tracking": {"position_max_m": 2e-3, "angle_max_rad": 0.01},
+            "grasp": {
+                "window_complete": True,
+                "max_ground_force_N": 0.1,
+                "weight_N": 2.0,
+                "lift_ratio_min": 0.9,
+                "min_com_rise_m": 0.02,
+                "object_min_edge_m": 0.04,
+                "table_pairs": 1,
+            },
+            "root_rows_contact_force": {"max_abs": 0.0, "all_zero": True},
+        }
+        values = run_pr_e2e.floating_values(counts, criteria)
+        self.assertEqual(
+            values,
+            {
+                "hard_failures": 0,
+                "stopped_steps": 1,
+                "penetration_hand_object_m": 1e-3,
+                "root_position_m": 2e-3,
+                "root_angle_rad": 0.01,
+                "grasp_ground_force_fraction": 0.05,
+                "lift_ratio": 0.9,
+                "com_rise_edge_fraction": 0.5,
+                "grasp_table_pairs": 1,
+                "root_rows_contact_force_max_n": 0.0,
+            },
+        )  # a category the criteria could not measure gives no value, so its gate fails
+        criteria["grasp"]["window_complete"] = False
+        self.assertNotIn("lift_ratio", run_pr_e2e.floating_values(counts, criteria))
+
+    def test_sampled_frames_keep_every_stride_and_the_last(self):
+        frames = {"step": np.arange(12), "x": np.arange(12) * 10}
+        keep, sampled = run_pr_e2e.sampled_frames(frames, 5)
+        self.assertEqual(keep, [0, 5, 10, 11])
+        np.testing.assert_array_equal(sampled["x"], [0, 50, 100, 110])
+        self.assertEqual(run_pr_e2e.sampled_frames({"step": np.arange(11)}, 5)[0], [0, 5, 10])
+
+    def test_solver_det_f_must_cover_every_published_step(self):
+        rows = [{"min_det_f": 0.9}, {"min_det_f": 0.7}, {"min_det_f": None}]
+        self.assertIsNone(run_pr_e2e.solver_min_det_f(rows, 3))
+        self.assertEqual(run_pr_e2e.solver_min_det_f(rows[:2], 2), 0.7)
+
+    def test_window_max_takes_the_last_steps_of_a_complete_run(self):
+        loads = [1.0, 0.5, 0.04, 0.02, 0.03]
+        self.assertEqual(run_pr_e2e.window_max(loads, 5, 5, 3), 0.04)  # the large errors before the window drop out
+        self.assertIsNone(run_pr_e2e.window_max(loads, 4, 5, 3))  # a run that stopped early has no value
+        self.assertEqual(run_pr_e2e.window_max([0.0, 0.02, float("nan"), 0.03], 4, 4, 3), math.inf)
+
+    def test_stack_measure_keeps_a_nan_load(self):
+        from scripts.monolithic_reference import run_rigid_stack  # noqa: PLC0415
+
+        self.assertTrue(math.isnan(run_rigid_stack._max_or_nan([0.02, float("nan"), 0.03])))
+        self.assertEqual(run_rigid_stack._max_or_nan([0.02, 0.03]), 0.03)
+
+    def test_admittance_errors_are_classified(self):
+        """The gripper's own refusal is a hard failure of a short run; any other exception is an ERROR."""
+        from scripts.monolithic_reference import run_admittance_gripper as gripper  # noqa: PLC0415
+
+        def fake(error):
+            class Gripper:
+                def __init__(self, **kwargs):
+                    self.steps = 0
+
+                def step(self):
+                    self.steps += 1
+                    if self.steps == 3:
+                        raise error
+                    return {
+                        "step": self.steps,
+                        "publication": "CONVERGED",
+                        "target_force_N": 0.1,
+                        "force_N": [0.1, 0.1],
+                        "joint_velocity_m_s": [0.0, 0.0],
+                        "gap_m": [0.001, 0.001],
+                    }
+
+            return Gripper
+
+        case = {"steps": 5, "precision": "fp32"}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(gripper, "AdmittanceGripper", fake(RuntimeError("rollback"))),
+        ):
+            published, values, details = run_pr_e2e._admittance_gripper(case, Path(tmp) / "run", "cpu", {})
+        self.assertEqual((published, values["hard_failures"]), (2, 1))
+        self.assertIn("rollback", details["error"])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(gripper, "AdmittanceGripper", fake(KeyError("bug"))),
+            self.assertRaises(KeyError),
+        ):
+            run_pr_e2e._admittance_gripper(case, Path(tmp) / "run", "cpu", {})
+
+    def test_layer_separation_of_stacked_and_crossed_layers(self):
+        z = np.r_[np.full(4, 0.20), np.full(4, 0.208)]
+        self.assertAlmostEqual(run_pr_e2e.layer_separation(z, 4), 0.008)
+        self.assertLess(run_pr_e2e.layer_separation(z[::-1], 4), 0.0)  # the upper layer fell through
+
+    def test_rigid_recipe_must_match_the_scene_constants(self):
+        from scripts.monolithic_reference import run_rigid_stack  # noqa: PLC0415
+
+        recipe = json.loads((run_pr_e2e.FIXTURES / "rigid_stack_large_v1.json").read_text())
+        run_rigid_stack.check_recipe(recipe)
+        with self.assertRaisesRegex(ValueError, "differs from supported"):
+            run_rigid_stack.check_recipe({**recipe, "dt": 0.002})
+
+
+class TestFeatureSwitches(unittest.TestCase):
+    """The negative-control switches the pr-e2e cases add to their family scenes."""
+
+    def test_stack_without_box_pairs_keeps_only_ground_pairs(self):
+        from scripts.monolithic_reference.rigid_stack_scene import stack_scene  # noqa: PLC0415
+
+        for box_pairs in (True, False):
+            model = stack_scene("cpu", columns=((0.0, 0.0),), layers=3, box_pairs=box_pairs)
+            plane = model.shape_count - 1
+            pairs = {tuple(sorted(p)) for p in model.shape_contact_pairs.numpy().tolist()}
+            box_box = {p for p in pairs if plane not in p}
+            self.assertEqual(bool(box_box), box_pairs)
+            self.assertEqual({p for p in pairs if plane in p}, {(b, plane) for b in range(3)})
+
+    def test_stack_measure_counts_a_missing_pair_reaction_as_no_load(self):
+        """With the box pairs filtered the solver reports no box-box reaction; the layer load error is then 1
+        (no load), not a KeyError that stopped the negative control."""
+        from scripts.monolithic_reference.rigid_stack_scene import DT, stack_scene, stack_solver  # noqa: PLC0415
+        from scripts.monolithic_reference.run_rigid_stack import expected_loads, measure  # noqa: PLC0415
+
+        model = stack_scene("cpu", columns=((0.0, 0.0),), layers=2, box_pairs=False)
+        run = stack_solver(model, spatial=True, query_capacity=256)
+        state = run.create_state(dt=DT)
+        run.step(state, state, model.control(), dt=DT)
+        row, _, loads = measure(run, state, expected_loads(1, 2), 2)
+        self.assertNotIn((0, 1), loads)
+        self.assertEqual(row["layer_load_error_relative"], 1.0)
+
+    def test_admittance_off_never_moves_the_fingers(self):
+        from scripts.monolithic_reference.run_admittance_gripper import AdmittanceGripper  # noqa: PLC0415
+
+        with self.assertRaisesRegex(ValueError, "control must be"):
+            AdmittanceGripper(device="cpu", control="none")
+        moved = {}
+        for control in ("admittance", "off"):
+            gripper = AdmittanceGripper(device="cpu", precision="fp64", control=control)
+            rows = [gripper.step() for _ in range(3)]
+            moved[control] = max(abs(p) for p in rows[-1]["target_position_m"])
+        self.assertGreater(moved["admittance"], 0.0)
+        self.assertEqual(moved["off"], 0.0)
+
+    def test_hand_root_drive_and_object_collision_switches(self):
+        from newton import ShapeFlags  # noqa: PLC0415
+        from scripts.monolithic_reference import floating_hand_scenes as fhs  # noqa: PLC0415
+
+        if not fhs.ALLEGRO.is_dir():
+            self.skipTest("Allegro asset not present")
+        fixtures = run_pr_e2e.FIXTURES
+        recipe = fhs.load_recipe(fixtures / "floating_hand_e1a_capsule_v1.json")
+        scene = fhs.FloatingHandScene(
+            recipe, device="cpu", precision="fp64", self_collision="off", root_drive="off", object_collision="off"
+        )
+        first = scene.layout["first_dof"]
+        np.testing.assert_array_equal(scene.model.joint_target_ke.numpy()[first : first + 6], 0.0)
+        np.testing.assert_array_equal(scene.model.joint_target_kd.numpy()[first : first + 6], 0.0)
+        shapes = np.flatnonzero(scene.model.shape_body.numpy() == scene.object_body)
+        self.assertTrue(len(shapes))
+        # The object's pairs are filtered while its shape stays a collision shape the criteria can measure.
+        self.assertTrue(np.all(scene.model.shape_flags.numpy()[shapes] & int(ShapeFlags.COLLIDE_SHAPES)))
+        pairs = scene.model.shape_contact_pairs.numpy()
+        self.assertFalse(np.isin(pairs, shapes).any())
+        with self.assertRaisesRegex(ValueError, "needs the floating mount"):
+            fhs.FloatingHandScene(recipe, device="cpu", mount="wrist", root_drive="off")
+        fist = fhs.load_recipe(fixtures / "floating_hand_e3_fist_v1.json")
+        with self.assertRaisesRegex(ValueError, "needs an object"):
+            fhs.FloatingHandScene(fist, device="cpu", object_collision="off")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

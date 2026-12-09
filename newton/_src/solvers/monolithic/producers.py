@@ -22,6 +22,8 @@ from .solver_types import _StepFailure
 from .state_checks import scalar_view
 from .tet_assembly import TetScatterBuffers, assemble_tet_residual_tangent
 
+wp.set_module_options({"enable_backward": False})
+
 
 class Producer(Protocol):
     """One physical term set owning a disjoint set of scalar rows.
@@ -663,10 +665,11 @@ class TetProducer(_Producer):
         message = "Invalid tet candidate"
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
 
-            def message(flags):
+            def message(solver, flags):
                 # Several tets: on TET_INVERSION (flag 1) only, name each tet below the guard with its min det F
                 # (one read, failure path only). Nonfinite inputs (2) and moved fixed nodes (3) take precedence in
-                # the flag and get no det F attribution.
+                # the flag and get no det F attribution. The solver is an argument: a closure over it would hold
+                # the solver in a reference cycle through its problem's check bindings.
                 code = flags.numpy().tolist()
                 if code != [1]:
                     return f"Invalid tet candidate: {code}"
@@ -1497,3 +1500,35 @@ def build_producers(solver):
         producers.append(_AngularFrictionProducer(solver))
     validate_row_partition([p for p in producers if len(p.rows)], layout.scalar_dof_count)
     return producers
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        material = _reaction_type(dtype)
+        wp.overload(_scatter_values, {"values": scalars, "output": scalars})
+        wp.overload(_scatter_rows, {"values": scalars, "output": scalars})
+        wp.overload(_add_values, {"source": scalars, "target": scalars})
+        wp.overload(_add_offset, {"values": scalars, "output": scalars})
+        wp.overload(_add_absolute, {"values": scalars, "output": scalars})
+        wp.overload(_add_rows, {"values": scalars, "output": scalars})
+        wp.overload(_write_absolute, {"values": scalars, "output": scalars})
+        wp.overload(_joint_difference, {"a": scalars, "b": scalars, "out": scalars})
+        wp.overload(_particle_difference, {"a": vectors, "b": vectors, "out": scalars})
+        wp.overload(
+            _material_difference, {"a": vectors, "b": vectors, "theta_a": scalars, "theta_b": scalars, "out": scalars}
+        )
+        wp.overload(
+            _articulation_domain, {"q": scalars, "qn": scalars, "rotations": matrices, "rn": matrices, "half_pi": dtype}
+        )
+        wp.overload(_rotation_domain, {"rotations": matrices, "original": matrices})
+        wp.overload(_contact_reaction, {"materials": wp.array[material], "residual": scalars, "forces": scalars})
+        wp.overload(_particle_coordinates, {"x": vectors, "output": scalars})
+        wp.overload(_material_coordinates, {"x": vectors, "theta": scalars, "output": scalars})
+        wp.overload(_raise_coordinates, {"rounding": scalars, "output": scalars})
+
+
+_declare_overloads()

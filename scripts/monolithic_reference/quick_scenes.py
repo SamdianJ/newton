@@ -20,6 +20,9 @@ from scripts.monolithic_reference.state_snapshots import check_snapshot_scene, i
 
 
 class _Window:
+    # A window's control program must not close over the window: the window would then hold itself, and its solver,
+    # in a reference cycle until the next cyclic collection (a trace that builds windows in turn ran out of GPU memory).
+
     def start(self, values, model_values, step):
         """Check the scene, import the saved state and resume the control program after ``step``."""
         self.scene_checks = check_snapshot_scene(self.solver, model_values)
@@ -66,13 +69,14 @@ class SharpaWindow(_Window):
         self.solver, self.state, self.control = scene.solver, scene.state, scene.control
         self.dt = scene.trajectory.dt
         self.weight, _ = object_weight_and_edge(scene.model, scene.model.particle_q.numpy())
+        control, dt = self.control, self.dt
 
-        def control(step):
-            q, v, _, _ = targets(scene.trajectory, scene.curve, scene.mapping, step * self.dt)
-            self.control.joint_target_q.assign(q)
-            self.control.joint_target_qd.assign(v)
+        def program(step):
+            q, v, _, _ = targets(scene.trajectory, scene.curve, scene.mapping, step * dt)
+            control.joint_target_q.assign(q)
+            control.joint_target_qd.assign(v)
 
-        self._control = control
+        self._control = program
 
 
 class FrankaWindow(_Window):
@@ -91,13 +95,14 @@ class FrankaWindow(_Window):
         )
         self.solver, self.state, self.control, self.dt = case.solver, case.state, case.control, DT
         self.weight, _ = object_weight_and_edge(case.model, case.model.particle_q.numpy())
+        control = self.control
 
-        def control(step):
+        def program(step):
             q, v, _ = targets(case.high, case.low, step * DT)
-            self.control.joint_target_q.assign(np.asarray(q, dtype=np.float32))
-            self.control.joint_target_qd.assign(np.asarray(v, dtype=np.float32))
+            control.joint_target_q.assign(np.asarray(q, dtype=np.float32))
+            control.joint_target_qd.assign(np.asarray(v, dtype=np.float32))
 
-        self._control = control
+        self._control = program
 
 
 WINDOWS = {"sharpa": SharpaWindow, "franka": FrankaWindow}

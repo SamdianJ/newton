@@ -25,6 +25,8 @@ from .linear_types import MonolithicLinearLayout
 from .numeric_parameters import sample_value, scalar_value
 from .smooth_sdf import _sdf_type
 
+wp.set_module_options({"enable_backward": False})
+
 
 class ContactStatus(enum.IntEnum):
     SUCCESS = 0
@@ -812,3 +814,46 @@ class ContactObjective:
     def quaternion_norm_tolerance(self):
         """Unit-quaternion guard selected by native arithmetic precision."""
         return 1e-6 if self.dtype == wp.float32 else 1e-10
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        geometry = _geometry_type(dtype)
+        response = _response_type(dtype)
+        wp.overload(_freeze_orientation, {"geometry": geometry, "width": dtype, "eps": dtype})
+        wp.overload(_validate_start, {"geometry": geometry, "margins": scalars, "radius": dtype, "smoothing": dtype})
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for falloff in (dtype, scalars):
+            wp.overload(
+                _law,
+                {
+                    "current": geometry,
+                    "start": geometry,
+                    "margins": scalars,
+                    "area": scalars,
+                    "radius": dtype,
+                    "stiffness": dtype,
+                    "smoothing": dtype,
+                    "mu_arg": scalars,  # per-sample friction coefficients (P9f)
+                    "falloff_arg": falloff,
+                    "energy": scalars2d,
+                    "terms": scalars,
+                    "normal": vectors,
+                    "tangent": vectors,
+                    "weights": scalars2d,
+                    "local_r": vectors,
+                    "omitted": scalars2d,
+                    "gap_offsets": scalars,
+                    "jacobians": vectors,
+                    "response": response,
+                    "energy_magnitude": scalars2d,
+                    "eps": dtype,
+                },
+            )
+
+
+_declare_overloads()

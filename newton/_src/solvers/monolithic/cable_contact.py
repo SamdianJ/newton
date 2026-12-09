@@ -20,7 +20,6 @@ sample-segment pair, at least zero. A failed evaluation leaves the summary at ze
 """
 
 import json
-from functools import cache
 from typing import Any
 
 import numpy as np
@@ -30,6 +29,7 @@ from .cable_contact_geometry import (
     GAUSS_RULES,
     MAX_EDGE_OVER_RADIUS,
     RULES,
+    _table_type,
     build_tables,
     cable_segment_response,
     cable_vertex_response,
@@ -37,8 +37,10 @@ from .cable_contact_geometry import (
 from .cable_friction import add_friction, freeze_patches
 from .cloth_contact_point_cloud import _bucket, _cell, _finish_query
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool, _ContactRows
+from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .segment_graph import _SegmentGraphCache
+
+wp.set_module_options({"enable_backward": False})
 
 #: Longest current segment over its rest length that the candidate grid covers; a longer one fails the refresh.
 MAX_STRETCH = 1.5
@@ -62,30 +64,6 @@ _ALLOWED = {
 # the target). The problem's checks report any of them as invalid cable contact geometry.
 _FLAG_COORDINATE = 3
 _FLAG_STRETCH = 4
-
-
-@cache
-def _table_type(dtype):
-    @wp.struct
-    class Tables:
-        # Segment j joins particles seg_a[j] -> seg_b[j]; prev/next are the neighbours in its cable or -1.
-        seg_a: wp.array[int]
-        seg_b: wp.array[int]
-        seg_cable: wp.array[int]
-        seg_prev: wp.array[int]
-        seg_next: wp.array[int]
-        seg_radius: wp.array[dtype]
-        seg_limit: wp.array[dtype]
-        # A sample lies on segment sample_edge at parameter sample_xi; in its own cable it may only
-        # target segment indices >= sample_min_self (precomputed in FP64; equal to the segment count
-        # when nothing is allowed).
-        sample_edge: wp.array[int]
-        sample_cable: wp.array[int]
-        sample_min_self: wp.array[int]
-        sample_xi: wp.array[dtype]
-        sample_weight: wp.array[dtype]
-
-    return Tables
 
 
 @wp.func
@@ -833,3 +811,32 @@ class _CableContact:
             )
         self.assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        candidates = _pool_types(dtype)[0]
+        tables = _table_type(dtype)
+        wp.overload(_check_segments, {"tables": tables, "x": vectors, "width": dtype})
+        wp.overload(_build_segment_grid, {"tables": tables, "x": vectors, "width": dtype})
+        wp.overload(_query_samples, {"tables": tables, "x": vectors, "start": vectors, "width": dtype, "margin": dtype})
+        wp.overload(
+            _respond,
+            {
+                "tables": tables,
+                "start": vectors,
+                "steps": vectors,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "candidates": candidates,
+                "overlaps": scalars,
+                "loads": scalars,
+            },
+        )
+        wp.overload(_finish_summary, {"loads": scalars, "overlaps": scalars, "summary": scalars})
+
+
+_declare_overloads()

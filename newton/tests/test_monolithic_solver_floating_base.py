@@ -217,6 +217,69 @@ def _cloth_triangle(builder, center, z):
 
 
 def test_particle_contact_with_floating_trees(test, device):
+    """Short form of ``test_particle_contact_with_floating_trees_long``: the same two scenes, 30 steps each (the
+    cloth reaches the surface within the first ten).
+
+    Kept: every step converges, the cloth stops within the same bounds of the surface, and its contact force
+    reaches the floating root rows. Only the long test covers the later rebound (120 steps).
+    """
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+    from newton.tests.test_monolithic_contact_self_collision import two_branch_builder  # noqa: PLC0415
+
+    def floating_box():
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        pose = wp.transform((0.0, 0.0, 0.3), wp.quat_identity())
+        root = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(1e-3)), xform=pose, label="root")
+        builder.add_shape_box(root, hx=0.05, hy=0.05, hz=0.01, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+        child = builder.add_link(mass=0.2, inertia=wp.diag(wp.vec3(1e-4)), label="child")
+        joints = [builder.add_joint_free(root, parent_xform=pose, label="free")]
+        joints.append(
+            builder.add_joint_revolute(
+                root,
+                child,
+                parent_xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()),
+                axis=(0, 0, 1),
+                limit_ke=0.0,
+                limit_kd=0.0,
+            )
+        )
+        builder.add_articulation(joints)
+        return builder, _cloth_triangle(builder, (0.0, 0.0), 0.314), 0.31, None
+
+    def floating_self_tree():
+        builder, _ = two_branch_builder(root="free", tip="box", gap=2e-3)
+        for shape in range(builder.shape_count):
+            builder.shape_flags[shape] |= int(newton.ShapeFlags.COLLIDE_PARTICLES)
+        return builder, _cloth_triangle(builder, (0.1, 0.021), 0.016), 0.012, {}
+
+    for name, build in (("floating box", floating_box), ("floating self-collision tree", floating_self_tree)):
+        with test.subTest(scene=name):
+            builder, face, top, self_collision = build()
+            run = SolverMonolithic(
+                builder.finalize(device=device),
+                cloth_inputs=[
+                    SolverMonolithic.ClothInput(
+                        triangle_ids=(face,), bending=(0.01, 0.01), thickness=0.001, surface_density=1
+                    )
+                ],
+                friction_velocity_scale=0.01,
+                mass_mode="lumped",
+                contact_stiffness=1e5,
+                self_collision=self_collision,
+            )
+            state, control = run.create_state(dt=H), run.create_control()
+            lowest, root_force = np.inf, 0.0
+            for _ in range(30):
+                run.step(state, state, control, dt=H)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                lowest = min(lowest, float(state.particle_q.numpy()[:, 2].min()))
+                root_force = max(root_force, float(np.abs(run.get_contact_forces(state).joint_force[:6]).max()))
+            test.assertGreater(lowest, top - 2e-3)
+            test.assertLess(lowest, top + 1e-3, "the cloth never reached the surface")
+            test.assertGreater(root_force, 0.0)
+
+
+def test_particle_contact_with_floating_trees_long(test, device):
     """Cloth particles land on a floating root's box, and on a tip of a floating self-collision tree: every
     step converges, the cloth stops at the surface and its contact force reaches the root rows (only
     self-contact leaves them at zero)."""
@@ -368,6 +431,29 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
 
 
 def test_zero_gravity_conserves_linear_momentum(test, device):
+    """Short form of ``test_zero_gravity_conserves_linear_momentum_long``: 20 steps per precision.
+
+    Kept: every step converges and the relative drift of the discrete linear momentum stays within the same
+    bounds (1e-9 FP64, 2e-5 FP32). Only the long test (100 steps) accumulates enough steps to expose a small
+    loosening of the root rows' residual tolerance.
+    """
+    for precision, bound in (("fp64", 1e-9), ("fp32", 2e-5)):
+        with test.subTest(precision=precision):
+            model = floating_chain(device, gravity=(0.0, 0.0, 0.0))
+            run = make_solver(model, precision)
+            state, control = run.create_state(dt=H), run.create_control()
+            mass = model.body_mass.numpy().astype(np.float64)
+
+            initial = mass @ state._monolithic_coupled.link_v_com.numpy().astype(np.float64)
+            for _ in range(20):
+                run.step(state, state, control, dt=H)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            final = mass @ state._monolithic_coupled.link_v_com.numpy().astype(np.float64)
+            drift = np.abs(final - initial).max() / np.abs(initial).max()
+            test.assertLessEqual(drift, bound, f"relative linear momentum drift {drift:.3e}")
+
+
+def test_zero_gravity_conserves_linear_momentum_long(test, device):
     """Without external forces the discrete linear momentum of an articulated floating tree is constant.
 
     The root translation rows are the total momentum balance (their Jacobian columns are e_k for every
@@ -390,6 +476,69 @@ def test_zero_gravity_conserves_linear_momentum(test, device):
 
 
 def test_floating_chain_contact(test, device):
+    """Short form of ``test_floating_chain_contact_long``, FP64 only: the chain starts 3.7 mm lower with its
+    root moving down at 0.35 m/s, so a box corner reaches the ground at step 10 (step 40 from rest) and the
+    sampled contact holds the chain from about step 18; 30 steps in each mode.
+
+    Kept: every step converges, candidates follow the moving root (refreshes, nonzero sweep of every link),
+    an update without the current root poses is rejected, the corner penetration stays within the same 5 mm
+    bound (measured 4.0 mm, CPU FP64, as from rest), and the eager diagnostic path matches the production
+    path (CUDA graphs on CUDA). Only the long test covers FP32 and the drop from rest (60 steps).
+    """
+    from scripts.monolithic_reference import floating_base_integration as scene  # noqa: PLC0415
+    from scripts.monolithic_reference import floating_hand_criteria as fc  # noqa: PLC0415
+
+    frames = []
+    for mode, graph in (("diagnostic", False), ("production", device.is_cuda)):
+        with test.subTest(mode=mode):
+            model = scene.chain(GRAVITY, ground=True).finalize(device=device)
+            # Root coordinates and rates are in the root joint's parent frame.
+            parent = rotation_matrix(model.joint_X_p.numpy()[0, 3:].astype(np.float64))
+            coordinates, rates = model.joint_q.numpy(), model.joint_qd.numpy()
+            coordinates[:3] += parent.T @ np.array([0.0, 0.0, -3.7e-3])
+            rates[:3] += parent.T @ np.array([0.0, 0.0, -0.35])
+            model.joint_q.assign(coordinates)
+            model.joint_qd.assign(rates)
+            run = make_solver(
+                model,
+                "fp64",
+                contact_stiffness=1e9,
+                publish_policy="current_iterate",
+                pcg_mode=mode,
+                use_cuda_graph=graph,
+            )
+            state, control = run.create_state(dt=H), run.create_control()
+            cores = {s: fc.model_core(model, s) for s in range(model.shape_count) if model.shape_body.numpy()[s] >= 0}
+            worst, refreshes = 0.0, 0
+            for _ in range(30):
+                run.step(state, state, control, dt=H)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                refreshes += run.last_stats.variational["contact_spatial"]["refreshes"]
+                spatial = run._contact._spatial
+                sweep = spatial.sweep.displacement.numpy()
+                travel = np.linalg.norm(
+                    state._monolithic_coupled.floating_com.numpy()[0].astype(np.float64)
+                    - spatial.root_com0.numpy()[0].astype(np.float64)
+                )
+                test.assertTrue(np.all(sweep >= 0.5 * travel), (sweep, travel))
+                q = state.body_q.numpy().astype(np.float64)
+                for shape, core in cores.items():
+                    body = int(model.shape_body.numpy()[shape])
+                    worst = max(worst, -fc.plane_signed_distance(fc.world_core(core, q[body])))
+            test.assertGreater(refreshes, 0)
+            with test.assertRaisesRegex(ValueError, "current native floating-root poses"):
+                run._contact._spatial.update(
+                    run._kinematics.gather_q(state),
+                    state.particle_q,
+                    rigid_com=state._monolithic_coupled.rigid_com,
+                )
+            test.assertLessEqual(worst, 5e-3, f"corner penetration {worst:.3e} m")
+            test.assertGreater(worst, 0.0)
+            frames.append(np.concatenate([state.body_q.numpy().ravel(), state.body_qd.numpy().ravel()]))
+    np.testing.assert_allclose(frames[1], frames[0], rtol=1e-8, atol=1e-9)
+
+
+def test_floating_chain_contact_long(test, device):
     """A floating box chain dropped on the ground: every step converges, candidates follow the moving
     root (refreshes, nonzero sweep of every link), penetration stays at the box-sampling level, and the
     eager diagnostic path matches the production path (CUDA graphs on CUDA)."""
@@ -461,9 +610,12 @@ for _test in (
     test_schema_versions,
     test_coexists_with_fixed_trees_and_rigid_bodies,
     test_particle_contact_with_floating_trees,
+    test_particle_contact_with_floating_trees_long,
     test_predicted_point_outside_domain_restarts_from_step_start,
     test_zero_gravity_conserves_linear_momentum,
+    test_zero_gravity_conserves_linear_momentum_long,
     test_floating_chain_contact,
+    test_floating_chain_contact_long,
 ):
     add_function_test(TestSolverFloatingBase, _test.__name__, _test, devices=get_test_devices())
 

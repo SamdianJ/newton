@@ -10,7 +10,7 @@ import warp as wp
 
 from .reductions import SegmentedReduction
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.kernel
@@ -249,3 +249,35 @@ def representable(solver, effective, eps):
         device=self.model.device,
     )
     return not bool(self._unrepresentable.numpy()[0])
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(
+            assessment_rows,
+            {"r": scalars, "reference": scalars, "tau": scalars, "scale": scalars, "terms": scalars2d, "rhs": scalars},
+        )
+        wp.overload(_pack_assessment, {"sums": scalars2d, "worst": scalars, "square_sum": scalars})
+        wp.overload(unrepresentable_rows, {"effective": scalars, "coordinates": scalars, "eps": dtype})
+        wp.overload(
+            _posterior_chunks,
+            {
+                "error": scalars,
+                "rhs": scalars,
+                "magnitude": scalars,
+                "original": scalars,
+                "regularization": scalars,
+                "coefficient": scalars,
+                "partials": scalars2d,
+            },
+        )
+        wp.overload(_posterior_groups, {"partials": scalars2d, "internal": scalars, "packet": scalars2d})
+        wp.overload(
+            trial_rows, {"r": scalars, "scale": scalars, "direction": scalars, "effective": scalars, "terms": scalars2d}
+        )
+
+
+_declare_overloads()

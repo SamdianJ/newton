@@ -23,10 +23,14 @@ from scripts.monolithic_reference.workload_objective import arrays_for, replay_o
 from scripts.monolithic_reference.workload_pcg import replay_pcg
 
 
-def test_actor_snapshots(test, device):
-    """Recompute all mixed boundaries and reject missing native or mapping inputs."""
-    for scene in ("actor-coupling", "actor-coupling-before", "actor-coupling-permuted"):
-        for graph in (False, True) if device.is_cuda else (False,):
+def actor_snapshots(test, device, scenes, graphs, *, damaged_objectives=None):
+    """Recompute all mixed boundaries and reject missing native or mapping inputs.
+
+    Every PCG snapshot gets the damaged-input replays; so do the objective and assembly snapshots, or only the
+    first ``damaged_objectives`` objective snapshots when that is set. The structural checks cover every snapshot.
+    """
+    for scene in scenes:
+        for graph in graphs:
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / "bundle"
                 manifest = record(
@@ -39,7 +43,7 @@ def test_actor_snapshots(test, device):
                     boundaries=("objective", "assembly", "pcg"),
                     call_ordinals={"objective": [0, 1, 2, 3], "assembly": [0], "pcg": [0]},
                 )
-                boundaries = set()
+                boundaries, damaged_count = set(), 0
                 for name in manifest["snapshots"]:
                     path = root / name
                     metadata = json.loads((path / "call.json").read_text())
@@ -65,6 +69,10 @@ def test_actor_snapshots(test, device):
                     test.assertIn("contact.batch.start.y", arrays)
                     test.assertEqual(arrays["_original.history.rigid_com"].dtype, np.float64)
                     test.assertEqual(arrays["_accepted.history.rigid_rotation"].shape, (2, 4))
+                    if damaged_objectives is not None:
+                        if metadata["boundary"] != "objective" or damaged_count >= damaged_objectives:
+                            continue
+                        damaged_count += 1
                     for key in ("_rigid.tn", "contact.batch.start.y", "_accepted.history.rigid_rotation"):
                         damaged = {k: v.copy() for k, v in arrays.items() if k != key}
                         with test.assertRaises(ValueError):
@@ -86,6 +94,7 @@ def test_actor_snapshots(test, device):
                     with test.assertRaises(ValueError):
                         replay_objective(damaged, metadata, expected, scene=scene, device=device, graph=graph, repeat=1)
                 test.assertEqual(boundaries, {"objective", "assembly", "production_pcg_core"})
+                test.assertEqual(damaged_count, damaged_objectives or 0)
                 for mode in ("window", "hotspot"):
                     result = subprocess.run(
                         [
@@ -117,6 +126,28 @@ def test_actor_snapshots(test, device):
                     replay(root, device=device)
 
 
+def test_actor_snapshots_long(test, device):
+    """Recompute all mixed boundaries and reject missing native or mapping inputs.
+
+    Three actor-coupling scenes (reference, creation order before, permuted layout), eager and on CUDA also graph;
+    damaged-input replays on every recorded objective, assembly and PCG snapshot.
+    """
+    graphs = (False, True) if device.is_cuda else (False,)
+    actor_snapshots(test, device, ("actor-coupling", "actor-coupling-before", "actor-coupling-permuted"), graphs)
+
+
+def test_actor_snapshots(test, device):
+    """Shortened ``test_actor_snapshots_long``: the permuted actor-coupling scene only, eager on CPU and graph on CUDA.
+
+    Keeps the recording of the same objective, assembly and PCG snapshots with their structural checks, the
+    damaged-input rejections on the first objective snapshot and the PCG snapshot, both fresh-process replays
+    (window and hotspot) and the rejection of a foreign source identity. Only the long version covers the reference
+    and creation-order scenes, the eager route on CUDA and damaged inputs on the other objective and assembly
+    snapshots.
+    """
+    actor_snapshots(test, device, ("actor-coupling-permuted",), (device.is_cuda,), damaged_objectives=1)
+
+
 class TestActorWorkload(unittest.TestCase):
     def test_native_owners(self):
         """Include rigid predictors and both contact frames without serializing handles."""
@@ -133,6 +164,7 @@ class TestActorWorkload(unittest.TestCase):
 
 
 add_function_test(TestActorWorkload, "test_actor_snapshots", test_actor_snapshots, devices=get_test_devices())
+add_function_test(TestActorWorkload, "test_actor_snapshots_long", test_actor_snapshots_long, devices=get_test_devices())
 
 
 if __name__ == "__main__":

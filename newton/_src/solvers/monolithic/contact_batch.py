@@ -4,6 +4,7 @@
 """Bounded native contact generation; solver publication stays with its owner."""
 
 import math
+import weakref
 from functools import cache, partial
 from typing import Any
 
@@ -11,12 +12,22 @@ import numpy as np
 import warp as wp
 
 from .actors import articulation_support
-from .contact import _freeze_orientation, _geometry_type, _law, _reset_flags, _response, _validate_start
+from .contact import (
+    _freeze_orientation,
+    _geometry_type,
+    _law,
+    _reset_flags,
+    _response,
+    _response_type,
+    _validate_start,
+)
 from .contact_actor import _absolute_matrix, _actor_geometry, _center, _point_column, _point_column_magnitude
-from .contact_pool import _ContactPool, _ContactRows
+from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .contact_roundoff import _abs_vector
 from .contact_sampling import _shared_prefix
 from .segment_graph import _SegmentGraphCache
+
+wp.set_module_options({"enable_backward": False})
 
 
 @cache
@@ -492,6 +503,9 @@ class _ContactBatch:
     is batch x max_support; the complete physical-step reference is O(M).
     This generator does not publish physical state. A private spatial selection
     can restrict evaluation while preserving original physical-step references.
+    A batch the metadata owner holds itself (``owned``) refers back to it
+    weakly, so the pair is not a reference cycle; a standalone batch keeps its
+    owner alive.
     """
 
     METADATA_ARRAYS = (
@@ -506,8 +520,11 @@ class _ContactBatch:
         "margins",
     )
 
-    def __init__(self, contact, *, batch_capacity, capacity, contact_factor_capacity=None, use_cuda_graph=False):
-        self.contact, self.device = contact, contact.model.device
+    def __init__(
+        self, contact, *, batch_capacity, capacity, contact_factor_capacity=None, use_cuda_graph=False, owned=False
+    ):
+        self._contact_ref, self._contact_hold = weakref.ref(contact), None if owned else contact
+        self.device = contact.model.device
         self.dtype, self.vector, self.matrix = contact.dtype, contact.vector, contact.matrix
         self._falloff_value = None
         self._falloff_binding = None
@@ -696,6 +713,13 @@ class _ContactBatch:
             self.material_surface = _MaterialSurface(self)
         self._storage_bindings = None
         self._storage_intervals = ()
+
+    @property
+    def contact(self):
+        contact = self._contact_ref()
+        if contact is None:
+            raise RuntimeError("The contact objective that owns this contact batch no longer exists")
+        return contact
 
     def _geometry(self, count, *, rotation):
         geometry = _geometry_type(self.dtype)()
@@ -1259,3 +1283,71 @@ class _ContactBatch:
                 device=self.device,
             )
             self.pool._append_stream()
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix, quat, transform in (
+        (wp.float32, wp.vec3f, wp.mat33f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.mat33d, wp.quatd, wp.transformd),
+    ):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        quats = wp.array[quat]
+        transforms = wp.array[transform]
+        scalars2d = wp.array2d[dtype]
+        vectors2d = wp.array2d[vector]
+        candidates, records = _pool_types(dtype)
+        samples, support = _batch_types(dtype)
+        geometry = _geometry_type(dtype)
+        response = _response_type(dtype)
+        wp.overload(_validate_selection, {"records": records})
+        wp.overload(_select_sparse_chunk, {"records": records})
+        wp.overload(_load_contact_chunk, {"all_samples": samples, "batch": samples, "candidates": candidates})
+        wp.overload(
+            _derive_contact_steps,
+            {
+                "x": vectors,
+                "poses": transforms,
+                "rigid_com": vectors,
+                "rigid_rotation": quats,
+                "start_x": vectors,
+                "start_poses": transforms,
+                "start_rigid_com": vectors,
+                "start_rigid_rotation": quats,
+                "x_steps": vectors,
+                "link_translation_steps": vectors,
+                "link_rotation_steps": matrices,
+                "rigid_steps": vectors,
+                "rigid_rotation_steps": quats,
+            },
+        )
+        wp.overload(_copy_contact_geometry, {"source": geometry, "target": geometry})
+        wp.overload(_merge_contact_chunk_flags, {"records": records})
+        wp.overload(_contact_pool_start_flags, {"records": records})
+        wp.overload(_contact_pool_failure, {"records": records})
+        wp.overload(_reference_rows, {"candidates": candidates, "values": scalars})
+        wp.overload(_add_reference, {"source": scalars, "result": scalars})
+        wp.overload(
+            _project_contact_chunk,
+            {
+                "samples": samples,
+                "support": support,
+                "geometry": geometry,
+                "points": vectors,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rigid_com": vectors,
+                "normal": vectors,
+                "tangent": vectors,
+                "weights": scalars2d,
+                "local_r": vectors,
+                "candidates": candidates,
+                "response": response,
+            },
+        )
+
+
+_declare_overloads()

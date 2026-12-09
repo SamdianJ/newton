@@ -15,6 +15,8 @@ from newton.examples.softbody.monolithic_recording import save, serial, state_ar
 from scripts.monolithic_reference import run_precision as runner
 from scripts.monolithic_reference.retained_assets import ORIGINAL_FROZEN
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def composed_norms(poses: wp.array[Any], transforms: wp.array[Any], bodies: wp.array[int], norms: wp.array[Any]):
@@ -23,6 +25,16 @@ def composed_norms(poses: wp.array[Any], transforms: wp.array[Any], bodies: wp.a
     if bodies[shape] >= 0:
         value = poses[bodies[shape]] * value
     norms[shape] = wp.length(wp.transform_get_rotation(value))
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, transform in ((wp.float32, wp.transformf), (wp.float64, wp.transformd)):
+        transforms = wp.array[transform]
+        wp.overload(composed_norms, {"poses": transforms, "transforms": transforms, "norms": wp.array[dtype]})
+
+
+_declare_overloads()
 
 
 def arrays(owner):

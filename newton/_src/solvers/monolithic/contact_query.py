@@ -12,6 +12,8 @@ from warp.utils import array_scan
 
 from .contact_pool import _CONTACT_WORKERS, _merge_contact_keys
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.func_native("""
     float value = static_cast<float>(x);
@@ -508,3 +510,13 @@ class _ContactQuery:
         dropped = int(self.dropped.numpy()[0])
         if dropped and warn:
             warnings.warn(f"Contact query capacity dropped {dropped} candidates", RuntimeWarning, stacklevel=2)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for vector in (wp.vec3f, wp.vec3d):
+        vectors = wp.array[vector]
+        wp.overload(_copy_bounds, {"lower": vectors, "upper": vectors})
+
+
+_declare_overloads()

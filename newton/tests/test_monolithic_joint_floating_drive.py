@@ -262,6 +262,36 @@ def _rotation_error(run, state, target):
 
 
 def test_converges_from_far_rotations(test, device):
+    """Short form of ``test_converges_from_far_rotations_long``: from 179 degrees away, in FP64 and FP32, with the
+    gains time-scaled by twenty (stiffness x 400, damping x 20: the same continuous trajectory twenty times faster).
+
+    Kept: every step converges, the error sampled every 6 steps (120 original-gain steps; the long test samples
+    every 100) decays monotonically and ends below 2e-3 of its start. 60 steps cover 1200 original-gain steps, 1.2x
+    the long test's 1000, so the end bound is checked 20% later in equivalent time and the margins (measured end
+    ratios 3.9e-4 FP64 and 2.8e-4 FP32 on CPU, 5.1x and 7.3x) are not comparable with the long test's. Ten-fold
+    scaling needed 120 steps for a 2x margin (35 s on CPU, over the unit budget; user decision 2026-12-06). Only the
+    long test covers 120 degrees and the original gains (1000 steps).
+    """
+    degrees = 179.0
+    for precision, _numpy_dtype, _dtype in PRECISIONS:
+        with test.subTest(precision=precision):
+            model = driven_chain(device, kt=160000.0, dt=800.0, kr=800.0, dr=6.0, fixed_child=True)
+            run = make_solver(model, precision, **_drive_terms_options())
+            state, control = run.create_state(dt=H), run.create_control()
+            start = rotation_matrix(state._monolithic_coupled.floating_rotation.numpy()[0].astype(np.float64))
+            turn = _set_root_target(control, model, np.radians(degrees) * np.array([0.0, 0.6, 0.8]))
+            target = turn @ start
+            errors = []
+            for _ in range(60):
+                run.step(state, state, control, dt=H)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+                errors.append(_rotation_error(run, state, target))
+            samples = [*errors[::6], errors[-1]]
+            test.assertTrue(all(b < a for a, b in itertools.pairwise(samples)), samples)
+            test.assertLess(errors[-1], 2e-3 * np.radians(degrees), samples)
+
+
+def test_converges_from_far_rotations_long(test, device):
     """From 120 and 179 degrees away the drive pulls a welded tree to its target (R1): every step converges,
     the error decays monotonically (sampled every 100 steps) and ends below 2e-3 of its start.
 
@@ -438,6 +468,84 @@ def test_conservative_energy_truth_table(test, device):
 
 
 def test_target_conventions(test, device):
+    """Short form of ``test_target_conventions_long``, FP64 only: each target kind starts at its own fixed point
+    and must stay there. The root starts with rates equal to target_qd (pure dampers, 20 steps each), at
+    eval_fk(target_q) at rest (20 steps), or at rest displaced by f / k_t from its target under a root force
+    (30 steps); targets, anchor, child frame and COM offsets are those of the long test.
+
+    Kept: every step converges, and the long test's assertions and tolerances (rate mirrors, pose against
+    eval_fk(target_q), error_t, error_t = f / k_t), so a misread target convention moves the root off its
+    fixed point. Only the long test covers reaching the targets from rest or from a distant pose, and FP32.
+    """
+    options = _drive_terms_options()
+    for case, wanted in (
+        ("linear rates", (0.2, -0.1, 0.3, 0.0, 0.0, 0.0)),
+        ("angular rates", (0, 0, 0, 0.3, 0.1, -0.2)),
+    ):
+        with test.subTest(case=case):
+            model = driven_chain(device, kt=0.0, dt=40.0, kr=0.0, dr=2.0, fixed_child=True)
+            _, _, d, _ = root_offsets(model)
+            initial = model.joint_qd.numpy()
+            initial[d : d + 6] = wanted
+            model.joint_qd.assign(initial)
+            run = make_solver(model, **options)
+            state, control = run.create_state(dt=H), run.create_control()
+            rates = control.joint_target_qd.numpy()
+            rates[:6] = wanted
+            control.joint_target_qd.assign(rates)
+            for _ in range(20):
+                run.step(state, state, control, dt=H)
+                test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+            mirror = state.joint_qd.numpy()[:6].astype(np.float64)
+            if case == "linear rates":
+                np.testing.assert_allclose(mirror, rates[:6], atol=2e-5)
+            else:
+                np.testing.assert_allclose(mirror[3:], rates[3:6], rtol=1e-2, atol=1e-2 * abs(rates[3:6]).max())
+                test.assertLess(np.abs(mirror[:3]).max(), 1e-3)
+    with test.subTest(case="pose"):
+        model = driven_chain(device, fixed_child=True)
+        _, c, _, t = root_offsets(model)
+        targets = model.control()
+        _set_root_target(targets, model, np.radians(30.0) * np.array([0.6, 0.0, 0.8]), offset=(0.05, -0.03, 0.02))
+        targets = targets.joint_target_q.numpy()
+        q = model.joint_q.numpy()
+        q[c : c + 7] = targets[t : t + 7]
+        model.joint_q.assign(q)
+        run = make_solver(model, **options)
+        state, control = run.create_state(dt=H), run.create_control()
+        control.joint_target_q.assign(targets)
+        for _ in range(20):
+            run.step(state, state, control, dt=H)
+            test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        reference = model.state()
+        newton.eval_fk(model, control.joint_target_q, wp.zeros_like(control.joint_target_qd), reference)
+        np.testing.assert_allclose(state.body_q.numpy()[0, :3], reference.body_q.numpy()[0, :3], atol=2e-4)
+        q, r = state.body_q.numpy()[0, 3:].astype(np.float64), reference.body_q.numpy()[0, 3:].astype(np.float64)
+        test.assertLess(2 * np.arccos(min(1.0, abs(q @ r))), 2e-3)
+        test.assertLess(np.linalg.norm(run._floating.error_t.numpy()[0]), 2e-4)
+    with test.subTest(case="force"):
+        kt = 400.0
+        model = driven_chain(device, kt=kt, dt=40.0, fixed_child=True)
+        joint, c, _, t = root_offsets(model)
+        force = np.array([1.0, -0.5, 0.2])
+        # At rest at the target rotation with the root COM f / k_t from its target (joint-frame offset).
+        parent = rotation_matrix(model.joint_X_p.numpy()[joint, 3:].astype(np.float64))
+        q = model.joint_q.numpy()
+        q[c : c + 7] = model.joint_target_q.numpy()[t : t + 7]
+        q[c : c + 3] += parent.T @ (force / kt)
+        model.joint_q.assign(q)
+        run = make_solver(model, **options)
+        state, control = run.create_state(dt=H), run.create_control()
+        efforts = control.joint_f.numpy()
+        efforts[:3] = force
+        control.joint_f.assign(efforts)
+        for _ in range(30):
+            run.step(state, state, control, dt=H)
+            test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        np.testing.assert_allclose(run._floating.error_t.numpy()[0], force / kt, rtol=1e-3, atol=1e-6)
+
+
+def test_target_conventions_long(test, device):
     """Targets in Newton's FREE convention with a rotated anchor and offset child frame and COM: a pure damper
     makes the root track target_qd, a stiff drive brings the root to eval_fk(target_q), and a root force
     against the drive settles at f / k_t (joint_f on a driven root is allowed)."""
@@ -639,10 +747,12 @@ for _test in (
     test_truncation_is_c1_and_bounded,
     test_left_jacobian_branches,
     test_converges_from_far_rotations,
+    test_converges_from_far_rotations_long,
     test_root_wrench_matches_rigid_body,
     test_saturation_diagnostics,
     test_conservative_energy_truth_table,
     test_target_conventions,
+    test_target_conventions_long,
     test_tangent_entries_in_packed_trees,
     test_snapshot_names_root_and_field,
     test_drive_rejections,

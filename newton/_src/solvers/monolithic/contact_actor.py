@@ -11,12 +11,14 @@ import warp as wp
 from ...geometry import GeoType
 from ...geometry.sdf_texture import TextureSDFData
 from .articulation import _packed_column
-from .contact import _failure
+from .contact import _failure, _geometry_type
 from .contact_geometry import _shape64, _shape_hessian
 from .contact_roundoff import _abs_vector, analytic_geometry_magnitude, mesh_geometry_magnitude
 from .contact_smoothing import box_field
 from .rigid_pose import _rotation_step
-from .smooth_sdf import smooth_query
+from .smooth_sdf import _sdf_type, smooth_query
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
@@ -393,3 +395,51 @@ def _validate_actor_targets(contact, samples):
             scale = contact.values["shape_scale"][shape]
             if not contact._descriptors["scale_baked"][index] and (scale[0] <= 0 or not np.all(scale == scale[0])):
                 raise ValueError("Unbaked actor mesh scale must be positive and uniform")
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix, quat, transform in (
+        (wp.float32, wp.vec3f, wp.mat33f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.mat33d, wp.quatd, wp.transformd),
+    ):
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        quats = wp.array[quat]
+        transforms = wp.array[transform]
+        vectors2d = wp.array2d[vector]
+        geometry = _geometry_type(dtype)
+        sdf = _sdf_type(dtype)
+        wp.overload(
+            _actor_geometry,
+            {
+                "x": vectors,
+                "poses": transforms,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rigid_com": vectors,
+                "rigid_rotation": quats,
+                "x_steps": vectors,
+                "link_translation_steps": vectors,
+                "link_rotation_steps": matrices,
+                "rigid_steps": vectors,
+                "rigid_rotation_steps": quats,
+                "surface_steps": vectors,
+                "start_y": vectors,
+                "body_com": vectors,
+                "transforms": transforms,
+                "local_points": vectors,
+                "local_normals": vectors,
+                "scales": vectors,
+                "smooth_table": wp.array[sdf],
+                "jacobians": vectors,
+                "quaternion_tolerance": dtype,
+                "out": geometry,
+                "world_points": vectors,
+                "box_smoothing": dtype,
+            },
+        )
+
+
+_declare_overloads()

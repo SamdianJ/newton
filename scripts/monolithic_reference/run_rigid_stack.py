@@ -47,6 +47,11 @@ def box_penetration(com, rotations):
     return ground, max(0.0, float(depth.max(initial=0)))
 
 
+def _max_or_nan(values):
+    values = [float(v) for v in values]
+    return max(values) if all(np.isfinite(values)) else float("nan")
+
+
 def expected_loads(columns, layers):
     """Compute vertical pair reactions directly from supported box weights."""
     ground = columns * layers
@@ -100,7 +105,11 @@ def measure(run, state, expected, layers):
             0.5 * MASS * (velocity**2).sum() + MASS * (2 * HALF_EXTENT) ** 2 / 12 * (omega**2).sum()
         ),
         "body_weight_error_relative": float(abs(forces[:, 2] / WEIGHT - 1).max()),
-        "layer_load_error_relative": max(abs(load[key] / value - 1) for key, value in expected.items()),
+        # A pair without a reported reaction (filtered out) carries no load: relative error 1; a non-finite load
+        # makes the error NaN (max alone would skip it).
+        "layer_load_error_relative": _max_or_nan(
+            abs(load.get(key, 0.0) / value - 1) for key, value in expected.items()
+        ),
         "layer_order": bool((np.diff(com[:, 2].reshape(-1, layers), axis=1) > 0).all()),
         "pool": pool,
         "query": query,
@@ -129,9 +138,20 @@ def step_errors(row, gates):
     return errors
 
 
-def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
-    """Run the frozen recipe; shortened runs remain PARTIAL and failed states remain recorded."""
-    case, identity = json.loads(CASE.read_text()), sha(CASE)
+def hold_errors(row, gates):
+    """Errors of a step in the hold window: body weight and layer load carried, boxes at rest. A non-finite value is an
+    error (NaN never compares greater than a limit, and ``max`` may skip it)."""
+    errors = []
+    support = (row["body_weight_error_relative"], row["layer_load_error_relative"])
+    if not all(np.isfinite(value) for value in support) or max(support) > gates["support_relative"]:
+        errors.append("static_support")
+    if not np.isfinite(row["surface_speed_m_s"]) or row["surface_speed_m_s"] > gates["surface_speed_m_s"]:
+        errors.append("settling_speed")
+    return errors
+
+
+def check_recipe(case):
+    """Refuse a recipe whose physics or capacities differ from what stack_scene and stack_solver build."""
     if (case["dt"], case["half_extent_m"], case["mass_kg"], case["gap_m"], case["gravity_m_s2"]) != (
         DT,
         HALF_EXTENT,
@@ -140,6 +160,12 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
         9.81,
     ) or case["factor_capacity"] != 3 * case["support_capacity"]:
         raise ValueError("Rigid fixture differs from supported physical/resource recipe")
+
+
+def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
+    """Run the frozen recipe; shortened runs remain PARTIAL and failed states remain recorded."""
+    case, identity = json.loads(CASE.read_text()), sha(CASE)
+    check_recipe(case)
     if max_steps is not None and (type(max_steps) is not int or max_steps <= 0):
         raise ValueError("Prefix length must be positive")
     columns = [
@@ -223,13 +249,7 @@ def record_run(output, *, max_steps=None, device="cuda:0", precision="fp64"):
                     errors = step_errors(row, case["gates"])
                     if step > case["steps"] - case["hold_steps"]:
                         hold.append(pose["com"].copy())
-                        if (
-                            max(row["body_weight_error_relative"], row["layer_load_error_relative"])
-                            > case["gates"]["support_relative"]
-                        ):
-                            errors.append("static_support")
-                        if row["surface_speed_m_s"] > case["gates"]["surface_speed_m_s"]:
-                            errors.append("settling_speed")
+                        errors += hold_errors(row, case["gates"])
                     if not errors and (
                         step in case["audit_steps"] or step % case["audit_stride"] == 0 or step == limit
                     ):

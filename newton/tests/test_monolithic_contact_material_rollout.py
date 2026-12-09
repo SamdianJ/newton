@@ -15,8 +15,13 @@ from newton.tests.test_monolithic_material_state import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
-def rollout(test, *, cable, device, mode, graph):
-    """Run the frozen 20-step ramp, hold and unload with a step-30 checkpoint."""
+def rollout(test, *, cable, device, mode, graph, steps=60, ramp=20, unload=19, checkpoint=29, torque=1e-7):
+    """Run a load ramp, hold and unload with a checkpoint after step index ``checkpoint``; by default the frozen
+    60-step protocol (20-step ramp, unload over the last 19 steps, step-30 checkpoint).
+
+    The load scale is ``min((step + 1) / ramp, 1, (steps - 1 - step) / unload)`` of a 0.01 N particle force (cloth)
+    or of a ``torque`` [N m] cable torque. A fresh solver restored from the checkpoint must match the original
+    bitwise on every later step."""
     options = {
         "cable": cable,
         "body": True,
@@ -31,11 +36,11 @@ def rollout(test, *, cable, device, mode, graph):
     restored_solver = restored = next_restored = None
     frames, restart_error = [], 0.0
     with tempfile.TemporaryDirectory() as directory:
-        for step in range(60):
-            scale = min((step + 1) / 20, 1.0, (59 - step) / 19)
+        for step in range(steps):
+            scale = min((step + 1) / ramp, 1.0, (steps - 1 - step) / unload)
             force = np.zeros((solver.model.particle_count, 3), dtype=np.float32)
             if cable:
-                control._monolithic_cable.torque.fill_(scale * 1e-7)
+                control._monolithic_cable.torque.fill_(scale * torque)
             else:
                 force[:, 1] = scale * 0.01
             a.particle_f.assign(force)
@@ -67,7 +72,7 @@ def rollout(test, *, cable, device, mode, graph):
                         restart_error = max(restart_error, float(np.max(abs(expected[name] - actual[name]))))
                 restored, next_restored = next_restored, restored
             a, b = b, a
-            if step == 29:
+            if step == checkpoint:
                 path = Path(directory) / "material-contact.npz"
                 solver.save_checkpoint(a, path)
                 restored_solver = contact_solver(**options)
@@ -84,8 +89,8 @@ def rollout(test, *, cable, device, mode, graph):
         "device": str(device),
         "mode": mode.value,
         "graph": graph,
-        "steps": 60,
-        "restart_steps": 30,
+        "steps": steps,
+        "restart_steps": steps - checkpoint - 1,
         "restart_max_difference": restart_error,
         "frames": frames,
     }
@@ -102,11 +107,34 @@ def test_material_contact_rollout(test, device):
                 rollout(test, cable=cable, device=device, mode=mode, graph=graph)
 
 
+def test_material_contact_rollout_short(test, device):
+    """Shortened ``test_loading_long``: an 8-step load (scale 1/3, 2/3, 1, 1, 1, 2/3, 1/3, 0) with the checkpoint
+    after step index 3, so the restored solver is compared on the last 4 steps, which hold the unload. One route per
+    device (CPU diagnostic PCG, CUDA production PCG with graph), cloth and cable.
+
+    Keeps every assertion of the long test on each step: convergence without rollback, the balance of the published
+    contact forces, bitwise equality of the restored solver with the original, and at the end a moved state, a
+    contact force in every frame and, for the cable, a twist above 1e-6 rad and a contact torque above 1e-9 N m.
+    Only the long version runs the 20-step ramp with 30 restored steps of accumulated history and both CPU routes
+    (diagnostic and production) or both CUDA routes (eager and graph)."""
+    mode, graph = (SolverMonolithic.PCGMode.DIAGNOSTIC, False)
+    if device.is_cuda:
+        mode, graph = (SolverMonolithic.PCGMode.PRODUCTION, True)
+    for cable in (False, True):
+        with test.subTest(cable=cable, mode=mode.value, graph=graph):
+            rollout(test, cable=cable, device=device, mode=mode, graph=graph, steps=8, ramp=3, unload=3, checkpoint=3)
+
+
 class TestMaterialContactRollout(unittest.TestCase):
     pass
 
 
-add_function_test(TestMaterialContactRollout, "test_loading", test_material_contact_rollout, devices=get_test_devices())
+add_function_test(
+    TestMaterialContactRollout, "test_loading", test_material_contact_rollout_short, devices=get_test_devices()
+)
+add_function_test(
+    TestMaterialContactRollout, "test_loading_long", test_material_contact_rollout, devices=get_test_devices()
+)
 
 if __name__ == "__main__":
     unittest.main()

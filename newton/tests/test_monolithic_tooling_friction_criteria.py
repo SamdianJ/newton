@@ -241,11 +241,45 @@ class TestCommitBindings(unittest.TestCase):
     def acceptance(self, manifest=None, *, evaluator=None, on_branch=True, **status):
         with (
             mock.patch.object(fc, "committed_fixture", _committed(self.run.manifest, self.gates_bytes, **status)),
-            mock.patch.object(fc, "_on_branch", lambda commit, branch: on_branch),
+            mock.patch.object(fc, "_contains_accepted", lambda commit, accepted: on_branch),
         ):
             return fc.acceptance_problems(
                 manifest or self.run.manifest, self.gates, evaluator=evaluator or self.evaluator, method=self.method
             )
+
+    def test_an_acceptance_run_contains_the_accepted_commit(self):
+        """After the P9f merge a run on any branch that contains the accepted commit can be an acceptance run; a run
+        from before it cannot (stage TT sync, user 2026-12-08)."""
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            git = (
+                "git",
+                "-C",
+                folder,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            )
+            subprocess.run([*git, "init", "-q"], check=True)
+            heads = []
+            for name in ("before", "accepted", "merged"):
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", name], check=True)
+                heads.append(
+                    subprocess.run(
+                        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+                    ).stdout.strip()
+                )
+            before, accepted, merged = heads
+            self.assertTrue(fc._contains_accepted(merged, accepted, root=repo))
+            self.assertTrue(fc._contains_accepted(accepted, accepted, root=repo))
+            self.assertFalse(fc._contains_accepted(before, accepted, root=repo))
+            self.assertFalse(fc._contains_accepted("0" * 40, accepted, root=repo))
+        gates = json.loads((Path(fc.__file__).with_name("fixtures") / fc.GATES).read_text())
+        self.assertEqual(gates.get("acceptance_commit"), "d4bd66188144687072d733864f1568cf0abb4b82")
+        self.assertNotIn("acceptance_branch", gates)
 
     def test_acceptance_run_has_no_problem(self):
         self.assertEqual(self.bindings(), [])
@@ -283,7 +317,7 @@ class TestCommitBindings(unittest.TestCase):
             ({"method_status": "PROPOSED"}, "friction_method_frozen_v1.json at"),
             ({"gates_status": "PROPOSED"}, f"{fc.GATES} at"),
             ({"evaluator": {"head": "f" * 40, "git_status": ""}}, "evaluator checkout is at"),
-            ({"on_branch": False}, "acceptance branch"),
+            ({"on_branch": False}, "does not contain the accepted commit"),
             ({"manifest": {**m, "configuration": {**config, "precision": "fp64"}}}, "precision"),
             ({"manifest": {**m, "configuration": {**config, "device": "cpu"}}}, "device"),
             ({"manifest": {**m, "configuration": {**config, "use_cuda_graph": False}}}, "use_cuda_graph"),
@@ -771,7 +805,7 @@ class TestCommandLine(unittest.TestCase):
         with (
             mock.patch("sys.stdout"),
             mock.patch.object(fc, "committed_fixture", committed),
-            mock.patch.object(fc, "_on_branch", lambda commit, branch: True),
+            mock.patch.object(fc, "_contains_accepted", lambda commit, accepted: True),
             mock.patch.object(fc, "evaluator_identity", lambda: {"head": HEAD, "git_status": ""}),
         ):
             code = fc.main([str(run_dir), "--gates", str(gates_path), *extra])

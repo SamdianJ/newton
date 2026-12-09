@@ -31,4 +31,5 @@ def evaluate(rows, gates, *, weight, expected_steps):
         ground = max((abs(row["ground_force_z"]) for row in tail), default=float("inf"))
         limit = grasp["ground_weight_fraction_max"] * weight
         result["grasp"] = _gate(ground, limit, len(tail) == grasp["last_steps"] and ground <= limit)
+        result["grasp"]["weight"] = weight  # the limit is a fraction of it; a judge recomputes the limit from both
     return result
