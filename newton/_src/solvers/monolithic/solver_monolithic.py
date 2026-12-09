@@ -27,7 +27,9 @@ from .cable_system import CableBlock
 from .cloth_contact_point_cloud import _PointCloudContact
 from .cloth_system import ClothBlock
 from .config import GLOBALIZATION, MonolithicConfig
+from .contact_angular import _AngularFriction, angular_velocity_scale
 from .contact_forces import MonolithicContactForces
+from .contact_friction import ContactFriction
 from .contact_pipeline import _PooledContactObjective, _SpatialContactObjective
 from .contact_pipeline import _SpatialContactObjective as ContactObjective
 from .coupled_state import CoupledState
@@ -131,7 +133,7 @@ class SolverMonolithic(SolverBase):
     discrete detection do not guarantee material-layer spacing or no crossing.
     This configuration is fixed for the solver lifetime and checkpoint identity.
 
-    Experimental ``cable_contact`` enables frictionless cable self and inter-cable
+    Experimental ``cable_contact`` enables cable self and inter-cable
     contact on centerline positions; the contact radius of each cable is its
     ``CableInput.radius``. Its dictionary configures ``self``/``inter`` (bool,
     default True, not both False), ``normal_stiffness`` (line stiffness [N/m^2],
@@ -150,6 +152,17 @@ class SolverMonolithic(SolverBase):
     lifetime and checkpoint identity. ``get_cable_contact_diagnostics`` returns
     publication-bound counts, loads and overlaps; enabled checkpoints use schema
     9 (10 together with ``cloth_contact``).
+
+    Cable contact accepts an optional ``friction_coefficient`` (default zero) and
+    ``friction_velocity_scale`` (default 0.01 m/s). Each quadrature sample uses
+    one lagged Coulomb contact per connected loaded target arc. Its closest
+    material points, tangent plane and net compressive load are frozen at the
+    step start. The law reaches sliding friction at the velocity scale. Below
+    it, smooth friction allows creep; it carries no cross-step stick history.
+    Its Newton tangent is exact, except at a patch whose slip points against
+    its slip at the previous Newton iterate: there the curvature along the
+    slip is that of the friction energy's quadratic upper bound. Rolling and
+    twist friction are outside this centerline model.
 
     Experimental ``tet_contact`` enables frictionless contact between different
     tet bodies (two or more; same-body self-contact is not modeled). Its
@@ -192,6 +205,54 @@ class SolverMonolithic(SolverBase):
 
     ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
     same-tree pairs. By default these faces use 12 triangles with three samples each.
+
+    Experimental ``contact_friction`` sets friction coefficients per shape and
+    per contact pair for shape contact and cloth point-cloud contact; without it
+    every pair uses ``friction_coefficient``. ``source`` is ``"global"``
+    (default; every shape uses ``friction_coefficient``) or ``"model"`` (each
+    shape uses ``Model.shape_material_mu``; the solver then warns about other
+    Model contact material fields it ignores). Cloth and cable inputs use
+    their own ``friction_coefficient`` (default the solver's); every tet body
+    shares the option's ``tet`` entry ``{"mu": value}``, which covers tet-shape
+    contact only (``tet_contact`` is frictionless). Two sides combine by
+    ``combine``: ``"max"`` (default), ``"min"``, ``"mean"`` or ``"geometric"``.
+    ``overrides`` is a list of ``{"pair": (a, b), "mu": value}`` entries that
+    replace the combination for one unordered pair; a side is a shape index, a
+    unique ``shape_label`` (full or last segment), ``("cloth", i)``,
+    ``("cable", i)`` or ``"tet"`` (every tet body). Optional ``mu_torsional``
+    and ``mu_rolling`` entries [m] set that pair's torsional and rolling
+    friction (below). Coefficients are resolved once per contact
+    sample and must be finite and nonnegative; an override that matches no
+    contact sample or point-cloud pair (two cloth inputs touch only with
+    ``inter`` on and in compatible worlds), a repeated pair and cable-cable
+    pairs (``cable_contact`` owns them) are errors. The coefficients are read
+    once at construction and are part of the checkpoint identity. The Model
+    warning follows Python's default filter: once per message text and calling
+    line in a process.
+
+    Torsional and rolling friction act between rigid bodies, links and static
+    shapes (not in tet, cloth or cable contact) on every shape pair whose
+    combined ``mu_torsional`` or ``mu_rolling`` [m] is positive: with
+    ``"source": "model"`` from ``Model.shape_material_mu_torsional`` and
+    ``shape_material_mu_rolling`` (the ``ModelBuilder`` defaults are
+    positive), otherwise only through overrides. Each pair has one term: its
+    contact samples in both directions add into one step-start load N and one
+    normal n from b to a (the load-weighted mean of the sample normals;
+    separate patches merge), frozen for the step, and the term carries N times
+    the coherence ``|sum of the loads times their normals| / N``, so loads
+    cancelling on opposite sides contribute little. With phi the relative
+    rotation of the step, its energy is ``mu_t N psi(|n . phi|) + mu_r N
+    psi(|phi - (n . phi) n|)`` with the C-IE regularization psi and the falloff
+    angle ``angular_friction_velocity_scale`` [rad/s, default 0.1] times dt:
+    the torque reaches mu N once the relative rotation per step exceeds that
+    angle, and a torque below mu N creeps at ``omega_s (1 - sqrt(1 - tau /
+    (mu N)))``. Mixing torsion and rolling, the torque exceeds mu N by at most
+    the factor ``1 + theta^2 / 24`` for a relative rotation theta per step. The
+    term adds to the distributed tangential friction of a contact patch. It is
+    a potential within the step (the energy acceptance stays variational), its
+    torques are published in ``contact_body_force`` and ``contact_joint_force``
+    (not in ``actor_contact_pairs``), and its pair table, coefficients and
+    velocity scale are part of the checkpoint identity.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -283,6 +344,8 @@ class SolverMonolithic(SolverBase):
         cable_contact=None,
         self_collision=None,
         tet_contact=None,
+        contact_friction=None,
+        angular_friction_velocity_scale=0.1,
     ):
         # Reject invalid options before building actors or allocating storage.
         options = MonolithicConfig(
@@ -454,6 +517,16 @@ class SolverMonolithic(SolverBase):
         mapping = np.full(model.particle_count, -1, dtype=np.int32)
         dynamic = model.particle_inv_mass.numpy() > 0
         mapping[dynamic] = np.arange(np.count_nonzero(dynamic))
+        # Per-shape and per-pair friction coefficients (P9f PR2); a disabled resolver changes nothing.
+        self._friction = ContactFriction(
+            model,
+            contact_friction,
+            materials=self._materials,
+            global_mu=friction_coefficient,
+            face_tet=self._actors.face_tet if tet_actors else None,
+            tet_count=len(tet_actors),
+        )
+        friction = self._friction if self._friction.enabled else None
         self._contact = ContactObjective(
             model,
             mapping,
@@ -476,6 +549,7 @@ class SolverMonolithic(SolverBase):
             box_sample_spacing=box_sample_spacing,
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
+            _friction=friction,
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -503,8 +577,27 @@ class SolverMonolithic(SolverBase):
                 smoothing=normal_smoothing,
                 velocity_scale=friction_velocity_scale,
                 use_cuda_graph=use_cuda_graph,
+                mu_table=None
+                if friction is None
+                else friction.cloth_table(
+                    inter=not isinstance(cloth_contact, dict) or cloth_contact.get("inter", True)
+                ),
             )
         )
+        if friction is not None:
+            friction.check_overrides()
+        # Torsional and rolling friction of rigid and link pairs: built only when a pair has an angular coefficient,
+        # so scenes without one keep their structure and arithmetic.
+        angular_velocity_scale(angular_friction_velocity_scale, self._numpy_dtype)
+        self._angular = None
+        if self._friction.angular and self._contact.actor_samples is not None:
+            angular = _AngularFriction(
+                self._contact,
+                self._friction,
+                velocity_scale=angular_friction_velocity_scale,
+                use_cuda_graph=use_cuda_graph,
+            )
+            self._angular = angular if angular.count else None
         self._cable_contact = (
             None
             if cable_contact is None
@@ -615,6 +708,13 @@ class SolverMonolithic(SolverBase):
                     if r.frames is not None
                 ]
             )
+        if self._angular is not None:
+            self._coupled_config["contact_angular"] = self._angular.identity
+        if friction is not None:
+            self._coupled_config["contact_friction"] = friction.identity(
+                np.concatenate((self._contact.legacy_mu, self._contact.sample_mu)),
+                None if self._cloth_contact is None else self._cloth_contact.mu_values.numpy(),
+            )
         self._kinematics = self._make_kinematics(
             model,
             extra_config={
@@ -661,7 +761,8 @@ class SolverMonolithic(SolverBase):
                 + self._contact.triplet_capacity
                 + (0 if self._cloth_contact is None else self._cloth_contact.pool.triplet_capacity)
                 + (0 if self._cable_contact is None else self._cable_contact.pool.triplet_capacity)
-                + (0 if self._tet_contact is None else self._tet_contact.pool.triplet_capacity),
+                + (0 if self._tet_contact is None else self._tet_contact.pool.triplet_capacity)
+                + (0 if self._angular is None else self._angular.triplet_capacity),
                 len(internal_rows),
                 0,
                 self.linear_max_iterations,
@@ -1345,8 +1446,9 @@ class SolverMonolithic(SolverBase):
         zero step from the step start: a candidate along a zero direction with alpha 0, accepted. Free
         coordinates return to x_n with zero increments (identity rotation increments) and zero rates;
         prescribed coordinates (fixed cable vertices and angles) stay on their control targets, as in every
-        trial and in the prediction, with the rates of that motion. A restarted step that stops without an
-        accepted trial is not published (``_can_publish``). At most once per step; the restart is counted and
+        trial and in the prediction, with the rates of that motion. Cable friction's iterate history starts
+        over, as at the step start. A restarted step that stops without an accepted trial is not published
+        (``_can_publish``). At most once per step; the restart is counted and
         its trigger and first failure are recorded.
         """
         if self._metrics["predictor_fallbacks"]:
@@ -1356,6 +1458,10 @@ class SolverMonolithic(SolverBase):
             for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
                 wp.copy(target, source)
         self._delta.zero_()
+        if self._cable_contact is not None:
+            self._cable_contact.reset_step_history()
+        if self._angular is not None:
+            self._angular.reset_step_history()
         self._problem.candidate(self._numpy_dtype(0), self._dt)
         self._problem.accept()
         self._metrics["predictor_fallbacks"] = 1
@@ -1476,9 +1582,11 @@ class SolverMonolithic(SolverBase):
             and not self._has_link_torque
             and not self._rigid.has_torque
             and not self._floating.has_torque
-            and (self._cloth_contact is None or self._cloth_contact.mu == 0.0)
-            # v1 cable and tet contact are frictionless; keep the conditions for when friction is added.
-            and (self._cable_contact is None or self._cable_contact.mu == 0.0)
+            and (self._cloth_contact is None or not self._cloth_contact.friction_active)
+            # Cable friction freezes its load, normal and material points at the step start, so within a
+            # step it is a potential of the positions and keeps the energy variational; so does torsional and
+            # rolling friction (step-start pair load and normal, a function of the relative rotation).
+            # v1 tet contact is frictionless; keep the condition for when friction is added.
             and (self._tet_contact is None or self._tet_contact.mu == 0.0)
         )
 

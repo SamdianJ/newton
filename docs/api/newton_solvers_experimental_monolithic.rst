@@ -9,7 +9,7 @@ Experimental implicit articulation, rigid, tet, cloth and cable solver with P1Q3
 .. experimental::
 
 The solver advances one world with independent articulations (fixed or
-floating roots), at most one connected tet body, FREE rigid actors and
+floating roots), any number of disjoint tet bodies, FREE rigid actors and
 cloth/cable inputs through one step pipeline, with C-IE contact, ArmijoOrResNorm
 acceptance, spatial contact candidates, scaled PCG and transactional
 publication. Floating bases, capsule and convex-mesh shapes and opt-in

@@ -4,6 +4,10 @@
 """Experimental fully dynamic Franka / P3 cube grasp support for the checkout example."""
 
 import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -216,6 +220,159 @@ def plan_poses(model):
         "low": poses[1].tolist(),
         "interpolation": "cubic smoothstep in joint space",
     }
+
+
+FRICTION_FIELDS = ("mu", "mu_torsional", "mu_rolling")
+E4_RECIPE = "scripts/monolithic_reference/fixtures/friction_e4_franka_v1.json"
+
+
+def load_friction_recipe(path):
+    """Read a material-mode friction recipe (P9f E4): the solver's ``contact_friction`` option and the value every
+    Model shape takes for each of ``mu``, ``mu_torsional`` and ``mu_rolling`` (all three stated, U16). Returns the
+    recipe and the sha256 of the bytes it parsed."""
+    data = Path(path).read_bytes()
+    recipe = json.loads(data)
+    option, fields = recipe.get("contact_friction"), recipe.get("shape_material")
+    if not isinstance(option, dict) or option.get("source") != "model":
+        raise ValueError(f"{path}: contact_friction must be a dict with source 'model', got {option!r}")
+    if not isinstance(fields, dict) or set(fields) != set(FRICTION_FIELDS):
+        raise ValueError(f"{path}: shape_material must state exactly {list(FRICTION_FIELDS)}, got {fields!r}")
+    for name, value in fields.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
+            raise ValueError(f"{path}: shape_material {name} must be a finite nonnegative number, got {value!r}")
+    return recipe, hashlib.sha256(data).hexdigest()
+
+
+def source_hashes(repo=REPO):
+    """sha256 of every Python file under ``newton/`` and ``scripts/monolithic_reference/`` of the checkout."""
+    return {
+        str(p.relative_to(repo)): sha(p)
+        for folder in ("newton", "scripts/monolithic_reference")
+        for p in sorted((Path(repo) / folder).rglob("*.py"))
+    }
+
+
+def checkout_identity(repo=REPO, modules=("newton", "scripts.monolithic_reference")):
+    """The checkout a run comes from, read with git: HEAD, its uncommitted changes (untracked files included) and the
+    sha256 of the E4 recipe committed at HEAD. ``error`` names what keeps a run from being bound to it: a git command
+    that failed (the keys read before it stay), ``repo`` not being the top level of its checkout, or one of
+    ``modules`` imported from outside ``repo`` (see ``module_problems``)."""
+    identity = {}
+    for key, command in (
+        ("toplevel", ("rev-parse", "--show-toplevel")),
+        ("head", ("rev-parse", "HEAD")),
+        ("git_status", ("--no-optional-locks", "status", "--porcelain", "--untracked-files=all")),
+        ("e4_recipe_sha256", ("show", f"HEAD:{E4_RECIPE}")),
+    ):
+        try:
+            result = subprocess.run(["git", "-C", str(repo), *command], capture_output=True, check=False)
+        except OSError as error:
+            return {**identity, "error": f"git {' '.join(command)} could not run in {repo}: {error}"}
+        if result.returncode != 0:
+            message = result.stderr.decode(errors="replace").strip()
+            return {**identity, "error": f"git {' '.join(command)} failed in {repo}: {message}"}
+        if key == "e4_recipe_sha256":
+            identity[key] = hashlib.sha256(result.stdout).hexdigest()
+        else:
+            identity[key] = result.stdout.decode() if key == "git_status" else result.stdout.decode().strip()
+    errors = []
+    if Path(identity["toplevel"]).resolve() != Path(repo).resolve():
+        errors.append(f"{repo} is not the top level of its git checkout {identity['toplevel']}")
+    errors += module_problems(repo, modules)
+    return {**identity, "error": "; ".join(errors)} if errors else identity
+
+
+def module_problems(repo, modules):
+    """Each of ``modules`` that is not imported from ``repo``. A module or regular package is located by its file; a
+    namespace package (no ``__init__.py``, as ``scripts.monolithic_reference``) by every directory it spans."""
+    problems = []
+    for name in modules:
+        spec = importlib.util.find_spec(name)
+        if spec is None:
+            problems.append(f"{name} cannot be imported")
+            continue
+        locations = [spec.origin] if spec.origin is not None else list(spec.submodule_search_locations or [])
+        outside = [str(p) for p in locations if not Path(p).resolve().is_relative_to(Path(repo).resolve())]
+        if not locations or outside:
+            problems.append(f"{name} is imported from {outside or 'nowhere'}, outside {repo}")
+    return problems
+
+
+def friction_recipe_identity(path, recipe, sha256, checkout):
+    """What a run records about its friction recipe: path, the sha256 of the bytes it parsed, status and checkout.
+
+    The run is bound to the frozen E4 recipe (``recipe_bound``) only when the recipe is FROZEN, its bytes are the E4
+    recipe committed at the checkout's HEAD and the checkout has no uncommitted changes; ``not_bound`` says why not.
+    P9f has no E4 acceptance judge, so a bound run is still diagnostic (``scripts.monolithic_reference.friction_e4``).
+    """
+    reasons = []
+    if recipe.get("status") != "FROZEN":
+        reasons.append(f"the recipe status is {recipe.get('status')!r}, not FROZEN")
+    if "error" in checkout:
+        reasons.append(checkout["error"])
+    if "e4_recipe_sha256" in checkout and sha256 != checkout["e4_recipe_sha256"]:
+        reasons.append(f"the recipe bytes differ from {E4_RECIPE} at HEAD {checkout['head']}")
+    if checkout.get("git_status"):
+        reasons.append("the checkout has uncommitted changes")
+    return {
+        "path": str(path),
+        "sha256": sha256,
+        "status": recipe.get("status"),
+        "checkout": checkout,
+        "recipe_bound": not reasons,
+        "not_bound": reasons,
+    }
+
+
+def material_mode(path, factory, repo=REPO):
+    """Material mode of a Franka run (P9f E4): the recipe at ``path``, ``factory`` wrapped for it, the run's friction
+    identity and the source-file hashes at the start. Warns on stderr when the run is not bound to the frozen E4
+    recipe."""
+    recipe, digest = load_friction_recipe(path)
+    identity = friction_recipe_identity(path, recipe, digest, checkout_identity(repo))
+    if not identity["recipe_bound"]:
+        print(
+            f"warning: this run with friction recipe {path} is not bound to the frozen E4 recipe: "
+            + "; ".join(identity["not_bound"]),
+            file=sys.stderr,
+        )
+    return recipe, material_friction(factory, recipe), identity, source_hashes(repo)
+
+
+def end_friction_identity(identity, start_hashes, repo=REPO):
+    """The friction identity at the end of a run: the checkout and the source files are read again, and any change
+    during the run ends the binding."""
+    end, hashes = checkout_identity(repo), source_hashes(repo)
+    changed = sorted(k for k in set(hashes) | set(start_hashes) if hashes.get(k) != start_hashes.get(k))
+    reasons = list(identity["not_bound"])
+    if end != identity["checkout"]:
+        reasons.append("the checkout changed during the run")
+    if changed:
+        reasons.append(f"{len(changed)} source files changed during the run")
+    return {
+        **identity,
+        "checkout_end": end,
+        "source_files_changed_during_run": changed,
+        "recipe_bound": not reasons,
+        "not_bound": reasons,
+    }
+
+
+def material_friction(factory, recipe):
+    """Wrap a solver factory for a friction recipe: every Model shape takes the recipe's coefficients and the solver
+    the recipe's ``contact_friction`` option; the wrapped factory's other attributes stay reachable."""
+
+    def build(model, **options):
+        if "contact_friction" in options:
+            raise ValueError("The friction recipe sets contact_friction; the scene must not set it too")
+        for name in FRICTION_FIELDS:
+            getattr(model, "shape_material_mu" if name == "mu" else f"shape_material_{name}").fill_(
+                float(recipe["shape_material"][name])
+            )
+        return factory(model, **options, contact_friction=recipe["contact_friction"])
+
+    build.wrapped = factory
+    return build
 
 
 def _alignment_options(box_smoothing, alignment_policy=None, alignment_smoothing=None):

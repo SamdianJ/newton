@@ -23,12 +23,15 @@ class ClothInput:
     coefficients come from Model.tri_materials. Shells share the global solve
     with other supported actors. Shape contact and optional experimental
     weighted point-cloud inter/self contact use the same solve.
+    ``friction_coefficient`` is this shell's side of its contact pairs
+    (``None``: the solver's ``friction_coefficient``); see ``contact_friction``.
     """
 
     triangle_ids: tuple[int, ...]
     bending: tuple[float, float]
     thickness: float
     surface_density: float
+    friction_coefficient: float | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -41,7 +44,9 @@ class CableInput:
     perpendicular to its edge. Cables share the global nonlinear solve with
     shape contact and, optionally, experimental cable self and inter-cable
     contact (``cable_contact``); cable-cloth and cable-tet contacts, closed
-    loops and branching are not available.
+    loops and branching are not available. ``friction_coefficient`` is this
+    cable's side of its shape contact pairs (``None``: the solver's
+    ``friction_coefficient``); cable-cable friction uses ``cable_contact``.
     """
 
     particle_ids: tuple[int, ...]
@@ -53,6 +58,7 @@ class CableInput:
     rest_theta: tuple[float, ...]
     rest_director: tuple[tuple[float, float, float], ...]
     fixed_theta: tuple[bool, ...]
+    friction_coefficient: float | None = None
 
 
 class Status(enum.Enum):

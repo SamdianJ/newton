@@ -42,6 +42,8 @@ class Producer(Protocol):
 
     def candidate(self, solver: Any, accepted: Any, trial: Any, direction: Any, alpha: float, dt: float) -> None: ...
 
+    def accept(self, solver: Any) -> None: ...
+
     def evaluate(self, solver: Any, state: Any, dt: float, residual: Any, *, build_tangent: bool) -> None: ...
 
     def magnitude(self, solver: Any, out: Any) -> None: ...
@@ -299,6 +301,9 @@ class _Producer:
 
     def scale(self, solver, diagonal, coordinate):
         """Write coordinate-policy unit scales for this producer's rows."""
+
+    def accept(self, solver):
+        """The trial became the accepted iterate (line search or restart); host side, outside every graph."""
 
     def graph_buffers(self, solver):
         """Every array ``magnitude`` and ``coordinates`` read beyond the problem's own; it joins the problem graph keys."""
@@ -1250,7 +1255,7 @@ class _CableContactProducer(_Producer):
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
-        contact.evaluate(solver._displacement(state), dt)
+        contact.evaluate(solver._displacement(state), dt, build_tangent)
         overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
         if overflow or dropped:
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete cable contact evaluation")
@@ -1267,6 +1272,9 @@ class _CableContactProducer(_Producer):
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by the cable owners."""
+
+    def accept(self, solver):
+        self.contact.accept_iterate()
 
     def difference(self, solver, accepted, trial, out):
         """Own no independent rows."""
@@ -1307,6 +1315,81 @@ class _CableContactProducer(_Producer):
             [contact.pool.force.result, scalar_view(history.contact_particle_force)],
             device=solver.model.device,
         )
+
+
+class _AngularFrictionProducer(_Producer):
+    """Add torsional and rolling friction of rigid and link pairs to the rows of the bodies it touches.
+
+    The step-start pair load and normal are frozen after the shape contact's own ``begin_step``; each evaluation
+    reads the relative rotation from the rotation steps the contact receives. ``publish`` adds the pair torques to
+    the published contact body and joint forces, which the shape contact wrote first.
+    """
+
+    interaction = True
+    scale_policy = "none"
+    energy_fields = ("energy",)
+
+    def __init__(self, solver):
+        super().__init__("angular_friction", np.empty(0, dtype=np.int32))
+        self.friction = friction = solver._angular
+        self.energies = ((friction, "energy", "absolute_energy"),)
+        self.checks = (
+            (friction, "start_flags", {}, "Invalid angular friction step start"),
+            (friction, "flags", {}, "Invalid angular friction rotation or law"),
+        )
+        self.assembly_checks = ((friction.pool.records, "flags", {}, "Invalid angular friction assembly"),)
+
+    def begin_step(self, solver, state_in):
+        self.friction.begin_step()
+
+    def evaluate(self, solver, state, dt, residual, *, build_tangent):
+        friction, k = self.friction, solver._kinematics
+        steps = solver._contact_steps(state)
+        friction.evaluate(k.jw, steps[2], steps[4], dt, build_tangent=build_tangent)
+        # The pool holds every pair (capacity = pair count), so overflow and dropped records cannot occur today;
+        # they still fail the step rather than drop a pair's torque silently.
+        overflow, dropped, flags = (int(value) for value in friction.pool.status.numpy())
+        if overflow or dropped:
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete angular friction evaluation")
+        if flags:
+            raise _StepFailure(solver.Status.NONFINITE, "Invalid angular friction records")
+        wp.launch(_add_values, residual.size, [friction.pool.residual.result, residual], device=solver.model.device)
+
+    def candidate(self, solver, accepted, trial, direction, alpha, dt):
+        """Read the trial rotations supplied by the body owners."""
+
+    def accept(self, solver):
+        self.friction.accept_iterate()
+
+    def difference(self, solver, accepted, trial, out):
+        """Own no independent rows."""
+
+    def domain(self, solver, accepted, candidate, flags):
+        """The body owners guard the rotation domain."""
+
+    def magnitude(self, solver, out):
+        values = self.friction.pool.magnitude
+        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
+
+    def coordinates(self, solver, state, out):
+        records = self.friction.pool.records
+        wp.launch(
+            _raise_coordinates,
+            records.rounding.size,
+            [records.count, records.support_offsets, records.factor_columns, records.rounding, out],
+            device=solver.model.device,
+        )
+
+    def graph_buffers(self, solver):
+        pool = self.friction.pool
+        records = pool.records
+        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+
+    def assemble(self, solver, assembly, dt):
+        self.friction.assemble(assembly)
+
+    def publish(self, solver, state):
+        self.friction.publish(state._monolithic_coupled, solver._contact._model_rows)
 
 
 class _TetContactProducer(_Producer):
@@ -1390,8 +1473,8 @@ class _TetContactProducer(_Producer):
 
 
 def build_producers(solver):
-    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact, cable contact and tet
-    contact."""
+    """Order producers as articulation, rigid, tet, cloth, cable, contact, cloth contact, cable contact, tet
+    contact and angular friction."""
     layout = solver._layout
     producers = []
     if layout.q_dof_count:
@@ -1410,5 +1493,7 @@ def build_producers(solver):
         producers.append(_CableContactProducer(solver))
     if solver._tet_contact is not None:
         producers.append(_TetContactProducer(solver))
+    if solver._angular is not None:
+        producers.append(_AngularFrictionProducer(solver))
     validate_row_partition([p for p in producers if len(p.rows)], layout.scalar_dof_count)
     return producers

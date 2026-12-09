@@ -9,6 +9,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ...geometry.flags import ParticleFlags, ShapeFlags
+from .contact_friction import input_coefficient
 from .solver_types import CableInput, ClothInput
 
 
@@ -252,6 +253,10 @@ class _MaterialInputs:
                 thickness=thickness,
                 surface_density=density,
             )
+            # Only a given coefficient joins the frozen fields, so existing inputs keep their identity.
+            mu = input_coefficient(item.friction_coefficient, f"cloth_inputs[{len(self.cloth)}] friction_coefficient")
+            if mu is not None:
+                fields["friction_coefficient"] = mu
             self.cloth.append(_freeze(fields))
 
         for item in cable_inputs:
@@ -307,6 +312,9 @@ class _MaterialInputs:
                 theta_offset=self.theta_count,
                 length_scale=np.median(lengths),
             )
+            mu = input_coefficient(item.friction_coefficient, f"cable_inputs[{len(self.cable)}] friction_coefficient")
+            if mu is not None:
+                fields["friction_coefficient"] = mu
             self.theta_count += ne
             self.cable.append(_freeze(fields))
         self.cloth, self.cable = tuple(self.cloth), tuple(self.cable)

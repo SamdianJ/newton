@@ -33,6 +33,7 @@ def _batch_types(dtype):
         normals: wp.array[vector]
         area: wp.array[dtype]
         gaps: wp.array[dtype]
+        mu: wp.array[dtype]
 
     @wp.struct
     class Support:
@@ -130,6 +131,7 @@ def _load_contact_chunk(
         batch.normals[i] = all_samples.normals[key]
         batch.area[i] = all_samples.area[key]
         batch.gaps[i] = all_samples.gaps[key]
+        batch.mu[i] = all_samples.mu[key]
 
 
 @wp.kernel
@@ -582,6 +584,7 @@ class _ContactBatch:
             "normals": np.zeros((n, 3)),
             "area": np.repeat(contact.area.numpy(), 3 * len(shapes)),
             "gaps": np.tile(contact.parameters[4] + contact.margins.numpy()[shapes], len(triangles) * 3),
+            "mu": contact.legacy_mu if n else np.empty(0),
         }
         a = contact.actor_samples
         self.all_samples, self.samples = samples_type(), samples_type()
@@ -594,13 +597,18 @@ class _ContactBatch:
             "normals": "normals",
             "area": "weights",
             "gaps": "offsets",
+            "mu": "sample_mu",
         }
         arrays = {}
         for name, base_values in legacy.items():
             values = base_values
             if a is not None and a.count:
-                values = np.concatenate((values, getattr(a, fields[name])), axis=0)
-            scalar = self.vector if name in ("points", "normals") else self.dtype if name in ("area", "gaps") else int
+                # The resolved friction coefficients live on the contact objective, the geometry on the samples.
+                source = contact if name == "mu" else a
+                values = np.concatenate((values, getattr(source, fields[name])), axis=0)
+            scalar = (
+                self.vector if name in ("points", "normals") else self.dtype if name in ("area", "gaps", "mu") else int
+            )
             arrays[name] = values
             setattr(self.all_samples, name, wp.array(values, dtype=scalar, device=self.device))
         bodies = contact.bodies.numpy()
@@ -781,7 +789,7 @@ class _ContactBatch:
         if (
             not np.isfinite(dt)
             or dt <= 0
-            or (self.contact.parameters[1] > 0 and (not np.isfinite(falloff) or falloff <= 0))
+            or (self.contact.friction_active and (not np.isfinite(falloff) or falloff <= 0))
         ):
             raise ValueError("Invalid native contact displacement scale")
         self._set_falloff(falloff)
@@ -1109,7 +1117,7 @@ class _ContactBatch:
                 self.dtype(c.parameters[4] if mode == 2 else 0),
                 self.dtype(c.parameters[0]),
                 self.dtype(c.parameters[3]),
-                self.dtype(c.parameters[1]),
+                self.samples.mu,
                 self._falloff,
                 alignment,
                 self._flags,
@@ -1189,7 +1197,7 @@ class _ContactBatch:
         if (
             not np.isfinite(dt)
             or dt <= 0
-            or (self.contact.parameters[1] > 0 and (not np.isfinite(falloff) or falloff <= 0))
+            or (self.contact.friction_active and (not np.isfinite(falloff) or falloff <= 0))
         ):
             raise ValueError("Invalid native contact displacement scale")
         self._set_falloff(falloff)

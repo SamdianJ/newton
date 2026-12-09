@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "status": "FROZEN",
+  "approval": "FROZEN by the user on 2026-11-30 (P9f PR0 decisions U2, U3, U7; values proposed at P9f PR0 before any E2E result of this stage).",
+  "scene": "E1",
+  "fixture": "locking_hitch",
+  "description": "Straight cable fed three turns around a rigid round mandrel and back through them, drawn tight, every guide and grip released, then node 0 loaded with 12 mN (fork PR #1, 354827ad). Values are the fork harness's; the fixture constants are checked against cable_hitch_fixture.py.",
+  "geometry": {
+    "dt_s": 0.003,
+    "end_s": 5.0,
+    "cable_radius_m": 0.0016,
+    "core_radius_m": 0.0125,
+    "core_half_length_m": 0.042
+  },
+  "cable": {
+    "EA_N": 14.0,
+    "EI_N_m2": 1.5e-07,
+    "GJ_N_m2": 1e-07,
+    "linear_density_kg_per_m": 0.015
+  },
+  "mandrel": {
+    "segments": 96,
+    "friction_coefficient": 0.15,
+    "sdf": {
+      "max_resolution": 96,
+      "margin_m": 0.001,
+      "narrow_band_m": [
+        -0.004,
+        0.004
+      ]
+    }
+  },
+  "guide": {
+    "stiffness_per_s2": 100.0,
+    "damping_ratio": 1.5
+  },
+  "load": {
+    "node": 0,
+    "force_N": [
+      0.0,
+      0.012,
+      0.0
+    ],
+    "start_s": 1.92,
+    "ramp_s": 0.04
+  },
+  "cases": {
+    "lock": {
+      "cable_friction_coefficient": 0.35
+    },
+    "control": {
+      "cable_friction_coefficient": 0.0
+    }
+  }
+}

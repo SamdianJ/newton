@@ -116,13 +116,119 @@ box with one edge 1 mm below a plane. Same-tree pairs use their own
 ``self_collision["box_sample_spacing"]``. Both rules integrate surface area.
 Finite samples can still miss an edge or corner between points.
 
-The inspection capture (schema 4) includes ``contact_gap`` [m] and
+The inspection capture (schema 5) includes ``contact_gap`` [m] and
 ``contact_normal_force`` [N] for each published shape-contact pool record,
 in ``contact_identity`` order. The gap includes the contact offsets. The force
 is the magnitude of the applied normal component after orientation weighting.
 The cloth point-cloud, cable and tet-tet contact pools are not included;
 they report through their own diagnostics.
 ``load_capture`` accepts only the current schema version.
+
+Every contact pair uses ``friction_coefficient`` unless the experimental
+``contact_friction`` option resolves coefficients per shape and pair. With
+``"source": "model"`` each shape uses its ``Model.shape_material_mu``; cloth and
+cable inputs use their own ``friction_coefficient`` and every tet body the
+option's ``tet`` entry, each defaulting to the solver's coefficient. Two sides
+combine by ``combine`` (``"max"`` by default, as MuJoCo treats MJCF assets;
+``"min"``, ``"mean"`` or ``"geometric"``), and ``overrides`` replace the result
+for single unordered pairs:
+
+.. code-block:: python
+
+   solver = SolverMonolithic(
+       model,
+       friction_velocity_scale=0.01,
+       contact_friction={
+           "source": "model",
+           "combine": "max",
+           "overrides": [
+               {"pair": ("box", "plate"), "mu": 0.5},
+               {"pair": ("tet", "ground"), "mu": 0.3},
+               {"pair": (("tet", 1), "ground"), "mu": 0.8},
+           ],
+       },
+   )
+
+A side is a shape index, a unique shape label (full or its last segment),
+``("cloth", i)``, ``("cable", i)``, ``"tet"`` or ``("tet", i)``. All tet bodies
+share the one ``"tet"`` coefficient; an override with ``"tet"`` applies to every
+tet body and one with ``("tet", i)`` to tet body ``i`` only, winning over a
+``"tet"`` override of the same shape (tet bodies are numbered from 0 by their
+smallest particle id, as in ``tet_element_tet`` of the inspection capture). In
+the example, tet body 1 slides on the ground at 0.8 and every other tet body at
+0.3. Tet sides cover contact between a tet body and a shape, while contact
+between tet bodies (``tet_contact``) is frictionless.
+Cable-cable friction keeps its own
+``cable_contact["friction_coefficient"]``. An input's coefficient enters the
+combination like any side: under ``"max"`` an input at 0.2 against a shape at
+0.5 slides at 0.5. Overrides that match no contact sample of the scene are
+rejected; an override between two cloth inputs needs ``cloth_contact`` with
+``inter`` on and the two inputs in compatible worlds (either -1 or equal).
+The coefficients are read once at construction; a changed
+``Model.shape_material_mu`` needs a new solver. With ``"source": "model"`` the
+solver warns about other Model contact material fields it does not read
+(``shape_material_ke``, ``kd``, ``kf``, ``ka``, ``restitution``, ``kh`` and
+``shape_gap``, compared with the ``ModelBuilder`` defaults, ``rigid_gap`` 0.1
+for the gap); Python's default warning filter shows it once per message text
+and calling line in a process.
+
+Torsional and rolling friction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A shape pair whose two sides are rigid bodies, links or static shapes also
+carries torsional and rolling friction when its combined ``mu_torsional`` or
+``mu_rolling`` [m] is positive (tet, cloth and cable contact have none). With
+``"source": "model"`` they come from ``Model.shape_material_mu_torsional`` and
+``shape_material_mu_rolling``, whose ``ModelBuilder`` defaults are positive, so
+material mode turns them on; set them to zero to keep only sliding friction. The
+global mode has no angular coefficients of its own, but an override can give a
+pair ``mu_torsional`` or ``mu_rolling``:
+
+.. code-block:: python
+
+   solver = SolverMonolithic(
+       model,
+       friction_velocity_scale=0.01,
+       angular_friction_velocity_scale=0.1,  # rad/s, the default
+       contact_friction={
+           "overrides": [{"pair": ("wheel", "ground"), "mu": 0.8, "mu_rolling": 0.002}],
+       },
+   )
+
+Each pair has one term per step. Its contact samples in both directions add into
+one load N and one normal n, pointing from b to a (the pair's sides in the contact
+samples' canonical shape order), both taken from the step-start geometry and
+frozen for the step; separate contact patches of the pair merge, so the torsion
+limit is ``mu_t N`` without the lever arm between patches. The normal is the
+load-weighted mean of the sample normals, and the term carries N times the
+coherence ``|sum of the loads times their normals| / N``: a shape pressed from
+two opposite sides within one pair (a peg in a hole) gets little or no angular
+friction about the rounding-defined axis of the cancelling normals. A pair
+unloaded at the step start contributes from the next step on.
+
+With phi the relative rotation of the pair over the step (``Log`` of the second
+body's rotation step transposed times the first's), the energy is
+``mu_t N psi(|n . phi|) + mu_r N psi(|phi - (n . phi) n|)``, where psi is the
+C-IE regularization with the falloff angle ``angular_friction_velocity_scale``
+times dt. The torque reaches ``mu N`` once the relative rotation per step
+exceeds that angle; below it a torque tau creeps at
+``omega_s (1 - sqrt(1 - tau / (mu N)))``, as sliding friction creeps at its
+velocity scale. Mixing torsion and rolling, the torque exceeds ``mu N`` by at
+most the factor ``1 + theta^2 / 24`` for a relative rotation theta per step. The
+term adds to the distributed tangential friction of a contact patch: a flat disk
+spinning on a plane with sliding friction mu also feels about
+``(2 / 3) mu R N`` from the patch.
+
+The term is a potential within the step, so it keeps the energy acceptance
+variational. Its Newton tangent takes the Gauss-Newton curvature of each
+component, except that a torsion or rolling component whose sign reversed against
+the previous Newton iterate takes the curvature of the energy's quadratic upper
+bound, as cable friction does. The torques are added to the published
+``contact_body_force`` and ``contact_joint_force``; ``actor_contact_pairs`` and
+the capture's ``pair_wrench`` hold only the shape contact's forces, and the
+capture's ``angular_pair_*`` fields hold the pair loads, normals, rotations and
+torques. The pair table, its coefficients and the velocity scale are part of the
+checkpoint identity.
 
 Each step's first Newton iterate is the inertial prediction ``x_n + h v_n``.
 When the prediction leaves the local domain of a joint, a rotation or a cable
