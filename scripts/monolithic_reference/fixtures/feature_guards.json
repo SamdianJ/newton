@@ -1805,7 +1805,6 @@
      "TestBitwiseTrace.test_failed_requested_configuration_is_an_error",
      "TestBitwiseTrace.test_fixed_window_protocol_must_be_traced",
      "TestBitwiseTrace.test_floating_hand_factory_steps_on_cpu",
-     "TestBitwiseTrace.test_floating_windows_are_active_on_cuda",
      "TestBitwiseTrace.test_inputs_are_scoped_and_required",
      "TestBitwiseTrace.test_multi_tet_scenes_are_opt_in",
      "TestBitwiseTrace.test_perturbation_must_fire",

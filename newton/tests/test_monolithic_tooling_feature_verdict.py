@@ -211,6 +211,13 @@ class TestFeatureVerdict(unittest.TestCase):
                 record = fv.verdict("cable-criteria", path, expect)
                 self.assertEqual(record["status"], "ERROR")
                 self.assertIn("records no", record["reason"])
+        # The family's own ERROR reason stays next to the identity problem (TT pre-review round 2).
+        no_source = {k: v for k, v in base.items() if k != "source_sha"}
+        path.write_text(json.dumps({**no_source, "verdict": "DIRTY_SOURCE"}))
+        record = fv.verdict("cable-criteria", path, expect)
+        self.assertEqual(record["status"], "ERROR")
+        self.assertIn("DIRTY_SOURCE", record["reason"])
+        self.assertIn("records no source", record["reason"])
         failing = {**base, "verdict": "FAIL", "precision": "fp64"}  # a wrong configuration outranks a failed gate
         path.write_text(json.dumps(failing))
         self.assertEqual(fv.verdict("cable-criteria", path, expect)["status"], "ERROR")

@@ -236,7 +236,8 @@ def verdict(family, result, expect=None):
         status, reason = "FAIL", "a gate failed or was not evaluated"
     problem = identity_problem(record["run"], expect)
     if problem:
-        status, reason = "ERROR", problem
+        reason = f"{reason}; {problem}" if status == "ERROR" and reason else problem  # keep the family's own reason
+        status = "ERROR"
     record.update(status=status, reason=reason, gates=gates)
     return record
 

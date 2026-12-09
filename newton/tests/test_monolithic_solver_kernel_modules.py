@@ -218,6 +218,8 @@ def angular_friction(device, precision):
     from newton.tests import test_monolithic_contact_angular_friction as angular  # noqa: PLC0415
 
     run = angular.sphere_solver(angular.sphere_scene(device), device, precision, GRAPH)
+    if run._angular is None:
+        raise RuntimeError("angular friction is not active in the probe scene")
     state_, control = run.create_state(dt=0.002), run.create_control()
     angular._spin(run, state_, (0.0, 0.0, 2.0))
     return lambda: run.step(state_, state_, control, dt=0.002)
@@ -237,7 +239,13 @@ def pair_friction(device, precision):
         contact_friction={"source": "model"},
     )
     state_, control = run.create_state(dt=0.002), run.create_control()
-    return lambda: run.step(state_, state_, control, dt=0.002)
+
+    def advance():
+        run.step(state_, state_, control, dt=0.002)
+        if len(set(run._contact._batch.all_samples.mu.numpy().tolist())) < 2:
+            raise RuntimeError("the probe's contact samples do not carry per-pair coefficients")
+
+    return advance
 
 
 def cable_friction(device, precision):
@@ -247,6 +255,8 @@ def cable_friction(device, precision):
 
     options = {"pcg_mode": SolverMonolithic.PCGMode.PRODUCTION, "use_cuda_graph": True} if GRAPH else {}
     solver, state_, _ = sliding_fixture(0.3, device, precision=SolverMonolithic.Precision(precision), **options)
+    if not solver._cable_contact.mu:
+        raise RuntimeError("cable friction is not active in the probe scene")
     control = solver.create_control()
     return lambda: solver.step(state_, state_, control, dt=1e-3)
 

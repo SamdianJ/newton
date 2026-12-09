@@ -241,10 +241,12 @@ class TestRegistryCheck(unittest.TestCase):
         bare = ["feature_verdict", "cable-criteria", "{output}/run/criteria.json", "--output", "{output}/verdict.json"]
         fp64 = [*VERDICT_STEP[:4], "fp64", *VERDICT_STEP[5:]]
         no_device = [*VERDICT_STEP[:5], *VERDICT_STEP[7:]]
+        cpu = [*VERDICT_STEP[:6], "cpu", *VERDICT_STEP[7:]]  # a CPU run must not count as CUDA coverage
         for step, message in (
             (bare, "--expect-precision fp32"),
             (fp64, "--expect-precision fp32"),
-            (no_device, "--expect-device"),
+            (no_device, "--expect-device cuda:0"),
+            (cpu, "--expect-device cuda:0"),
         ):
             with self.subTest(step=step):
                 _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=[*command, step])))

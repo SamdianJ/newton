@@ -230,8 +230,8 @@ def _job_problems(label, tier, job, tracked, asset_paths):
 
         if value("--expect-precision") != precision:
             found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-precision {precision}")
-        if not value("--expect-device"):
-            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-device")
+        if value("--expect-device") != "cuda:0":  # the stage and daily jobs are CUDA runs
+            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-device cuda:0")
     seconds = job.get("expected_s")
     if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0):
         found.append(f"{label}: {tier} expected_s must be positive seconds or null")

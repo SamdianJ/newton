@@ -674,8 +674,8 @@ E3_MODULE_ALLOWANCES = {
 }
 
 
-# Retained asset manifest differences E3 accepts: (reference manifest sha256, judged manifest sha256). Claude decision
-# for the user's review, 2026-12-09 (TT stage pre-review): TT-5 (W 0b50d4a4) added the GraspIt hand, 77 files under
+# Retained asset manifest differences E3 accepts: (reference manifest sha256, judged manifest sha256). User decision
+# 2026-12-09 (TT stage pre-review): TT-5 (W 0b50d4a4) added the GraspIt hand, 77 files under
 # data/external/graspit_human_hand and nothing else, which no quick window or traced configuration reads; the traced
 # inputs must still be equal. Any other manifest pair still fails.
 E3_ASSET_ALLOWANCES = {
@@ -844,6 +844,19 @@ def asset_digest(manifest_text, asset):
     return hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest() if lines else None
 
 
+SKIP_KIND_DEVICES = {"cpu-unit": "cpu", "cpu-affected": "cpu", "cuda-affected": "cuda"}
+
+
+def expected_skip_pairs(skip_list):
+    """(device, test id) pairs the expected-skip list allows: a skip listed for a CPU kind excuses only the CPU job."""
+    pairs = set()
+    for entry in (skip_list or {}).get("skips", []):
+        for kind in entry.get("kinds") or []:
+            if kind in SKIP_KIND_DEVICES:
+                pairs.add((SKIP_KIND_DEVICES[kind], entry["id"]))
+    return frozenset(pairs)
+
+
 def judge_e4(
     suite,
     nightly,
@@ -870,7 +883,7 @@ def judge_e4(
     (None when it lists no file of it). Each registered daily job's nightly item must carry the registered ``command``
     and ``assets: {asset: digest}`` for exactly the registered assets, besides its ``inputs``. Each feature's registered
     unit ids must have run in the daily suite on their device and passed, or been skipped with the id in
-    ``expected_skips`` (the expected-skip list at ``head``; TT stage pre-review: a CUDA guard the CUDA job's filter
+    ``expected_skips`` ((device, id) pairs from the expected-skip list at ``head``; TT stage pre-review: a CUDA guard the CUDA job's filter
     missed, P9f-NAME-01, went unnoticed)."""
     fail = _head_fail(head) + list(reference_refusals)
     if not ci_sha or not FULL_SHA.match(ci_sha):
@@ -1085,7 +1098,7 @@ def judge_e4(
                     fail.append(f"registry unit id {test_id} ({device}) did not run in the daily suite")
                 elif not set(found) & set(PASSED):
                     if set(found) == {"SKIPPED"}:
-                        if test_id not in expected_skips:
+                        if (device, test_id) not in expected_skips:
                             fail.append(f"registry unit id {test_id} ({device}) was SKIPPED in the daily suite")
                     else:
                         fail.append(f"registry unit id {test_id} ({device}) is {sorted(found)} in the daily suite")
@@ -1222,7 +1235,7 @@ def main(argv=None):
                 manifest(FEATURE_REGISTRY),
                 show_sha,
                 asset_sha,
-                expected_skips=frozenset(e["id"] for e in (manifest(EXPECTED_SKIPS) or {}).get("skips", [])),
+                expected_skips=expected_skip_pairs(manifest(EXPECTED_SKIPS)),
             )
     except (KeyError, TypeError, AttributeError, ValueError, OSError) as error:
         fail, diagnostic = [f"record field missing or malformed: {error!r}"], []

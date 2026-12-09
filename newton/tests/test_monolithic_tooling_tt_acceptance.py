@@ -1042,8 +1042,14 @@ class TestE4(unittest.TestCase):
             with self.subTest(message):
                 self.assertFails(message, registry={"features": [dict(REGISTRY["features"][0], unit=ids)]})
         allowed = {"features": [dict(REGISTRY["features"][0], unit={"cpu": ["TestA.test_asset"]})]}
-        conclusion, fail, _ = self.judge(registry=allowed, expected_skips=frozenset({"TestA.test_asset"}))
+        conclusion, fail, _ = self.judge(registry=allowed, expected_skips=frozenset({("cpu", "TestA.test_asset")}))
         self.assertEqual(conclusion, "PASS", fail)
+        # A skip allowed on one device does not excuse the other (TT pre-review round 2).
+        self.assertFails(
+            "TestA.test_asset (cpu) was SKIPPED",
+            registry=allowed,
+            expected_skips=frozenset({("cuda", "TestA.test_asset")}),
+        )
 
     def test_known_only_with_reference_known_set_passes(self):
         conclusion, fail, details = self.judge()

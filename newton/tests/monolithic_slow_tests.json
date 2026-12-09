@@ -597,6 +597,57 @@
    ],
    "disposition": "whole",
    "gap": "the fast tier checks completion in FP32 and the reversal tangent, not FP64 convergence after a reversal (user 2026-12-08)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64_cuda",
+   "seconds": {
+    "cuda": 45.8
+   },
+   "reason": "whole: CUDA twin of the FP64 cable pull above the Coulomb limit (seconds: pr tier at 1d176482a)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes_cuda",
+    "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks the slide in FP32 only (Claude 决定，待用户复核 2026-12-09, TT-SLOW-01)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionPull.test_creep_below_the_limit_cuda",
+   "seconds": {
+    "cuda": 40.3
+   },
+   "reason": "whole: CUDA twin of the cable pull below the Coulomb limit (seconds: pr tier at 1d176482a)",
+   "guarded_by": [
+    "TestMonolithicCableFriction.test_lagged_planar_sliding_cuda",
+    "TestMonolithicCableFriction.test_published_sliding_force_and_zero_identity"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test holds a cable below the limit over a rollout; the daily runs P9f E1 (Claude 决定，待用户复核 2026-12-09, TT-SLOW-01)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges_cuda",
+   "seconds": {
+    "cuda": 33.9
+   },
+   "reason": "whole: CUDA twin of the FP64 pull just above the limit (seconds: pr tier at 1d176482a)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes_cuda"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks completion in FP32, not FP64 convergence near the limit (Claude 决定，待用户复核 2026-12-09, TT-SLOW-01)"
+  },
+  {
+   "id": "TestMonolithicCableFrictionReversal.test_reversed_slide_converges_cuda",
+   "seconds": {
+    "cuda": 36.3
+   },
+   "reason": "whole: CUDA twin of the FP64 slide after a reversal (seconds: pr tier at 1d176482a)",
+   "guarded_by": [
+    "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes_cuda",
+    "TestMonolithicCableFrictionGaps.test_tangent_majorizes_only_where_the_slip_reversed"
+   ],
+   "disposition": "whole",
+   "gap": "the fast tier checks completion in FP32 and the reversal tangent, not FP64 convergence after a reversal (Claude 决定，待用户复核 2026-12-09, TT-SLOW-01)"
   }
  ]
 }
