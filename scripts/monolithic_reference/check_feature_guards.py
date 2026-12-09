@@ -35,8 +35,10 @@ publication), then ``PROBLEM`` lines: a unit id not collected on its device, a d
 none of, a pr case not in the manifest, an input that is not a tracked file or not used by the command, an asset not
 in the asset manifest, a malformed entry. With ``--base REF``, ``WEAKENED`` lines list what the registry committed at REF guarded that this one does not
 (a feature, a unit id, a pr case, a daily or weekly job, input, command step or asset, a new exemption): reported,
-not errors, since the guard hook asks the user before such a change; a base without a registry is said so. Exit 1
-when there is a PROBLEM, 2 when REF does not resolve, a file cannot be read or test collection fails.
+not errors, since such a change is a recorded decision (the guard hook notes it); a base without a registry is said
+so. The slow list's ``guarded_by`` ids must be collected fast tests (``test_tiers.guard_problems``): a guard that is
+not collected or is itself slow is a PROBLEM. Exit 1 when there is a PROBLEM, 2 when REF does not resolve, a file
+cannot be read or test collection fails.
 """
 
 import argparse
@@ -218,6 +220,18 @@ def _job_problems(label, tier, job, tracked, asset_paths):
         not steps or steps[-1][0] != "feature_verdict" or steps[-1][-2:] != ["--output", VERDICT]
     ):
         found.append(f"{label}: {tier} job {job['job']} must end with feature_verdict ... --output {VERDICT}")
+    elif "::feature/" in job["job"]:
+        # The verdict refuses a run of another precision or device (TT stage pre-review): it must name the job's own.
+        precision = job["job"].split("::")[1]
+        verdict_step = steps[-1]
+
+        def value(flag):
+            return verdict_step[verdict_step.index(flag) + 1] if flag in verdict_step[:-1] else None
+
+        if value("--expect-precision") != precision:
+            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-precision {precision}")
+        if not value("--expect-device"):
+            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-device")
     seconds = job.get("expected_s")
     if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0):
         found.append(f"{label}: {tier} expected_s must be positive seconds or null")
@@ -389,10 +403,14 @@ def main(argv=None):
     pr_cases = {f"{c['id']}/{c['precision']}" for c in manifest.get("cases", [])}
     tracked = set(_git("ls-files").stdout.splitlines())
     summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded)
+    slow_found, unchecked = test_tiers.guard_problems(test_tiers.slow_tests(), collected)
+    found += slow_found
     for line in summary:
         print(line)
     if "cuda" not in collected:
         print("NOTE no CUDA on this machine: the CUDA unit ids were not checked")
+    if unchecked:
+        print(f"NOTE {len(unchecked)} slow-list guards were not checked without CUDA: {unchecked[:3]}")
     for feature, (_, exempt) in sorted(guards(registry).items()):
         for item in sorted(e for e in exempt if "-pending-asset:" in e):
             print(f"NOTE {feature} {item}: not in {ASSET_MANIFEST} yet (approved as pending)")

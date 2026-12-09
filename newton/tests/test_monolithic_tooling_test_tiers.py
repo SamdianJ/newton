@@ -351,6 +351,32 @@ class TestTestTiers(unittest.TestCase):
         self.repo.lists(slow=[{**entry, "disposition": "whole", "gap": "no fast test covers it"}])
         self.assertEqual(list(test_tiers.slow_tests()), ["TestJoint.test_joint"])
 
+    def test_slow_guards_must_be_collected_fast_tests(self):
+        """TT stage pre-review: a renamed or removed guard left a slow test without a fast guard and nothing reported
+        it. A guard must be collected on some device and must not itself be slow; without a CUDA collection the
+        guards it cannot see are unchecked, not problems."""
+        slow = {
+            "TestA.test_long_cpu": {"guarded_by": ["TestA.test_short_cpu", "TestA.test_short_cuda_0"]},
+            "TestB.test_long": {"guarded_by": ["TestB.test_renamed"]},
+            "TestC.test_long": {"guarded_by": ["TestA.test_long_cpu"]},
+        }
+        collected = {
+            "cpu": ["TestA.test_short_cpu", "TestA.test_long_cpu", "TestC.test_long"],
+            "cuda": ["TestA.test_short_cuda_0"],
+        }
+        problems, unchecked = test_tiers.guard_problems(slow, collected)
+        self.assertEqual(
+            problems,
+            [
+                "slow test TestB.test_long: guard TestB.test_renamed is not collected",
+                "slow test TestC.test_long: guard TestA.test_long_cpu is itself a slow test",
+            ],
+        )
+        self.assertEqual(unchecked, [])
+        problems, unchecked = test_tiers.guard_problems(slow, {"cpu": collected["cpu"]})
+        self.assertEqual(unchecked, ["TestA.test_short_cuda_0", "TestB.test_renamed"])
+        self.assertEqual(problems, ["slow test TestC.test_long: guard TestA.test_long_cpu is itself a slow test"])
+
     def test_deleted_module_selects_its_importers(self):
         git(self.repo.root, "rm", "-q", "newton/_src/solvers/monolithic/joint.py")
         git(self.repo.root, "commit", "-qm", "delete joint")

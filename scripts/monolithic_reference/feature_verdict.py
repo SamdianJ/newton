@@ -3,7 +3,8 @@
 
 """One verdict format for every registered feature E2E job (stage TT, TT-5).
 
-    python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT --output VERDICT
+    python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT [--expect-precision P] [--expect-device D]
+        --output VERDICT
 
 The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
 formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
@@ -14,7 +15,10 @@ CI daily and weekly jobs read, so a newly registered E2E needs no CI change:
      "status": "PASS" | "FAIL" | "ERROR", "reason": "..." | null,
      "gates": {name: {"passed": true | false | null, "value": ..., "limit": ...}}}
 
-``PASS`` needs the runner's own verdict to be its acceptance pass and every gate passed; ``FAIL`` is a failed gate or
+The run must be of the evaluating checkout's HEAD and, when given, of the expected precision and device: a result
+that records another source, precision or device, or none, is ERROR whatever its gates say (a runner that fell back
+to CPU or FP64, or a stale result, says nothing about this run; TT stage pre-review). ``PASS`` needs the runner's own
+verdict to be its acceptance pass and every gate passed; ``FAIL`` is a failed gate or
 an incomplete run; ``ERROR`` is a missing or unreadable result or a verdict that is not a physical one (an identity or
 configuration verdict such as a dirty source, draft gates or a non-acceptance run): the run says nothing about the
 feature. A gate the result could not evaluate has ``passed: null``. Families:
@@ -27,7 +31,9 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
-  on completing with no hard failure (user D2, 2026-12-07).
+  on completing every planned step with no hard failure (user D2, 2026-12-07).
+
+Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
 
 Exit 0 when the verdict was written (whatever its status), 2 on a usage error.
 """
@@ -36,12 +42,24 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 import sys
 from pathlib import Path
 
 SCHEMA = "feature-verdict/1"
 EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied when the run records them (_run_identity)
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class DuplicateCheck(ValueError):
+    """A result lists one check name twice."""
+
+
+def checkout_head():
+    """The HEAD of the checkout this tool runs from, which is the source the job ran (None when unreadable)."""
+    done = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return done.stdout.strip() if done.returncode == 0 else None
 
 
 def _number(value):
@@ -81,6 +99,8 @@ def _floating(data):
     gates = {}
     for check in data.get("checks") or []:
         result = check.get("result")
+        if check.get("name") in gates:
+            raise DuplicateCheck(f"check {check.get('name')!r} is listed twice")
         gates[check.get("name")] = _gate(
             None if result == "NOT_RUN" else result == "PASS", check.get("value"), check.get("limit")
         )
@@ -114,7 +134,13 @@ def _cloth(data):
     counts = data.get("publication_counts") or {}
     hard = counts.get("HARD_FAILURE")
     gates = {
-        "complete": _gate(data.get("status") == "COMPLETE", data.get("published_steps"), data.get("planned_steps")),
+        "complete": _gate(
+            data.get("status") == "COMPLETE"
+            and data.get("published_steps") is not None
+            and data.get("published_steps") == data.get("planned_steps"),
+            data.get("published_steps"),
+            data.get("planned_steps"),
+        ),
         "hard_failures": _gate(None if hard is None else hard == 0 and not data.get("error"), hard, 0),
     }
     if data.get("status") not in ("COMPLETE", "PARTIAL", "HARD_FAILURE"):
@@ -128,8 +154,13 @@ def _run_identity(data, path):
     """The run's source sha, precision, device and status as the result records them: top-level keys (tet, cable,
     admittance), the nested ``run`` of a floating-hand verdict, or the ``manifest.json`` beside a cloth summary."""
     found = {key: data[key] for key in RUN_KEYS if key in data}
+    for alias in ("commit", "source_head"):  # admittance summaries; the GraspIt hand summary
+        if "source_sha" not in found and isinstance(data.get(alias), str):
+            found["source_sha"] = data[alias]
     nested = data.get("run") if isinstance(data.get("run"), dict) else {}
     found.update({key: nested[key] for key in RUN_KEYS if key in nested and key not in found})
+    configuration = nested.get("configuration") if isinstance(nested.get("configuration"), dict) else {}
+    found.update({k: configuration[k] for k in ("precision", "device") if k in configuration and k not in found})
     manifest_path = Path(path).with_name("manifest.json")
     if manifest_path.is_file():
         try:
@@ -157,8 +188,23 @@ FAMILIES = {
 }
 
 
-def verdict(family, result):
-    """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``."""
+def identity_problem(run, expect):
+    """Why the run identity does not match ``expect`` ({source_sha, precision, device}; a value of None is not
+    checked), or None."""
+    words = {"source_sha": "source", "precision": "precision", "device": "device"}
+    for key, wanted in (expect or {}).items():
+        if wanted is None:
+            continue
+        if key not in run:
+            return f"the result records no {words[key]}; expected {wanted}"
+        if run[key] != wanted:
+            return f"the result is of {words[key]} {run[key]}, expected {wanted}"
+    return None
+
+
+def verdict(family, result, expect=None):
+    """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``; ``expect`` holds the source,
+    precision and device the run must record."""
     record = {
         "schema": SCHEMA,
         "family": family,
@@ -181,9 +227,16 @@ def verdict(family, result):
         record["reason"] = f"result {path} is not a JSON object"
         return record
     record["run"] = _run_identity(data, path)
-    status, reason, gates = FAMILIES[family](data)
+    try:
+        status, reason, gates = FAMILIES[family](data)
+    except DuplicateCheck as error:
+        record["reason"] = str(error)
+        return record
     if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
         status, reason = "FAIL", "a gate failed or was not evaluated"
+    problem = identity_problem(record["run"], expect)
+    if problem:
+        status, reason = "ERROR", problem
     record.update(status=status, reason=reason, gates=gates)
     return record
 
@@ -192,9 +245,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("family", choices=sorted(FAMILIES))
     parser.add_argument("result", type=Path, help="the runner's or judge's result file")
+    parser.add_argument("--expect-precision", help="the precision the registered job runs (fp32 or fp64)")
+    parser.add_argument("--expect-device", help="the device the registered job runs (cuda:0)")
     parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
     args = parser.parse_args(argv)
-    record = verdict(args.family, args.result)
+    head = checkout_head()
+    expect = {
+        "source_sha": head or "<unreadable HEAD of the evaluating checkout>",
+        "precision": args.expect_precision,
+        "device": args.expect_device,
+    }
+    record = verdict(args.family, args.result, expect)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
     print(f"FEATURE_VERDICT {record['status']} {args.output}" + (f": {record['reason']}" if record["reason"] else ""))

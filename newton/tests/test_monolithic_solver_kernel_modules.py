@@ -213,6 +213,44 @@ def mesh_contact(device, precision):
     return advance
 
 
+def angular_friction(device, precision):
+    # A spinning sphere on the ground with Model torsional and rolling coefficients (contact_angular, P9f).
+    from newton.tests import test_monolithic_contact_angular_friction as angular  # noqa: PLC0415
+
+    run = angular.sphere_solver(angular.sphere_scene(device), device, precision, GRAPH)
+    state_, control = run.create_state(dt=0.002), run.create_control()
+    angular._spin(run, state_, (0.0, 0.0, 2.0))
+    return lambda: run.step(state_, state_, control, dt=0.002)
+
+
+def pair_friction(device, precision):
+    # Per-pair Model coefficients on rigid-static, R-R, A-R and A-A pairs (contact mu table, P9f).
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+    from newton.tests import test_monolithic_contact_material_mu as material  # noqa: PLC0415
+
+    model, _ = material.rigid_scene(device)
+    run = material.solver_for(
+        model,
+        device,
+        precision=SolverMonolithic.Precision(precision),
+        use_cuda_graph=GRAPH,
+        contact_friction={"source": "model"},
+    )
+    state_, control = run.create_state(dt=0.002), run.create_control()
+    return lambda: run.step(state_, state_, control, dt=0.002)
+
+
+def cable_friction(device, precision):
+    # An upper strand sliding on a fixed lower one with cable friction (cable_friction, P9f).
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+    from newton.tests.test_monolithic_cable_friction import sliding_fixture  # noqa: PLC0415
+
+    options = {"pcg_mode": SolverMonolithic.PCGMode.PRODUCTION, "use_cuda_graph": True} if GRAPH else {}
+    solver, state_, _ = sliding_fixture(0.3, device, precision=SolverMonolithic.Precision(precision), **options)
+    control = solver.create_control()
+    return lambda: solver.step(state_, state_, control, dt=1e-3)
+
+
 def bench(cls, *args, **kwargs):
     def build(device, precision):
         run = cls(*args, device=device, pcg_mode="production", use_cuda_graph=GRAPH, precision=precision, **kwargs)
@@ -237,6 +275,9 @@ SCENES = {
     "multi-tet": traced("multi-e1-off"),
     "self-collision": self_collision,
     "mesh-contact": mesh_contact,
+    "angular-friction": angular_friction,
+    "pair-friction": pair_friction,
+    "cable-friction": cable_friction,
 }
 errors, ran = {}, []
 selected = sys.argv[2].split(",")
@@ -275,6 +316,9 @@ print("PROBE " + json.dumps({
 # the import-time checks run in both.
 MATERIAL_SCENES = ("tet-cantilever", "cable-cantilever", "cloth-patch", "actor-coupling")
 CONTACT_SCENES = ("single-cube", "multi-tet", "self-collision", "mesh-contact")
+# P9f's friction paths (TT stage pre-review: the probe had none, so a CUDA-only friction launch outside the declared
+# overloads would rebuild its module unnoticed).
+FRICTION_SCENES = ("angular-friction", "pair-friction", "cable-friction")
 
 
 def probe(device, scenes):
@@ -299,7 +343,9 @@ class TestMonolithicKernelModules(unittest.TestCase):
     def check(self, report, scenes):
         self.assertEqual(report["errors"], {}, "representative scenes must build and step")
         self.assertEqual(len(report["ran"]), scenes, report["ran"])
-        self.assertEqual(sorted(MATERIAL_SCENES + CONTACT_SCENES), report["all_scenes"], "every scene in one group")
+        self.assertEqual(
+            sorted(MATERIAL_SCENES + CONTACT_SCENES + FRICTION_SCENES), report["all_scenes"], "every scene in one group"
+        )
         self.assertGreater(report["modules"], 40)
         self.assertEqual(report["undeclared"], [], "generic kernels without overloads at import")
         # A kernel whose generic parameters carry no float is precision-independent; one precision must be listed.
@@ -353,9 +399,16 @@ class TestMonolithicKernelModules(unittest.TestCase):
     def test_modules_complete_after_material_scenes_cuda(self):
         self.check(probe("cuda:0", MATERIAL_SCENES), scenes=8)
 
+    def test_modules_complete_after_friction_scenes_cpu(self):
+        self.check(probe("cpu", FRICTION_SCENES), scenes=6)
+
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
     def test_modules_complete_after_contact_scenes_cuda(self):
         self.check(probe("cuda:0", CONTACT_SCENES), scenes=7)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_modules_complete_after_friction_scenes_cuda(self):
+        self.check(probe("cuda:0", FRICTION_SCENES), scenes=6)
 
 
 if __name__ == "__main__":

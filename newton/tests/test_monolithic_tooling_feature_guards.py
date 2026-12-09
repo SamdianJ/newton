@@ -27,7 +27,17 @@ TRACKED = {
     f"{M}/check_b.py",
     f"{M}/feature_verdict.py",
 }
-VERDICT_STEP = ["feature_verdict", "cable-criteria", "{output}/run/criteria.json", "--output", "{output}/verdict.json"]
+VERDICT_STEP = [
+    "feature_verdict",
+    "cable-criteria",
+    "{output}/run/criteria.json",
+    "--expect-precision",
+    "fp32",
+    "--expect-device",
+    "cuda:0",
+    "--output",
+    "{output}/verdict.json",
+]
 APPROVED = {"reason": "no E2E of its own", "approved": "user 2026-12-07"}
 ASSETS = {"data/inputs/a/mesh.obj", "data/inputs/a/sdf.npz", "data/inputs/tolerances.json"}
 SLOW = {"cpu": {"TestA.test_y", "TestB.test_slow"}, "cuda": set()}
@@ -223,6 +233,22 @@ class TestRegistryCheck(unittest.TestCase):
         wrong = [*command, [*VERDICT_STEP[:-1], "{output}/run/verdict.json"]]
         _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=wrong)))
         self.assertTrue(any("must end with feature_verdict" in p for p in problems), problems)
+
+    def test_the_feature_verdict_checks_the_job_precision_and_device(self):
+        """TT stage pre-review: the verdict step names the precision of the job's tier and a device, so a run that
+        fell back to another precision or device is ERROR, not coverage."""
+        command = [["run_a", "--recipe", "fixtures/a.json", "--gates", "fixtures/g.json", "--out", "{output}/run"]]
+        bare = ["feature_verdict", "cable-criteria", "{output}/run/criteria.json", "--output", "{output}/verdict.json"]
+        fp64 = [*VERDICT_STEP[:4], "fp64", *VERDICT_STEP[5:]]
+        no_device = [*VERDICT_STEP[:5], *VERDICT_STEP[7:]]
+        for step, message in (
+            (bare, "--expect-precision fp32"),
+            (fp64, "--expect-precision fp32"),
+            (no_device, "--expect-device"),
+        ):
+            with self.subTest(step=step):
+                _, problems = check(registry(**daily(job="stage::fp32::feature/a", command=[*command, step])))
+                self.assertTrue(any(message in p for p in problems), problems)
 
     def test_extra_jobs(self):
         """Extra jobs (a feature's other stage E2Es) are named under the feature, carry a role and open items, and are

@@ -150,6 +150,93 @@ class TestFeatureVerdict(unittest.TestCase):
             {"source_sha": "c" * 40, "precision": "fp32", "device": "cuda:0"},
         )
 
+    def test_run_identity_from_admittance_and_friction_layouts(self):
+        """Admittance summaries record the source as `commit`; friction verdicts nest precision and device in
+        run.configuration."""
+        admittance = {
+            "passed": True,
+            "gates": {"complete": True},
+            "commit": "a" * 40,
+            "precision": "fp32",
+            "device": "cuda:0",
+        }
+        self.assertEqual(
+            self.read("admittance-summary", admittance)["run"],
+            {"source_sha": "a" * 40, "precision": "fp32", "device": "cuda:0"},
+        )
+        graspit = {**admittance, "source_head": "c" * 40}
+        del graspit["commit"]
+        self.assertEqual(self.read("admittance-summary", graspit)["run"]["source_sha"], "c" * 40)
+        friction = {
+            "verdict": "PASS",
+            "checks": [],
+            "run": {
+                "source_sha": "b" * 40,
+                "configuration": {"precision": "fp32", "device": "cuda:0", "use_cuda_graph": True},
+            },
+        }
+        self.assertEqual(
+            self.read("friction-verdict", friction)["run"],
+            {"source_sha": "b" * 40, "precision": "fp32", "device": "cuda:0"},
+        )
+
+    def test_a_result_of_another_source_precision_or_device_is_an_error(self):
+        """TT stage pre-review: the run identity was copied but never checked, so a runner that fell back to CPU or
+        FP64, or a stale result of another source, still counted as an FP32 CUDA daily PASS."""
+        base = {
+            "verdict": "PASS",
+            "run_status": "COMPLETE",
+            "gates": {},
+            "source_sha": "a" * 40,
+            "precision": "fp32",
+            "device": "cuda:0",
+        }
+        expect = {"source_sha": "a" * 40, "precision": "fp32", "device": "cuda:0"}
+        path = Path(self.folder.name) / "criteria.json"
+        path.write_text(json.dumps(base))
+        self.assertEqual(fv.verdict("cable-criteria", path, expect)["status"], "PASS")
+        for change, words in (
+            ({"source_sha": "b" * 40}, "source"),
+            ({"precision": "fp64"}, "precision"),
+            ({"device": "cpu"}, "device"),
+        ):
+            with self.subTest(change):
+                path.write_text(json.dumps({**base, **change}))
+                record = fv.verdict("cable-criteria", path, expect)
+                self.assertEqual(record["status"], "ERROR")
+                self.assertIn(words, record["reason"])
+        for missing in ("source_sha", "precision", "device"):
+            with self.subTest(missing=missing):
+                path.write_text(json.dumps({k: v for k, v in base.items() if k != missing}))
+                record = fv.verdict("cable-criteria", path, expect)
+                self.assertEqual(record["status"], "ERROR")
+                self.assertIn("records no", record["reason"])
+        failing = {**base, "verdict": "FAIL", "precision": "fp64"}  # a wrong configuration outranks a failed gate
+        path.write_text(json.dumps(failing))
+        self.assertEqual(fv.verdict("cable-criteria", path, expect)["status"], "ERROR")
+
+    def test_duplicate_check_names_are_an_error(self):
+        """A failing check must not hide behind a passing one of the same name (TT stage pre-review)."""
+        checks = [
+            {"name": "x", "result": "FAIL", "value": 1, "limit": 0},
+            {"name": "x", "result": "PASS", "value": 0, "limit": 0},
+        ]
+        for family in ("floating-verdict", "friction-verdict"):
+            with self.subTest(family):
+                record = self.read(family, {"verdict": "FAIL", "checks": checks})
+                self.assertEqual(record["status"], "ERROR")
+                self.assertIn("twice", record["reason"])
+
+    def test_cloth_complete_needs_every_planned_step(self):
+        """COMPLETE with fewer published than planned steps is not complete (TT stage pre-review)."""
+        short = {
+            "status": "COMPLETE",
+            "published_steps": 749,
+            "planned_steps": 750,
+            "publication_counts": {"HARD_FAILURE": 0},
+        }
+        self.assertVerdict(self.read("cloth-observation", short), "FAIL", {"complete": False, "hard_failures": True})
+
     def test_missing_or_unreadable_result_is_an_error(self):
         record = fv.verdict("tet-criteria", Path(self.folder.name) / "absent.json")
         self.assertEqual((record["status"], record["result"]), ("ERROR", None))
@@ -161,7 +248,28 @@ class TestFeatureVerdict(unittest.TestCase):
         data = {"verdict": "FAIL", "run_status": "COMPLETE", "source_sha": "a" * 40, "precision": "fp32"}
         result.write_text(json.dumps({**data, "gates": {"x": {"value": float("nan"), "pass": False}}}))
         output = Path(self.folder.name) / "out" / "verdict.json"
-        self.assertEqual(fv.main(["cable-criteria", str(result), "--output", str(output)]), 0)
+        saved = fv.checkout_head
+        fv.checkout_head = lambda: "a" * 40  # the evaluating checkout is the run's source
+        try:
+            argv = ["cable-criteria", str(result), "--expect-precision", "fp32", "--output", str(output)]
+            self.assertEqual(fv.main(argv), 0)
+            record = json.loads(output.read_text())
+            self.assertEqual(record["status"], "FAIL")
+            fv.checkout_head = lambda: "b" * 40  # a result left by another source
+            self.assertEqual(fv.main(argv), 0)
+            self.assertEqual(json.loads(output.read_text())["status"], "ERROR")
+            fv.checkout_head = lambda: "a" * 40
+            self.assertEqual(fv.main([*argv[:2], "--expect-precision", "fp64", "--output", str(output)]), 0)
+            self.assertEqual(json.loads(output.read_text())["status"], "ERROR")
+        finally:
+            fv.checkout_head = saved
+        self.assertEqual(fv.main([*argv[:2], "--expect-precision", "fp32", "--output", str(output)]), 0)
+        self.assertEqual(json.loads(output.read_text())["status"], "ERROR")  # this checkout's HEAD is not "a" * 40
+        fv.checkout_head = lambda: "a" * 40
+        try:
+            fv.main(argv)
+        finally:
+            fv.checkout_head = saved
         record = json.loads(output.read_text())
         self.assertEqual(record["status"], "FAIL")
         self.assertEqual(record["evaluator"]["sha256"], fv.EVALUATOR_SHA256)

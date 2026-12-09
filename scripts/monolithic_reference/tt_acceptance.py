@@ -51,8 +51,8 @@ it DIAGNOSTIC.
 
 E3 compares the traces itself with ``tet_bitwise_trace``: the reference trace of trunk
 ``REFERENCE_SHA`` and the trace of the judged commit, both written by the current trace
-tool, with equal assets and inputs, no scene-builder module difference other than one pinned
-in ``E3_MODULE_ALLOWANCES`` (both sides' bytes pinned), clean ``newton/`` trees and no identity drift; every traced input and scene-builder module
+tool, with equal assets (or the manifest pair pinned in ``E3_ASSET_ALLOWANCES``) and inputs, no
+scene-builder module difference other than one pinned in ``E3_MODULE_ALLOWANCES`` (both sides' bytes pinned), clean ``newton/`` trees and no identity drift; every traced input and scene-builder module
 must equal its bytes committed at the traced side's HEAD. Every quick window must be
 IDENTICAL in FP64 and FP32 for its full length in ``quick_cases_v1.json``; the CPU
 diagnostic configurations ``CPU_CONFIGURATIONS`` must be IDENTICAL, and a difference in any
@@ -98,6 +98,7 @@ TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 TOOL_PATH = "scripts/monolithic_reference/tt_acceptance.py"
 REFERENCE_SHA = "765ac1e11869895bbc6edffdb6605846aaac964e"
+EXPECTED_SKIPS = "newton/tests/monolithic_expected_skips.json"  # runtime skips a registered unit id may have (E4)
 TRUNK_BRANCH = "SamiulJ/monolithic-refactor"
 # The pr tier keeps the transitive CUDA selection since the trunk merge base, which a stage touching solver modules
 # makes nearly the whole CUDA unit set (29 min at TT-3); user decision 2026-12-07: 60 min, full coverage.
@@ -673,6 +674,18 @@ E3_MODULE_ALLOWANCES = {
 }
 
 
+# Retained asset manifest differences E3 accepts: (reference manifest sha256, judged manifest sha256). Claude decision
+# for the user's review, 2026-12-09 (TT stage pre-review): TT-5 (W 0b50d4a4) added the GraspIt hand, 77 files under
+# data/external/graspit_human_hand and nothing else, which no quick window or traced configuration reads; the traced
+# inputs must still be equal. Any other manifest pair still fails.
+E3_ASSET_ALLOWANCES = {
+    (
+        "35ecb17f08fed8b7805fd99bf85444fa2ef598acebaf6befd92a8649ccd75643",
+        "924d9311259e21df7b142e8786a05a6f5aa5e0d6412fdba55b3a117ce0eb0be0",
+    ),
+}
+
+
 def module_differences(tool, reference, judged):
     """(refused, allowed): differing scene-builder modules, split by whether ``E3_MODULE_ALLOWANCES`` pins exactly
     the reference and judged bytes; ``allowed`` maps each to its [reference, judged] sha256."""
@@ -707,8 +720,13 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show
         fail.append(f"reference trace is of {reference['identity']['checkout_head']}, expected {REFERENCE_SHA}")
     if judged["identity"]["checkout_head"] != head:
         fail.append(f"judged trace is of {judged['identity']['checkout_head']}, expected {head}")
+    allowed_assets = None
     if not tool.assets_equal(reference, judged):
-        fail.append("retained asset manifests differ")
+        pair = tuple((report["identity"].get("assets") or {}).get("manifest_sha256") for report in (reference, judged))
+        if pair in E3_ASSET_ALLOWANCES:
+            allowed_assets = list(pair)
+        else:
+            fail.append("retained asset manifests differ")
     if tool.inputs_differ(reference, judged):
         fail.append(f"trace inputs differ: {tool.inputs_differ(reference, judged)}")
     refused, allowed = module_differences(tool, reference, judged)
@@ -767,6 +785,7 @@ def judge_e3(reference, judged, perturbed, head, manifest, trace_tool=None, show
         "quick_windows": {key: scenes.get(key, {}).get("verdict") for key in expected},
         "trace_tool_sha256": current,
         "allowed_module_differences": allowed,
+        "allowed_asset_difference": allowed_assets,
     }
     return fail, [], details
 
@@ -837,6 +856,7 @@ def judge_e4(
     registry,
     show_sha,
     asset_sha,
+    expected_skips=frozenset(),
 ):
     """E4 from the suite and nightly records of one manual nightly: (fail, diagnostic, details).
 
@@ -848,7 +868,10 @@ def judge_e4(
     committed at ``head`` (None when absent); ``show_sha(path)`` is the sha256 of ``path`` committed at ``head`` (None
     when absent) and ``asset_sha(asset)`` the ``asset_digest`` of an asset in the asset manifest committed at ``head``
     (None when it lists no file of it). Each registered daily job's nightly item must carry the registered ``command``
-    and ``assets: {asset: digest}`` for exactly the registered assets, besides its ``inputs``."""
+    and ``assets: {asset: digest}`` for exactly the registered assets, besides its ``inputs``. Each feature's registered
+    unit ids must have run in the daily suite on their device and passed, or been skipped with the id in
+    ``expected_skips`` (the expected-skip list at ``head``; TT stage pre-review: a CUDA guard the CUDA job's filter
+    missed, P9f-NAME-01, went unnoticed)."""
     fail = _head_fail(head) + list(reference_refusals)
     if not ci_sha or not FULL_SHA.match(ci_sha):
         fail.append(f"--ci-sha must be a full 40-hex SHA, got {ci_sha!r}")
@@ -1047,6 +1070,25 @@ def judge_e4(
                 fail.append(
                     f"registry job {job}: asset {asset} not used at its {ASSET_MANIFEST} digest at the judged commit"
                 )
+    suite_items = {}
+    for item in suite.get("items", []):
+        job, _, rest = item.get("id", "").partition("::")
+        parts = rest.split(".")
+        if job in ("cpu", "cuda") and len(parts) >= 2:
+            suite_items.setdefault((job, ".".join(parts[-2:])), []).append(item.get("classification"))
+    for feature in (registry or {}).get("features", []):
+        unit = feature.get("unit") if isinstance(feature.get("unit"), dict) else {}
+        for device in ("cpu", "cuda"):
+            for test_id in unit.get(device) or []:
+                found = suite_items.get((device, test_id))
+                if not found:
+                    fail.append(f"registry unit id {test_id} ({device}) did not run in the daily suite")
+                elif not set(found) & set(PASSED):
+                    if set(found) == {"SKIPPED"}:
+                        if test_id not in expected_skips:
+                            fail.append(f"registry unit id {test_id} ({device}) was SKIPPED in the daily suite")
+                    else:
+                        fail.append(f"registry unit id {test_id} ({device}) is {sorted(found)} in the daily suite")
     if (nightly.get("options") or {}).get("precisions") != ["fp32"]:
         fail.append(f"nightly stage precisions {(nightly.get('options') or {}).get('precisions')}, expected ['fp32']")
     return fail, [], details
@@ -1180,6 +1222,7 @@ def main(argv=None):
                 manifest(FEATURE_REGISTRY),
                 show_sha,
                 asset_sha,
+                expected_skips=frozenset(e["id"] for e in (manifest(EXPECTED_SKIPS) or {}).get("skips", [])),
             )
     except (KeyError, TypeError, AttributeError, ValueError, OSError) as error:
         fail, diagnostic = [f"record field missing or malformed: {error!r}"], []

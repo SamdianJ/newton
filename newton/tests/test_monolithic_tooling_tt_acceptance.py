@@ -816,6 +816,32 @@ class TestE3(unittest.TestCase):
         fail, _ = self.judge(**kwargs)
         self.assertTrue(any(text in f for f in fail), fail)
 
+    def test_only_the_pinned_asset_manifest_difference_is_accepted(self):
+        """TT stage pre-review: TT-5 added the GraspIt hand to the retained asset manifest (77 files under
+        data/external/graspit_human_hand, none read by a quick window), so the manifests of 765ac1e1 and TT differ.
+        E3 accepts exactly that pinned pair; the traced inputs must still be equal, and any other manifest fails."""
+        ((reference_sha, judged_sha),) = tt.E3_ASSET_ALLOWANCES
+        reference, judged, perturbed = _report(tt.REFERENCE_SHA), _report(HEAD), _perturbed()
+        for report, sha in ((reference, reference_sha), (perturbed, reference_sha), (judged, judged_sha)):
+            report["identity"]["assets"]["manifest_sha256"] = sha
+        fail, details = self.judge(reference=reference, judged=judged, perturbed=perturbed)
+        self.assertEqual(fail, [])
+        self.assertEqual(details["allowed_asset_difference"], [reference_sha, judged_sha])
+        for other in ("x" * 64, reference_sha[::-1]):
+            with self.subTest(other=other):
+                changed = _report(HEAD)
+                changed["identity"]["assets"]["manifest_sha256"] = other
+                self.assertFails(
+                    "retained asset manifests differ", reference=reference, judged=changed, perturbed=perturbed
+                )
+        swapped = _report(tt.REFERENCE_SHA)
+        swapped["identity"]["assets"]["manifest_sha256"] = judged_sha
+        mirrored = _report(HEAD)
+        mirrored["identity"]["assets"]["manifest_sha256"] = reference_sha
+        self.assertFails("retained asset manifests differ", reference=swapped, judged=mirrored)
+        fail, details = self.judge()
+        self.assertEqual((fail, details["allowed_asset_difference"]), ([], None))
+
     def test_identical_full_windows_pass(self):
         fail, details = self.judge()
         self.assertEqual(fail, [])
@@ -974,6 +1000,7 @@ class TestE4(unittest.TestCase):
         registry="default",
         show_sha=REGISTRY_INPUTS.get,
         asset_sha=REGISTRY_ASSETS.get,
+        expected_skips=frozenset(),
     ):
         reference_stage = _record("stage", known=("stage::fp32::cable-cantilever", "stage::fp64::helix"))
         reference_suite = _record("suite", "CLEAN_WITH_RETRIES", known=())
@@ -989,6 +1016,7 @@ class TestE4(unittest.TestCase):
             REGISTRY if registry == "default" else registry,
             show_sha,
             asset_sha,
+            expected_skips=expected_skips,
         )
         return tt._conclusion(fail, diagnostic), fail, details
 
@@ -996,6 +1024,26 @@ class TestE4(unittest.TestCase):
         conclusion, fail, _ = self.judge(**kwargs)
         self.assertEqual(conclusion, "FAIL")
         self.assertTrue(any(text in f for f in fail), fail)
+
+    def test_e4_registered_unit_ids_ran_in_the_daily_suite(self):
+        """TT stage pre-review: a registered unit guard that the suite never ran (a CUDA test the CUDA job's -k filter
+        misses, P9f-NAME-01) went unnoticed. Each registered id must run in its device's suite job and pass; a skip
+        counts only when the expected-skip list at the judged commit allows it."""
+        unit = {"cpu": ["TestA.test_x"], "cuda": ["TestB.test_z_cuda_0"]}
+        registry = {"features": [dict(REGISTRY["features"][0], unit=unit)]}
+        conclusion, fail, _ = self.judge(registry=registry)
+        self.assertEqual(conclusion, "PASS", fail)
+        cases = {
+            "TestA.test_missing (cpu) did not run in the daily suite": {"cpu": ["TestA.test_missing"], "cuda": []},
+            "TestA.test_x (cuda) did not run in the daily suite": {"cpu": [], "cuda": ["TestA.test_x"]},
+            "TestA.test_asset (cpu) was SKIPPED in the daily suite": {"cpu": ["TestA.test_asset"], "cuda": []},
+        }
+        for message, ids in cases.items():
+            with self.subTest(message):
+                self.assertFails(message, registry={"features": [dict(REGISTRY["features"][0], unit=ids)]})
+        allowed = {"features": [dict(REGISTRY["features"][0], unit={"cpu": ["TestA.test_asset"]})]}
+        conclusion, fail, _ = self.judge(registry=allowed, expected_skips=frozenset({"TestA.test_asset"}))
+        self.assertEqual(conclusion, "PASS", fail)
 
     def test_known_only_with_reference_known_set_passes(self):
         conclusion, fail, details = self.judge()
@@ -1197,8 +1245,22 @@ class TestE4(unittest.TestCase):
         )
         exempt = sorted(f["id"] for f in committed["features"] if f.get("daily") is None)
         approved = {**APPROVAL, "daily_exempt": exempt}
+        unit_ids = sorted(
+            {
+                f"{device}::test_monolithic_x.{test_id}"
+                for f in committed["features"]
+                for device, ids in (f.get("unit") or {}).items()
+                for test_id in ids
+            }
+        )
+        suite = _record("suite", "CLEAN_WITH_RETRIES", known=(), planned=REFERENCE_SUITE_PLAN + unit_ids)
         conclusion, fail, details = self.judge(
-            nightly=nightly, approved=approved, registry=committed, show_sha=shas.get, asset_sha=digests.get
+            suite=suite,
+            nightly=nightly,
+            approved=approved,
+            registry=committed,
+            show_sha=shas.get,
+            asset_sha=digests.get,
         )
         self.assertEqual(conclusion, "PASS", fail)
         self.assertEqual(details["registry_jobs"], sorted(jobs))

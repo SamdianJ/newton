@@ -187,6 +187,25 @@ def slow_tests():
     return entries
 
 
+def guard_problems(slow, collected):
+    """(problems, unchecked) for the ``guarded_by`` ids of the slow list ``slow`` ({id: entry}) against the collected
+    test ids ``collected`` ({device: ids}): a guard must be collected on some device and must not itself be slow (TT
+    stage pre-review: a rename left a slow test without a fast guard). Without a CUDA collection, a guard not among
+    the CPU ids cannot be checked and is returned in ``unchecked``."""
+    known = set().union(*(set(ids) for ids in collected.values())) if collected else set()
+    problems, unchecked = [], set()
+    for test_id, entry in sorted(slow.items()):
+        for guard in entry.get("guarded_by") or []:
+            if guard in slow:
+                problems.append(f"slow test {test_id}: guard {guard} is itself a slow test")
+            elif guard not in known:
+                if "cuda" in collected:
+                    problems.append(f"slow test {test_id}: guard {guard} is not collected")
+                else:
+                    unchecked.add(guard)
+    return problems, sorted(unchecked)
+
+
 def runtime_skips(kind):
     """{test id: reason} of the runtime skips the expected-skip list allows in ``kind``; the reason is the text the
     skip message must contain."""
