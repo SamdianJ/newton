@@ -57,7 +57,12 @@ def assert_snapshot(state, expected):
 
 
 def test_final_residual_gate(test, device):
-    """Reject a finite final state whose recomputed residual no longer converges."""
+    """Without the Newton loop's verdict on the published iterate, the final validation recomputes the residual
+    and rejects a finite final state that no longer converges.
+
+    A converged step normally reuses the loop's last evaluation of the same iterate (P10b W1), so this gate runs
+    only when that verdict is missing; the equivalence of the reuse with the recomputation is checked in
+    test_monolithic_solver_final_validation."""
     model, solver = model_and_solver(device)
     state, out = solver.create_state(dt=0.001), solver.create_state(dt=0.001)
     original = snapshot(state)
@@ -66,6 +71,8 @@ def test_final_residual_gate(test, device):
     def changed_candidate(dt):
         status = iterate(dt)
         test.assertEqual(status, solver.Status.SUCCESS)
+        test.assertIsNotNone(solver._converged_energy)
+        solver._converged_energy = None
         # Move the authoritative step and its published coordinates together.
         step = solver._joint_step(solver._accepted)
         step.fill_(0.001)

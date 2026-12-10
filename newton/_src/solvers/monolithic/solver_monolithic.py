@@ -382,6 +382,7 @@ class SolverMonolithic(SolverBase):
             smooth_sdf = smooth_sdf.for_precision(self._dtype)
         self._coupled_publish_policy = publish_policy
         self._stopped_failure = None
+        self._converged_energy = None
         material_model, mass_mode = options.material_model.value, options.mass_mode.value
         self._pcg_mode = options.pcg_mode
         if tet_actor is None and tet_rest_density is not None:
@@ -1111,6 +1112,7 @@ class SolverMonolithic(SolverBase):
             self._snapshot_material_control(control)
         self._validate_components()
         self._stopped_failure = None
+        self._converged_energy = None
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
@@ -1631,16 +1633,27 @@ class SolverMonolithic(SolverBase):
         self._gauges.project(self)
 
     def _validate_final(self, dt, status):
-        energy, residual, _ = self._problem.evaluate_accepted(dt)
-        scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
-        assessment = measure(self, residual, self._reference_residual, scale)
-        self._problem.record_residual(energy, residual)
+        """Check the candidate before publication.
+
+        A converged step was evaluated, assembled and assessed at this iterate by the Newton loop's last round,
+        with the same contact candidates and nothing changed since; repeating that gives the same numbers, so the
+        loop's energy and verdict are reused. Any other publishable stop re-evaluates its iterate here.
+        """
+        energy, self._converged_energy = self._converged_energy, None
+        if status == self.Status.SUCCESS and energy is not None:
+            converged = True
+        else:
+            energy, residual, _ = self._problem.evaluate_accepted(dt)
+            scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
+            assessment = measure(self, residual, self._reference_residual, scale)
+            self._problem.record_residual(energy, residual)
+            converged = assessment.converged
         # Objective/scaling boundaries already check every residual/scale entry on device.
         if not np.isfinite(energy):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
         if not self._domain(self._accepted):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
-        if not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
+        if not self._can_publish(status) or (status == self.Status.SUCCESS and not converged):
             raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
 
     def _finish_candidate(self, state, dt):

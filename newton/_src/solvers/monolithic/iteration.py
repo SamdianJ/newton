@@ -188,6 +188,9 @@ def iterate(solver, dt):
             problem.record_initial_merit()
         problem.record_residual(e, residual)
         if assessment.converged:
+            # This round evaluated, assembled and assessed the iterate being published; the final validation
+            # reuses that instead of repeating it on the unchanged iterate.
+            self._converged_energy = e
             return self.Status.SUCCESS
         if small:
             raise _StepFailure(
