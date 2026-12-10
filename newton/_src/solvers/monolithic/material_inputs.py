@@ -88,7 +88,18 @@ def _cable_geometry(positions, director, *, tilt=0.0):
         np.sum(tangent[1:] * np.cross(carried, director[1:]), axis=1),
         np.sum(carried * director[1:], axis=1),
     )
-    return lengths, tangent, 2 * cross / (1 + dot[:, None]), twist
+    kb = 2 * cross / (1 + dot[:, None])
+    if kb.size and np.any(kb != 0):
+        # Model coordinates are FP32: rounding them turns a straight cable by up to
+        # sqrt(3) * eps32 * M * (1/L_prev + 1/L_next) at each vertex (M the largest |x| of its three
+        # points). A cable whose every vertex stays within twice that is straight; zero its curvature
+        # so its common spin stays a null mode. A cable already at zero keeps its bytes (signed zeros).
+        norms = np.linalg.norm(positions, axis=1)
+        reach = np.maximum(np.maximum(norms[:-2], norms[1:-1]), norms[2:])
+        bound = np.sqrt(3.0) * np.finfo(np.float32).eps * reach * (1 / lengths[:-1] + 1 / lengths[1:])
+        if np.all(np.linalg.norm(kb, axis=1) <= 2 * bound):
+            kb = np.zeros_like(kb)
+    return lengths, tangent, kb, twist
 
 
 def _shell_adjacency(triangles, positions):

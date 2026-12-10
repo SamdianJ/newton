@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic.cable_gauge import _factor_modes
 from newton.tests.test_monolithic_material_state import scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -105,8 +106,93 @@ def test_factor_modes(test, device):
             np.testing.assert_array_equal(blocked.numpy(), expected)
 
 
+def _cable_reference(points):
+    """The material reference of one free-theta cable through ``points`` (stored as FP32 by the model)."""
+    from newton._src.solvers.monolithic.material_inputs import _MaterialInputs  # noqa: PLC0415
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    for point in points:
+        builder.add_particle(tuple(float(v) for v in point), (0, 0, 0), mass=0.0)  # prescribed: no mass check
+    model = builder.finalize(device="cpu")
+    stored = model.particle_q.numpy().astype(np.float64)
+    tangent = np.diff(stored, axis=0)
+    tangent /= np.linalg.norm(tangent, axis=1)[:, None]
+    helper = np.where(np.abs(tangent[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    director = np.cross(tangent, helper)
+    director /= np.linalg.norm(director, axis=1)[:, None]
+    cable = SolverMonolithic.CableInput(
+        particle_ids=np.arange(len(points)),
+        EA=10,
+        bending=np.eye(2),
+        GJ=1,
+        radius=0.01,
+        linear_density=1,
+        rest_theta=np.zeros(len(points) - 1),
+        rest_director=director,
+        fixed_theta=np.zeros(len(points) - 1, dtype=bool),
+    )
+    return _MaterialInputs(model, cable_inputs=[cable]).cable[0]
+
+
+def _objective_strain(reference, dtype):
+    from newton._src.solvers.monolithic.cable import CableObjective  # noqa: PLC0415
+
+    stiffness = (reference["EA"], reference["bending"], reference["GJ"])
+    objective = CableObjective(
+        reference["positions"],
+        reference["rest_theta"],
+        reference["rest_director"],
+        stiffness,
+        dtype=dtype,
+        device="cpu",
+    )
+    return objective.rest_strain.numpy()
+
+
 class TestCableGauge(unittest.TestCase):
-    pass
+    def test_straight_generic_cable_keeps_spin_gauge(self):
+        """A straight cable in a generic direction stays a free-spin gauge after its coordinates are stored in FP32.
+
+        Rounding the stored coordinates turns each vertex by ~1e-7 rad; the cable is still straight, so its rest
+        curvature is zero and its common spin is a null mode in both precisions (P11 PR-04 R4).
+        """
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        for origin in ([0.3, -0.7, 1.1], [7.0, 3.0, -5.0]):
+            with self.subTest(origin=origin):
+                points = np.asarray(origin) + np.linspace(0.0, 1.0, 21)[:, None] * direction
+                reference = _cable_reference(points)
+                self.assertTrue(bool(reference["gauge"]))
+                np.testing.assert_array_equal(reference["rest_curvature"], 0.0)
+                for dtype in (wp.float32, wp.float64):
+                    np.testing.assert_array_equal(_objective_strain(reference, dtype)[:, :2], 0.0)
+
+    def test_curved_cable_keeps_rest_curvature(self):
+        """Only rounding-level turning is removed: an arc keeps its curvature, even with one short edge far out."""
+        angles = np.linspace(0.0, 0.5, 11)
+        arc = np.c_[1.0 + 0.3 * np.cos(angles), 0.3 * np.sin(angles), np.zeros_like(angles)]
+        # One 50 um edge inside the arc: its own rounding bound must not reach the other vertices.
+        short = arc[5] + 5e-5 * (arc[6] - arc[5]) / np.linalg.norm(arc[6] - arc[5])
+        arc = np.insert(arc, 6, short, axis=0)
+        reference = _cable_reference(arc)
+        self.assertFalse(bool(reference["gauge"]))
+        curvature = np.linalg.norm(reference["rest_curvature"], axis=1)
+        # Nothing is zeroed: the arc vertices turn by ~0.05 rad, the vertex splitting a chord by ~2e-4.
+        self.assertEqual(np.count_nonzero(curvature), len(curvature))
+        np.testing.assert_allclose(np.delete(curvature, 5), 0.05, rtol=1e-2)
+
+    def test_exactly_straight_cable_keeps_signed_zeros(self):
+        """A cable whose rest curvature is already zero keeps its bytes (structure identities hash them)."""
+        from newton._src.solvers.monolithic.material_inputs import _cable_geometry  # noqa: PLC0415
+
+        points = np.c_[np.linspace(0.0, 1.0, 9), np.zeros(9), np.zeros(9)]
+        reference = _cable_reference(points)
+        director = reference["rest_director"]
+        tangent = np.diff(reference["positions"], axis=0)
+        tangent /= np.linalg.norm(tangent, axis=1)[:, None]
+        cross = np.cross(tangent[:-1], tangent[1:])
+        raw = 2 * cross / (1 + np.sum(tangent[:-1] * tangent[1:], axis=1)[:, None])
+        self.assertEqual(_cable_geometry(reference["positions"], director)[2].tobytes(), raw.tobytes())
 
 
 add_function_test(TestCableGauge, "test_gauge_device", test_gauge_device, devices=get_test_devices())
