@@ -3,6 +3,7 @@
 
 """Bound device computation for the composed monolithic nonlinear problem."""
 
+import weakref
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
@@ -17,7 +18,7 @@ from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 
 @wp.kernel
@@ -52,10 +53,17 @@ class _MonolithicProblem:
     Producers submit the same kernels on CPU, CUDA and graph replay. Only
     overwrite-only owner work is captured here; interactions retain their
     once-per-evaluation reservation and generation lifecycle.
+
+    The solver owns its problem; the problem refers back to it weakly, so a
+    dropped solver frees its device arrays at once rather than at the next
+    cyclic garbage collection.
     """
 
+    # Solver arrays checked for finiteness with every evaluation, ahead of the producers' values.
+    _SOLVER_FINITE = ("_complete_r", "_complete_a")
+
     def __init__(self, solver):
-        self.solver = solver
+        self._solver = weakref.ref(solver)
         self.actors, self.layout = solver._actors, solver._layout
         self.producers = tuple(solver._producers)
         validate_row_partition(self.producers, self.layout.scalar_dof_count)
@@ -91,11 +99,7 @@ class _MonolithicProblem:
         # The shape-contact geometry check: the one whose failure at the inertial prediction restarts the step.
         self._contact_geometry = next((p.checks[0] for p in self.producers if isinstance(p, ContactProducer)), None)
         self._assembly_bindings = tuple(binding for producer in self.producers for binding in producer.assembly_checks)
-        self._finite_bindings = (
-            (solver, "_complete_r"),
-            (solver, "_complete_a"),
-            *(binding for producer in self.producers for binding in producer.finite_values),
-        )
+        self._finite_bindings = tuple(binding for producer in self.producers for binding in producer.finite_values)
         self._evaluation_copies = {}
         self._bind_evaluation()
         self._energy_shapes = tuple(energy.shape for energy, _ in self.energies)
@@ -125,6 +129,13 @@ class _MonolithicProblem:
                         self._owner_bindings.append((owner, name, self._storage_layout(value)))
         self._state_fields = None
         self._bind_groups()
+
+    @property
+    def solver(self):
+        solver = self._solver()
+        if solver is None:
+            raise RuntimeError("The SolverMonolithic that owns this nonlinear problem no longer exists")
+        return solver
 
     @staticmethod
     def _storage_layout(array):
@@ -491,7 +502,10 @@ class _MonolithicProblem:
         self.checks = [
             (getattr(owner, name), statuses, message) for owner, name, statuses, message in self._check_bindings
         ]
-        self.finite_values = [scalar_binding(owner, name) for owner, name in self._finite_bindings]
+        self.finite_values = [
+            *(scalar_binding(solver, name) for name in self._SOLVER_FINITE),
+            *(scalar_binding(owner, name) for owner, name in self._finite_bindings),
+        ]
         self._evaluation_copies = copies
 
     def difference(self, accepted, trial):
@@ -622,7 +636,7 @@ class _MonolithicProblem:
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
                     # A callable message reads its own failure detail (only on this failure path).
-                    message(source) if callable(message) else f"{message}: {list(values)}",
+                    message(solver, source) if callable(message) else f"{message}: {list(values)}",
                     check=self._check_bindings[index - 1],
                     code=code,
                     values=values,
@@ -644,3 +658,14 @@ class _MonolithicProblem:
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(_energy_terms, {"values": scalars, "absolute": scalars, "terms": scalars2d})
+
+
+_declare_overloads()

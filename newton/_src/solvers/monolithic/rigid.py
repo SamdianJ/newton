@@ -14,6 +14,8 @@ from .convergence import abs3, axial_absolute
 from .numeric_parameters import scalar_value
 from .rigid_pose import _derive_steps, _predict_pose, _recover, _rotation_step, _trial
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _freeze_forces(
@@ -548,3 +550,93 @@ class RigidObjective:
             device=self.device,
         )
         self.publish(state)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix, quat, transform in (
+        (wp.float32, wp.vec3f, wp.mat33f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.mat33d, wp.quatd, wp.transformd),
+    ):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        quats = wp.array[quat]
+        transforms = wp.array[transform]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(_freeze_forces, {"mass": scalars, "force": vectors, "torque": vectors})
+        wp.overload(
+            _initialize,
+            {
+                "q": scalars,
+                "qd": scalars,
+                "xp": transforms,
+                "xc": transforms,
+                "local_com": vectors,
+                "com": vectors,
+                "rotation": quats,
+                "v": vectors,
+                "omega": vectors,
+            },
+        )
+        wp.overload(_matrices, {"quats": quats, "rotations": matrices})
+        wp.overload(
+            _mirrors,
+            {
+                "com": vectors,
+                "rotation": quats,
+                "v": vectors,
+                "omega": vectors,
+                "xp": transforms,
+                "xc": transforms,
+                "local_com": vectors,
+                "q": scalars2d,
+                "qd": scalars2d,
+                "poses": transforms,
+            },
+        )
+        wp.overload(
+            _publish,
+            {
+                "qlocal": scalars2d,
+                "vlocal": scalars2d,
+                "poses": transforms,
+                "v": vectors,
+                "omega": vectors,
+                "q": scalars,
+                "qd": scalars,
+            },
+        )
+        wp.overload(_scatter_residual, {"local": scalars2d, "out": scalars})
+        wp.overload(
+            _scatter_tangent, {"b": scalars3d, "diagonal": scalars2d, "values": scalars, "out_diagonal": scalars}
+        )
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for h in (dtype, scalars):
+            wp.overload(
+                _terms,
+                {
+                    "step": vectors,
+                    "rotation_step": quats,
+                    "rotation": quats,
+                    "rotations": matrices,
+                    "rn": matrices,
+                    "step_t": vectors,
+                    "step_r": matrices,
+                    "predicted_r": matrices,
+                    "mass": scalars,
+                    "second": matrices,
+                    "force": vectors,
+                    "torque": vectors,
+                    "h_arg": h,
+                    "energy": scalars,
+                    "residual": scalars2d,
+                    "absolute": scalars2d,
+                    "b": scalars3d,
+                    "diagonal": scalars2d,
+                },
+            )
+
+
+_declare_overloads()

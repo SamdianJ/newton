@@ -780,3 +780,64 @@ def _active_mask(state: wp.array[_DeviceResult], active: wp.array[int]):
 @wp.kernel
 def _phase_mask(state: wp.array[_DeviceResult], checkpoint: bool, active: wp.array[int]):
     active[0] = int(_phase_enabled(state[0], checkpoint))
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, matrix in ((wp.float32, wp.mat33f), (wp.float64, wp.mat33d)):
+        scalars = wp.array[dtype]
+        matrices = wp.array[matrix]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(_initialize_state, {"scalars": scalars})
+        wp.overload(_initialize_vectors, {"y": scalars, "r": scalars})
+        wp.overload(
+            _masked_scaled_csr_mv,
+            {"values": scalars, "scale": scalars, "regularization": scalars, "x": scalars, "out": scalars},
+        )
+        wp.overload(_masked_q_solve, {"lower": scalars, "r": scalars, "temporary": scalars, "z": scalars})
+        wp.overload(_masked_rigid_solve, {"factor": scalars3d, "r": scalars, "z": scalars})
+        wp.overload(_masked_x_solve, {"lower_blocks": matrices, "r": scalars, "z": scalars})
+        wp.overload(_chunk_products, {"a": scalars, "b": scalars, "partials": scalars})
+        wp.overload(_sum_products, {"partials": scalars, "segment_products": scalars, "products": scalars})
+        wp.overload(_alpha_guard, {"products": scalars, "scalars": scalars})
+        wp.overload(_masked_update, {"y": scalars, "r": scalars, "p": scalars, "ap": scalars, "scalars": scalars})
+        wp.overload(_gamma_and_beta_guard, {"products": scalars, "scalars": scalars})
+        wp.overload(_masked_direction, {"z": scalars, "p": scalars, "scalars": scalars})
+        wp.overload(
+            _masked_scaled_abs_mv,
+            {"values": scalars, "scale": scalars, "regularization": scalars, "x": scalars, "out": scalars},
+        )
+        wp.overload(_clear_norm_work, {"maxima": scalars, "sums": scalars})
+        wp.overload(
+            _residual_and_maxima,
+            {
+                "rhs": scalars,
+                "ay": scalars,
+                "magnitude": scalars,
+                "recursive": scalars,
+                "true_r": scalars,
+                "gap": scalars,
+                "maxima": scalars,
+            },
+        )
+        wp.overload(
+            _chunk_norm_sums,
+            {
+                "rhs": scalars,
+                "true_r": scalars,
+                "gap": scalars,
+                "magnitude": scalars,
+                "maxima": scalars,
+                "partials": scalars2d,
+            },
+        )
+        wp.overload(_group_norm_sums, {"partials": scalars2d, "sums": scalars})
+        wp.overload(_finish_norms, {"maxima": scalars, "sums": scalars, "norms": scalars})
+        wp.overload(_checkpoint_decision, {"norms": scalars})
+        wp.overload(_replace_recursive, {"true_r": scalars, "r": scalars})
+        wp.overload(_recover_candidate, {"scale": scalars, "y": scalars, "candidate": scalars})
+        wp.overload(_publish_delta, {"candidate": scalars, "delta": scalars})
+
+
+_declare_overloads()

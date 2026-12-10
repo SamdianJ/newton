@@ -13,6 +13,7 @@ import warp as wp
 from newton.solvers.experimental.monolithic import SolverMonolithic, build_smooth_sdf
 
 import newton
+from scripts.monolithic_reference.admittance_gates import limits
 from scripts.monolithic_reference.graspit_hand import build_hand
 from scripts.monolithic_reference.retained_assets import sha
 
@@ -205,21 +206,24 @@ def run(asset, output, *, device, precision, scenario):
                 break
     counts = {k: sum(r["publication"] == k for r in rows) for k in ("CONVERGED", "STOPPED_ACCEPTED")}
     counts["HARD_FAILURE"] = int(failure is not None)
+    limit = limits("graspit")
     gates = {
         "complete": len(rows) == STEPS and failure is None,
-        "joint_limits": bool(rows) and max(r["limit_violation_rad"] for r in rows) < 0.01,
-        "speed": bool(rows) and max(r["max_speed_rad_s"] for r in rows) < 2.0,
-        "release_tracking": len(rows) == STEPS and rows[-1]["tracking_error_rad"] < 0.03,
+        "joint_limits": bool(rows) and max(r["limit_violation_rad"] for r in rows) < limit["limit_violation_below_rad"],
+        "speed": bool(rows) and max(r["max_speed_rad_s"] for r in rows) < limit["speed_below_rad_s"],
+        "release_tracking": len(rows) == STEPS and rows[-1]["tracking_error_rad"] < limit["tracking_error_below_rad"],
     }
     if probe:
         gates.update(
-            contact_response=bool(rows) and max(r["force_N"] for r in rows) > 0.01,
-            penetration=bool(rows) and max(r["penetration_m"] for r in rows) < 0.002,
-            released=len(rows) == STEPS and max(r["force_N"] for r in rows[-20:]) < 0.01,
+            contact_response=bool(rows) and max(r["force_N"] for r in rows) > limit["contact_force_above_N"],
+            penetration=bool(rows) and max(r["penetration_m"] for r in rows) < limit["penetration_below_m"],
+            released=len(rows) == STEPS and max(r["force_N"] for r in rows[-20:]) < limit["released_force_below_N"],
         )
     else:
         hold = rows[249:300]
-        gates["closed_tracking"] = len(hold) == 51 and max(r["tracking_error_rad"] for r in hold) < 0.03
+        gates["closed_tracking"] = (
+            len(hold) == 51 and max(r["tracking_error_rad"] for r in hold) < limit["tracking_error_below_rad"]
+        )
     final_identity = hand_identity(asset)
     unchanged = identity == final_identity and final_identity["identity_error"] is None
     summary = {

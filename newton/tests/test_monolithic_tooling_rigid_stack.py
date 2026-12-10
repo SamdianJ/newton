@@ -11,7 +11,13 @@ from unittest.mock import patch
 import numpy as np
 
 from scripts.monolithic_reference.rigid_stack_scene import stack_scene
-from scripts.monolithic_reference.run_rigid_stack import CASE, box_penetration, expected_loads, step_errors
+from scripts.monolithic_reference.run_rigid_stack import (
+    CASE,
+    box_penetration,
+    expected_loads,
+    hold_errors,
+    step_errors,
+)
 
 
 class TestRigidStackMonitoring(unittest.TestCase):
@@ -117,6 +123,18 @@ class TestRigidStackMonitoring(unittest.TestCase):
             altered = copy.deepcopy(row)
             altered[owner][count] = 1
             self.assertIn("capacity_overflow", step_errors(altered, gates))
+        hold = {"body_weight_error_relative": 0.0, "layer_load_error_relative": 0.0, "surface_speed_m_s": 0.0}
+        self.assertEqual(hold_errors(hold, gates), [])
+        for field, value, error in (
+            ("layer_load_error_relative", np.nan, "static_support"),  # max(0.0, nan) is 0.0: was missed
+            ("body_weight_error_relative", np.nan, "static_support"),
+            ("layer_load_error_relative", np.inf, "static_support"),
+            ("layer_load_error_relative", 1.0, "static_support"),
+            ("surface_speed_m_s", np.nan, "settling_speed"),
+            ("surface_speed_m_s", 1.0, "settling_speed"),
+        ):
+            with self.subTest(hold=field, value=value):
+                self.assertEqual(hold_errors({**hold, field: value}, gates), [error])
         loads = expected_loads(16, 4)
         self.assertEqual(len(loads), 64)
         self.assertEqual(sum(value for (source, target), value in loads.items() if target == 64), 64 * 0.01 * 9.81)

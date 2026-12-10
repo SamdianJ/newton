@@ -36,10 +36,11 @@ import numpy as np
 import warp as wp
 
 from .articulation import _packed_column
-from .contact import _failure, _penalty64, _reset_flags
+from .contact import _failure, _geometry_type, _penalty64, _reset_flags
 from .contact_actor import _absolute_matrix, _body_pose
+from .contact_batch import _batch_types
 from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
-from .contact_pool import _ContactPool
+from .contact_pool import _ContactPool, _pool_types
 from .contact_roundoff import _abs_vector, angular_friction_magnitude
 from .contact_sampling import _canonical_shapes
 from .floating import _left_jacobian_inverse
@@ -48,7 +49,7 @@ from .rigid_pose import _rotation_step
 from .segment_graph import _SegmentGraphCache
 from .state_checks import scalar_view
 
-wp.set_module_options({"fuse_fp": False})
+wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
 #: Pair kinds whose two sides rotate as rigid bodies (or are static).
 ANGULAR_KINDS = ("rigid-static", "R-R", "A-static", "A-A", "A-R", "A-self")
@@ -910,3 +911,69 @@ class _AngularFriction:
                 [joint_rows, self.pool.residual.result, history.contact_joint_force],
                 device=self.device,
             )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    precisions = (
+        (wp.float32, wp.vec3f, wp.mat33f, wp.quatf, wp.transformf),
+        (wp.float64, wp.vec3d, wp.mat33d, wp.quatd, wp.transformd),
+    )
+    for dtype, vector, matrix, quat, transform in precisions:
+        scalars, vectors, matrices = wp.array[dtype], wp.array[vector], wp.array[matrix]
+        samples, support = _batch_types(dtype)
+        wp.overload(
+            _angular_samples,
+            {
+                "start": _geometry_type(dtype),
+                "samples": samples,
+                "support": support,
+                "transforms": wp.array[transform],
+                "poses": wp.array[transform],
+                "rigid_com": vectors,
+                "rigid_rotation": wp.array[quat],
+                "signs": scalars,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "terms": wp.array2d[dtype],
+            },
+        )
+        wp.overload(
+            _angular_pairs, {"sums": wp.array2d[dtype], "load": scalars, "normal": vectors, "coherence": scalars}
+        )
+        wp.overload(
+            _angular_kinematics,
+            {
+                "jw": wp.array2d[vector],
+                "link_rotation_steps": matrices,
+                "rigid_rotation_steps": wp.array[quat],
+                "rotation": vectors,
+                "rotation_magnitude": vectors,
+                "lift": matrices,
+                "jacobian": vectors,
+                "jacobian_magnitude": vectors,
+            },
+        )
+        wp.overload(
+            _angular_response,
+            {
+                "pair_mu": wp.array2d[dtype],
+                "load": scalars,
+                "normal": vectors,
+                "coherence": scalars,
+                "rotation": vectors,
+                "rotation_magnitude": vectors,
+                "lift": matrices,
+                "jacobian": vectors,
+                "jacobian_magnitude": vectors,
+                "previous": vectors,
+                "falloff_arg": scalars,
+                "eps": dtype,
+                "candidates": _pool_types(dtype)[0],
+            },
+        )
+        wp.overload(_add_joint_force, {"residual": scalars, "result": scalars})
+        wp.overload(_add_body_torques, {"forces": scalars, "result": scalars})
+
+
+_declare_overloads()

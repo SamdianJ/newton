@@ -1,0 +1,49 @@
+{
+  "status": "FROZEN",
+  "version": 1,
+  "note": "Gate limits of the admittance task runners, moved unchanged from their constants at c8111e1c (user decision 2026-12-07, stage TT review of TT-4: freeze the admittance gate files in TT-5). Window lengths, sample counts and comparison operators stay in the runners; *_below_* and *_above_* limits are strict, the others inclusive. Changing a value needs the user's approval.",
+  "gripper": {
+    "force_error_max_N": 0.005,
+    "speed_max_m_s": 0.001,
+    "penetration_max_m": 0.001,
+    "release_force_max_N": 0.005,
+    "release_gap_min_m": 0.0005
+  },
+  "franka": {
+    "penetration_max_m": 0.002,
+    "area_ratio_min": 0.2,
+    "area_ratio_max": 2.0,
+    "det_f_min": 0.2,
+    "force_projection_error_max_N": 0.0001,
+    "hold_force_error_max_N": 0.1,
+    "hold_speed_max_m_s": 0.001,
+    "release_force_max_N": 0.05,
+    "release_opening_min_m": 0.039,
+    "release_height_error_max_m": 0.005,
+    "release_ground_force_min_weight_fraction": 0.9
+  },
+  "graspit": {
+    "limit_violation_below_rad": 0.01,
+    "speed_below_rad_s": 2.0,
+    "tracking_error_below_rad": 0.03,
+    "contact_force_above_N": 0.01,
+    "penetration_below_m": 0.002,
+    "released_force_below_N": 0.01
+  },
+  "hand_bottle": {
+    "deformation_min_m": 0.003,
+    "bottom_clearance_min_m": 0.05,
+    "hold_speed_max_m_s": 0.01,
+    "hand_reaction_min_N": 0.05,
+    "penetration_max_m": 0.002,
+    "limit_violation_max_rad": 0.01,
+    "joint_speed_max_rad_s": 2.0,
+    "hand_lift_min_m": -0.01,
+    "hand_lift_max_m": 0.15,
+    "hand_lift_speed_max_m_s": 0.1,
+    "area_ratio_min": 0.2,
+    "area_ratio_max": 2.0,
+    "projection_error_max_Nm": 0.0001,
+    "lift_projection_error_max_N": 0.0001
+  }
+}

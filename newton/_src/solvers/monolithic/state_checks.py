@@ -7,6 +7,8 @@ from typing import Any
 
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 
 def scalar_view(array):
     """Retain strided input support while exposing scalar components for checks."""
@@ -113,3 +115,24 @@ def equal(values: wp.array[Any], expected: wp.array[Any], flags: wp.array[int], 
     i = wp.tid()
     if values[i] != expected[i]:
         wp.atomic_max(flags, slot, 1)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        wp.overload(finite, {"values": scalars})
+        wp.overload(material_control, {"theta": scalars, "torque": scalars, "position": vectors})
+        wp.overload(
+            history_check, {"dt": scalars, "q": scalars, "qd": scalars, "bound_q": scalars, "bound_qd": scalars}
+        )
+        wp.overload(
+            particle_check, {"x": vectors, "v": vectors, "fixed": vectors, "bound_x": vectors, "bound_v": vectors}
+        )
+    # Layout arrays are int32 or uint8.
+    for values in (wp.array[wp.int32], wp.array[wp.uint8]):
+        wp.overload(equal, {"values": values, "expected": values})
+
+
+_declare_overloads()

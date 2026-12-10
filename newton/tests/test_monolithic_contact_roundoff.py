@@ -350,6 +350,7 @@ def _law_probe(
     energy = wp.zeros((1, 2), dtype=dtype, device=device)
     energy_magnitude = wp.zeros_like(energy)
     residual = wp.zeros(1, dtype=vector, device=device)
+    declared = set(_law.overloads)
     wp.launch(
         _law,
         1,
@@ -362,7 +363,7 @@ def _law_probe(
             dtype(0),
             dtype(stiffness),
             dtype(smoothing),
-            dtype(0),
+            wp.zeros_like(scalar),  # per-sample friction coefficients
             dtype(1e-5),
             2,
             flags,
@@ -387,6 +388,9 @@ def _law_probe(
         ],
         device=device,
     )
+    if set(_law.overloads) != declared:
+        # A launch outside the overloads declared at import rebuilds the contact module (stage TT E1).
+        raise AssertionError(f"_law launched with undeclared types: {sorted(set(_law.overloads) - declared)}")
     if tangent_terms:
         return flags.numpy(), tangent.numpy()[0], weights.numpy()[0]
     return (

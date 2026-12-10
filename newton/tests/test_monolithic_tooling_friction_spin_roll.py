@@ -213,7 +213,7 @@ class _FakeScene:
         return SimpleNamespace(force_valid=True, force_generation=self.generation)
 
 
-class TestRollout(unittest.TestCase):
+class TestFrictionSpinRollRollout(unittest.TestCase):
     """The rollout's bookkeeping and every stop path, on a scripted scene (no solver)."""
 
     def run_script(self, script, max_time, angular=None):
@@ -293,7 +293,7 @@ class TestRollout(unittest.TestCase):
         self.assertEqual(summary["rollbacks"], [{"t": 0.0, "h": 0.002, "reason": "line_search_exhausted"}])
 
 
-class TestRunnerRecord(unittest.TestCase):
+class TestFrictionSpinRollRunnerRecord(unittest.TestCase):
     def records(self, case, end=None, *, spin=True):
         """Analytic per-step records of ``case`` up to ``end`` (default the case's): a constant deceleration to
         rest, or a rest."""

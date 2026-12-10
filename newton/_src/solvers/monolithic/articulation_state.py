@@ -13,6 +13,8 @@ from . import state_checks
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.func
 def _skew(v: Any):
@@ -400,3 +402,50 @@ class ArticulationState:
         history.schema_version.fill_(self.version)
         history.valid.fill_(1)
         history.config_digest.assign(np.frombuffer(self.kinematics.digest, dtype=np.uint8))
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        scalars2d = wp.array2d[dtype]
+        vectors2d = wp.array2d[vector]
+        wp.overload(
+            _initial_link_rates, {"jt": vectors2d, "jw": vectors2d, "qd": scalars, "v": vectors, "omega": vectors}
+        )
+        wp.overload(_initial_joint_rates, {"axes": vectors, "qd": scalars, "v": vectors, "omega": vectors})
+        wp.overload(_initial_symmetric, {"omega": vectors, "h": dtype, "sym": scalars2d})
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for h in (dtype, scalars):
+            wp.overload(
+                _recover_step,
+                {
+                    "step": vectors,
+                    "rotation_step": matrices,
+                    "h_arg": h,
+                    "v": vectors,
+                    "omega": vectors,
+                    "sym": scalars2d,
+                },
+            )
+        for h in (dtype, scalars):
+            wp.overload(
+                _predict,
+                {
+                    "t": vectors,
+                    "r": matrices,
+                    "v": vectors,
+                    "omega": vectors,
+                    "sym": scalars2d,
+                    "h_arg": h,
+                    "predicted_t": vectors,
+                    "predicted_r": matrices,
+                    "step_t": vectors,
+                    "step_r": matrices,
+                },
+            )
+
+
+_declare_overloads()

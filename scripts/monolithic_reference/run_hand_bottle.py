@@ -14,6 +14,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic, build_smoot
 
 import newton
 from newton.examples.softbody.monolithic_paper_box import PaperBoxMetrics
+from scripts.monolithic_reference.admittance_gates import limits
 from scripts.monolithic_reference.graspit_hand import build_hand
 from scripts.monolithic_reference.hand_admittance import HandAdmittance
 from scripts.monolithic_reference.plastic_bottle import add_bottle
@@ -199,27 +200,33 @@ def build_scene(asset, *, device, precision):
 def evaluate(rows):
     """Qualify airborne retention and deformation, without requiring all fingers to contact."""
     steady = [r for r in rows if 6.5 < r["time_s"] <= 7.0]
+    limit = limits("hand_bottle")
     return {
         "complete": len(rows) == STEPS,
-        "visible_deformation": len(steady) == 100 and min(r["deformation_max_m"] for r in steady) >= 0.003,
-        "airborne_hold": len(steady) == 100 and min(r["bottle_bottom_clearance_m"] for r in steady) >= 0.05,
-        "hold_speed": len(steady) == 100 and max(r["bottle_center_speed_m_s"] for r in steady) <= 0.01,
-        "contact_support": len(steady) == 100 and min(r["hand_vertical_reaction_N"] for r in steady) >= 0.05,
+        "visible_deformation": len(steady) == 100
+        and min(r["deformation_max_m"] for r in steady) >= limit["deformation_min_m"],
+        "airborne_hold": len(steady) == 100
+        and min(r["bottle_bottom_clearance_m"] for r in steady) >= limit["bottom_clearance_min_m"],
+        "hold_speed": len(steady) == 100
+        and max(r["bottle_center_speed_m_s"] for r in steady) <= limit["hold_speed_max_m_s"],
+        "contact_support": len(steady) == 100
+        and min(r["hand_vertical_reaction_N"] for r in steady) >= limit["hand_reaction_min_N"],
         "penetration": bool(rows)
-        and max(max(r["sampled_penetration_m"], r["hand_table_penetration_m"]) for r in rows) <= 0.002,
-        "joint_limits": bool(rows) and max(r["limit_violation_rad"] for r in rows) <= 0.01,
-        "joint_speed": bool(rows) and max(r["max_joint_speed_rad_s"] for r in rows) <= 2.0,
+        and max(max(r["sampled_penetration_m"], r["hand_table_penetration_m"]) for r in rows)
+        <= limit["penetration_max_m"],
+        "joint_limits": bool(rows) and max(r["limit_violation_rad"] for r in rows) <= limit["limit_violation_max_rad"],
+        "joint_speed": bool(rows) and max(r["max_joint_speed_rad_s"] for r in rows) <= limit["joint_speed_max_rad_s"],
         "lift_motion": bool(rows)
-        and min(r["hand_lift_m"] for r in rows) >= -0.01
-        and max(r["hand_lift_m"] for r in rows) <= 0.15
-        and max(abs(r["hand_lift_speed_m_s"]) for r in rows) <= 0.1,
+        and min(r["hand_lift_m"] for r in rows) >= limit["hand_lift_min_m"]
+        and max(r["hand_lift_m"] for r in rows) <= limit["hand_lift_max_m"]
+        and max(abs(r["hand_lift_speed_m_s"]) for r in rows) <= limit["hand_lift_speed_max_m_s"],
         "no_self_intersection": bool(rows) and max(r["self_intersections"] for r in rows) == 0,
         "area": bool(rows)
-        and min(r["area_ratio_min"] for r in rows) >= 0.2
-        and max(r["area_ratio_max"] for r in rows) <= 2,
+        and min(r["area_ratio_min"] for r in rows) >= limit["area_ratio_min"]
+        and max(r["area_ratio_max"] for r in rows) <= limit["area_ratio_max"],
         "projection": bool(rows)
-        and max(r["projection_error_Nm"] for r in rows) <= 1e-4
-        and max(r["lift_projection_error_N"] for r in rows) <= 1e-4,
+        and max(r["projection_error_Nm"] for r in rows) <= limit["projection_error_max_Nm"]
+        and max(r["lift_projection_error_N"] for r in rows) <= limit["lift_projection_error_max_N"],
     }
 
 

@@ -7,8 +7,11 @@ from typing import Any
 
 import warp as wp
 
-from .cable_contact_geometry import cable_projection
+from .cable_contact_geometry import _table_type, cable_projection
 from .contact import _penalty64
+from .contact_pool import _pool_types
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
@@ -181,3 +184,37 @@ def add_friction(
                 candidates.factors[i, 1, support] = weight * u[axis_index]
                 candidates.factors[i, 2, support] = weight * v[axis_index]
                 support += 1
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars, vectors = wp.array[dtype], wp.array[vector]
+        tables = _table_type(dtype)
+        wp.overload(
+            freeze_patches,
+            {
+                "tables": tables,
+                "start": vectors,
+                "stiffness": dtype,
+                "smoothing": dtype,
+                "normal_load": vectors,
+                "bary": scalars,
+            },
+        )
+        wp.overload(
+            add_friction,
+            {
+                "tables": tables,
+                "steps": vectors,
+                "previous": vectors,
+                "normal_load": vectors,
+                "bary": scalars,
+                "mu": dtype,
+                "falloff_value": scalars,
+                "candidates": _pool_types(dtype)[0],
+            },
+        )
+
+
+_declare_overloads()

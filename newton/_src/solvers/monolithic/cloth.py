@@ -407,3 +407,8 @@ class ClothObjective:
         if self.flags.numpy()[0] or not all(np.isfinite(a).all() for a in arrays):
             raise ValueError("Invalid shell geometry, projection or element values")
         return arrays
+
+
+# Create both precisions' kernels at import; a kernel first added at a launch would rebuild the module.
+_kernels(wp.float32)
+_kernels(wp.float64)

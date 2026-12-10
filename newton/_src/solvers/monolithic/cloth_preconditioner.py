@@ -7,6 +7,8 @@ from typing import Any
 
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _factor(
@@ -129,3 +131,18 @@ class ClothPreconditioner:
             [self.rows, self.factors, rhs, result, self.active if active is None else active],
             device=self.device,
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, matrix in ((wp.float32, wp.mat33f), (wp.float64, wp.mat33d)):
+        scalars = wp.array[dtype]
+        matrices = wp.array[matrix]
+        wp.overload(
+            _factor,
+            {"values": scalars, "scale": scalars, "regularization": dtype, "tolerance": dtype, "factors": matrices},
+        )
+        wp.overload(_apply, {"factors": matrices, "rhs": scalars, "result": scalars})
+
+
+_declare_overloads()

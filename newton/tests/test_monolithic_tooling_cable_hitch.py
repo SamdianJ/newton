@@ -142,7 +142,7 @@ class _FakeSolver:
         )
 
 
-class TestRollout(unittest.TestCase):
+class TestCableHitchRollout(unittest.TestCase):
     """The rollout's step control and every stop path, on a scripted solver (no GPU)."""
 
     def run_script(self, script, max_time):
@@ -208,7 +208,7 @@ class TestRollout(unittest.TestCase):
                 self.assertEqual(len(arrays["t"]), 2 if script[0] == "ok" else 1)
 
 
-class TestRunnerRecord(unittest.TestCase):
+class TestCableHitchRunnerRecord(unittest.TestCase):
     def test_the_record_is_what_the_judge_reads(self):
         """The runner's manifest and arrays (rollout patched out) pass every record check but git status."""
         fixture = LockingHitch()
@@ -265,11 +265,11 @@ class TestRunnerRecord(unittest.TestCase):
             frozen = {"status": "FROZEN"}
             with (
                 mock.patch.object(friction_criteria, "committed_fixture", lambda name, commit: ("x", frozen)),
-                mock.patch.object(friction_criteria, "_on_branch", lambda commit, branch: True),
+                mock.patch.object(friction_criteria, "_contains_accepted", lambda commit, accepted: True),
             ):
                 issues = friction_criteria.acceptance_problems(
                     manifest,
-                    {"acceptance_branch": "SamiulJ/monolithic-p9f"},
+                    {"acceptance_commit": "d4bd66188144687072d733864f1568cf0abb4b82"},
                     evaluator={"head": manifest["source_sha"], "git_status": ""},
                     method=method,
                 )

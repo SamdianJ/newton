@@ -317,17 +317,18 @@ def case_record(run, **values):
     }
 
 
-def test_pair_matrix(test, device):
-    """Exercise four isolated active pairs across layout and execution routes."""
+def pair_matrix(test, device, rows, *, steps):
+    """Run the four isolated active pairs for ``steps`` steps in each of ``rows`` ((mode, graph), permuted); every
+    row's frames match the first row's."""
     test.integration_cases, test.integration_frames = [], {}
     for kind in ("A-R", "R-R", "R-T", "R-static"):
         reference = None
-        for (mode, graph), permuted in itertools.product(routes(device), (False, True)):
+        for (mode, graph), permuted in rows:
             with test.subTest(kind=kind, mode=mode, graph=graph, permuted=permuted):
                 run = contact_solver(contact_scene(device, kind), mode=mode, graph=graph, permuted=permuted)
                 state, control = contact_state(run, kind), run.model.control()
                 frames = []
-                for step in range(3):
+                for step in range(steps):
                     check_contact_step(test, run, state, control, kind, step)
                     frames.append(frame(run, state))
                 if reference is None:
@@ -337,15 +338,34 @@ def test_pair_matrix(test, device):
                     for current, expected in zip(frames, reference, strict=True):
                         assert_physical(test, current, expected)
                 test.integration_cases.append(
-                    case_record(run, matrix="pair", kind=kind, mode=mode, graph=graph, permuted=permuted, steps=3)
+                    case_record(run, matrix="pair", kind=kind, mode=mode, graph=graph, permuted=permuted, steps=steps)
                 )
 
 
-def test_chain_matrix(test, device):
-    """Keep all three force interfaces active through physical permutation and checkpoint continuation."""
+def test_pair_matrix_long(test, device):
+    """Exercise four isolated active pairs across layout and execution routes."""
+    pair_matrix(test, device, list(itertools.product(routes(device), (False, True))), steps=3)
+
+
+def test_pair_matrix(test, device):
+    """Shortened ``test_pair_matrix_long``: 2 steps and two rows per pair kind, the reference (diagnostic PCG, actor
+    order unpermuted) and the device's last route with the actor order permuted (CPU production, CUDA production
+    with graph).
+
+    Keeps every assertion of the long test on each step (convergence without rollback, the active pair kinds, force
+    generation, pair force and its balance, the rigid joint force equal to the body wrench, rotation and tet
+    displacement gates, the coupling blocks of the dense matrix) and the physical match of the permuted row with
+    the reference. Only the long version runs the third step and the other route x permutation rows (two on CPU,
+    four on CUDA)."""
+    pair_matrix(test, device, [(("diagnostic", False), False), (routes(device)[-1], True)], steps=2)
+
+
+def chain_matrix(test, device, rows, *, steps, checkpoint):
+    """Run the chain for ``steps`` steps in each of ``rows`` ((mode, graph), before, permuted), saving a checkpoint
+    after step index ``checkpoint`` that two fresh solvers resume to the end; every row matches the first row."""
     test.integration_cases, test.integration_frames = [], {}
     reference = None
-    for (mode, graph), before, permuted in itertools.product(routes(device), (False, True), (False, True)):
+    for (mode, graph), before, permuted in rows:
         with test.subTest(mode=mode, graph=graph, before=before, permuted=permuted):
             model = contact_scene(device, before=before)
             options = {"mode": mode, "graph": graph, "permuted": permuted}
@@ -353,17 +373,17 @@ def test_chain_matrix(test, device):
             state, control = contact_state(run, "chain"), model.control()
             frames = []
             with tempfile.TemporaryDirectory() as folder:
-                checkpoint = Path(folder) / "midpoint.npz"
-                for step in range(10):
+                path = Path(folder) / "midpoint.npz"
+                for step in range(steps):
                     check_contact_step(test, run, state, control, "chain", step)
                     frames.append(frame(run, state))
-                    if step == 4:
-                        run.save_checkpoint(state, checkpoint)
+                    if step == checkpoint:
+                        run.save_checkpoint(state, path)
                 for _ in range(2):
                     resumed = contact_solver(model, **options)
                     restored = contact_state(resumed, "chain")
-                    resumed.load_checkpoint(restored, checkpoint)
-                    for step in range(5, 10):
+                    resumed.load_checkpoint(restored, path)
+                    for step in range(checkpoint + 1, steps):
                         check_contact_step(test, resumed, restored, control, "chain", step)
                         assert_physical(test, frame(resumed, restored), frames[step])
             if reference is None:
@@ -380,10 +400,32 @@ def test_chain_matrix(test, device):
                     graph=graph,
                     before=before,
                     permuted=permuted,
-                    steps=10,
-                    restored_steps=10,
+                    steps=steps,
+                    restored_steps=2 * (steps - checkpoint - 1),
                 )
             )
+
+
+def test_chain_matrix_long(test, device):
+    """Keep all three force interfaces active through physical permutation and checkpoint continuation."""
+    rows = itertools.product(routes(device), (False, True), (False, True))
+    chain_matrix(test, device, rows, steps=10, checkpoint=4)
+
+
+def test_chain_matrix(test, device):
+    """Shortened ``test_chain_matrix_long``: 4 steps with the checkpoint after step index 1 and two resumed solvers
+    of 2 steps each, in two rows: the reference (diagnostic PCG, arm built first, actor order unpermuted) and the
+    all-flipped row (the device's last route, CPU production or CUDA production with graph; rigids built first;
+    actor order permuted).
+
+    Keeps every assertion of the long test on each step (all three force interfaces A-R, R-R and R-T active, their
+    force generation, pair force and balance, the rigid joint force equal to the body wrench, rotation and tet
+    displacement gates, the coupling blocks of the dense matrix), the physical match of each resumed step with the
+    uninterrupted run and of the all-flipped row with the reference. Only the long version runs 10 steps with 10
+    resumed steps per row and the full route x build order x permutation product (8 rows on CPU, 12 on CUDA), so
+    only it separates a build-order defect from a permutation defect and covers the other routes."""
+    rows = [(("diagnostic", False), False, False), (routes(device)[-1], True, True)]
+    chain_matrix(test, device, rows, steps=4, checkpoint=1)
 
 
 def test_contact_transactions(test, device):
@@ -578,7 +620,9 @@ for device in get_test_devices():
     for function in (
         test_new_pair_step,
         test_pair_matrix,
+        test_pair_matrix_long,
         test_chain_matrix,
+        test_chain_matrix_long,
         test_contact_transactions,
         test_mesh_contact_matrix,
         test_contact_precision_safety,

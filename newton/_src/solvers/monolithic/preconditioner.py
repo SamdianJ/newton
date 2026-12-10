@@ -10,6 +10,8 @@ import warp as wp
 
 from .linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _assemble_rigid_preconditioner(
@@ -376,3 +378,33 @@ def _factor_actor_device(self, pivot_tolerance):
             [self._x_preconditioner, self._x_cholesky, tolerance, self._status],
             device=self.device,
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, matrix in ((wp.float32, wp.mat33f), (wp.float64, wp.mat33d)):
+        scalars = wp.array[dtype]
+        matrices = wp.array[matrix]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(
+            _assemble_rigid_preconditioner,
+            {"values": scalars, "scale": scalars, "regularization": dtype, "result": scalars3d},
+        )
+        wp.overload(_factor_rigid_cholesky, {"matrix": scalars3d, "factor": scalars3d, "tolerance": dtype})
+        wp.overload(_apply_rigid_preconditioner, {"factor": scalars3d, "x": scalars, "out": scalars})
+        wp.overload(
+            _assemble_monolithic_q_preconditioner,
+            {"values": scalars, "scale": scalars, "regularization": dtype, "result": scalars},
+        )
+        wp.overload(
+            _assemble_monolithic_x_preconditioner,
+            {"values": scalars, "scale": scalars, "regularization": dtype, "result": matrices},
+        )
+        wp.overload(_factor_monolithic_q_cholesky, {"matrix": scalars, "factor": scalars, "tolerance": dtype})
+        wp.overload(_factor_monolithic_x_cholesky, {"matrix": matrices, "factor": matrices, "tolerance": dtype})
+        wp.overload(_apply_q_preconditioner, {"factor": scalars, "x": scalars, "temporary": scalars})
+        wp.overload(_apply_x_preconditioner, {"factor": matrices, "x": scalars, "temporary": scalars})
+        wp.overload(_combine_vectors, {"x": scalars, "y": scalars, "z": scalars})
+
+
+_declare_overloads()

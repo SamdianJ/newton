@@ -140,11 +140,12 @@ def reference_gradient(solver, rest, chains, positions, *, stiffness=1e5, smooth
 
 
 def cloth_and_cable_solver(
-    *, device=None, precision=SolverMonolithic.Precision.FP64, cable_contact=None, cloth_pair=False
+    *, device=None, precision=SolverMonolithic.Precision.FP64, cable_contact=None, cloth_pair=False, **options
 ):
     """Two pressed cable strands and a separate cloth triangle with cloth and cable contact both enabled.
 
-    ``cloth_pair`` adds a second triangle 5 mm above the first, inside the cloth contact radius.
+    ``cloth_pair`` adds a second triangle 5 mm above the first, inside the cloth contact radius. ``options`` go to
+    the solver (for example ``pcg_mode`` and ``use_cuda_graph``).
     """
     points, chains = strands()
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
@@ -180,6 +181,7 @@ def cloth_and_cable_solver(
         mass_mode="lumped",
         newton_max_iterations=20,
         precision=precision,
+        **options,
     )
     return solver, solver.create_state(dt=0.001)
 
@@ -470,6 +472,40 @@ class TestMonolithicCableContact(unittest.TestCase):
             result["particle_force_N"], state._monolithic_coupled.cable_contact_particle_force.numpy()
         )
         self.assertGreaterEqual(solver.last_stats.variational["cable_used_shift_max"], 0.0)
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+class TestMonolithicCableContactCUDA(unittest.TestCase):
+    def test_published_forces_match_the_reference(self):
+        """On CUDA with production PCG and CUDA graphs, inter-cable (pressed strands) and self contact (hairpin)
+        forces are minus the reference gradient at the published positions, balanced and torque-free."""
+        for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+            for name, (points, chains), config in (("strands", strands(), {"self": False}), ("hairpin", hairpin(), {})):
+                solver, state = cable_contact_solver(
+                    points,
+                    chains,
+                    config=config,
+                    precision=precision,
+                    device="cuda:0",
+                    pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+                    use_cuda_graph=True,
+                )
+                # One step, as on CPU (the pressed strands separate after it); its later Newton iterations replay
+                # the graphs the first one captured.
+                solver.step(state, state, solver.create_control(), dt=0.001)
+                self.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
+                force = solver.get_contact_forces(state).particle_force.astype(float)
+                positions = state.particle_q.numpy().astype(float)
+                _, gradient, _ = reference_gradient(solver, points, chains, positions)
+                with self.subTest(precision=precision.value, scene=name):
+                    replays = sum(s["replays"] for s in solver._graphs.summary()["segments"].values())
+                    self.assertGreater(replays, 0)
+                    scale = np.abs(gradient).max()
+                    self.assertGreater(scale, 0.0)
+                    tolerance = 1e-11 if precision == SolverMonolithic.Precision.FP64 else 2e-3
+                    np.testing.assert_allclose(force, -gradient, rtol=0, atol=tolerance * scale)
+                    np.testing.assert_allclose(force.sum(axis=0), 0.0, atol=tolerance * scale)
+                    np.testing.assert_allclose(np.cross(positions, force).sum(axis=0), 0.0, atol=tolerance * scale)
 
 
 if __name__ == "__main__":

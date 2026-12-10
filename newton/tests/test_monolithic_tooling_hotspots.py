@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from newton._src.solvers.monolithic import iteration
-from newton.tests.unittest_utils import add_function_test, get_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 from scripts.monolithic_reference.record_workload import CallRecorder, main, record
 from scripts.monolithic_reference.replay_workload import acceptance_trace, replay
 from scripts.monolithic_reference.summarize_workload import summarize
@@ -21,97 +21,97 @@ from scripts.monolithic_reference.workload_io import complete_bundle, digest, lo
 from scripts.monolithic_reference.workload_objective import compare_assembly, replay_objective
 
 
-def test_hotspot_dependencies(test, device):
-    """Replay initial, tangent and rejected-trial objectives plus sparse assembly."""
-    for graph in (False, True) if device.is_cuda else (False,):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "bundle"
-            acceptance = iteration.acceptance
-            decisions = []
+def test_hotspot_dependencies(test, device, graph=False):
+    """Replay initial, tangent and rejected-trial objectives plus sparse assembly.
 
-            def reject_first(*args, acceptance=acceptance, decisions=decisions, **kwargs):
-                result = acceptance(*args, **kwargs)
-                decisions.append(result)
-                return (False, False, False, False) if len(decisions) == 1 else result
+    ``graph`` records the scene with CUDA graph capture; on CUDA the eager and graph routes are separate tests.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary) / "bundle"
+        acceptance = iteration.acceptance
+        decisions = []
 
-            with patch.object(iteration, "acceptance", reject_first):
-                manifest = record(
-                    root,
-                    device=device,
-                    graph=graph,
-                    steps=3,
-                    windows=[(1, 3)],
-                    boundaries=("objective", "assembly"),
-                    call_ordinals={"objective": list(range(16)), "assembly": [0]},
-                )
-            test.assertGreater(len(decisions), 1)
-            report = replay(root, mode="hotspot", device=device, repeat=5)
-            test.assertEqual(report["status"], "PASS")
-            first_step = json.loads((root / "trace.jsonl").read_text().splitlines()[0])
-            last_objective = max(c["ordinal"] for c in first_step["calls"] if c["boundary"] == "objective")
-            final_name = f"snapshots/000001-objective-{last_objective}"
-            test.assertIn(final_name, manifest["snapshots"])
-            final = json.loads((root / final_name / "call.json").read_text())
-            test.assertEqual(final["state"], "_accepted")
-            test.assertTrue(final["build_tangent"])
-            flags, states = set(), set()
-            checked_step = False
-            for name in manifest["snapshots"]:
-                path = root / name
-                metadata = json.loads((path / "call.json").read_text())
-                arrays = load_arrays(path / "input.npz", metadata["input_schema"])
-                output = load_arrays(path / "output.npz", metadata["output_schema"])
-                if metadata["boundary"] == "objective":
-                    flags.add(metadata["build_tangent"])
-                    states.add(metadata["state"])
-                    step_key = metadata["state"] + ".step.2"
-                    if not checked_step and np.any(arrays[step_key]):
-                        damaged = {key: values.copy() for key, values in arrays.items()}
-                        damaged[step_key].fill(0)
-                        with test.assertRaises(AssertionError):
-                            replay_objective(
-                                damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
-                            )
-                        checked_step = True
-                else:
-                    bad = {k: v.copy() for k, v in output.items()}
-                    # Removing true A-T cross terms must be observable.
-                    offsets, columns = bad["global.offsets"], bad["global.columns"]
-                    nq = output["actor_dense"].shape[0]
-                    active = False
-                    for row in range(nq):
-                        for i in range(offsets[row], offsets[row + 1]):
-                            if columns[i] >= nq and bad["global.values"][i] != 0:
-                                bad["global.values"][i] = 0
-                                active = True
-                    test.assertTrue(active)
-                    with test.assertRaises(AssertionError):
-                        replay_objective(
-                            arrays, metadata, bad, scene="tiny-contact", device=device, graph=graph, repeat=1
-                        )
-                    damaged = {k: v.copy() for k, v in arrays.items()}
-                    damaged["contact.pool.records.triplet_values"].fill(0)
+        def reject_first(*args, acceptance=acceptance, decisions=decisions, **kwargs):
+            result = acceptance(*args, **kwargs)
+            decisions.append(result)
+            return (False, False, False, False) if len(decisions) == 1 else result
+
+        with patch.object(iteration, "acceptance", reject_first):
+            manifest = record(
+                root,
+                device=device,
+                graph=graph,
+                steps=3,
+                windows=[(1, 3)],
+                boundaries=("objective", "assembly"),
+                call_ordinals={"objective": list(range(16)), "assembly": [0]},
+            )
+        test.assertGreater(len(decisions), 1)
+        report = replay(root, mode="hotspot", device=device, repeat=5)
+        test.assertEqual(report["status"], "PASS")
+        first_step = json.loads((root / "trace.jsonl").read_text().splitlines()[0])
+        last_objective = max(c["ordinal"] for c in first_step["calls"] if c["boundary"] == "objective")
+        final_name = f"snapshots/000001-objective-{last_objective}"
+        test.assertIn(final_name, manifest["snapshots"])
+        final = json.loads((root / final_name / "call.json").read_text())
+        test.assertEqual(final["state"], "_accepted")
+        test.assertTrue(final["build_tangent"])
+        flags, states = set(), set()
+        checked_step = False
+        for name in manifest["snapshots"]:
+            path = root / name
+            metadata = json.loads((path / "call.json").read_text())
+            arrays = load_arrays(path / "input.npz", metadata["input_schema"])
+            output = load_arrays(path / "output.npz", metadata["output_schema"])
+            if metadata["boundary"] == "objective":
+                flags.add(metadata["build_tangent"])
+                states.add(metadata["state"])
+                step_key = metadata["state"] + ".step.2"
+                if not checked_step and np.any(arrays[step_key]):
+                    damaged = {key: values.copy() for key, values in arrays.items()}
+                    damaged[step_key].fill(0)
                     with test.assertRaises(AssertionError):
                         replay_objective(
                             damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
                         )
-                    damaged = {k: v.copy() for k, v in arrays.items()}
-                    damaged["contact.pool.records.triplet_values"].fill(np.nan)
-                    with test.assertRaises(ValueError):
-                        replay_objective(
-                            damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
-                        )
-                    damaged = {k: v.copy() for k, v in arrays.items()}
-                    damaged["_contact.triangles"].fill(2**30)
-                    with test.assertRaises(ValueError):
-                        replay_objective(
-                            damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
-                        )
-            test.assertEqual(flags, {False, True})
-            test.assertTrue(checked_step)
-            # The predictor (first accepted iterate) sets the relative tolerance;
-            # the step-start state itself is no longer evaluated.
-            test.assertTrue({"_accepted", "_trial"} <= states)
+                    checked_step = True
+            else:
+                bad = {k: v.copy() for k, v in output.items()}
+                # Removing true A-T cross terms must be observable.
+                offsets, columns = bad["global.offsets"], bad["global.columns"]
+                nq = output["actor_dense"].shape[0]
+                active = False
+                for row in range(nq):
+                    for i in range(offsets[row], offsets[row + 1]):
+                        if columns[i] >= nq and bad["global.values"][i] != 0:
+                            bad["global.values"][i] = 0
+                            active = True
+                test.assertTrue(active)
+                with test.assertRaises(AssertionError):
+                    replay_objective(arrays, metadata, bad, scene="tiny-contact", device=device, graph=graph, repeat=1)
+                damaged = {k: v.copy() for k, v in arrays.items()}
+                damaged["contact.pool.records.triplet_values"].fill(0)
+                with test.assertRaises(AssertionError):
+                    replay_objective(
+                        damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
+                    )
+                damaged = {k: v.copy() for k, v in arrays.items()}
+                damaged["contact.pool.records.triplet_values"].fill(np.nan)
+                with test.assertRaises(ValueError):
+                    replay_objective(
+                        damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
+                    )
+                damaged = {k: v.copy() for k, v in arrays.items()}
+                damaged["_contact.triangles"].fill(2**30)
+                with test.assertRaises(ValueError):
+                    replay_objective(
+                        damaged, metadata, output, scene="tiny-contact", device=device, graph=graph, repeat=1
+                    )
+        test.assertEqual(flags, {False, True})
+        test.assertTrue(checked_step)
+        # The predictor (first accepted iterate) sets the relative tolerance;
+        # the step-start state itself is no longer evaluated.
+        test.assertTrue({"_accepted", "_trial"} <= states)
 
 
 class TestHotspots(unittest.TestCase):
@@ -217,6 +217,13 @@ class TestHotspots(unittest.TestCase):
 
 
 add_function_test(TestHotspots, "test_hotspot_dependencies", test_hotspot_dependencies, devices=get_test_devices())
+add_function_test(
+    TestHotspots,
+    "test_hotspot_dependencies_graph",
+    test_hotspot_dependencies,
+    devices=get_cuda_test_devices(),
+    graph=True,
+)
 
 
 if __name__ == "__main__":

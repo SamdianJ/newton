@@ -1,0 +1,267 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""One verdict format for every registered feature E2E job (stage TT, TT-5).
+
+    python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT [--expect-precision P] [--expect-device D]
+        --output VERDICT
+
+The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
+formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
+CI daily and weekly jobs read, so a newly registered E2E needs no CI change:
+
+    {"schema": "feature-verdict/1", "family": ..., "evaluator": {"path", "sha256"},
+     "result": {"path", "sha256"} | null, "run": {source_sha, precision, device, run_status when recorded},
+     "status": "PASS" | "FAIL" | "ERROR", "reason": "..." | null,
+     "gates": {name: {"passed": true | false | null, "value": ..., "limit": ...}}}
+
+The run must be of the evaluating checkout's HEAD and, when given, of the expected precision and device: a result
+that records another source, precision or device, or none, is ERROR whatever its gates say (a runner that fell back
+to CPU or FP64, or a stale result, says nothing about this run; TT stage pre-review). ``PASS`` needs the runner's own
+verdict to be its acceptance pass and every gate passed; ``FAIL`` is a failed gate or
+an incomplete run; ``ERROR`` is a missing or unreadable result or a verdict that is not a physical one (an identity or
+configuration verdict such as a dirty source, draft gates or a non-acceptance run): the run says nothing about the
+feature. A gate the result could not evaluate has ``passed: null``. Families:
+
+- ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
+  (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; ``complete`` from ``run_status``; tet ``missing_gates``
+  fail, as the judge counts them);
+- ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
+  ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
+- ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
+  identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
+- ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
+  on completing every planned step with no hard failure (user D2, 2026-12-07).
+
+Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
+
+Exit 0 when the verdict was written (whatever its status), 2 on a usage error.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA = "feature-verdict/1"
+EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied when the run records them (_run_identity)
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class DuplicateCheck(ValueError):
+    """A result lists one check name twice."""
+
+
+def checkout_head():
+    """The HEAD of the checkout this tool runs from, which is the source the job ran (None when unreadable)."""
+    done = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def _number(value):
+    """A JSON-safe value: non-finite floats become their string names."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _gate(passed, value=None, limit=None):
+    return {"passed": passed if passed is None else bool(passed), "value": _number(value), "limit": _number(limit)}
+
+
+def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
+    """Tet and cable criteria: their ``verdict`` and ``gates``. ``complete`` is the judged run's status (a hard failure
+    is a FAIL verdict but not a complete run); a gate the record cannot support (tet ``missing_gates``) fails, as the
+    judge counts it."""
+    verdict = data.get("verdict")
+    gates = {"complete": _gate(data.get("run_status") == "COMPLETE", data.get("run_status"), "COMPLETE")}
+    for name, gate in (data.get("gates") or {}).items():
+        if isinstance(gate, dict) and gate.get("status") == "NOT_APPLICABLE":
+            continue  # a gate the scene does not have
+        if isinstance(gate, dict) and "pass" in gate:
+            gates[name] = _gate(gate["pass"], gate.get("value"), gate.get("limit"))
+        else:
+            gates[name] = _gate(None)
+    for name in data.get("missing_gates") or {}:
+        gates[name] = _gate(False, "NOT_AVAILABLE")
+    if verdict in accepted:
+        return "PASS", None, gates
+    if verdict in failed:
+        return "FAIL", f"runner verdict {verdict}", gates
+    return "ERROR", f"runner verdict {verdict!r} is not a physical PASS or FAIL", gates
+
+
+def _floating(data):
+    gates = {}
+    for check in data.get("checks") or []:
+        result = check.get("result")
+        if check.get("name") in gates:
+            raise DuplicateCheck(f"check {check.get('name')!r} is listed twice")
+        gates[check.get("name")] = _gate(
+            None if result == "NOT_RUN" else result == "PASS", check.get("value"), check.get("limit")
+        )
+    verdict = data.get("verdict")
+    if verdict == "PASS":
+        return "PASS", None, gates
+    if verdict == "FAIL":
+        return "FAIL", "runner verdict FAIL", gates
+    return "ERROR", f"runner verdict {verdict!r} is not a physical PASS or FAIL", gates
+
+
+def _admittance(data):
+    gates = {name: _gate(passed) for name, passed in (data.get("gates") or {}).items()}
+    if data.get("physical_status") == "NOT_RUN":
+        return "ERROR", f"identity check failed: {data.get('failure') or data.get('error')}", gates
+    changed = [k for k in ("source_unchanged", "identity_unchanged") if data.get(k) is False]
+    if changed or data.get("identity_error"):
+        return (
+            "ERROR",
+            f"source or asset identity changed during the run: {changed or data.get('identity_error')}",
+            gates,
+        )
+    if not gates:
+        return "ERROR", "the summary lists no gate", gates
+    if data.get("passed") is True and all(g["passed"] for g in gates.values()):
+        return "PASS", None, gates
+    return "FAIL", data.get("error") or "a gate failed", gates
+
+
+def _cloth(data):
+    counts = data.get("publication_counts") or {}
+    hard = counts.get("HARD_FAILURE")
+    gates = {
+        "complete": _gate(
+            data.get("status") == "COMPLETE"
+            and data.get("published_steps") is not None
+            and data.get("published_steps") == data.get("planned_steps"),
+            data.get("published_steps"),
+            data.get("planned_steps"),
+        ),
+        "hard_failures": _gate(None if hard is None else hard == 0 and not data.get("error"), hard, 0),
+    }
+    if data.get("status") not in ("COMPLETE", "PARTIAL", "HARD_FAILURE"):
+        return "ERROR", f"run status {data.get('status')!r}", gates
+    if all(g["passed"] for g in gates.values()):
+        return "PASS", None, gates
+    return "FAIL", data.get("error") or f"run status {data.get('status')}", gates
+
+
+def _run_identity(data, path):
+    """The run's source sha, precision, device and status as the result records them: top-level keys (tet, cable,
+    admittance), the nested ``run`` of a floating-hand verdict, or the ``manifest.json`` beside a cloth summary."""
+    found = {key: data[key] for key in RUN_KEYS if key in data}
+    for alias in ("commit", "source_head"):  # admittance summaries; the GraspIt hand summary
+        if "source_sha" not in found and isinstance(data.get(alias), str):
+            found["source_sha"] = data[alias]
+    nested = data.get("run") if isinstance(data.get("run"), dict) else {}
+    found.update({key: nested[key] for key in RUN_KEYS if key in nested and key not in found})
+    configuration = nested.get("configuration") if isinstance(nested.get("configuration"), dict) else {}
+    found.update({k: configuration[k] for k in ("precision", "device") if k in configuration and k not in found})
+    manifest_path = Path(path).with_name("manifest.json")
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except ValueError:
+            manifest = {}
+        arguments = manifest.get("arguments") if isinstance(manifest.get("arguments"), dict) else {}
+        for key, value in (
+            ("source_sha", manifest.get("source_sha")),
+            ("precision", arguments.get("precision")),
+            ("device", manifest.get("device")),
+        ):
+            if value is not None and key not in found:
+                found[key] = value
+    return found
+
+
+FAMILIES = {
+    "tet-criteria": _criteria,
+    "cable-criteria": _criteria,
+    "floating-verdict": _floating,
+    "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
+    "admittance-summary": _admittance,
+    "cloth-observation": _cloth,
+}
+
+
+def identity_problem(run, expect):
+    """Why the run identity does not match ``expect`` ({source_sha, precision, device}; a value of None is not
+    checked), or None."""
+    words = {"source_sha": "source", "precision": "precision", "device": "device"}
+    for key, wanted in (expect or {}).items():
+        if wanted is None:
+            continue
+        if key not in run:
+            return f"the result records no {words[key]}; expected {wanted}"
+        if run[key] != wanted:
+            return f"the result is of {words[key]} {run[key]}, expected {wanted}"
+    return None
+
+
+def verdict(family, result, expect=None):
+    """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``; ``expect`` holds the source,
+    precision and device the run must record."""
+    record = {
+        "schema": SCHEMA,
+        "family": family,
+        "evaluator": {"path": "scripts/monolithic_reference/feature_verdict.py", "sha256": EVALUATOR_SHA256},
+        "result": None,
+        "run": {},
+        "status": "ERROR",
+        "reason": None,
+        "gates": {},
+    }
+    path = Path(result)
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError) as error:
+        record["reason"] = f"no readable result {path}: {type(error).__name__}: {error}"
+        return record
+    record["result"] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+    if not isinstance(data, dict):
+        record["reason"] = f"result {path} is not a JSON object"
+        return record
+    record["run"] = _run_identity(data, path)
+    try:
+        status, reason, gates = FAMILIES[family](data)
+    except DuplicateCheck as error:
+        record["reason"] = str(error)
+        return record
+    if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
+        status, reason = "FAIL", "a gate failed or was not evaluated"
+    problem = identity_problem(record["run"], expect)
+    if problem:
+        reason = f"{reason}; {problem}" if status == "ERROR" and reason else problem  # keep the family's own reason
+        status = "ERROR"
+    record.update(status=status, reason=reason, gates=gates)
+    return record
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("family", choices=sorted(FAMILIES))
+    parser.add_argument("result", type=Path, help="the runner's or judge's result file")
+    parser.add_argument("--expect-precision", help="the precision the registered job runs (fp32 or fp64)")
+    parser.add_argument("--expect-device", help="the device the registered job runs (cuda:0)")
+    parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
+    args = parser.parse_args(argv)
+    head = checkout_head()
+    expect = {
+        "source_sha": head or "<unreadable HEAD of the evaluating checkout>",
+        "precision": args.expect_precision,
+        "device": args.expect_device,
+    }
+    record = verdict(args.family, args.result, expect)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    print(f"FEATURE_VERDICT {record['status']} {args.output}" + (f": {record['reason']}" if record["reason"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

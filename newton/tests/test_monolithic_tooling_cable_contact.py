@@ -75,7 +75,7 @@ def _brute_distance(p1, q1, p2, q2, samples=2001):
     return np.min(np.linalg.norm(a[:, None] - b[None], axis=2))
 
 
-class TestCableContactGeometry(unittest.TestCase):
+class TestCableContactOracleGeometry(unittest.TestCase):
     def test_segment_distance_matches_dense_sampling(self):
         """Exact clamped distances agree with dense sampling, including caps and parallel pairs."""
         rng = np.random.default_rng(7)
