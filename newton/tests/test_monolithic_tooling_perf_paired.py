@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""P10b paired timing runner: order, fresh processes, contended-sample discards and the negative-control delay."""
+
+import itertools
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.monolithic_reference import perf_paired
+
+PROTOCOL = {
+    "status": "DRAFT",
+    "items": {"w": {"kind": "quick", "case": "w", "precision": "fp32"}},
+    "suites": {"s": {"items": ["w"], "pairs": ["AA", "AB", "BA"], "final": "A"}},
+    "discard_limit": 1,
+}
+
+
+class TestPerfPaired(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.protocol = self.root / "protocol.json"
+        self.protocol.write_text(json.dumps(PROTOCOL))
+        self.checkouts = {}
+        for side in ("A", "B"):
+            folder = self.root / f"ck{side}" / "newton"
+            folder.mkdir(parents=True)
+            (folder / "__init__.py").write_text("")
+            self.checkouts[side] = folder.parent
+        self.caches = {side: self.root / f"cache{side}" for side in ("A", "B")}
+        self.commands, self.pids = [], itertools.count(100)
+
+    def launcher(self, contended_inside=()):
+        def launch(command, env, cwd, timeout):
+            self.commands.append((command, env, cwd))
+            output = Path(command[command.index("--output") + 1])
+            apps = ["9, other"] if len(self.commands) in contended_inside else []
+            output.write_text(
+                json.dumps(
+                    {
+                        "status": "OK",
+                        "pid": next(self.pids),
+                        "measurement": {"boundaries": [{"other_compute_apps": apps}]},
+                    }
+                )
+            )
+            return 0
+
+        return launch
+
+    def run_suite(self, *, gpu=lambda: [], negative=None, contended_inside=()):
+        return perf_paired.run(
+            "s",
+            self.protocol,
+            self.checkouts,
+            self.caches,
+            self.root / "out",
+            negative=negative,
+            launcher=self.launcher(contended_inside),
+            gpu=gpu,
+        )
+
+    def test_order_env_and_fresh_processes(self):
+        report = self.run_suite()
+        sides = [c[0][c[0].index("--side") + 1] for c in self.commands]
+        self.assertEqual(sides, ["A", "A", "A", "B", "B", "A", "A"])
+        for command, env, cwd in self.commands:
+            side = command[command.index("--side") + 1]
+            self.assertEqual(env["PYTHONPATH"], str(self.checkouts[side].resolve()))
+            self.assertEqual(env["WARP_CACHE_PATH"], str(self.caches[side]))
+            self.assertNotIn(str(self.checkouts["A"]), str(cwd))
+            self.assertNotIn("--delay-ms", command)
+        pids = [s["pid"] for s in report["items"]["w"]["samples"]]
+        self.assertEqual(len(pids), len(set(pids)))
+        self.assertEqual(report["items"]["w"]["status"], "COMPLETE")
+        self.assertEqual(json.loads((self.root / "out/run.json").read_text())["suite"], "s")
+
+    def test_contended_sample_is_discarded_and_counted(self):
+        calls = itertools.count()
+        report = self.run_suite(gpu=lambda: ["7, other"] if next(calls) == 1 else [])
+        entry = report["items"]["w"]
+        self.assertEqual(entry["discards"], 1)
+        self.assertTrue(entry["samples"][0]["discarded"])
+        self.assertEqual([s["index"] for s in entry["samples"] if not s["discarded"]], list(range(7)))
+        self.assertEqual(entry["status"], "COMPLETE")
+
+    def test_contention_inside_a_sample_is_discarded(self):
+        report = self.run_suite(contended_inside=(3,))
+        self.assertEqual(report["items"]["w"]["discards"], 1)
+        self.assertTrue(report["items"]["w"]["samples"][2]["discarded"])
+
+    def test_discard_limit_stops_the_item(self):
+        report = self.run_suite(gpu=lambda: ["7, other"])
+        entry = report["items"]["w"]
+        self.assertEqual(entry["status"], "DIAGNOSTIC")
+        self.assertEqual(entry["discards"], 2)
+
+    def test_negative_control_delays_the_b_side_only(self):
+        report = self.run_suite(negative=perf_paired.parse_negative("delay=12.5"))
+        self.assertEqual(report["negative_control"], {"delay_ms": 12.5})
+        for command, _, _ in self.commands:
+            side = command[command.index("--side") + 1]
+            self.assertEqual("--delay-ms" in command, side == "B")
+
+    def test_parse_negative_rejects_bad_values(self):
+        for text in ("delay=0", "delay=-1", "sleep=5", "delay="):
+            with self.assertRaises(ValueError):
+                perf_paired.parse_negative(text)
+
+    def test_unknown_item_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "not in suite"):
+            perf_paired.run(
+                "s",
+                self.protocol,
+                self.checkouts,
+                self.caches,
+                self.root / "out",
+                only=("x",),
+                launcher=self.launcher(),
+                gpu=lambda: [],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

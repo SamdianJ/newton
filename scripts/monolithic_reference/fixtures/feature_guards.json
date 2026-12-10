@@ -3046,6 +3046,105 @@
      "approved": "user 2026-12-08"
     }
    }
+  },
+  {
+   "id": "solver-performance",
+   "stage": "P10b",
+   "unit": {
+    "cpu": [
+     "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
+     "TestPerfBreakdown.test_missing_scope_raises",
+     "TestPerfBreakdown.test_reads_counted_per_scope_on_device_arrays_only",
+     "TestPerfBreakdown.test_summary_per_step",
+     "TestPerfBreakdownVerdict.test_complete_sides_pass",
+     "TestPerfBreakdownVerdict.test_different_tools_are_refused",
+     "TestPerfBreakdownVerdict.test_missing_field_is_fail",
+     "TestPerfBreakdownVerdict.test_missing_hard_step_audit_is_fail",
+     "TestPerfNoise.test_freeze_needs_every_item",
+     "TestPerfNoise.test_noise_and_freeze",
+     "TestPerfNsys.test_analyze_synthetic_export",
+     "TestPerfNsys.test_union",
+     "TestPerfPaired.test_contended_sample_is_discarded_and_counted",
+     "TestPerfPaired.test_contention_inside_a_sample_is_discarded",
+     "TestPerfPaired.test_discard_limit_stops_the_item",
+     "TestPerfPaired.test_negative_control_delays_the_b_side_only",
+     "TestPerfPaired.test_order_env_and_fresh_processes",
+     "TestPerfPaired.test_parse_negative_rejects_bad_values",
+     "TestPerfPaired.test_unknown_item_is_refused",
+     "TestPerfTiming.test_asset_root_mismatch_refused",
+     "TestPerfTiming.test_clean_run_passes",
+     "TestPerfTiming.test_compile_in_measured_phase_is_diagnostic",
+     "TestPerfTiming.test_contended_sample_kept_is_refused",
+     "TestPerfTiming.test_day_noise_above_bound_is_diagnostic",
+     "TestPerfTiming.test_declared_stopped_change_is_judged_by_gates",
+     "TestPerfTiming.test_diagnostic_never_pass",
+     "TestPerfTiming.test_discard_limit_is_diagnostic",
+     "TestPerfTiming.test_e2_fp64_limit",
+     "TestPerfTiming.test_extension_only_near_target",
+     "TestPerfTiming.test_fp64_sample_in_fp32_suite_is_diagnostic",
+     "TestPerfTiming.test_gate_fail_on_either_side_is_fail",
+     "TestPerfTiming.test_gpu_mismatch_between_sides_is_diagnostic",
+     "TestPerfTiming.test_graph_off_is_diagnostic",
+     "TestPerfTiming.test_instrumented_run_is_diagnostic",
+     "TestPerfTiming.test_launch_blocking_flag_is_diagnostic",
+     "TestPerfTiming.test_missed_target_is_fail",
+     "TestPerfTiming.test_missing_gate_is_fail",
+     "TestPerfTiming.test_missing_pair_is_fail",
+     "TestPerfTiming.test_missing_step_is_fail",
+     "TestPerfTiming.test_missing_target_is_fail",
+     "TestPerfTiming.test_negative_control_run_never_passes",
+     "TestPerfTiming.test_negative_control_tool_hash_must_match",
+     "TestPerfTiming.test_order_differs_from_protocol_is_refused",
+     "TestPerfTiming.test_recaptures_counted_not_dropped",
+     "TestPerfTiming.test_refuses_dirty_tree",
+     "TestPerfTiming.test_refuses_draft_protocol",
+     "TestPerfTiming.test_refuses_missing_sidecar",
+     "TestPerfTiming.test_refuses_mixed_sha_within_side",
+     "TestPerfTiming.test_refuses_newton_import_outside_checkout",
+     "TestPerfTiming.test_refuses_pr_case_file_mismatch",
+     "TestPerfTiming.test_refuses_protocol_copy_that_differs",
+     "TestPerfTiming.test_refuses_quick_manifest_hash_mismatch",
+     "TestPerfTiming.test_refuses_receipt_sha_not_matching_checkout",
+     "TestPerfTiming.test_refuses_scene_module_difference_between_sides",
+     "TestPerfTiming.test_refuses_sidecar_hash_mismatch",
+     "TestPerfTiming.test_refuses_source_change_between_samples",
+     "TestPerfTiming.test_refuses_source_change_during_sample",
+     "TestPerfTiming.test_refuses_tool_hash_change_across_samples",
+     "TestPerfTiming.test_requires_timing_negative_control",
+     "TestPerfTiming.test_reused_process_is_refused",
+     "TestPerfTiming.test_sample_without_idle_check_is_refused",
+     "TestPerfTiming.test_stopped_increase_without_declaration_is_fail",
+     "TestPerfTiming.test_undetected_negative_control_is_refused",
+     "TestPerfTiming.test_verdict_records_tool_identity",
+     "TestPerfTrace.test_blind_perturbed_trace_is_refused",
+     "TestPerfTrace.test_chain_and_changed_declaration",
+     "TestPerfTrace.test_chain_requires_requalification",
+     "TestPerfTrace.test_declared_delta_is_identical",
+     "TestPerfTrace.test_declared_delta_must_hold_exactly",
+     "TestPerfTrace.test_dirty_trace_is_refused",
+     "TestPerfTrace.test_requires_perturbed_trace",
+     "TestPerfTrace.test_state_digest_difference_never_allowed",
+     "TestPerfTrace.test_trace_missing_step_is_fail",
+     "TestPerfTrace.test_undeclared_stats_difference_is_different"
+    ],
+    "cuda": []
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "unit-cuda": {
+     "reason": "timing, breakdown and verdict tooling tests run on constructed records; they launch no kernel",
+     "approved": "Claude 决定，待用户复核 2026-12-10 (P10b plan decision 6)"
+    },
+    "pr": {
+     "reason": "a measurement and verdict tool, not a solver feature; P10b E1-E4 are local stage runs bound to one machine",
+     "approved": "Claude 决定，待用户复核 2026-12-10 (P10b plan decision 6)"
+    },
+    "daily": {
+     "reason": "timing is valid only on the machine the protocol names; the CI GPU cannot judge it",
+     "approved": "Claude 决定，待用户复核 2026-12-10 (P10b plan decision 6)"
+    }
+   }
   }
  ]
 }
