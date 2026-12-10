@@ -189,8 +189,8 @@ def iterate(solver, dt):
         problem.record_residual(e, residual)
         if assessment.converged:
             # This round evaluated, assembled and assessed the iterate being published; the final validation
-            # reuses that instead of repeating it on the unchanged iterate.
-            self._converged_energy = e
+            # reuses that instead of repeating it on the unchanged iterate (see ``_iterate_token``).
+            self._converged_energy, self._converged_token = e, self._iterate_token()
             return self.Status.SUCCESS
         if small:
             raise _StepFailure(

@@ -382,7 +382,7 @@ class SolverMonolithic(SolverBase):
             smooth_sdf = smooth_sdf.for_precision(self._dtype)
         self._coupled_publish_policy = publish_policy
         self._stopped_failure = None
-        self._converged_energy = None
+        self._converged_energy = self._converged_token = None
         material_model, mass_mode = options.material_model.value, options.mass_mode.value
         self._pcg_mode = options.pcg_mode
         if tet_actor is None and tet_rest_density is not None:
@@ -1112,7 +1112,7 @@ class SolverMonolithic(SolverBase):
             self._snapshot_material_control(control)
         self._validate_components()
         self._stopped_failure = None
-        self._converged_energy = None
+        self._converged_energy = self._converged_token = None
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
@@ -1632,15 +1632,28 @@ class SolverMonolithic(SolverBase):
     def _project_gauges(self):
         self._gauges.project(self)
 
+    def _iterate_token(self):
+        """Identify the iterate and the last evaluation and assembly: the accepted state object, the step's
+        assemblies, trials and contact evaluations so far."""
+        return (
+            id(self._accepted),
+            self._metrics["matrix_assembly_count"],
+            len(self._variational["trials"]),
+            getattr(self._contact, "evaluation_generation", None),
+        )
+
     def _validate_final(self, dt, status):
         """Check the candidate before publication.
 
         A converged step was evaluated, assembled and assessed at this iterate by the Newton loop's last round,
         with the same contact candidates and nothing changed since; repeating that gives the same numbers, so the
-        loop's energy and verdict are reused. Any other publishable stop re-evaluates its iterate here.
+        loop's energy and verdict are reused. The verdict is reused only while ``_iterate_token`` still matches the
+        one taken with it: any later evaluation, assembly, trial or accepted-state swap re-evaluates. Any other
+        publishable stop re-evaluates its iterate here.
         """
         energy, self._converged_energy = self._converged_energy, None
-        if status == self.Status.SUCCESS and energy is not None:
+        token, self._converged_token = self._converged_token, None
+        if status == self.Status.SUCCESS and energy is not None and token == self._iterate_token():
             converged = True
         else:
             energy, residual, _ = self._problem.evaluate_accepted(dt)

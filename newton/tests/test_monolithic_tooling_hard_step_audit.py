@@ -4,11 +4,15 @@
 """P10b hard-step audit: every cause of a failed retry and of a stopped step, from constructed step records."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from scripts.monolithic_reference import hard_step_audit as audit
+from scripts.monolithic_reference import perf_acceptance
+
+IDENTITY = {"checkout": "/ck", "checkout_head": "a" * 40, "checkout_status": "", "tool_sha256": "t" * 64}
 
 
 def attempt(iteration, retry, *, status="SUCCESS", failure=None):
@@ -45,12 +49,22 @@ def step(attempts=(), trials=(), *, retries=0, seconds=1.0, publication="STOPPED
     }
 
 
+def report(records, *, expected=None):
+    return {
+        "schema": audit.SCHEMA,
+        "identity": dict(IDENTITY),
+        "source_unchanged": True,
+        "expected_steps": len(records) if expected is None else expected,
+        "records": list(records),
+    }
+
+
 class TestHardStepAudit(unittest.TestCase):
     def causes(self, record):
         return dict(audit.retry_causes(record))
 
     def main(self, record):
-        return audit.classify({"records": [record]})["stopped"][0]["main"]
+        return audit.classify(report([record]))["stopped"][0]["main"]
 
     def test_nonpositive_pcg_is_the_p9c_signature(self):
         record = step(
@@ -81,6 +95,41 @@ class TestHardStepAudit(unittest.TestCase):
     def test_line_search_on_a_smooth_objective(self):
         trials = [*line_search(0, 0, [4e-6, 2e-6, 1e-6]), trial(0, 1, accepted=True)]
         self.assertEqual(self.causes(step([attempt(0, 0), attempt(0, 1)], trials, retries=1)), {"line_search": 1})
+
+    def test_step_down_the_acceptance_refused_is_a_step(self):
+        # A sample switched off: the energy drops by a constant amount, yet the best-record or ResNorm test refuses.
+        trials = [*line_search(0, 0, [-3.5e-6, -3.4e-6, -3.39e-6, -3.39e-6]), trial(0, 1, accepted=True)]
+        record = step([attempt(0, 0), attempt(0, 1)], trials, retries=1)
+        self.assertEqual(self.causes(record), {"line_search_jump": 1})
+
+    def test_changes_of_opposite_sign_are_not_a_step(self):
+        trials = [*line_search(0, 0, [4e-6, -1e-6, 2e-6]), trial(0, 1, accepted=True)]
+        record = step([attempt(0, 0), attempt(0, 1)], trials, retries=1)
+        self.assertEqual(self.causes(record), {"line_search": 1})
+
+    def test_smallest_alphas_decide_whatever_the_record_order(self):
+        # Recorded out of order: the two smallest alphas (1/8, 1/4) shrink, so the objective is smooth there.
+        trials = [
+            trial(0, 0, alpha=0.125, change=1e-6),
+            trial(0, 0, alpha=1.0, change=4e-6),
+            trial(0, 0, alpha=0.25, change=2e-6),
+            trial(0, 0, alpha=0.5, change=2e-6),
+            trial(0, 1, accepted=True),
+        ]
+        self.assertEqual(self.causes(step([attempt(0, 0), attempt(0, 1)], trials, retries=1)), {"line_search": 1})
+
+    def test_failed_trial_evaluations_are_counted_apart(self):
+        # problem.evaluate_trial records a failed evaluation without iteration or retry.
+        trials = [{"accepted": False, "domain_failure": "nonfinite"}, trial(0, 0, accepted=True)]
+        record = step([attempt(0, 0)], trials)
+        self.assertEqual(self.causes(record), {})
+        self.assertEqual(audit.classify(report([record]))["domain_failures"], 1)
+
+    def test_iteration_that_never_reached_the_pcg(self):
+        # Iteration 1 failed to factor at all eight levels: seven counted retries and retry 0, none recorded.
+        record = step([attempt(0, 0)], [trial(0, 0, accepted=True)], retries=7)
+        record.update(status="regularization_exhausted", newton=1)
+        self.assertEqual(self.causes(record), {"unseen": 8})
 
     def test_increase_within_rounding_is_not_a_step(self):
         trials = [*line_search(0, 0, [4e-8, 4e-8]), trial(0, 1, accepted=True)]
@@ -143,7 +192,7 @@ class TestHardStepAudit(unittest.TestCase):
         # retry 1 factor (no attempt), retry 2 accepted.
         self.assertEqual(self.causes(stopped), {"pcg_nonpositive": 1, "line_search": 2, "factor": 1})
         converged = step(publication="CONVERGED", seconds=4.0, index=1)
-        summary = audit.classify({"records": [converged, stopped]})
+        summary = audit.classify(report([converged, stopped]))
         self.assertEqual(summary["stopped_steps"], 1)
         self.assertEqual(summary["stopped_share"], 0.5)
         causes = summary["causes"]
@@ -156,25 +205,72 @@ class TestHardStepAudit(unittest.TestCase):
 
     def test_tie_goes_to_the_earlier_cause(self):
         record = step(
-            [attempt(0, 0, failure="direction_posterior"), attempt(0, 1)], [trial(0, 1), trial(0, 2, accepted=True)]
+            [attempt(0, 0, failure="direction_posterior"), attempt(0, 1), attempt(0, 2)],
+            [trial(0, 1), trial(0, 2, accepted=True)],
+            retries=2,
         )
-        record["retries"] = 2
-        # direction_posterior 1, line_search 1, factor 1 (retry 2 without attempt).
+        # Retry 0 direction_posterior, retry 1 line search, retry 2 accepted: one each.
+        self.assertEqual(self.causes(record), {"direction_posterior": 1, "line_search": 1})
         self.assertEqual(self.main(record), "direction_posterior")
 
+    def test_converged_steps_count_their_failed_retries(self):
+        converged = step(
+            [attempt(0, 0), attempt(0, 1)],
+            [*line_search(0, 0, [4.2e-6, 4.2e-6]), trial(0, 1, accepted=True)],
+            retries=1,
+            publication="CONVERGED",
+        )
+        summary = audit.classify(report([converged]))
+        self.assertEqual(summary["stopped_steps"], 0)
+        self.assertEqual(summary["retry_causes_by_publication"], {"CONVERGED": {"line_search_jump": 1}})
+
+    def test_summary_carries_what_e4_binds(self):
+        summary = audit.classify(report([step(publication="CONVERGED")]), "r" * 64)
+        for group, field in perf_acceptance.E4_FIELDS:
+            if group == "hard_steps":
+                self.assertFalse(perf_acceptance._missing(summary.get(field)), field)
+        self.assertEqual(summary["identity"]["checkout_status"], "")
+        self.assertIs(summary["source_unchanged"], True)
+        self.assertEqual(summary["tool_sha256"], IDENTITY["tool_sha256"])
+        self.assertEqual(summary["record_sha256"], "r" * 64)
+
+    def test_classify_refuses_bad_records(self):
+        with self.assertRaisesRegex(ValueError, "schema"):
+            audit.classify({**report([step()]), "schema": "p10b-hard-step-audit/1"})
+        with self.assertRaisesRegex(ValueError, "1 of 270 window steps"):
+            audit.classify(report([step(publication="HARD_FAILURE")], expected=270))
+        with self.assertRaisesRegex(ValueError, "lacks"):
+            audit.classify({k: v for k, v in report([step()]).items() if k != "source_unchanged"})
+
+    def test_run_refuses_a_dirty_checkout_or_foreign_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "newton").mkdir()
+            (root / "newton/x.py").write_text("")
+            status = subprocess.check_output(["git", "status", "--porcelain", "--", "newton"], cwd=root, text=True)
+            found = {**IDENTITY, "checkout": str(root), "checkout_status": status.strip(), "scene_modules": {}}
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                audit.check_identity(found)
+            found.update(checkout_status="", scene_modules={"quick_scenes": "/elsewhere/quick_scenes.py"})
+            with self.assertRaisesRegex(ValueError, "outside"):
+                audit.check_identity(found)
+            found["scene_modules"] = {"quick_scenes": f"{root}/scripts/quick_scenes.py"}
+            audit.check_identity(found)
+
     def test_quiet_timing_replaces_the_step_times(self):
-        report = {"records": [step(index=1), step(index=2)]}
+        record = report([step(index=1), step(index=2)])
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
             for n, seconds in enumerate(([1.0, 3.0], [3.0, 5.0])):
                 path = Path(tmp) / f"s{n}.json"
                 path.write_text(json.dumps({"status": "OK", "measurement": {"step_seconds": seconds}}))
                 paths.append(path)
-            audit.apply_timing(report, paths)
-            self.assertEqual([r["seconds"] for r in report["records"]], [2.0, 4.0])
+            audit.apply_timing(record, paths)
+            self.assertEqual([r["seconds"] for r in record["records"]], [2.0, 4.0])
             paths[0].write_text(json.dumps({"status": "OK", "measurement": {"step_seconds": [1.0]}}))
             with self.assertRaisesRegex(ValueError, "1 step times for 2"):
-                audit.apply_timing(report, paths)
+                audit.apply_timing(record, paths)
 
 
 if __name__ == "__main__":

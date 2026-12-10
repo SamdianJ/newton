@@ -34,10 +34,20 @@ the full-step trials of at least ``CYCLE`` iterations change the energy by about
 consecutive pairs (the iterate crosses an energy step back and forth); ``stagnation`` when its last
 ``STAGNATION`` accepted trials improved neither the best energy nor the best merit; else ``other``.
 Times: a stopped step's whole time goes to its main cause (``primary``) and is also split over its failed retries
-in proportion to their count (``weighted``).
+in proportion to their count (``weighted``). The failed-retry causes of every step, converged ones included, are
+also counted by publication (``retry_causes_by_publication``): a change to the globalization affects those too.
+
+``run`` refuses a checkout whose ``newton/`` or ``scripts/`` tree is not clean or scene modules imported from
+elsewhere, and records the tool's sha256 and the source hashes before and after the window. ``classify`` refuses a
+record of another schema or a window that did not run all its steps, and its summary carries the record's
+identity, tool hash and source check (the inputs ``perf_acceptance e4`` binds).
+
+The step and cycle tests were written after looking at the sharpa-close records they classify (P10b PR-02); their
+thresholds are diagnostic choices, not gates.
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import subprocess
@@ -46,7 +56,10 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-SCHEMA = "p10b-hard-step-audit/1"
+SCHEMA = "p10b-hard-step-audit/2"
+TOOL = Path(__file__).resolve()
+#: Scene and snapshot modules ``run`` uses; they must come from the audited checkout.
+SCENE_MODULES = ("quick_manifest", "quick_scenes", "run_quick_regression", "state_snapshots")
 CAUSES = (
     "pcg_nonpositive",
     "direction_posterior",
@@ -58,7 +71,8 @@ CAUSES = (
 )
 #: An energy change this many rounding allowances above zero is not rounding.
 JUMP_NOISE = 10.0
-#: The last trial keeps at least this fraction of the previous trial's energy change: it did not shrink with alpha.
+#: The smallest trial keeps at least this fraction of the next larger trial's energy change (same sign): the change
+#: did not shrink with alpha.
 PLATEAU = 0.9
 #: Iterations and magnitude spread of an energy step crossed back and forth.
 CYCLE, CYCLE_SPREAD = 4, 1.5
@@ -144,6 +158,68 @@ def collect(case_id, precision, device="cuda:0"):
     }
 
 
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def source_hashes(root):
+    """sha256 of the solver, the reference scripts and the Monolithic examples of a checkout."""
+    root = Path(root)
+    paths = sorted((root / "newton/_src/solvers/monolithic").glob("*.py"))
+    paths += sorted((root / "scripts/monolithic_reference").glob("*.py"))
+    paths += sorted((root / "newton/examples/softbody").glob("monolithic_*.py"))
+    return {str(p.relative_to(root)): sha256(p) for p in paths}
+
+
+def identity():
+    """Where ``newton`` and the scene modules come from, the checkout's HEAD and status, and this tool's hash."""
+    import importlib  # noqa: PLC0415
+
+    import newton  # noqa: PLC0415
+
+    root = Path(newton.__file__).resolve().parents[1]
+
+    def git(*args):
+        try:
+            return subprocess.check_output(["git", *args], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    modules = {}
+    for name in SCENE_MODULES:
+        module = importlib.import_module(f"scripts.monolithic_reference.{name}")
+        modules[name] = str(Path(module.__file__).resolve())
+    return {
+        "newton_file": newton.__file__,
+        "checkout": str(root),
+        "checkout_head": git("rev-parse", "HEAD"),
+        "checkout_status": git("status", "--porcelain", "--", "newton", "scripts"),
+        "scene_modules": modules,
+        "tool_sha256": sha256(TOOL),
+    }
+
+
+def check_identity(found):
+    """Refuse a dirty or unknown checkout and scene modules from outside it."""
+    if found.get("checkout_head") is None or found.get("checkout_status") is None:
+        raise ValueError(f"{found.get('checkout')}: not a git checkout")
+    if found["checkout_status"]:
+        raise ValueError(f"{found['checkout']}: newton/ or scripts/ is not clean:\n{found['checkout_status']}")
+    outside = {k: v for k, v in found["scene_modules"].items() if not v.startswith(found["checkout"] + "/")}
+    if outside:
+        raise ValueError(f"scene modules imported from outside {found['checkout']}: {outside}")
+
+
+def run_audit(case_id, precision, device="cuda:0"):
+    """``collect`` on a clean checkout, bound to its identity and to unchanged sources."""
+    found = identity()
+    check_identity(found)
+    before = source_hashes(found["checkout"])
+    report = {"schema": SCHEMA, "identity": found, **collect(case_id, precision, device)}
+    report["source_unchanged"] = source_hashes(found["checkout"]) == before
+    return report
+
+
 def apply_timing(report, samples):
     """Replace the step times by the per-step mean of perf_sample records of the same window."""
     series = []
@@ -160,15 +236,25 @@ def apply_timing(report, samples):
     report["timing"] = {"source": "perf_sample", "samples": [str(p) for p in samples]}
 
 
+def _located(trials):
+    """Trials with an iteration and retry; a trial whose evaluation failed is recorded without them."""
+    return [t for t in trials if t.get("iteration") is not None and t.get("retry") is not None]
+
+
 def retry_causes(record):
-    """Causes of the failed retries of one step, and the retries counted but not recorded."""
+    """Causes of the failed retries of one step, and the retries counted but not recorded.
+
+    A retry without an attempt failed before the PCG (regularization or factorization): ``factor``. The step counts
+    only retries above 0, so an iteration whose every retry failed before its first attempt (the last iteration of a
+    ``regularization_exhausted`` step without any record) adds its retry 0 to ``unseen``."""
+    trials = _located(record["trials"])
     attempts = {(a["iteration"], a["retry"]): a for a in record["attempts"]}
-    accepted = {(t["iteration"], t["retry"]) for t in record["trials"] if t.get("accepted")}
+    accepted = {(t["iteration"], t["retry"]) for t in trials if t.get("accepted")}
     groups = defaultdict(list)
-    for t in record["trials"]:
+    for t in trials:
         groups[(t["iteration"], t["retry"])].append(t)
     last = defaultdict(int)
-    for iteration, retry in [*attempts, *((t["iteration"], t["retry"]) for t in record["trials"])]:
+    for iteration, retry in [*attempts, *((t["iteration"], t["retry"]) for t in trials)]:
         last[iteration] = max(last[iteration], retry)
     causes = []
     for iteration in sorted(last):
@@ -192,6 +278,8 @@ def retry_causes(record):
         raise ValueError(
             f"step {record['step']}: {record['retries']} regularization retries counted, {sum(last.values())} recorded"
         )
+    if record.get("status") == "regularization_exhausted" and record.get("newton") not in last:
+        unseen += 1
     causes += ["unseen"] * unseen
     return Counter(causes)
 
@@ -202,21 +290,22 @@ def _above_noise(trial):
 
 
 def energy_step(trials):
-    """Whether a failed line search met an energy step: the smallest trials' increase does not shrink with alpha."""
+    """Whether a failed line search met an energy step: the energy change of its two smallest-alpha trials is above
+    rounding, of one sign and does not shrink with alpha (a step up, or a step down the acceptance still refused)."""
+    trials = sorted((t for t in trials if t.get("alpha") is not None), key=lambda t: -t["alpha"])
     if len(trials) < 2:
         return False
     last, previous = trials[-1], trials[-2]
-    return (
-        _above_noise(last)
-        and last["energy_change"] > 0
-        and last["energy_change"] >= PLATEAU * previous["energy_change"]
-    )
+    if not (_above_noise(last) and _above_noise(previous)):
+        return False
+    a, b = last["energy_change"], previous["energy_change"]
+    return (a > 0) == (b > 0) and abs(a) >= PLATEAU * abs(b)
 
 
 def switch_cycle(record):
     """Whether the step's full-step trials cross an energy step back and forth (see the module notes)."""
     first = {}
-    for t in record["trials"]:
+    for t in _located(record["trials"]):
         first.setdefault(t["iteration"], t)
     changes = [t["energy_change"] for _, t in sorted(first.items()) if t.get("alpha") == 1.0 and _above_noise(t)]
     if len(changes) < CYCLE:
@@ -228,20 +317,38 @@ def switch_cycle(record):
 
 def stagnant(record):
     """Whether the step's last ``STAGNATION`` accepted trials improved neither best energy nor best merit."""
-    accepted = [t for t in record["trials"] if t.get("accepted")]
+    accepted = [t for t in _located(record["trials"]) if t.get("accepted")]
     tail = accepted[-STAGNATION:]
     return len(tail) == STAGNATION and not any(t.get("improved") for t in tail)
 
 
-def classify(report):
+def check_record(report):
+    """Refuse a record of another schema or a window that did not run all its steps."""
+    if report.get("schema") != SCHEMA:
+        raise ValueError(f"record schema {report.get('schema')!r} is not {SCHEMA!r}")
+    missing = [k for k in ("identity", "expected_steps", "records", "source_unchanged") if k not in report]
+    if missing:
+        raise ValueError(f"record lacks {missing}")
+    if len(report["records"]) != report["expected_steps"]:
+        last = report["records"][-1]["publication"] if report["records"] else None
+        raise ValueError(
+            f"{len(report['records'])} of {report['expected_steps']} window steps recorded (last: {last}); "
+            "a truncated window has no time shares"
+        )
+
+
+def classify(report, record_sha256=None):
     """Per stopped step: failed-retry causes and the main cause; per cause: steps and time."""
+    check_record(report)
     records = report["records"]
     total = sum(r["seconds"] for r in records)
     steps, primary, weighted, counts = [], Counter(), Counter(), Counter()
+    by_publication = defaultdict(Counter)
     for record in records:
+        causes = retry_causes(record)
+        by_publication[record["publication"]].update(causes)
         if record["publication"] != "STOPPED_ACCEPTED":
             continue
-        causes = retry_causes(record)
         if causes:
             main = max(CAUSES, key=lambda c: (causes[c], -CAUSES.index(c)))
             failed = sum(causes.values())
@@ -266,8 +373,13 @@ def classify(report):
         )
     stopped = sum(s["seconds"] for s in steps)
     names = [*CAUSES, "switch_cycle", "stagnation", "other"]
+    found = report["identity"]
     return {
         "schema": SCHEMA,
+        "record_sha256": record_sha256,
+        "identity": found,
+        "tool_sha256": found.get("tool_sha256"),
+        "source_unchanged": report["source_unchanged"],
         "case": report.get("case"),
         "precision": report.get("precision"),
         "timing": report.get("timing", {"source": "audit run"}),
@@ -285,8 +397,9 @@ def classify(report):
                 "weighted_share": weighted[name] / total if total else None,
             }
             for name in names
-            if counts[name] or weighted[name]
         },
+        "retry_causes_by_publication": {k: dict(v) for k, v in sorted(by_publication.items())},
+        "domain_failures": sum(len(r["trials"]) - len(_located(r["trials"])) for r in records),
         "stopped": steps,
     }
 
@@ -296,24 +409,6 @@ def _plain(value):
     if hasattr(value, "item") and getattr(value, "shape", None) == ():
         return value.item()
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
-
-
-def identity():
-    import newton  # noqa: PLC0415
-
-    root = Path(newton.__file__).resolve().parents[1]
-
-    def git(*args):
-        try:
-            return subprocess.check_output(["git", *args], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()
-        except (OSError, subprocess.CalledProcessError):
-            return None
-
-    return {
-        "newton_file": newton.__file__,
-        "checkout_head": git("rev-parse", "HEAD"),
-        "checkout_status": git("status", "--porcelain", "--untracked-files=no"),
-    }
 
 
 def main(argv=None):
@@ -331,16 +426,16 @@ def main(argv=None):
     c.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.command == "run":
-        report = {"schema": SCHEMA, "identity": identity(), **collect(args.case, args.precision, args.device)}
+        report = run_audit(args.case, args.precision, args.device)
         if args.timing:
             apply_timing(report, args.timing)
         args.output.write_text(json.dumps(report, indent=1, default=_plain) + "\n")
-        summary = classify(report)
+        summary = classify(report, sha256(args.output))
     else:
         report = json.loads(args.record.read_text())
         if args.timing:
             apply_timing(report, args.timing)
-        summary = classify(report)
+        summary = classify(report, sha256(args.record))
     if getattr(args, "output", None) and args.command == "classify":
         args.output.write_text(json.dumps(summary, indent=1, default=_plain) + "\n")
     print(json.dumps({k: summary[k] for k in ("stopped_steps", "stopped_share", "causes")}, indent=1, default=_plain))

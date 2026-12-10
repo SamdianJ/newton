@@ -4,7 +4,7 @@
 """Final validation before publication: a converged step reuses the loop's last evaluation, assembly and
 assessment instead of repeating them (P10b W1); a stopped step is still re-evaluated. Both publish the same state,
 contact forces and Stats, apart from one assembly fewer on converged steps. On CUDA the scenes run with production
-CUDA graphs."""
+CUDA graphs; the equivalence is checked in FP64 and FP32, and on a step restarted from its start (S-003)."""
 
 import contextlib
 import dataclasses
@@ -14,10 +14,13 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cable_contact import cable_contact_solver, strands
 from newton.tests.test_monolithic_contact_angular_friction import sphere_scene, sphere_solver
 from newton.tests.test_monolithic_solver_coupled import scene, snapshot
 from newton.tests.test_monolithic_solver_coupled import solver as coupled_solver
+from newton.tests.test_monolithic_solver_predictor_fallback import DT as IMPACT_DT
+from newton.tests.test_monolithic_solver_predictor_fallback import impact_solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.cloth_benchmarks import ClothBenchmark
 from scripts.monolithic_reference.tet_benchmarks import TetBenchmark
@@ -34,16 +37,22 @@ def graphs(device):
     return {"pcg_mode": "production", "use_cuda_graph": True} if wp.get_device(device).is_cuda else {}
 
 
-def coupled(device, **options):
+def coupled(device, precision="fp64", **options):
     model = scene(device)
     graph = graphs(device)
-    run = coupled_solver(model, graph=bool(graph), mode=graph.get("pcg_mode", "diagnostic"), **options)
+    run = coupled_solver(
+        model,
+        graph=bool(graph),
+        mode=graph.get("pcg_mode", "diagnostic"),
+        precision=SolverMonolithic.Precision(precision),
+        **options,
+    )
     state, control = run.create_state(dt=0.001), run.create_control()
     control.joint_f.assign(np.full(model.joint_dof_count, 0.01, dtype=np.float32))
     return run, state, control, 0.001, 4
 
 
-def cable(device, **options):
+def cable(device, precision="fp64", **options):
     points, chains = strands(count=8, overlap=0.0002)
     lower, _ = map(list, chains)
     run, _ = cable_contact_solver(
@@ -53,19 +62,20 @@ def cable(device, **options):
         gravity=(0.0, 0.0, -9.81),
         device=device,
         config={"inter": True, "self": False, "friction_coefficient": 0.35, "friction_velocity_scale": 0.01},
+        precision=SolverMonolithic.Precision(precision),
         **graphs(device),
         **options,
     )
     return run, run.create_state(dt=0.002), run.create_control(), 0.002, 4
 
 
-def tet(device):
-    case = TetBenchmark("patch", case="shear", cells=(2, 2, 2), device=device, precision="fp64", **graphs(device))
+def tet(device, precision="fp64"):
+    case = TetBenchmark("patch", case="shear", cells=(2, 2, 2), device=device, precision=precision, **graphs(device))
     return case.solver, case.solver.create_state(dt=0.001, source=case.state), case.control, 0.001, 3
 
 
-def cloth(device):
-    case = ClothBenchmark("patch", device=device, precision="fp64", **graphs(device))
+def cloth(device, precision="fp64"):
+    case = ClothBenchmark("patch", device=device, precision=precision, **graphs(device))
     state = case.solver.create_state(dt=0.001)
     force = np.zeros_like(state.particle_f.numpy())
     force[case.center, 2] = case.recipe["force"]
@@ -73,18 +83,27 @@ def cloth(device):
     return case.solver, state, case.control, 0.001, 3
 
 
-def rigid(device, **options):
+def rigid(device, precision="fp64", **options):
     """A free sphere resting on static ground with sliding, torsional and rolling friction."""
-    run = sphere_solver(sphere_scene(device), device, graph=bool(graphs(device)), **options)
+    run = sphere_solver(sphere_scene(device), device, precision=precision, graph=bool(graphs(device)), **options)
     return run, run.create_state(dt=0.002), run.create_control(), 0.002, 4
 
 
-SCENES = {"coupled": coupled, "cable": cable, "tet": tet, "cloth": cloth, "rigid": rigid}
+def restart(device, precision="fp64"):
+    """The impact cube after its first contact step: the next step's prediction fails the shape-contact checks, so
+    that step restarts from its start (S-003) before it converges."""
+    _, run = impact_solver(device, precision, graph=bool(graphs(device)))
+    state, control = run.create_state(dt=IMPACT_DT), run.create_control()
+    run.step(state, state, control, dt=IMPACT_DT)
+    return run, state, control, IMPACT_DT, 2
 
 
-def run_steps(build, device, *, repeat_final=False, **options):
+SCENES = {"coupled": coupled, "cable": cable, "tet": tet, "cloth": cloth, "rigid": rigid, "restart": restart}
+
+
+def run_steps(build, device, *, precision="fp64", repeat_final=False, **options):
     """Step a scene; ``repeat_final`` forces the repeated final evaluation on every step (the previous path)."""
-    run, state, control, dt, steps = build(device, **options)
+    run, state, control, dt, steps = build(device, precision, **options)
     original = run._validate_final
 
     def repeated(dt_, status):
@@ -101,6 +120,7 @@ def run_steps(build, device, *, repeat_final=False, **options):
                     stats.variational["publication_status"],
                     int(stats.nonlinear_iterations),
                     int(stats.matrix_assembly_count),
+                    int(stats.predictor_fallbacks),
                 )
             )
             records.append(
@@ -182,18 +202,25 @@ def test_converged_step_assembles_once_per_round(test, device):
         with test.subTest(scene=name):
             rows, _ = run_steps(build, device)
             converged = [r for r in rows if r[0] == "CONVERGED"]
-            test.assertTrue(any(n >= 1 for _, n, _ in converged), rows)
-            for _, newton, assemblies in converged:
+            test.assertTrue(any(n >= 1 for _, n, _, _ in converged), rows)
+            for _, newton, assemblies, _ in converged:
                 test.assertEqual(assemblies, newton + 1, (name, rows))
+            if name == "restart":
+                test.assertEqual(rows[0][0], "CONVERGED", rows)
+                test.assertEqual(rows[0][3], 1, "the first measured step must restart from its start")
 
 
-def test_reuse_publishes_what_the_repeated_validation_published(test, device):
-    """Skipping the repeated evaluation publishes bit-identical states, contact forces and Stats."""
-    for name, build in SCENES.items():
-        with test.subTest(scene=name):
-            rows, records = run_steps(build, device)
-            old_rows, old_records = run_steps(build, device, repeat_final=True)
-            test.assertEqual([r[:2] for r in rows], [r[:2] for r in old_rows])
+#: The equivalence tests split the scenes in two so that each test stays short on CPU.
+SCENE_GROUPS = (("coupled", "cable", "rigid"), ("tet", "cloth", "restart"))
+
+
+def assert_reuse_matches_repetition(test, device, precision, names):
+    for name in names:
+        build = SCENES[name]
+        with test.subTest(scene=name, precision=precision):
+            rows, records = run_steps(build, device, precision=precision)
+            old_rows, old_records = run_steps(build, device, precision=precision, repeat_final=True)
+            test.assertEqual([(r[0], r[1], r[3]) for r in rows], [(r[0], r[1], r[3]) for r in old_rows])
             for step, (new, old) in enumerate(zip(records, old_records, strict=True)):
                 counters, old_counters = new.pop("counters"), old.pop("counters")
                 # States, forces, Stats and graph captures equal; work counters and graph replays not more.
@@ -202,8 +229,50 @@ def test_reuse_publishes_what_the_repeated_validation_published(test, device):
                 for key, value in counters.items():
                     if value is not None:
                         test.assertLessEqual(value, old_counters[key], (name, key))
-            for (publication, _, assemblies), (_, _, old_assemblies) in zip(rows, old_rows, strict=True):
+            for (publication, _, assemblies, _), (_, _, old_assemblies, _) in zip(rows, old_rows, strict=True):
                 test.assertEqual(old_assemblies - assemblies, 1 if publication == "CONVERGED" else 0)
+
+
+def test_reuse_publishes_what_the_repeated_validation_published(test, device):
+    """Skipping the repeated evaluation publishes bit-identical states, contact forces and Stats (FP64, contact
+    scenes)."""
+    assert_reuse_matches_repetition(test, device, "fp64", SCENE_GROUPS[0])
+
+
+def test_reuse_publishes_what_the_repeated_validation_published_volumes(test, device):
+    """The same for tet, cloth and the restarted step (FP64)."""
+    assert_reuse_matches_repetition(test, device, "fp64", SCENE_GROUPS[1])
+
+
+def test_reuse_publishes_what_the_repeated_validation_published_fp32(test, device):
+    """The same in FP32, whose rounding allowances and graph segments differ (contact scenes)."""
+    assert_reuse_matches_repetition(test, device, "fp32", SCENE_GROUPS[0])
+
+
+def test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32(test, device):
+    """The same in FP32 for tet, cloth and the restarted step."""
+    assert_reuse_matches_repetition(test, device, "fp32", SCENE_GROUPS[1])
+
+
+def test_stale_verdict_is_validated_again(test, device):
+    """A verdict whose iterate was evaluated or assembled again after it is not reused: the final validation
+    re-evaluates (one more assembly) and the step still converges."""
+    run, state, control, dt, steps = coupled(device)
+    iterate = run._iterate_articulation
+
+    def evaluated_again(dt_):
+        status = iterate(dt_)
+        run._problem.evaluate_accepted(dt_)
+        run._problem.linearize(run._metrics["nonlinear_iterations"])
+        return status
+
+    with patch.object(run, "_iterate_articulation", evaluated_again):
+        for _ in range(steps):
+            run.step(state, state, control, dt=dt)
+            stats = run.last_stats
+            test.assertTrue(stats.converged, stats.failure_reason)
+            # The loop's rounds, the extra assembly above and the final validation's own.
+            test.assertEqual(stats.matrix_assembly_count, stats.nonlinear_iterations + 3)
 
 
 def test_comparison_sees_one_ulp(test, device):
@@ -226,7 +295,7 @@ def test_stopped_step_is_still_validated_again(test, device):
     rows, _ = run_steps(coupled, device, newton_max_iterations=1, publish_policy="last_accepted")
     stopped = [r for r in rows if r[0] == "STOPPED_ACCEPTED"]
     test.assertTrue(stopped, rows)
-    for _, newton, assemblies in stopped:
+    for _, newton, assemblies, _ in stopped:
         test.assertEqual(assemblies, newton + 2, rows)
 
 
@@ -238,6 +307,10 @@ devices = get_test_devices()
 for function in (
     test_converged_step_assembles_once_per_round,
     test_reuse_publishes_what_the_repeated_validation_published,
+    test_reuse_publishes_what_the_repeated_validation_published_volumes,
+    test_reuse_publishes_what_the_repeated_validation_published_fp32,
+    test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32,
+    test_stale_verdict_is_validated_again,
     test_comparison_sees_one_ulp,
     test_stopped_step_is_still_validated_again,
 ):
