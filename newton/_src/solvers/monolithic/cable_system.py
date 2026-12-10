@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from .cable import CableObjective
+from .material_inputs import _straightens
 from .numeric_parameters import scalar_value
 
 wp.set_module_options({"enable_backward": False})
@@ -203,7 +204,7 @@ class CableBlock:
             (obj["EA"], obj["bending"], obj["GJ"]),
             dtype=dtype,
             device=device,
-            straighten=bool(obj["gauge"]),
+            straighten=_straightens(obj["bending"], obj["fixed_theta"]),
         )
         nv = len(obj["particle_ids"])
         rows = np.full(3 * nv + nv - 1, -1, dtype=np.int32)

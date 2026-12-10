@@ -313,7 +313,7 @@ class CableObjective:
     def __init__(self, positions, theta, directors, stiffness, *, dtype, device, straighten=False):
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
-        # ``straighten`` must match the material reference: a free-spin gauge cable has zero rest curvature.
+        # ``straighten`` must match the material reference (``_straightens`` of the cable).
         lengths, tangents, kb, phi = _cable_geometry(
             np.asarray(positions), np.asarray(directors), straighten=straighten
         )

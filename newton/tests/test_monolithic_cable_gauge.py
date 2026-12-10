@@ -106,7 +106,7 @@ def test_factor_modes(test, device):
             np.testing.assert_array_equal(blocked.numpy(), expected)
 
 
-def _cable_reference(points, fixed_theta=None):
+def _cable_reference(points, fixed_theta=None, *, ground=False):
     """The material reference of one cable through ``points`` (stored as FP32 by the model), theta free by default."""
     from newton._src.solvers.monolithic.material_inputs import _MaterialInputs  # noqa: PLC0415
     from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
@@ -114,6 +114,8 @@ def _cable_reference(points, fixed_theta=None):
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
     for point in points:
         builder.add_particle(tuple(float(v) for v in point), (0, 0, 0), mass=0.0)  # prescribed: no mass check
+    if ground:
+        builder.add_ground_plane()
     model = builder.finalize(device="cpu")
     stored = model.particle_q.numpy().astype(np.float64)
     tangent = np.diff(stored, axis=0)
@@ -137,6 +139,7 @@ def _cable_reference(points, fixed_theta=None):
 
 def _objective_strain(reference, dtype):
     from newton._src.solvers.monolithic.cable import CableObjective  # noqa: PLC0415
+    from newton._src.solvers.monolithic.material_inputs import _straightens  # noqa: PLC0415
 
     stiffness = (reference["EA"], reference["bending"], reference["GJ"])
     objective = CableObjective(
@@ -146,7 +149,7 @@ def _objective_strain(reference, dtype):
         stiffness,
         dtype=dtype,
         device="cpu",
-        straighten=bool(reference["gauge"]),
+        straighten=_straightens(reference["bending"], reference["fixed_theta"]),
     )
     return objective.rest_strain.numpy()
 
@@ -167,6 +170,44 @@ class TestCableGauge(unittest.TestCase):
                 np.testing.assert_array_equal(reference["rest_curvature"], 0.0)
                 for dtype in (wp.float32, wp.float64):
                     np.testing.assert_array_equal(_objective_strain(reference, dtype)[:, :2], 0.0)
+
+    def test_ground_scene_straightens_without_permanent_gauge(self):
+        """A particle-colliding shape leaves the spin to the per-iteration gauge, but the straight cable is still
+        straightened, so its spin is an exact null mode that the pin can hold (P11 PR-04 review)."""
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        points = np.asarray([0.3, -0.7, 1.1]) + np.linspace(0.0, 1.0, 21)[:, None] * direction
+        reference = _cable_reference(points, ground=True)
+        self.assertFalse(bool(reference["gauge"]))
+        np.testing.assert_array_equal(reference["rest_curvature"], 0.0)
+
+    def test_objective_rest_shape_matches_reference(self):
+        """The objective and the material reference derive the same rest curvature, bit for bit."""
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        straight = np.asarray([0.3, -0.7, 1.1]) + np.linspace(0.0, 1.0, 21)[:, None] * direction
+        clamped = np.zeros(20, dtype=bool)
+        clamped[0] = True
+        angles = np.linspace(0.0, 0.5, 11)
+        arc = np.c_[1.0 + 0.3 * np.cos(angles), 0.3 * np.sin(angles), np.zeros_like(angles)]
+        cases = {
+            "gauge": _cable_reference(straight),
+            "ground": _cable_reference(straight, ground=True),
+            "clamped": _cable_reference(straight, clamped),
+            "arc": _cable_reference(arc),
+        }
+        for name, reference in cases.items():
+            with self.subTest(case=name):
+                strain = _objective_strain(reference, wp.float64)[:, :2]
+                self.assertEqual(strain.tobytes(), np.ascontiguousarray(reference["rest_curvature"]).tobytes())
+
+    def test_far_mild_arc_keeps_rest_curvature(self):
+        """Far from the origin the rounding bound grows with |x| / L; a resolvable arc still keeps its curvature."""
+        radius, edge = 0.35, 0.005
+        angles = np.arange(21) * edge / radius
+        arc = np.c_[100.0 + radius * np.cos(angles), radius * np.sin(angles), np.zeros_like(angles)]
+        reference = _cable_reference(arc)
+        self.assertFalse(bool(reference["gauge"]))
+        curvature = np.linalg.norm(reference["rest_curvature"], axis=1)
+        np.testing.assert_allclose(curvature, edge / radius, rtol=0.2)
 
     def test_clamped_straight_cable_keeps_stored_curvature(self):
         """A cable without a free-spin gauge keeps the curvature of its stored coordinates.
@@ -211,6 +252,66 @@ class TestCableGauge(unittest.TestCase):
         raw = 2 * cross / (1 + np.sum(tangent[:-1] * tangent[1:], axis=1)[:, None])
         geometry = _cable_geometry(reference["positions"], director, straighten=True)
         self.assertEqual(geometry[2].tobytes(), raw.tobytes())
+
+
+def _off_contact_cable_run(precision, steps):
+    """A free-theta isotropic cable above a ground plane, never touching it, pinned at both ends under tilted gravity.
+
+    The ground makes the common spin a per-iteration gauge (not permanent); with zero rest curvature and isotropic
+    bending the spin is an exact null mode of the tangent. Returns (converged, rolled back, max |theta|).
+    """
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    n = 21
+    builder = newton.ModelBuilder(gravity=(0.0, -3.0, -9.81))
+    density = 0.05
+    for i in range(n):
+        mass = 0.0 if i in (0, n - 1) else density / (n - 1)
+        builder.add_particle((0.3 + i / (n - 1), -0.7, 1.1), (0, 0, 0), mass=mass)
+    builder.add_ground_plane()
+    model = builder.finalize(device="cpu")
+    director = np.tile([0.0, -1.0, 0.0], (n - 1, 1))
+    cable = SolverMonolithic.CableInput(
+        particle_ids=np.arange(n),
+        EA=100.0,
+        bending=np.eye(2) * 1e-3,
+        GJ=1e-3,
+        radius=0.002,
+        linear_density=density,
+        rest_theta=np.zeros(n - 1),
+        rest_director=director,
+        fixed_theta=np.zeros(n - 1, dtype=bool),
+    )
+    solver = SolverMonolithic(
+        model,
+        cable_inputs=[cable],
+        friction_velocity_scale=0.1,
+        mass_mode="lumped",
+        precision=getattr(SolverMonolithic.Precision, precision.upper()),
+    )
+    state, control = solver.create_state(dt=1e-3), solver.create_control()
+    converged = rolled_back = 0
+    for _ in range(steps):
+        solver.step(state, state, control, dt=1e-3)
+        converged += bool(solver.last_stats.converged)
+        rolled_back += bool(solver.last_stats.rolled_back)
+    assert float(state.particle_q.numpy()[:, 2].min()) > 0.5  # never in contact with the ground
+    return converged, rolled_back, float(np.abs(state._monolithic_coupled.cable_theta.numpy()).max())
+
+
+class TestCableGaugeOffContact(unittest.TestCase):
+    def test_pinned_spin_stays_bounded(self):
+        """The per-iteration pin keeps an exact null spin out of every PCG direction.
+
+        Lifting the pinned row only in the preconditioner let FP64 PCG grow the common spin along the singular
+        operator (theta reached ~1e22 while every step reported convergence) and FP32 roll back. With the pinned
+        row held at zero the theta stay at rounding level and every step converges in both precisions.
+        """
+        for precision in ("fp64", "fp32"):
+            with self.subTest(precision=precision):
+                converged, rolled_back, theta = _off_contact_cable_run(precision, 30)
+                self.assertEqual((converged, rolled_back), (30, 0))
+                self.assertLess(theta, 1e-6)
 
 
 add_function_test(TestCableGauge, "test_gauge_device", test_gauge_device, devices=get_test_devices())
