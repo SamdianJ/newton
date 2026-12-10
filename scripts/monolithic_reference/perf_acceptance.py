@@ -5,23 +5,27 @@
 ``tet_bitwise_trace`` and breakdowns of ``perf_breakdown``/``perf_nsys``.
 
     python -m scripts.monolithic_reference.perf_acceptance noise --run RUN [--run RUN ...]
-    python -m scripts.monolithic_reference.perf_acceptance freeze --draft DRAFT --noise RUN ... --output FROZEN
-    python -m scripts.monolithic_reference.perf_acceptance negative --run RUN --protocol FROZEN
-    python -m scripts.monolithic_reference.perf_acceptance e1 --run RUN --protocol FROZEN --expect-b SHA \\
-        --negative-control RUN --declarations FILE [--extension RUN]
-    python -m scripts.monolithic_reference.perf_acceptance e2 --run RUN --protocol FROZEN --expect-b SHA \\
-        --negative-control RUN --declarations FILE --quick QUICK_RESULT
-    python -m scripts.monolithic_reference.perf_acceptance e3 --protocol PROTOCOL --parent TRACE --child TRACE \\
-        --expect-parent SHA --expect-child SHA --pr PR-NN --declarations FILE --perturbed TRACE
-    python -m scripts.monolithic_reference.perf_acceptance e3-chain --protocol PROTOCOL --declarations FILE \\
-        --head SHA --records E3_VERDICT ...
-    python -m scripts.monolithic_reference.perf_acceptance e4 --protocol FROZEN --a DIR --b DIR --e1 RUN
+    python -m scripts.monolithic_reference.perf_acceptance freeze --noise RUN ...
+    python -m scripts.monolithic_reference.perf_acceptance negative --run RUN
+    python -m scripts.monolithic_reference.perf_acceptance e1 --run RUN --expect-b SHA --negative-control RUN \\
+        --declarations FILE [--extension RUN]
+    python -m scripts.monolithic_reference.perf_acceptance e2 --run RUN --expect-b SHA --negative-control RUN \\
+        --declarations FILE --quick QUICK_RESULT
+    python -m scripts.monolithic_reference.perf_acceptance e3 --parent TRACE --child TRACE --expect-parent SHA \\
+        --expect-child SHA --pr PR-NN --declarations FILE --perturbed TRACE
+    python -m scripts.monolithic_reference.perf_acceptance e3-chain --declarations FILE --head SHA --records E3 ...
+    python -m scripts.monolithic_reference.perf_acceptance e4 --a DIR --b DIR --e1 RUN --expect-b SHA
+
+The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v1.json``; every
+other verdict uses ``fixtures/perf_protocol_frozen_v1.json``, which must equal the committed draft plus the delta
+that its recorded A/A runs give again. Harness modules that legitimately differ between the baseline and the judged
+checkout are pinned in ``fixtures/perf_harness_pins_v1.json``. Each must be byte-identical to the judge's HEAD.
 
 Every verdict is REFUSED (the inputs cannot be judged), FAIL, DIAGNOSTIC (not the acceptance configuration) or
 PASS (IDENTICAL for e3, DETECTED for a negative control), and only those pass. Missing fields, gates, targets,
 pairs, steps or configurations never default to a passing value. A is the protocol's ``baseline_sha``; B is the
-SHA named on the command line. Every verdict records the sha256 of each input it judged and the judge's own
-checkout HEAD; a judge running from a dirty tree refuses.
+SHA named on the command line. Every verdict records the sha256 of each input and the judge's own HEAD; a judge
+running from a dirty tree refuses.
 """
 
 import argparse
@@ -35,11 +39,18 @@ from pathlib import Path
 
 import numpy as np
 
-SCHEMA = "p10b-perf-verdict/2"
+SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
+FIXTURES = "scripts/monolithic_reference/fixtures"
+DRAFT = f"{FIXTURES}/perf_protocol_draft_v1.json"
+FROZEN = f"{FIXTURES}/perf_protocol_frozen_v1.json"
+PINS = f"{FIXTURES}/perf_harness_pins_v1.json"
+TOOL_MODULES = "scripts/monolithic_reference/perf_"
 SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
-REQUALIFIED = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY", "PASS"}
+PR_CLEAN = {"CLEAN"}
+STAGE_CLEAN = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY"}
+EXTENSION_HOURS = 6.0
 IDENTITY_FIELDS = (
     "newton_file",
     "checkout_head",
@@ -55,6 +66,10 @@ IDENTITY_FIELDS = (
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def digest_of(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def committed(relative):
@@ -99,10 +114,6 @@ class Findings:
     def add(self, kind, message):
         self.items[kind].append(message)
 
-    def merge(self, other, kinds=ORDER):
-        for kind in kinds:
-            self.items[kind].extend(other.items[kind])
-
     def verdict(self, passed="PASS"):
         for kind in self.ORDER:
             if self.items[kind]:
@@ -136,22 +147,51 @@ def outcome(command, findings, passed="PASS", **fields):
 # ---------------------------------------------------------------- protocol
 
 
-def check_protocol_copy(path, findings, *, frozen):
-    """The judged protocol must be byte-identical to a committed file; acceptance needs the frozen one."""
-    path = Path(path).resolve()
-    try:
-        relative = path.relative_to(ROOT)
-    except ValueError:
-        relative = None
-    content = committed(relative.as_posix()) if relative is not None else None
-    if content is None or content != path.read_bytes():
-        findings.add("REFUSED", f"protocol {path} is not byte-identical to a file committed at the judge's HEAD")
-    protocol = json.loads(path.read_text())
-    if frozen and (protocol.get("status") != "FROZEN" or not protocol.get("delta")):
-        findings.add("REFUSED", f"protocol {path.name} is not a frozen protocol with delta")
+def committed_json(relative, findings):
+    """A fixture that must be byte-identical to the judge's HEAD; None (and REFUSED) when it is not."""
+    path = ROOT / relative
+    content = committed(relative)
+    if not path.is_file() or content is None or content != path.read_bytes():
+        findings.add(
+            "REFUSED", f"{relative} is missing or not byte-identical to the file committed at the judge's HEAD"
+        )
+        return None
+    return json.loads(path.read_text())
+
+
+def load_protocol(findings, *, frozen):
+    """The draft (noise runs) or the frozen protocol; the frozen one must re-derive from the draft and its runs."""
+    protocol = committed_json(FROZEN if frozen else DRAFT, findings)
+    if protocol is None:
+        return None
+    protocol["_path"] = str(ROOT / (FROZEN if frozen else DRAFT))
     if not protocol.get("baseline_sha"):
-        findings.add("REFUSED", f"protocol {path.name} pins no baseline_sha")
-    protocol["_path"] = str(path)
+        findings.add("REFUSED", "the protocol pins no baseline_sha")
+    if not frozen:
+        return protocol
+    if protocol.get("status") != "FROZEN" or not protocol.get("delta"):
+        findings.add("REFUSED", "the frozen protocol is not FROZEN with delta")
+        return protocol
+    draft = committed_json(DRAFT, findings)
+    if draft is not None:
+        mine = {k: v for k, v in protocol.items() if k not in ("status", "delta", "noise_runs", "_path")}
+        theirs = {k: v for k, v in draft.items() if k not in ("status", "delta")}
+        if mine != theirs:
+            findings.add(
+                "REFUSED", "the frozen protocol differs from the committed draft in more than status and delta"
+            )
+    runs = protocol.get("noise_runs") or {}
+    for folder, digest in runs.items():
+        run_json = Path(folder) / "run.json"
+        if not run_json.is_file() or sha256(run_json) != digest:
+            findings.add("REFUSED", f"noise run {folder} is missing or changed since the freeze")
+    if runs and not findings.items["REFUSED"]:
+        measured = noise(list(runs))
+        if measured["verdict"] != "PASS":
+            findings.add("REFUSED", f"the frozen protocol's noise runs are not clean: {measured['findings']}")
+        again = {item: round(entry["delta"], 6) for item, entry in measured["items"].items()}
+        if any(again.get(item) != value for item, value in protocol["delta"].items()):
+            findings.add("REFUSED", "the frozen delta is not what its recorded A/A runs give")
     return protocol
 
 
@@ -160,7 +200,7 @@ def check_manifests(identity, findings, where):
         ("quick_manifest_sha256", "quick_cases_v1.json"),
         ("pr_manifest_sha256", "pr_e2e_cases_frozen_v1.json"),
     ):
-        content = committed(f"scripts/monolithic_reference/fixtures/{name}")
+        content = committed(f"{FIXTURES}/{name}")
         if content is None or identity.get(key) != hashlib.sha256(content).hexdigest():
             findings.add("REFUSED", f"{where}: {name} differs from the file committed at the judge's HEAD")
 
@@ -228,8 +268,11 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("REFUSED", f"{where}: source changed during the sample")
     if identity.get("tool_sha256") != (run.get("tools") or {}).get("perf_sample"):
         findings.add("REFUSED", f"{where}: perf_sample hash differs from the run's")
-    if not (sample.get("closure") or {}).get("harness"):
+    closure = sample.get("closure") or {}
+    if not closure.get("harness"):
         findings.add("REFUSED", f"{where}: no import closure")
+    if closure.get("untracked") is None or closure.get("untracked"):
+        findings.add("REFUSED", f"{where}: imported modules not tracked by git: {closure.get('untracked')}")
     check_manifests(identity, findings, where)
     env = identity.get("env") or {}
     if env.get("CUDA_LAUNCH_BLOCKING") not in (None, "", "0"):
@@ -277,29 +320,33 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("FAIL", f"{where}: publication counts missing")
 
 
-def check_closures(closures, protocol, findings):
+def check_closures(closures, pins, findings, role_count):
     """Harness modules (everything imported from a checkout outside the solver) are equal for the baseline and the
     judged checkout, or pinned. Closures are keyed by role: "A" for the baseline checkout, "B" for any other, so a
-    negative control (the baseline on both sides) is held to the baseline's pins."""
-    pins = protocol.get("harness_pins") or {}
-    for path, sides in sorted(closures.items()):
+    negative control (the baseline on both sides) is held to the baseline's pins. When both roles were measured, a
+    module that one role imports and the other does not is refused unless pinned; the P10b tools themselves are
+    bound by their own sha256."""
+    for path, roles in sorted(closures.items()):
         if path in pins:
-            for side, digests in sides.items():
-                if digests != {pins[path].get(side)}:
+            for role, digests in roles.items():
+                if digests != {pins[path].get(role)}:
                     findings.add(
-                        "REFUSED", f"{path}: role {side} imported {sorted(digests)}, pinned {pins[path].get(side)}"
+                        "REFUSED", f"{path}: role {role} imported {sorted(digests)}, pinned {pins[path].get(role)}"
                     )
             continue
-        values = set().union(*sides.values())
-        if len(sides) == 2 and len(values) > 1:
+        if any(len(d) > 1 for d in roles.values()):
+            findings.add("REFUSED", f"harness module {path} changed between samples of one role")
+        elif len(roles) == 2 and len(set().union(*roles.values())) > 1:
             findings.add(
                 "REFUSED", f"harness module {path} differs between baseline and judged checkout and is not pinned"
             )
-        elif any(len(d) > 1 for d in sides.values()):
-            findings.add("REFUSED", f"harness module {path} changed between samples of one side")
+        elif len(roles) == 1 and role_count == 2 and not path.startswith(TOOL_MODULES):
+            findings.add(
+                "REFUSED", f"harness module {path} is imported by role {next(iter(roles))} only and is not pinned"
+            )
 
 
-def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
+def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=None):
     """Bindings of every kept sample of a timing run (plan section 5); returns {item: [(pair, side, sample)]}."""
     suite = protocol["suites"].get(suite_name)
     if suite is None:
@@ -318,7 +365,7 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
     for side, sha in expect.items():
         if sha is not None and run["checkouts"][side]["head"] != sha:
             findings.add("REFUSED", f"side {side} measured {run['checkouts'][side]['head']}, not {sha}")
-    found, pids, heads, sources, closures, sidecars, machine = {}, [], {}, {}, {}, set(), set()
+    found, pids, heads, sources, closures, sidecars, machine, roles = {}, [], {}, {}, {}, set(), set(), set()
     for item in suite["items"] if items is None else items:
         entry = run["items"].get(item)
         if entry is None:
@@ -330,8 +377,9 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
         discards = sum(1 for r in entry["samples"] if r.get("discarded"))
         if discards != entry.get("discards"):
             findings.add("REFUSED", f"{item}: run.json counts {entry.get('discards')} discards, the records {discards}")
-        if entry.get("status") == "DIAGNOSTIC" or discards > protocol["discard_limit"]:
-            findings.add("DIAGNOSTIC", f"{item}: {discards} contended samples, over the discard limit")
+        stopped_early = entry.get("status") == "DIAGNOSTIC" or discards > protocol["discard_limit"]
+        if stopped_early:
+            findings.add("DIAGNOSTIC", f"{item}: {discards} contended samples, over the discard limit: measure again")
         kept = {}
         for record in entry["samples"]:
             if record.get("discarded"):
@@ -345,7 +393,9 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
             sample = record and record.get("sample")
             where = f"{item} sample {index} ({side})"
             if sample is None:
-                findings.add("FAIL", f"{where} is missing")
+                # An item the runner stopped at the discard limit is DIAGNOSTIC (measure again), not FAIL.
+                if not stopped_early:
+                    findings.add("FAIL", f"{where} is missing")
                 continue
             if not record.get("sha_ok"):
                 findings.add("REFUSED", f"{where}: the sample file does not match the sha256 in run.json")
@@ -360,6 +410,7 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
             heads.setdefault(side, set()).add(identity.get("checkout_head"))
             sources.setdefault(side, set()).add(json.dumps(sample.get("source_before"), sort_keys=True))
             role = "A" if identity.get("checkout_head") == protocol.get("baseline_sha") else "B"
+            roles.add(role)
             for path, digest in ((sample.get("closure") or {}).get("harness") or {}).items():
                 closures.setdefault(path, {}).setdefault(role, set()).add(digest)
             sidecars.add(
@@ -368,7 +419,8 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
             for boundary in sample.get("boundaries") or []:
                 machine.add((boundary.get("name"), boundary.get("driver_version"), identity.get("warp")))
             samples.append((pair, side, sample))
-        found[item] = samples
+        # An item the runner stopped is measured again another day: no ratio is formed from its partial samples.
+        found[item] = [] if stopped_early else samples
     if len(pids) != len(set(pids)):
         findings.add("REFUSED", "two samples share a process id: every sample must be a fresh process")
     for side, values in heads.items():
@@ -382,7 +434,7 @@ def check_samples(run, protocol, suite_name, findings, *, expect, items=None):
             "REFUSED",
             f"asset root, asset manifest or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
         )
-    check_closures(closures, protocol, findings)
+    check_closures(closures, pins, findings, len(roles))
     if len(machine) > 1 or (machine and next(iter(machine))[0] != protocol.get("gpu_name")):
         findings.add(
             "DIAGNOSTIC",
@@ -409,15 +461,26 @@ def pair_ratios(samples):
     return ratios
 
 
+def load_pins(findings):
+    data = committed_json(PINS, findings)
+    return (data or {}).get("pins") or {}
+
+
 def noise(runs):
-    """delta of each item: the largest |t_A2 / t_A1 - 1| over its A/A pairs in all runs."""
+    """delta of each item: the largest |t_A2 / t_A1 - 1| over its A/A pairs in all noise runs of the draft."""
     findings, items, inputs = Findings(), {}, {}
+    protocol = load_protocol(findings, frozen=False)
+    pins = load_pins(findings)
     for folder in runs:
         run = load_run(folder)
         inputs[str(folder)] = run["run_sha256"]
-        protocol = check_protocol_copy(run["protocol"], findings, frozen=False)
+        if protocol is None:
+            continue
+        if not str(run.get("suite", "")).startswith("noise-"):
+            findings.add("REFUSED", f"{folder} is a {run.get('suite')} run, not a noise run")
+            continue
         samples = check_samples(
-            run, protocol, run["suite"], findings, expect={"A": protocol.get("baseline_sha"), "B": None}
+            run, protocol, pins, run["suite"], findings, expect={"A": protocol.get("baseline_sha"), "B": None}
         )
         for item, entries in samples.items():
             aa = pair_ratios(entries)["AA"]
@@ -432,17 +495,17 @@ def noise(runs):
     return outcome("noise", findings, items=items, inputs=inputs)
 
 
-def freeze(draft_path, noise_runs, output):
-    """Write the frozen protocol: the draft plus delta from its own A/A runs; refuses anything else."""
+def freeze(noise_runs):
+    """Write the frozen protocol: the committed draft plus delta from its own A/A runs; refuses anything else."""
     result = noise(noise_runs)
     if result["verdict"] != "PASS":
         raise ValueError(f"noise runs are not clean: {result['findings']}")
-    draft = json.loads(Path(draft_path).read_text())
+    draft = json.loads((ROOT / DRAFT).read_text())
     if draft.get("status") != "DRAFT":
         raise ValueError("freeze starts from the DRAFT protocol")
     for folder in noise_runs:
-        if json.loads((Path(folder) / "run.json").read_text()).get("protocol_sha256") != sha256(draft_path):
-            raise ValueError(f"{folder} ran another protocol than the draft {draft_path}")
+        if json.loads((Path(folder) / "run.json").read_text()).get("protocol_sha256") != sha256(ROOT / DRAFT):
+            raise ValueError(f"{folder} ran another protocol than the committed draft")
     measured = {item: round(entry["delta"], 6) for item, entry in result["items"].items()}
     needed = set()
     for name in ("e1", "e2"):
@@ -452,15 +515,21 @@ def freeze(draft_path, noise_runs, output):
         raise ValueError(f"no A/A noise for {missing}")
     frozen = dict(draft, status="FROZEN", delta={k: measured[k] for k in sorted(needed)})
     frozen["noise_runs"] = {str(Path(r).resolve()): sha256(Path(r) / "run.json") for r in noise_runs}
-    Path(output).write_text(json.dumps(frozen, indent=2) + "\n")
+    (ROOT / FROZEN).write_text(json.dumps(frozen, indent=2) + "\n")
     return frozen
 
 
-def negative(run_dir, protocol_path):
+EXPECTED_IN_CONTROL = ("negative-control",)
+
+
+def negative(run_dir):
     """A negative-control run (B = A plus the protocol's delay) must be judged slower than 1 + delta everywhere."""
     findings = Findings()
-    protocol = check_protocol_copy(protocol_path, findings, frozen=True)
+    protocol = load_protocol(findings, frozen=True)
+    pins = load_pins(findings)
     run = load_run(run_dir)
+    if protocol is None:
+        return outcome("negative", findings, passed="DETECTED", run=str(run_dir), run_sha256=run["run_sha256"])
     control = protocol.get("negative_control") or {}
     if not run.get("negative_control"):
         findings.add("REFUSED", "not a negative-control run")
@@ -471,8 +540,15 @@ def negative(run_dir, protocol_path):
         )
     inner = Findings()
     baseline = protocol.get("baseline_sha")
-    samples = check_samples(run, protocol, SUITE_FOR_COMMAND["negative"], inner, expect={"A": baseline, "B": baseline})
-    findings.merge(inner, ("REFUSED", "FAIL"))
+    samples = check_samples(
+        run, protocol, pins, SUITE_FOR_COMMAND["negative"], inner, expect={"A": baseline, "B": baseline}
+    )
+    for kind in Findings.ORDER:
+        for message in inner.items[kind]:
+            # The control's own delay is expected; anything else (graphs off, another GPU, builds) is not.
+            if kind == "DIAGNOSTIC" and any(text in message for text in EXPECTED_IN_CONTROL):
+                continue
+            findings.add(kind, message)
     detected = {}
     for item, entries in samples.items():
         ratios = pair_ratios(entries)["AB"]
@@ -516,39 +592,60 @@ def check_quick(path, expect_b, findings):
     data = json.loads(Path(path).read_text())
     if data.get("tier") != "quick-local" or (data.get("identity") or {}).get("source_sha") != expect_b:
         findings.add("REFUSED", f"{path} is not a local quick result of {expect_b}")
+    options = data.get("options") or {}
+    if (
+        sorted(options.get("precisions") or []) != ["fp32", "fp64"]
+        or options.get("skip")
+        or data.get("state") != "COMPLETE"
+    ):
+        findings.add("REFUSED", f"{path} is not a complete quick run of both precisions without skips")
     if data.get("verdict") != "CLEAN":
         findings.add("FAIL", f"quick v1 is {data.get('verdict')}, not CLEAN")
     return {"path": str(path), "sha256": sha256(path), "verdict": data.get("verdict")}
 
 
-def timing_verdict(
-    command, run_dir, protocol_path, negative_dir, declarations_path, expect_b, extension_dir=None, quick_path=None
-):
+def timing_verdict(command, run_dir, negative_dir, declarations_path, expect_b, extension_dir=None, quick_path=None):
     findings = Findings()
-    protocol = check_protocol_copy(protocol_path, findings, frozen=True)
+    protocol = load_protocol(findings, frozen=True)
+    pins = load_pins(findings)
     run = load_run(run_dir)
+    if protocol is None:
+        return outcome(command, findings, run=str(run_dir))
     if expect_b is None:
         findings.add("REFUSED", "no B SHA given: the judged HEAD must be named")
     expect = {"A": protocol.get("baseline_sha"), "B": expect_b}
-    samples = check_samples(run, protocol, SUITE_FOR_COMMAND[command], findings, expect=expect)
+    samples = check_samples(run, protocol, pins, SUITE_FOR_COMMAND[command], findings, expect=expect)
+    stopped_items = set()
     if declarations_path is None:
         findings.add("REFUSED", "no numerics declarations given")
-        stopped_ok = False
     else:
         if run.get("declarations_sha256") != sha256(declarations_path):
             findings.add("REFUSED", "the declarations changed after the run (or the run did not bind them)")
         data = json.loads(Path(declarations_path).read_text())
-        stopped_ok = any((data.get("prs") or {}).get(pr, {}).get("stopped_changes") for pr in data.get("order", []))
+        for pr in data.get("order", []):
+            entry = (data.get("prs") or {}).get(pr, {})
+            if entry.get("stopped_changes") and not entry.get("changes_numerics"):
+                findings.add("REFUSED", f"{pr} declares stopped changes without changing numerics")
+            stopped_items |= set(entry.get("stopped_changes") or [])
     control = None
     if negative_dir is None:
         findings.add("REFUSED", "no timing negative control given")
     else:
-        result = negative(negative_dir, protocol_path)
+        result = negative(negative_dir)
         control = {"run": str(negative_dir), "verdict": result["verdict"], "run_sha256": result.get("run_sha256")}
         if result["verdict"] != "DETECTED":
             findings.add("REFUSED", f"the timing negative control {negative_dir} is {result['verdict']}, not DETECTED")
         if result.get("tools") != run.get("tools"):
             findings.add("REFUSED", "the negative control ran with other runner or sample tools than the judged run")
+        covered = {protocol["items"][i]["kind"] for i in result.get("items", {})}
+        precisions = {protocol["items"][i]["precision"] for i in result.get("items", {})}
+        kinds = {protocol["items"][i]["kind"] for i in protocol["suites"][SUITE_FOR_COMMAND[command]]["items"]}
+        wanted = {protocol["items"][i]["precision"] for i in protocol["suites"][SUITE_FOR_COMMAND[command]]["items"]}
+        if not kinds <= covered or not wanted <= precisions:
+            findings.add(
+                "REFUSED",
+                f"the negative control covers {sorted(covered)}/{sorted(precisions)}, not every timing path of {command}",
+            )
     quick = check_quick(quick_path, expect_b, findings) if command == "e2" else None
     extra, extension_sha = {}, None
     if extension_dir is not None:
@@ -558,11 +655,14 @@ def timing_verdict(
             extension = load_run(extension_dir)
             extension_sha = extension["run_sha256"]
             present = [i for i in protocol["suites"]["e1-extension"]["items"] if i in extension["items"]]
-            extra = check_samples(extension, protocol, "e1-extension", findings, expect=expect, items=present)
+            extra = check_samples(extension, protocol, pins, "e1-extension", findings, expect=expect, items=present)
             if extension.get("checkouts") != run.get("checkouts"):
                 findings.add("REFUSED", "the extension run measured other checkouts")
-            if not extension.get("started", 0) >= run.get("ended", math.inf):
-                findings.add("REFUSED", "the extension run did not start after the main run ended")
+            gap = extension.get("started", 0) - run.get("ended", math.inf)
+            if not 0 <= gap <= EXTENSION_HOURS * 3600:
+                findings.add(
+                    "REFUSED", f"the extension run must start within {EXTENSION_HOURS} h after the main run ended"
+                )
             pids = [s.get("pid") for entries in list(samples.values()) + list(extra.values()) for _, _, s in entries]
             if len(pids) != len(set(pids)):
                 findings.add("REFUSED", "the extension reuses a process id of the main run")
@@ -597,19 +697,25 @@ def timing_verdict(
             findings.add("FAIL", f"{item}: no AB/BA pair")
             continue
         mean = float(np.mean(ratios["AB"]))
+        near = abs(mean - limit) < delta
         if item in extra:
             # The protocol's one extension: only when the first pairs lie within delta of the target.
-            if abs(mean - limit) >= delta:
+            if not near:
                 findings.add(
                     "REFUSED", f"{item}: extension used although {mean:.4f} is not within delta of {limit:.4f}"
                 )
             entries = entries + extra[item]
             ratios["AB"] += pair_ratios(extra[item])["AB"]
             mean = float(np.mean(ratios["AB"]))
+        elif command == "e1" and near:
+            findings.add(
+                "DIAGNOSTIC",
+                f"{item}: {mean:.4f} lies within delta of {limit:.4f}; the protocol requires its extension run",
+            )
         counts = {side: [stopped(s) for _, k, s in entries if k == side] for side in ("A", "B")}
         per_window = {side: (sum(v) / len(v) if v and None not in v else None) for side, v in counts.items()}
         if per_window["A"] is not None and per_window["B"] is not None and per_window["B"] > per_window["A"]:
-            if not stopped_ok:
+            if item not in stopped_items:
                 findings.add("FAIL", f"{item}: B publishes more STOPPED steps per window than A without a declaration")
         if mean > limit:
             findings.add("FAIL", f"{item}: mean ratio {mean:.4f} > {limit:.4f}")
@@ -633,7 +739,8 @@ def timing_verdict(
         run=str(run_dir),
         inputs={
             "run_sha256": run["run_sha256"],
-            "protocol_sha256": sha256(protocol_path),
+            "protocol_sha256": sha256(protocol["_path"]),
+            "pins_sha256": sha256(ROOT / PINS) if (ROOT / PINS).is_file() else None,
             "declarations_sha256": sha256(declarations_path) if declarations_path else None,
             "negative_control": control,
             "quick": quick,
@@ -658,10 +765,10 @@ def _applies(rule, stats):
     return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
 
 
-def compare_traces(a, b, rules, required, steps):
-    """Per required configuration: IDENTICAL or the first difference (step, fields); structural problems apart."""
+def compare_traces(a, b, rules, required):
+    """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart."""
     verdicts, problems = {}, []
-    for key in required:
+    for key, steps in required.items():
         x, y = a["scenes"].get(key), b["scenes"].get(key)
         if x is None or y is None or x.get("status") != "TRACED" or y.get("status") != "TRACED":
             problems.append(f"{key}: not traced on both sides ({x and x.get('status')}, {y and y.get('status')})")
@@ -684,8 +791,6 @@ def compare_traces(a, b, rules, required, steps):
                     if sa.get(name) != sb.get(name):
                         fields.append(f"stats.{name}")
                     continue
-                if any(r.get("any") for r in applicable):
-                    continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
                 if _value(sb.get(name)) != expected:
                     fields.append(f"stats.{name}={sb.get(name)} declared {expected}")
@@ -696,16 +801,31 @@ def compare_traces(a, b, rules, required, steps):
     return verdicts, problems
 
 
-def e3(protocol_path, parent_path, child_path, expect_parent, expect_child, pr, declarations_path, perturbed_path):
+def _trace_identity(trace_tool, name, report, reference, findings):
+    identity = report["identity"]
+    if identity.get("checkout_newton_status") != "":
+        findings.add("REFUSED", f"{name} trace from an unknown or dirty newton/ tree")
+    if reference is not None:
+        if trace_tool.inputs_differ(reference, report):
+            findings.add("REFUSED", f"{name} trace inputs differ: {trace_tool.inputs_differ(reference, report)}")
+        if trace_tool.modules_differ(reference, report):
+            findings.add(
+                "REFUSED", f"{name} scene-builder modules differ: {trace_tool.modules_differ(reference, report)}"
+            )
+        if not trace_tool.assets_equal(reference, report):
+            findings.add("REFUSED", f"{name} trace used different or unrecorded retained assets")
+
+
+def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_path, perturbed_path):
     """Compare a PR's trace with its parent's: only the PR's declared Stats relations may differ."""
     from scripts.monolithic_reference import tet_bitwise_trace as trace_tool  # noqa: PLC0415
 
     findings = Findings()
-    protocol = check_protocol_copy(protocol_path, findings, frozen=False)
-    spec = protocol.get("e3") or {}
-    required, steps = spec.get("configurations") or [], spec.get("steps")
-    if not required or not isinstance(steps, int):
-        findings.add("REFUSED", "the protocol defines no e3 configurations and steps")
+    protocol = load_protocol(findings, frozen=True) or {}
+    required = (protocol.get("e3") or {}).get("configurations") or {}
+    if not isinstance(required, dict) or not required or not all(isinstance(v, int) for v in required.values()):
+        findings.add("REFUSED", "the protocol defines no e3 configurations with their steps")
+        required = {}
     parent, child = (json.loads(Path(p).read_text()) for p in (parent_path, child_path))
     data = json.loads(Path(declarations_path).read_text())
     entry = (data.get("prs") or {}).get(pr)
@@ -714,6 +834,10 @@ def e3(protocol_path, parent_path, child_path, expect_parent, expect_child, pr, 
         entry = {}
     if entry.get("changes_numerics"):
         findings.add("REFUSED", f"{pr} is declared as changing numerics; judge it by re-qualification, not e3")
+    rules = entry.get("stats", [])
+    if any(r.get("any") or not isinstance(r.get("delta"), (int, float)) for r in rules):
+        findings.add("REFUSED", f"{pr} declares a Stats rule without an exact delta")
+        rules = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")
@@ -721,20 +845,12 @@ def e3(protocol_path, parent_path, child_path, expect_parent, expect_child, pr, 
         findings.add("REFUSED", "parent and child are the same commit")
     elif not is_ancestor(expect_parent, expect_child):
         findings.add("REFUSED", f"{expect_parent} is not an ancestor of {expect_child}")
-    for name, report in (("parent", parent), ("child", child)):
-        if report["identity"].get("checkout_newton_status") != "":
-            findings.add("REFUSED", f"{name} trace from an unknown or dirty newton/ tree")
     tool = parent["identity"].get("tool_sha256")
     if tool is None or tool != child["identity"].get("tool_sha256"):
         findings.add("REFUSED", "parent and child traces were not taken with the same, recorded trace tool")
-    if trace_tool.inputs_differ(parent, child):
-        findings.add("REFUSED", f"trace inputs differ: {trace_tool.inputs_differ(parent, child)}")
-    if trace_tool.modules_differ(parent, child):
-        findings.add("REFUSED", f"scene-builder modules differ: {trace_tool.modules_differ(parent, child)}")
-    if not trace_tool.assets_equal(parent, child):
-        findings.add("REFUSED", "the traces used different or unrecorded retained assets")
-    rules = entry.get("stats", [])
-    verdicts, problems = compare_traces(parent, child, rules, required, steps)
+    _trace_identity(trace_tool, "parent", parent, None, findings)
+    _trace_identity(trace_tool, "child", child, parent, findings)
+    verdicts, problems = compare_traces(parent, child, rules, required)
     for problem in problems:
         findings.add("FAIL", problem)
     perturbed_sha = None
@@ -746,20 +862,22 @@ def e3(protocol_path, parent_path, child_path, expect_parent, expect_child, pr, 
         flip = perturbed.get("perturb") or {}
         if not flip.get("applied") or flip.get("key") not in required:
             findings.add("REFUSED", f"the perturbed trace's flip was not applied to a required configuration: {flip}")
-        if (
-            perturbed["identity"].get("checkout_head") != heads["parent"]
-            or perturbed["identity"].get("tool_sha256") != tool
+        flipped_head = perturbed["identity"].get("checkout_head")
+        # The control may be a trace of the parent or of an ancestor (PR-00 takes one for the stage); after a
+        # numerics change in between, the flip is no longer seen at its step and the control is refused.
+        same_head = flipped_head == heads["parent"]
+        if perturbed["identity"].get("tool_sha256") != tool or not (
+            same_head or (flipped_head and heads["parent"] and is_ancestor(flipped_head, heads["parent"]))
         ):
-            findings.add("REFUSED", "the perturbed trace is not of the parent with the same trace tool")
-        if trace_tool.inputs_differ(parent, perturbed):
-            findings.add("REFUSED", "the perturbed trace used other inputs")
-        seen, blind = compare_traces(parent, perturbed, [], required, steps)
+            findings.add("REFUSED", "the perturbed trace is not of the parent or an ancestor, with the same trace tool")
+        _trace_identity(trace_tool, "perturbed", perturbed, parent, findings)
+        seen, blind = compare_traces(parent, perturbed, [], required)
         hit = seen.get(flip.get("key"), {})
         if blind or hit.get("first_step") != flip.get("step") or not set(hit.get("fields", [])) & {"state", "forces"}:
             findings.add("REFUSED", f"this comparison does not see the perturbed bit where it was flipped: {hit}")
         others = sorted(k for k, v in seen.items() if k != flip.get("key") and v["verdict"] != "IDENTICAL")
         if others:
-            findings.add("REFUSED", f"re-tracing the parent is not deterministic: {others}")
+            findings.add("REFUSED", f"the perturbed trace differs from the parent outside its flip: {others}")
     for key, verdict in verdicts.items():
         if verdict["verdict"] != "IDENTICAL":
             findings.add("FAIL", f"{key} DIFFERENT at step {verdict['first_step']}: {verdict['fields']}")
@@ -770,8 +888,8 @@ def e3(protocol_path, parent_path, child_path, expect_parent, expect_child, pr, 
         parent={"path": str(parent_path), "head": heads["parent"], "sha256": sha256(parent_path)},
         child={"path": str(child_path), "head": heads["child"], "sha256": sha256(child_path)},
         perturbed={"path": str(perturbed_path) if perturbed_path else None, "sha256": perturbed_sha},
-        declaration_sha256=hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest(),
-        protocol_sha256=sha256(protocol_path),
+        declaration_sha256=digest_of(entry),
+        protocol_sha256=sha256(protocol["_path"]) if protocol.get("_path") else None,
     )
     return result
 
@@ -786,11 +904,14 @@ def _verdict_head(data):
     return None
 
 
-def e3_chain(protocol_path, declarations_path, records, head):
-    """From the baseline to ``head``, every PR is IDENTICAL to its parent within its declaration, or is declared
-    numerics-changing and re-qualified at its own head."""
+REQUALIFICATION = {"pr": PR_CLEAN, "local-stage": STAGE_CLEAN}
+
+
+def e3_chain(declarations_path, records, head):
+    """From the baseline to ``head``, every PR is IDENTICAL to its parent (re-judged now from its bound traces), or
+    is declared numerics-changing and re-qualified at its own head by a CLEAN pr tier and a clean local stage run."""
     findings = Findings()
-    protocol = check_protocol_copy(protocol_path, findings, frozen=False)
+    protocol = load_protocol(findings, frozen=True) or {}
     data = json.loads(Path(declarations_path).read_text())
     prs, order = data.get("prs") or {}, data.get("order") or []
     if not order:
@@ -798,14 +919,14 @@ def e3_chain(protocol_path, declarations_path, records, head):
     by_pr = {}
     for path in records:
         record = json.loads(Path(path).read_text())
-        by_pr[record.get("pr")] = record
-        digest = hashlib.sha256(json.dumps(prs.get(record.get("pr"), {}), sort_keys=True).encode()).hexdigest()
-        if record.get("declaration_sha256") != digest:
-            findings.add("REFUSED", f"{record.get('pr')}: its declaration changed after the e3 verdict was taken")
+        pr = record.get("pr")
+        by_pr[pr] = record
+        if record.get("declaration_sha256") != digest_of(prs.get(pr, {})):
+            findings.add("REFUSED", f"{pr}: its declaration changed after the e3 verdict was taken")
         for side in ("parent", "child", "perturbed"):
             info = record.get(side) or {}
             if not info.get("path") or not Path(info["path"]).is_file() or sha256(info["path"]) != info.get("sha256"):
-                findings.add("REFUSED", f"{record.get('pr')}: the {side} trace is missing or changed after the verdict")
+                findings.add("REFUSED", f"{pr}: the {side} trace is missing or changed after the verdict")
     previous = protocol.get("baseline_sha")
     for pr in order:
         entry = prs.get(pr) or {}
@@ -813,32 +934,39 @@ def e3_chain(protocol_path, declarations_path, records, head):
         if not pr_head:
             findings.add("FAIL", f"{pr}: no head in the declarations")
             continue
+        if previous is not None and not is_ancestor(previous, pr_head):
+            findings.add("FAIL", f"{pr}: {previous} is not an ancestor of {pr_head}")
         if entry.get("changes_numerics"):
-            evidence = entry.get("requalification") or []
-            if not evidence:
-                findings.add("FAIL", f"{pr}: changes numerics without a re-qualification record")
-            for path in evidence:
-                if not Path(path).is_file():
-                    findings.add("FAIL", f"{pr}: re-qualification record {path} is missing")
+            evidence = {item.get("tier"): item for item in entry.get("requalification") or []}
+            for tier, accepted in REQUALIFICATION.items():
+                item = evidence.get(tier)
+                path = Path(item["path"]) if item and item.get("path") else None
+                if path is None or not path.is_file() or sha256(path) != item.get("sha256"):
+                    findings.add("FAIL", f"{pr}: no {tier} re-qualification record bound by sha256")
                     continue
-                record = json.loads(Path(path).read_text())
-                status = record.get("conclusion") or record.get("verdict") or record.get("status")
-                if status not in REQUALIFIED or _verdict_head(record) != pr_head:
+                result = json.loads(path.read_text())
+                status = result.get("conclusion") or result.get("verdict")
+                if status not in accepted or _verdict_head(result) != pr_head:
                     findings.add(
-                        "FAIL", f"{pr}: {path} is {status} at {_verdict_head(record)}, not a clean result of {pr_head}"
+                        "FAIL", f"{pr}: {tier} {path} is {status} at {_verdict_head(result)}, not clean at {pr_head}"
                     )
         else:
             record = by_pr.get(pr)
             if record is None:
                 findings.add("FAIL", f"{pr}: no e3 record")
             else:
-                if record.get("verdict") != "IDENTICAL":
-                    findings.add("FAIL", f"{pr}: e3 verdict {record.get('verdict')}")
-                compared = ((record.get("parent") or {}).get("head"), (record.get("child") or {}).get("head"))
-                if compared != (previous, pr_head):
+                again = e3(
+                    record["parent"]["path"],
+                    record["child"]["path"],
+                    previous,
+                    pr_head,
+                    pr,
+                    declarations_path,
+                    (record.get("perturbed") or {}).get("path"),
+                )
+                if again["verdict"] != "IDENTICAL":
                     findings.add(
-                        "FAIL",
-                        f"{pr}: e3 compares {compared[0]} -> {compared[1]}, the chain needs {previous} -> {pr_head}",
+                        "FAIL", f"{pr}: e3 re-judged from its bound traces is {again['verdict']}: {again['findings']}"
                     )
         previous = pr_head
     if previous != head:
@@ -868,11 +996,25 @@ E4_FIELDS = (
 )
 
 
-def e4(a_dir, b_dir, e1_run, protocol_path):
-    """Both sides measured by the same tools, complete, of the E1 checkouts; totals agree with E1 within delta."""
+def _missing(value):
+    return value is None or (isinstance(value, (dict, list)) and not value)
+
+
+def e4(a_dir, b_dir, e1_run, expect_b):
+    """Both sides measured by the frozen protocol's tools and settings, complete for every E1 item, of the E1
+    checkouts; totals agree with E1 within delta."""
     findings = Findings()
-    protocol = check_protocol_copy(protocol_path, findings, frozen=True)
+    protocol = load_protocol(findings, frozen=True)
     run = load_run(e1_run)
+    if protocol is None:
+        return outcome("e4", findings)
+    if run.get("suite") != "e1" or run.get("protocol_sha256") != sha256(protocol["_path"]):
+        findings.add("REFUSED", "--e1 is not an E1 run of the frozen protocol")
+    if run["checkouts"]["A"]["head"] != protocol.get("baseline_sha") or run["checkouts"]["B"]["head"] != expect_b:
+        findings.add("REFUSED", f"the E1 run measured {run['checkouts']}, not the baseline and {expect_b}")
+    protocol_sha = sha256(protocol["_path"])
+    scopes_sha = digest_of(protocol.get("breakdown_scopes"))
+    required = set(protocol["suites"]["e1"]["items"])
     sides, files = {}, {}
     for side, folder in (("A", Path(a_dir)), ("B", Path(b_dir))):
         cases = {}
@@ -885,37 +1027,44 @@ def e4(a_dir, b_dir, e1_run, protocol_path):
                 if file.is_file():
                     files[str(file)] = sha256(file)
             for group, field in E4_FIELDS:
-                if data[group] is None or data[group].get(field) is None:
-                    findings.add("FAIL", f"{side} {case}: missing {group}.{field}")
-            for group in ("breakdown", "nsys"):
-                identity = (data[group] or {}).get("identity") or {}
+                if data[group] is None or _missing(data[group].get(field)):
+                    findings.add("FAIL", f"{side} {case}: missing or empty {group}.{field}")
+            for group in ("breakdown", "nsys", "hard_steps"):
+                record = data[group] or {}
+                identity = record.get("identity") or {}
                 if (
                     identity.get("checkout_head") != run["checkouts"][side]["head"]
                     or identity.get("checkout_status") != ""
                 ):
                     findings.add("REFUSED", f"{side} {case}: {group} is not of the clean E1 side-{side} checkout")
-            b = data["breakdown"] or {}
+                if record.get("source_unchanged") is not True or not record.get("tool_sha256"):
+                    findings.add("REFUSED", f"{side} {case}: {group} records no tool or an unconfirmed source")
+            for group in ("breakdown", "nsys"):
+                if (data[group] or {}).get("protocol_sha256") != protocol_sha:
+                    findings.add("REFUSED", f"{side} {case}: {group} was measured with another protocol")
+            b, n = data["breakdown"] or {}, data["nsys"] or {}
+            if b.get("scopes_sha256") != scopes_sha or n.get("settings") != protocol.get("nsys"):
+                findings.add("REFUSED", f"{side} {case}: scopes or nsys settings are not the frozen protocol's")
             if b.get("gates") != "PASS" or b.get("precision") != (protocol["items"].get(case) or {}).get("precision"):
                 findings.add("FAIL", f"{side} {case}: gates {b.get('gates')} or precision {b.get('precision')}")
             if b.get("missing_scopes"):
                 findings.add("FAIL", f"{side} {case}: scopes missing {b['missing_scopes']}")
             cases[case] = data
-        if not cases:
-            findings.add("FAIL", f"{side}: no breakdown in {folder}")
+        missing = sorted(required - set(cases))
+        if missing:
+            findings.add("FAIL", f"{side}: no breakdown of {missing}")
         sides[side] = cases
-    if set(sides.get("A", {})) != set(sides.get("B", {})):
-        findings.add("FAIL", "the sides cover different cases")
     signatures = {
         (
             (d["breakdown"] or {}).get("tool_sha256"),
             (d["nsys"] or {}).get("tool_sha256"),
-            (d["breakdown"] or {}).get("scopes_sha256"),
+            (d["hard_steps"] or {}).get("tool_sha256"),
         )
         for cases in sides.values()
         for d in cases.values()
     }
-    if len(signatures) > 1 or any(None in s for s in signatures):
-        findings.add("REFUSED", "the sides were measured with different or unrecorded tools or scope lists")
+    if len(signatures) > 1:
+        findings.add("REFUSED", "the sides were measured with different tools")
     for side, cases in sides.items():
         for case, d in cases.items():
             entry, delta = run["items"].get(case), (protocol.get("delta") or {}).get(case)
@@ -937,7 +1086,7 @@ def e4(a_dir, b_dir, e1_run, protocol_path):
         "e4",
         findings,
         cases={side: sorted(cases) for side, cases in sides.items()},
-        inputs={"e1_run_sha256": run["run_sha256"], "protocol_sha256": sha256(protocol_path), "files": files},
+        inputs={"e1_run_sha256": run["run_sha256"], "protocol_sha256": protocol_sha, "files": files},
     )
 
 
@@ -947,16 +1096,12 @@ def main(argv=None):
     n = sub.add_parser("noise")
     n.add_argument("--run", type=Path, action="append", required=True)
     f = sub.add_parser("freeze")
-    f.add_argument("--draft", type=Path, required=True)
     f.add_argument("--noise", type=Path, nargs="+", required=True)
-    f.add_argument("--output", type=Path, required=True)
     g = sub.add_parser("negative")
     g.add_argument("--run", type=Path, required=True)
-    g.add_argument("--protocol", type=Path, required=True)
     for name in ("e1", "e2"):
         e = sub.add_parser(name)
         e.add_argument("--run", type=Path, required=True)
-        e.add_argument("--protocol", type=Path, required=True)
         e.add_argument("--expect-b", required=True)
         e.add_argument("--negative-control", type=Path, required=True)
         e.add_argument("--declarations", type=Path, required=True)
@@ -965,7 +1110,6 @@ def main(argv=None):
         else:
             e.add_argument("--quick", type=Path, required=True, help="result.json of ci.py quick on the B HEAD")
     t = sub.add_parser("e3")
-    t.add_argument("--protocol", type=Path, required=True)
     t.add_argument("--parent", type=Path, required=True)
     t.add_argument("--child", type=Path, required=True)
     t.add_argument("--expect-parent", required=True)
@@ -974,32 +1118,30 @@ def main(argv=None):
     t.add_argument("--declarations", type=Path, required=True)
     t.add_argument("--perturbed", type=Path, required=True)
     c = sub.add_parser("e3-chain")
-    c.add_argument("--protocol", type=Path, required=True)
     c.add_argument("--declarations", type=Path, required=True)
     c.add_argument("--head", required=True)
     c.add_argument("--records", type=Path, nargs="+", required=True)
     b = sub.add_parser("e4")
-    b.add_argument("--protocol", type=Path, required=True)
     b.add_argument("--a", type=Path, required=True)
     b.add_argument("--b", type=Path, required=True)
     b.add_argument("--e1", type=Path, required=True)
+    b.add_argument("--expect-b", required=True)
     for name, p in sub.choices.items():
         if name != "freeze":
             p.add_argument("--verdict", type=Path, help="write the full verdict JSON here")
     args = parser.parse_args(argv)
     if args.command == "freeze":
-        frozen = freeze(args.draft, args.noise, args.output)
-        print(json.dumps({"status": frozen["status"], "delta": frozen["delta"]}))
+        frozen = freeze(args.noise)
+        print(json.dumps({"status": frozen["status"], "delta": frozen["delta"], "output": str(ROOT / FROZEN)}))
         return 0
     if args.command == "noise":
         result = noise(args.run)
     elif args.command == "negative":
-        result = negative(args.run, args.protocol)
+        result = negative(args.run)
     elif args.command in ("e1", "e2"):
         result = timing_verdict(
             args.command,
             args.run,
-            args.protocol,
             args.negative_control,
             args.declarations,
             args.expect_b,
@@ -1008,19 +1150,12 @@ def main(argv=None):
         )
     elif args.command == "e3":
         result = e3(
-            args.protocol,
-            args.parent,
-            args.child,
-            args.expect_parent,
-            args.expect_child,
-            args.pr,
-            args.declarations,
-            args.perturbed,
+            args.parent, args.child, args.expect_parent, args.expect_child, args.pr, args.declarations, args.perturbed
         )
     elif args.command == "e3-chain":
-        result = e3_chain(args.protocol, args.declarations, args.records, args.head)
+        result = e3_chain(args.declarations, args.records, args.head)
     else:
-        result = e4(args.a, args.b, args.e1, args.protocol)
+        result = e4(args.a, args.b, args.e1, args.expect_b)
     text = json.dumps(result, indent=1, default=str)
     if args.verdict is not None:
         args.verdict.write_text(text + "\n")

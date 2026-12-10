@@ -178,7 +178,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     from scripts.monolithic_reference.benchmark_robot_windows import run  # noqa: PLC0415
-    from scripts.monolithic_reference.perf_sample import identity  # noqa: PLC0415
+    from scripts.monolithic_reference.perf_sample import identity, source_hashes  # noqa: PLC0415
     from scripts.monolithic_reference.quick_manifest import load_manifest  # noqa: PLC0415
     from scripts.monolithic_reference.run_quick_regression import MANIFEST  # noqa: PLC0415
 
@@ -189,6 +189,7 @@ def main(argv=None):
     scopes = protocol["breakdown_scopes"]
     args.output.mkdir(parents=True, exist_ok=False)
     who = identity(args.checkout)
+    before = source_hashes(args.checkout)
     case = next(c for c in load_manifest(MANIFEST)["cases"] if c["id"] == spec["case"])
     bench = run(args.output / "uninstrumented", precision=spec["precision"], device="cuda:0", only=(spec["case"],))
     window = bench["cases"][0]
@@ -202,6 +203,7 @@ def main(argv=None):
         tool_sha256=sha256(TOOL),
         scopes_sha256=hashlib.sha256(json.dumps(scopes).encode()).hexdigest(),
         missing_scopes=[],
+        source_unchanged=before == source_hashes(args.checkout),
         protocol_sha256=sha256(args.protocol),
         precision=spec["precision"],
         gates=window["status"],

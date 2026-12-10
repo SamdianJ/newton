@@ -142,6 +142,9 @@ def inner(protocol, item, result_path):
 
 
 def capture(protocol_path, item, checkout, output):
+    from scripts.monolithic_reference.perf_sample import source_hashes  # noqa: PLC0415
+
+    before = source_hashes(checkout)
     protocol = json.loads(Path(protocol_path).read_text())
     settings = protocol["nsys"]
     output = Path(output)
@@ -201,6 +204,7 @@ def capture(protocol_path, item, checkout, output):
         schema=SCHEMA,
         item=item,
         identity=identity(checkout),
+        source_unchanged=before == source_hashes(checkout),
         rolled_back=measured["rolled_back"],
         tool_sha256=sha256(TOOL),
         protocol_sha256=sha256(protocol_path),

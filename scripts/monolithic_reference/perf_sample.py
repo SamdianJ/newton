@@ -154,7 +154,11 @@ def _delayed_step(delay_ms):
     original = SolverMonolithic.step
 
     def step(self, *args, **kwargs):
+        import warp as wp  # noqa: PLC0415
+
         result = original(self, *args, **kwargs)
+        # Wait for the step's GPU work first, so the delay adds its full length instead of overlapping it.
+        wp.synchronize_device(self.model.device)
         time.sleep(delay_ms / 1000.0)
         return result
 
@@ -258,8 +262,9 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
         timing["seconds"].append(time.perf_counter() - start)
         timing["captures"] += capture_count(self) - captures
         if delay_ms:
+            start = time.perf_counter()
             time.sleep(delay_ms / 1000.0)
-            timing["seconds"][-1] += delay_ms / 1000.0
+            timing["seconds"][-1] += time.perf_counter() - start
         return result
 
     receipts = {}
@@ -317,9 +322,15 @@ def closure(checkout):
         path = Path(path).resolve()
         if checkout in path.parents and path.suffix == ".py":
             files[str(path.relative_to(checkout))] = sha256(path)
+    tracked = set()
+    if files:
+        listed = _git(checkout, "ls-files", "--", *files)
+        tracked = set(listed.splitlines()) if listed is not None else set()
     return {
         "all": dict(sorted(files.items())),
         "harness": {k: v for k, v in sorted(files.items()) if not k.startswith(SOLVER)},
+        # Imported but not tracked by git (a shadowing or stray module): the judge refuses the sample.
+        "untracked": sorted(set(files) - tracked),
     }
 
 

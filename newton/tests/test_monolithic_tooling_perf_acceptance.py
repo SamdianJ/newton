@@ -9,6 +9,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 from scripts.monolithic_reference import perf_acceptance as pa
@@ -18,25 +19,28 @@ B_HEAD = "ab12cd34" + "0" * 32
 GPU = "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
 QUICK = b'{"cases": []}\n'
 PR_CASES = b'{"version": 1, "cases": []}\n'
-QUICK_PATH = "scripts/monolithic_reference/fixtures/quick_cases_v1.json"
-PR_PATH = "scripts/monolithic_reference/fixtures/pr_e2e_cases_frozen_v1.json"
+QUICK_PATH = f"{pa.FIXTURES}/quick_cases_v1.json"
+PR_PATH = f"{pa.FIXTURES}/pr_e2e_cases_frozen_v1.json"
 TOOLS = {
     "perf_paired": pa.sha256(pa.TOOL.with_name("perf_paired.py")),
     "perf_sample": pa.sha256(pa.TOOL.with_name("perf_sample.py")),
 }
 CONFIG = "quick-franka-grasp/cuda:0/fp32"
-HARNESS = {"scripts/monolithic_reference/benchmark_robot_windows.py": "1" * 64}
+MODULE = "scripts/monolithic_reference/benchmark_robot_windows.py"
+HARNESS = {MODULE: "1" * 64}
+SCOPES = [["problem", "assess", "assess"]]
+NSYS = {"cuda_graph_trace": "graph", "trace": "cuda", "steps": 200}
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def protocol(*, frozen=True):
+def draft():
     two = ["franka-grasp", "sharpa-close-fp32"]
     return {
         "schema": "p10b-perf-protocol/1",
-        "status": "FROZEN" if frozen else "DRAFT",
+        "status": "DRAFT",
         "baseline_sha": A_HEAD,
         "device": "cuda:0",
         "gpu_name": GPU,
@@ -61,16 +65,23 @@ def protocol(*, frozen=True):
                 "pairs": ["AA", "AB", "BA", "AB"],
                 "limits": {"fp32": "1+delta", "fp64": 1.05},
             },
-            "negative-timing": {"items": two, "pairs": ["AB", "BA", "AB"]},
+            "negative-timing": {"items": [*two, "franka-grasp-fp64", "pr-cable-pile"], "pairs": ["AB", "BA", "AB"]},
         },
-        "negative_control": {"delay_ms": 7.5, "max_fraction": {"franka-grasp": 0.30, "sharpa-close-fp32": 0.35}},
-        "e3": {"configurations": [CONFIG], "steps": 2},
-        "harness_pins": {},
-        "delta": {"franka-grasp": 0.02, "sharpa-close-fp32": 0.02, "franka-grasp-fp64": 0.02, "pr-cable-pile": 0.02}
-        if frozen
-        else None,
+        "negative_control": {
+            "delay_ms": 7.5,
+            "max_fraction": {
+                "franka-grasp": 0.30,
+                "sharpa-close-fp32": 0.35,
+                "franka-grasp-fp64": 0.15,
+                "pr-cable-pile": 0.15,
+            },
+        },
+        "e3": {"configurations": {CONFIG: 2}},
+        "delta": None,
         "day_noise_factor": 2.0,
         "discard_limit": 3,
+        "nsys": NSYS,
+        "breakdown_scopes": SCOPES,
     }
 
 
@@ -100,7 +111,7 @@ def sample(spec, side, head, seconds, pid, cache, *, delay=0.0):
         },
         "source_before": {"newton/x.py": head},
         "source_after": {"newton/x.py": head},
-        "closure": {"harness": dict(HARNESS)},
+        "closure": {"harness": dict(HARNESS), "untracked": []},
         "boundaries": [{"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580"} for _ in range(4)],
         "measurement": {
             "expected_steps": 10,
@@ -125,13 +136,18 @@ def default_time(item, index, side):
     return 1.0 + 0.005 * (index % 2)
 
 
-class Records:
-    """A temporary checkout root holding committed files, protocols, declarations and constructed runs."""
+def noise_time(item, index, side):
+    return 1.0 + 0.01 * (index % 2)
 
-    def __init__(self, test):
+
+class Records:
+    """A temporary checkout root with the committed fixtures (draft, frozen protocol, pins), declarations and runs."""
+
+    def __init__(self, test, protocol=None, pins=None):
         self.tmp = tempfile.TemporaryDirectory()
         test.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        (self.root / pa.FIXTURES).mkdir(parents=True)
         self.files = {QUICK_PATH: QUICK, PR_PATH: PR_CASES}
         for p in (
             patch.object(pa, "ROOT", self.root),
@@ -144,19 +160,30 @@ class Records:
         self.pid = 1000
         self.declarations = self.root / "declarations.json"
         self.declarations.write_text(json.dumps({"order": [], "prs": {}}))
+        self.write_fixture(pa.PINS, {"pins": pins or {}})
+        self.write_fixture(pa.DRAFT, protocol or draft())
+        self.draft = self.root / pa.DRAFT
+        self.noise_runs = [
+            self.run("noise-e1", self.draft, time=noise_time),
+            self.run("noise-e2", self.draft, time=noise_time),
+        ]
+        pa.freeze(self.noise_runs)
+        self.commit(pa.FROZEN)
+        self.frozen = self.root / pa.FROZEN
 
-    def protocol(self, data, name="protocol.json", *, commit=True):
-        path = self.root / name
-        path.write_text(json.dumps(data))
-        if commit:
-            self.files[name] = path.read_bytes()
-        return path
+    def write_fixture(self, relative, data):
+        (self.root / relative).write_text(json.dumps(data))
+        self.commit(relative)
 
-    def run(self, suite, protocol_path, *, time=default_time, mutate=None, negative=None, heads=None, name=None):
+    def commit(self, relative):
+        self.files[relative] = (self.root / relative).read_bytes()
+
+    def run(self, suite, protocol_path=None, *, time=default_time, mutate=None, negative=None, heads=None):
+        protocol_path = protocol_path or self.frozen
         data = json.loads(protocol_path.read_text())
         spec = data["suites"][suite]
         heads = heads or {"A": A_HEAD, "B": B_HEAD}
-        folder = self.root / (name or f"run-{suite}-{self.pid}")
+        folder = self.root / f"run-{suite}-{self.pid}"
         caches = {"A": "/cacheA", "B": "/cacheB"}
         report = {
             "schema": "p10b-perf-run/1",
@@ -204,10 +231,9 @@ class Records:
         (folder / "run.json").write_text(json.dumps(report))
         return folder
 
-    def negative(self, protocol_path, **kwargs):
+    def negative(self, **kwargs):
         return self.run(
             "negative-timing",
-            protocol_path,
             time=lambda i, k, s: 1.075 if s == "B" else 1.0,
             negative={"delay_ms": 7.5},
             heads={"A": A_HEAD, "B": A_HEAD},
@@ -220,9 +246,19 @@ class Records:
         change(report)
         path.write_text(json.dumps(report))
 
-    def quick(self, *, verdict="CLEAN", head=B_HEAD):
-        path = self.root / f"quick-{verdict}-{head[:4]}.json"
-        path.write_text(json.dumps({"tier": "quick-local", "verdict": verdict, "identity": {"source_sha": head}}))
+    def quick(self, *, verdict="CLEAN", head=B_HEAD, precisions=("fp64", "fp32")):
+        path = self.root / f"quick-{verdict}-{head[:4]}-{len(precisions)}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "tier": "quick-local",
+                    "state": "COMPLETE",
+                    "verdict": verdict,
+                    "identity": {"source_sha": head},
+                    "options": {"precisions": list(precisions), "skip": []},
+                }
+            )
+        )
         return path
 
 
@@ -231,14 +267,16 @@ def messages(result):
 
 
 class TimingCase(unittest.TestCase):
+    protocol = None
+    pins = None
+
     def setUp(self):
-        self.r = Records(self)
-        self.p = self.r.protocol(protocol())
-        self.neg = self.r.negative(self.p)
+        self.r = Records(self, self.protocol, self.pins)
+        self.neg = self.r.negative()
 
     def e1(self, folder=None, **kwargs):
-        folder = folder or self.r.run("e1", self.p, **kwargs)
-        return pa.timing_verdict("e1", folder, self.p, self.neg, self.r.declarations, B_HEAD)
+        folder = folder or self.r.run("e1", **kwargs)
+        return pa.timing_verdict("e1", folder, self.neg, self.r.declarations, B_HEAD)
 
     def assert_verdict(self, result, verdict, text):
         self.assertEqual(result["verdict"], verdict, result["findings"])
@@ -255,11 +293,12 @@ class TestPerfTiming(TimingCase):
         self.assert_verdict(self.e1(time=lambda i, k, s: 0.9 if s == "B" else 1.0), "FAIL", "mean ratio")
 
     def test_verdict_records_tool_identity_and_inputs(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         result = self.e1(folder)
         self.assertEqual(result["judge"]["tool_sha256"], pa.sha256(pa.TOOL))
         self.assertEqual(result["inputs"]["run_sha256"], pa.sha256(folder / "run.json"))
-        self.assertEqual(result["inputs"]["protocol_sha256"], pa.sha256(self.p))
+        self.assertEqual(result["inputs"]["protocol_sha256"], pa.sha256(self.r.frozen))
+        self.assertEqual(result["inputs"]["pins_sha256"], pa.sha256(self.r.root / pa.PINS))
         self.assertEqual(result["inputs"]["negative_control"]["verdict"], "DETECTED")
 
     def test_dirty_judge_tree_is_refused(self):
@@ -267,12 +306,12 @@ class TestPerfTiming(TimingCase):
             self.assert_verdict(self.e1(), "REFUSED", "dirty tree")
 
     def test_refuses_baseline_other_than_the_pinned_sha(self):
-        folder = self.r.run("e1", self.p, heads={"A": "f" * 40, "B": B_HEAD})
+        folder = self.r.run("e1", heads={"A": "f" * 40, "B": B_HEAD})
         self.assert_verdict(self.e1(folder), "REFUSED", "side A measured")
 
     def test_refuses_b_other_than_the_judged_head(self):
-        folder = self.r.run("e1", self.p)
-        result = pa.timing_verdict("e1", folder, self.p, self.neg, self.r.declarations, "e" * 40)
+        folder = self.r.run("e1")
+        result = pa.timing_verdict("e1", folder, self.neg, self.r.declarations, "e" * 40)
         self.assert_verdict(result, "REFUSED", "side B measured")
 
     def test_refuses_dirty_tree(self):
@@ -345,33 +384,29 @@ class TestPerfTiming(TimingCase):
     def test_refuses_scene_module_difference_between_sides(self):
         def module(item, index, side, s):
             if side == "B":
-                s["closure"]["harness"] = {
-                    **HARNESS,
-                    "scripts/monolithic_reference/benchmark_robot_windows.py": "8" * 64,
-                }
+                s["closure"]["harness"] = {MODULE: "8" * 64}
 
         self.assert_verdict(self.e1(mutate=module), "REFUSED", "differs between baseline and judged checkout")
 
-    def pinned(self, b_digest):
-        path = "scripts/monolithic_reference/benchmark_robot_windows.py"
-        data = protocol()
-        data["harness_pins"] = {path: {"A": "1" * 64, "B": "7" * 64}}
-        p = self.r.protocol(data, name="pinned.json")
-
-        def module(item, index, side, s):
+    def test_refuses_module_imported_by_one_role_only(self):
+        def extra(item, index, side, s):
             if side == "B":
-                s["closure"]["harness"] = {path: b_digest}
+                s["closure"]["harness"] = {**HARNESS, "scripts/monolithic_reference/sitecustomize.py": "5" * 64}
 
-        neg = self.r.negative(p)
-        folder = self.r.run("e1", p, mutate=module)
-        return pa.timing_verdict("e1", folder, p, neg, self.r.declarations, B_HEAD)
+        self.assert_verdict(self.e1(mutate=extra), "REFUSED", "imported by role B only")
 
-    def test_pinned_harness_module_must_match_its_pin(self):
-        self.assert_verdict(self.pinned("8" * 64), "REFUSED", "pinned 7")
+    def test_tool_modules_of_one_role_are_bound_elsewhere(self):
+        def tool(item, index, side, s):
+            if side == "B":
+                s["closure"]["harness"] = {**HARNESS, "scripts/monolithic_reference/perf_sample.py": "6" * 64}
 
-    def test_pinned_harness_module_matching_its_pin_passes(self):
-        result = self.pinned("7" * 64)
-        self.assertEqual(result["verdict"], "PASS", result["findings"])
+        self.assertEqual(self.e1(mutate=tool)["verdict"], "PASS")
+
+    def test_refuses_untracked_import(self):
+        def untracked(item, index, side, s):
+            s["closure"]["untracked"] = ["sitecustomize.py"]
+
+        self.assert_verdict(self.e1(mutate=untracked), "REFUSED", "not tracked by git")
 
     def test_refuses_missing_closure(self):
         def missing(item, index, side, s):
@@ -379,17 +414,31 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=missing), "REFUSED", "no import closure")
 
-    def test_refuses_protocol_copy_that_differs(self):
-        copy_path = self.r.protocol(protocol(), name="copy.json", commit=False)
-        folder = self.r.run("e1", copy_path)
-        result = pa.timing_verdict("e1", folder, copy_path, self.neg, self.r.declarations, B_HEAD)
-        self.assert_verdict(result, "REFUSED", "not byte-identical")
+    def test_refuses_uncommitted_frozen_protocol(self):
+        data = json.loads(self.r.frozen.read_text())
+        data["suites"]["e1"]["targets"]["franka-grasp"] = 0.95
+        self.r.frozen.write_text(json.dumps(data))
+        self.assert_verdict(self.e1(), "REFUSED", "not byte-identical")
 
-    def test_refuses_draft_protocol(self):
-        draft = self.r.protocol(protocol(frozen=False), name="draft.json")
-        folder = self.r.run("e1", draft)
-        result = pa.timing_verdict("e1", folder, draft, self.neg, self.r.declarations, B_HEAD)
-        self.assert_verdict(result, "REFUSED", "not a frozen protocol")
+    def test_refuses_frozen_protocol_that_is_not_the_draft(self):
+        data = json.loads(self.r.frozen.read_text())
+        data["suites"]["e1"]["targets"]["franka-grasp"] = 0.95
+        self.r.write_fixture(pa.FROZEN, data)
+        self.assert_verdict(self.e1(), "REFUSED", "differs from the committed draft")
+
+    def test_refuses_frozen_delta_not_from_its_runs(self):
+        data = json.loads(self.r.frozen.read_text())
+        data["delta"]["franka-grasp"] = 0.2
+        self.r.write_fixture(pa.FROZEN, data)
+        self.assert_verdict(self.e1(), "REFUSED", "frozen delta is not what")
+
+    def test_refuses_changed_noise_run(self):
+        self.r.edit_run(self.r.noise_runs[0], lambda r: r.update(note="edited"))
+        self.assert_verdict(self.e1(), "REFUSED", "changed since the freeze")
+
+    def test_refuses_draft_as_frozen_protocol(self):
+        self.r.write_fixture(pa.FROZEN, json.loads(self.r.draft.read_text()))
+        self.assert_verdict(self.e1(), "REFUSED", "not FROZEN")
 
     def test_refuses_quick_manifest_hash_mismatch(self):
         def manifest(item, index, side, s):
@@ -424,7 +473,7 @@ class TestPerfTiming(TimingCase):
         self.assert_verdict(self.e1(mutate=other), "REFUSED", "asset root")
 
     def test_refuses_sample_file_changed_after_the_run(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         file = next((folder / "samples" / "franka-grasp").glob("03-*.json"))
         data = json.loads(file.read_text())
         data["measurement"]["seconds"] = 0.5
@@ -512,12 +561,12 @@ class TestPerfTiming(TimingCase):
         self.assert_verdict(self.e1(mutate=nan), "FAIL", "timed seconds")
 
     def test_missing_pair_is_fail(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         self.r.edit_run(folder, lambda r: r["items"]["franka-grasp"]["samples"].pop(4))
         self.assert_verdict(self.e1(folder), "FAIL", "is missing")
 
     def test_order_differs_from_protocol_is_refused(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         self.r.edit_run(folder, lambda r: r["items"]["franka-grasp"]["order"].reverse())
         self.assert_verdict(self.e1(folder), "REFUSED", "sample order differs")
 
@@ -553,7 +602,7 @@ class TestPerfTiming(TimingCase):
         self.assert_verdict(self.e1(mutate=no_idle), "REFUSED", "GPU-idle records")
 
     def test_runner_idle_check_missing_is_refused(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         self.r.edit_run(folder, lambda r: r["items"]["franka-grasp"]["samples"][2].pop("before"))
         self.assert_verdict(self.e1(folder), "REFUSED", "the runner's idle check")
 
@@ -564,20 +613,22 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=busy), "REFUSED", "another compute process")
 
-    def test_discard_limit_is_diagnostic(self):
-        folder = self.r.run("e1", self.p)
+    def test_discard_limit_is_diagnostic_not_fail(self):
+        folder = self.r.run("e1")
 
-        def limit(report):
+        def stopped_at_limit(report):
+            # What the runner writes: four discarded attempts at position 3, then it stops the item.
             entry = report["items"]["franka-grasp"]
-            extra = [dict(entry["samples"][0], discarded=True) for _ in range(4)]
-            entry["samples"] = extra + entry["samples"]
+            kept, rest = entry["samples"][:3], entry["samples"][3]
+            entry["samples"] = kept + [dict(rest, discarded=True) for _ in range(4)]
             entry.update(discards=4, status="DIAGNOSTIC")
 
-        self.r.edit_run(folder, limit)
-        self.assert_verdict(self.e1(folder), "DIAGNOSTIC", "discard limit")
+        self.r.edit_run(folder, stopped_at_limit)
+        result = self.e1(folder)
+        self.assert_verdict(result, "DIAGNOSTIC", "discard limit")
 
     def test_discard_count_must_match_records(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         self.r.edit_run(folder, lambda r: r["items"]["franka-grasp"].update(discards=2))
         self.assert_verdict(self.e1(folder), "REFUSED", "discards, the records")
 
@@ -586,65 +637,53 @@ class TestPerfTiming(TimingCase):
         self.assert_verdict(result, "DIAGNOSTIC", "day A/A")
 
     def test_requires_timing_negative_control(self):
-        folder = self.r.run("e1", self.p)
-        result = pa.timing_verdict("e1", folder, self.p, None, self.r.declarations, B_HEAD)
+        folder = self.r.run("e1")
+        result = pa.timing_verdict("e1", folder, None, self.r.declarations, B_HEAD)
         self.assert_verdict(result, "REFUSED", "no timing negative control")
 
     def test_undetected_negative_control_is_refused(self):
         weak = self.r.run(
-            "negative-timing",
-            self.p,
-            time=lambda i, k, s: 1.0,
-            negative={"delay_ms": 7.5},
-            heads={"A": A_HEAD, "B": A_HEAD},
+            "negative-timing", time=lambda i, k, s: 1.0, negative={"delay_ms": 7.5}, heads={"A": A_HEAD, "B": A_HEAD}
         )
-        folder = self.r.run("e1", self.p)
-        result = pa.timing_verdict("e1", folder, self.p, weak, self.r.declarations, B_HEAD)
+        result = pa.timing_verdict("e1", self.r.run("e1"), weak, self.r.declarations, B_HEAD)
         self.assert_verdict(result, "REFUSED", "not DETECTED")
-
-    def test_oversized_negative_control_is_refused(self):
-        data = protocol()
-        data["negative_control"]["delay_ms"] = 400.0
-        p = self.r.protocol(data, name="big-delay.json")
-        neg = self.r.run(
-            "negative-timing",
-            p,
-            time=lambda i, k, s: 5.0 if s == "B" else 1.0,
-            negative={"delay_ms": 400.0},
-            heads={"A": A_HEAD, "B": A_HEAD},
-        )
-        result = pa.negative(neg, p)
-        self.assertEqual(result["verdict"], "REFUSED")
-        self.assertTrue(any("blind control" in m for m in messages(result)))
 
     def test_negative_control_delay_must_be_the_protocols(self):
         neg = self.r.run(
             "negative-timing",
-            self.p,
             time=lambda i, k, s: 1.075 if s == "B" else 1.0,
             negative={"delay_ms": 5.0},
             heads={"A": A_HEAD, "B": A_HEAD},
         )
-        self.assertEqual(pa.negative(neg, self.p)["verdict"], "REFUSED")
+        self.assertEqual(pa.negative(neg)["verdict"], "REFUSED")
+
+    def test_negative_control_off_graph_is_not_detected(self):
+        def graph(item, index, side, s):
+            s["measurement"]["graph"] = False
+
+        neg = self.r.negative(mutate=graph)
+        self.assertEqual(pa.negative(neg)["verdict"], "DIAGNOSTIC")
+        self.assert_verdict(
+            pa.timing_verdict("e1", self.r.run("e1"), neg, self.r.declarations, B_HEAD), "REFUSED", "not DETECTED"
+        )
 
     def test_negative_control_tool_hash_must_match(self):
-        folder = self.r.run("e1", self.p)
+        folder = self.r.run("e1")
         self.r.edit_run(self.neg, lambda r: r["tools"].update(perf_sample="5" * 64))
         self.assert_verdict(self.e1(folder), "REFUSED", "other runner or sample tools")
 
     def test_negative_control_run_never_passes(self):
-        neg = self.r.run("e1", self.p, negative={"delay_ms": 7.5})
-        result = pa.timing_verdict("e1", neg, self.p, self.neg, self.r.declarations, B_HEAD)
+        neg = self.r.run("e1", negative={"delay_ms": 7.5})
+        result = pa.timing_verdict("e1", neg, self.neg, self.r.declarations, B_HEAD)
         self.assertNotEqual(result["verdict"], "PASS")
 
     def test_refuses_declarations_changed_after_run(self):
-        folder = self.r.run("e1", self.p)
-        self.r.declarations.write_text(json.dumps({"order": ["PR-10"], "prs": {"PR-10": {"stopped_changes": True}}}))
+        folder = self.r.run("e1")
+        self.r.declarations.write_text(json.dumps({"order": ["PR-10"], "prs": {"PR-10": {}}}))
         self.assert_verdict(self.e1(folder), "REFUSED", "declarations changed after the run")
 
     def test_requires_declarations(self):
-        folder = self.r.run("e1", self.p)
-        result = pa.timing_verdict("e1", folder, self.p, self.neg, None, B_HEAD)
+        result = pa.timing_verdict("e1", self.r.run("e1"), self.neg, None, B_HEAD)
         self.assert_verdict(result, "REFUSED", "no numerics declarations")
 
     def test_stopped_increase_without_declaration_is_fail(self):
@@ -654,14 +693,24 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=stops), "FAIL", "more STOPPED")
 
-    def test_declared_stopped_change_is_judged_by_gates(self):
+    def declare_stopped(self, items, *, numerics=True):
+        self.r.declarations.write_text(
+            json.dumps({"order": ["PR-10"], "prs": {"PR-10": {"changes_numerics": numerics, "stopped_changes": items}}})
+        )
+
+    def test_declared_stopped_change_is_scoped_to_its_items(self):
         def stops(item, index, side, s):
             if side == "B":
                 s["measurement"]["counts"] = {"CONVERGED": 8, "STOPPED_ACCEPTED": 2}
 
-        self.r.declarations.write_text(json.dumps({"order": ["PR-10"], "prs": {"PR-10": {"stopped_changes": True}}}))
-        folder = self.r.run("e1", self.p, mutate=stops)
-        self.assertEqual(self.e1(folder)["verdict"], "PASS")
+        self.declare_stopped(["franka-grasp", "sharpa-close-fp32"])
+        self.assertEqual(self.e1(self.r.run("e1", mutate=stops))["verdict"], "PASS")
+        self.declare_stopped(["franka-grasp"])
+        self.assert_verdict(self.e1(self.r.run("e1", mutate=stops)), "FAIL", "sharpa-close-fp32: B publishes more")
+
+    def test_stopped_declaration_needs_a_numerics_change(self):
+        self.declare_stopped(["franka-grasp"], numerics=False)
+        self.assert_verdict(self.e1(self.r.run("e1")), "REFUSED", "without changing numerics")
 
     def test_incomplete_counts_are_fail(self):
         def counts(item, index, side, s):
@@ -689,62 +738,118 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=source), "REFUSED", "did not confirm its source unchanged")
 
-    def test_missing_target_is_fail(self):
-        data = protocol()
-        del data["suites"]["e1"]["targets"]["sharpa-close-fp32"]
-        p = self.r.protocol(data, name="no-target.json")
-        neg = self.r.negative(p)
-        folder = self.r.run("e1", p)
-        self.assert_verdict(pa.timing_verdict("e1", folder, p, neg, self.r.declarations, B_HEAD), "FAIL", "no target")
-
     def test_diagnostic_never_pass(self):
         def blocking(item, index, side, s):
             s["identity"]["env"]["CUDA_LAUNCH_BLOCKING"] = "1"
 
         self.assertNotEqual(self.e1(mutate=blocking)["verdict"], "PASS")
 
-    def test_extension_only_near_target(self):
-        main = self.r.run("e1", self.p)
-        extension = self.r.run("e1-extension", self.p)
-        result = pa.timing_verdict("e1", main, self.p, self.neg, self.r.declarations, B_HEAD, extension_dir=extension)
-        self.assert_verdict(result, "REFUSED", "extension used")
-
-    def test_extension_of_one_item_near_target(self):
+    def near_target(self):
         def time(item, index, side):
             return 0.695 if side == "B" and item == "franka-grasp" else default_time(item, index, side)
 
-        main = self.r.run("e1", self.p, time=time)
-        extension = self.r.run("e1-extension", self.p, time=lambda i, k, s: 0.68 if s == "B" else 1.0)
+        return self.r.run("e1", time=time)
+
+    def test_near_target_without_extension_is_not_pass(self):
+        self.assert_verdict(self.e1(self.near_target()), "DIAGNOSTIC", "requires its extension run")
+
+    def test_extension_only_near_target(self):
+        extension = self.r.run("e1-extension")
+        result = pa.timing_verdict(
+            "e1", self.r.run("e1"), self.neg, self.r.declarations, B_HEAD, extension_dir=extension
+        )
+        self.assert_verdict(result, "REFUSED", "extension used")
+
+    def test_extension_of_one_item_near_target(self):
+        main = self.near_target()
+        extension = self.r.run("e1-extension", time=lambda i, k, s: 0.68 if s == "B" else 1.0)
         self.r.edit_run(extension, lambda r: r["items"].pop("sharpa-close-fp32"))
-        result = pa.timing_verdict("e1", main, self.p, self.neg, self.r.declarations, B_HEAD, extension_dir=extension)
+        result = pa.timing_verdict("e1", main, self.neg, self.r.declarations, B_HEAD, extension_dir=extension)
         self.assertEqual(result["verdict"], "PASS", result["findings"])
         self.assertEqual(len(result["items"]["franka-grasp"]["pair_ratios"]), 6)
 
+    def test_late_extension_is_refused(self):
+        main = self.near_target()
+        extension = self.r.run("e1-extension", time=lambda i, k, s: 0.68 if s == "B" else 1.0)
+        self.r.edit_run(extension, lambda r: r.update(started=r["started"] + 7 * 3600))
+        result = pa.timing_verdict("e1", main, self.neg, self.r.declarations, B_HEAD, extension_dir=extension)
+        self.assert_verdict(result, "REFUSED", "must start within")
+
+
+class TestPerfTimingPins(TimingCase):
+    pins: ClassVar[dict] = {MODULE: {"A": "1" * 64, "B": "7" * 64}}
+
+    def pinned(self, b_digest):
+        def module(item, index, side, s):
+            if s["identity"]["checkout_head"] == B_HEAD:
+                s["closure"]["harness"] = {MODULE: b_digest}
+
+        return self.e1(mutate=module)
+
+    def test_pinned_harness_module_matching_its_pin_passes(self):
+        result = self.pinned("7" * 64)
+        self.assertEqual(result["verdict"], "PASS", result["findings"])
+
+    def test_pinned_harness_module_must_match_its_pin(self):
+        self.assert_verdict(self.pinned("8" * 64), "REFUSED", "pinned 7")
+
+
+class TestPerfTimingTargets(TimingCase):
+    protocol = draft()
+    del protocol["suites"]["e1"]["targets"]["sharpa-close-fp32"]
+
+    def test_missing_target_is_fail(self):
+        self.assert_verdict(self.e1(), "FAIL", "no target")
+
+
+class TestPerfTimingControl(TimingCase):
+    protocol = draft()
+    protocol["negative_control"]["delay_ms"] = 400.0
+
+    def test_oversized_negative_control_is_refused(self):
+        neg = self.r.run(
+            "negative-timing",
+            time=lambda i, k, s: 5.0 if s == "B" else 1.0,
+            negative={"delay_ms": 400.0},
+            heads={"A": A_HEAD, "B": A_HEAD},
+        )
+        result = pa.negative(neg)
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertTrue(any("blind control" in m for m in messages(result)))
+
 
 class TestPerfTimingE2(TimingCase):
-    def e2(self, quick=None, **kwargs):
-        folder = self.r.run("e2", self.p, **kwargs)
+    def e2(self, quick=None, negative=None, **kwargs):
+        folder = self.r.run("e2", **kwargs)
         quick = quick if quick is not None else self.r.quick()
-        return pa.timing_verdict("e2", folder, self.p, self.neg, self.r.declarations, B_HEAD, quick_path=quick)
+        return pa.timing_verdict("e2", folder, negative or self.neg, self.r.declarations, B_HEAD, quick_path=quick)
 
     def test_e2_limits(self):
-        self.assertEqual(self.e2(time=lambda i, k, s: 1.01 if s == "B" else 1.0)["verdict"], "PASS")
+        self.assertEqual(self.e2(time=lambda i, k, s: 1.005 if s == "B" else 1.0)["verdict"], "PASS")
         self.assertEqual(self.e2(time=lambda i, k, s: 1.04 if s == "B" else 1.0)["verdict"], "FAIL")
         result = self.e2(time=lambda i, k, s: 1.04 if s == "B" and i == "franka-grasp-fp64" else 1.0)
         self.assertEqual(result["verdict"], "PASS", result["findings"])
 
     def test_e2_requires_quick(self):
-        folder = self.r.run("e2", self.p)
-        result = pa.timing_verdict("e2", folder, self.p, self.neg, self.r.declarations, B_HEAD)
+        result = pa.timing_verdict("e2", self.r.run("e2"), self.neg, self.r.declarations, B_HEAD)
         self.assert_verdict(result, "REFUSED", "no quick v1 result")
 
-    def test_e2_quick_must_be_clean_and_of_b(self):
+    def test_e2_quick_must_be_clean_of_b_and_both_precisions(self):
         self.assertEqual(self.e2(quick=self.r.quick(verdict="FINDINGS"))["verdict"], "FAIL")
         self.assertEqual(self.e2(quick=self.r.quick(head=A_HEAD))["verdict"], "REFUSED")
+        self.assert_verdict(self.e2(quick=self.r.quick(precisions=("fp32",))), "REFUSED", "both precisions")
 
     def test_e2_day_noise(self):
         result = self.e2(time=lambda i, k, s: 1.0 if s == "B" else (1.0 if k == 0 else 1.1))
         self.assert_verdict(result, "DIAGNOSTIC", "day A/A")
+
+    def test_e2_needs_a_control_of_its_timing_paths(self):
+        neg = self.r.negative()
+        self.r.edit_run(neg, lambda r: r["items"].pop("pr-cable-pile"))
+        data = json.loads((neg / "run.json").read_text())
+        self.assertNotIn("pr-cable-pile", data["items"])
+        result = self.e2(negative=neg)
+        self.assertEqual(result["verdict"], "REFUSED")
 
     def test_pr_e2e_stopped_counts_are_read(self):
         def stops(item, index, side, s):
@@ -764,9 +869,8 @@ class TestPerfTimingE2(TimingCase):
 class TestPerfNoise(unittest.TestCase):
     def test_noise_takes_the_largest_pair_of_all_runs(self):
         r = Records(self)
-        draft = r.protocol(protocol(frozen=False), name="draft.json")
-        first = r.run("noise-e1", draft, time=lambda i, k, s: 1.0 + 0.03 * (k % 2))
-        second = r.run("noise-e1", draft, time=lambda i, k, s: 1.0 + 0.01 * (k % 2))
+        first = r.run("noise-e1", r.draft, time=lambda i, k, s: 1.0 + 0.03 * (k % 2))
+        second = r.run("noise-e1", r.draft, time=lambda i, k, s: 1.0 + 0.01 * (k % 2))
         for order in ([first, second], [second, first]):
             result = pa.noise(order)
             self.assertEqual(result["verdict"], "PASS", result["findings"])
@@ -774,39 +878,34 @@ class TestPerfNoise(unittest.TestCase):
 
     def test_freeze(self):
         r = Records(self)
-        draft = r.protocol(protocol(frozen=False), name="draft.json")
-        runs = [
-            r.run("noise-e1", draft, time=lambda i, k, s: 1.0 + 0.01 * (k % 2)),
-            r.run("noise-e2", draft, time=lambda i, k, s: 1.0 + 0.03 * (k % 2)),
-        ]
-        frozen = pa.freeze(draft, runs, r.root / "frozen.json")
+        frozen = json.loads(r.frozen.read_text())
         self.assertEqual(frozen["status"], "FROZEN")
-        self.assertAlmostEqual(frozen["delta"]["franka-grasp-fp64"], 0.03)
+        self.assertAlmostEqual(frozen["delta"]["franka-grasp-fp64"], 0.01)
 
     def test_freeze_needs_every_item(self):
         r = Records(self)
-        draft = r.protocol(protocol(frozen=False), name="draft.json")
         with self.assertRaisesRegex(ValueError, "no A/A noise"):
-            pa.freeze(draft, [r.run("noise-e1", draft)], r.root / "frozen.json")
+            pa.freeze([r.noise_runs[0]])
 
     def test_freeze_refuses_runs_of_another_draft(self):
         r = Records(self)
-        draft = r.protocol(protocol(frozen=False), name="draft.json")
-        runs = [r.run("noise-e1", draft), r.run("noise-e2", draft)]
-        other = protocol(frozen=False)
-        other["day_noise_factor"] = 3.0
-        other_path = r.protocol(other, name="other-draft.json")
+        data = draft()
+        data["day_noise_factor"] = 3.0
+        r.write_fixture(pa.DRAFT, data)
         with self.assertRaises(ValueError):
-            pa.freeze(other_path, runs, r.root / "frozen.json")
+            pa.freeze(r.noise_runs)
 
     def test_noise_refuses_another_baseline(self):
         r = Records(self)
-        draft = r.protocol(protocol(frozen=False), name="draft.json")
-        run = r.run("noise-e1", draft, heads={"A": "f" * 40, "B": B_HEAD})
+        run = r.run("noise-e1", r.draft, heads={"A": "f" * 40, "B": B_HEAD})
         self.assertEqual(pa.noise([run])["verdict"], "REFUSED")
 
+    def test_noise_refuses_a_run_of_another_suite(self):
+        r = Records(self)
+        self.assertEqual(pa.noise([r.run("e1")])["verdict"], "REFUSED")
 
-PARENT, CHILD = "p" * 40, "c" * 40
+
+PARENT, CHILD = A_HEAD, "c" * 40
 
 
 def trace(states, assemblies, *, head=PARENT, tool="t" * 64, status="", publication="CONVERGED", error=None):
@@ -835,7 +934,6 @@ def trace(states, assemblies, *, head=PARENT, tool="t" * 64, status="", publicat
 class TestPerfTrace(unittest.TestCase):
     def setUp(self):
         self.r = Records(self)
-        self.p = self.r.protocol(protocol(frozen=False))
         rule = {"field": "matrix_assembly_count", "when": {"publication": "CONVERGED"}, "delta": -1}
         self.declarations = self.write(
             "declarations.json", {"order": ["PR-01"], "prs": {"PR-01": {"head": CHILD, "stats": [rule]}}}
@@ -853,9 +951,7 @@ class TestPerfTrace(unittest.TestCase):
     def judge(self, child, *, perturbed="default", expect_parent=PARENT, expect_child=CHILD):
         perturbed = self.perturbed if perturbed == "default" else perturbed
         child_path = self.write("child.json", child)
-        return pa.e3(
-            self.p, self.parent, child_path, expect_parent, expect_child, "PR-01", self.declarations, perturbed
-        )
+        return pa.e3(self.parent, child_path, expect_parent, expect_child, "PR-01", self.declarations, perturbed)
 
     def test_declared_delta_is_identical(self):
         result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
@@ -873,6 +969,12 @@ class TestPerfTrace(unittest.TestCase):
 
     def test_declared_delta_must_happen(self):
         self.assertEqual(self.judge(trace(["s1", "s2"], [3, 4], head=CHILD))["verdict"], "DIFFERENT")
+
+    def test_rule_without_exact_delta_is_refused(self):
+        data = json.loads(self.declarations.read_text())
+        data["prs"]["PR-01"]["stats"] = [{"field": "matrix_assembly_count", "any": True}]
+        self.declarations.write_text(json.dumps(data))
+        self.assertEqual(self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))["verdict"], "REFUSED")
 
     def test_state_digest_difference_never_allowed(self):
         self.assertEqual(self.judge(trace(["s1", "sY"], [2, 3], head=CHILD))["verdict"], "DIFFERENT")
@@ -912,7 +1014,16 @@ class TestPerfTrace(unittest.TestCase):
         self.assertEqual(self.flipped("short.json", trace(["s1"], [3])), "REFUSED")
 
     def test_unrelated_perturbed_trace_is_refused(self):
-        self.assertEqual(self.flipped("other.json", trace(["s1", "sX"], [3, 4], head="u" * 40)), "REFUSED")
+        with patch.object(pa, "is_ancestor", lambda a, b: a != "u" * 40):
+            self.assertEqual(self.flipped("other.json", trace(["s1", "sX"], [3, 4], head="u" * 40)), "REFUSED")
+
+    def test_perturbed_trace_of_an_ancestor_serves_while_the_flip_is_seen(self):
+        self.assertEqual(self.flipped("ancestor.json", trace(["s1", "sX"], [3, 4], head="a" * 40)), "IDENTICAL")
+        # After a numerics change between the ancestor and the parent, the flip is not seen where it was made.
+        self.assertEqual(self.flipped("stale.json", trace(["sZ", "sX"], [3, 4], head="a" * 40)), "REFUSED")
+
+    def test_dirty_perturbed_trace_is_refused(self):
+        self.assertEqual(self.flipped("dirty.json", trace(["s1", "sX"], [3, 4], status=" M x")), "REFUSED")
 
     def test_flip_seen_at_another_step_is_refused(self):
         self.assertEqual(self.flipped("early.json", trace(["sX", "sX"], [3, 4])), "REFUSED")
@@ -949,63 +1060,79 @@ class TestPerfTrace(unittest.TestCase):
         child["identity"]["assets"] = {"manifest_sha256": None}
         self.assertEqual(self.judge(child)["verdict"], "REFUSED")
 
-    def chain_protocol(self):
-        data = protocol(frozen=False)
-        data["baseline_sha"] = PARENT
-        return self.r.protocol(data, name="chain.json")
-
     def chain_record(self):
         return self.write("e3.json", self.judge(trace(["s1", "s2"], [2, 3], head=CHILD)))
 
     def test_chain(self):
-        record, p = self.chain_record(), self.chain_protocol()
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], CHILD)["verdict"], "PASS")
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], "z" * 40)["verdict"], "FAIL")
-        # The default protocol's baseline is A_HEAD: a chain starting at another parent is broken.
-        self.assertEqual(pa.e3_chain(self.p, self.declarations, [record], CHILD)["verdict"], "FAIL")
+        record = self.chain_record()
+        self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "PASS")
+        self.assertEqual(pa.e3_chain(self.declarations, [record], "z" * 40)["verdict"], "FAIL")
+
+    def test_chain_rejudges_the_record(self):
+        record = json.loads(self.chain_record().read_text())
+        child = trace(["s1", "s2"], [3, 4], head=CHILD)  # not the declared -1: re-judged DIFFERENT
+        path = self.write("child.json", child)
+        record["child"]["sha256"] = pa.sha256(path)
+        self.assertEqual(pa.e3_chain(self.declarations, [self.write("forged.json", record)], CHILD)["verdict"], "FAIL")
 
     def test_chain_refuses_changed_declaration(self):
-        record, p = self.chain_record(), self.chain_protocol()
+        record = self.chain_record()
         data = json.loads(self.declarations.read_text())
         data["prs"]["PR-01"]["stats"][0]["delta"] = -2
         self.declarations.write_text(json.dumps(data))
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], CHILD)["verdict"], "REFUSED")
+        self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "REFUSED")
 
     def test_chain_refuses_replaced_trace(self):
-        record, p = self.chain_record(), self.chain_protocol()
+        record = self.chain_record()
         self.parent.write_text(json.dumps(trace(["s1", "s2"], [3, 4]) | {"note": "replaced"}))
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], CHILD)["verdict"], "REFUSED")
+        self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "REFUSED")
 
-    def test_chain_requires_requalification(self):
-        record, p = self.chain_record(), self.chain_protocol()
+    def requalify(self, tiers):
         later = "q" * 40
         declarations = json.loads(self.declarations.read_text())
-        declarations["order"].append("PR-10")
-        declarations["prs"]["PR-10"] = {"head": later, "changes_numerics": True, "requalification": []}
+        declarations["order"] = ["PR-01", "PR-10"]
+        evidence = []
+        for tier, payload in tiers.items():
+            path = self.write(
+                f"{tier}.json", payload | {"source": {"start": {"head": later}}, "identity": {"source_sha": later}}
+            )
+            evidence.append({"tier": tier, "path": str(path), "sha256": pa.sha256(path)})
+        declarations["prs"]["PR-10"] = {"head": later, "changes_numerics": True, "requalification": evidence}
         self.declarations.write_text(json.dumps(declarations))
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], later)["verdict"], "FAIL")
-        result_file = self.write("pr-result.json", {"conclusion": "FINDINGS", "source": {"start": {"head": later}}})
-        declarations["prs"]["PR-10"]["requalification"] = [str(result_file)]
-        self.declarations.write_text(json.dumps(declarations))
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], later)["verdict"], "FAIL")
-        result_file.write_text(json.dumps({"conclusion": "CLEAN", "source": {"start": {"head": later}}}))
-        self.assertEqual(pa.e3_chain(p, self.declarations, [record], later)["verdict"], "PASS")
+        return pa.e3_chain(self.declarations, [self.chain_record()], later)["verdict"]
+
+    def test_chain_requires_requalification_by_pr_and_local_stage(self):
+        self.assertEqual(self.requalify({}), "FAIL")
+        self.assertEqual(self.requalify({"pr": {"conclusion": "CLEAN"}}), "FAIL")
+        self.assertEqual(
+            self.requalify({"pr": {"conclusion": "KNOWN_ONLY"}, "local-stage": {"verdict": "CLEAN"}}), "FAIL"
+        )
+        self.assertEqual(
+            self.requalify({"pr": {"conclusion": "CLEAN"}, "local-stage": {"verdict": "KNOWN_ONLY"}}), "PASS"
+        )
+
+    def test_chain_needs_ancestry(self):
+        record = self.chain_record()
+        with patch.object(pa, "is_ancestor", lambda a, b: False):
+            self.assertNotEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "PASS")
 
     def test_chain_with_no_pr_is_fail(self):
         self.declarations.write_text(json.dumps({"order": [], "prs": {}}))
-        self.assertEqual(pa.e3_chain(self.p, self.declarations, [], A_HEAD)["verdict"], "FAIL")
+        self.assertEqual(pa.e3_chain(self.declarations, [], A_HEAD)["verdict"], "FAIL")
 
 
 class TestPerfBreakdownVerdict(TimingCase):
     def setUp(self):
         super().setUp()
-        self.e1_run = self.r.run("e1", self.p)
+        self.e1_run = self.r.run("e1")
 
     def case(self, side, total):
         identity = {"checkout_head": A_HEAD if side == "A" else B_HEAD, "checkout_status": ""}
+        protocol_sha = pa.sha256(self.r.frozen)
+        common = {"identity": identity, "source_unchanged": True}
         return {
             "breakdown": {
-                "item": "franka-grasp",
+                **common,
                 "uninstrumented_ms_per_step": total,
                 "phases": {"step": {}},
                 "reads_per_step": {"total": 90},
@@ -1014,25 +1141,29 @@ class TestPerfBreakdownVerdict(TimingCase):
                 "pcg_per_step": 25.0,
                 "trials_per_step": 1.5,
                 "tool_sha256": "b" * 64,
-                "scopes_sha256": "c" * 64,
+                "scopes_sha256": pa.digest_of(SCOPES),
+                "protocol_sha256": protocol_sha,
                 "missing_scopes": [],
                 "gates": "PASS",
                 "precision": "fp32",
-                "identity": identity,
             },
             "nsys": {
+                **common,
                 "gpu_busy_fraction": 0.5,
                 "d2h_per_step": 92,
                 "graph_launches_per_step": 60,
                 "kernel_launches_per_step": 100,
                 "tool_sha256": "d" * 64,
-                "identity": identity,
+                "protocol_sha256": protocol_sha,
+                "settings": NSYS,
             },
-            "hard_steps": {"causes": {}},
+            "hard_steps": {**common, "causes": {"line_search": 0.6}, "tool_sha256": "e" * 64},
         }
 
-    def side(self, name, data):
-        for case in ("franka-grasp", "sharpa-close-fp32"):
+    def side(self, name, data, cases=("franka-grasp", "sharpa-close-fp32")):
+        self.calls = getattr(self, "calls", 0) + 1
+        name = f"{name}{self.calls}"
+        for case in cases:
             folder = self.r.root / name / case
             folder.mkdir(parents=True)
             for key, value in data.items():
@@ -1040,32 +1171,51 @@ class TestPerfBreakdownVerdict(TimingCase):
                     (folder / f"{key}.json").write_text(json.dumps(copy.deepcopy(value)))
         return self.r.root / name
 
-    def judge(self, a, b):
-        return pa.e4(self.side("a", a), self.side("b", b), self.e1_run, self.p)
+    def judge(self, a, b, *, e1_run=None, expect_b=B_HEAD, cases=("franka-grasp", "sharpa-close-fp32")):
+        return pa.e4(self.side("a", a, cases), self.side("b", b, cases), e1_run or self.e1_run, expect_b)
 
     def test_complete_sides_pass(self):
         result = self.judge(self.case("A", 100.25), self.case("B", 60.0))
         self.assertEqual(result["verdict"], "PASS", result["findings"])
 
-    def test_missing_field_is_fail(self):
+    def test_missing_case_is_fail(self):
+        result = self.judge(self.case("A", 100.25), self.case("B", 60.0), cases=("franka-grasp",))
+        self.assertEqual(result["verdict"], "FAIL")
+
+    def test_missing_or_empty_field_is_fail(self):
         broken = self.case("B", 60.0)
         del broken["nsys"]["d2h_per_step"]
         self.assertEqual(self.judge(self.case("A", 100.25), broken)["verdict"], "FAIL")
 
-    def test_missing_hard_step_audit_is_fail(self):
+    def test_empty_hard_step_causes_are_fail(self):
         a, b = self.case("A", 100.25), self.case("B", 60.0)
-        a["hard_steps"] = b["hard_steps"] = None
+        a["hard_steps"]["causes"] = b["hard_steps"]["causes"] = {}
         self.assertEqual(self.judge(a, b)["verdict"], "FAIL")
 
     def test_different_tools_are_refused(self):
         b = self.case("B", 60.0)
-        b["breakdown"]["scopes_sha256"] = "e" * 64
+        b["hard_steps"]["tool_sha256"] = "f" * 64
         self.assertEqual(self.judge(self.case("A", 100.25), b)["verdict"], "REFUSED")
+
+    def test_scopes_and_settings_must_be_the_protocols(self):
+        a, b = self.case("A", 100.25), self.case("B", 60.0)
+        a["breakdown"]["scopes_sha256"] = b["breakdown"]["scopes_sha256"] = "e" * 64
+        self.assertEqual(self.judge(a, b)["verdict"], "REFUSED")
+        a, b = self.case("A", 100.25), self.case("B", 60.0)
+        a["nsys"]["settings"] = b["nsys"]["settings"] = dict(NSYS, cuda_graph_trace="node")
+        self.assertEqual(self.judge(a, b)["verdict"], "REFUSED")
 
     def test_breakdown_must_be_of_the_e1_checkouts(self):
         b = self.case("B", 60.0)
         b["nsys"]["identity"] = {"checkout_head": A_HEAD, "checkout_status": ""}
         self.assertEqual(self.judge(self.case("A", 100.25), b)["verdict"], "REFUSED")
+
+    def test_e1_run_must_be_e1_of_the_judged_head(self):
+        self.assertEqual(
+            self.judge(self.case("A", 100.25), self.case("B", 60.0), expect_b="d" * 40)["verdict"], "REFUSED"
+        )
+        other = self.r.run("e2")
+        self.assertEqual(self.judge(self.case("A", 100.25), self.case("B", 60.0), e1_run=other)["verdict"], "REFUSED")
 
     def test_breakdown_total_must_agree_with_e1(self):
         self.assertEqual(self.judge(self.case("A", 100.25), self.case("B", 70.0))["verdict"], "FAIL")

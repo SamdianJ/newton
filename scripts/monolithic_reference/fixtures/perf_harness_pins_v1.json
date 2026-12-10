@@ -1,0 +1,4 @@
+{
+  "note": "P10b harness pins (plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. Empty at PR-00.",
+  "pins": {}
+}
