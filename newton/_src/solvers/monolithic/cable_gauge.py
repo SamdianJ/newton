@@ -192,7 +192,8 @@ class CableGauges:
         self.direction_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
         self.residual_terms = wp.zeros((1, n), dtype=wp.float64, device=self.device)
         self.residual_reduction = SegmentedReduction(n, theta_rows, 1, dtype=wp.float64, device=self.device)
-        # Net common-spin residual [N m] removed from each pinned cable at the last evaluation; NaN when not pinned.
+        # Net common-spin residual [N m] removed from each pinned cable at the last evaluation that reached the
+        # removal; NaN when not pinned. Not reset per step: a rejection before the removal keeps the old value.
         self.removed_net = wp.full(count, wp.nan, dtype=wp.float64, device=self.device)
         counts = [max(c.theta_fixed.size, np.prod(c.objective.jacobian.shape[:2])) for c in self.cables]
         self._records = _DeviceRecords(_record_type(self.dtype), self._views(), counts, device=self.device)

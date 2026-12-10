@@ -1241,8 +1241,9 @@ class SolverMonolithic(SolverBase):
                 # Largest preconditioner-only shift of any cable factor in this step (one read per step).
                 self._variational["cable_used_shift_max"] = float(cable_preconditioner.step_shift_max.numpy()[0])
             if self._cables:
-                # Net common-spin residual [N m] the gauge removed from each pinned cable at the step's last
-                # evaluation (NaN when not pinned), so a removed load stays visible (one read per step).
+                # Net common-spin residual [N m] the gauge removed from each pinned cable at the last evaluation
+                # that reached the removal (NaN when not pinned), so a removed load stays visible (one read per
+                # step). A step rejected before that point keeps an earlier evaluation's value.
                 removed = self._gauges.removed_net.numpy()
                 self._variational["cable_pinned_net_torque"] = {
                     f"cable_{cable.actor.source_index}": float(value)

@@ -152,8 +152,10 @@ cable's free-angle rows, so convergence, the line search and the published
 residual measure that cable's equilibrium apart from the common spin; the net is
 left to a reaction spread evenly over the free angles.
 ``Stats.variational["cable_pinned_net_torque"]`` reports, per cable, the net [N m]
-removed at the step's last evaluation (NaN when the cable was not pinned), so a
-removed load stays visible. PCG lifts the pinned row as
+removed at the last evaluation that reached this removal (NaN when the cable was
+not pinned there), so a removed load stays visible. Read it for a published step:
+a step rejected before that point, for example with ``CABLE_SPIN_INCOMPATIBLE``,
+keeps an earlier evaluation's value. PCG lifts the pinned row as
 the preconditioner does, so the linear system is consistent and nonsingular;
 without regularization the pinned angle's increment is zero before the direction
 is projected to zero mean.
