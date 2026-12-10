@@ -17,7 +17,10 @@ PROTOCOL = {
     "items": {"w": {"kind": "quick", "case": "w", "precision": "fp32"}},
     "suites": {"s": {"items": ["w"], "pairs": ["AA", "AB", "BA"], "final": "A"}},
     "discard_limit": 1,
+    "cpu_contention": {"total_max_cores": 4.0, "process_max_cores": 0.3, "steady": ["ToDesk"]},
 }
+QUIET = {"seconds": 10.0, "total_cores": 2.0, "processes": [{"pid": 7, "name": "ToDesk", "cores": 0.6, "command": ""}]}
+JOB = {"pid": 9, "name": "python", "cores": 1.0, "command": "python -m job"}
 
 
 class TestPerfPaired(unittest.TestCase):
@@ -36,12 +39,15 @@ class TestPerfPaired(unittest.TestCase):
         self.caches = {side: self.root / f"cache{side}" for side in ("A", "B")}
         self.commands, self.pids = [], itertools.count(100)
 
-    def launcher(self, contended_inside=(), raised_inside=()):
+    def launcher(self, contended_inside=(), raised_inside=(), cpu_inside=()):
         def launch(command, env, cwd, timeout):
             self.commands.append((command, env, cwd))
             output = Path(command[command.index("--output") + 1])
             apps = ["9, other"] if len(self.commands) in contended_inside else []
-            record = {"status": "OK", "pid": next(self.pids), "boundaries": [{"other_compute_apps": apps}]}
+            window = {**QUIET, "processes": [*QUIET["processes"], JOB]} if len(self.commands) in cpu_inside else QUIET
+            boundaries = [{"other_compute_apps": apps}, {"other_compute_apps": [], "foreign_cpu": QUIET}]
+            boundaries += [{"other_compute_apps": []}, {"other_compute_apps": [], "foreign_cpu": window}]
+            record = {"status": "OK", "pid": next(self.pids), "boundaries": boundaries}
             if len(self.commands) in raised_inside:
                 record.update(status="ERROR", error="RuntimeError: Another process is using the GPU", boundaries=[])
             output.write_text(json.dumps(record))
@@ -50,7 +56,16 @@ class TestPerfPaired(unittest.TestCase):
         return launch
 
     def run_suite(
-        self, *, gpu=lambda: [], negative=None, contended_inside=(), raised_inside=(), declarations=None, caches=None
+        self,
+        *,
+        gpu=lambda: [],
+        cpu=lambda: [],
+        negative=None,
+        contended_inside=(),
+        raised_inside=(),
+        cpu_inside=(),
+        declarations=None,
+        caches=None,
     ):
         self.slept = []
         return perf_paired.run(
@@ -61,8 +76,9 @@ class TestPerfPaired(unittest.TestCase):
             self.root / "out",
             negative=negative,
             declarations=declarations,
-            launcher=self.launcher(contended_inside, raised_inside),
+            launcher=self.launcher(contended_inside, raised_inside, cpu_inside),
             gpu=gpu,
+            cpu=cpu,
             sleep=self.slept.append,
         )
 
@@ -130,6 +146,26 @@ class TestPerfPaired(unittest.TestCase):
         report = self.run_suite(contended_inside=(3,))
         self.assertEqual(report["items"]["w"]["discards"], 1)
         self.assertTrue(report["items"]["w"]["samples"][2]["discarded"])
+
+    def test_cpu_contention_in_the_timed_window_is_discarded(self):
+        report = self.run_suite(cpu_inside=(4,))
+        entry = report["items"]["w"]
+        self.assertEqual(entry["discards"], 1)
+        self.assertTrue(entry["samples"][3]["discarded"])
+        self.assertIn("python", " ".join(entry["samples"][3]["reason"]["inside"]))
+        self.assertEqual(entry["status"], "COMPLETE")
+
+    def test_busy_cpu_is_waited_for_before_launch(self):
+        calls = itertools.count()
+        report = self.run_suite(cpu=lambda: ["cpu: 9 python used 1.0 cores"] if next(calls) < 2 else [])
+        self.assertEqual(report["items"]["w"]["discards"], 0)
+        self.assertEqual(self.slept, [perf_paired.BUSY_POLL] * 2)
+        self.assertEqual(report["cpu_contention"], PROTOCOL["cpu_contention"])
+
+    def test_protocol_without_cpu_limits_is_refused(self):
+        self.protocol.write_text(json.dumps({k: v for k, v in PROTOCOL.items() if k != "cpu_contention"}))
+        with self.assertRaisesRegex(ValueError, "cpu_contention"):
+            self.run_suite()
 
     def test_raised_idle_check_inside_a_sample_is_discarded(self):
         report = self.run_suite(raised_inside=(2,))

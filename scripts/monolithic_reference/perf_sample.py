@@ -16,6 +16,11 @@ window timed from the frozen snapshot, with the frozen gates of both phases. A `
 ``SolverMonolithic.step`` calls. Both record the GPU-idle query, temperature, clocks and power at every phase
 boundary and the Warp module builds of each phase. ``--delay-ms`` sleeps inside every timed step: the timing
 negative control, never an acceptance sample.
+
+The step time of this host-bound solver also moves with CPU work that ``nvidia-smi`` does not show. Each phase end
+records the CPU the rest of the machine used during the phase (``foreign_cpu``): the total in cores from
+``/proc/stat`` and every process that used at least ``CPU_LIST_CORES``. ``cpu_offenders`` applies the protocol's
+``cpu_contention`` limits to it; the runner discards a sample over them and the verdict refuses one kept.
 """
 
 import argparse
@@ -49,6 +54,9 @@ ENV_FLAGS = ("CUDA_LAUNCH_BLOCKING", "WARP_CACHE_PATH", "CUDA_VISIBLE_DEVICES", 
 ENV_PREFIXES = ("CUDA_", "WARP_", "OMP_", "MKL_", "OPENBLAS_", "NVIDIA_", "PYTHON")
 WARP_FLAGS = ("mode", "verify_cuda", "verify_fp", "lineinfo", "max_unroll", "cache_kernels")
 GPU_QUERY = "name,driver_version,temperature.gpu,clocks.sm,clocks.mem,power.draw,pstate"
+#: Processes that used at least this many cores during a phase are listed by name in the sample.
+CPU_LIST_CORES = 0.05
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
 
 def sha256(path):
@@ -66,6 +74,87 @@ def gpu_state():
     ).splitlines()[0]
     fields = dict(zip(GPU_QUERY.split(","), (v.strip() for v in values.split(",")), strict=True))
     return {"time": time.time(), "other_compute_apps": others, **fields}
+
+
+def cpu_ticks():
+    """Busy CPU ticks of the machine (user, nice, system, irq, softirq, steal) and of every process, by pid."""
+    with open("/proc/stat") as stat:
+        values = [int(v) for v in stat.readline().split()[1:]]
+    processes = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = Path(entry.path, "stat").read_text()
+        except OSError:
+            continue  # the process exited during the scan
+        fields = text[text.rindex(")") + 2 :].split()
+        processes[int(entry.name)] = (text[text.index("(") + 1 : text.rindex(")")], int(fields[11]) + int(fields[12]))
+    return {"time": time.time(), "busy": sum(values[i] for i in (0, 1, 2, 5, 6, 7)), "processes": processes}
+
+
+def foreign_cpu(start, end, pid):
+    """CPU used by everything but process ``pid`` between two ``cpu_ticks`` scans, in cores.
+
+    ``total`` comes from the machine counters and so includes processes that started and ended in between; the
+    listed processes are those alive at the end that used at least ``CPU_LIST_CORES``. A pid reused by another
+    program counts from zero."""
+    ticks = (end["time"] - start["time"]) * CLOCK_TICKS
+    if ticks <= 0:
+        raise ValueError(f"CPU scans are not in time order: {start['time']} then {end['time']}")
+
+    def used(p, name, value):
+        name_before, before = start["processes"].get(p, (None, 0))
+        return value - before if name_before == name and value >= before else value
+
+    own = used(pid, *end["processes"].get(pid, (None, 0)))
+    listed = []
+    for p, (name, value) in end["processes"].items():
+        cores = used(p, name, value) / ticks
+        if p != pid and cores >= CPU_LIST_CORES:
+            try:
+                command = Path(f"/proc/{p}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                command = ""
+            listed.append({"pid": p, "name": name, "cores": round(cores, 3), "command": command.strip()[:200]})
+    listed.sort(key=lambda x: -x["cores"])
+    return {
+        "seconds": end["time"] - start["time"],
+        "total_cores": round((end["busy"] - start["busy"] - own) / ticks, 3),
+        "processes": listed,
+    }
+
+
+def cpu_offenders(window, limits):
+    """The foreign CPU use of a phase over the protocol's ``cpu_contention`` limits, as messages (empty: quiet).
+
+    ``limits``: ``total_max_cores`` for the whole machine; ``process_max_cores`` for any one process, except the
+    desktop processes named in ``steady``, which count only in the total."""
+    if not window or "total_cores" not in window:
+        return ["foreign CPU use not recorded"]
+    found = []
+    if window["total_cores"] > limits["total_max_cores"]:
+        found.append(f"cpu: the rest of the machine used {window['total_cores']} cores")
+    steady = set(limits.get("steady", ()))
+    for entry in window["processes"]:
+        if entry["name"] not in steady and entry["cores"] > limits["process_max_cores"]:
+            found.append(f"cpu: {entry['pid']} {entry['name']} used {entry['cores']} cores ({entry['command'][:80]})")
+    return found
+
+
+def boundary(counter, boundaries):
+    """Append a phase boundary: builds, GPU state and a CPU scan; a phase end also gets the phase's foreign CPU."""
+    mark = {"builds": counter.count, **gpu_state(), "cpu": cpu_ticks()}
+    if len(boundaries) % 2:
+        mark["foreign_cpu"] = foreign_cpu(boundaries[-1]["cpu"], mark["cpu"], os.getpid())
+    boundaries.append(mark)
+
+
+def compact(boundaries):
+    """Keep the machine counters of each CPU scan, drop the per-process table."""
+    for mark in boundaries:
+        if "cpu" in mark:
+            mark["cpu"] = {k: v for k, v in mark["cpu"].items() if k != "processes"}
 
 
 class BuildCounter:
@@ -179,7 +268,7 @@ def run_quick(item, output, delay_ms, boundaries):
     check = bench.check_gpu_idle
 
     def observed(device):
-        boundaries.append({"builds": counter.count, **gpu_state()})
+        boundary(counter, boundaries)
         return check(device)
 
     solver_facts = {}
@@ -292,11 +381,11 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
         p.start()
     try:
         for phase in ("warmup", "measured"):
-            boundaries.append({"builds": counter.count, **gpu_state()})
+            boundary(counter, boundaries)
             timing["on"] = phase == "measured"
             receipts[phase] = runner.run_case(case, output / phase, device="cuda:0", manifest_sha256=None)
             timing["on"] = False
-            boundaries.append({"builds": counter.count, **gpu_state()})
+            boundary(counter, boundaries)
     finally:
         for p in reversed(patches):
             p.stop()
@@ -399,6 +488,7 @@ def main(argv=None):
         record["status"] = "OK"
     except Exception as failure:
         record.update(status="ERROR", error=f"{type(failure).__name__}: {failure}", traceback=traceback.format_exc())
+    compact(boundaries)
     record["ended"] = time.time()
     args.output.write_text(json.dumps(record, indent=1, default=str) + "\n")
     return 0 if record["status"] == "OK" else 1

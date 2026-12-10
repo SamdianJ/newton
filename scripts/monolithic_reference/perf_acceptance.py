@@ -39,6 +39,8 @@ from pathlib import Path
 
 import numpy as np
 
+from scripts.monolithic_reference import perf_sample
+
 SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
@@ -306,6 +308,13 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("REFUSED", f"{where}: {len(boundaries)} GPU-idle records, expected 4")
     if any(b.get("other_compute_apps") for b in boundaries):
         findings.add("REFUSED", f"{where}: kept although another compute process was on the GPU")
+    limits = protocol.get("cpu_contention")
+    if not limits:
+        findings.add("REFUSED", f"{where}: the protocol has no cpu_contention limits")
+    elif len(boundaries) == 4:
+        offenders = perf_sample.cpu_offenders(boundaries[3].get("foreign_cpu"), limits)
+        if offenders:
+            findings.add("REFUSED", f"{where}: kept although the timed window was contended: {offenders}")
     if record.get("before") != [] or record.get("after") != []:
         findings.add("REFUSED", f"{where}: the runner's idle check before and after the sample is missing or busy")
     builds = (m.get("builds") or {}).get("measured")

@@ -253,6 +253,16 @@
   "delta": null,
   "day_noise_factor": 2.0,
   "discard_limit": 3,
+  "cpu_contention": {
+    "total_max_cores": 4.0,
+    "process_max_cores": 0.3,
+    "steady": [
+      "ToDesk",
+      "gnome-shell",
+      "Xorg"
+    ],
+    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude 决定，待用户复核"
+  },
   "w6_gpu_busy_threshold": 0.8,
   "nsys": {
     "cuda_graph_trace": "graph",

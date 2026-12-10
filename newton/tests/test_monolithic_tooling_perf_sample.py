@@ -40,6 +40,60 @@ class TestPerfSample(unittest.TestCase):
         self.assertEqual(len(boundaries), 1)
         self.assertEqual(boundaries[0]["builds"], 0)
 
+    def scans(self):
+        ticks = perf_sample.CLOCK_TICKS
+        start = {"time": 100.0, "busy": 0, "processes": {1: ("me", 0), 7: ("ToDesk", 0), 8: ("old", 50 * ticks)}}
+        end = {
+            "time": 110.0,
+            "busy": 40 * ticks,
+            # 10 s: this process used 10 cores-seconds, ToDesk 6, a new job 9; pid 8 now runs another program.
+            "processes": {1: ("me", 10 * ticks), 7: ("ToDesk", 6 * ticks), 9: ("python", 9 * ticks), 8: ("new", 2)},
+        }
+        return start, end
+
+    def test_foreign_cpu_leaves_out_this_process(self):
+        window = perf_sample.foreign_cpu(*self.scans(), 1)
+        self.assertEqual(window["seconds"], 10.0)
+        self.assertEqual(window["total_cores"], 3.0)
+        self.assertEqual([(p["name"], p["cores"]) for p in window["processes"]], [("python", 0.9), ("ToDesk", 0.6)])
+
+    def test_foreign_cpu_needs_scans_in_time_order(self):
+        start, end = self.scans()
+        with self.assertRaisesRegex(ValueError, "time order"):
+            perf_sample.foreign_cpu(end, start, 1)
+
+    def test_cpu_offenders(self):
+        window = perf_sample.foreign_cpu(*self.scans(), 1)
+        limits = {"total_max_cores": 4.0, "process_max_cores": 0.3, "steady": ["ToDesk"]}
+        found = perf_sample.cpu_offenders(window, limits)
+        self.assertEqual(len(found), 1)
+        self.assertIn("python used 0.9 cores", found[0])
+        self.assertEqual(len(perf_sample.cpu_offenders(window, {**limits, "steady": []})), 2)
+        self.assertIn("3.0 cores", perf_sample.cpu_offenders(window, {**limits, "total_max_cores": 2.5})[0])
+        self.assertEqual(perf_sample.cpu_offenders(None, limits), ["foreign CPU use not recorded"])
+
+    def test_phase_ends_carry_their_foreign_cpu_and_scans_are_compacted(self):
+        start, end = self.scans()
+        scans = iter([start, end, start, end])
+        counter = perf_sample.BuildCounter()
+        boundaries = []
+        with (
+            patch.object(perf_sample, "gpu_state", lambda: {"other_compute_apps": []}),
+            patch.object(perf_sample, "cpu_ticks", lambda: next(scans)),
+            patch.object(perf_sample.os, "getpid", lambda: 1),
+        ):
+            for _ in range(4):
+                perf_sample.boundary(counter, boundaries)
+        self.assertEqual(["foreign_cpu" in b for b in boundaries], [False, True, False, True])
+        self.assertEqual(boundaries[3]["foreign_cpu"]["total_cores"], 3.0)
+        perf_sample.compact(boundaries)
+        self.assertEqual(boundaries[0]["cpu"], {"time": 100.0, "busy": 0})
+
+    def test_cpu_ticks_reads_this_process(self):
+        scan = perf_sample.cpu_ticks()
+        self.assertIn(perf_sample.os.getpid(), scan["processes"])
+        self.assertGreater(scan["busy"], 0)
+
     def test_closure_splits_the_solver_from_the_harness(self):
         import numpy  # noqa: F401, PLC0415  (a site-package: under the interpreter prefix, never in the closure)
 

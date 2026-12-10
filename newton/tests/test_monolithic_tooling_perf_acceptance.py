@@ -30,6 +30,8 @@ MODULE = "scripts/monolithic_reference/benchmark_robot_windows.py"
 HARNESS = {MODULE: "1" * 64}
 SCOPES = [["problem", "assess", "assess"]]
 NSYS = {"cuda_graph_trace": "graph", "trace": "cuda", "steps": 200}
+CPU_LIMITS = {"total_max_cores": 4.0, "process_max_cores": 0.3, "steady": ["ToDesk"]}
+QUIET = {"seconds": 10.0, "total_cores": 2.1, "processes": [{"pid": 7, "name": "ToDesk", "cores": 0.6, "command": ""}]}
 
 
 def digest(data):
@@ -80,6 +82,7 @@ def draft():
         "delta": None,
         "day_noise_factor": 2.0,
         "discard_limit": 3,
+        "cpu_contention": CPU_LIMITS,
         "pcg_mode": "production",
         "nsys": NSYS,
         "breakdown_scopes": SCOPES,
@@ -115,7 +118,12 @@ def sample(spec, side, head, seconds, pid, cache, *, delay=0.0):
         "source_before": {"newton/x.py": head},
         "source_after": {"newton/x.py": head},
         "closure": {"harness": dict(HARNESS), "untracked": [], "foreign": {}},
-        "boundaries": [{"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580"} for _ in range(4)],
+        "boundaries": [
+            {"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580"},
+            {"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580", "foreign_cpu": QUIET},
+            {"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580"},
+            {"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580", "foreign_cpu": QUIET},
+        ],
         "measurement": {
             "expected_steps": 10,
             "warmup_steps": 10,
@@ -640,6 +648,28 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=busy), "REFUSED", "another compute process")
 
+    def test_cpu_contended_sample_kept_is_refused(self):
+        def busy(item, index, side, s):
+            if index == 1:
+                job = {"pid": 9, "name": "python", "cores": 1.0, "command": "python -m job"}
+                s["boundaries"][3]["foreign_cpu"] = {**QUIET, "processes": [*QUIET["processes"], job]}
+
+        self.assert_verdict(self.e1(mutate=busy), "REFUSED", "timed window was contended")
+
+    def test_cpu_total_over_the_limit_is_refused(self):
+        def busy(item, index, side, s):
+            if index == 1:
+                s["boundaries"][3]["foreign_cpu"] = {**QUIET, "total_cores": 6.0}
+
+        self.assert_verdict(self.e1(mutate=busy), "REFUSED", "6.0 cores")
+
+    def test_cpu_record_missing_is_refused(self):
+        def unrecorded(item, index, side, s):
+            if index == 1:
+                del s["boundaries"][3]["foreign_cpu"]
+
+        self.assert_verdict(self.e1(mutate=unrecorded), "REFUSED", "not recorded")
+
     def test_discard_limit_is_diagnostic_not_fail(self):
         folder = self.r.run("e1")
 
@@ -827,6 +857,14 @@ class TestPerfTimingTargets(TimingCase):
 
     def test_missing_target_is_fail(self):
         self.assert_verdict(self.e1(), "FAIL", "no target")
+
+
+class TestPerfProtocolWithoutCpuLimits(unittest.TestCase):
+    def test_noise_without_cpu_limits_cannot_freeze(self):
+        protocol = draft()
+        del protocol["cpu_contention"]
+        with self.assertRaisesRegex(ValueError, "no cpu_contention limits"):
+            Records(self, protocol)
 
 
 class TestPerfTimingControl(TimingCase):

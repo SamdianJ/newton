@@ -10,8 +10,9 @@
 For each item of the suite, the pairs run in the protocol's order ("AB": A then B), then the suite's ``final``
 sample. Every sample is a fresh process of ``perf_sample`` started from a directory outside both checkouts with
 ``PYTHONPATH`` set to its checkout and ``WARP_CACHE_PATH`` to its side's cache; both sides use this interpreter.
-Before and after each sample the GPU must have no compute process; a contended sample (here, or at a phase
-boundary inside the sample) is discarded and run again, and counted. More discards than the protocol's
+Before and after each sample the GPU must have no compute process, and the rest of the machine must stay within
+the protocol's ``cpu_contention`` limits before the sample and during its timed window; a contended sample (here,
+or at a phase boundary inside the sample) is discarded and run again, and counted. More discards than the protocol's
 ``discard_limit`` stop the item as DIAGNOSTIC. ``--negative-control delay=MS`` adds MS to every timed step of the
 B side; such a run is marked NEGATIVE_CONTROL and can never pass.
 """
@@ -25,10 +26,14 @@ import sys
 import time
 from pathlib import Path
 
+from scripts.monolithic_reference import perf_sample
+
 SCHEMA = "p10b-perf-run/1"
 TOOLS = Path(__file__).resolve().parent
 SAMPLE_TIMEOUT = 3 * 3600
 BUSY_WAIT, BUSY_POLL = 1800.0, 30.0
+#: Seconds over which the CPU use of the rest of the machine is measured before a sample.
+CPU_PROBE = 5.0
 
 
 def sha256(path):
@@ -41,6 +46,13 @@ def gpu_apps():
         ["nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader"], text=True
     )
     return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def cpu_busy(limits):
+    """The rest of the machine's CPU use over ``CPU_PROBE`` seconds against ``limits``, as messages."""
+    start = perf_sample.cpu_ticks()
+    time.sleep(CPU_PROBE)
+    return perf_sample.cpu_offenders(perf_sample.foreign_cpu(start, perf_sample.cpu_ticks(), os.getpid()), limits)
 
 
 def launch(command, env, cwd, timeout):
@@ -90,11 +102,23 @@ def run(
     python=sys.executable,
     launcher=launch,
     gpu=gpu_apps,
+    cpu=None,
     sleep=time.sleep,
 ):
-    """Run the suite and write ``run.json``; return it. ``launcher`` and ``gpu`` are injectable for tests."""
+    """Run the suite and write ``run.json``; return it. ``launcher``, ``gpu`` and ``cpu`` are injectable for tests."""
     protocol_path = Path(protocol_path).resolve()
     protocol = json.loads(protocol_path.read_text())
+    limits = protocol.get("cpu_contention")
+    if not limits or not all(k in limits for k in ("total_max_cores", "process_max_cores")):
+        raise ValueError(f"{protocol_path} has no cpu_contention limits (total_max_cores, process_max_cores)")
+    if cpu is None:
+
+        def cpu():
+            return cpu_busy(limits)
+
+    def busy():
+        return gpu() + cpu()
+
     suite = protocol["suites"][suite_name]
     items = [item for item in suite["items"] if not only or item in only]
     unknown = sorted(set(only) - set(suite["items"]))
@@ -123,6 +147,7 @@ def run(
         "negative_control": negative,
         "declarations_sha256": sha256(declarations) if declarations else None,
         "discard_limit": protocol["discard_limit"],
+        "cpu_contention": limits,
         "started": time.time(),
         "items": {},
     }
@@ -143,12 +168,12 @@ def run(
                 file = folder / f"{index:02d}-{side}-{attempt}.json"
                 record = {"index": index, "pair": pair, "side": side, "file": str(file.relative_to(output))}
                 try:
-                    before, waited = gpu(), 0.0
-                    # A busy GPU is waited for, not sampled: a foreign process would only burn discards.
+                    before, waited = busy(), 0.0
+                    # A busy machine is waited for, not sampled: a foreign process would only burn discards.
                     while before and waited < BUSY_WAIT:
                         sleep(BUSY_POLL)
                         waited += BUSY_POLL
-                        before = gpu()
+                        before = busy()
                 except (OSError, subprocess.SubprocessError) as failure:
                     before, waited = [f"idle check failed: {failure}"], 0.0
                 record["waited_s"] = waited
@@ -188,6 +213,10 @@ def run(
                     inside = [app for b in sample.get("boundaries") or [] for app in b.get("other_compute_apps", [])]
                     if "Another process is using the GPU" in str(sample.get("error")):
                         inside = inside or ["reported by the sample's idle check"]
+                    marks = sample.get("boundaries") or []
+                    if len(marks) == 4:
+                        # The timed window ends at the fourth boundary.
+                        inside += perf_sample.cpu_offenders(marks[3].get("foreign_cpu"), limits)
                 else:
                     record["status"] = "MISSING"
                 contended = before or after or inside
