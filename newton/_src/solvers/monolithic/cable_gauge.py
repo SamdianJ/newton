@@ -104,7 +104,7 @@ def _qualify(
     permanent: wp.array[int],
     first_rows: wp.array[int],
     blocked: wp.array[int],
-    sums: wp.array2d[Any],
+    sums: wp.array2d[wp.float64],
     reference: bool,
     tolerance: Any,
     pins: wp.array[int],
@@ -279,9 +279,10 @@ def _declare_overloads():
         scalars = wp.array[dtype]
         scalars2d = wp.array2d[dtype]
         cable = _record_type(dtype)
-        wp.overload(_gauge_terms, {"cables": wp.array[cable], "terms": scalars2d})
+        # The spin-load terms and their reduction are FP64 in both precisions.
+        wp.overload(_gauge_terms, {"cables": wp.array[cable], "torque": scalars, "contact": scalars})
         wp.overload(_factor_modes, {"values": scalars, "weights": scalars})
-        wp.overload(_qualify, {"sums": scalars2d, "tolerance": dtype, "summary": scalars2d})
+        wp.overload(_qualify, {"tolerance": dtype, "summary": scalars2d})
         wp.overload(_direction_terms, {"delta": scalars})
         wp.overload(_project, {"delta": scalars})
 
