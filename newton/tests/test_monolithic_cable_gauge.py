@@ -106,8 +106,8 @@ def test_factor_modes(test, device):
             np.testing.assert_array_equal(blocked.numpy(), expected)
 
 
-def _cable_reference(points):
-    """The material reference of one free-theta cable through ``points`` (stored as FP32 by the model)."""
+def _cable_reference(points, fixed_theta=None):
+    """The material reference of one cable through ``points`` (stored as FP32 by the model), theta free by default."""
     from newton._src.solvers.monolithic.material_inputs import _MaterialInputs  # noqa: PLC0415
     from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
 
@@ -130,7 +130,7 @@ def _cable_reference(points):
         linear_density=1,
         rest_theta=np.zeros(len(points) - 1),
         rest_director=director,
-        fixed_theta=np.zeros(len(points) - 1, dtype=bool),
+        fixed_theta=np.zeros(len(points) - 1, dtype=bool) if fixed_theta is None else fixed_theta,
     )
     return _MaterialInputs(model, cable_inputs=[cable]).cable[0]
 
@@ -146,6 +146,7 @@ def _objective_strain(reference, dtype):
         stiffness,
         dtype=dtype,
         device="cpu",
+        straighten=bool(reference["gauge"]),
     )
     return objective.rest_strain.numpy()
 
@@ -166,6 +167,22 @@ class TestCableGauge(unittest.TestCase):
                 np.testing.assert_array_equal(reference["rest_curvature"], 0.0)
                 for dtype in (wp.float32, wp.float64):
                     np.testing.assert_array_equal(_objective_strain(reference, dtype)[:, :2], 0.0)
+
+    def test_clamped_straight_cable_keeps_stored_curvature(self):
+        """A cable without a free-spin gauge keeps the curvature of its stored coordinates.
+
+        With one theta fixed the common spin is not a null mode, so nothing is gained by straightening; the rest
+        shape stays the stored shape and the cable starts without a rounding-level prestress.
+        """
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        points = np.asarray([0.3, -0.7, 1.1]) + np.linspace(0.0, 1.0, 21)[:, None] * direction
+        fixed = np.zeros(20, dtype=bool)
+        fixed[0] = True
+        reference = _cable_reference(points, fixed)
+        self.assertFalse(bool(reference["gauge"]))
+        self.assertGreater(np.count_nonzero(reference["rest_curvature"]), 0)
+        for dtype in (wp.float32, wp.float64):
+            self.assertGreater(np.count_nonzero(_objective_strain(reference, dtype)[:, :2]), 0)
 
     def test_curved_cable_keeps_rest_curvature(self):
         """Only rounding-level turning is removed: an arc keeps its curvature, even with one short edge far out."""
@@ -192,7 +209,8 @@ class TestCableGauge(unittest.TestCase):
         tangent /= np.linalg.norm(tangent, axis=1)[:, None]
         cross = np.cross(tangent[:-1], tangent[1:])
         raw = 2 * cross / (1 + np.sum(tangent[:-1] * tangent[1:], axis=1)[:, None])
-        self.assertEqual(_cable_geometry(reference["positions"], director)[2].tobytes(), raw.tobytes())
+        geometry = _cable_geometry(reference["positions"], director, straighten=True)
+        self.assertEqual(geometry[2].tobytes(), raw.tobytes())
 
 
 add_function_test(TestCableGauge, "test_gauge_device", test_gauge_device, devices=get_test_devices())

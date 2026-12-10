@@ -203,6 +203,7 @@ class CableBlock:
             (obj["EA"], obj["bending"], obj["GJ"]),
             dtype=dtype,
             device=device,
+            straighten=bool(obj["gauge"]),
         )
         nv = len(obj["particle_ids"])
         rows = np.full(3 * nv + nv - 1, -1, dtype=np.int32)

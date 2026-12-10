@@ -60,11 +60,14 @@ def _rounding_tilt(positions, roundoff):
     return roundoff * (norms[:-1] + norms[1:]) / np.linalg.norm(np.diff(positions, axis=0), axis=1)
 
 
-def _cable_geometry(positions, director, *, tilt=0.0):
+def _cable_geometry(positions, director, *, tilt=0.0, straighten=False):
     """Return edge lengths, tangents, curvature binormals and the frames' principal twist.
 
     ``tilt`` bounds each edge's direction error from rounded positions; the
-    orthogonality test admits twice that error.
+    orthogonality test admits twice that error. ``straighten`` zeroes the
+    curvature of a cable that is straight up to FP32 rounding of its
+    coordinates; pass it only for a cable whose common spin would otherwise
+    be a null mode.
     """
     edges = np.diff(positions, axis=0)
     lengths = np.linalg.norm(edges, axis=1)
@@ -89,11 +92,12 @@ def _cable_geometry(positions, director, *, tilt=0.0):
         np.sum(carried * director[1:], axis=1),
     )
     kb = 2 * cross / (1 + dot[:, None])
-    if kb.size and np.any(kb != 0):
+    if straighten and kb.size and np.any(kb != 0):
         # Model coordinates are FP32: rounding them turns a straight cable by up to
         # sqrt(3) * eps32 * M * (1/L_prev + 1/L_next) at each vertex (M the largest |x| of its three
         # points). A cable whose every vertex stays within twice that is straight; zero its curvature
         # so its common spin stays a null mode. A cable already at zero keeps its bytes (signed zeros).
+        # Other cables keep the curvature of their stored coordinates, so they start without prestress.
         norms = np.linalg.norm(positions, axis=1)
         reach = np.maximum(np.maximum(norms[:-2], norms[1:-1]), norms[2:])
         bound = np.sqrt(3.0) * np.finfo(np.float32).eps * reach * (1 / lengths[:-1] + 1 / lengths[1:])
@@ -290,7 +294,14 @@ class _MaterialInputs:
             ne = len(ids) - 1
             if theta.shape != (ne,) or not np.isfinite(theta).all() or fixed.shape != (ne,) or fixed.dtype != np.bool_:
                 raise ValueError("Cable requires finite per-edge theta and boolean fixed_theta")
-            lengths, tangent, kb, twist = _cable_geometry(positions[ids], director)
+            # Common spin is a null mode only with isotropic bending, every theta free and no surface
+            # friction or finite quadrature on the cable; only then is a rounding-level bend removed.
+            free_spin = (
+                np.array_equal(bending, np.eye(2) * bending[0, 0])
+                and not fixed.any()
+                and not np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES))
+            )
+            lengths, tangent, kb, twist = _cable_geometry(positions[ids], director, straighten=free_spin)
             d2 = np.cross(tangent, director)
             m1 = np.cos(theta[:, None]) * director + np.sin(theta[:, None]) * d2
             m2 = -np.sin(theta[:, None]) * director + np.cos(theta[:, None]) * d2
@@ -302,10 +313,7 @@ class _MaterialInputs:
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2
             fields.update(common(ids, mass))
-            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(curvature == 0) and not fixed.any()
-            # Surface friction and finite quadrature can constrain common spin.
-            if np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)):
-                gauge = False
+            gauge = bool(free_spin and np.all(curvature == 0))
             eliminated = fixed.copy()
             if gauge:
                 eliminated[0] = True
