@@ -9,6 +9,7 @@ objective, producer, triplet pattern and 3x3 preconditioner blocks; each tet is 
 convergence group (``tet_<k>_x``). One tet keeps the trunk names and layout.
 """
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic import pcg_common
+from newton._src.solvers.monolithic import contact_pipeline, pcg_common
 from newton._src.solvers.monolithic.actors import ActorTable, TetBoundaryError
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -418,6 +419,25 @@ def test_tet_shape_pairs_split_by_tet(test, device):
         test.assertEqual(a["world_wrench"], b["world_wrench"])
 
 
+def test_tet_sample_on_a_face_of_no_tet_raises(test, device):
+    """With several tets, a tet-shape sample whose face belongs to no tet has no record to add to: refuse it."""
+    builder, cables = tet_builder(ground=True, cable=True)
+    solver = make_solver(builder.finalize(device=device), cable_inputs=cables)
+    samples = solver._contact.actor_samples
+    _, keys, labels, records = contact_pipeline._pair_wrench_tables(samples, solver.model.shape_count)
+    split = [(label, k) for label, (a, _, _, k) in zip(labels, records, strict=True) if a == -1]
+    test.assertEqual([k for _, k in split], [0, 1])
+    test.assertEqual(set(keys[samples.source_shapes == -1]), {label for label, _ in split})
+    sample = int(np.flatnonzero(samples.source_shapes == -1)[0])
+    for face in (-1, len(solver._actors.face_tet)):
+        with test.subTest(face=face):
+            orphan = copy.copy(samples)
+            orphan.faces = samples.faces.copy()
+            orphan.faces[sample] = face
+            with test.assertRaisesRegex(ValueError, f"sample {sample} lies on face {face}, which belongs to no tet"):
+                contact_pipeline._pair_wrench_tables(orphan, solver.model.shape_count)
+
+
 def test_forced_stop_reports_each_tet(test, device):
     """A STOPPED_ACCEPTED two-tet step lists each tet group in the stopped candidate's final ratios."""
     builder, _ = tet_builder(gravity=(0.0, 0.0, 0.0), fix_left=True)
@@ -587,6 +607,13 @@ for device in get_test_devices():
         "test_checkpoint_round_trip",
     ):
         add_function_test(TestMonolithicTetMultibody, name, globals()[name], devices=[device])
+    if device.is_cpu:  # host tables only
+        add_function_test(
+            TestMonolithicTetMultibody,
+            "test_tet_sample_on_a_face_of_no_tet_raises",
+            test_tet_sample_on_a_face_of_no_tet_raises,
+            devices=[device],
+        )
     if device.is_cuda:
         add_function_test(
             TestMonolithicTetMultibody, "test_graph_matches_eager_fp32", test_graph_matches_eager_fp32, devices=[device]

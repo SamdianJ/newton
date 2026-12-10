@@ -99,6 +99,39 @@ def _publish_pool_joint_force(rows: wp.array[int], residual: wp.array[Any], resu
         result[i] = -residual[rows[i]]
 
 
+def _pair_wrench_tables(samples, width):
+    """Sample flips, sample keys, sorted record labels and records of the published shape-pair wrenches.
+
+    Numeric shape pairs use the same canonical endpoint order as the published dictionary. With several
+    tets, a tet-shape pair (-1, target) splits by the tet k of the sample's face (``face_tet``): key = pair
+    key * tet count + k, one record per tet in k order. One tet keeps the records without a "tet" key.
+    """
+    sources, targets = samples.source_shapes, samples.targets
+    pairs = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
+    actors = samples.actors
+    tet_count = sum(actor.kind == "tet" for actor in actors.actors)
+    split = tet_count if tet_count > 1 else 1
+    tets = np.zeros(len(pairs), dtype=np.int64)
+    if split > 1:
+        face_tet = np.asarray(actors.face_tet, dtype=np.int64)
+        tet_samples = np.flatnonzero(sources == -1)
+        faces = samples.faces[tet_samples].astype(np.int64)
+        owned = (faces >= 0) & (faces < len(face_tet))
+        tets[tet_samples[owned]] = face_tet[faces[owned]]
+        orphans = tet_samples[~owned | (tets[tet_samples] < 0)]
+        if orphans.size:
+            raise ValueError(
+                f"Tet-shape contact sample {int(orphans[0])} lies on face "
+                f"{int(samples.faces[orphans[0]])}, which belongs to no tet"
+            )
+    labels, records = [], []
+    for (a, b), kind in samples.pair_kinds.items():
+        for k in range(split if a == -1 else 1):
+            labels.append((int(a) * width + int(b)) * split + k)
+            records.append((a, b, kind, k if split > 1 and a == -1 else None))
+    return sources > targets, pairs * split + tets, np.asarray(labels, dtype=np.int64), records
+
+
 class _PooledContactObjective(ContactObjective):
     """Connect bounded native generation to the actual coupled solver, without spatial clipping.
 
@@ -129,37 +162,11 @@ class _PooledContactObjective(ContactObjective):
             use_cuda_graph=use_cuda_graph,
             owned=True,
         )
-        # Numeric shape pairs use the same canonical endpoint order as the published dictionary.
         samples = self.actor_samples
         if samples.pair_kinds:
-            sources, targets = samples.source_shapes, samples.targets
-            self._wrench_flip = sources > targets
-            width = self.model.shape_count
-            pairs = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
-            # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face
-            # (face_tet), key = pair key * tet count + k. One tet keeps the trunk records without a "tet" key.
-            tet_count = sum(actor.kind == "tet" for actor in actors.actors)
-            split = tet_count if tet_count > 1 else 1
-            tets = np.zeros(len(pairs), dtype=np.int64)
-            if split > 1:
-                face_tet = np.asarray(actors.face_tet, dtype=np.int64)
-                tet_samples = np.flatnonzero(sources == -1)
-                faces = samples.faces[tet_samples].astype(np.int64)
-                owned = (faces >= 0) & (faces < len(face_tet))
-                tets[tet_samples[owned]] = face_tet[faces[owned]]
-                orphans = tet_samples[~owned | (tets[tet_samples] < 0)]
-                if orphans.size:
-                    raise ValueError(
-                        f"Tet-shape contact sample {int(orphans[0])} lies on face "
-                        f"{int(samples.faces[orphans[0]])}, which belongs to no tet"
-                    )
-            self._wrench_keys = pairs * split + tets
-            labels, self._wrench_records = [], []
-            for (a, b), kind in samples.pair_kinds.items():
-                for k in range(split if a == -1 else 1):
-                    labels.append((int(a) * width + int(b)) * split + k)
-                    self._wrench_records.append((a, b, kind, k if split > 1 and a == -1 else None))
-            self._wrench_labels = np.asarray(labels, dtype=np.int64)
+            self._wrench_flip, self._wrench_keys, self._wrench_labels, self._wrench_records = _pair_wrench_tables(
+                samples, self.model.shape_count
+            )
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)

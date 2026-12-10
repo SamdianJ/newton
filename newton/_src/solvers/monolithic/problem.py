@@ -688,6 +688,8 @@ class _MonolithicProblem:
 
     def evaluate(self, state, dt, *, build_tangent, check_physical_bound=False):
         solver = self.solver
+        # Holds only for the evaluation that set it; a failed evaluation leaves it False.
+        self.meets_physical_bound = False
         self._set_timestep(dt)
         self._bind_evaluation()
         buffers = self._buffers(state)

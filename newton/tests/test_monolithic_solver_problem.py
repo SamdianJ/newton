@@ -367,6 +367,10 @@ def test_trial_metrics_packet(test, device):
         ):
             test.assertEqual(np.asarray(actual).dtype, np.asarray(expected).dtype)
             test.assertEqual(np.asarray(actual).tobytes(), np.asarray(expected).tobytes())
+        # A violated hard constraint dominates the trial merit on the packet path as on the separate one.
+        with patch.object(problem, "_feasibility", return_value=7.0):
+            test.assertEqual(problem.merit(), 7.0)
+            test.assertEqual(collect(residual)[0], 7.0)
         samples.append(float(merit))
         return merit, step, dot, noise, moved
 
@@ -376,7 +380,35 @@ def test_trial_metrics_packet(test, device):
             test.assertTrue(run.last_stats.converged, run.last_stats)
     test.assertGreaterEqual(len(samples), 2)
     if device.is_cuda:
-        test.assertEqual(run._graphs.replays["nonlinear_trial_metrics"], len(samples))
+        test.assertEqual(run._graphs.replays["nonlinear_trial_metrics"], 2 * len(samples))
+
+
+def test_early_convergence_requires_feasibility(test, device):
+    """FP32 iterates inside every row bound still need hard-constraint feasibility, as assess does: an infeasible
+    one is linearized and iterated, not returned as converged."""
+    _, run = scene(mechanical=True, rigid=True, tet=True, precision="fp32", device=device)
+    state = run.create_state(dt=0.001)
+    control = run.create_control()
+    problem = run._problem
+    linearize = problem.linearize
+    continued = []
+
+    def recorded(iteration, **kwargs):
+        # The Newton loop linearizes with a line search; the final validation linearizes without one.
+        if kwargs.get("search"):
+            continued.append(bool(iteration and problem.meets_physical_bound))
+        return linearize(iteration, **kwargs)
+
+    run.step(state, state, control, dt=0.001)
+    test.assertTrue(run.last_stats.converged, run.last_stats)
+    with (
+        patch.object(problem, "linearize", side_effect=recorded),
+        patch.object(problem, "_feasibility", return_value=2.0),
+    ):
+        run.step(state, state, control, dt=0.001)
+    test.assertTrue(any(continued), "no infeasible iterate inside the row bounds was iterated further")
+    test.assertFalse(run.last_stats.converged, run.last_stats)
+    test.assertTrue(run.last_stats.rolled_back, run.last_stats)
 
 
 def test_step_group_units(test, device):
@@ -549,6 +581,7 @@ for name, function in (
     ("test_step_group_units", test_step_group_units),
     ("test_composed_continuation_long", test_composed_continuation_long),
     ("test_trial_metrics_packet", test_trial_metrics_packet),
+    ("test_early_convergence_requires_feasibility", test_early_convergence_requires_feasibility),
 ):
     add_function_test(TestProblem, name, function, devices=get_test_devices())
 for kind in COMPOSED_KINDS:
