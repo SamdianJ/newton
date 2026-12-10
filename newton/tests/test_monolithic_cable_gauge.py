@@ -268,7 +268,7 @@ class TestCableGauge(unittest.TestCase):
         self.assertEqual(geometry[2].tobytes(), raw.tobytes())
 
 
-def _off_contact_cable_run(precision, steps, device, *, generic=False):
+def _off_contact_cable_run(precision, steps, device, *, generic=False, pcg_mode="diagnostic"):
     """A free-theta isotropic cable above a ground plane, never touching it, pinned at both ends under tilted gravity.
 
     The ground makes the common spin a per-iteration gauge (not permanent); with zero rest curvature (exact when
@@ -311,7 +311,8 @@ def _off_contact_cable_run(precision, steps, device, *, generic=False):
         friction_velocity_scale=0.1,
         mass_mode="lumped",
         precision=getattr(SolverMonolithic.Precision, precision.upper()),
-        use_cuda_graph=wp.get_device(device).is_cuda,
+        pcg_mode=pcg_mode,
+        use_cuda_graph=pcg_mode == "production" and wp.get_device(device).is_cuda,
     )
     assert not bool(solver._materials.cable[0]["gauge"])  # the per-iteration gauge, not the permanent one
     state, control = solver.create_state(dt=1e-3), solver.create_control()
@@ -331,12 +332,15 @@ def test_pinned_spin_stays_bounded(test, device):
     operator (theta reached ~1e20 while every step reported convergence) and FP32 roll back. With the pinned
     row held at zero the theta stay at rounding level and every step converges in both precisions.
     """
-    for generic in (False, True):
-        for precision in ("fp64", "fp32"):
-            with test.subTest(generic=generic, precision=precision):
-                converged, rolled_back, theta = _off_contact_cable_run(precision, 30, device, generic=generic)
-                test.assertEqual((converged, rolled_back), (30, 0))
-                test.assertLess(theta, 1e-6)
+    for pcg_mode in ("diagnostic", "production"):
+        for generic in (False, True):
+            for precision in ("fp64", "fp32"):
+                with test.subTest(pcg_mode=pcg_mode, generic=generic, precision=precision):
+                    converged, rolled_back, theta = _off_contact_cable_run(
+                        precision, 30, device, generic=generic, pcg_mode=pcg_mode
+                    )
+                    test.assertEqual((converged, rolled_back), (30, 0))
+                    test.assertLess(theta, 1e-6)
 
 
 class TestCableGaugeOffContact(unittest.TestCase):
