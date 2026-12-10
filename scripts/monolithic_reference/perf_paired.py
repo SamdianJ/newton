@@ -28,6 +28,7 @@ from pathlib import Path
 SCHEMA = "p10b-perf-run/1"
 TOOLS = Path(__file__).resolve().parent
 SAMPLE_TIMEOUT = 3 * 3600
+BUSY_WAIT, BUSY_POLL = 1800.0, 30.0
 
 
 def sha256(path):
@@ -89,6 +90,7 @@ def run(
     python=sys.executable,
     launcher=launch,
     gpu=gpu_apps,
+    sleep=time.sleep,
 ):
     """Run the suite and write ``run.json``; return it. ``launcher`` and ``gpu`` are injectable for tests."""
     protocol_path = Path(protocol_path).resolve()
@@ -101,6 +103,7 @@ def run(
     for side in ("A", "B"):
         if not (Path(checkouts[side]) / "newton/__init__.py").is_file():
             raise ValueError(f"checkout {side} {checkouts[side]} has no newton package")
+    caches = {side: str(Path(path).resolve()) for side, path in caches.items()}
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     cwd = output / "cwd"
@@ -114,7 +117,7 @@ def run(
         "checkouts": {
             side: {"path": str(Path(path).resolve()), "head": head(path)} for side, path in checkouts.items()
         },
-        "caches": {side: str(Path(path).resolve()) for side, path in caches.items()},
+        "caches": caches,
         "python": python,
         "tools": {name: sha256(TOOLS / f"{name}.py") for name in ("perf_paired", "perf_sample")},
         "negative_control": negative,
@@ -139,16 +142,41 @@ def run(
                 attempt = sum(1 for s in entry["samples"] if s["index"] == index)
                 file = folder / f"{index:02d}-{side}-{attempt}.json"
                 record = {"index": index, "pair": pair, "side": side, "file": str(file.relative_to(output))}
-                before = gpu()
+                try:
+                    before, waited = gpu(), 0.0
+                    # A busy GPU is waited for, not sampled: a foreign process would only burn discards.
+                    while before and waited < BUSY_WAIT:
+                        sleep(BUSY_POLL)
+                        waited += BUSY_POLL
+                        before = gpu()
+                except (OSError, subprocess.SubprocessError) as failure:
+                    before, waited = [f"idle check failed: {failure}"], 0.0
+                record["waited_s"] = waited
+                if before:
+                    record.update(before=before, after=None, status="NOT_LAUNCHED", discarded=True)
+                    record["reason"] = {"before": before, "after": None, "inside": []}
+                    entry["discards"] += 1
+                    entry["samples"].append(record)
+                    save()
+                    if entry["discards"] > protocol["discard_limit"]:
+                        entry["status"] = "DIAGNOSTIC"
+                        break
+                    continue
                 env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WARP_CACHE_PATH")}
-                env.update(PYTHONPATH=str(Path(checkouts[side]).resolve()), WARP_CACHE_PATH=str(caches[side]))
+                env.update(PYTHONPATH=str(Path(checkouts[side]).resolve()), WARP_CACHE_PATH=caches[side])
                 command = [python, "-B", "-m", "scripts.monolithic_reference.perf_sample"]
                 command += ["--protocol", str(protocol_path), "--item", item, "--checkout", env["PYTHONPATH"]]
                 command += ["--side", side, "--output", str(file)]
                 if negative and side == "B":
                     command += ["--delay-ms", str(negative["delay_ms"])]
-                record["exit"] = launcher(command, env, cwd, SAMPLE_TIMEOUT)
-                after = gpu()
+                try:
+                    record["exit"] = launcher(command, env, cwd, SAMPLE_TIMEOUT)
+                except (OSError, subprocess.SubprocessError) as failure:
+                    record["exit"] = f"runner error: {type(failure).__name__}: {failure}"
+                try:
+                    after = gpu()
+                except (OSError, subprocess.SubprocessError) as failure:
+                    after = [f"idle check failed: {failure}"]
                 inside = []
                 record["before"], record["after"] = before, after
                 if file.is_file():

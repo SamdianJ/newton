@@ -51,6 +51,8 @@ SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
 PR_CLEAN = {"CLEAN"}
 STAGE_CLEAN = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY"}
 EXTENSION_HOURS = 6.0
+#: Environment variables that differ between the sides by design.
+SIDE_VARIABLES = ("PYTHONPATH", "WARP_CACHE_PATH")
 IDENTITY_FIELDS = (
     "newton_file",
     "checkout_head",
@@ -273,6 +275,8 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("REFUSED", f"{where}: no import closure")
     if closure.get("untracked") is None or closure.get("untracked"):
         findings.add("REFUSED", f"{where}: imported modules not tracked by git: {closure.get('untracked')}")
+    if closure.get("foreign") is None or closure.get("foreign"):
+        findings.add("REFUSED", f"{where}: modules imported from another checkout: {closure.get('foreign')}")
     check_manifests(identity, findings, where)
     env = identity.get("env") or {}
     if env.get("CUDA_LAUNCH_BLOCKING") not in (None, "", "0"):
@@ -291,6 +295,10 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("DIAGNOSTIC", f"{where}: precision {m.get('precision')} is not {spec['precision']}")
     if m.get("graph") is not True:
         findings.add("DIAGNOSTIC", f"{where}: CUDA graphs not in use")
+    if m.get("pcg_mode") != protocol.get("pcg_mode", "production"):
+        findings.add(
+            "DIAGNOSTIC", f"{where}: PCG mode {m.get('pcg_mode')} is not {protocol.get('pcg_mode', 'production')}"
+        )
     if m.get("device") != protocol.get("device", "cuda:0"):
         findings.add("DIAGNOSTIC", f"{where}: device {m.get('device')}")
     boundaries = sample.get("boundaries") or []
@@ -365,7 +373,17 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
     for side, sha in expect.items():
         if sha is not None and run["checkouts"][side]["head"] != sha:
             findings.add("REFUSED", f"side {side} measured {run['checkouts'][side]['head']}, not {sha}")
-    found, pids, heads, sources, closures, sidecars, machine, roles = {}, [], {}, {}, {}, set(), set(), set()
+    found, pids, heads, sources, closures, sidecars, machine, roles, settings = (
+        {},
+        [],
+        {},
+        {},
+        {},
+        set(),
+        set(),
+        set(),
+        set(),
+    )
     for item in suite["items"] if items is None else items:
         entry = run["items"].get(item)
         if entry is None:
@@ -418,6 +436,17 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
             )
             for boundary in sample.get("boundaries") or []:
                 machine.add((boundary.get("name"), boundary.get("driver_version"), identity.get("warp")))
+            settings.add(
+                json.dumps(
+                    {
+                        "warp_config": identity.get("warp_config"),
+                        "environment": {
+                            k: v for k, v in (identity.get("environment") or {}).items() if k not in SIDE_VARIABLES
+                        },
+                    },
+                    sort_keys=True,
+                )
+            )
             samples.append((pair, side, sample))
         # An item the runner stopped is measured again another day: no ratio is formed from its partial samples.
         found[item] = [] if stopped_early else samples
@@ -435,6 +464,10 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
             f"asset root, asset manifest or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
         )
     check_closures(closures, pins, findings, len(roles))
+    if len(settings) > 1 or any(json.loads(x)["warp_config"] is None for x in settings):
+        findings.add(
+            "DIAGNOSTIC", "Warp configuration or timing-relevant environment differs between samples or is unrecorded"
+        )
     if len(machine) > 1 or (machine and next(iter(machine))[0] != protocol.get("gpu_name")):
         findings.add(
             "DIAGNOSTIC",

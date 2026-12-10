@@ -5,6 +5,7 @@
 
 import itertools
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,17 +49,21 @@ class TestPerfPaired(unittest.TestCase):
 
         return launch
 
-    def run_suite(self, *, gpu=lambda: [], negative=None, contended_inside=(), raised_inside=(), declarations=None):
+    def run_suite(
+        self, *, gpu=lambda: [], negative=None, contended_inside=(), raised_inside=(), declarations=None, caches=None
+    ):
+        self.slept = []
         return perf_paired.run(
             "s",
             self.protocol,
             self.checkouts,
-            self.caches,
+            caches or self.caches,
             self.root / "out",
             negative=negative,
             declarations=declarations,
             launcher=self.launcher(contended_inside, raised_inside),
             gpu=gpu,
+            sleep=self.slept.append,
         )
 
     def test_order_env_and_fresh_processes(self):
@@ -81,12 +86,45 @@ class TestPerfPaired(unittest.TestCase):
 
     def test_contended_sample_is_discarded_and_counted(self):
         calls = itertools.count()
+        # Busy only after the first sample ran: that sample is discarded and run again.
         report = self.run_suite(gpu=lambda: ["7, other"] if next(calls) == 1 else [])
         entry = report["items"]["w"]
         self.assertEqual(entry["discards"], 1)
         self.assertTrue(entry["samples"][0]["discarded"])
         self.assertEqual([s["index"] for s in entry["samples"] if not s["discarded"]], list(range(7)))
         self.assertEqual(entry["status"], "COMPLETE")
+
+    def test_busy_gpu_is_waited_for_before_launch(self):
+        calls = itertools.count()
+        report = self.run_suite(gpu=lambda: ["7, other"] if next(calls) < 3 else [])
+        entry = report["items"]["w"]
+        self.assertEqual(entry["discards"], 0)
+        self.assertEqual(self.slept, [perf_paired.BUSY_POLL] * 3)
+        self.assertEqual(entry["samples"][0]["waited_s"], 3 * perf_paired.BUSY_POLL)
+        self.assertEqual(len(self.commands), 7)
+
+    def test_persistently_busy_gpu_launches_nothing(self):
+        report = self.run_suite(gpu=lambda: ["7, other"])
+        entry = report["items"]["w"]
+        self.assertEqual(entry["status"], "DIAGNOSTIC")
+        self.assertEqual(self.commands, [])
+        self.assertTrue(all(s["status"] == "NOT_LAUNCHED" for s in entry["samples"]))
+
+    def test_failing_idle_check_does_not_stop_the_runner(self):
+        def broken():
+            raise subprocess.CalledProcessError(9, "nvidia-smi")
+
+        report = self.run_suite(gpu=broken)
+        self.assertEqual(report["items"]["w"]["status"], "DIAGNOSTIC")
+        self.assertIn("ended", report)
+
+    def test_cache_paths_are_resolved_once(self):
+        relative = {side: Path("rel-cache") / side for side in ("A", "B")}
+        report = self.run_suite(caches=relative)
+        for command, env, _ in self.commands:
+            side = command[command.index("--side") + 1]
+            self.assertEqual(env["WARP_CACHE_PATH"], report["caches"][side])
+            self.assertTrue(Path(env["WARP_CACHE_PATH"]).is_absolute())
 
     def test_contention_inside_a_sample_is_discarded(self):
         report = self.run_suite(contended_inside=(3,))
@@ -107,7 +145,9 @@ class TestPerfPaired(unittest.TestCase):
         self.assertEqual(report["declarations_sha256"], perf_paired.sha256(declarations))
 
     def test_discard_limit_stops_the_item(self):
-        report = self.run_suite(gpu=lambda: ["7, other"])
+        calls = itertools.count()
+        # Every sample is contended after it ran (the idle check after it is busy).
+        report = self.run_suite(gpu=lambda: ["7, other"] if next(calls) % 2 else [])
         entry = report["items"]["w"]
         self.assertEqual(entry["status"], "DIAGNOSTIC")
         self.assertEqual(entry["discards"], 2)

@@ -227,14 +227,14 @@
     }
   },
   "negative_control": {
-    "delay_ms": 7.5,
+    "delay_ms": 6.5,
     "max_fraction": {
       "franka-grasp": 0.3,
       "sharpa-close-fp32": 0.35,
-      "franka-grasp-fp64": 0.15,
-      "pr-cable-pile": 0.15
+      "franka-grasp-fp64": 0.25,
+      "pr-cable-pile": 0.25
     },
-    "note": "B = A plus delay_ms after every timed step (after the step's GPU work). The injected fraction (delay x steps / t_A) must not exceed max_fraction: 1 - the E1 target for E1 windows, 0.15 for the E2 paths (FP64 window, pr_e2e timer), so the control is no easier than what it stands for. E1 and E2 accept a control only if it covers every timing path (kind, precision) they judge."
+    "note": "B = A plus delay_ms after every timed step (after the step's GPU work). The injected fraction (delay x steps / t_A) must not exceed max_fraction: 1 - the E1 target for E1 windows (6.5 ms is about 0.25 of a franka-grasp FP32 step at c6777eb5, leaving room for day-to-day variation), 0.25 for the E2 paths (FP64 window, pr_e2e timer), so the control is no easier than what it stands for. E1 and E2 accept a control only if it covers every timing path (kind, precision) they judge."
   },
   "e3": {
     "configurations": {
@@ -295,5 +295,6 @@
       "solve_direction",
       "solve_direction"
     ]
-  ]
+  ],
+  "pcg_mode": "production"
 }

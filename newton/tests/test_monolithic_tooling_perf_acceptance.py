@@ -80,6 +80,7 @@ def draft():
         "delta": None,
         "day_noise_factor": 2.0,
         "discard_limit": 3,
+        "pcg_mode": "production",
         "nsys": NSYS,
         "breakdown_scopes": SCOPES,
     }
@@ -108,10 +109,12 @@ def sample(spec, side, head, seconds, pid, cache, *, delay=0.0):
             "frozen_inputs_sha256": "3" * 64,
             "warp": "1.17.0",
             "env": {"CUDA_LAUNCH_BLOCKING": None, "WARP_CACHE_PATH": cache},
+            "environment": {"PYTHONPATH": checkout, "WARP_CACHE_PATH": cache, "CUDA_MODULE_LOADING": "LAZY"},
+            "warp_config": {"mode": "release", "verify_cuda": False},
         },
         "source_before": {"newton/x.py": head},
         "source_after": {"newton/x.py": head},
-        "closure": {"harness": dict(HARNESS), "untracked": []},
+        "closure": {"harness": dict(HARNESS), "untracked": [], "foreign": {}},
         "boundaries": [{"builds": 0, "other_compute_apps": [], "name": GPU, "driver_version": "580"} for _ in range(4)],
         "measurement": {
             "expected_steps": 10,
@@ -125,6 +128,7 @@ def sample(spec, side, head, seconds, pid, cache, *, delay=0.0):
             "source_unchanged": True,
             "precision": spec["precision"],
             "graph": True,
+            "pcg_mode": "production",
             "device": "cuda:0",
         },
     }
@@ -407,6 +411,29 @@ class TestPerfTiming(TimingCase):
             s["closure"]["untracked"] = ["sitecustomize.py"]
 
         self.assert_verdict(self.e1(mutate=untracked), "REFUSED", "not tracked by git")
+
+    def test_refuses_foreign_import(self):
+        def foreign(item, index, side, s):
+            if side == "A":
+                s["closure"]["foreign"] = {"scripts.monolithic_reference.quick_scenes": "/stage/quick_scenes.py"}
+
+        self.assert_verdict(self.e1(mutate=foreign), "REFUSED", "imported from another checkout")
+
+    def test_non_production_pcg_is_diagnostic(self):
+        def pcg(item, index, side, s):
+            s["measurement"]["pcg_mode"] = "diagnostic"
+
+        self.assert_verdict(self.e1(mutate=pcg), "DIAGNOSTIC", "PCG mode")
+
+    def test_environment_change_between_samples_is_diagnostic(self):
+        def environment(item, index, side, s):
+            if index == 4:
+                s["identity"]["environment"]["CUDA_MODULE_LOADING"] = "EAGER"
+
+        self.assert_verdict(self.e1(mutate=environment), "DIAGNOSTIC", "timing-relevant environment")
+
+    def test_side_variables_may_differ(self):
+        self.assertEqual(self.e1()["verdict"], "PASS")
 
     def test_refuses_missing_closure(self):
         def missing(item, index, side, s):

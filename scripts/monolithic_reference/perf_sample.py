@@ -45,6 +45,9 @@ SCENE_MODULES = (
     "run_pr_e2e",
 )
 ENV_FLAGS = ("CUDA_LAUNCH_BLOCKING", "WARP_CACHE_PATH", "CUDA_VISIBLE_DEVICES", "PYTHONPATH")
+#: Environment variables that can change timing; every one with these prefixes is recorded.
+ENV_PREFIXES = ("CUDA_", "WARP_", "OMP_", "MKL_", "OPENBLAS_", "NVIDIA_", "PYTHON")
+WARP_FLAGS = ("mode", "verify_cuda", "verify_fp", "lineinfo", "max_unroll", "cache_kernels")
 GPU_QUERY = "name,driver_version,temperature.gpu,clocks.sm,clocks.mem,power.draw,pstate"
 
 
@@ -139,6 +142,9 @@ def identity(checkout):
         "warp": wp.__version__,
         "python": sys.executable,
         "env": {name: os.environ.get(name) for name in ENV_FLAGS},
+        "environment": {k: v for k, v in sorted(os.environ.items()) if k.startswith(ENV_PREFIXES)},
+        "warp_config": {name: getattr(wp.config, name, None) for name in WARP_FLAGS},
+        "prefix": sys.prefix,
     }
 
 
@@ -180,7 +186,10 @@ def run_quick(item, output, delay_ms, boundaries):
     measure = bench.measure_window
 
     def measured_window(window, *args, **kwargs):
-        solver_facts.update(graph=bool(window.solver.use_cuda_graph), precision=precision_name(window.solver))
+        solver = window.solver
+        solver_facts.update(
+            graph=bool(solver.use_cuda_graph), precision=precision_name(solver), pcg_mode=solver.pcg_mode.value
+        )
         return measure(window, *args, **kwargs)
 
     patches = [
@@ -226,6 +235,7 @@ def run_quick(item, output, delay_ms, boundaries):
         "source_unchanged": report["source_unchanged"],
         "precision": solver_facts.get("precision"),
         "graph": solver_facts.get("graph"),
+        "pcg_mode": solver_facts.get("pcg_mode"),
         "device": report.get("device"),
         "boundaries": boundaries,
     }
@@ -245,7 +255,15 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
     from scripts.monolithic_reference.profiling import capture_count  # noqa: PLC0415
 
     counter = BuildCounter()
-    timing = {"on": False, "seconds": [], "graph": set(), "precision": set(), "captures": 0, "warmup_calls": 0}
+    timing = {
+        "on": False,
+        "seconds": [],
+        "graph": set(),
+        "precision": set(),
+        "pcg_mode": set(),
+        "captures": 0,
+        "warmup_calls": 0,
+    }
     original = SolverMonolithic.step
 
     def step(self, *args, **kwargs):
@@ -253,6 +271,7 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
             timing["warmup_calls"] += 1
             return original(self, *args, **kwargs)
         timing["graph"].add(bool(self.use_cuda_graph))
+        timing["pcg_mode"].add(self.pcg_mode.value)
         timing["precision"].add(precision_name(self))
         captures = capture_count(self)
         wp.synchronize_device(self.model.device)
@@ -301,6 +320,7 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
         "gates": {"warmup": receipts["warmup"]["status"], "measured": measured["status"], "status": measured["status"]},
         "precision": timing["precision"].pop() if len(timing["precision"]) == 1 else sorted(timing["precision"]),
         "graph": sorted(timing["graph"]) == [True],
+        "pcg_mode": timing["pcg_mode"].pop() if len(timing["pcg_mode"]) == 1 else sorted(timing["pcg_mode"]),
         "device": "cuda:0",
         "boundaries": boundaries,
     }
@@ -311,17 +331,26 @@ SOLVER = "newton/_src/solvers/monolithic/"
 
 
 def closure(checkout):
-    """sha256 of every module this process imported from the checkout, by path; ``harness`` leaves out the solver
-    under test (``newton/_src/solvers/monolithic``), which the sides may differ in."""
+    """sha256 of every module this process imported from the checkout, by path, outside the interpreter's prefix;
+    ``harness`` leaves out the solver under test (``newton/_src/solvers/monolithic``), which the sides may differ
+    in; ``untracked`` lists imported files git does not track; ``foreign`` lists newton or reference-script modules
+    imported from another checkout (other than these P10b tools), which a namespace package can silently do."""
     checkout = Path(checkout).resolve()
-    files = {}
-    for module in list(sys.modules.values()):
+    prefixes = {Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix)}
+    files, foreign = {}, {}
+    for name, module in list(sys.modules.items()):
         path = getattr(module, "__file__", None)
         if not path:
             continue
         path = Path(path).resolve()
-        if checkout in path.parents and path.suffix == ".py":
+        if path.suffix != ".py" or any(prefix == path or prefix in path.parents for prefix in prefixes):
+            continue
+        if checkout in path.parents:
             files[str(path.relative_to(checkout))] = sha256(path)
+        elif name.split(".")[0] in ("newton", "scripts") and not (
+            path.parent == TOOL.parent and path.name.startswith("perf_")
+        ):
+            foreign[name] = str(path)
     tracked = set()
     if files:
         listed = _git(checkout, "ls-files", "--", *files)
@@ -329,8 +358,8 @@ def closure(checkout):
     return {
         "all": dict(sorted(files.items())),
         "harness": {k: v for k, v in sorted(files.items()) if not k.startswith(SOLVER)},
-        # Imported but not tracked by git (a shadowing or stray module): the judge refuses the sample.
         "untracked": sorted(set(files) - tracked),
+        "foreign": dict(sorted(foreign.items())),
     }
 
 
