@@ -800,7 +800,8 @@ class _MonolithicProblem:
                     code=code,
                     values=values,
                     # The first failed check is raised; the finiteness flag and later checks may hide behind it.
-                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
+                    # The trailing physical-bound slot is not a check: a failed evaluation is outside its bound.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1 : 1 + len(self.checks)])) > 1,
                 )
         self.meets_physical_bound = check_physical_bound and not flags[-1]
         energies = self._summary_views[1] if self._summary_host else self.energy_reduction.result.numpy()

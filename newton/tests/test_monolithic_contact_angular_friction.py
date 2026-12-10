@@ -649,8 +649,8 @@ class TestAngularFrictionSolver(unittest.TestCase):
                     iteration.acceptance,
                 )
 
-                def recorded(dt, evaluate_accepted=evaluate_accepted, snapshots=snapshots, angular=angular):
-                    result = evaluate_accepted(dt)
+                def recorded(dt, evaluate_accepted=evaluate_accepted, snapshots=snapshots, angular=angular, **kwargs):
+                    result = evaluate_accepted(dt, **kwargs)
                     snapshots.append(
                         (
                             angular.pool.candidates.weights.numpy()[0].astype(np.float64).copy(),
