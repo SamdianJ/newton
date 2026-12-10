@@ -21,11 +21,23 @@ from newton._src.solvers.style3d import linear_solver
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from scripts.monolithic_reference.benchmark_pcg import Reference, Runner
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _scale_vector(scale: wp.array[Any], x: wp.array[Any], result: wp.array[Any]):
     i = wp.tid()
     result[i] = scale[i] * x[i]
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    # The external backends solve in FP32 only.
+    scalars = wp.array[wp.float32]
+    wp.overload(_scale_vector, {"scale": scalars, "x": scalars, "result": scalars})
+
+
+_declare_overloads()
 
 
 class SharedStyle3d(PcgSolver):

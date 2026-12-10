@@ -23,6 +23,9 @@ from scripts.monolithic_reference.build_smooth_sdf import build_coefficients
 from scripts.monolithic_reference.sharpa_close_scene import ARTIFACTS, build
 from scripts.monolithic_reference.verify_coupled import save
 
+# Offline checks never differentiate through these kernels.
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _old(table: wp.array[TextureSDFData], sdf_index: int, points: wp.array[wp.vec3d], output: wp.array2d[wp.float64]):

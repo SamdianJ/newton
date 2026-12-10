@@ -32,9 +32,17 @@ def main():
     parser.add_argument("--use-cuda-graph", action="store_true")
     parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64")
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=100,
+        help="Save the resumable progress checkpoint every N completed steps",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.progress_every < 1:
+        parser.error(f"--progress-every must be a positive step count, got {args.progress_every}")
     args.output.mkdir(parents=True, exist_ok=args.resume)
     source = Path(__file__).resolve().parents[2]
     if Path(newton.__file__).resolve() != source / "newton/__init__.py":
@@ -61,7 +69,8 @@ def main():
         previous = json.loads((args.output / "receipt.json").read_text())
         if previous["status"] == "FAIL":
             raise ValueError("A failed experiment cannot be resumed into an acceptance PASS")
-        ignored = {"output", "resume", "max_steps"}
+        # The progress cadence only decides where a run can be resumed, like the step limit.
+        ignored = {"output", "resume", "max_steps", "progress_every"}
         if previous["sha256"] != receipt["sha256"] or any(
             previous["arguments"].get(k) != v for k, v in receipt["arguments"].items() if k not in ignored
         ):
@@ -95,7 +104,7 @@ def main():
             case.step()
             if case.steps == case.recipe["checkpoint_step"]:
                 case.restore_checkpoint(args.output / "checkpoint.npz")
-            if case.steps % 100 == 0:
+            if case.steps % args.progress_every == 0:
                 checkpoint = args.output / "progress.npz"
                 case.solver.save_checkpoint(case.state, checkpoint)
                 progress = {

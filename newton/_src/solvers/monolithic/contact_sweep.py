@@ -11,6 +11,8 @@ import warp as wp
 from ...sim import JointType
 from .articulation import _forward
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.func_native("""
     // All callers supply nonnegative binary64 values. Preserve infinity/NaN.
@@ -332,3 +334,25 @@ class _ArticulationSweep:
         wp.launch(
             _invalidate_displacement, k.bodies, [self.displacement, self.numerical, self.status], device=self.device
         )
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, quat in ((wp.float32, wp.vec3f, wp.quatf), (wp.float64, wp.vec3d, wp.quatd)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        quats = wp.array[quat]
+        wp.overload(
+            _ancestor_displacement,
+            {
+                "q0": scalars,
+                "q1": scalars,
+                "root_com0": vectors,
+                "root_rotation0": quats,
+                "root_com1": vectors,
+                "root_rotation1": quats,
+            },
+        )
+
+
+_declare_overloads()

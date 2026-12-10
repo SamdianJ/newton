@@ -13,6 +13,8 @@ from warp.utils import array_scan, radix_sort_pairs
 
 from .segment_graph import _SegmentGraphCache
 
+wp.set_module_options({"enable_backward": False})
+
 _CONTACT_WORKERS = 262144
 
 
@@ -1276,3 +1278,38 @@ class _ContactPool:
         self._identity._reduce(self._zero_rows, identities, self._zero_rows, self._zero_values, count, span=spans[0])
         wp.launch(_contact_stream_flags, 1, [self.records, self._identity.flags], device=self.device)
         self._finish_records(spans=spans)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        candidates, records = _pool_types(dtype)
+        wp.overload(_contact_keys, {"values": scalars})
+        wp.overload(_contact_work, {"values": scalars, "work": scalars})
+        wp.overload(_contact_tree, {"work": scalars})
+        wp.overload(_contact_result, {"work": scalars, "result": scalars})
+        wp.overload(_clear_failed_rows, {"result": scalars})
+        wp.overload(_pack_status, {"candidates": candidates, "records": records})
+        wp.overload(_begin_pool, {"candidates": candidates, "records": records})
+        wp.overload(_validate_contacts, {"candidates": candidates, "records": records})
+        wp.overload(_reserve_contacts, {"candidates": candidates, "records": records})
+        wp.overload(_scan_seed, {"records": records})
+        wp.overload(_scan_counts, {"records": records})
+        wp.overload(_write_contacts, {"candidates": candidates, "records": records})
+        wp.overload(_write_contact_triplets, {"records": records})
+        wp.overload(_pool_row_flags, {"records": records})
+        wp.overload(_publish_contacts, {"records": records})
+        wp.overload(_begin_contact_batch, {"candidates": candidates, "records": records})
+        wp.overload(_contact_batch_identities, {"candidates": candidates, "records": records})
+        wp.overload(_contact_batch_sources, {"records": records})
+        wp.overload(_contact_stream_flags, {"records": records})
+        wp.overload(_publish_contact_stream, {"records": records})
+        wp.overload(_clear_published_contacts, {"records": records})
+        wp.overload(_contact_finish_counts, {"records": records})
+        # A failed evaluation clears every published array: counts, identities and values.
+        for values in (wp.array[wp.int32], wp.array[wp.uint64], scalars):
+            wp.overload(_clear_failed_pool, {"values": values})
+
+
+_declare_overloads()

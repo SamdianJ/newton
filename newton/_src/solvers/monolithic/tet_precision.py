@@ -22,6 +22,8 @@ from .tet_material import (
     _volumetric_modulus,
 )
 
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _difference(x: wp.array[Any], xn: wp.array[Any], displacement: wp.array[Any]):
@@ -413,3 +415,45 @@ class TetObjective:
         wp.utils.array_sum(self._element_parts, out=self._element_sums, axis=1)
         wp.launch(_combine_parts, 1, [self._particle_sums, self._element_sums, self.parts], device=self.model.device)
         wp.launch(_finite, self.residual.size, [self.residual, self.flags], device=self.model.device)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        wp.overload(_difference, {"x": vectors, "xn": vectors, "displacement": vectors})
+        # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
+        for dt in (dtype, scalars):
+            wp.overload(
+                _particles,
+                {
+                    "dx": vectors,
+                    "vn": vectors,
+                    "dt_arg": dt,
+                    "residual": vectors,
+                    "absolute": vectors,
+                    "parts": scalars2d,
+                },
+            )
+        for dt in (dtype, scalars):
+            wp.overload(
+                _elements,
+                {
+                    "xn": vectors,
+                    "dx": vectors,
+                    "vn": vectors,
+                    "dt_arg": dt,
+                    "guard": dtype,
+                    "terms": vectors,
+                    "absolute_terms": vectors,
+                    "parts": scalars2d,
+                    "min_det": scalars,
+                },
+            )
+        wp.overload(_combine_parts, {"particle": scalars2d, "element": scalars2d, "parts": scalars})
+        wp.overload(_finite, {"residual": vectors})
+
+
+_declare_overloads()

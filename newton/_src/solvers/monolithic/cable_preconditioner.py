@@ -17,13 +17,13 @@ in a second round of the same level kernels; the first shift that factors is kep
 always launches and returns at once for every other cable, so no host read decides it.
 """
 
-from functools import cache
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from .cable_operator import _band
+from .cable_operator import _band_type as _record_type
 from .material_batch import _DeviceRecords
 
 # Rolled block loops and no adjoints: unrolled 10x10x10 block loops made NVRTC take minutes.
@@ -37,24 +37,6 @@ _PIVOT = wp.constant(1)
 _NONFINITE = wp.constant(2)
 _INVALID = wp.constant(3)
 _SKIPPED = wp.constant(4)  # a retry slot of a cable whose first attempt did not fail a pivot
-
-
-@cache
-def _record_type(dtype):
-    @wp.struct
-    class Band:
-        targets: wp.array[int]
-        offsets: wp.array[int]
-        kinds: wp.array[int]
-        elements: wp.array[int]
-        first: wp.array[int]
-        second: wp.array[int]
-        row_a: wp.array[int]
-        row_b: wp.array[int]
-        stretch: wp.array3d[dtype]
-        bend: wp.array3d[dtype]
-
-    return Band
 
 
 @wp.kernel
@@ -994,3 +976,44 @@ class CablePreconditioner:
                         dense[BLOCK * b : BLOCK * b + BLOCK, columns] = right[o]
             factors.append(dense[: end - start])
         return factors
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(_gauge_lift, {"lift": scalars})
+        wp.overload(_assemble_rows, {"values": scalars, "scale": scalars, "band": scalars, "assembled": scalars2d})
+        wp.overload(
+            _load_blocks,
+            {"assembled": scalars2d, "shifts": scalars, "regularization": dtype, "d": scalars3d, "coupling": scalars3d},
+        )
+        wp.overload(
+            _factor_odd,
+            {"d": scalars3d, "coupling": scalars3d, "left_w": scalars3d, "right_w": scalars3d, "tolerance": dtype},
+        )
+        wp.overload(_factor_even, {"d": scalars3d, "coupling": scalars3d, "left_w": scalars3d, "right_w": scalars3d})
+        wp.overload(_factor_root, {"d": scalars3d, "tolerance": dtype})
+        wp.overload(_select_shift, {"shifts": scalars, "used": scalars, "step_max": scalars})
+        wp.overload(
+            _adopt_retry,
+            {
+                "retry_d": scalars3d,
+                "retry_left": scalars3d,
+                "retry_right": scalars3d,
+                "d": scalars3d,
+                "left_w": scalars3d,
+                "right_w": scalars3d,
+            },
+        )
+        wp.overload(_gather, {"rhs": scalars, "r": scalars2d})
+        wp.overload(_forward_odd, {"lower": scalars3d, "r": scalars2d})
+        wp.overload(_forward_even, {"left_w": scalars3d, "right_w": scalars3d, "r": scalars2d})
+        wp.overload(_solve_root, {"lower": scalars3d, "r": scalars2d})
+        wp.overload(_backward_odd, {"lower": scalars3d, "left_w": scalars3d, "right_w": scalars3d, "r": scalars2d})
+        wp.overload(_scatter, {"r": scalars2d, "result": scalars})
+
+
+_declare_overloads()

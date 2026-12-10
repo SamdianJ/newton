@@ -1,0 +1,405 @@
+{
+ "version": 1,
+ "status": "FROZEN",
+ "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks).",
+ "cases": [
+  {
+   "id": "floating-hold",
+   "precision": "fp32",
+   "steps": 3500,
+   "family": "floating-hand",
+   "scene": "E1a",
+   "recipe": "scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json",
+   "stride": 5,
+   "feature_off": {
+    "root_drive": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json": "74f66e8124124f1f1b041398ba0f14031c45cf059db9cc950413b3ec38cda757",
+    "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json": "ac24fcde7a01d9c8da20f8b6e6819e4ced49b4f5926537ce75973b9f3a44b1f8"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "penetration_hand_object_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_object_table_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_hand_table_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_self_m": {
+     "limit": 0.0008,
+     "op": "le"
+    },
+    "root_position_m": {
+     "limit": 0.005,
+     "op": "le"
+    },
+    "root_angle_rad": {
+     "limit": 0.03490658503988659,
+     "op": "le"
+    },
+    "grasp_ground_force_fraction": {
+     "limit": 0.05,
+     "op": "le"
+    },
+    "lift_ratio": {
+     "limit": 0.8,
+     "op": "ge"
+    },
+    "com_rise_edge_fraction": {
+     "limit": 0.25,
+     "op": "ge"
+    },
+    "grasp_table_pairs": {
+     "limit": 1,
+     "op": "ge"
+    }
+   }
+  },
+  {
+   "id": "convex-capsule-drop",
+   "precision": "fp32",
+   "steps": 3500,
+   "family": "floating-hand",
+   "scene": "E1b",
+   "recipe": "scripts/monolithic_reference/fixtures/floating_hand_e1b_convex_v1.json",
+   "stride": 5,
+   "feature_off": {
+    "object_collision": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/floating_hand_e1b_convex_v1.json": "571e5e4d7c4879d0169afd6d71489d8cc09cd14f30194a25465a5c3ae8c58034",
+    "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json": "ac24fcde7a01d9c8da20f8b6e6819e4ced49b4f5926537ce75973b9f3a44b1f8"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "penetration_hand_object_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_object_table_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_hand_table_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "penetration_self_m": {
+     "limit": 0.0008,
+     "op": "le"
+    },
+    "root_position_m": {
+     "limit": 0.005,
+     "op": "le"
+    },
+    "root_angle_rad": {
+     "limit": 0.03490658503988659,
+     "op": "le"
+    },
+    "grasp_ground_force_fraction": {
+     "limit": 0.05,
+     "op": "le"
+    },
+    "lift_ratio": {
+     "limit": 0.8,
+     "op": "ge"
+    },
+    "com_rise_edge_fraction": {
+     "limit": 0.25,
+     "op": "ge"
+    },
+    "grasp_table_pairs": {
+     "limit": 1,
+     "op": "ge"
+    }
+   }
+  },
+  {
+   "id": "fist-self",
+   "precision": "fp32",
+   "steps": 2000,
+   "family": "floating-hand",
+   "scene": "E3",
+   "recipe": "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json",
+   "stride": 5,
+   "feature_off": {
+    "self_collision": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json": "5648f932785fd748f6c91afa53087f723649ff08d6f955ab0590c33209816185",
+    "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json": "ac24fcde7a01d9c8da20f8b6e6819e4ced49b4f5926537ce75973b9f3a44b1f8"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "penetration_self_m": {
+     "limit": 0.004,
+     "op": "le"
+    },
+    "root_rows_contact_force_max_n": {
+     "limit": 0,
+     "op": "le"
+    }
+   }
+  },
+  {
+   "id": "tet-stack",
+   "precision": "fp32",
+   "steps": 300,
+   "family": "tet-contact",
+   "scene": "E3",
+   "recipe": "scripts/monolithic_reference/fixtures/tet_contact_e3_bin_frozen_v2.json",
+   "method": "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+   "gates_file": "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json",
+   "stride": 5,
+   "feature_off": {
+    "tet_contact": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/tet_contact_e3_bin_frozen_v2.json": "800ba265d1ffa5f6590992840c3ef98f4f4f689125bca86c157f1dcf9fc66ec1",
+    "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json": "6db855506788b563637d3160db2c6af0180c13552a22b7be953477746d10b7b7",
+    "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json": "e862128748d5f1edb4e7b62b9ceb8dbd010c5ffe40913af01fad378a3bc780cd"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "strict_intersections": {
+     "limit": 0,
+     "op": "le"
+    },
+    "envelope_intrusion_m": {
+     "limit": 0.00025,
+     "op": "le"
+    },
+    "min_det_f": {
+     "limit": 0.2,
+     "op": "ge"
+    }
+   }
+  },
+  {
+   "id": "cloth-point-cloud",
+   "precision": "fp32",
+   "steps": 300,
+   "family": "cloth-stack",
+   "scene": "stack-table",
+   "recipe": "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json",
+   "method": "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+   "feature_off": {
+    "method": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json": "c10913af9e86762f955ea7ab7b62c7f77af838ce7e2ba2742cb0a47e6ec5b97a",
+    "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json": "538676e7efed7337bcf9a7b5a4c76a9cc5756ad9f8d1744d48ad66dbe7094b90"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 4,
+     "op": "le"
+    },
+    "layer_separation_m": {
+     "limit": 0.004,
+     "op": "ge"
+    }
+   }
+  },
+  {
+   "id": "cable-pile",
+   "precision": "fp32",
+   "steps": 300,
+   "family": "cable-contact",
+   "scene": "E2",
+   "recipe": "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json",
+   "method": "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+   "gates_file": "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json",
+   "feature_off": {
+    "method": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json": "d7bee19f7eb63ba32139b65adae7978ad769ee57c53a24f6f1034de258912b3e",
+    "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json": "ae9c92c047875d970b4e164a6496262008ec5aa1479047cd59d1d550fc95e239",
+    "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json": "b8d1d496e45c50147d650e40f0d14443e7a71133e8aef107bf9b341d7e1f3e2f"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 4,
+     "op": "le"
+    },
+    "penetration_radius_fraction": {
+     "limit": 0.2,
+     "op": "le"
+    }
+   }
+  },
+  {
+   "id": "cable-cross",
+   "precision": "fp32",
+   "steps": 300,
+   "family": "cable-contact",
+   "scene": "E4",
+   "recipe": "scripts/monolithic_reference/fixtures/cable_contact_e4_cross_v1.json",
+   "method": "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+   "gates_file": "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json",
+   "feature_off": {
+    "method": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/cable_contact_e4_cross_v1.json": "cb14ed5c3bac27e487aaf46ca1783d91468629609f4f6de54bd6caddfeda22e7",
+    "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json": "ae9c92c047875d970b4e164a6496262008ec5aa1479047cd59d1d550fc95e239",
+    "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json": "b8d1d496e45c50147d650e40f0d14443e7a71133e8aef107bf9b341d7e1f3e2f"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 5,
+     "op": "le"
+    },
+    "penetration_radius_fraction": {
+     "limit": 0.2,
+     "op": "le"
+    }
+   }
+  },
+  {
+   "id": "admittance-hold",
+   "precision": "fp32",
+   "steps": 1000,
+   "family": "admittance-gripper",
+   "scene": "E1",
+   "recipe": "scripts/monolithic_reference/run_admittance_gripper.py",
+   "feature_off": {
+    "control": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/run_admittance_gripper.py": "7c778dabb7988963da39e6bd078464d7cf18d7cffbd4644878a184115a021a1e",
+    "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json": "af65b9cf49444e6ff62610425235c0ce57d586df688bf5e214ea034594cf85d8"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "low_force_error_n": {
+     "limit": 0.005,
+     "op": "le"
+    },
+    "low_force_speed_m_s": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "high_force_error_n": {
+     "limit": 0.005,
+     "op": "le"
+    },
+    "high_force_speed_m_s": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "penetration_m": {
+     "limit": 0.001,
+     "op": "le"
+    },
+    "release_force_n": {
+     "limit": 0.005,
+     "op": "le"
+    },
+    "release_gap_m": {
+     "limit": 0.0005,
+     "op": "ge"
+    }
+   }
+  },
+  {
+   "id": "rigid-stack-short",
+   "precision": "fp32",
+   "steps": 120,
+   "family": "rigid-stack",
+   "scene": "64-box",
+   "recipe": "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json",
+   "feature_off": {
+    "box_pairs": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json": "a436b80d509fba1689675f89c7540307c1d1507cbaeb6d5e7660f72036c4ae17"
+   },
+   "gates": {
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 3,
+     "op": "le"
+    },
+    "pair_penetration_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "ground_penetration_m": {
+     "limit": 0.002,
+     "op": "le"
+    },
+    "layer_order_violations": {
+     "limit": 0,
+     "op": "le"
+    },
+    "capacity_overflows": {
+     "limit": 0,
+     "op": "le"
+    },
+    "layer_load_error": {
+     "limit": 0.05,
+     "op": "le"
+    }
+   }
+  }
+ ]
+}

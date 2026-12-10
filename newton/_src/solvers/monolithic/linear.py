@@ -259,9 +259,20 @@ class MonolithicLinearWorkspace:
         self._factor_binding = None
         self._lambda = 0.0
         self._warm_start_key = None
-        self.operator = LinearOperator((n, n), dtype, self.device, partial(_monolithic_scaled_matvec, self))
-        self.preconditioner = LinearOperator(
-            (n, n), dtype, self.device, partial(_monolithic_preconditioner_matvec, self)
+        self._operator_shape = (n, n)
+
+    # The operators are built per access: stored on the workspace, their bound matvecs would hold it in a reference
+    # cycle and keep its device arrays alive after it is dropped.
+    @property
+    def operator(self):
+        """The scaled global matrix as a Warp linear operator."""
+        return LinearOperator(self._operator_shape, self.dtype, self.device, partial(_monolithic_scaled_matvec, self))
+
+    @property
+    def preconditioner(self):
+        """The actor preconditioner as a Warp linear operator."""
+        return LinearOperator(
+            self._operator_shape, self.dtype, self.device, partial(_monolithic_preconditioner_matvec, self)
         )
 
     def _set_fixed_triplet_pattern(

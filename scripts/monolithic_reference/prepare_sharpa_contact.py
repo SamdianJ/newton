@@ -17,6 +17,9 @@ from newton._src.geometry.sdf_texture import TextureSDFData, texture_sample_sdf_
 from newton.examples.softbody.monolithic_sharpa_assets import sdf_build_identity
 from newton.examples.softbody.sharpa_close import sha256
 
+# Offline checks never differentiate through these kernels.
+wp.set_module_options({"enable_backward": False})
+
 
 @wp.kernel
 def _measure(mesh: wp.uint64, points: wp.array[wp.vec3], sdf: TextureSDFData, result: wp.array2d[float]):

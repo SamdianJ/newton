@@ -3,16 +3,20 @@
 
 """Analytic circular-rod surface kinematics for the shared bounded contact producer."""
 
+import weakref
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from .cable import _transport, _transport_differential
-from .contact import _failure, _reset_flags
+from .contact import _failure, _geometry_type, _reset_flags, _response_type
 from .contact_actor import _absolute_matrix, _center, _point_column, _point_column_magnitude
-from .contact_batch import _project_contact_column
+from .contact_batch import _batch_types, _project_contact_column
+from .contact_pool import _pool_types
 from .contact_roundoff import _abs_vector
+
+wp.set_module_options({"enable_backward": False})
 
 
 @wp.kernel
@@ -222,11 +226,14 @@ def _project_surface(
 
 
 class _MaterialSurface:
-    """Own cable surface points and exact chart derivatives shared by all target queries."""
+    """Own cable surface points and exact chart derivatives shared by all target queries.
+
+    The contact batch owns its surface; the surface refers back to it weakly, so the pair is not a reference cycle.
+    """
 
     def __init__(self, batch):
         c, a = batch.contact, batch.contact.actor_samples
-        self.batch = batch
+        self._batch = weakref.ref(batch)
         self.edges = wp.array(a.cable_edges, dtype=wp.vec3i, device=batch.device)
         self.coordinates = wp.array(a.cable_coordinates, dtype=batch.vector, device=batch.device)
         self.normals = wp.array(a.cable_normals, dtype=batch.vector, device=batch.device)
@@ -241,6 +248,13 @@ class _MaterialSurface:
         self.anchor_d = wp.zeros(c._materials.theta_count, dtype=batch.vector, device=batch.device)
         self.flags = wp.zeros(3, dtype=int, device=batch.device)
         self._buffer_fields = tuple(name for name, value in vars(self).items() if isinstance(value, wp.array))
+
+    @property
+    def batch(self):
+        batch = self._batch()
+        if batch is None:
+            raise RuntimeError("The contact batch that owns this material surface no longer exists")
+        return batch
 
     def update(self, state, x_steps=None, *, begin=False, check=True):
         """Form the cable surface points and their steps from the particle steps ``x_steps``.
@@ -320,3 +334,58 @@ class _MaterialSurface:
 
     def buffers(self):
         return tuple(getattr(self, name) for name in self._buffer_fields)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        vectors2d = wp.array2d[vector]
+        candidates = _pool_types(dtype)[0]
+        samples, support = _batch_types(dtype)
+        geometry = _geometry_type(dtype)
+        response = _response_type(dtype)
+        wp.overload(
+            _surface,
+            {
+                "coordinates": vectors,
+                "normals": vectors,
+                "x": vectors,
+                "anchor_x": vectors,
+                "anchor_d": vectors,
+                "theta": scalars,
+                "points": vectors,
+                "directions": vectors,
+                "jacobian": vectors2d,
+                "x_steps": vectors,
+                "start_offsets": vectors,
+                "point_steps": vectors,
+            },
+        )
+        wp.overload(_difference, {"a": vectors, "b": vectors, "out": vectors})
+        wp.overload(_copy_surface, {"samples": samples, "points": vectors, "normals": vectors})
+        wp.overload(
+            _project_surface,
+            {
+                "samples": samples,
+                "support": support,
+                "geometry": geometry,
+                "points": vectors,
+                "jacobian": vectors2d,
+                "com": vectors,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rigid_com": vectors,
+                "normal": vectors,
+                "tangent": vectors,
+                "weights": scalars2d,
+                "local_r": vectors,
+                "candidates": candidates,
+                "response": response,
+            },
+        )
+
+
+_declare_overloads()

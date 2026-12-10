@@ -151,7 +151,7 @@ class _FakeScene:
         return SimpleNamespace(force_valid=True, force_generation=self.generation)
 
 
-class TestRollout(unittest.TestCase):
+class TestFrictionInclineRollout(unittest.TestCase):
     def run_script(self, script, max_time):
         recipe, method = _inputs()
         scene = _FakeScene(script, recipe["dt_s"])
@@ -188,7 +188,7 @@ class TestRollout(unittest.TestCase):
                 self.assertEqual(len(arrays["t"]), 2)
 
 
-class TestRunnerRecord(unittest.TestCase):
+class TestFrictionInclineRunnerRecord(unittest.TestCase):
     def test_the_record_is_what_the_judge_reads(self):
         """The runner's manifest and arrays (rollout patched out) pass every record check but git status, and the
         judge reads the analytic slide and creep back."""

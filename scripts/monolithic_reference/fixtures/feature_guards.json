@@ -1,0 +1,3051 @@
+{
+ "version": 1,
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads, with the job's precision and device as --expect-precision and --expect-device (a run of another source, precision or device is ERROR); extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
+ "features": [
+  {
+   "id": "actor-owned-problem",
+   "stage": "P9a",
+   "unit": {
+    "cpu": [
+     "TestCableGauge.test_factor_modes_cpu",
+     "TestCableGauge.test_gauge_device_cpu",
+     "TestGraphParameters.test_candidate_parameters_cpu",
+     "TestGraphParameters.test_contact_timestep_replay_cpu",
+     "TestGraphParameters.test_registered_bindings_cpu",
+     "TestGraphParameters.test_strided_material_energy_cpu",
+     "TestGraphParameters.test_timestep_replay_cpu",
+     "TestGraphParameters.test_timestep_rounding_cpu",
+     "TestGraphParameters.test_timestep_validation_scope_cpu",
+     "TestMaterialBatching.test_control_boundaries_cpu",
+     "TestMaterialBatching.test_gauge_binding_cpu",
+     "TestMaterialBatching.test_operator_and_band_cpu",
+     "TestMaterialBatching.test_reaction_mapping_cpu",
+     "TestMaterialBatching.test_submission_count_cpu",
+     "TestPackets.test_assessment_readback_cpu",
+     "TestPackets.test_assessment_schema_cpu",
+     "TestPackets.test_nonfinite_assessment_cpu",
+     "TestPackets.test_posterior_readback_cpu",
+     "TestPackets.test_posterior_schema_cpu",
+     "TestPcgPlanLifecycle.test_enqueue_and_collect_failures_cpu",
+     "TestPcgPlanLifecycle.test_plan_outliving_its_workspace_cpu",
+     "TestPcgPlanLifecycle.test_sparse_content_reuse_cpu",
+     "TestProblem.test_complete_energy_cpu",
+     "TestProblem.test_composed_continuation_long_cpu",
+     "TestProblem.test_composed_continuation_materials_cpu",
+     "TestProblem.test_composed_continuation_rigid_cpu",
+     "TestProblem.test_composed_continuation_trees_cpu",
+     "TestProblem.test_invalid_contributions_cpu",
+     "TestProblem.test_mixed_iteration_payloads_cpu",
+     "TestProblem.test_owner_evaluation_stays_on_device_cpu",
+     "TestProblem.test_required_contributions_cpu",
+     "TestProblem.test_state_geometry_cpu",
+     "TestProblem.test_step_group_units_cpu",
+     "TestProblem.test_step_inputs_cpu",
+     "TestRobotBenchmark.test_failure_and_stopped",
+     "TestRobotBenchmark.test_timing_and_restore",
+     "TestSolverStats.test_failure_snapshots_cpu",
+     "TestSolverStats.test_final_snapshots_cpu",
+     "TestSolverStats.test_snapshot_recording_cpu",
+     "TestSolverStats.test_stopped_snapshots_cpu"
+    ],
+    "cuda": [
+     "TestCableGauge.test_factor_modes_cuda_0",
+     "TestCableGauge.test_gauge_device_cuda_0",
+     "TestGraphParameters.test_candidate_parameters_cuda_0",
+     "TestGraphParameters.test_contact_timestep_replay_cuda_0",
+     "TestGraphParameters.test_registered_bindings_cuda_0",
+     "TestGraphParameters.test_strided_material_energy_cuda_0",
+     "TestGraphParameters.test_timestep_replay_cuda_0",
+     "TestGraphParameters.test_timestep_rounding_cuda_0",
+     "TestGraphParameters.test_timestep_validation_scope_cuda_0",
+     "TestMaterialBatching.test_control_boundaries_cuda_0",
+     "TestMaterialBatching.test_gauge_binding_cuda_0",
+     "TestMaterialBatching.test_operator_and_band_cuda_0",
+     "TestMaterialBatching.test_reaction_mapping_cuda_0",
+     "TestMaterialBatching.test_submission_count_cuda_0",
+     "TestPackets.test_assessment_readback_cuda_0",
+     "TestPackets.test_assessment_schema_cuda_0",
+     "TestPackets.test_nonfinite_assessment_cuda_0",
+     "TestPackets.test_posterior_readback_cuda_0",
+     "TestPackets.test_posterior_schema_cuda_0",
+     "TestPcgPlanLifecycle.test_enqueue_and_collect_failures_cuda_0",
+     "TestPcgPlanLifecycle.test_graph_submission_failures_cuda_0",
+     "TestPcgPlanLifecycle.test_plan_outliving_its_workspace_cuda_0",
+     "TestPcgPlanLifecycle.test_sparse_content_reuse_cuda_0",
+     "TestProblem.test_complete_energy_cuda_0",
+     "TestProblem.test_composed_continuation_long_cuda_0",
+     "TestProblem.test_composed_continuation_materials_cuda_0",
+     "TestProblem.test_composed_continuation_rigid_cuda_0",
+     "TestProblem.test_composed_continuation_trees_cuda_0",
+     "TestProblem.test_invalid_contributions_cuda_0",
+     "TestProblem.test_mixed_iteration_payloads_cuda_0",
+     "TestProblem.test_owner_evaluation_stays_on_device_cuda_0",
+     "TestProblem.test_required_contributions_cuda_0",
+     "TestProblem.test_state_geometry_cuda_0",
+     "TestProblem.test_step_group_units_cuda_0",
+     "TestProblem.test_step_inputs_cuda_0",
+     "TestSolverStats.test_failure_snapshots_cuda_0",
+     "TestSolverStats.test_final_snapshots_cuda_0",
+     "TestSolverStats.test_snapshot_recording_cuda_0",
+     "TestSolverStats.test_stopped_snapshots_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "a solver-wide refactor with no feature scene: every quick window and pr-e2e case exercises it",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E of its own (P9a's E2E was the whole stage set); every daily job exercises it",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "state-capture",
+   "stage": "S-001",
+   "unit": {
+    "cpu": [
+     "TestToolingInspection.test_binding_roles_cpu",
+     "TestToolingInspection.test_cable_contact_capture_cpu",
+     "TestToolingInspection.test_capture_does_not_perturb_cpu",
+     "TestToolingInspection.test_det_f_uses_solver_arithmetic_cpu",
+     "TestToolingInspection.test_guards_cpu",
+     "TestToolingInspection.test_material_contact_codes_cpu",
+     "TestToolingInspection.test_point_cloud_contact_capture_cpu",
+     "TestToolingInspection.test_predictor_fallback_scalar_cpu",
+     "TestToolingInspection.test_schema_stable_cpu",
+     "TestToolingInspection.test_self_collision_capture_cpu",
+     "TestToolingInspection.test_several_tets_capture_cpu",
+     "TestToolingInspection.test_solver_fields_match_stats_cpu",
+     "TestToolingInspection.test_state_fields_cpu",
+     "TestToolingInspection.test_tet_contact_capture_cpu"
+    ],
+    "cuda": [
+     "TestToolingInspection.test_binding_roles_cuda_0",
+     "TestToolingInspection.test_cable_contact_capture_cuda_0",
+     "TestToolingInspection.test_capture_does_not_perturb_cuda_0",
+     "TestToolingInspection.test_det_f_uses_solver_arithmetic_cuda_0",
+     "TestToolingInspection.test_guards_cuda_0",
+     "TestToolingInspection.test_material_contact_codes_cuda_0",
+     "TestToolingInspection.test_point_cloud_contact_capture_cuda_0",
+     "TestToolingInspection.test_predictor_fallback_scalar_cuda_0",
+     "TestToolingInspection.test_schema_stable_cuda_0",
+     "TestToolingInspection.test_self_collision_capture_cuda_0",
+     "TestToolingInspection.test_several_tets_capture_cuda_0",
+     "TestToolingInspection.test_solver_fields_match_stats_cuda_0",
+     "TestToolingInspection.test_state_fields_cuda_0",
+     "TestToolingInspection.test_tet_contact_capture_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "a diagnostic capture tool, not a solver feature; no scene",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E (stage run waived by the user on 2026-11-06)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-axis",
+   "stage": "admittance",
+   "unit": {
+    "cpu": [
+     "TestAdmittanceFeedback.test_failed_step_restores_controller",
+     "TestAdmittanceFeedback.test_gate_requires_complete_physical_run",
+     "TestAdmittanceFeedback.test_published_trace_is_serializable",
+     "TestAdmittanceFeedback.test_stale_feedback_does_not_move_targets",
+     "TestAdmittanceFeedback.test_stopped_step_publishes_feedback_and_continues",
+     "TestAxisAdmittance.test_constant_force_matches_continuous_solution",
+     "TestAxisAdmittance.test_invalid_inputs_do_not_change_state",
+     "TestAxisAdmittance.test_position_limit_has_no_hidden_windup",
+     "TestAxisAdmittance.test_protection_overrides_inward_velocity",
+     "TestAxisAdmittance.test_saturated_state_can_be_restored",
+     "TestAxisAdmittance.test_spring_equilibrium_and_energy_decay",
+     "TestAxisAdmittance.test_velocity_limit_and_zero_error_damping",
+     "TestFeatureSwitches.test_admittance_off_never_moves_the_fingers"
+    ],
+    "cuda": [
+     "TestAdmittanceFeedbackCUDA.test_published_trace_is_serializable",
+     "TestAdmittanceFeedbackCUDA.test_stopped_step_publishes_feedback_and_continues"
+    ]
+   },
+   "pr": [
+    "admittance-hold/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/admittance-axis",
+    "inputs": [
+     "scripts/monolithic_reference/run_admittance_gripper.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_admittance_gripper",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 24,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
+   }
+  },
+  {
+   "id": "admittance-franka",
+   "stage": "admittance",
+   "unit": {
+    "cpu": [
+     "TestFrankaAdmittance.test_complete_run_gates_cannot_hide_task_failure",
+     "TestFrankaAdmittance.test_contact_options_preserve_defaults_and_reach_solver",
+     "TestFrankaAdmittance.test_each_finger_uses_its_own_signed_force",
+     "TestFrankaAdmittance.test_failed_physics_restores_adapter_and_pd_command",
+     "TestFrankaAdmittance.test_invalid_cli_is_rejected_before_device_setup",
+     "TestFrankaAdmittance.test_invalid_contact_options_are_rejected_before_assets",
+     "TestFrankaAdmittance.test_invalid_feedback_is_atomic",
+     "TestFrankaAdmittance.test_invalid_paper_stiffness_is_rejected_before_assets",
+     "TestFrankaAdmittance.test_material_changes_stiffness_and_mass_together",
+     "TestFrankaAdmittance.test_opposing_force_reverses_closure",
+     "TestFrankaAdmittance.test_release_reaches_open_travel_without_windup",
+     "TestFrankaAdmittance.test_restore_replays_the_same_command",
+     "TestFrankaAdmittance.test_sensor_storage_precision_does_not_change_virtual_dynamics",
+     "TestFrankaAdmittance.test_stopped_publication_keeps_controller_progress",
+     "TestFrankaAdmittance.test_unknown_material_is_rejected"
+    ],
+    "cuda": []
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/admittance-franka",
+    "inputs": [
+     "scripts/monolithic_reference/run_franka_admittance.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_franka_admittance",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--material",
+      "sponge-proxy",
+      "--max-steps",
+      "5250",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "inputs/franka"
+    ],
+    "expected_s": 267,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case: the Franka sponge task needs 5250 steps (admittance E2)",
+     "approved": "user 2026-12-07"
+    },
+    "unit-cuda": {
+     "reason": "the admittance controller and its task scenes are host-side code tested on the CPU; the solver path is covered by admittance-axis' CUDA tests",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-paper-box",
+   "stage": "admittance",
+   "unit": {
+    "cpu": [
+     "TestPaperBox.test_invalid_stiffness_scale_does_not_modify_builder",
+     "TestPaperBox.test_open_connected_free_shell_at_rest",
+     "TestPaperBox.test_self_intersection_and_area_measurements",
+     "TestPaperBox.test_stiffness_scale_preserves_geometry_and_mass"
+    ],
+    "cuda": []
+   },
+   "pr": [],
+   "daily": null,
+   "weekly": {
+    "job": "stage::fp64::feature/admittance-paper-box",
+    "inputs": [
+     "scripts/monolithic_reference/run_franka_admittance.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_franka_admittance",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp64",
+      "--material",
+      "paper-box",
+      "--paper-stiffness-scale",
+      "10",
+      "--linear-max-iterations",
+      "1000",
+      "--newton-max-iterations",
+      "10",
+      "--box-smoothing",
+      "0.0001",
+      "--alignment-policy",
+      "frozen",
+      "--alignment-smoothing",
+      "0.1",
+      "--max-steps",
+      "5250",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp64",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "inputs/franka"
+    ],
+    "expected_s": null,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case (admittance E3, 5250 steps, FP64 only)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "accepted in FP64 only; runs in the weekly FP64 job (user D2, 2026-12-07)",
+     "approved": "user 2026-12-07"
+    },
+    "unit-cuda": {
+     "reason": "the admittance controller and its task scenes are host-side code tested on the CPU; the solver path is covered by admittance-axis' CUDA tests",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "graspit-hand",
+   "stage": "admittance",
+   "unit": {
+    "cpu": [
+     "TestGraspItAsset.test_fp32_initial_sweep",
+     "TestGraspItAsset.test_lift_axis_preserves_hand",
+     "TestGraspItAsset.test_source_fk_and_mass",
+     "TestHandRecords.test_changed_identity_cannot_pass",
+     "TestHandRecords.test_invalid_initial_identity_does_not_run_physics",
+     "TestHandRecords.test_playback_accepts_matching_asset_identity",
+     "TestHandRecords.test_playback_rejects_other_asset_before_loading_trajectory",
+     "TestHandRecords.test_stable_identity_passes_and_covers_dependencies"
+    ],
+    "cuda": []
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/graspit-hand",
+    "inputs": [
+     "scripts/monolithic_reference/run_graspit_hand.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_graspit_hand",
+      "--asset-dir",
+      "{assets}/external/graspit_human_hand",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--scenario",
+      "contact",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "external/graspit_human_hand"
+    ],
+    "expected_s": 37,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "no short case; needs the external GraspIt asset",
+     "approved": "user 2026-12-07"
+    },
+    "unit-cuda": {
+     "reason": "the admittance controller and its task scenes are host-side code tested on the CPU; the solver path is covered by admittance-axis' CUDA tests",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "admittance-hand-bottle",
+   "stage": "admittance",
+   "unit": {
+    "cpu": [
+     "TestHandAdmittance.test_invalid_feedback_and_restore_are_atomic",
+     "TestHandAdmittance.test_lift_force_is_not_finger_torque",
+     "TestHandAdmittance.test_power_and_independent_opposing_feedback",
+     "TestHandAdmittance.test_release_and_precision",
+     "TestPlasticBottle.test_free_oriented_shell_mass_and_rest_state",
+     "TestPlasticBottle.test_initial_hand_clears_bottle_and_support"
+    ],
+    "cuda": []
+   },
+   "pr": [],
+   "daily": null,
+   "weekly": {
+    "job": "stage::fp64::feature/admittance-hand-bottle",
+    "inputs": [
+     "scripts/monolithic_reference/run_hand_bottle.py",
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_hand_bottle",
+      "--asset-dir",
+      "{assets}/external/graspit_human_hand",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp64",
+      "--force",
+      "2",
+      "--max-steps",
+      "1400",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "admittance-summary",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp64",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "external/graspit_human_hand"
+    ],
+    "expected_s": null,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/admittance_gates_frozen_v1.json"
+    ]
+   },
+   "known_failures": [
+    "ADMITTANCE-HOLD-01"
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short case (admittance E5, FP64 only, known failure ADMITTANCE-HOLD-01)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "accepted in FP64 only and a known failure (ADMITTANCE-HOLD-01); weekly FP64 job (user D2)",
+     "approved": "user 2026-12-07"
+    },
+    "unit-cuda": {
+     "reason": "the admittance controller and its task scenes are host-side code tested on the CPU; the solver path is covered by admittance-axis' CUDA tests",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "cloth-point-cloud",
+   "stage": "P9b",
+   "unit": {
+    "cpu": [
+     "TestClothContactGeometry.test_batched_witnesses_match_scalar_reference",
+     "TestClothContactGeometry.test_face_interior_crossing",
+     "TestClothContactGeometry.test_invalid_geometry",
+     "TestClothContactGeometry.test_nearly_parallel_crossing_segments",
+     "TestClothContactGeometry.test_parallel_layers",
+     "TestClothContactGeometry.test_shared_edge_and_foldover",
+     "TestClothContactGeometry.test_tolerance_boundary_uses_scalar_witnesses",
+     "TestClothContactGeometry.test_uncertain_geometry_is_not_clear",
+     "TestClothFoldControls.test_bending_scale_preserves_membrane_mass_and_geometry",
+     "TestClothFoldControls.test_bending_scale_requires_a_finite_positive_number",
+     "TestClothFoldControls.test_cartesian_nodes_do_not_add_stops",
+     "TestClothFoldControls.test_failed_gravity_compensation_preserves_published_diagnostics",
+     "TestClothFoldControls.test_failed_initial_drag_step_restores_external_force",
+     "TestClothFoldControls.test_failed_publication_restores_control_and_clock",
+     "TestClothFoldControls.test_gravity_compensation_holds_a_loaded_pendulum",
+     "TestClothFoldControls.test_gravity_compensation_requires_bool_and_positive_gains",
+     "TestClothFoldControls.test_ik_interpolation_does_not_overshoot_joint_range",
+     "TestClothFoldControls.test_initial_drag_ends_at_the_actual_step_start_boundary",
+     "TestClothFoldControls.test_initial_drag_requires_a_finite_rate_and_hold",
+     "TestClothFoldControls.test_initial_drag_uses_published_velocity_and_is_removed",
+     "TestClothFoldControls.test_invalid_force_generation_is_not_published",
+     "TestClothFoldControls.test_invalid_recipe_rejected_before_assets",
+     "TestClothFoldControls.test_low_grasp_targets_clear_actual_finger_boxes",
+     "TestClothFoldControls.test_one_solver_step_and_clock_advance_for_valid_publication",
+     "TestClothFoldControls.test_only_finger_table_rigid_collision_is_enabled",
+     "TestClothFoldControls.test_targets_use_absolute_physical_time",
+     "TestClothFoldControls.test_tcp_frame_mapping_preserves_link_pose",
+     "TestClothPublication.test_failed_step_preserves_fresh_solver_cost",
+     "TestClothPublication.test_frozen_stats_serialization",
+     "TestClothPublication.test_invalid_method_force_preserves_publication",
+     "TestClothPublication.test_method_force_is_retained_in_state_chunk",
+     "TestClothPublication.test_nominal_target_is_recorded_separately_from_gravity_drive",
+     "TestClothPublication.test_observer_failure_retains_summary",
+     "TestClothPublication.test_partial_frame_does_not_discard_earlier_states",
+     "TestClothPublication.test_readback_failure_preserves_publication",
+     "TestClothPublication.test_recorded_frames_do_not_alias_reused_cpu_arrays",
+     "TestClothPublication.test_reject_unsupported_method",
+     "TestClothPublication.test_stale_or_invalid_publication",
+     "TestClothPublication.test_stopped_publication",
+     "TestClothPublication.test_supported_method_selection",
+     "TestClothSphereQuery.test_grouped_candidates_cpu",
+     "TestClothSphereQuery.test_grouped_fallback_cpu",
+     "TestClothSphereQuery.test_grouped_mesh_cpu",
+     "TestClothSphereQuery.test_sphere_mesh_geometry",
+     "TestPointCloudResponse.test_energy_and_full_normal_derivative",
+     "TestPointCloudResponse.test_full_cie_jacobian_and_four_node_blocks",
+     "TestPointCloudResponse.test_native_cie_and_psd",
+     "TestPointCloudResponse.test_thickness_weights_exchange_and_rotation",
+     "TestPointCloudResponse.test_zero_distance_is_invalid",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp32_eager_cpu",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp64_eager_cpu",
+     "TestPointCloudRuntime.test_dropped_contacts_roll_back_cpu",
+     "TestPointCloudRuntime.test_point_cloud_evaluation_reads_back_once_cpu",
+     "TestPointCloudRuntime.test_point_cloud_status_selects_the_failure_cpu",
+     "TestPointCloudRuntime.test_problem_graph_keys_bind_point_cloud_storage_cpu",
+     "TestPointCloudRuntime.test_query_counter_limits_cpu",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_eager_cpu",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_eager_cpu",
+     "TestPointCloudSelfContact.test_recorded_reference_far_local_fold",
+     "TestPointCloudSelfContact.test_reference_far_incident_node_candidate",
+     "TestPointCloudSelfContact.test_repeated_support_force_residual_and_psd",
+     "TestPointCloudSolver.test_capacity_rollback_and_checkpoint",
+     "TestPointCloudSolver.test_compressed_free_shells_and_off_control",
+     "TestPointCloudSolver.test_diagnostic_summary_ignores_candidate_slot_order",
+     "TestPointCloudSolver.test_diagnostics_reduction_error_fails_the_step",
+     "TestPointCloudSolver.test_failed_evaluation_leaves_an_empty_summary",
+     "TestPointCloudSolver.test_flat_reference_excludes_local_two_hop_loads",
+     "TestPointCloudSolver.test_friction_classification_without_shapes",
+     "TestPointCloudSolver.test_invalid_configuration_and_grid_domain",
+     "TestPointCloudSolver.test_pool_matches_independent_all_pairs",
+     "TestPointCloudSolver.test_reference_candidates_match_oracle_and_start_current_union",
+     "TestPointCloudSolver.test_reference_filter_boundary_and_threshold_mapping",
+     "TestPointCloudSolver.test_reference_filter_checkpoint_identity",
+     "TestPointCloudSolver.test_reference_filter_rigid_transform_and_near_reference_limit",
+     "TestPointCloudSolver.test_self_filter_and_native_precision",
+     "TestPointCloudSolver.test_start_current_union_and_static_adapter"
+    ],
+    "cuda": [
+     "TestClothSphereQuery.test_grouped_candidates_cuda_0",
+     "TestClothSphereQuery.test_grouped_fallback_cuda_0",
+     "TestClothSphereQuery.test_grouped_mesh_cuda_0",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp32_eager_cuda_0",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp32_graph_cuda_0",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp64_eager_cuda_0",
+     "TestPointCloudRuntime.test_candidate_overflow_rollback_fp64_graph_cuda_0",
+     "TestPointCloudRuntime.test_dropped_contacts_roll_back_cuda_0",
+     "TestPointCloudRuntime.test_point_cloud_evaluation_reads_back_once_cuda_0",
+     "TestPointCloudRuntime.test_point_cloud_status_selects_the_failure_cuda_0",
+     "TestPointCloudRuntime.test_problem_graph_keys_bind_point_cloud_storage_cuda_0",
+     "TestPointCloudRuntime.test_problem_graphs_recapture_after_pool_reallocation_fp32_cuda_0",
+     "TestPointCloudRuntime.test_problem_graphs_recapture_after_pool_reallocation_fp64_cuda_0",
+     "TestPointCloudRuntime.test_query_counter_limits_cuda_0",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_eager_cuda_0",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_graph_cuda_0",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_eager_cuda_0",
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_graph_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-point-cloud/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-point-cloud",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_stack_sphere_mesh_v1.json",
+     "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_stack",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_stack_sphere_mesh_v1.json",
+      "--method",
+      "point-cloud",
+      "--method-config",
+      "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--geometry-stride",
+      "25",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-observation",
+      "{output}/summary.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 29
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e1-pair",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+      "scripts/monolithic_reference/cloth_contact_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_contact",
+       "pair",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/cloth_contact_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 73,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e2-self-fold",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_contact_self_fold_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_contact",
+       "self-fold",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_contact_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_contact_self_fold_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 78,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e4-sphere",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_stack_sphere_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_stack",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_stack_sphere_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 29,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cloth-point-cloud/e5-table",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json",
+      "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json"
+     ],
+     "command": [
+      [
+       "run_cloth_stack",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cloth_stack_table_v1.json",
+       "--method",
+       "point-cloud",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cloth_stack_point_cloud_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--geometry-stride",
+       "25",
+       "--output",
+       "{output}"
+      ],
+      [
+       "feature_verdict",
+       "cloth-observation",
+       "{output}/summary.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 28,
+     "role": "gate"
+    }
+   ]
+  },
+  {
+   "id": "contact-tangent-curvature",
+   "stage": "S-002",
+   "unit": {
+    "cpu": [
+     "TestContactComponents.test_curved_normal_tangent_cpu",
+     "TestContactComponents.test_shape_hessian_cpu",
+     "TestContactRoundoff.test_frozen_curvature_weight_fp32_cpu",
+     "TestContactRoundoff.test_frozen_curvature_weight_fp64_cpu",
+     "TestContactRoundoff.test_tiny_load_curvature_fp32_cpu",
+     "TestContactRoundoff.test_tiny_load_curvature_fp64_cpu",
+     "TestSmoothSDF.test_smooth_contact_cpu",
+     "TestSolverSlidingContact.test_curved_sliding_converges_cpu"
+    ],
+    "cuda": [
+     "TestContactComponents.test_curved_normal_tangent_cuda_0",
+     "TestContactComponents.test_shape_hessian_cuda_0",
+     "TestContactRoundoff.test_frozen_curvature_weight_fp32_cuda_0",
+     "TestContactRoundoff.test_frozen_curvature_weight_fp64_cuda_0",
+     "TestContactRoundoff.test_tiny_load_curvature_fp32_cuda_0",
+     "TestContactRoundoff.test_tiny_load_curvature_fp64_cuda_0",
+     "TestSmoothSDF.test_smooth_contact_cuda_0",
+     "TestSolverSlidingContact.test_curved_sliding_converges_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "weekly": {
+    "job": "stage::fp64::nightly",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
+     "asset/monolithic/references.json",
+     "asset/monolithic/relocations.json",
+     "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json"
+    ],
+    "command": [
+     [
+      "run_regression",
+      "--profile",
+      "nightly",
+      "--precision",
+      "fp64",
+      "--output",
+      "{output}"
+     ]
+    ],
+    "assets": [
+     "inputs/franka",
+     "inputs/sharpa",
+     "inputs/controls",
+     "inputs/comparison-tolerances.json",
+     "inputs/frozen-inputs-rebuilt.json",
+     "reference/franka-cube--ArmijoOrResNorm--C-IE--production--graph1--fp64",
+     "reference/sharpa-recorded-10mm--ArmijoOrResNorm--C-IE--production--graph1--fp64"
+    ],
+    "expected_s": null,
+    "default_inputs": [
+     "scripts/monolithic_reference/fixtures/physical_gates_v2.json",
+     "asset/monolithic/references.json",
+     "asset/monolithic/relocations.json",
+     "scripts/monolithic_reference/fixtures/rigid_stack_large_v1.json"
+    ]
+   },
+   "exempt": {
+    "pr": {
+     "reason": "guarded by the quick Sharpa windows (sharpa-close, sharpa-lift), not a pr-e2e case",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "the nightly stage job (Franka, Sharpa, 64 boxes) runs every night outside the registry, since its FP32 Sharpa grasp item is diagnostic; the quick Sharpa windows guard the pr tier and the FP64 acceptance (Stopped <= 87) runs in the weekly FP64 nightly",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "cable-contact-self",
+   "stage": "P9c",
+   "unit": {
+    "cpu": [
+     "TestCableContactEnergy.test_driver_work_of_a_clamped_twist_equals_the_twist_energy",
+     "TestCableContactEnergy.test_driver_work_of_a_quasi_static_pull_equals_the_stretch_energy",
+     "TestCableContactEnergy.test_elastic_gradient_matches_the_oracle_derivatives",
+     "TestCableContactEnergy.test_ground_contact_only_below_the_surface",
+     "TestCableContactEnergy.test_max_rise",
+     "TestCableContactEnergy.test_penalty_is_continuous_at_the_smoothing_band",
+     "TestCableContactGates.test_frozen_recipes_are_unchanged",
+     "TestCableContactGates.test_method_sidecar_is_frozen",
+     "TestCableContactGeometry.test_assembled_tangent_matches_reference_cpu",
+     "TestCableContactGeometry.test_build_tables_match_the_reference",
+     "TestCableContactGeometry.test_build_tables_reject_unsupported_cables",
+     "TestCableContactGeometry.test_clamp_switch_at_a_free_end_is_c1",
+     "TestCableContactGeometry.test_clamp_ties_keep_one_tangent_term_cpu",
+     "TestCableContactGeometry.test_crossing_onset_with_unequal_radii_stays_within_the_bound",
+     "TestCableContactGeometry.test_culled_contact_energy_equals_the_full_sum",
+     "TestCableContactGeometry.test_degenerate_and_nonfinite_inputs_are_reported",
+     "TestCableContactGeometry.test_energy_is_invariant_under_rigid_motion",
+     "TestCableContactGeometry.test_exclusion_matches_reference_cpu",
+     "TestCableContactGeometry.test_fp32_needs_anchor_relative_inputs_cpu",
+     "TestCableContactGeometry.test_free_ends_add_at_most_one_radius_of_side_load",
+     "TestCableContactGeometry.test_full_tangent_is_psd_and_equals_the_vertex_cancellation",
+     "TestCableContactGeometry.test_matches_fp64_reference_cpu",
+     "TestCableContactGeometry.test_near_parallel_sweep_is_smooth",
+     "TestCableContactGeometry.test_own_tips_pushed_into_the_cable_load_early",
+     "TestCableContactGeometry.test_point_tangent_is_exact_where_segments_clamp",
+     "TestCableContactGeometry.test_reference_gradients_match_finite_differences",
+     "TestCableContactGeometry.test_shared_vertices_are_counted_once",
+     "TestCableContactGeometry.test_straight_parallel_strands_carry_a_uniform_line_load",
+     "TestCableContactGeometry.test_tip_pushed_into_a_side_loads_early_in_either_order",
+     "TestCableContactGeometry.test_worst_phase_crossing_onset_matches_the_sampling_table",
+     "TestCableContactLink.test_closure_clearance_of_a_straight_cable",
+     "TestCableContactLink.test_helix_writhe_follows_fuller",
+     "TestCableContactLink.test_planar_closed_curve_has_zero_writhe",
+     "TestCableContactLink.test_straight_clamped_cable_link",
+     "TestCableContactLink.test_strand_passage_changes_writhe_by_two",
+     "TestCableContactLoading.test_initial_target_marks_a_step_one_jump_as_driven",
+     "TestCableContactLoading.test_record_without_any_angle_target_names_the_record",
+     "TestCableContactLoading.test_records_without_initial_target_repeat_the_first_step",
+     "TestCableContactOracleGeometry.test_crossing_detection",
+     "TestCableContactOracleGeometry.test_degenerate_segment_is_rejected",
+     "TestCableContactOracleGeometry.test_exclusion_rule",
+     "TestCableContactOracleGeometry.test_helix_neighbouring_turns_are_kept",
+     "TestCableContactOracleGeometry.test_perpendicular_crossing_penetration",
+     "TestCableContactOracleGeometry.test_segment_distance_matches_dense_sampling",
+     "TestCableContactReceipt.test_cable_contact_run_records_solver_diagnostics",
+     "TestCableContactReceipt.test_short_run_binds_source_and_recipe",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp32_cpu",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp64_cpu",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_eager_cpu",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_eager_cpu",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_eager_cpu",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_eager_cpu",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp32_cpu",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp64_cpu",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_eager_cpu",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_eager_cpu",
+     "TestCableContactRuntime.test_failed_evaluation_publishes_no_diagnostics_cpu",
+     "TestCableContactRuntime.test_failed_publication_restores_the_diagnostics_cpu",
+     "TestCableContactRuntime.test_one_readback_per_evaluation_cpu",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp32_cpu",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp64_cpu",
+     "TestCableContactRuntime.test_overstretched_segment_fails_the_step_cpu",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_eager_cpu",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_eager_cpu",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp32_cpu",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp64_cpu",
+     "TestCableContactRuntime.test_status_selects_the_failure_cpu",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_eager_cpu",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_eager_cpu",
+     "TestCableContactScenes.test_contact_method_needs_an_explicit_configuration",
+     "TestCableContactScenes.test_e2_helix_stack_geometry",
+     "TestCableContactScenes.test_recipe_errors_name_the_field",
+     "TestCableContactScenes.test_section_from_material",
+     "TestCableContactScenes.test_spiral_stack_keeps_the_requested_gap",
+     "TestCableContactScenes.test_trapezoid_profile_reaches_the_distance",
+     "TestCableContactVerdict.test_crossings_are_split_into_self_and_inter",
+     "TestCableContactVerdict.test_evaluate_adds_the_contact_energy_of_a_cable_contact_run",
+     "TestCableContactVerdict.test_evaluate_subtracts_the_work_of_a_driven_second_cable",
+     "TestCableContactVerdict.test_judge_identity_covers_its_oracle_and_the_canonical_gates",
+     "TestCableContactVerdict.test_pass_needs_the_canonical_gates_and_a_clean_judge",
+     "TestCablePreconditioner.test_apply_solves_with_the_factor_cpu",
+     "TestCablePreconditioner.test_factor_reproduces_the_shifted_band_cpu",
+     "TestCablePreconditioner.test_launches_follow_the_levels_cpu",
+     "TestCablePreconditioner.test_out_of_band_entry_is_reported_behind_a_failed_pivot_cpu",
+     "TestCablePreconditioner.test_refactoring_forgets_the_previous_retry_cpu",
+     "TestCablePreconditioner.test_retried_cable_matches_a_first_attempt_at_its_shift_cpu",
+     "TestCablePreconditioner.test_status_codes_of_different_cables_merge_cpu",
+     "TestCablePreconditioner.test_step_shift_max_tracks_the_largest_shift_cpu",
+     "TestMonolithicCableContact.test_candidates_obey_both_exclusions",
+     "TestMonolithicCableContact.test_cloth_and_cable_contact_together",
+     "TestMonolithicCableContact.test_configuration_enters_the_checkpoint_identity",
+     "TestMonolithicCableContact.test_contact_adds_no_twist_reaction",
+     "TestMonolithicCableContact.test_diagnostics_off_and_on",
+     "TestMonolithicCableContact.test_disabled_contact_builds_nothing",
+     "TestMonolithicCableContact.test_gauge_decision_is_unchanged_by_contact",
+     "TestMonolithicCableContact.test_invalid_configuration_names_the_field",
+     "TestMonolithicCableContact.test_published_force_matches_the_reference",
+     "TestMonolithicCableContact.test_published_self_force_matches_the_reference"
+    ],
+    "cuda": [
+     "TestCableContactGeometry.test_assembled_tangent_matches_reference_cuda_0",
+     "TestCableContactGeometry.test_clamp_ties_keep_one_tangent_term_cuda_0",
+     "TestCableContactGeometry.test_exclusion_matches_reference_cuda_0",
+     "TestCableContactGeometry.test_fp32_needs_anchor_relative_inputs_cuda_0",
+     "TestCableContactGeometry.test_matches_fp64_reference_cuda_0",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp32_cuda_0",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp64_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp32_cuda_0",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp64_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_failed_evaluation_publishes_no_diagnostics_cuda_0",
+     "TestCableContactRuntime.test_failed_publication_restores_the_diagnostics_cuda_0",
+     "TestCableContactRuntime.test_graph_matches_eager_fp32_cuda_0",
+     "TestCableContactRuntime.test_graph_matches_eager_fp64_cuda_0",
+     "TestCableContactRuntime.test_one_readback_per_evaluation_cuda_0",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp32_cuda_0",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp64_cuda_0",
+     "TestCableContactRuntime.test_overstretched_segment_fails_the_step_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp32_cuda_0",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp64_cuda_0",
+     "TestCableContactRuntime.test_status_selects_the_failure_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_graph_cuda_0",
+     "TestCablePreconditioner.test_apply_solves_with_the_factor_cuda_0",
+     "TestCablePreconditioner.test_factor_reproduces_the_shifted_band_cuda_0",
+     "TestCablePreconditioner.test_launches_follow_the_levels_cuda_0",
+     "TestCablePreconditioner.test_out_of_band_entry_is_reported_behind_a_failed_pivot_cuda_0",
+     "TestCablePreconditioner.test_refactoring_forgets_the_previous_retry_cuda_0",
+     "TestCablePreconditioner.test_retried_cable_matches_a_first_attempt_at_its_shift_cuda_0",
+     "TestCablePreconditioner.test_status_codes_of_different_cables_merge_cuda_0",
+     "TestCablePreconditioner.test_step_shift_max_tracks_the_largest_shift_cuda_0",
+     "TestMonolithicCableContactCUDA.test_published_forces_match_the_reference"
+    ]
+   },
+   "pr": [
+    "cable-pile/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cable-contact-self",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_cable_contact",
+      "E2",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json",
+      "--method",
+      "cable-contact",
+      "--method-config",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "cable_contact_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "cable-criteria",
+      "{output}/run/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 62
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cable-contact-self/e1-coil",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cable_contact_e1_coil_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_cable_contact",
+       "E1",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cable_contact_e1_coil_v1.json",
+       "--method",
+       "cable-contact",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "cable_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "cable-criteria",
+       "{output}/run/criteria.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 324,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/cable-contact-self/e3-plectoneme",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/cable_contact_e3_plectoneme_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_cable_contact",
+       "E3",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/cable_contact_e3_plectoneme_v1.json",
+       "--method",
+       "cable-contact",
+       "--method-config",
+       "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "cable_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "cable-criteria",
+       "{output}/run/criteria.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 350,
+     "role": "gate"
+    }
+   ]
+  },
+  {
+   "id": "cable-contact-inter",
+   "stage": "P9c",
+   "unit": {
+    "cpu": [
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp32_cpu",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp64_cpu",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_eager_cpu",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_eager_cpu",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_eager_cpu",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_eager_cpu",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp32_cpu",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp64_cpu",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_eager_cpu",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_eager_cpu",
+     "TestCableContactRuntime.test_failed_evaluation_publishes_no_diagnostics_cpu",
+     "TestCableContactRuntime.test_failed_publication_restores_the_diagnostics_cpu",
+     "TestCableContactRuntime.test_one_readback_per_evaluation_cpu",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp32_cpu",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp64_cpu",
+     "TestCableContactRuntime.test_overstretched_segment_fails_the_step_cpu",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_eager_cpu",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_eager_cpu",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp32_cpu",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp64_cpu",
+     "TestCableContactRuntime.test_status_selects_the_failure_cpu",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_eager_cpu",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_eager_cpu",
+     "TestMonolithicCableContact.test_diagnostics_off_and_on",
+     "TestMonolithicCableContact.test_published_force_matches_the_reference"
+    ],
+    "cuda": [
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp32_cuda_0",
+     "TestCableContactRuntime.test_anchor_makes_the_response_translation_exact_fp64_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_candidates_stay_frozen_within_trials_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_capacity_overflow_rolls_back_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp32_cuda_0",
+     "TestCableContactRuntime.test_cloth_and_cable_checkpoint_fp64_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_diagnostics_and_checkpoint_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_failed_evaluation_publishes_no_diagnostics_cuda_0",
+     "TestCableContactRuntime.test_failed_publication_restores_the_diagnostics_cuda_0",
+     "TestCableContactRuntime.test_graph_matches_eager_fp32_cuda_0",
+     "TestCableContactRuntime.test_graph_matches_eager_fp64_cuda_0",
+     "TestCableContactRuntime.test_one_readback_per_evaluation_cuda_0",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp32_cuda_0",
+     "TestCableContactRuntime.test_overflow_with_cloth_contact_rolls_back_fp64_cuda_0",
+     "TestCableContactRuntime.test_overstretched_segment_fails_the_step_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_shared_vertex_keeps_one_term_fp64_graph_cuda_0",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp32_cuda_0",
+     "TestCableContactRuntime.test_slot_order_does_not_change_results_fp64_cuda_0",
+     "TestCableContactRuntime.test_status_selects_the_failure_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_eager_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp32_graph_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_eager_cuda_0",
+     "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_graph_cuda_0",
+     "TestMonolithicCableContactCUDA.test_published_forces_match_the_reference"
+    ]
+   },
+   "pr": [
+    "cable-cross/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cable-contact-inter",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cable_contact_e4_cross_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_cable_contact",
+      "E4",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cable_contact_e4_cross_v1.json",
+      "--method",
+      "cable-contact",
+      "--method-config",
+      "scripts/monolithic_reference/fixtures/cable_contact_method_frozen_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "cable_contact_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/cable_contact_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "cable-criteria",
+      "{output}/run/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 104
+   }
+  },
+  {
+   "id": "floating-base",
+   "stage": "P9d",
+   "unit": {
+    "cpu": [
+     "TestBenchmarkArguments.test_self_collision_from_errors",
+     "TestChainBalance.test_projectile_conserves_momentum_and_energy",
+     "TestConvexDepth.test_box_pairs_match_rigid_stack_sat",
+     "TestConvexDepth.test_capsule_box",
+     "TestConvexDepth.test_capsules_crossed_and_parallel",
+     "TestConvexDepth.test_hull_of_box_equals_box",
+     "TestConvexDepth.test_plane",
+     "TestConvexDepth.test_random_sphere_box_matches_analytic_sdf",
+     "TestConvexDepth.test_sphere_box_face_and_corner",
+     "TestConvexDepth.test_spheres",
+     "TestFeatureInventory.test_classifies_link_capsule_and_free_capsule",
+     "TestFeatureOffTrace.test_digest_detects_one_bit_and_compare_reports_first_step",
+     "TestFeatureSwitches.test_hand_root_drive_and_object_collision_switches",
+     "TestFloatingHandControl.test_floating_finger_targets_use_coordinate_indices",
+     "TestFloatingHandRecipes.test_frozen_recipes_load",
+     "TestFloatingHandRecipes.test_recipe_errors_name_the_field",
+     "TestFloatingHandRecipes.test_wrist_palm_pose_matches_newton_fk",
+     "TestGateVerdict.test_e1a_grasp",
+     "TestGateVerdict.test_e2_none_is_fail",
+     "TestGateVerdict.test_e3",
+     "TestGateVerdict.test_run_provenance",
+     "TestJointFloatingBase.test_failed_reset_leaves_state_unchanged_cpu",
+     "TestJointFloatingBase.test_mirrors_match_newton_fk_cpu",
+     "TestJointFloatingBase.test_pose_increment_round_trip_cpu",
+     "TestJointFloatingBase.test_rejections_cpu",
+     "TestJointFloatingBase.test_root_jacobian_matches_finite_differences_cpu",
+     "TestJointFloatingBase.test_single_free_body_stays_rigid_cpu",
+     "TestJointFloatingDrive.test_conservative_energy_truth_table_cpu",
+     "TestJointFloatingDrive.test_converges_from_far_rotations_cpu",
+     "TestJointFloatingDrive.test_converges_from_far_rotations_long_cpu",
+     "TestJointFloatingDrive.test_drive_rejections_cpu",
+     "TestJointFloatingDrive.test_energy_gradient_tangent_cpu",
+     "TestJointFloatingDrive.test_left_jacobian_branches_cpu",
+     "TestJointFloatingDrive.test_root_wrench_matches_rigid_body_cpu",
+     "TestJointFloatingDrive.test_saturation_diagnostics_cpu",
+     "TestJointFloatingDrive.test_snapshot_names_root_and_field_cpu",
+     "TestJointFloatingDrive.test_tangent_entries_in_packed_trees_cpu",
+     "TestJointFloatingDrive.test_target_conventions_cpu",
+     "TestJointFloatingDrive.test_target_conventions_long_cpu",
+     "TestJointFloatingDrive.test_truncation_is_c1_and_bounded_cpu",
+     "TestPinnedGeometry.test_convex_object_is_the_pinned_hull",
+     "TestPinnedGeometry.test_survey_adds_grasp_targets",
+     "TestReviewRoundTwo.test_benchmark_status",
+     "TestReviewRoundTwo.test_floating_wrist_keyframes_stay_within_wrist_limits",
+     "TestReviewRoundTwo.test_recipe_rejects_a_raised_table",
+     "TestReviewRoundTwo.test_required_categories_fail_when_not_measured",
+     "TestReviewRoundTwo.test_trace_compare_errors_and_field_sets",
+     "TestRunCriteria.test_chain_contact_energy_on_samples",
+     "TestRunCriteria.test_chain_ground_penetration_is_measured",
+     "TestRunCriteria.test_grasp_window_positive_and_negative",
+     "TestRunCriteria.test_root_tracking_known_offset_and_rotation",
+     "TestRunCriteria.test_self_pairs_respect_the_exclusion_list",
+     "TestRunnerIdentity.test_floating_run_records_roots",
+     "TestRunnerIdentity.test_partial_run_records_identity",
+     "TestSolverFloatingBase.test_checkpoint_continuation_cpu",
+     "TestSolverFloatingBase.test_coexists_with_fixed_trees_and_rigid_bodies_cpu",
+     "TestSolverFloatingBase.test_floating_chain_contact_cpu",
+     "TestSolverFloatingBase.test_floating_chain_contact_long_cpu",
+     "TestSolverFloatingBase.test_particle_contact_with_floating_trees_cpu",
+     "TestSolverFloatingBase.test_particle_contact_with_floating_trees_long_cpu",
+     "TestSolverFloatingBase.test_predicted_point_outside_domain_restarts_from_step_start_cpu",
+     "TestSolverFloatingBase.test_schema_versions_cpu",
+     "TestSolverFloatingBase.test_welded_tree_is_a_composite_rigid_body_cpu",
+     "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_cpu",
+     "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_long_cpu"
+    ],
+    "cuda": [
+     "TestJointFloatingBase.test_failed_reset_leaves_state_unchanged_cuda_0",
+     "TestJointFloatingBase.test_mirrors_match_newton_fk_cuda_0",
+     "TestJointFloatingBase.test_pose_increment_round_trip_cuda_0",
+     "TestJointFloatingBase.test_rejections_cuda_0",
+     "TestJointFloatingBase.test_root_jacobian_matches_finite_differences_cuda_0",
+     "TestJointFloatingBase.test_single_free_body_stays_rigid_cuda_0",
+     "TestJointFloatingDrive.test_conservative_energy_truth_table_cuda_0",
+     "TestJointFloatingDrive.test_converges_from_far_rotations_cuda_0",
+     "TestJointFloatingDrive.test_converges_from_far_rotations_long_cuda_0",
+     "TestJointFloatingDrive.test_drive_rejections_cuda_0",
+     "TestJointFloatingDrive.test_energy_gradient_tangent_cuda_0",
+     "TestJointFloatingDrive.test_left_jacobian_branches_cuda_0",
+     "TestJointFloatingDrive.test_problem_graphs_recapture_after_root_storage_replacement_cuda_0",
+     "TestJointFloatingDrive.test_root_wrench_matches_rigid_body_cuda_0",
+     "TestJointFloatingDrive.test_saturation_diagnostics_cuda_0",
+     "TestJointFloatingDrive.test_snapshot_names_root_and_field_cuda_0",
+     "TestJointFloatingDrive.test_tangent_entries_in_packed_trees_cuda_0",
+     "TestJointFloatingDrive.test_target_conventions_cuda_0",
+     "TestJointFloatingDrive.test_target_conventions_long_cuda_0",
+     "TestJointFloatingDrive.test_truncation_is_c1_and_bounded_cuda_0",
+     "TestSolverFloatingBase.test_checkpoint_continuation_cuda_0",
+     "TestSolverFloatingBase.test_coexists_with_fixed_trees_and_rigid_bodies_cuda_0",
+     "TestSolverFloatingBase.test_floating_chain_contact_cuda_0",
+     "TestSolverFloatingBase.test_floating_chain_contact_long_cuda_0",
+     "TestSolverFloatingBase.test_particle_contact_with_floating_trees_cuda_0",
+     "TestSolverFloatingBase.test_particle_contact_with_floating_trees_long_cuda_0",
+     "TestSolverFloatingBase.test_predicted_point_outside_domain_restarts_from_step_start_cuda_0",
+     "TestSolverFloatingBase.test_schema_versions_cuda_0",
+     "TestSolverFloatingBase.test_welded_tree_is_a_composite_rigid_body_cuda_0",
+     "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_cuda_0",
+     "TestSolverFloatingBase.test_zero_gravity_conserves_linear_momentum_long_cuda_0"
+    ]
+   },
+   "pr": [
+    "floating-hold/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/floating-base",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_floating_hand",
+      "E1a",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/floating_hand_e1a_capsule_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "floating_hand_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "inputs/allegro_left"
+    ],
+    "expected_s": 239
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/floating-base/e2-chain",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/floating_chain_e2_v1.json",
+      "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     "command": [
+      [
+       "run_floating_hand",
+       "E2",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/floating_chain_e2_v1.json",
+       "--device",
+       "cuda:0",
+       "--precision",
+       "fp32",
+       "--use-cuda-graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "floating_hand_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+      ],
+      [
+       "feature_verdict",
+       "floating-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 57,
+     "role": "gate",
+     "open_items": [
+      "P9d-BOX-01"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "capsule-convex-contact",
+   "stage": "P9d",
+   "unit": {
+    "cpu": [
+     "TestContactCapsule.test_capsule_rejected_as_material_target_cpu",
+     "TestContactCapsule.test_curved_target_tangent_cpu",
+     "TestContactCapsule.test_dense_capsule_contact_cpu",
+     "TestContactCapsule.test_field_matches_long_double_cpu",
+     "TestContactCapsule.test_gradient_is_field_derivative_cpu",
+     "TestContactCapsule.test_resting_pairs_cpu",
+     "TestContactCapsule.test_roundoff_magnitude_at_seam_cpu",
+     "TestContactCapsule.test_roundoff_magnitude_cpu",
+     "TestContactCapsule.test_surface_samples_cpu",
+     "TestContactConvexMesh.test_convex_mesh_requires_cuda_cpu",
+     "TestContactUnsupportedShapes.test_link_plane_against_static_box_raises_cpu",
+     "TestContactUnsupportedShapes.test_link_plane_against_static_is_skipped_cpu",
+     "TestContactUnsupportedShapes.test_link_shape_without_samples_against_static_raises_cpu",
+     "TestContactUnsupportedShapes.test_mesh_link_without_particles_constructs_cpu",
+     "TestContactUnsupportedShapes.test_nonconvex_convex_mesh_raises_cpu",
+     "TestContactUnsupportedShapes.test_particle_flag_without_particles_constructs_cpu",
+     "TestContactUnsupportedShapes.test_plane_is_unchanged_cpu",
+     "TestContactUnsupportedShapes.test_unhandled_type_is_nonfinite_cpu",
+     "TestContactUnsupportedShapes.test_unqueried_particle_box_skips_target_checks_cpu",
+     "TestContactUnsupportedShapes.test_unsupported_particle_target_still_raises_cpu",
+     "TestFeatureSwitches.test_hand_root_drive_and_object_collision_switches"
+    ],
+    "cuda": [
+     "TestContactCapsule.test_capsule_rejected_as_material_target_cuda_0",
+     "TestContactCapsule.test_curved_target_tangent_cuda_0",
+     "TestContactCapsule.test_dense_capsule_contact_cuda_0",
+     "TestContactCapsule.test_field_matches_long_double_cuda_0",
+     "TestContactCapsule.test_gradient_is_field_derivative_cuda_0",
+     "TestContactCapsule.test_resting_pairs_cuda_0",
+     "TestContactCapsule.test_roundoff_magnitude_at_seam_cuda_0",
+     "TestContactCapsule.test_roundoff_magnitude_cuda_0",
+     "TestContactCapsule.test_surface_samples_cuda_0",
+     "TestContactConvexMesh.test_convex_mesh_equals_mesh_cuda_0",
+     "TestContactConvexMesh.test_convex_mesh_rejected_as_cloth_target_cuda_0",
+     "TestContactConvexMesh.test_convex_mesh_requires_cuda_cpu",
+     "TestContactConvexMesh.test_pinned_hull_field_accuracy_cuda_0",
+     "TestContactUnsupportedShapes.test_link_plane_against_static_box_raises_cuda_0",
+     "TestContactUnsupportedShapes.test_link_plane_against_static_is_skipped_cuda_0",
+     "TestContactUnsupportedShapes.test_link_shape_without_samples_against_static_raises_cuda_0",
+     "TestContactUnsupportedShapes.test_mesh_link_without_particles_constructs_cuda_0",
+     "TestContactUnsupportedShapes.test_nonconvex_convex_mesh_raises_cuda_0",
+     "TestContactUnsupportedShapes.test_particle_flag_without_particles_constructs_cuda_0",
+     "TestContactUnsupportedShapes.test_plane_is_unchanged_cuda_0",
+     "TestContactUnsupportedShapes.test_unhandled_type_is_nonfinite_cuda_0",
+     "TestContactUnsupportedShapes.test_unqueried_particle_box_skips_target_checks_cuda_0",
+     "TestContactUnsupportedShapes.test_unsupported_particle_target_still_raises_cuda_0"
+    ]
+   },
+   "pr": [
+    "convex-capsule-drop/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/capsule-convex-contact",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e1b_convex_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_floating_hand",
+      "E1b",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/floating_hand_e1b_convex_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "floating_hand_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "inputs/allegro_left",
+     "inputs/p9d_convex_capsule"
+    ],
+    "expected_s": 282
+   }
+  },
+  {
+   "id": "same-tree-self-collision",
+   "stage": "P9d",
+   "unit": {
+    "cpu": [
+     "TestAllegroAsset.test_bad_mount",
+     "TestAllegroAsset.test_collision_geometry",
+     "TestAllegroAsset.test_fp32_initial_sweep",
+     "TestAllegroAsset.test_locked_hashes",
+     "TestAllegroAsset.test_mounts",
+     "TestAllegroAsset.test_self_collision_exclusion",
+     "TestContactSelfCollision.test_box_grid_faces_in_steps_cpu",
+     "TestContactSelfCollision.test_box_grid_samples_cpu",
+     "TestContactSelfCollision.test_checkpoint_identity_cpu",
+     "TestContactSelfCollision.test_contact_terms_match_oracle_cpu",
+     "TestContactSelfCollision.test_crossed_box_edges_cpu",
+     "TestContactSelfCollision.test_edge_contact_linear_solves_cpu",
+     "TestContactSelfCollision.test_edge_contact_linear_solves_long_cpu",
+     "TestContactSelfCollision.test_energy_residual_consistency_cpu",
+     "TestContactSelfCollision.test_floating_root_cpu",
+     "TestContactSelfCollision.test_label_order_and_cleared_flags_cpu",
+     "TestContactSelfCollision.test_option_errors_cpu",
+     "TestContactSelfCollision.test_precompression_report_cpu",
+     "TestContactSelfCollision.test_rest_overlap_fails_everywhere_cpu",
+     "TestContactSelfCollision.test_self_collision_diagnostics_cpu",
+     "TestContactSelfCollision.test_shared_columns_by_tree_shape_cpu",
+     "TestContactSelfCollision.test_shared_columns_carry_no_self_force_cpu",
+     "TestContactSelfCollision.test_unbounded_pool_warning_cpu",
+     "TestFeatureOffIdentity.test_structure_matches_reference_cpu"
+    ],
+    "cuda": [
+     "TestContactSelfCollision.test_box_grid_faces_in_steps_cuda_0",
+     "TestContactSelfCollision.test_box_grid_samples_cuda_0",
+     "TestContactSelfCollision.test_checkpoint_identity_cuda_0",
+     "TestContactSelfCollision.test_contact_terms_match_oracle_cuda_0",
+     "TestContactSelfCollision.test_crossed_box_edges_cuda_0",
+     "TestContactSelfCollision.test_edge_contact_linear_solves_cuda_0",
+     "TestContactSelfCollision.test_edge_contact_linear_solves_long_cuda_0",
+     "TestContactSelfCollision.test_energy_residual_consistency_cuda_0",
+     "TestContactSelfCollision.test_floating_root_cuda_0",
+     "TestContactSelfCollision.test_label_order_and_cleared_flags_cuda_0",
+     "TestContactSelfCollision.test_option_errors_cuda_0",
+     "TestContactSelfCollision.test_precompression_report_cuda_0",
+     "TestContactSelfCollision.test_rest_overlap_fails_everywhere_cuda_0",
+     "TestContactSelfCollision.test_self_collision_diagnostics_cuda_0",
+     "TestContactSelfCollision.test_shared_columns_by_tree_shape_cuda_0",
+     "TestContactSelfCollision.test_shared_columns_carry_no_self_force_cuda_0",
+     "TestContactSelfCollision.test_unbounded_pool_warning_cuda_0",
+     "TestFeatureOffIdentity.test_structure_matches_reference_cuda_0"
+    ]
+   },
+   "pr": [
+    "fist-self/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/same-tree-self-collision",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json",
+     "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_floating_hand",
+      "E3",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "run_floating_hand",
+      "E3",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/floating_hand_e3_fist_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--self-collision",
+      "off",
+      "--output",
+      "{output}/off"
+     ],
+     [
+      "floating_hand_criteria",
+      "{output}/off"
+     ],
+     [
+      "floating_hand_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/floating_hand_gates_frozen_v1.json",
+      "--negative",
+      "{output}/off"
+     ],
+     [
+      "feature_verdict",
+      "floating-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [
+     "inputs/allegro_left"
+    ],
+    "expected_s": 323
+   },
+   "known_failures": [
+    "P9d-SELF-01"
+   ]
+  },
+  {
+   "id": "predictor-fallback",
+   "stage": "S-003",
+   "unit": {
+    "cpu": [
+     "TestMonolithicSolverPredictorFallback.test_contact_geometry_and_domain_restarts_publish_the_same_step_cpu",
+     "TestMonolithicSolverPredictorFallback.test_domain_restart_resets_every_owner_cpu",
+     "TestMonolithicSolverPredictorFallback.test_failed_restart_is_not_retried_cpu",
+     "TestMonolithicSolverPredictorFallback.test_impact_predictor_restarts_from_step_start_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_keeps_prescribed_cable_targets_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_paths_agree_with_joints_and_cable_contact_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_refuses_concurrent_failures_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_trigger_table_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_with_tet_contact_cpu",
+     "TestMonolithicSolverPredictorFallback.test_restart_without_accepted_trial_rolls_back_cpu",
+     "TestMonolithicSolverPredictorFallback.test_rigid_domain_restart_keeps_its_step_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicSolverPredictorFallback.test_contact_geometry_and_domain_restarts_publish_the_same_step_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_domain_restart_resets_every_owner_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_failed_restart_is_not_retried_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_impact_predictor_restarts_from_step_start_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_keeps_prescribed_cable_targets_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_paths_agree_with_joints_and_cable_contact_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_refuses_concurrent_failures_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_trigger_table_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_with_tet_contact_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_restart_without_accepted_trial_rolls_back_cuda_0",
+     "TestMonolithicSolverPredictorFallback.test_rigid_domain_restart_keeps_its_step_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no scene of its own: a restart path every pr case may take (quick reports fallbacks as a diagnostic)",
+     "approved": "user 2026-12-07"
+    },
+    "daily": {
+     "reason": "no E2E of its own (S-003 added none); every daily job may take the path",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "tet-contact",
+   "stage": "P9e",
+   "unit": {
+    "cpu": [
+     "TestBitwiseTrace.test_activity_counts_only_published_steps",
+     "TestBitwiseTrace.test_activity_probe_and_inactive_window",
+     "TestBitwiseTrace.test_activity_rules",
+     "TestBitwiseTrace.test_compare_requires_clean_newton_trees",
+     "TestBitwiseTrace.test_digest_detects_one_bit",
+     "TestBitwiseTrace.test_failed_requested_configuration_is_an_error",
+     "TestBitwiseTrace.test_fixed_window_protocol_must_be_traced",
+     "TestBitwiseTrace.test_floating_hand_factory_steps_on_cpu",
+     "TestBitwiseTrace.test_inputs_are_scoped_and_required",
+     "TestBitwiseTrace.test_multi_tet_scenes_are_opt_in",
+     "TestBitwiseTrace.test_perturbation_must_fire",
+     "TestBitwiseTrace.test_perturbation_without_particles_is_reported",
+     "TestBitwiseTrace.test_repeated_trace_is_identical_and_perturbation_is_detected",
+     "TestBitwiseTrace.test_scene_modules_are_recorded_and_compared",
+     "TestBitwiseTrace.test_scene_steps",
+     "TestBitwiseTrace.test_trace_fails_when_identity_changes",
+     "TestBitwiseTrace.test_trace_reports_an_identity_it_cannot_recompute",
+     "TestBitwiseTrace.test_unhashed_input_is_a_difference",
+     "TestBitwiseTrace.test_window_start_is_compared_separately",
+     "TestEnergyAndForce.test_consistent_kinetic_energy_matches_assembled_mass",
+     "TestEnergyAndForce.test_deep_samples_have_a_tet_penalty",
+     "TestEnergyAndForce.test_elastic_density_matches_tet_oracle",
+     "TestEnergyAndForce.test_energy_gate_bounds_the_net_change",
+     "TestEnergyAndForce.test_energy_gate_ignores_the_gravity_origin",
+     "TestEnergyAndForce.test_force_balance_unavailable_without_split_field",
+     "TestEnergyAndForce.test_gates_energy_options_are_checked",
+     "TestEnergyAndForce.test_momentum_contact_force",
+     "TestEnergyAndForce.test_pd_potential_is_clamped",
+     "TestEnergyAndForce.test_plate_energy",
+     "TestEnergyAndForce.test_relative_approach_catches_tunnelling",
+     "TestEnergyAndForce.test_relative_approach_includes_vertex_samples",
+     "TestEnergyAndForce.test_relative_approach_uses_exact_distances_for_samples_entering_reach",
+     "TestEnergyAndForce.test_soft_min_batch_matches_soft_min",
+     "TestEnergyAndForce.test_split_force_field_and_sign",
+     "TestEnergyAndForce.test_stack_judge_positive_and_negative",
+     "TestEnergyAndForce.test_tet_contact_identity_reasons",
+     "TestEnergyAndForce.test_tet_penalty_covers_a_smoothing_wider_than_the_padding",
+     "TestEnergyAndForce.test_tet_penalty_law_must_be_bound",
+     "TestEnergyAndForce.test_tet_penalty_pad_covers_the_soft_minimum_window",
+     "TestJudgeIntegrity.test_deleted_step_row_breaks_the_record",
+     "TestJudgeIntegrity.test_gates_bytes_are_pinned",
+     "TestJudgeIntegrity.test_judge_identity_covers_its_imports",
+     "TestJudgeIntegrity.test_negative_control",
+     "TestJudgeIntegrity.test_record_checks_cover_the_summary_and_the_body_count",
+     "TestJudgeIntegrity.test_unknown_gate_field_is_an_error",
+     "TestMonolithicContactTet.test_candidate_query_matches_brute_force_cpu",
+     "TestMonolithicContactTet.test_candidates_stay_frozen_within_trials_cpu",
+     "TestMonolithicContactTet.test_capacity_overflow_rolls_back_cpu",
+     "TestMonolithicContactTet.test_configuration_enters_the_checkpoint_identity_cpu",
+     "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_cpu",
+     "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_long_cpu",
+     "TestMonolithicContactTet.test_deep_predictor_sets_no_flag_cpu",
+     "TestMonolithicContactTet.test_dense_vertex_warns_and_overflows_cpu",
+     "TestMonolithicContactTet.test_energy_residual_and_tangent_cpu",
+     "TestMonolithicContactTet.test_existing_pools_keep_fifteen_force_terms_cpu",
+     "TestMonolithicContactTet.test_failed_evaluation_leaves_the_summary_zero_cpu",
+     "TestMonolithicContactTet.test_far_apart_matches_disabled_cpu",
+     "TestMonolithicContactTet.test_far_coordinates_fail_and_roll_back_cpu",
+     "TestMonolithicContactTet.test_fixed_tet_is_an_obstacle_cpu",
+     "TestMonolithicContactTet.test_initial_intersections_cpu",
+     "TestMonolithicContactTet.test_invalid_configuration_names_the_field_cpu",
+     "TestMonolithicContactTet.test_judge_energy_equals_pool_energy_cpu",
+     "TestMonolithicContactTet.test_kernel_overloads_are_declared_at_import_cpu",
+     "TestMonolithicContactTet.test_one_term_windows_match_pr3a_cpu",
+     "TestMonolithicContactTet.test_planar_press_load_cpu",
+     "TestMonolithicContactTet.test_publication_adds_the_split_force_cpu",
+     "TestMonolithicContactTet.test_reset_and_failed_step_keep_the_published_fields_cpu",
+     "TestMonolithicContactTet.test_sample_weights_partition_the_area_cpu",
+     "TestMonolithicContactTet.test_slot_order_does_not_change_results_cpu",
+     "TestMonolithicContactTet.test_soft_minimum_is_smooth_along_paths_cpu",
+     "TestMonolithicContactTet.test_soft_minimum_matches_oracle_cpu",
+     "TestMonolithicContactTet.test_state_schema_and_fields_cpu",
+     "TestMonolithicContactTet.test_summary_matches_the_reference_cpu",
+     "TestMonolithicContactTet.test_support_width_and_truncation_cpu",
+     "TestMonolithicContactTet.test_tet_contact_diagnostics_cpu",
+     "TestMonolithicContactTet.test_translation_changes_load_boundedly_cpu",
+     "TestMonolithicContactTet.test_truncated_curvature_matches_reference_cpu",
+     "TestMonolithicContactTet.test_vertex_sample_on_concave_crease_converges_cpu",
+     "TestMonolithicContactTet.test_vertex_sample_on_concave_crease_near_the_surface_converges_cpu",
+     "TestMonolithicContactTet.test_with_cloth_and_cable_contact_cpu",
+     "TestMonolithicContactTet.test_zero_distance_with_tied_triangles_cpu",
+     "TestMonolithicContactTetGeometry.test_action_reaction_cpu",
+     "TestMonolithicContactTetGeometry.test_candidate_order_is_irrelevant_cpu",
+     "TestMonolithicContactTetGeometry.test_deep_penetration_is_recorded_cpu",
+     "TestMonolithicContactTetGeometry.test_false_inside_with_incomplete_candidates_is_recorded_cpu",
+     "TestMonolithicContactTetGeometry.test_fp32_signs_and_rounding_cpu",
+     "TestMonolithicContactTetGeometry.test_gradient_matches_finite_differences_cpu",
+     "TestMonolithicContactTetGeometry.test_incomplete_candidates_are_recorded_cpu",
+     "TestMonolithicContactTetGeometry.test_increments_are_exact_cpu",
+     "TestMonolithicContactTetGeometry.test_initial_check_inside_is_the_winding_number_cpu",
+     "TestMonolithicContactTetGeometry.test_initial_check_tilted_touching_is_recorded_cpu",
+     "TestMonolithicContactTetGeometry.test_initial_intersections_cpu",
+     "TestMonolithicContactTetGeometry.test_initial_triangle_depth_is_the_corner_depth_cpu",
+     "TestMonolithicContactTetGeometry.test_inside_element_is_closed_on_shared_faces_cpu",
+     "TestMonolithicContactTetGeometry.test_inside_element_slack_is_capped_cpu",
+     "TestMonolithicContactTetGeometry.test_nonfinite_inputs_cpu",
+     "TestMonolithicContactTetGeometry.test_oracle_guards_cpu",
+     "TestMonolithicContactTetGeometry.test_planar_press_load_cpu",
+     "TestMonolithicContactTetGeometry.test_regions_are_continuous_cpu",
+     "TestMonolithicContactTetGeometry.test_response_matches_penalty_cpu",
+     "TestMonolithicContactTetGeometry.test_sign_switches_with_incomplete_candidates_cpu",
+     "TestMonolithicContactTetGeometry.test_signs_at_features_cpu",
+     "TestMonolithicContactTetGeometry.test_slivers_and_degenerate_triangles_cpu",
+     "TestMonolithicContactTetGeometry.test_tables_from_model_cpu",
+     "TestMonolithicContactTetGeometry.test_translation_changes_load_boundedly_cpu",
+     "TestMonolithicTetMultibody.test_actor_order_keeps_tets_contiguous_cpu",
+     "TestMonolithicTetMultibody.test_checkpoint_round_trip_cpu",
+     "TestMonolithicTetMultibody.test_component_boundary_is_validated_cpu",
+     "TestMonolithicTetMultibody.test_forced_stop_reports_each_tet_cpu",
+     "TestMonolithicTetMultibody.test_interleaved_elements_cpu",
+     "TestMonolithicTetMultibody.test_interleaved_particle_ids_cpu",
+     "TestMonolithicTetMultibody.test_inversion_names_the_tet_cpu",
+     "TestMonolithicTetMultibody.test_per_tet_convergence_groups_cpu",
+     "TestMonolithicTetMultibody.test_radius_and_world_rules_cpu",
+     "TestMonolithicTetMultibody.test_tet_shape_pairs_split_by_tet_cpu",
+     "TestMonolithicTetMultibody.test_two_tets_are_adjacent_actors_cpu",
+     "TestQualification.test_acceptance_configuration",
+     "TestQualification.test_bind_verdict_requires_the_frozen_gates_path",
+     "TestQualification.test_committed_gates_are_frozen",
+     "TestQualification.test_committed_method_is_frozen",
+     "TestQualification.test_evaluate_requires_measured_graph_replays",
+     "TestQualification.test_ladder",
+     "TestQualification.test_modified_recipe_record_is_not_pass",
+     "TestQualification.test_pass_label_depends_on_configuration",
+     "TestQualification.test_replays_below_captures_are_a_broken_record",
+     "TestRecipes.test_fixtures_validate_and_build",
+     "TestRecipes.test_missing_unknown_and_invalid_fields_are_named",
+     "TestRecipes.test_overlapping_start_is_rejected",
+     "TestRecipes.test_plate_profile",
+     "TestRecipes.test_survey_counts",
+     "TestRecipes.test_yaw_recipe_turns_blocks",
+     "TestRender.test_readme_template_is_filled_from_the_judged_record",
+     "TestRender.test_render_writes_media_from_the_record",
+     "TestRunnerReceipt.test_method_and_scene_errors",
+     "TestRunnerReceipt.test_receipt_binds_sha_and_inputs",
+     "TestRunnerReceipt.test_receipt_records_predictor_fallbacks",
+     "TestRunnerReceipt.test_receipt_records_the_tet_contact_configuration",
+     "TestRunnerReceipt.test_receipt_tracks_sources_through_a_failure",
+     "TestRunnerReceipt.test_runner_refuses_a_state_without_the_split_fields",
+     "TestSignedDistance.test_ball_matches_sphere_within_facet_bound",
+     "TestSignedDistance.test_boundary_and_samples",
+     "TestSignedDistance.test_closest_point_regions",
+     "TestSignedDistance.test_cube_matches_box_distance",
+     "TestSignedDistance.test_deep_point_distance_is_an_upper_bound",
+     "TestSignedDistance.test_winding_number",
+     "TestTriangleIntersection.test_body_pairs",
+     "TestTriangleIntersection.test_coplanar_and_shared_features_are_not_strict",
+     "TestTriangleIntersection.test_crossing_triangles_intersect",
+     "TestTriangleIntersection.test_edge_through_interior_counts_from_either_side",
+     "TestTriangleIntersection.test_separate_triangles"
+    ],
+    "cuda": [
+     "TestBitwiseTrace.test_floating_windows_are_active_on_cuda",
+     "TestMonolithicContactTet.test_candidate_query_matches_brute_force_cuda_0",
+     "TestMonolithicContactTet.test_candidates_stay_frozen_within_trials_cuda_0",
+     "TestMonolithicContactTet.test_capacity_overflow_rolls_back_cuda_0",
+     "TestMonolithicContactTet.test_configuration_enters_the_checkpoint_identity_cuda_0",
+     "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_cuda_0",
+     "TestMonolithicContactTet.test_coplanar_neighbour_tilts_the_force_boundedly_long_cuda_0",
+     "TestMonolithicContactTet.test_deep_predictor_sets_no_flag_cuda_0",
+     "TestMonolithicContactTet.test_dense_vertex_warns_and_overflows_cuda_0",
+     "TestMonolithicContactTet.test_energy_residual_and_tangent_cuda_0",
+     "TestMonolithicContactTet.test_existing_pools_keep_fifteen_force_terms_cuda_0",
+     "TestMonolithicContactTet.test_failed_evaluation_leaves_the_summary_zero_cuda_0",
+     "TestMonolithicContactTet.test_far_apart_matches_disabled_cuda_0",
+     "TestMonolithicContactTet.test_far_coordinates_fail_and_roll_back_cuda_0",
+     "TestMonolithicContactTet.test_fixed_tet_is_an_obstacle_cuda_0",
+     "TestMonolithicContactTet.test_graph_matches_eager_cuda_0",
+     "TestMonolithicContactTet.test_initial_intersections_cuda_0",
+     "TestMonolithicContactTet.test_invalid_configuration_names_the_field_cuda_0",
+     "TestMonolithicContactTet.test_judge_energy_equals_pool_energy_cuda_0",
+     "TestMonolithicContactTet.test_one_term_windows_match_pr3a_cuda_0",
+     "TestMonolithicContactTet.test_planar_press_load_cuda_0",
+     "TestMonolithicContactTet.test_publication_adds_the_split_force_cuda_0",
+     "TestMonolithicContactTet.test_reset_and_failed_step_keep_the_published_fields_cuda_0",
+     "TestMonolithicContactTet.test_sample_weights_partition_the_area_cuda_0",
+     "TestMonolithicContactTet.test_slot_order_does_not_change_results_cuda_0",
+     "TestMonolithicContactTet.test_soft_minimum_is_smooth_along_paths_cuda_0",
+     "TestMonolithicContactTet.test_soft_minimum_matches_oracle_cuda_0",
+     "TestMonolithicContactTet.test_state_schema_and_fields_cuda_0",
+     "TestMonolithicContactTet.test_summary_matches_the_reference_cuda_0",
+     "TestMonolithicContactTet.test_support_width_and_truncation_cuda_0",
+     "TestMonolithicContactTet.test_tet_contact_diagnostics_cuda_0",
+     "TestMonolithicContactTet.test_translation_changes_load_boundedly_cuda_0",
+     "TestMonolithicContactTet.test_truncated_curvature_matches_reference_cuda_0",
+     "TestMonolithicContactTet.test_vertex_sample_on_concave_crease_converges_cuda_0",
+     "TestMonolithicContactTet.test_vertex_sample_on_concave_crease_near_the_surface_converges_cuda_0",
+     "TestMonolithicContactTet.test_with_cloth_and_cable_contact_cuda_0",
+     "TestMonolithicContactTet.test_zero_distance_with_tied_triangles_cuda_0",
+     "TestMonolithicContactTetGeometry.test_action_reaction_cuda_0",
+     "TestMonolithicContactTetGeometry.test_candidate_order_is_irrelevant_cuda_0",
+     "TestMonolithicContactTetGeometry.test_deep_penetration_is_recorded_cuda_0",
+     "TestMonolithicContactTetGeometry.test_false_inside_with_incomplete_candidates_is_recorded_cuda_0",
+     "TestMonolithicContactTetGeometry.test_fp32_signs_and_rounding_cuda_0",
+     "TestMonolithicContactTetGeometry.test_gradient_matches_finite_differences_cuda_0",
+     "TestMonolithicContactTetGeometry.test_incomplete_candidates_are_recorded_cuda_0",
+     "TestMonolithicContactTetGeometry.test_increments_are_exact_cuda_0",
+     "TestMonolithicContactTetGeometry.test_initial_check_inside_is_the_winding_number_cuda_0",
+     "TestMonolithicContactTetGeometry.test_initial_check_tilted_touching_is_recorded_cuda_0",
+     "TestMonolithicContactTetGeometry.test_initial_intersections_cuda_0",
+     "TestMonolithicContactTetGeometry.test_initial_triangle_depth_is_the_corner_depth_cuda_0",
+     "TestMonolithicContactTetGeometry.test_inside_element_is_closed_on_shared_faces_cuda_0",
+     "TestMonolithicContactTetGeometry.test_inside_element_slack_is_capped_cuda_0",
+     "TestMonolithicContactTetGeometry.test_nonfinite_inputs_cuda_0",
+     "TestMonolithicContactTetGeometry.test_oracle_guards_cuda_0",
+     "TestMonolithicContactTetGeometry.test_planar_press_load_cuda_0",
+     "TestMonolithicContactTetGeometry.test_regions_are_continuous_cuda_0",
+     "TestMonolithicContactTetGeometry.test_response_matches_penalty_cuda_0",
+     "TestMonolithicContactTetGeometry.test_sign_switches_with_incomplete_candidates_cuda_0",
+     "TestMonolithicContactTetGeometry.test_signs_at_features_cuda_0",
+     "TestMonolithicContactTetGeometry.test_slivers_and_degenerate_triangles_cuda_0",
+     "TestMonolithicContactTetGeometry.test_tables_from_model_cuda_0",
+     "TestMonolithicContactTetGeometry.test_translation_changes_load_boundedly_cuda_0",
+     "TestMonolithicTetMultibody.test_actor_order_keeps_tets_contiguous_cuda_0",
+     "TestMonolithicTetMultibody.test_checkpoint_round_trip_cuda_0",
+     "TestMonolithicTetMultibody.test_component_boundary_is_validated_cuda_0",
+     "TestMonolithicTetMultibody.test_forced_stop_reports_each_tet_cuda_0",
+     "TestMonolithicTetMultibody.test_graph_matches_eager_fp32_cuda_0",
+     "TestMonolithicTetMultibody.test_interleaved_elements_cuda_0",
+     "TestMonolithicTetMultibody.test_interleaved_particle_ids_cuda_0",
+     "TestMonolithicTetMultibody.test_inversion_names_the_tet_cuda_0",
+     "TestMonolithicTetMultibody.test_per_tet_convergence_groups_cuda_0",
+     "TestMonolithicTetMultibody.test_radius_and_world_rules_cuda_0",
+     "TestMonolithicTetMultibody.test_tet_shape_pairs_split_by_tet_cuda_0",
+     "TestMonolithicTetMultibody.test_two_tets_are_adjacent_actors_cuda_0"
+    ]
+   },
+   "pr": [
+    "tet-stack/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/tet-contact",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tet_contact_e3_bin_frozen_v2.json",
+     "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "run_tet_contact",
+      "E3",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tet_contact_e3_bin_frozen_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+      "--tet-contact",
+      "method",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "tet_contact_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     [
+      "feature_verdict",
+      "tet-criteria",
+      "{output}/run/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 957
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/tet-contact/e1-stack",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/tet_contact_e1_stack_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "run_tet_contact",
+       "E1",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/tet_contact_e1_stack_frozen_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+       "--tet-contact",
+       "method",
+       "--precision",
+       "fp32",
+       "--device",
+       "cuda:0",
+       "--graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "tet_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "tet-criteria",
+       "{output}/run/criteria.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 256,
+     "role": "gate",
+     "open_items": [
+      "P9e-STACK-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/tet-contact/e2-balls",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/tet_contact_e2_balls_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "run_tet_contact",
+       "E2",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/tet_contact_e2_balls_frozen_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/tet_contact_method_frozen_v1.json",
+       "--tet-contact",
+       "method",
+       "--precision",
+       "fp32",
+       "--device",
+       "cuda:0",
+       "--graph",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "tet_contact_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/tet_contact_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "tet-criteria",
+       "{output}/run/criteria.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 150,
+     "role": "diagnostic",
+     "open_items": [
+      "P9e-E2-01"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rigid-stack",
+   "stage": "P6b",
+   "unit": {
+    "cpu": [
+     "TestFeatureSwitches.test_stack_measure_counts_a_missing_pair_reaction_as_no_load",
+     "TestFeatureSwitches.test_stack_without_box_pairs_keeps_only_ground_pairs",
+     "TestMonolithicRigidStack.test_rigid_stack_e2e_cpu",
+     "TestMonolithicRigidStack.test_rigid_stack_query_capture_cpu",
+     "TestRigidStackMonitoring.test_box_penetration",
+     "TestRigidStackMonitoring.test_monitor_failure_keeps_state",
+     "TestRigidStackMonitoring.test_predictor_fallback_diagnostics",
+     "TestRigidStackMonitoring.test_quality_failures"
+    ],
+    "cuda": [
+     "TestMonolithicRigidStack.test_rigid_stack_e2e_cuda_0",
+     "TestMonolithicRigidStack.test_rigid_stack_query_capture_cuda_0"
+    ]
+   },
+   "pr": [
+    "rigid-stack-short/fp32"
+   ],
+   "daily": null,
+   "exempt": {
+    "daily": {
+     "reason": "the 64-box scene runs every night inside the nightly stage job (outside the registry)",
+     "approved": "user 2026-12-07"
+    }
+   }
+  },
+  {
+   "id": "cable-friction",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestCableHitchRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestCableHitchRollout.test_halving_growth_and_bookkeeping",
+     "TestCableHitchRollout.test_last_step_is_clamped_to_the_end",
+     "TestCableHitchRollout.test_minimum_step_is_the_forks_rule",
+     "TestCableHitchRunnerRecord.test_a_failed_rollout_is_recorded_with_its_reason",
+     "TestCableHitchRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestCableHitchRunnerRecord.test_unknown_case_is_an_error",
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestFixture.test_core_clearance_and_overlap",
+     "TestFixture.test_still_rod_reports_no_passage_and_no_load",
+     "TestFixture.test_straight_start_and_guides",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestMonolithicCableFriction.test_lagged_planar_sliding",
+     "TestMonolithicCableFriction.test_published_sliding_force_and_zero_identity",
+     "TestMonolithicCableFriction.test_published_sliding_force_fp32",
+     "TestMonolithicCableFriction.test_published_sliding_force_fp32_completes",
+     "TestMonolithicCableFriction.test_self_contact_and_tangent",
+     "TestMonolithicCableFriction.test_unloaded_pair_has_no_shear",
+     "TestMonolithicCableFrictionGaps.test_disconnected_strands_of_one_cable_are_separate_patches",
+     "TestMonolithicCableFrictionGaps.test_fp32_near_zero_slip_is_finite_and_continuous",
+     "TestMonolithicCableFrictionGaps.test_friction_energy_counts_as_conservative",
+     "TestMonolithicCableFrictionGaps.test_invalid_step_size_is_rejected",
+     "TestMonolithicCableFrictionGaps.test_lagged_patches_survive_a_mid_step_refresh",
+     "TestMonolithicCableFrictionGaps.test_majorized_tangent_bounds_the_friction_energy",
+     "TestMonolithicCableFrictionGaps.test_patch_load_counts_a_straight_polyline_once",
+     "TestMonolithicCableFrictionGaps.test_patch_load_on_a_bent_target",
+     "TestMonolithicCableFrictionGaps.test_residual_is_the_energy_gradient",
+     "TestMonolithicCableFrictionGaps.test_reversal_is_measured_on_the_tangential_relative_slip",
+     "TestMonolithicCableFrictionGaps.test_tangent_majorizes_only_where_the_slip_reversed",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes",
+     "TestMonolithicCableFrictionPull.test_creep_below_the_limit",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_converges",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes",
+     "TestMonolithicCableFrictionSlidingOnset.test_final_validation_reproduces_the_loop_tangent",
+     "TestMonolithicCableFrictionSlidingOnset.test_sliding_strand_is_captured_within_the_iteration_budget",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecipe.test_a_recipe_that_disagrees_with_the_fixture_names_the_field",
+     "TestRecipe.test_recipe_matches_the_fixture_and_cases_differ_only_in_rope_friction",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestSpotTieFixture.test_an_incomplete_rollout_is_refused",
+     "TestSpotTieFixture.test_the_lace_starts_on_its_guides",
+     "TestSpotTieFixture.test_three_proof_pulls_then_rest",
+     "TestSpotTieLauncher.test_a_bad_frame_interval_is_refused",
+     "TestSpotTieLauncher.test_a_failed_rollout_is_recorded_with_its_reason_and_frames",
+     "TestSpotTieLauncher.test_the_record_names_its_source_and_keeps_frames",
+     "TestTraceReplay.test_replay_bound",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestMonolithicCableFriction.test_lagged_planar_sliding_cuda",
+     "TestMonolithicCableFrictionGaps.test_step_size_change_reuses_the_graph_cuda",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges_cuda",
+     "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes_cuda",
+     "TestMonolithicCableFrictionPull.test_creep_below_the_limit_cuda",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes_cuda",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64_cuda",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_converges_cuda",
+     "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes_cuda",
+     "TestMonolithicCableFrictionSlidingOnset.test_sliding_strand_is_captured_within_the_iteration_budget_cuda"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/cable-friction",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "cable_hitch",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "lock",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "cable_hitch",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "control",
+      "--output",
+      "{output}/control"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+      "--control",
+      "{output}/control"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 744
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/cable-friction/e1-control",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "cable_hitch",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e1_hitch_v1.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "control",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 307,
+     "role": "gate"
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   },
+   "known_failures": [
+    "P9c-TAN-01"
+   ]
+  },
+  {
+   "id": "contact-friction-coefficients",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestContactFrictionCoverage.test_cloth_friction_from_the_table_decides_energy_acceptance",
+     "TestContactFrictionCoverage.test_each_tet_body_has_its_own_key",
+     "TestContactFrictionCoverage.test_every_tet_body_shares_the_tet_coefficient",
+     "TestContactFrictionCoverage.test_fixed_triangles_without_tets_take_the_tet_side",
+     "TestContactFrictionCoverage.test_fp32_rejects_an_unrepresentable_cloth_coefficient",
+     "TestContactFrictionCoverage.test_fp32_rejects_unrepresentable_coefficients",
+     "TestContactFrictionCoverage.test_legacy_tet_samples_take_their_target",
+     "TestContactFrictionCoverage.test_self_collision_pairs",
+     "TestContactFrictionCoverage.test_tet_against_a_rigid_actor",
+     "TestContactFrictionCoverage.test_tet_body_keys_are_checked",
+     "TestContactFrictionCoverage.test_tet_contact_stays_frictionless",
+     "TestContactFrictionCoverage.test_two_cables_take_their_own_coefficient",
+     "TestContactFrictionCoverage.test_two_cloth_inputs_against_a_shape",
+     "TestContactFrictionCoverage.test_unreachable_cloth_override_is_rejected",
+     "TestContactFrictionCoverage.test_unused_tet_overrides_are_rejected",
+     "TestContactFrictionIdentity.test_the_table_binds_states_and_checkpoints",
+     "TestContactFrictionNumerics.test_cloth_pairs_take_their_table_entry",
+     "TestContactFrictionNumerics.test_each_pair_moves_with_its_own_coefficient",
+     "TestContactFrictionNumerics.test_pair_coefficient_sets_friction_and_rounding",
+     "TestContactFrictionNumerics.test_uniform_table_matches_global_mode",
+     "TestContactFrictionResolution.test_cloth_point_cloud_table",
+     "TestContactFrictionResolution.test_combination_rules_and_override_by_pair_kind",
+     "TestContactFrictionResolution.test_default_mode_adds_nothing",
+     "TestContactFrictionResolution.test_deformable_inputs_use_their_own_coefficient",
+     "TestContactFrictionResolution.test_friction_needs_a_velocity_scale",
+     "TestContactFrictionResolution.test_global_source_uses_the_global_coefficient_and_overrides",
+     "TestContactFrictionResolution.test_input_pairs_and_coefficients_are_validated",
+     "TestContactFrictionResolution.test_invalid_options_name_the_input",
+     "TestContactFrictionResolverChecks.test_bad_sample_tables_name_the_sample",
+     "TestContactFrictionResolverChecks.test_cloth_override_needs_inter_contact_and_shared_worlds",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionInclineRollout.test_bookkeeping_and_group_columns",
+     "TestFrictionInclineRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestFrictionInclineRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestFrictionInclineRunnerRecord.test_unknown_case_is_an_error",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestScene.test_clearance_sees_a_sunken_corner",
+     "TestScene.test_clearance_sees_each_support",
+     "TestScene.test_drawing_names_every_box_and_the_incline",
+     "TestScene.test_groups_start_on_their_surfaces",
+     "TestTraceReplay.test_replay_bound",
+     "TestUnreadMaterialWarning.test_warns_once_and_only_when_reading_the_model",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestContactFrictionNumerics.test_each_pair_moves_with_its_own_coefficient_cuda",
+     "TestContactFrictionNumerics.test_uniform_table_matches_global_mode_cuda"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/contact-friction-coefficients",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "friction_incline",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "material",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 39
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/contact-friction-coefficients/e2-material-stack-slide",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_incline",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e2_incline_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "material_stack_slide",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 28,
+     "role": "gate",
+     "open_items": [
+      "P9f-EDGE-01"
+     ]
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   }
+  },
+  {
+   "id": "angular-friction",
+   "stage": "P9f",
+   "unit": {
+    "cpu": [
+     "TestAngularFrictionLaw.test_energy_and_residual_match_finite_differences",
+     "TestAngularFrictionLaw.test_negative_coefficients_are_reported",
+     "TestAngularFrictionLaw.test_negative_weights_are_rejected_by_the_pool",
+     "TestAngularFrictionLaw.test_reversed_components_take_the_upper_bound",
+     "TestAngularFrictionLaw.test_single_pair_torque",
+     "TestAngularFrictionLaw.test_tangent_at_rest_is_exact",
+     "TestAngularFrictionLaw.test_tangent_is_the_gauss_newton_block",
+     "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude",
+     "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude_when_turning_together",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates",
+     "TestAngularFrictionMagnitude.test_pair_without_torsion_factor_does_not_raise_coordinates",
+     "TestAngularFrictionSolver.test_angular_failure_does_not_restart",
+     "TestAngularFrictionSolver.test_checkpoint_identity",
+     "TestAngularFrictionSolver.test_contact_start_failure_restarts_as_without_angular_friction",
+     "TestAngularFrictionSolver.test_coulomb_torque_per_step",
+     "TestAngularFrictionSolver.test_energy_acceptance_stays_variational",
+     "TestAngularFrictionSolver.test_final_validation_reproduces_the_loop_tangent",
+     "TestAngularFrictionSolver.test_floating_root_rows_are_world_torques",
+     "TestAngularFrictionSolver.test_link_publication_adds_joint_force",
+     "TestAngularFrictionSolver.test_new_contact_waits_for_the_next_step",
+     "TestAngularFrictionSolver.test_publication_adds_pair_torques",
+     "TestAngularFrictionSolver.test_restart_paths_agree",
+     "TestAngularFrictionSolver.test_same_tree_pairs_carry_no_common_row_torque",
+     "TestAngularFrictionSolver.test_scenes_without_angular_coefficients_build_nothing",
+     "TestAngularFrictionSolver.test_spin_stops_and_creeps",
+     "TestAngularFrictionSolver.test_stiff_stick_converges_in_one_step",
+     "TestAngularFrictionSolver.test_translational_friction_adds_to_the_pair_torque",
+     "TestAngularFrictionSolver.test_velocity_scale_is_validated",
+     "TestAngularKinematics.test_fp32_kinematics_follow_fp64",
+     "TestAngularKinematics.test_jacobian_matches_finite_differences",
+     "TestAngularKinematics.test_kinematics_failure_is_reported_per_call",
+     "TestAngularKinematics.test_relative_rotation",
+     "TestAngularKinematics.test_same_tree_pairs_drop_their_common_columns",
+     "TestAngularPairLoad.test_failed_contact_start_zeroes_every_pair",
+     "TestAngularPairLoad.test_resting_pairs_by_policy",
+     "TestAngularPairLoad.test_rotated_frames",
+     "TestAngularPairLoad.test_sample_weights_and_cancelling_normals",
+     "TestAngularPairLoad.test_two_patches_of_one_pair_merge",
+     "TestAngularPairTable.test_global_source_and_zero_coefficients_build_no_pairs",
+     "TestAngularPairTable.test_pair_kinds_coefficients_and_support",
+     "TestAngularPairTable.test_split_pair_samples_are_rejected",
+     "TestAngularPairTable.test_unrepresentable_coefficients_name_the_pair",
+     "TestAngularPairTable.test_velocity_scale_and_falloff_are_validated",
+     "TestCommandLine.test_a_control_from_another_commit_is_refused",
+     "TestCommandLine.test_control_identity_and_environment",
+     "TestCommandLine.test_every_earlier_judgement_is_kept",
+     "TestCommandLine.test_inconsistent_recipe_is_refused",
+     "TestCommandLine.test_kept_generations_pair_verdict_and_criteria",
+     "TestCommandLine.test_only_recipe_errors_are_reported_as_recipe_errors",
+     "TestCommandLine.test_pass_fail_and_diagnostic_on_run_directories",
+     "TestCommandLine.test_refused",
+     "TestCommandLine.test_report_labels_a_verdict_without_a_manifest_hash",
+     "TestCommandLine.test_report_lists_measurements_and_media",
+     "TestCommandLine.test_report_marks_stale_refused_and_unjudged_runs",
+     "TestCommandLine.test_unrecognized_kept_judgement_is_named",
+     "TestCommitBindings.test_acceptance_run_has_no_problem",
+     "TestCommitBindings.test_an_unreadable_commit_is_refused",
+     "TestCommitBindings.test_control_provenance",
+     "TestCommitBindings.test_each_non_acceptance_setting_is_diagnostic",
+     "TestCommitBindings.test_each_unbound_input_is_refused",
+     "TestCommitBindings.test_toolkit_location_variables_are_allowed",
+     "TestFrictionE4Report.test_a_bound_run_within_the_gates_is_still_no_pass",
+     "TestFrictionE4Report.test_a_gates_file_without_the_franka_gates_is_an_error",
+     "TestFrictionE4Report.test_an_unbound_run_says_why",
+     "TestFrictionE4Report.test_the_command_writes_the_report",
+     "TestFrictionE4Report.test_the_committed_recipe_is_read_from_git",
+     "TestFrictionRecipe.test_a_bad_recipe_names_its_field",
+     "TestFrictionRecipe.test_a_run_binds_its_recipe_from_start_to_end",
+     "TestFrictionRecipe.test_only_the_committed_frozen_recipe_in_a_clean_checkout_is_bound",
+     "TestFrictionRecipe.test_the_checkout_is_read_with_git",
+     "TestFrictionRecipe.test_the_e4_recipe_states_every_coefficient",
+     "TestFrictionRecipe.test_the_factory_sets_the_model_and_the_option",
+     "TestFrictionRecipe.test_the_imports_must_come_from_the_checkout",
+     "TestFrictionSpinRollRollout.test_angular_diagnostics_follow_the_pairs",
+     "TestFrictionSpinRollRollout.test_bookkeeping_and_the_clamped_last_step",
+     "TestFrictionSpinRollRollout.test_each_stop_path_is_a_recorded_reason",
+     "TestFrictionSpinRollRollout.test_settle_arrays_join_the_record",
+     "TestFrictionSpinRollRunnerRecord.test_a_failed_rollout_or_scene_is_recorded_with_its_reason",
+     "TestFrictionSpinRollRunnerRecord.test_a_stop_before_the_end_is_partial",
+     "TestFrictionSpinRollRunnerRecord.test_the_record_is_what_the_judge_reads",
+     "TestFrictionSpinRollRunnerRecord.test_unknown_case_is_an_error",
+     "TestInclineScene.test_material_mode_sets_every_group_pair",
+     "TestInclineScene.test_stack_group_is_measured_relative_to_its_plate",
+     "TestRates.test_a_plate_that_cannot_hold_is_a_recipe_error",
+     "TestRates.test_e2_groups",
+     "TestRates.test_e2_rejects_a_group_whose_expectation_contradicts_its_mu",
+     "TestRates.test_e3_cases",
+     "TestRates.test_e3_settle_is_judged",
+     "TestRates.test_every_gate_metric_is_measured",
+     "TestRates.test_negative_controls",
+     "TestRates.test_nonfinite_clearance_fails_the_penetration_gate",
+     "TestRates.test_plate_creep_matches_hand_computed_values",
+     "TestRecordBindings.test_a_modified_recipe_byte_is_refused",
+     "TestRecordBindings.test_each_untrustworthy_record_is_refused",
+     "TestRecordBindings.test_good_record_is_trusted",
+     "TestScene.test_a_nonfinite_settle_state_fails_the_scene",
+     "TestScene.test_a_settle_step_that_does_not_converge_fails_the_scene",
+     "TestScene.test_disc_clearance_is_its_lowest_vertex",
+     "TestScene.test_disc_needs_cuda_and_an_unknown_body_is_named",
+     "TestScene.test_incline_starts_at_rest_on_the_tilted_plane",
+     "TestScene.test_roll_starts_without_slip",
+     "TestScene.test_rollout_records_the_angular_pair",
+     "TestScene.test_settle_runs_before_the_initial_motion",
+     "TestScene.test_spin_starts_on_the_plane_turning_about_the_normal",
+     "TestTraceReplay.test_replay_bound",
+     "TestVerdict.test_gates_the_verdict_cannot_judge_are_errors",
+     "TestVerdict.test_negative_control",
+     "TestVerdict.test_pass_fail_pending_and_diagnostic",
+     "TestWindow.test_complete_window",
+     "TestWindow.test_each_broken_window_is_incomplete",
+     "TestWindow.test_failed_harness_is_incomplete_with_its_reason"
+    ],
+    "cuda": [
+     "TestAngularFrictionDevices.test_checkpoints_move_between_cpu_and_cuda",
+     "TestAngularFrictionDevices.test_cpu_and_cuda_agree",
+     "TestAngularFrictionDevices.test_disc_face_adds_its_lever_to_the_pair_torque_cuda",
+     "TestAngularFrictionDevices.test_graph_keys_and_storage_hold_across_dt_cuda",
+     "TestAngularFrictionDevices.test_new_contact_waits_for_the_next_step_cuda",
+     "TestAngularFrictionDevices.test_publication_cuda",
+     "TestAngularFrictionDevices.test_restart_paths_agree_cuda_graph",
+     "TestAngularFrictionDevices.test_stiff_stick_converges_in_one_step_cuda_graph",
+     "TestAngularFrictionLaw.test_single_pair_torque_cuda",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates_cuda",
+     "TestAngularFrictionSolver.test_coulomb_torque_per_step_cuda",
+     "TestAngularKinematics.test_jacobian_matches_finite_differences_cuda",
+     "TestAngularKinematics.test_relative_rotation_cuda",
+     "TestAngularPairLoad.test_resting_pairs_cuda",
+     "TestAngularPairLoad.test_rotated_frames_cuda",
+     "TestScene.test_disc_needs_cuda_and_an_unknown_body_is_named",
+     "TestSceneCUDA.test_disc_starts_flat_on_the_plane"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/angular-friction",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+     "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+    ],
+    "command": [
+     [
+      "friction_spin_roll",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "spin_sphere",
+      "--output",
+      "{output}/run"
+     ],
+     [
+      "friction_spin_roll",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "--method",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "--case",
+      "spin_sphere_off",
+      "--output",
+      "{output}/control"
+     ],
+     [
+      "friction_criteria",
+      "{output}/run",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+      "--control",
+      "{output}/control"
+     ],
+     [
+      "feature_verdict",
+      "friction-verdict",
+      "{output}/run/verdict.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 34
+   },
+   "extra": [
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-roll",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "roll",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "roll_off",
+       "--output",
+       "{output}/control"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json",
+       "--control",
+       "{output}/control"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 32,
+     "role": "gate",
+     "open_items": [
+      "P9f-TAU-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-incline-roll",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "incline_roll",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 23,
+     "role": "gate",
+     "open_items": [
+      "P9f-TAU-01"
+     ]
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-spin-disc",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "spin_disc",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 21,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-spin-disc-face",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "spin_disc_face",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 18,
+     "role": "gate"
+    },
+    {
+     "job": "stage::fp32::feature/angular-friction/e3-incline-hold",
+     "inputs": [
+      "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+      "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+      "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+     ],
+     "command": [
+      [
+       "friction_spin_roll",
+       "--recipe",
+       "scripts/monolithic_reference/fixtures/friction_e3_spin_roll_v2.json",
+       "--method",
+       "scripts/monolithic_reference/fixtures/friction_method_frozen_v1.json",
+       "--case",
+       "incline_hold",
+       "--output",
+       "{output}/run"
+      ],
+      [
+       "friction_criteria",
+       "{output}/run",
+       "--gates",
+       "scripts/monolithic_reference/fixtures/friction_gates_frozen_v2.json"
+      ],
+      [
+       "feature_verdict",
+       "friction-verdict",
+       "{output}/run/verdict.json",
+       "--expect-precision",
+       "fp32",
+       "--expect-device",
+       "cuda:0",
+       "--output",
+       "{output}/verdict.json"
+      ]
+     ],
+     "assets": [],
+     "expected_s": 32,
+     "role": "gate"
+    }
+   ],
+   "exempt": {
+    "pr": {
+     "reason": "no short friction case; guarded by the unit tier and the daily P9f E1-E3 (TT sync with the trunk)",
+     "approved": "user 2026-12-08"
+    }
+   }
+  }
+ ]
+}

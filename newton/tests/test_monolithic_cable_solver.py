@@ -296,6 +296,29 @@ class TestMonolithicCableSolver(unittest.TestCase):
             states.validate(state)
 
     def test_fp32_published_frames_stay_unit(self):
+        """Shortened ``test_fp32_published_frames_stay_unit_long``: publication renormalizes the anchor directors.
+
+        The step-start (anchor) directors are seeded 8e-7 longer than unit: inside the state check (1e-6), so the
+        seeded state is valid, and well above FP32 epsilon. Parallel transport keeps that length, so the directors
+        published after two steps are unit within FP32 epsilon, the long test's bound, only if publication
+        renormalizes them. Only the long version shows that 120 FP32 steps from exactly unit frames do not
+        accumulate transport rounding.
+        """
+        case = CableBenchmark("cantilever", segments=32, precision="fp32", device=self.device)
+        history = case.state._monolithic_coupled
+        directors = history.cable_ref_director.numpy().astype(float)
+        seeded = (directors / np.linalg.norm(directors, axis=1)[:, None] * (1 + 8e-7)).astype(np.float32)
+        for name in ("cable_ref_director", "cable_bound_ref_director"):
+            getattr(history, name).assign(seeded)
+        case.solver._states.validate(case.state)
+        eps = np.finfo(np.float32).eps
+        self.assertGreater(np.abs(np.linalg.norm(seeded.astype(float), axis=1) - 1).min(), eps)
+        for _ in range(2):
+            case.step()
+        directors = history.cable_ref_director.numpy().astype(float)
+        self.assertLess(np.abs(np.linalg.norm(directors, axis=1) - 1).max(), eps)
+
+    def test_fp32_published_frames_stay_unit_long(self):
         """Keep FP32 reference directors unit across steps instead of accumulating transport rounding."""
         case = CableBenchmark("cantilever", segments=32, precision="fp32", device=self.device)
         for _ in range(120):

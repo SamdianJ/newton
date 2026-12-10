@@ -155,6 +155,24 @@ def _gather(
         wp.atomic_max(error, 0, code)
 
 
+@cache
+def _band_type(dtype):
+    @wp.struct
+    class Band:
+        targets: wp.array[int]
+        offsets: wp.array[int]
+        kinds: wp.array[int]
+        elements: wp.array[int]
+        first: wp.array[int]
+        second: wp.array[int]
+        row_a: wp.array[int]
+        row_b: wp.array[int]
+        stretch: wp.array3d[dtype]
+        bend: wp.array3d[dtype]
+
+    return Band
+
+
 @wp.kernel
 def _band(
     batches: wp.array[Any],
@@ -327,3 +345,17 @@ class CableOperator:
             for kind, element, a, b, row_a, row_b in cable.entries():
                 result[row_a, row_b] += values[kind][element, a, b]
         return result
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.float32, wp.float64):
+        scalars = wp.array[dtype]
+        elements, gather = _record_types(dtype)
+        wp.overload(_element_apply, {"batches": wp.array[elements], "x": scalars, "scale": scalars})
+        wp.overload(_element_abs, {"batches": wp.array[elements], "coordinates": scalars})
+        wp.overload(_gather, {"batches": wp.array[gather], "scale": scalars, "out": scalars})
+        wp.overload(_band, {"batches": wp.array[_band_type(dtype)], "scale": scalars, "band": scalars})
+
+
+_declare_overloads()

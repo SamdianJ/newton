@@ -109,6 +109,12 @@ def main(argv=None):
     parser.add_argument("--use-cuda-graph", action="store_true")
     parser.add_argument("--mount", choices=MOUNTS)
     parser.add_argument("--self-collision", choices=("recipe", "off"), default="recipe")
+    parser.add_argument(
+        "--root-drive", choices=("recipe", "off"), default="recipe", help="off: zero floating-root drive gains"
+    )
+    parser.add_argument(
+        "--object-collision", choices=("recipe", "off"), default="recipe", help="off: the object collides with nothing"
+    )
     parser.add_argument("--max-steps", type=int)
     parser.add_argument(
         "--contact-factor-capacity",
@@ -172,6 +178,8 @@ def main(argv=None):
             use_cuda_graph=args.use_cuda_graph,
             mount=args.mount,
             self_collision=args.self_collision,
+            root_drive=args.root_drive,
+            object_collision=args.object_collision,
         )
         record = model_record(scene)
         write_json(args.output / "model.json", record)

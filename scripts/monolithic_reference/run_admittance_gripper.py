@@ -19,6 +19,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 
 import newton
 from scripts.monolithic_reference.admittance_control import AxisAdmittance
+from scripts.monolithic_reference.admittance_gates import limits
 
 DT = 0.002
 STEPS = 1000
@@ -26,9 +27,17 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 class AdmittanceGripper:
-    """Drive two prismatic fingers in SI coordinates using signed reaction forces."""
+    """Drive two prismatic fingers in SI coordinates using signed reaction forces.
 
-    def __init__(self, *, device="cpu", precision="fp64"):
+    ``control="off"`` is a negative control (stage TT pr tier): the admittance controllers never advance, so the
+    fingers hold their start position and apply no force."""
+
+    control_mode = "admittance"  # also for scenes built without __init__ (the publication contract tests)
+
+    def __init__(self, *, device="cpu", precision="fp64", control="admittance"):
+        if control not in ("admittance", "off"):
+            raise ValueError(f"control must be 'admittance' or 'off', got {control!r}")
+        self.control_mode = control
         builder = newton.ModelBuilder(gravity=(0, 0, 0))
         cfg = builder.ShapeConfig(density=0, margin=0, has_particle_collision=False)
         self.fingers, self.origins, self.axes = [], [], []
@@ -90,7 +99,7 @@ class AdmittanceGripper:
         target = 0.1 if phase == "low-force" else 0.2 if phase == "high-force" else 0.0
         before = [(controller.position, controller.velocity) for controller in self.controllers]
         guarded = [False, False]
-        if self.feedback is not None:
+        if self.feedback is not None and self.control_mode == "admittance":
             if not self.feedback["valid"] or self.feedback["generation"] <= self.last_generation:
                 raise ValueError("Admittance requires fresh published contact feedback")
             for i, controller in enumerate(self.controllers):
@@ -176,16 +185,21 @@ def evaluate(rows):
             for r in rows
         )
     }
+    limit = limits("gripper")
     for phase in ("low-force", "high-force"):
         values = metrics[phase]
         gates[phase] = (
             values["samples"] == 75
-            and values["maximum_force_error_N"] <= 0.005
-            and values["maximum_speed_m_s"] <= 0.001
+            and values["maximum_force_error_N"] <= limit["force_error_max_N"]
+            and values["maximum_speed_m_s"] <= limit["speed_max_m_s"]
         )
-    gates["penetration"] = metrics["maximum_penetration_m"] is not None and metrics["maximum_penetration_m"] <= 0.001
+    gates["penetration"] = (
+        metrics["maximum_penetration_m"] is not None and metrics["maximum_penetration_m"] <= limit["penetration_max_m"]
+    )
     gates["release"] = (
-        len(release) == 75 and metrics["release_force_N"] <= 0.005 and metrics["release_minimum_gap_m"] >= 0.0005
+        len(release) == 75
+        and metrics["release_force_N"] <= limit["release_force_max_N"]
+        and metrics["release_minimum_gap_m"] >= limit["release_gap_min_m"]
     )
     return metrics, gates
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check sparse-content reuse and recovery at asynchronous PCG boundaries."""
 
+import gc
 import unittest
 from unittest.mock import patch
 
@@ -239,12 +240,34 @@ def test_graph_submission_failures(test, device):
         wp.synchronize_stream(plan._bound_stream)
 
 
+def test_plan_outliving_its_workspace(test, device):
+    """A plan refers to its workspace weakly: once the workspace is gone a failed solve still raises its own error,
+    and binding again names the missing workspace."""
+    runner = _runner(device)
+    runner.solve()
+    plan = runner.workspace._masked_pcg_plan
+    plan.set_solve_parameters(regularization=runner.workspace._lambda)
+    del runner
+    gc.collect()
+    test.assertIsNone(plan._workspace_ref())
+
+    def failed_enqueue(observer):
+        raise ValueError("injected enqueue")
+
+    with patch.object(plan, "_enqueue_solve", failed_enqueue), test.assertRaisesRegex(ValueError, "injected"):
+        plan.enqueue_solve()
+    test.assertTrue(plan._failed)
+    test.assertFalse(plan._in_flight)
+    with test.assertRaisesRegex(RuntimeError, "linear workspace this PCG plan was bound to no longer exists"):
+        plan.set_solve_parameters(regularization=0.0)
+
+
 class TestPcgPlanLifecycle(unittest.TestCase):
     pass
 
 
 for device in get_test_devices():
-    for function in (test_sparse_content_reuse, test_enqueue_and_collect_failures):
+    for function in (test_sparse_content_reuse, test_enqueue_and_collect_failures, test_plan_outliving_its_workspace):
         add_function_test(TestPcgPlanLifecycle, function.__name__, function, devices=[device])
     if device.is_cuda:
         add_function_test(

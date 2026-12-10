@@ -2121,7 +2121,79 @@ def edge_bound(h):
     return float(np.max((l / h) / (1.0 + np.exp((np.hypot(h, l) - h) / DISTANCE_SMOOTHING))))
 
 
+def coplanar_neighbour_tilt(test, device, heights, *, edge_points, vertex_points):
+    """Sweep the edge (vertex and P1Q3 samples, ``edge_points`` offsets) and the valence-6 vertex (two directions,
+    ``vertex_points`` offsets) of the flat plate at each of ``heights`` in FP64 and FP32; see
+    ``test_coplanar_neighbour_tilts_the_force_boundedly_long`` for the bounds."""
+    vertices, tets, edges, valence = flat_target()
+    top = vertices[:, 2].max()
+    a, b = (vertices[i, :2] for i in edges[0])
+    middle = 0.5 * (a + b)
+    along = (b - a) / np.linalg.norm(b - a)
+    across = np.array([-along[1], along[0]])
+    centre = int(np.flatnonzero(valence == 6)[0])
+    lines = []
+    jacobian_tolerance = {"fp64": 1e-12, "fp32": JACOBIAN_TOLERANCE_FP32}
+    for precision in PRECISIONS:
+        for h in heights:
+            bound = edge_bound(h)
+            width = np.sqrt(2.0 * h * DISTANCE_SMOOTHING)
+            sample = np.array([*middle, top + h])
+            for kind, probe in (("vertex", probe_tet(sample)), ("P1Q3", plate_tet(middle, top + h))):
+                with test.subTest(precision=precision, h=h, sample=kind, near="edge"):
+                    ratios, terms, error = sweep_ratio(
+                        device,
+                        precision,
+                        (vertices, tets),
+                        probe,
+                        sample,
+                        across,
+                        np.linspace(-3, 3, edge_points) * width,
+                    )
+                    test.assertTrue((terms == 2).all())
+                    test.assertLessEqual(error, jacobian_tolerance[precision])
+                    lines.append(
+                        f"{precision} h={h:g} {kind} edge: max {ratios.max():.6f}, B {bound:.6f}, J error {error:.2e}"
+                    )
+                    test.assertLessEqual(ratios.max(), bound * (1.0 + 1e-4))
+                    test.assertGreaterEqual(ratios.max(), 0.98 * bound)
+            apex = np.array([*vertices[centre, :2], top + h])
+            for angle in (0.0, 2.356):
+                with test.subTest(precision=precision, h=h, near="vertex", angle=angle):
+                    direction = np.array([np.cos(angle), np.sin(angle)])
+                    ratios, terms, error = sweep_ratio(
+                        device,
+                        precision,
+                        (vertices, tets),
+                        probe_tet(apex),
+                        apex,
+                        direction,
+                        np.linspace(-3, 3, vertex_points) * width,
+                    )
+                    test.assertEqual(int(terms.max()), 6)
+                    test.assertLessEqual(error, jacobian_tolerance[precision])
+                    lines.append(
+                        f"{precision} h={h:g} vertex {angle}: max {ratios.max():.6f} = {ratios.max() / bound:.3f} B, "
+                        f"J error {error:.2e}"
+                    )
+                    test.assertLessEqual(ratios.max(), 2.0 * bound)
+    print("tet contact coplanar tilt (" + str(device) + "):\n  " + "\n  ".join(lines), file=sys.stderr)
+
+
 def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
+    """Shortened ``test_coplanar_neighbour_tilts_the_force_boundedly_long``: only h = 0.1 mm (the largest bound and
+    the largest FP32 error), with 61 points over +-3 sqrt(2 h kappa) in the edge and the vertex sweeps (offset 0
+    included).
+
+    Keeps every assertion of the long test at that height, in FP64 and FP32, for both sample kinds swept across the
+    edge (two window terms everywhere, the Jacobian columns equal to the oracle's at every 5th point, the largest
+    ratio within [0.98 B, B]) and both directions through the valence-6 vertex (six terms, the Jacobian, below
+    2 B). Only the long version checks h = 0.25 and 0.4 mm and resolves the sweeps finely (241 and 121 points),
+    which keeps more margin on the 0.98 B lower check (61 points reach about 0.992 B)."""
+    coplanar_neighbour_tilt(test, device, (1.0e-4,), edge_points=61, vertex_points=61)
+
+
+def test_coplanar_neighbour_tilts_the_force_boundedly_long(test, device):
     """Plan PR3s review round 1, MAJOR 1 (measurement): on a flat target the soft minimum also takes the coplanar
     neighbour of the nearest triangle into the window, and the force tilts away from the shared edge.
 
@@ -2142,53 +2214,7 @@ def test_coplanar_neighbour_tilts_the_force_boundedly(test, device):
     directions stays below 2 B(h). At every 5th point the sample's Jacobian columns equal the oracle's
     (``soft_min_response``; 1e-12 in FP64, ``JACOBIAN_TOLERANCE_FP32`` in FP32). The measured ratios are written to
     stderr."""
-    vertices, tets, edges, valence = flat_target()
-    top = vertices[:, 2].max()
-    a, b = (vertices[i, :2] for i in edges[0])
-    middle = 0.5 * (a + b)
-    along = (b - a) / np.linalg.norm(b - a)
-    across = np.array([-along[1], along[0]])
-    centre = int(np.flatnonzero(valence == 6)[0])
-    lines = []
-    jacobian_tolerance = {"fp64": 1e-12, "fp32": JACOBIAN_TOLERANCE_FP32}
-    for precision in PRECISIONS:
-        for h in (1.0e-4, 2.5e-4, 4.0e-4):
-            bound = edge_bound(h)
-            width = np.sqrt(2.0 * h * DISTANCE_SMOOTHING)
-            sample = np.array([*middle, top + h])
-            for kind, probe in (("vertex", probe_tet(sample)), ("P1Q3", plate_tet(middle, top + h))):
-                with test.subTest(precision=precision, h=h, sample=kind, near="edge"):
-                    ratios, terms, error = sweep_ratio(
-                        device, precision, (vertices, tets), probe, sample, across, np.linspace(-3, 3, 241) * width
-                    )
-                    test.assertTrue((terms == 2).all())
-                    test.assertLessEqual(error, jacobian_tolerance[precision])
-                    lines.append(
-                        f"{precision} h={h:g} {kind} edge: max {ratios.max():.6f}, B {bound:.6f}, J error {error:.2e}"
-                    )
-                    test.assertLessEqual(ratios.max(), bound * (1.0 + 1e-4))
-                    test.assertGreaterEqual(ratios.max(), 0.98 * bound)
-            apex = np.array([*vertices[centre, :2], top + h])
-            for angle in (0.0, 2.356):
-                with test.subTest(precision=precision, h=h, near="vertex", angle=angle):
-                    direction = np.array([np.cos(angle), np.sin(angle)])
-                    ratios, terms, error = sweep_ratio(
-                        device,
-                        precision,
-                        (vertices, tets),
-                        probe_tet(apex),
-                        apex,
-                        direction,
-                        np.linspace(-3, 3, 121) * width,
-                    )
-                    test.assertEqual(int(terms.max()), 6)
-                    test.assertLessEqual(error, jacobian_tolerance[precision])
-                    lines.append(
-                        f"{precision} h={h:g} vertex {angle}: max {ratios.max():.6f} = {ratios.max() / bound:.3f} B, "
-                        f"J error {error:.2e}"
-                    )
-                    test.assertLessEqual(ratios.max(), 2.0 * bound)
-    print("tet contact coplanar tilt (" + str(device) + "):\n  " + "\n  ".join(lines), file=sys.stderr)
+    coplanar_neighbour_tilt(test, device, (1.0e-4, 2.5e-4, 4.0e-4), edge_points=241, vertex_points=121)
 
 
 def funnel(radius=3.0e-3, depth=1.5e-4, height=3.0e-3, ring=6):
@@ -2466,6 +2492,7 @@ for _test in (
     test_support_width_and_truncation,
     test_dense_vertex_warns_and_overflows,
     test_coplanar_neighbour_tilts_the_force_boundedly,
+    test_coplanar_neighbour_tilts_the_force_boundedly_long,
     test_truncated_curvature_matches_reference,
     test_zero_distance_with_tied_triangles,
     test_one_term_windows_match_pr3a,

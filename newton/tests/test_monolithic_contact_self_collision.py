@@ -346,16 +346,16 @@ def test_box_grid_faces_in_steps(test, device):
     test.assertEqual(loaded, {"A-self", "A-static"})
 
 
-def test_edge_contact_linear_solves(test, device):
-    """Crossed cube tips closing edge on edge: the field's curvature near box edges makes the tangent
-    indefinite, yet every step converges and every linear solve succeeds without regularization retries
-    (no non-positive curvature; CUDA runs the production PCG). Measured: 150/150 SUCCESS, 0 retries in both precisions on CPU and CUDA."""
+def edge_contact_linear_solves(test, device, *, clear_steps=None):
+    """Close the crossed cube tips for up to 150 steps in both precisions with every step converged and every linear
+    solve successful without regularization retries; with ``clear_steps``, stop once the edges have touched and then
+    carried no contact force for that many consecutive steps."""
     options = {"pcg_mode": "production"} if wp.get_device(device).is_cuda else {}
     for precision in ("fp64", "fp32"):
         with test.subTest(precision=precision):
             run = make_solver(two_branch_tree(device, tip="cross", gap=2e-3, rate=0.5), precision, **options)
             state, control = run.create_state(dt=H), run.create_control()
-            loaded, solves = 0.0, 0
+            loaded, solves, clear = 0.0, 0, 0
             for _ in range(150):
                 run.step(state, state, control, dt=H)
                 stats = run.last_stats
@@ -366,9 +366,32 @@ def test_edge_contact_linear_solves(test, device):
                 solves += len(attempts)
                 test.assertLessEqual({a["status"] for a in attempts}, {"SUCCESS"}, attempts)
                 test.assertEqual(stats.regularization_retries, 0)
-                loaded = max(loaded, float(np.abs(run.get_contact_forces(state).joint_force).max()))
+                force = float(np.abs(run.get_contact_forces(state).joint_force).max())
+                loaded = max(loaded, force)
+                clear = clear + 1 if loaded > 0.0 and force == 0.0 else 0
+                if clear == clear_steps:
+                    break
             test.assertGreater(loaded, 0.0, "the edges never touched")
             test.assertGreater(solves, 0)
+
+
+def test_edge_contact_linear_solves_long(test, device):
+    """Crossed cube tips closing edge on edge: the field's curvature near box edges makes the tangent
+    indefinite, yet every step converges and every linear solve succeeds without regularization retries
+    (no non-positive curvature; CUDA runs the production PCG). Measured: 150/150 SUCCESS, 0 retries in both precisions on CPU and CUDA."""
+    edge_contact_linear_solves(test, device)
+
+
+def test_edge_contact_linear_solves(test, device):
+    """Shortened ``test_edge_contact_linear_solves_long``: each precision stops once the edges have touched and then
+    carried no contact force for 5 consecutive steps (cap 150). Measured on CPU: contact in steps 29-106 in both
+    precisions, so the run stops after 112 of the 150 steps.
+
+    Keeps every per-step assertion of the long test (convergence, every linear solve SUCCESS, no regularization
+    retries) over the approach, the whole edge-on-edge contact and its release, and the end checks (the edges
+    touched, at least one linear solve), in FP64 and FP32 with the production PCG on CUDA. Only the long version
+    runs the free motion of the separated tips after the release."""
+    edge_contact_linear_solves(test, device, clear_steps=5)
 
 
 def test_crossed_box_edges(test, device):
@@ -638,6 +661,7 @@ for _test in (
     test_box_grid_samples,
     test_crossed_box_edges,
     test_edge_contact_linear_solves,
+    test_edge_contact_linear_solves_long,
     test_box_grid_faces_in_steps,
     test_rest_overlap_fails_everywhere,
     test_precompression_report,

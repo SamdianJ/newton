@@ -104,8 +104,15 @@ class TestAllegroAsset(unittest.TestCase):
         )
 
         def solver(option):
+            # The recipes' bound (floating_hand_e3_fist_v1.json): without it the pool holds 3 x 1.2 M samples, about
+            # 19.6 GB on the CPU. The assertions below count pairs and samples, which the bound does not change.
             return SolverMonolithic(
-                model, friction_velocity_scale=0.01, contact_stiffness=1e9, joint_terms=terms, self_collision=option
+                model,
+                friction_velocity_scale=0.01,
+                contact_stiffness=1e9,
+                joint_terms=terms,
+                self_collision=option,
+                contact_factor_capacity=600000,
             )
 
         with self.assertRaisesRegex(ValueError, r"rest overlap.*palm_link.*link_13\.0"):

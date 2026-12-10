@@ -485,3 +485,58 @@ class CableObjective:
         if not np.isfinite(energy).all() or not np.isfinite(residual).all() or not np.isfinite(matrix).all():
             raise ValueError("Nonfinite cable energy or derivatives")
         return energy, residual, matrix
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        scalars2d = wp.array2d[dtype]
+        scalars3d = wp.array3d[dtype]
+        wp.overload(_difference, {"x": vectors, "anchor": vectors, "out": vectors})
+        wp.overload(
+            _edges,
+            {
+                "step": vectors,
+                "anchor_x": vectors,
+                "anchor_d": vectors,
+                "rest_edges": vectors,
+                "lengths0": scalars,
+                "ea": dtype,
+                "tangent": vectors,
+                "director": vectors,
+                "lengths": scalars,
+                "energy": scalars,
+                "residual": scalars2d,
+                "rounding": scalars2d,
+                "matrix": scalars3d,
+            },
+        )
+        wp.overload(
+            _bend_twist,
+            {
+                "anchor_theta": scalars,
+                "theta_step": scalars,
+                "step": vectors,
+                "anchor_x": vectors,
+                "anchor_d": vectors,
+                "anchor_phi": scalars,
+                "tangent": vectors,
+                "director": vectors,
+                "lengths": scalars,
+                "dual": scalars,
+                "rest_strain": vectors,
+                "bending": scalars2d,
+                "gj": dtype,
+                "phi_out": scalars,
+                "energy": vectors,
+                "jacobian": scalars3d,
+                "residual": scalars2d,
+                "rounding": scalars2d,
+                "matrix": scalars3d,
+            },
+        )
+
+
+_declare_overloads()

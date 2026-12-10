@@ -15,6 +15,8 @@ from typing import Any
 
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 # Single-precision aliases of the generic 9x9 and 12x12 element matrices; the
 # functions below construct their matrices in the precision of their inputs.
 mat99 = wp.types.matrix(shape=(9, 9), dtype=wp.float32)

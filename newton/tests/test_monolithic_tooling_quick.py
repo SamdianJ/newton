@@ -4,9 +4,11 @@
 """Quick regression manifest, gates and runner error isolation."""
 
 import copy
+import gc
 import json
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -85,6 +87,15 @@ class TestQuickGates(unittest.TestCase):
         self.assertTrue(all(gate["passed"] for gate in result.values()), result)
         self.assertEqual(result["stopped_steps"]["value"], 1)
         self.assertEqual(result["penetration"]["value"], 0.001)
+
+    def test_grasp_reports_the_weight_its_limit_scales(self):
+        """The grasp gate carries the held object's weight, so a judge recomputes the limit (fraction x weight)."""
+        from scripts.monolithic_reference import tt_acceptance  # noqa: PLC0415
+
+        grasp = {"last_steps": 5, "ground_weight_fraction_max": 0.05}
+        result = evaluate(_rows(10), {**GATES, "grasp": grasp}, weight=2.5, expected_steps=10)
+        self.assertEqual((result["grasp"]["weight"], result["grasp"]["limit"]), (2.5, 0.05 * 2.5))
+        self.assertEqual(tt_acceptance.gate_problems("case", result, {"grasp": (grasp, "grasp")}), [])
 
     def test_failures(self):
         """Fail the stopped, hard-failure, penetration, completeness and grasp gates independently."""
@@ -236,6 +247,33 @@ class TestQuickScenesCUDA(unittest.TestCase):
         self.assertGreaterEqual(rows[-1]["penetration"], 0.0)
         self.assertIn(rows[-1]["predictor_fallbacks"], (0, 1))
         self.assertGreater(window.weight, 0.0)
+
+    def test_dropped_window_frees_its_solver(self):
+        """A window is not in a reference cycle: dropped, its solver is freed without the cyclic collector."""
+        from newton.examples.softbody.monolithic_recording import state_arrays  # noqa: PLC0415
+        from scripts.monolithic_reference.quick_scenes import FrankaWindow, SharpaWindow  # noqa: PLC0415
+
+        for name, window_type, inputs in (
+            ("sharpa", SharpaWindow, INPUTS / "sharpa/recorded-control.json"),
+            ("franka", FrankaWindow, INPUTS / "franka/sdf-cache"),
+        ):
+            with self.subTest(name):
+                if not inputs.exists():
+                    self.skipTest(f"requires {inputs}")
+                window = window_type("fp32", "cuda:0")
+                window.start(
+                    state_arrays(window.state), {"particle_mass": window.solver.model.particle_mass.numpy()}, 0
+                )
+                window.advance()
+                solver = weakref.ref(window.solver)
+                # Frames a first-use import keeps until a collection must not hold the window; nothing is dropped yet.
+                gc.collect()
+                gc.disable()
+                try:
+                    del window
+                    self.assertIsNone(solver(), f"the dropped {name} window still holds its solver")
+                finally:
+                    gc.enable()
 
 
 if __name__ == "__main__":

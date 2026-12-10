@@ -26,10 +26,11 @@ from scripts.monolithic_reference.workload_objective import replay_objective
 from scripts.monolithic_reference.workload_scene import build_scene, compare_arrays, set_control
 
 
-def test_pooled_workload(test, device):
-    """Record and recompute real pooled windows, all three hotspots and complete physical authority."""
-    for scene in ("tiny-contact", "actor-coupling-permuted"):
-        for graph in (False, True) if device.is_cuda else (False,):
+def pooled_workload(test, device, scenes, graphs):
+    """Record and recompute real pooled windows, all three hotspots and complete physical authority for each of
+    ``scenes`` and ``graphs``."""
+    for scene in scenes:
+        for graph in graphs:
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory) / "bundle"
                 manifest = record(
@@ -112,6 +113,25 @@ def test_pooled_workload(test, device):
                     test.assertTrue(all(s["seconds"] > 0 for s in measured["results"][0]["samples"]))
 
 
+def test_pooled_workload_long(test, device):
+    """Record and recompute real pooled windows, all three hotspots and complete physical authority."""
+    pooled_workload(
+        test, device, ("tiny-contact", "actor-coupling-permuted"), (False, True) if device.is_cuda else (False,)
+    )
+
+
+def test_pooled_workload(test, device):
+    """Shortened ``test_pooled_workload_long``: only the ``tiny-contact`` scene, eager on the CPU and with the CUDA
+    graph on CUDA.
+
+    Keeps every assertion of the long test for that scene: the recorded window and hotspot replays, the two-step
+    state against the recording, energy, residual, tangent and published forces against the complete oracle, the
+    pool-objective snapshot metadata and its rejected damaged inputs and metadata, and the benchmark. Only the long
+    version runs the ``actor-coupling-permuted`` scene (articulation, rigid and tet actors in a permuted layout) and,
+    on CUDA, the eager route as well."""
+    pooled_workload(test, device, ("tiny-contact",), (device.is_cuda,))
+
+
 def test_pooled_capture_accounting(test, device):
     """Count a real isolated fixed-BSR recapture without solver graph or PCG execution."""
     model, run, initial, _ = build_scene("tiny-contact", device=device, graph=True, contact_dataflow="pooled")
@@ -136,6 +156,9 @@ class TestContactPoolWorkload(unittest.TestCase):
 
 
 add_function_test(TestContactPoolWorkload, "test_pooled_workload", test_pooled_workload, devices=get_test_devices())
+add_function_test(
+    TestContactPoolWorkload, "test_pooled_workload_long", test_pooled_workload_long, devices=get_test_devices()
+)
 for _device in get_test_devices():
     if _device.is_cuda:
         add_function_test(

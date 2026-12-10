@@ -15,6 +15,8 @@ from ...geometry.sdf_texture import TextureSDFData
 from .contact_geometry import _mesh64
 from .smooth_sdf import SmoothSDF, SmoothSDFSet, sample_smooth
 
+wp.set_module_options({"enable_backward": False})
+
 
 def build_coefficients(values, spacing, representation):
     """Preserve node values on a z/y/x grid without changing its resolution."""

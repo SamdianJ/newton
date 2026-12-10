@@ -10,8 +10,10 @@ import warp as wp
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
+wp.set_module_options({"enable_backward": False})
 
-@wp.kernel(module="unique", module_options={"fuse_fp": False})
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
 def freeze_step_forces(
     body_f: wp.array[wp.spatial_vector],
     gravity: wp.array[wp.vec3],
@@ -245,3 +247,91 @@ def _coordinate_predictor(
     step[i] = h * v[i]
     out[coords[i]] = q[i] + step[i]
     vout[dofs[i]] = step[i] / h
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype, vector, matrix in ((wp.float32, wp.vec3f, wp.mat33f), (wp.float64, wp.vec3d, wp.mat33d)):
+        scalars = wp.array[dtype]
+        vectors = wp.array[vector]
+        matrices = wp.array[matrix]
+        vectors2d = wp.array2d[vector]
+        wp.overload(freeze_step_forces, {"mass": scalars, "force": vectors, "joint_force": scalars})
+        wp.overload(
+            particle_trial,
+            {
+                "accepted": vectors,
+                "xn": vectors,
+                "direction": scalars,
+                "alpha_arg": scalars,
+                "dt_arg": scalars,
+                "out": vectors,
+                "velocity": vectors,
+                "displacement": vectors,
+            },
+        )
+        wp.overload(
+            particle_predict,
+            {
+                "xn": vectors,
+                "vn": vectors,
+                "dt_arg": scalars,
+                "out": vectors,
+                "velocity": vectors,
+                "displacement": vectors,
+            },
+        )
+        wp.overload(
+            dynamic_diagonal,
+            {
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "rotations": matrices,
+                "mass": scalars,
+                "second": matrices,
+                "armature": scalars,
+                "dt": dtype,
+                "out": scalars,
+            },
+        )
+        wp.overload(
+            sparse_posterior,
+            {
+                "values": scalars,
+                "direction": scalars,
+                "residual": scalars,
+                "scale": scalars,
+                "regularization": scalars,
+                "original": scalars,
+                "regularization_term": scalars,
+                "error": scalars,
+                "magnitude": scalars,
+                "material": scalars,
+                "material_magnitude": scalars,
+            },
+        )
+        wp.overload(_scatter, {"matrix": scalars, "actor": scalars, "values": scalars, "diagonal": scalars})
+        wp.overload(
+            _coordinate_predictor,
+            {"q": scalars, "v": scalars, "h_arg": scalars, "out": scalars, "vout": scalars, "step": scalars},
+        )
+        for values in (scalars, vectors):
+            wp.overload(step_displacement, {"x": values, "xn": values, "out": values})
+        trial = {
+            "accepted_step": scalars,
+            "direction": scalars,
+            "alpha_arg": scalars,
+            "qn": scalars,
+            "h_arg": scalars,
+            "out": scalars,
+            "vout": scalars,
+            "step": scalars,
+        }
+        wp.overload(_coordinate_trial, trial)
+        if dtype == wp.float64:  # an FP32 direction with host scalars on FP64 coordinates
+            wp.overload(
+                _coordinate_trial, trial | {"direction": wp.array[wp.float32], "alpha_arg": dtype, "h_arg": dtype}
+            )
+
+
+_declare_overloads()

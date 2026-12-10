@@ -41,12 +41,39 @@ way: inside a cable only the lower edge index samples, between cables only the
 lower cable index samples.
 """
 
+from functools import cache
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from .contact import _penalty64
+
+
+# The cable contact tables (cable_contact builds them; cable_friction's kernels read them too).
+@cache
+def _table_type(dtype):
+    @wp.struct
+    class Tables:
+        # Segment j joins particles seg_a[j] -> seg_b[j]; prev/next are the neighbours in its cable or -1.
+        seg_a: wp.array[int]
+        seg_b: wp.array[int]
+        seg_cable: wp.array[int]
+        seg_prev: wp.array[int]
+        seg_next: wp.array[int]
+        seg_radius: wp.array[dtype]
+        seg_limit: wp.array[dtype]
+        # A sample lies on segment sample_edge at parameter sample_xi; in its own cable it may only
+        # target segment indices >= sample_min_self (precomputed in FP64; equal to the segment count
+        # when nothing is allowed).
+        sample_edge: wp.array[int]
+        sample_cable: wp.array[int]
+        sample_min_self: wp.array[int]
+        sample_xi: wp.array[dtype]
+        sample_weight: wp.array[dtype]
+
+    return Tables
+
 
 #: Gauss-Legendre nodes and weights on [0, 1] by samples per edge.
 GAUSS_RULES = {

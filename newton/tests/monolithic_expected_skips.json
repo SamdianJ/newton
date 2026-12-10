@@ -1,0 +1,237 @@
+{
+ "schema": 1,
+ "description": "Tests that may skip at run time in a unit kind for an environmental reason (an external asset, a CUDA-only path of a CPU-registered test). Skips by a decorator are expected without an entry; any other skip in a unit run is unexpected (scripts/monolithic_reference/test_tiers.py).",
+ "skips": [
+  {
+   "id": "TestActorCoupling.test_device_equivalence_cuda",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CPU/CUDA equivalence requires CUDA"
+  },
+  {
+   "id": "TestClothSphereQuery.test_grouped_mesh_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh SDF textures require CUDA"
+  },
+  {
+   "id": "TestContactBatch.test_batch_graph_submission_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph submission check"
+  },
+  {
+   "id": "TestContactBatch.test_batch_mesh_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh SDF textures require CUDA"
+  },
+  {
+   "id": "TestContactFullOracle.test_mesh_input_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Model texture SDF construction requires CUDA"
+  },
+  {
+   "id": "TestContactMesh.test_mesh_contact_and_scale_gates_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh contact requires CUDA"
+  },
+  {
+   "id": "TestContactMesh.test_texture_geometry_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh SDF textures require CUDA; analytic CPU coverage is separate"
+  },
+  {
+   "id": "TestContactMetadata.test_compact_mesh_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Actor mesh target requires CUDA"
+  },
+  {
+   "id": "TestContactQuery.test_query_graph_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph requires CUDA"
+  },
+  {
+   "id": "TestContactSpatial.test_spatial_mesh_domain_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh SDF textures require CUDA"
+  },
+  {
+   "id": "TestContactSpatialAudit.test_owned_sdf_contract_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh texture ownership requires CUDA"
+  },
+  {
+   "id": "TestContactStreamOracle.test_mesh_stream_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Model texture SDF construction requires CUDA"
+  },
+  {
+   "id": "TestContactSweep.test_sweep_graph_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph requires CUDA"
+  },
+  {
+   "id": "TestCoupled.test_mesh_binding_graph_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Mesh SDF textures require CUDA"
+  },
+  {
+   "id": "TestCubeGrasp.test_real_hand_cube_attachment",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set real Sharpa assets for attachment checks"
+  },
+  {
+   "id": "TestGraspItAsset.test_fp32_initial_sweep",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_GRASPIT_ASSET_DIR for the external hand asset"
+  },
+  {
+   "id": "TestGraspItAsset.test_lift_axis_preserves_hand",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_GRASPIT_ASSET_DIR for the external hand asset"
+  },
+  {
+   "id": "TestGraspItAsset.test_source_fk_and_mass",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_GRASPIT_ASSET_DIR for the external hand asset"
+  },
+  {
+   "id": "TestGraspMount.test_mount_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR for real URDF import"
+  },
+  {
+   "id": "TestGraspMount.test_mount_cuda_0",
+   "kinds": [
+    "cuda-affected"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR for real URDF import"
+  },
+  {
+   "id": "TestManualAcceptance.test_collection_and_failures",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Manual launcher belongs to the external Monolithic workspace"
+  },
+  {
+   "id": "TestManualAcceptance.test_dry_run",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Manual launcher belongs to the external Monolithic workspace"
+  },
+  {
+   "id": "TestManualAcceptance.test_identity_and_output_refusals",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Manual launcher belongs to the external Monolithic workspace"
+  },
+  {
+   "id": "TestManualAcceptance.test_relative_environment_from_workspace",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Manual launcher belongs to the external Monolithic workspace"
+  },
+  {
+   "id": "TestMonolithicLinearReduction.test_reduction_graph_storage_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph capture requires CUDA"
+  },
+  {
+   "id": "TestMonolithicSharpaAssets.test_import_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR and NEWTON_SHARPA_CONTACT_DIR for real G5 assets"
+  },
+  {
+   "id": "TestMonolithicSharpaAssets.test_import_cuda_0",
+   "kinds": [
+    "cuda-affected"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR and NEWTON_SHARPA_CONTACT_DIR for real G5 assets"
+  },
+  {
+   "id": "TestMonolithicSharpaAssets.test_unvalidated_resolution_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR and NEWTON_SHARPA_CONTACT_DIR for real G5 assets"
+  },
+  {
+   "id": "TestMonolithicSharpaAssets.test_unvalidated_resolution_cuda_0",
+   "kinds": [
+    "cuda-affected"
+   ],
+   "reason": "Set NEWTON_SHARPA_ASSET_DIR and NEWTON_SHARPA_CONTACT_DIR for real G5 assets"
+  },
+  {
+   "id": "TestMonolithicTetSingleIdentity.test_quick_snapshot_layouts_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "the quick scene Models need CUDA (texture SDF build of the Franka/Sharpa meshes)"
+  },
+  {
+   "id": "TestPlasticBottle.test_initial_hand_clears_bottle_and_support",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Set NEWTON_GRASPIT_ASSET_DIR for the external hand asset"
+  },
+  {
+   "id": "TestSmoothSDF.test_graph_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "CUDA graph requires CUDA"
+  },
+  {
+   "id": "TestSmoothSDF.test_smooth_contact_cpu",
+   "kinds": [
+    "cpu-unit"
+   ],
+   "reason": "Full mesh contact keeps the existing CUDA texture prerequisite"
+  }
+ ]
+}

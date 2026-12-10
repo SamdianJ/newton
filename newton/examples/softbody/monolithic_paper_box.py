@@ -8,6 +8,8 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 EDGE = 0.04
 CELLS = 6
 THICKNESS = 0.0003
@@ -90,6 +92,15 @@ def _intersections(x: wp.array[Any], triangles: wp.array2d[int], count: wp.array
     b2 = (wp.vec3d(x[triangles[j, 2]]) - origin) * scale
     if wp.intersect_tri_tri(a0, a1, a2, b0, b1, b2):
         wp.atomic_add(count, 0, 1)
+
+
+def _declare_overloads():
+    """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for vector in (wp.vec3f, wp.vec3d):
+        wp.overload(_intersections, {"x": wp.array[vector]})
+
+
+_declare_overloads()
 
 
 class PaperBoxMetrics:
