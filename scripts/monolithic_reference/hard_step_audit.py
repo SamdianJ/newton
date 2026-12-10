@@ -25,7 +25,10 @@ mean of ``perf_sample`` records of the same window (a quiet, uninstrumented timi
 - ``line_search``: the direction passed and no trial was accepted otherwise (a smooth objective the direction
   overshoots; a P9f-FRIC-01 candidate, whose slip-sign flips need a contact probe of the step);
 - ``factor``: no PCG attempt for that retry, so the regularized system failed to factor or set up;
-- ``linear_other``: any other linear failure.
+- ``linear_other``: any other linear failure;
+- ``domain``: the direction passed and every trial of the retry left the local domain or failed to evaluate (no
+  located trial record; ``problem.domain`` rejections leave none at all, they are counted from
+  ``line_search_iterations``).
 
 Retries the step counted beyond the last recorded one (a trailing factor failure) are ``unseen``. A stopped step's
 main cause is its most frequent failed-retry cause. A stopped step without failed retries is ``switch_cycle`` when
@@ -36,11 +39,16 @@ consecutive pairs (the iterate crosses an energy step back and forth); ``stagnat
 Times: a stopped step's whole time goes to its main cause (``primary``) and is also split over its failed retries
 in proportion to their count (``weighted``). The failed-retry causes of every step, converged ones included, are
 also counted by publication (``retry_causes_by_publication``): a change to the globalization affects those too.
+``rescues`` lists every step, of any publication, in which a retry above 0 was accepted after a line search of the
+same iteration met an energy step, split by whether the step had already accepted a trial before that iteration:
+an early stop at such a line search changes the steps of ``after_acceptance`` and cannot apply to the others.
 
 ``run`` refuses a checkout whose ``newton/`` or ``scripts/`` tree is not clean or scene modules imported from
-elsewhere, and records the tool's sha256 and the source hashes before and after the window. ``classify`` refuses a
-record of another schema or a window that did not run all its steps, and its summary carries the record's
-identity, tool hash and source check (the inputs ``perf_acceptance e4`` binds).
+elsewhere, records the tool's sha256 and refuses a window during which the checkout's sources (all of
+``newton/_src``, ``scripts/monolithic_reference`` and the Monolithic examples) changed. ``classify`` refuses a record
+of another schema, a window that did not run all its steps or changed sources, and its summary carries the record's
+identity, tool hash, case and precision (the inputs ``perf_acceptance e4`` binds); quiet timing samples are bound by
+sha256.
 
 The step and cycle tests were written after looking at the sharpa-close records they classify (P10b PR-02); their
 thresholds are diagnostic choices, not gates.
@@ -67,6 +75,7 @@ CAUSES = (
     "line_search",
     "factor",
     "linear_other",
+    "domain",
     "unseen",
 )
 #: An energy change this many rounding allowances above zero is not rounding.
@@ -111,6 +120,7 @@ def step_record(index, row, stats, seconds):
         "seconds": seconds,
         "newton": int(stats.nonlinear_iterations),
         "retries": int(stats.regularization_retries),
+        "line_search_iterations": int(stats.line_search_iterations),
         "factor_failures": int(stats.factor_failure_count),
         "trials": [{k: t.get(k) for k in TRIAL_FIELDS} for t in v.get("trials", [])],
         "attempts": [
@@ -163,9 +173,9 @@ def sha256(path):
 
 
 def source_hashes(root):
-    """sha256 of the solver, the reference scripts and the Monolithic examples of a checkout."""
+    """sha256 of ``newton/_src``, the reference scripts and the Monolithic examples of a checkout."""
     root = Path(root)
-    paths = sorted((root / "newton/_src/solvers/monolithic").glob("*.py"))
+    paths = sorted((root / "newton/_src").rglob("*.py"))
     paths += sorted((root / "scripts/monolithic_reference").glob("*.py"))
     paths += sorted((root / "newton/examples/softbody").glob("monolithic_*.py"))
     return {str(p.relative_to(root)): sha256(p) for p in paths}
@@ -217,6 +227,8 @@ def run_audit(case_id, precision, device="cuda:0"):
     before = source_hashes(found["checkout"])
     report = {"schema": SCHEMA, "identity": found, **collect(case_id, precision, device)}
     report["source_unchanged"] = source_hashes(found["checkout"]) == before
+    if not report["source_unchanged"]:
+        raise ValueError(f"{found['checkout']}: sources changed while the window ran")
     return report
 
 
@@ -233,7 +245,7 @@ def apply_timing(report, samples):
         series.append(seconds)
     for index, record in enumerate(report["records"]):
         record["seconds"] = sum(s[index] for s in series) / len(series)
-    report["timing"] = {"source": "perf_sample", "samples": [str(p) for p in samples]}
+    report["timing"] = {"source": "perf_sample", "samples": {str(p): sha256(p) for p in samples}}
 
 
 def _located(trials):
@@ -271,8 +283,10 @@ def retry_causes(record):
                 causes.append("direction_posterior")
             elif attempt.get("failure_reason"):
                 causes.append("linear_other")
+            elif not groups.get(key):
+                causes.append("domain")
             else:
-                causes.append("line_search_jump" if energy_step(groups.get(key, [])) else "line_search")
+                causes.append("line_search_jump" if energy_step(groups[key]) else "line_search")
     unseen = record["retries"] - sum(last.values())
     if unseen < 0:
         raise ValueError(
@@ -302,6 +316,25 @@ def energy_step(trials):
     return (a > 0) == (b > 0) and abs(a) >= PLATEAU * abs(b)
 
 
+def rescues(record):
+    """(iteration, accepted retry, whether a trial was accepted in an earlier iteration) for every iteration in which
+    a retry above 0 was accepted after a line search of that iteration met an energy step."""
+    trials = _located(record["trials"])
+    groups = defaultdict(list)
+    for t in trials:
+        groups[(t["iteration"], t["retry"])].append(t)
+    found = []
+    for iteration in sorted({i for i, _ in groups}):
+        accepted = [r for (i, r), ts in groups.items() if i == iteration and any(t.get("accepted") for t in ts)]
+        if not accepted or min(accepted) == 0:
+            continue
+        retry = min(accepted)
+        if any(energy_step(groups[(iteration, r)]) for r in range(retry) if (iteration, r) in groups):
+            earlier = any(t.get("accepted") for t in trials if t["iteration"] < iteration)
+            found.append((iteration, retry, earlier))
+    return found
+
+
 def switch_cycle(record):
     """Whether the step's full-step trials cross an energy step back and forth (see the module notes)."""
     first = {}
@@ -329,6 +362,8 @@ def check_record(report):
     missing = [k for k in ("identity", "expected_steps", "records", "source_unchanged") if k not in report]
     if missing:
         raise ValueError(f"record lacks {missing}")
+    if report["source_unchanged"] is not True:
+        raise ValueError("the checkout's sources changed while the window ran")
     if len(report["records"]) != report["expected_steps"]:
         last = report["records"][-1]["publication"] if report["records"] else None
         raise ValueError(
@@ -344,9 +379,15 @@ def classify(report, record_sha256=None):
     total = sum(r["seconds"] for r in records)
     steps, primary, weighted, counts = [], Counter(), Counter(), Counter()
     by_publication = defaultdict(Counter)
+    rescued = {"after_acceptance": [], "before_acceptance": []}
     for record in records:
         causes = retry_causes(record)
         by_publication[record["publication"]].update(causes)
+        for iteration, retry, earlier in rescues(record):
+            key = "after_acceptance" if earlier else "before_acceptance"
+            rescued[key].append(
+                {"step": record["step"], "publication": record["publication"], "iteration": iteration, "retry": retry}
+            )
         if record["publication"] != "STOPPED_ACCEPTED":
             continue
         if causes:
@@ -399,7 +440,9 @@ def classify(report, record_sha256=None):
             for name in names
         },
         "retry_causes_by_publication": {k: dict(v) for k, v in sorted(by_publication.items())},
-        "domain_failures": sum(len(r["trials"]) - len(_located(r["trials"])) for r in records),
+        "rescues": rescued,
+        "evaluation_failures": sum(len(r["trials"]) - len(_located(r["trials"])) for r in records),
+        "domain_rejections": sum(r["line_search_iterations"] - len(r["trials"]) for r in records),
         "stopped": steps,
     }
 

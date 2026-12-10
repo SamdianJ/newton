@@ -43,6 +43,7 @@ def step(attempts=(), trials=(), *, retries=0, seconds=1.0, publication="STOPPED
         "seconds": seconds,
         "newton": 2,
         "retries": retries,
+        "line_search_iterations": len(trials),
         "factor_failures": 0,
         "attempts": list(attempts),
         "trials": list(trials),
@@ -123,7 +124,37 @@ class TestHardStepAudit(unittest.TestCase):
         trials = [{"accepted": False, "domain_failure": "nonfinite"}, trial(0, 0, accepted=True)]
         record = step([attempt(0, 0)], trials)
         self.assertEqual(self.causes(record), {})
-        self.assertEqual(audit.classify(report([record]))["domain_failures"], 1)
+        self.assertEqual(audit.classify(report([record]))["evaluation_failures"], 1)
+
+    def test_retry_whose_trials_all_left_the_domain(self):
+        # Retry 0's eight trials were rejected by problem.domain, which records nothing; retry 1 was accepted.
+        record = step([attempt(0, 0), attempt(0, 1)], [trial(0, 1, accepted=True)], retries=1)
+        record["line_search_iterations"] = 9
+        self.assertEqual(self.causes(record), {"domain": 1})
+        self.assertEqual(audit.classify(report([record]))["domain_rejections"], 8)
+
+    def test_rescues_split_by_earlier_acceptance(self):
+        jump = line_search(1, 0, [4.2e-6, 4.2e-6])
+        after = step(
+            [attempt(0, 0), attempt(1, 0), attempt(1, 1)],
+            [trial(0, 0, accepted=True), *jump, trial(1, 1, accepted=True)],
+            retries=1,
+            publication="CONVERGED",
+            index=1,
+        )
+        before = step(
+            [attempt(0, 0), attempt(0, 1)],
+            [*line_search(0, 0, [4.2e-6, 4.2e-6]), trial(0, 1, accepted=True)],
+            retries=1,
+            index=2,
+        )
+        rescued = audit.classify(report([after, before]))["rescues"]
+        self.assertEqual(
+            rescued["after_acceptance"], [{"step": 1, "publication": "CONVERGED", "iteration": 1, "retry": 1}]
+        )
+        self.assertEqual(
+            rescued["before_acceptance"], [{"step": 2, "publication": "STOPPED_ACCEPTED", "iteration": 0, "retry": 1}]
+        )
 
     def test_iteration_that_never_reached_the_pcg(self):
         # Iteration 1 failed to factor at all eight levels: seven counted retries and retry 0, none recorded.
@@ -241,6 +272,8 @@ class TestHardStepAudit(unittest.TestCase):
             audit.classify(report([step(publication="HARD_FAILURE")], expected=270))
         with self.assertRaisesRegex(ValueError, "lacks"):
             audit.classify({k: v for k, v in report([step()]).items() if k != "source_unchanged"})
+        with self.assertRaisesRegex(ValueError, "sources changed"):
+            audit.classify({**report([step()]), "source_unchanged": False})
 
     def test_run_refuses_a_dirty_checkout_or_foreign_modules(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,6 +301,7 @@ class TestHardStepAudit(unittest.TestCase):
                 paths.append(path)
             audit.apply_timing(record, paths)
             self.assertEqual([r["seconds"] for r in record["records"]], [2.0, 4.0])
+            self.assertEqual(record["timing"]["samples"], {str(p): audit.sha256(p) for p in paths})
             paths[0].write_text(json.dumps({"status": "OK", "measurement": {"step_seconds": [1.0]}}))
             with self.assertRaisesRegex(ValueError, "1 step times for 2"):
                 audit.apply_timing(record, paths)

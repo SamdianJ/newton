@@ -583,6 +583,8 @@ class _MonolithicProblem:
 
     def evaluate(self, state, dt, *, build_tangent):
         solver = self.solver
+        # Every evaluation changes the solver's last-evaluation identity (``_iterate_token``).
+        solver._evaluation_count += 1
         self._set_timestep(dt)
         self._bind_evaluation()
         buffers = self._buffers(state)

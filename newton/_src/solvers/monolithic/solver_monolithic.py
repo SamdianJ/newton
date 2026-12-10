@@ -383,6 +383,7 @@ class SolverMonolithic(SolverBase):
         self._coupled_publish_policy = publish_policy
         self._stopped_failure = None
         self._converged_energy = self._converged_token = None
+        self._evaluation_count = 0
         material_model, mass_mode = options.material_model.value, options.mass_mode.value
         self._pcg_mode = options.pcg_mode
         if tet_actor is None and tet_rest_density is not None:
@@ -1633,13 +1634,17 @@ class SolverMonolithic(SolverBase):
         self._gauges.project(self)
 
     def _iterate_token(self):
-        """Identify the iterate and the last evaluation and assembly: the accepted state object, the step's
-        assemblies, trials and contact evaluations so far."""
+        """Identify the iterate and the last evaluation and assembly: the accepted state object and whether it was
+        the last one evaluated, the solver's evaluations, the step's assemblies and trials, and the contact
+        evaluation and candidate generations."""
         return (
             id(self._accepted),
+            getattr(self, "_current_state", None) is self._accepted,
+            self._evaluation_count,
             self._metrics["matrix_assembly_count"],
             len(self._variational["trials"]),
             getattr(self._contact, "evaluation_generation", None),
+            getattr(self._contact, "candidate_generation", None),
         )
 
     def _validate_final(self, dt, status):
@@ -1648,7 +1653,8 @@ class SolverMonolithic(SolverBase):
         A converged step was evaluated, assembled and assessed at this iterate by the Newton loop's last round,
         with the same contact candidates and nothing changed since; repeating that gives the same numbers, so the
         loop's energy and verdict are reused. The verdict is reused only while ``_iterate_token`` still matches the
-        one taken with it: any later evaluation, assembly, trial or accepted-state swap re-evaluates. Any other
+        one taken with it: any later evaluation, assembly, trial, candidate refresh or accepted-state swap
+        re-evaluates. A direct write into the accepted state's arrays is not seen. Any other
         publishable stop re-evaluates its iterate here.
         """
         energy, self._converged_energy = self._converged_energy, None

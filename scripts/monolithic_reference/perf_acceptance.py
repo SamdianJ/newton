@@ -1096,6 +1096,14 @@ def e4(a_dir, b_dir, e1_run, expect_b):
                     findings.add("REFUSED", f"{side} {case}: {group} is not of the clean E1 side-{side} checkout")
                 if record.get("source_unchanged") is not True or not record.get("tool_sha256"):
                     findings.add("REFUSED", f"{side} {case}: {group} records no tool or an unconfirmed source")
+            hard = data["hard_steps"] or {}
+            spec = protocol["items"].get(case) or {}
+            if hard.get("case") != spec.get("case") or hard.get("precision") != spec.get("precision"):
+                findings.add(
+                    "REFUSED",
+                    f"{side} {case}: hard_steps is of {hard.get('case')} {hard.get('precision')}, "
+                    f"not of the item's {spec.get('case')} {spec.get('precision')}",
+                )
             for group in ("breakdown", "nsys"):
                 if (data[group] or {}).get("protocol_sha256") != protocol_sha:
                     findings.add("REFUSED", f"{side} {case}: {group} was measured with another protocol")

@@ -220,6 +220,10 @@ def assert_reuse_matches_repetition(test, device, precision, names):
         with test.subTest(scene=name, precision=precision):
             rows, records = run_steps(build, device, precision=precision)
             old_rows, old_records = run_steps(build, device, precision=precision, repeat_final=True)
+            # The comparison must cover converged steps (and the restart, where the scene has one).
+            test.assertTrue(any(r[0] == "CONVERGED" and r[1] >= 1 for r in rows), (name, rows))
+            if name == "restart":
+                test.assertEqual(rows[0][3], 1, "the first measured step must restart from its start")
             test.assertEqual([(r[0], r[1], r[3]) for r in rows], [(r[0], r[1], r[3]) for r in old_rows])
             for step, (new, old) in enumerate(zip(records, old_records, strict=True)):
                 counters, old_counters = new.pop("counters"), old.pop("counters")
@@ -255,24 +259,29 @@ def test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32(tes
 
 
 def test_stale_verdict_is_validated_again(test, device):
-    """A verdict whose iterate was evaluated or assembled again after it is not reused: the final validation
-    re-evaluates (one more assembly) and the step still converges."""
-    run, state, control, dt, steps = coupled(device)
-    iterate = run._iterate_articulation
+    """A verdict whose iterate was evaluated (with or without an assembly) after it is not reused: the final
+    validation re-evaluates (one more assembly) and the step still converges."""
+    for assemble in (True, False):
+        with test.subTest(assemble=assemble):
+            run, state, control, dt, steps = coupled(device)
+            iterate = run._iterate_articulation
 
-    def evaluated_again(dt_):
-        status = iterate(dt_)
-        run._problem.evaluate_accepted(dt_)
-        run._problem.linearize(run._metrics["nonlinear_iterations"])
-        return status
+            def evaluated_again(dt_, iterate=iterate, run=run, assemble=assemble):
+                status = iterate(dt_)
+                if assemble:
+                    run._problem.evaluate_accepted(dt_)
+                    run._problem.linearize(run._metrics["nonlinear_iterations"])
+                else:
+                    run._problem.evaluate(run._accepted, dt_, build_tangent=False)
+                return status
 
-    with patch.object(run, "_iterate_articulation", evaluated_again):
-        for _ in range(steps):
-            run.step(state, state, control, dt=dt)
-            stats = run.last_stats
-            test.assertTrue(stats.converged, stats.failure_reason)
-            # The loop's rounds, the extra assembly above and the final validation's own.
-            test.assertEqual(stats.matrix_assembly_count, stats.nonlinear_iterations + 3)
+            with patch.object(run, "_iterate_articulation", evaluated_again):
+                for _ in range(steps):
+                    run.step(state, state, control, dt=dt)
+                    stats = run.last_stats
+                    test.assertTrue(stats.converged, stats.failure_reason)
+                    # The loop's rounds, the extra assembly (if any) and the final validation's own.
+                    test.assertEqual(stats.matrix_assembly_count, stats.nonlinear_iterations + 2 + int(assemble))
 
 
 def test_comparison_sees_one_ulp(test, device):

@@ -1256,7 +1256,12 @@ class TestPerfBreakdownVerdict(TimingCase):
             folder.mkdir(parents=True)
             for key, value in data.items():
                 if value is not None:
-                    (folder / f"{key}.json").write_text(json.dumps(copy.deepcopy(value)))
+                    written = copy.deepcopy(value)
+                    if key == "hard_steps" and "case" not in written:
+                        # The audit summary names the quick case and precision it classified.
+                        item = draft()["items"][case]
+                        written.update(case=item["case"], precision=item["precision"])
+                    (folder / f"{key}.json").write_text(json.dumps(written))
         return self.r.root / name
 
     def judge(self, a, b, *, e1_run=None, expect_b=B_HEAD, cases=("franka-grasp", "sharpa-close-fp32")):
@@ -1279,6 +1284,16 @@ class TestPerfBreakdownVerdict(TimingCase):
         a, b = self.case("A", 100.25), self.case("B", 60.0)
         a["hard_steps"]["causes"] = b["hard_steps"]["causes"] = {}
         self.assertEqual(self.judge(a, b)["verdict"], "FAIL")
+
+    def test_hard_steps_of_another_case_or_precision_are_refused(self):
+        b = self.case("B", 60.0)
+        b["hard_steps"].update(case="sharpa-close-fp32", precision="fp32")
+        result = self.judge(self.case("A", 100.25), b)
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertTrue(any("not of the item's franka-grasp" in m for m in messages(result)), messages(result))
+        b = self.case("B", 60.0)
+        b["hard_steps"].update(case="franka-grasp", precision="fp64")
+        self.assertEqual(self.judge(self.case("A", 100.25), b, cases=("franka-grasp",))["verdict"], "REFUSED")
 
     def test_different_tools_are_refused(self):
         b = self.case("B", 60.0)
