@@ -284,6 +284,64 @@ def test_apply_solves_with_the_factor(test, device):
             np.testing.assert_array_equal(replay.numpy(), result.numpy())
 
 
+def test_short_cable_cuda_apply(test, device):
+    """Only short FP32 cables use a single launch, with the same per-row operation order."""
+    for lengths, expected_single in (((320, 0, 17), True), ((321, 10), False)):
+        data = _synthetic(np.random.default_rng(5), lengths)
+        case = _Run(device, wp.float32, data)
+        test.assertEqual(case.factor(regularization=0.1), 0)
+        rhs = wp.array(np.random.default_rng(9).normal(size=len(data["inverse"])), dtype=wp.float32, device=device)
+        result = wp.full(rhs.size, 7.0, dtype=wp.float32, device=device)
+        with patch.object(wp, "launch", wraps=wp.launch) as launch:
+            case.pre.apply(rhs, result)
+        test.assertEqual(launch.call_count == 1, expected_single)
+        actual = result.numpy().view(np.uint32).copy()
+        workspace = case.pre.block_rhs.numpy().view(np.uint32).copy()
+        result.fill_(7.0)
+        case.pre.block_rhs.fill_(-5.0)
+        case.pre._apply_levels(rhs, result, case.pre.active)
+        np.testing.assert_array_equal(actual, result.numpy().view(np.uint32))
+        np.testing.assert_array_equal(workspace, case.pre.block_rhs.numpy().view(np.uint32))
+
+
+def test_short_cable_cuda_factor(test, device):
+    """Compare every active and skipped shift slot to the level-by-level factorization."""
+    for lengths, short in (((320, 0, 17, 1), True), ((321, 10), False)):
+        data = _synthetic(np.random.default_rng(11), lengths, shifted=0)
+        actual = _Run(device, wp.float32, data)
+        reference = _Run(device, wp.float32, data)
+        reference.pre._single_block_cables = False
+        test.assertEqual(actual.factor(), reference.factor())
+        test.assertGreater(actual.pre.used_shift.numpy()[0], 0.0)
+        with patch.object(wp, "launch", wraps=wp.launch) as launches:
+            actual.pre._factor_blocks(wp.float32(0.0), wp.float32(0.0), actual.status)
+        # Each round is one kernel, then shift selection and adoption run once.
+        test.assertEqual(launches.call_count == 4, short)
+        reference.pre._factor_blocks(wp.float32(0.0), wp.float32(0.0), reference.status)
+        for field in (
+            "first_code",
+            "first_pending",
+            "retry_code",
+            "retry_pending",
+            "block_factor",
+            "block_coupling",
+            "block_left",
+            "block_right",
+            "retry_factor",
+            "retry_coupling",
+            "retry_left",
+            "retry_right",
+            "used_shift",
+            "chosen",
+            "step_shift_max",
+        ):
+            with test.subTest(lengths=lengths, field=field):
+                test.assertEqual(
+                    getattr(actual.pre, field).numpy().tobytes(), getattr(reference.pre, field).numpy().tobytes()
+                )
+        test.assertEqual(actual.status.numpy().tobytes(), reference.status.numpy().tobytes())
+
+
 def test_retried_cable_matches_a_first_attempt_at_its_shift(test, device):
     """A cable factored in the retry round equals, bit for bit, a first-round factor at the shift it chose."""
     for dtype in (wp.float32, wp.float64):
@@ -497,6 +555,18 @@ class TestCablePreconditioner(unittest.TestCase):
 
 
 devices = get_test_devices()
+add_function_test(
+    TestCablePreconditioner,
+    "test_short_cable_cuda_apply",
+    test_short_cable_cuda_apply,
+    devices=[d for d in devices if d.is_cuda],
+)
+add_function_test(
+    TestCablePreconditioner,
+    "test_short_cable_cuda_factor",
+    test_short_cable_cuda_factor,
+    devices=[d for d in devices if d.is_cuda],
+)
 for _test in (
     test_apply_solves_with_the_factor,
     test_factor_reproduces_the_shifted_band,

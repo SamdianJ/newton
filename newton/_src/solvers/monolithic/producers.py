@@ -3,7 +3,7 @@
 
 """Step contract shared by every monolithic physical producer."""
 
-from functools import cache
+from functools import cache, partial
 from typing import Any, Protocol
 
 import numpy as np
@@ -21,6 +21,7 @@ from .rigid_pose import _pose_coordinates, _pose_difference
 from .solver_types import _StepFailure
 from .state_checks import scalar_view
 from .tet_assembly import TetScatterBuffers, assemble_tet_residual_tangent
+from .tet_precision import _limit_tet_seed, _reject_tet_seeds
 
 wp.set_module_options({"enable_backward": False})
 
@@ -369,6 +370,43 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
+        # Drive prediction writes scalar coordinates only (coords >= 0); BALL rotations and mimic followers are
+        # advanced from the predicted leaders below.
+        if solver._options.joint_initial_guess in ("implicit_drive", "contact_balanced_drive"):
+            wp.launch(
+                kernels._drive_predictor,
+                k.count,
+                [
+                    obj.qn,
+                    obj.vn,
+                    dt,
+                    k.coord_map,
+                    k.dof_map,
+                    accepted.joint_q,
+                    accepted.joint_qd,
+                    solver._joint_step(accepted),
+                    obj.params,
+                    obj.qt,
+                    obj.vt,
+                    obj.damping,
+                    obj.armature,
+                    obj.joint_force,
+                    obj.force,
+                    k.mass,
+                    k.second,
+                    k.rotations,
+                    k.jt,
+                    k.jw,
+                    k.jac_offsets,
+                    k.body_dof_starts,
+                    k.dof_body_starts,
+                    k.dof_body_ends,
+                    history.contact_joint_force,
+                    history.force_valid,
+                    int(solver._options.joint_initial_guess == "contact_balanced_drive"),
+                ],
+                device=device,
+            )
         if k.relative_rotation_count:
             self._advance_relative_pose(solver, accepted, accepted, solver._delta, predict=True)
         if solver._mimic is not None:
@@ -661,6 +699,10 @@ class TetProducer(_Producer):
 
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
+        self.seed_policy = solver._options.tet_initial_guess
+        self.rejected_seeds = (
+            wp.zeros(1, dtype=int, device=solver.model.device) if self.seed_policy == "feasible_velocity" else None
+        )
         self.energies = ((solver._tet, "parts", None),)
         message = "Invalid tet candidate"
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
@@ -694,6 +736,11 @@ class TetProducer(_Producer):
 
     def begin_step(self, solver, state_in):
         accepted = solver._accepted
+        if self.seed_policy == "previous_position":
+            wp.copy(accepted.particle_q, state_in.particle_q)
+            accepted.particle_qd.zero_()
+            solver._displacement(accepted).zero_()
+            return
         wp.launch(
             kernels.particle_predict,
             solver.model.particle_count,
@@ -708,6 +755,30 @@ class TetProducer(_Producer):
             ],
             device=solver.model.device,
         )
+
+        if self.rejected_seeds is not None:
+            self.rejected_seeds.zero_()
+            dx = solver._displacement(accepted)
+            model = solver.model
+            wp.launch(
+                _reject_tet_seeds,
+                model.tet_count,
+                [
+                    state_in.particle_q,
+                    dx,
+                    model.tet_indices,
+                    model.tet_poses,
+                    solver._dtype(solver._guard),
+                    self.rejected_seeds,
+                ],
+                device=model.device,
+            )
+            wp.launch(
+                _limit_tet_seed,
+                model.particle_count,
+                [state_in.particle_q, dx, accepted.particle_q, accepted.particle_qd, self.rejected_seeds],
+                device=model.device,
+            )
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         wp.launch(
@@ -1057,10 +1128,13 @@ class ContactProducer(_Producer):
         surface = contact._batch.material_surface
         if surface is not None:
             try:
-                surface.update(state, solver._displacement(state), check=False)
+                surface.evaluate(state, solver._displacement(state))
             except ValueError as error:
                 raise _StepFailure(solver.Status.NONFINITE, str(error)) from error
-        contact.evaluate(
+        evaluate = contact.evaluate
+        if solver._contact_spatial and contact._trial_buffers is not None and not reference_mode:
+            evaluate = partial(contact.evaluate_newton, state, not build_tangent)
+        evaluate(
             state.particle_q,
             k.poses,
             k.com,

@@ -544,32 +544,26 @@ class MonolithicLinearWorkspace:
             except RuntimeError:
                 status = MonolithicLinearStatus.BSR_BUILD_FAILURE
         if status == MonolithicLinearStatus.SUCCESS:
-            # Finite local terms can overflow during owner or duplicate reductions.
-            for matrix in (self.k_global_scalar_bsr, self.ax_internal_bsr3):
-                if matrix.nrow:
-                    wp.launch(
-                        _validate_bsr_finite,
-                        matrix.nrow,
-                        [matrix.offsets, matrix.values, self._global.status],
-                        device=self.device,
-                    )
-            wp.launch(
-                _validate_aq_finite,
-                self.aq_actor_dense.shape,
-                [self.aq_actor_dense, self._global.status],
-                device=self.device,
-            )
-            wp.launch(
-                _pack_assembly_result,
-                1,
-                [
-                    self._global.status,
-                    self.k_global_scalar_bsr.offsets,
-                    self.ax_internal_bsr3.offsets,
-                    self._assembly_result,
-                ],
-                device=self.device,
-            )
+            cache = self._segment_graphs
+            if self.dtype == wp.float32 and cache is not None and cache.enabled:
+                global_matrix = self.k_global_scalar_bsr
+                internal_matrix = self.ax_internal_bsr3
+                cache.run(
+                    "assembly_validate",
+                    (global_matrix.nrow, internal_matrix.nrow),
+                    (
+                        global_matrix.offsets,
+                        global_matrix.values,
+                        internal_matrix.offsets,
+                        internal_matrix.values,
+                        self.aq_actor_dense,
+                        self._global.status,
+                        self._assembly_result,
+                    ),
+                    self._validate_assembled_values,
+                )
+            else:
+                self._validate_assembled_values()
             result = self._assembly_result.numpy()
             status = MonolithicLinearStatus(int(result[0]))
             if status == MonolithicLinearStatus.SUCCESS:
@@ -580,6 +574,34 @@ class MonolithicLinearWorkspace:
             generation,
             *counts,
             *nnz,
+        )
+
+    def _validate_assembled_values(self):
+        # Finite local terms can overflow during owner or duplicate reductions.
+        for matrix in (self.k_global_scalar_bsr, self.ax_internal_bsr3):
+            if matrix.nrow:
+                wp.launch(
+                    _validate_bsr_finite,
+                    matrix.nrow,
+                    [matrix.offsets, matrix.values, self._global.status],
+                    device=self.device,
+                )
+        wp.launch(
+            _validate_aq_finite,
+            self.aq_actor_dense.shape,
+            [self.aq_actor_dense, self._global.status],
+            device=self.device,
+        )
+        wp.launch(
+            _pack_assembly_result,
+            1,
+            [
+                self._global.status,
+                self.k_global_scalar_bsr.offsets,
+                self.ax_internal_bsr3.offsets,
+                self._assembly_result,
+            ],
+            device=self.device,
         )
 
     def _current(self, generation) -> bool:
@@ -730,6 +752,7 @@ class MonolithicLinearWorkspace:
 
         SAME_GENERATION reuses only the last successful solution array for this
         unchanged K/D/S. Lambda may change, but requires refactorization first.
+        REFINED_BANDED tries a small FP32 shell factorization before PCG.
         Every solve recomputes its initial true residual, including warm starts.
         Both PCG modes run the same masked kernels; the diagnostic mode only
         records every checkpoint's true-residual group norms.

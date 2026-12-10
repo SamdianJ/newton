@@ -71,7 +71,7 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
             self._rhs,
             self._y,
             generation=self._generation,
-            warm_start=MonolithicPcgWarmStart.ZERO,
+            warm_start=(MonolithicPcgWarmStart[self._options.pcg_initial_guess.upper()]),
             config=pcg,
             delta=self._delta,
         )
@@ -183,8 +183,14 @@ def iterate(solver, dt):
             reference = problem.freeze_reference(residual)
         else:
             problem.refresh()
-            e, residual, absolute = problem.evaluate_accepted(dt)
-        scale = problem.linearize(iteration)
+            e, residual, absolute = problem.evaluate_accepted(dt, check_physical_bound=True)
+        if iteration and problem.meets_physical_bound and problem.side_conditions():
+            # The predictor reference is frozen for the step. The full publication pass
+            # assembles this candidate and checks every physical row and finite tangent.
+            # Row bounds do not see hard-constraint feasibility, which assess also requires.
+            self._metrics["nonlinear_iterations"] = iteration
+            return self.Status.SUCCESS
+        scale = problem.linearize(iteration, search=True)
         self._reference_residual = reference
         assessment = measure(self, residual, reference, scale)
         merit = assessment.merit
@@ -233,9 +239,7 @@ def iterate(solver, dt):
                 if trial is None or not problem.domain(self._accepted, self._trial):
                     continue
                 te, _, ta = trial
-                trial_value = problem.merit()
-                effective = problem.difference(self._accepted, self._trial)
-                slope_dot, weighted, moved = problem.trial_summary(residual, effective)
+                trial_value, effective, slope_dot, weighted, moved = problem.trial_metrics(residual)
                 slope = slope_dot / alpha
                 # Rounding allowances in the selected precision for energy, merit and slope.
                 allowance = native(128) * eps

@@ -396,11 +396,18 @@ class ActorTable:
     """Tet number ``k`` of each Model tetrahedron. Not part of :meth:`layout_payload` or ``identity``."""
 
     @classmethod
-    def from_model(cls, model, *, actor_order=None, materials=None):
+    def from_model(cls, model, *, actor_order=None, materials=None, floating_drive_joints=()):
         """Classify mechanical trees and independently owned rigid/material actors."""
         types, qs, vs, ts = _joint_layout(model)
         starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
         parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+        driven_roots = set()
+        for joint in floating_drive_joints:
+            if type(joint) is not int or joint < 0 or joint >= len(types) or joint in driven_roots:
+                raise ValueError("Expected unique floating-drive joint indices")
+            if types[joint] != JointType.FREE or parents[joint] != -1:
+                raise ValueError("A floating drive requires a world-root FREE joint")
+            driven_roots.add(joint)
         flags, worlds = model.body_flags.numpy(), model.body_world.numpy()
         shape_bodies = model.shape_body.numpy()
         if np.any(shape_bodies < -1) or np.any(shape_bodies >= model.body_count):
@@ -458,6 +465,8 @@ class ActorTable:
                     or np.linalg.eigvalsh(second).min() < 0
                 ):
                     raise ValueError("FREE actors require positive physical mass and inertia")
+            if joints[0] in driven_roots:
+                kind = "articulation"
             coords = tuple(range(int(qs[start]), int(qs[end])))
             dofs = tuple(range(int(vs[start]), int(vs[end])))
             targets = tuple(range(int(ts[start]), int(ts[end])))

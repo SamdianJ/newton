@@ -731,6 +731,28 @@ def _contact_batch_sources(records: Any, selected: wp.array[int], prefix: wp.arr
 
 
 @wp.kernel
+def _check_ordered_stream_ids(
+    identities: wp.array[wp.uint64], count: wp.array[int], identity_count: wp.uint64, flags: wp.array[int]
+):
+    i = wp.tid()
+    n = count[0]
+    if n < 0 or n > identities.shape[0]:
+        if i == 0:
+            wp.atomic_or(flags, 0, 1)
+        return
+    if i < n:
+        key = identities[i]
+        if key >= identity_count:
+            wp.atomic_or(flags, 0, 2)
+        if i > 0:
+            previous = identities[i - 1]
+            if key == previous:
+                wp.atomic_or(flags, 0, 8)
+            elif key < previous:
+                wp.atomic_or(flags, 0, 2)
+
+
+@wp.kernel
 def _contact_stream_flags(records: Any, flags: wp.array[int]):
     records.flags[0] = records.flags[0] | flags[0]
 
@@ -1254,7 +1276,7 @@ class _ContactPool:
             wp.launch(_write_contacts, b, [a, out, indices, self._selected, self._prefix], device=self.device)
             wp.launch(_contact_batch_sources, b, [out, self._selected, self._prefix, base], device=self.device)
 
-    def finish(self):
+    def finish(self, *, _ordered_identities=False):
         """Check identities across all batches, then derive and publish one evaluation."""
         if not self._stream_started:
             raise ValueError("Begin a contact evaluation before finishing")
@@ -1275,16 +1297,36 @@ class _ContactPool:
         )
         self.graphs.run(
             "contact_stream_finish",
-            (self.candidate_capacity, self.capacity, self.max_support, self.identity_count, self.dtype, spans),
+            (
+                self.candidate_capacity,
+                self.capacity,
+                self.max_support,
+                self.identity_count,
+                self.dtype,
+                spans,
+                _ordered_identities,
+            ),
             buffers,
-            lambda: self._finish_stream(spans),
+            lambda: self._finish_stream(spans, _ordered_identities),
         )
         self._stream_started = False
 
-    def _finish_stream(self, spans):
+    def _finish_stream(self, spans, ordered_identities):
         identities, count, _, _ = self._stream
-        self._identity._reduce(self._zero_rows, identities, self._zero_rows, self._zero_values, count, span=spans[0])
-        wp.launch(_contact_stream_flags, 1, [self.records, self._identity.flags], device=self.device)
+        if ordered_identities:
+            # Native chunks cover disjoint consecutive ranges of the dense or
+            # sorted spatial identities. Check adjacent entries across chunk boundaries.
+            wp.launch(
+                _check_ordered_stream_ids,
+                max(1, spans[0]),
+                [identities, count, wp.uint64(self.identity_count), self.records.flags],
+                device=self.device,
+            )
+        else:
+            self._identity._reduce(
+                self._zero_rows, identities, self._zero_rows, self._zero_values, count, span=spans[0]
+            )
+            wp.launch(_contact_stream_flags, 1, [self.records, self._identity.flags], device=self.device)
         self._finish_records(spans=spans)
 
 

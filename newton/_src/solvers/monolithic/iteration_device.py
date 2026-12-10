@@ -198,6 +198,16 @@ def posterior(solver, error):
     return values
 
 
+def reduce_trial(solver, residual, effective):
+    wp.launch(
+        trial_rows,
+        residual.size,
+        [residual, solver._linear.scale, solver._delta, effective, solver._row_terms],
+        device=solver.model.device,
+    )
+    solver._group_reduction.reduce(solver._row_terms)
+
+
 def trial(solver, residual, effective):
     """Read slope, noise scale and actual per-group step norms together."""
     self = solver
@@ -205,8 +215,7 @@ def trial(solver, residual, effective):
     buffers = [residual, self._linear.scale, self._delta, effective, self._row_terms]
 
     def execute():
-        wp.launch(trial_rows, residual.size, buffers, device=self.model.device)
-        reduction.reduce(self._row_terms)
+        reduce_trial(self, residual, effective)
 
     self._graphs.run("nonlinear_trial", (), [*buffers, *reduction.buffers()], execute)
     return reduction.result.numpy()

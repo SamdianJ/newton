@@ -58,6 +58,29 @@ def _copy_pool_triplets(records: Any, triplets: Any, base: wp.array[int], worker
 
 
 @wp.kernel
+def _remove_negative_factors(
+    records: Any, values: wp.array[Any], status: wp.array[int], base: wp.array[int], groups: int
+):
+    thread = wp.tid()
+    lane = thread % 32
+    contact = thread // 32
+    if base[0] < 0 or status[0] != 0:
+        return
+    while contact < records.count[0]:
+        width = records.support_offsets[contact + 1] - records.support_offsets[contact]
+        count = width * width
+        first = base[0] + records.triplet_offsets[contact]
+        for axis in range(3):
+            weight = records.factor_weights[3 * contact + axis]
+            if weight < records.factor_weights.dtype(0):
+                for j in range(lane, count, 32):
+                    values[first + j] = values.dtype(0)
+            if weight != records.factor_weights.dtype(0):
+                first += count
+        contact += groups
+
+
+@wp.kernel
 def _pool_counts(records: Any, packet: wp.array[int]):
     packet[0] = records.count[0]
     packet[1] = records.used[0]
@@ -106,6 +129,37 @@ class _PooledContactObjective(ContactObjective):
             use_cuda_graph=use_cuda_graph,
             owned=True,
         )
+        # Numeric shape pairs use the same canonical endpoint order as the published dictionary.
+        samples = self.actor_samples
+        if samples.pair_kinds:
+            sources, targets = samples.source_shapes, samples.targets
+            self._wrench_flip = sources > targets
+            width = self.model.shape_count
+            pairs = np.minimum(sources, targets).astype(np.int64) * width + np.maximum(sources, targets)
+            # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face
+            # (face_tet), key = pair key * tet count + k. One tet keeps the trunk records without a "tet" key.
+            tet_count = sum(actor.kind == "tet" for actor in actors.actors)
+            split = tet_count if tet_count > 1 else 1
+            tets = np.zeros(len(pairs), dtype=np.int64)
+            if split > 1:
+                face_tet = np.asarray(actors.face_tet, dtype=np.int64)
+                tet_samples = np.flatnonzero(sources == -1)
+                faces = samples.faces[tet_samples].astype(np.int64)
+                owned = (faces >= 0) & (faces < len(face_tet))
+                tets[tet_samples[owned]] = face_tet[faces[owned]]
+                orphans = tet_samples[~owned | (tets[tet_samples] < 0)]
+                if orphans.size:
+                    raise ValueError(
+                        f"Tet-shape contact sample {int(orphans[0])} lies on face "
+                        f"{int(samples.faces[orphans[0]])}, which belongs to no tet"
+                    )
+            self._wrench_keys = pairs * split + tets
+            labels, self._wrench_records = [], []
+            for (a, b), kind in samples.pair_kinds.items():
+                for k in range(split if a == -1 else 1):
+                    labels.append((int(a) * width + int(b)) * split + k)
+                    self._wrench_records.append((a, b, kind, k if split > 1 and a == -1 else None))
+            self._wrench_labels = np.asarray(labels, dtype=np.int64)
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
@@ -206,6 +260,16 @@ class _PooledContactObjective(ContactObjective):
                 [self.pool.records, triplets, self._append_base, workers],
                 device=self.model.device,
             )
+            if assembly.generation.project_contact:
+                # Each signed factor occupies a contiguous COO outer product. Keep
+                # the original records available for forces and final validation.
+                groups = min(self.pool.records.identities.size, 256)
+                wp.launch(
+                    _remove_negative_factors,
+                    groups * 32,
+                    [self.pool.records, triplets.values, triplets.status, self._append_base, groups],
+                    device=self.model.device,
+                )
         self._assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
 
@@ -236,52 +300,85 @@ class _PooledContactObjective(ContactObjective):
             return []
         records = self.pool.records
         count = int(records.count.numpy()[0])
-        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.int64)
-        values = records.pairs[:count].numpy() if count else np.empty((0, 2, 6), dtype=self.numpy_dtype)
-        samples = self._batch.all_samples
-        sources, targets = samples.sources.numpy(), samples.targets.numpy()
-        # Several tets: a tet-shape pair (-1, target) splits by the tet k of the sample's face (face_tet); the
-        # samples keep source -1. One tet keeps the trunk records without a "tet" key.
-        actors = self.actor_samples.actors
-        tet_count = sum(actor.kind == "tet" for actor in actors.actors)
-        face_tet = np.asarray(actors.face_tet, dtype=np.int64) if tet_count > 1 else None
-        faces = samples.faces.numpy() if face_tet is not None else None
-        grouped = {}
-        for pair in self.actor_samples.pair_kinds:
-            if face_tet is not None and pair[0] == -1:
-                grouped.update({(*pair, k): [] for k in range(tet_count)})
-            else:
-                grouped[pair] = []
-        for i in np.argsort(identities, kind="stable"):
-            key = int(identities[i])
-            if key < self.legacy_count:
-                continue
-            source, target = int(sources[key]), int(targets[key])
-            label = (source, target) if source < 0 else tuple(sorted((source, target)))
-            if face_tet is not None and source == -1:
-                label = (*label, int(face_tet[int(faces[key])]))
-            grouped.setdefault(label, []).append(values[i, ::-1] if source >= 0 and source != label[0] else values[i])
+        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.uint64)
+        active = np.flatnonzero(identities >= self.legacy_count)
+        sample_ids = identities[active] - self.legacy_count
+        keys = self._wrench_keys[sample_ids]
+        # Stable directed-sample order within each named pair defines the summation tree.
+        order = np.lexsort((identities[active], keys))
+        keys = keys[order]
+        starts = np.searchsorted(keys, self._wrench_labels)
+        ends = np.searchsorted(keys, self._wrench_labels, side="right")
+        values = np.empty((0, 2, 6), dtype=self.numpy_dtype)
+        if active.size:
+            values = records.pairs[:count].numpy()[active[order]]
+            flip = self._wrench_flip[sample_ids[order]]
+            values[flip] = values[flip, ::-1]
+        zero = np.zeros((2, 6), dtype=self.numpy_dtype)
         result = []
-        for label, entries in grouped.items():
-            source, target = label[:2]
-            tree = np.zeros((1 << max(0, len(entries) - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
-            if entries:
-                tree[: len(entries)] = entries
-            step = 1
-            while step < len(tree):
-                tree[:: 2 * step] += tree[step :: 2 * step]
-                step *= 2
+        for (source, target, kind, tet), start, end in zip(self._wrench_records, starts, ends, strict=True):
+            size = int(end - start)
+            wrench = zero
+            if size:
+                tree = np.zeros((1 << (size - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
+                tree[:size] = values[start:end]
+                step = 1
+                while step < len(tree):
+                    tree[:: 2 * step] += tree[step :: 2 * step]
+                    step *= 2
+                wrench = tree[0]
             record = {
                 "source": source,
                 "target": target,
-                "kind": self.actor_samples.pair_kinds[source, target],
-                "world_wrench": tree[0].tolist(),
+                "kind": kind,
+                "world_wrench": wrench.tolist(),
                 "bounds": {},
             }
-            if len(label) == 3:
-                record["tet"] = label[2]
+            if tet is not None:
+                record["tet"] = tet
             result.append(record)
         return result
+
+
+class _TrialContactBuffers:
+    """Confirm that native geometry and sorted candidate IDs match a completed trial exactly."""
+
+    def __init__(self, device):
+        self.device = device
+        self.changed = wp.zeros(1, dtype=int, device=device)
+        self.saved = ()
+        self.key = None
+
+    @staticmethod
+    def _views(inputs, ids):
+        arrays = []
+        for array in inputs:
+            if array.size:
+                scalars = state_checks.scalar_view(array)
+                bits = wp.uint32 if scalars.dtype == wp.float32 else wp.uint64
+                arrays.append(scalars.view(bits))
+        arrays.append(ids)
+        return arrays
+
+    def save(self, inputs, ids):
+        values = self._views(inputs, ids)
+        if len(values) != len(self.saved) or any(
+            (a.shape, a.dtype) != (b.shape, b.dtype) for a, b in zip(values, self.saved, strict=False)
+        ):
+            self.saved = tuple(wp.empty_like(a) for a in values)
+        for target, source in zip(self.saved, values, strict=True):
+            wp.copy(target, source)
+
+    def matches(self, inputs, ids):
+        values = self._views(inputs, ids)
+        if len(values) != len(self.saved) or any(
+            (a.shape, a.dtype) != (b.shape, b.dtype) for a, b in zip(values, self.saved, strict=False)
+        ):
+            return False
+        self.changed.zero_()
+        for current, prior in zip(values, self.saved, strict=True):
+            wp.launch(state_checks.equal, current.size, [current, prior, self.changed, 0], device=self.device)
+        return not bool(self.changed.numpy()[0])
 
 
 class _SpatialContactObjective(_PooledContactObjective):
@@ -304,6 +401,18 @@ class _SpatialContactObjective(_PooledContactObjective):
     def initialize_pool(self, factor_capacity, *, use_cuda_graph):
         super().initialize_pool(factor_capacity, use_cuda_graph=use_cuda_graph)
         self._batch.initialize_reference()
+        self._trial_buffers = None
+        # Many batches of fixed rigid-shape samples make a fresh query expensive.
+        # Material-surface geometry has additional dynamic inputs.
+        if (
+            self.model.device.is_cuda
+            and self.dtype == wp.float32
+            and self.model.particle_count == 0
+            and self._batch.material_surface is None
+            and self.count > self._batch.batch_capacity
+        ):
+            self._trial_buffers = _TrialContactBuffers(self.model.device)
+
         # The pool scratch is cleared by the base; clear the reference rows too.
         for array in self._batch.reference_rows.buffers():
             array.zero_()
@@ -329,6 +438,8 @@ class _SpatialContactObjective(_PooledContactObjective):
         return super().buffers() + (() if self._spatial is None else self._spatial.buffers())
 
     def begin_step(self, *state, kinematics, q0, roots0=None, **options):
+        if self._trial_buffers is not None:
+            self._trial_buffers.key = None
         self._selection_ready = False
         self._refreshes = self._query_dropped = 0
         self._query_warned = False
@@ -383,7 +494,38 @@ class _SpatialContactObjective(_PooledContactObjective):
         self._evaluated = False
         self._assembled_generation = -1
 
+    def evaluate_newton(self, token, trial, *state, dt, rigid_com, rigid_rotation, steps):
+        """Consume a trial once, after accepting its state and refreshing the spatial query."""
+        cache = self._trial_buffers
+        selection = self._spatial
+        counts = selection.mode_counts
+        options = {"dt": dt, "rigid_com": rigid_com, "rigid_rotation": rigid_rotation, "steps": steps}
+        if not self._selection_ready or self._reference_mode or not counts or not sum(counts) or self._query_dropped:
+            return self.evaluate(*state, **options)
+
+        inputs = self._batch._state(*state, rigid_com, rigid_rotation, steps)
+        ids = selection.identities[: sum(counts)]
+        # Rebinding model, pool, or spatial storage retires the recorded result.
+        bindings = tuple((a.ptr, a.shape, a.strides, a.dtype) for a in self.buffers() if a is not None)
+        key = (id(token), dt, counts, bindings)
+        if not trial and cache.key == (key, self.evaluation_generation, self.candidate_generation - 1):
+            cache.key = None
+            selection.validate_storage()
+            self.pool._validate_storage()
+            if cache.matches(inputs, ids):
+                self.evaluation_generation += 1
+                self._assembled_generation = -1
+                self._evaluated = True
+                return
+
+        self.evaluate(*state, **options)
+        if trial and not self._tainted:
+            cache.save(inputs, ids)
+            cache.key = (key, self.evaluation_generation, self.candidate_generation)
+
     def evaluate(self, *state, **options):
+        if self._trial_buffers is not None:
+            self._trial_buffers.key = None
         if self._reference_mode:
             self._batch.evaluate_reference(*state, **options)
             return
@@ -421,6 +563,7 @@ def _declare_overloads():
         wp.overload(_copy_pool_triplets, {"records": records, "triplets": assembly.scalar})
         wp.overload(_pool_counts, {"records": records})
         wp.overload(_publish_pool_joint_force, {"residual": scalars, "result": scalars})
+        wp.overload(_remove_negative_factors, {"records": records, "values": scalars})
 
 
 _declare_overloads()

@@ -80,6 +80,40 @@ def test_final_residual_gate(test, device):
     assert_snapshot(out, original)
 
 
+def test_final_physical_gate(test, device):
+    """A physically resolved FP32 iterate needs only its publication matrix."""
+    model, solver = model_and_solver(device, precision="fp32")
+    state = solver.create_state(dt=0.001)
+    control = model.control()
+    control.joint_f.fill_(1.0)
+    solver.step(state, state, control, dt=0.001)
+    stats = solver.last_stats
+    test.assertTrue(stats.converged, stats)
+    test.assertGreater(stats.nonlinear_iterations, 0)
+    test.assertEqual(stats.matrix_assembly_count, stats.nonlinear_iterations + 1)
+    np.testing.assert_allclose(state.joint_q.numpy(), [1e-6], rtol=2e-6)
+
+    before = snapshot(state)
+    output = solver.create_state(dt=0.001)
+    before_output = snapshot(output)
+    iterate = solver._iterate_articulation
+
+    def move_after_iteration(dt):
+        status = iterate(dt)
+        test.assertEqual(status, solver.Status.SUCCESS)
+        increment = solver._joint_step(solver._accepted)
+        increment.fill_(0.001)
+        solver._accepted.joint_q.assign(solver._objective.qn.numpy() + increment.numpy())
+        return status
+
+    with patch.object(solver, "_iterate_articulation", move_after_iteration):
+        solver.step(state, output, control, dt=0.001)
+    test.assertTrue(solver.last_stats.rolled_back)
+    test.assertFalse(solver.last_stats.converged)
+    assert_snapshot(state, before)
+    assert_snapshot(output, before_output)
+
+
 def test_muscle_scope(test, device):
     """Reject unsupported muscle forces when constructing a solver."""
     model, _ = model_and_solver(device)
@@ -452,6 +486,7 @@ class TestArticulationContracts(unittest.TestCase):
 
 for _name in (
     "final_residual_gate",
+    "final_physical_gate",
     "muscle_scope",
     "zero_effective_inertia",
     "body_flags_scope",

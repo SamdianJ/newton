@@ -5,7 +5,9 @@
 
 import math
 import weakref
+from bisect import bisect_left
 from functools import cache, partial
+from itertools import accumulate
 from typing import Any
 
 import numpy as np
@@ -494,6 +496,20 @@ def _storage_interval(array):
     return begin, end
 
 
+def _storage_bounds(arrays):
+    intervals = sorted(_storage_interval(array) for array in arrays if array.size)
+    starts = tuple(begin for begin, _ in intervals)
+    # Owned views may overlap or nest, so their individual ends need not be sorted.
+    furthest_ends = tuple(accumulate((end for _, end in intervals), max))
+    return starts, furthest_ends
+
+
+def _overlaps_storage(begin, end, bounds):
+    starts, furthest_ends = bounds
+    count = bisect_left(starts, end)
+    return count > 0 and furthest_ends[count - 1] > begin
+
+
 class _ContactBatch:
     """Generate complete supported candidates from validated contact metadata.
 
@@ -712,7 +728,7 @@ class _ContactBatch:
 
             self.material_surface = _MaterialSurface(self)
         self._storage_bindings = None
-        self._storage_intervals = ()
+        self._storage_bounds = ((), ())
 
     @property
     def contact(self):
@@ -910,13 +926,12 @@ class _ContactBatch:
         owned = self.buffers()[: -len(self.METADATA_ARRAYS)]
         bindings = tuple((a.ptr, a.shape, a.strides, a.dtype) for a in owned if a.size)
         if bindings != self._storage_bindings:
-            self._storage_intervals = tuple(_storage_interval(a) for a in owned if a.size)
+            self._storage_bounds = _storage_bounds(owned)
             self._storage_bindings = bindings
-        intervals = self._storage_intervals
         for a in state:
             if a.size:
                 begin, end = _storage_interval(a)
-                if any(begin < hi and lo < end for lo, hi in intervals):
+                if _overlaps_storage(begin, end, self._storage_bounds):
                     raise ValueError("Native contact state aliases producer storage")
         if not provided:
             state = (*state, *steps)
@@ -1248,7 +1263,7 @@ class _ContactBatch:
             partial(self._evaluate_batches, state, dt, selection),
         )
         self.pool._stream_started = True
-        self.pool.finish()
+        self.pool.finish(_ordered_identities=True)
         wp.launch(_contact_pool_failure, 1, [self.flags, self.pool.records], device=self.device)
 
     def _evaluate_batches(self, state, dt, selection):

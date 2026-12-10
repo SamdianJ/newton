@@ -301,6 +301,30 @@ class _MaterialSurface:
             device=self.batch.device,
         )
 
+    def evaluate(self, state, x_steps):
+        """Refresh trial or accepted surface geometry before the shared frame-status check."""
+        batch = self.batch
+        if not batch.graphs.enabled or batch.dtype != wp.float32:
+            self.update(state, x_steps, check=False)
+            return
+        samples = batch.all_samples
+        buffers = (
+            *self.buffers(),
+            state.particle_q,
+            state._monolithic_coupled.cable_theta,
+            x_steps,
+            samples.sources,
+            samples.faces,
+            samples.points,
+            samples.normals,
+        )
+        batch.graphs.run(
+            "cable_surface_evaluate",
+            (batch.contact.count,),
+            buffers,
+            lambda: self.update(state, x_steps, check=False),
+        )
+
     def project(self, state):
         b, c = self.batch, self.batch.contact
         wp.launch(
