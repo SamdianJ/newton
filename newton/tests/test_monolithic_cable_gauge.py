@@ -200,14 +200,28 @@ class TestCableGauge(unittest.TestCase):
                 self.assertEqual(strain.tobytes(), np.ascontiguousarray(reference["rest_curvature"]).tobytes())
 
     def test_far_mild_arc_keeps_rest_curvature(self):
-        """Far from the origin the rounding bound grows with |x| / L; a resolvable arc still keeps its curvature."""
-        radius, edge = 0.35, 0.005
-        angles = np.arange(21) * edge / radius
+        """Far from the origin the rounding bound grows with |x| / L; an arc above it keeps its curvature.
+
+        Each vertex of this arc (100 m out, 5 mm edges, radius 0.326 m) turns by 3.19 times the per-vertex FP32
+        rounding bound eps32 * M * (1/L_prev + 1/L_next): above the admitted twice that, below the earlier
+        2 * sqrt(3) times, which straightened it.
+        """
+        radius, edge = 0.326, 0.005
+        angles = np.arange(6) * edge / radius
         arc = np.c_[100.0 + radius * np.cos(angles), radius * np.sin(angles), np.zeros_like(angles)]
         reference = _cable_reference(arc)
         self.assertFalse(bool(reference["gauge"]))
         curvature = np.linalg.norm(reference["rest_curvature"], axis=1)
-        np.testing.assert_allclose(curvature, edge / radius, rtol=0.2)
+        np.testing.assert_allclose(curvature, edge / radius, rtol=0.5)
+
+    def test_float32_generated_straight_cable_is_straightened(self):
+        """Inputs built in float32 arithmetic far from the origin carry more than one rounding; still straight."""
+        direction = np.array([1.0, 2.0, 3.0], dtype=np.float32) / np.float32(np.sqrt(14.0))
+        origin = np.array([30.0, -40.0, 25.0], dtype=np.float32)
+        points = origin + np.linspace(0.0, 1.0, 21, dtype=np.float32)[:, None] * direction
+        reference = _cable_reference(points.astype(np.float64))
+        self.assertTrue(bool(reference["gauge"]))
+        np.testing.assert_array_equal(reference["rest_curvature"], 0.0)
 
     def test_clamped_straight_cable_keeps_stored_curvature(self):
         """A cable without a free-spin gauge keeps the curvature of its stored coordinates.
@@ -254,23 +268,32 @@ class TestCableGauge(unittest.TestCase):
         self.assertEqual(geometry[2].tobytes(), raw.tobytes())
 
 
-def _off_contact_cable_run(precision, steps):
+def _off_contact_cable_run(precision, steps, device, *, generic=False):
     """A free-theta isotropic cable above a ground plane, never touching it, pinned at both ends under tilted gravity.
 
-    The ground makes the common spin a per-iteration gauge (not permanent); with zero rest curvature and isotropic
-    bending the spin is an exact null mode of the tangent. Returns (converged, rolled back, max |theta|).
+    The ground makes the common spin a per-iteration gauge (not permanent); with zero rest curvature (exact when
+    axis-aligned, straightened when ``generic``) and isotropic bending the spin is an exact null mode of the tangent.
+    Returns (converged, rolled back, max |theta|).
     """
     from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
 
     n = 21
     builder = newton.ModelBuilder(gravity=(0.0, -3.0, -9.81))
+    direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0) if generic else np.array([1.0, 0.0, 0.0])
+    points = np.asarray([0.3, -0.7, 1.1]) + np.linspace(0.0, 1.0, n)[:, None] * direction
+    stored = points.astype(np.float32).astype(np.float64)
+    lengths = np.linalg.norm(np.diff(stored, axis=0), axis=1)
     density = 0.05
-    for i in range(n):
-        mass = 0.0 if i in (0, n - 1) else density / (n - 1)
-        builder.add_particle((0.3 + i / (n - 1), -0.7, 1.1), (0, 0, 0), mass=mass)
+    mass = np.zeros(n)
+    mass[:-1] += lengths * density / 2
+    mass[1:] += lengths * density / 2
+    for i, point in enumerate(points):
+        builder.add_particle(tuple(point), (0, 0, 0), mass=0.0 if i in (0, n - 1) else float(mass[i]))
     builder.add_ground_plane()
-    model = builder.finalize(device="cpu")
-    director = np.tile([0.0, -1.0, 0.0], (n - 1, 1))
+    model = builder.finalize(device=device)
+    tangent = np.diff(stored, axis=0) / lengths[:, None]
+    director = np.cross(tangent, [0.0, 0.0, 1.0] if not generic else [1.0, 0.0, 0.0])
+    director /= np.linalg.norm(director, axis=1)[:, None]
     cable = SolverMonolithic.CableInput(
         particle_ids=np.arange(n),
         EA=100.0,
@@ -288,7 +311,9 @@ def _off_contact_cable_run(precision, steps):
         friction_velocity_scale=0.1,
         mass_mode="lumped",
         precision=getattr(SolverMonolithic.Precision, precision.upper()),
+        use_cuda_graph=wp.get_device(device).is_cuda,
     )
+    assert not bool(solver._materials.cable[0]["gauge"])  # the per-iteration gauge, not the permanent one
     state, control = solver.create_state(dt=1e-3), solver.create_control()
     converged = rolled_back = 0
     for _ in range(steps):
@@ -299,21 +324,31 @@ def _off_contact_cable_run(precision, steps):
     return converged, rolled_back, float(np.abs(state._monolithic_coupled.cable_theta.numpy()).max())
 
 
-class TestCableGaugeOffContact(unittest.TestCase):
-    def test_pinned_spin_stays_bounded(self):
-        """The per-iteration pin keeps an exact null spin out of every PCG direction.
+def test_pinned_spin_stays_bounded(test, device):
+    """The per-iteration pin keeps an exact null spin out of every PCG direction.
 
-        Lifting the pinned row only in the preconditioner let FP64 PCG grow the common spin along the singular
-        operator (theta reached ~1e22 while every step reported convergence) and FP32 roll back. With the pinned
-        row held at zero the theta stay at rounding level and every step converges in both precisions.
-        """
+    Lifting the pinned row only in the preconditioner let FP64 PCG grow the common spin along the singular
+    operator (theta reached ~1e20 while every step reported convergence) and FP32 roll back. With the pinned
+    row held at zero the theta stay at rounding level and every step converges in both precisions.
+    """
+    for generic in (False, True):
         for precision in ("fp64", "fp32"):
-            with self.subTest(precision=precision):
-                converged, rolled_back, theta = _off_contact_cable_run(precision, 30)
-                self.assertEqual((converged, rolled_back), (30, 0))
-                self.assertLess(theta, 1e-6)
+            with test.subTest(generic=generic, precision=precision):
+                converged, rolled_back, theta = _off_contact_cable_run(precision, 30, device, generic=generic)
+                test.assertEqual((converged, rolled_back), (30, 0))
+                test.assertLess(theta, 1e-6)
 
 
+class TestCableGaugeOffContact(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestCableGaugeOffContact,
+    "test_pinned_spin_stays_bounded",
+    test_pinned_spin_stays_bounded,
+    devices=get_test_devices(),
+)
 add_function_test(TestCableGauge, "test_gauge_device", test_gauge_device, devices=get_test_devices())
 add_function_test(TestCableGauge, "test_factor_modes", test_factor_modes, devices=get_test_devices())
 
