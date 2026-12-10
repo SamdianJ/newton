@@ -112,7 +112,7 @@
    "kinds": [
     "cpu-unit"
    ],
-   "reason": "CUDA graph capture requires CUDA"
+   "reason": "CUDA graph capture requires a CUDA device"
   },
   {
    "id": "TestGraspItAsset.test_fp32_initial_sweep",
@@ -245,7 +245,7 @@
    "kinds": [
     "cpu-unit"
    ],
-   "reason": "CUDA graph capture requires CUDA"
+   "reason": "CUDA graph capture requires a CUDA device"
   }
  ]
 }
