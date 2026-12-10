@@ -35,25 +35,20 @@ class TestPerfPaired(unittest.TestCase):
         self.caches = {side: self.root / f"cache{side}" for side in ("A", "B")}
         self.commands, self.pids = [], itertools.count(100)
 
-    def launcher(self, contended_inside=()):
+    def launcher(self, contended_inside=(), raised_inside=()):
         def launch(command, env, cwd, timeout):
             self.commands.append((command, env, cwd))
             output = Path(command[command.index("--output") + 1])
             apps = ["9, other"] if len(self.commands) in contended_inside else []
-            output.write_text(
-                json.dumps(
-                    {
-                        "status": "OK",
-                        "pid": next(self.pids),
-                        "measurement": {"boundaries": [{"other_compute_apps": apps}]},
-                    }
-                )
-            )
+            record = {"status": "OK", "pid": next(self.pids), "boundaries": [{"other_compute_apps": apps}]}
+            if len(self.commands) in raised_inside:
+                record.update(status="ERROR", error="RuntimeError: Another process is using the GPU", boundaries=[])
+            output.write_text(json.dumps(record))
             return 0
 
         return launch
 
-    def run_suite(self, *, gpu=lambda: [], negative=None, contended_inside=()):
+    def run_suite(self, *, gpu=lambda: [], negative=None, contended_inside=(), raised_inside=(), declarations=None):
         return perf_paired.run(
             "s",
             self.protocol,
@@ -61,7 +56,8 @@ class TestPerfPaired(unittest.TestCase):
             self.caches,
             self.root / "out",
             negative=negative,
-            launcher=self.launcher(contended_inside),
+            declarations=declarations,
+            launcher=self.launcher(contended_inside, raised_inside),
             gpu=gpu,
         )
 
@@ -77,6 +73,9 @@ class TestPerfPaired(unittest.TestCase):
             self.assertNotIn("--delay-ms", command)
         pids = [s["pid"] for s in report["items"]["w"]["samples"]]
         self.assertEqual(len(pids), len(set(pids)))
+        for record in report["items"]["w"]["samples"]:
+            self.assertEqual((record["before"], record["after"]), ([], []))
+            self.assertEqual(record["sha256"], perf_paired.sha256(self.root / "out" / record["file"]))
         self.assertEqual(report["items"]["w"]["status"], "COMPLETE")
         self.assertEqual(json.loads((self.root / "out/run.json").read_text())["suite"], "s")
 
@@ -93,6 +92,19 @@ class TestPerfPaired(unittest.TestCase):
         report = self.run_suite(contended_inside=(3,))
         self.assertEqual(report["items"]["w"]["discards"], 1)
         self.assertTrue(report["items"]["w"]["samples"][2]["discarded"])
+
+    def test_raised_idle_check_inside_a_sample_is_discarded(self):
+        report = self.run_suite(raised_inside=(2,))
+        entry = report["items"]["w"]
+        self.assertEqual(entry["discards"], 1)
+        self.assertTrue(entry["samples"][1]["discarded"])
+        self.assertEqual(entry["status"], "COMPLETE")
+
+    def test_declarations_are_bound(self):
+        declarations = self.root / "declarations.json"
+        declarations.write_text("{}")
+        report = self.run_suite(declarations=declarations)
+        self.assertEqual(report["declarations_sha256"], perf_paired.sha256(declarations))
 
     def test_discard_limit_stops_the_item(self):
         report = self.run_suite(gpu=lambda: ["7, other"])

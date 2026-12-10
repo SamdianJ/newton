@@ -66,15 +66,23 @@ class TestPerfBreakdown(unittest.TestCase):
         profiler, reads = FakeProfiler(), Counter()
         cuda = types.SimpleNamespace(device=types.SimpleNamespace(is_cuda=True))
         cpu = types.SimpleNamespace(device=types.SimpleNamespace(is_cuda=False))
-        with patch.object(wp.array, "numpy", lambda self: "values"):
-            with perf_breakdown.read_counter(profiler, reads):
+        with patch.object(wp.array, "numpy", lambda self: "values"), patch.object(wp, "copy", lambda d, s: "copied"):
+            patches = perf_breakdown.read_counter(profiler, reads)
+            for p in patches:
+                p.start()
+            try:
                 wp.array.numpy(cuda)  # outside any scope: not a step read
                 with profiler.scope("assess"):
                     wp.array.numpy(cuda)
                     wp.array.numpy(cpu)
+                    wp.copy(cpu, cuda)  # a staged device-to-host copy is a read too
+                    wp.copy(cuda, cuda)
                     with profiler.scope("domain"):
                         self.assertEqual(wp.array.numpy(cuda), "values")
-        self.assertEqual(reads, Counter({"assess": 1, "domain": 1}))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertEqual(reads, Counter({"assess": 2, "domain": 1}))
 
     def test_summary_per_step(self):
         modules = {

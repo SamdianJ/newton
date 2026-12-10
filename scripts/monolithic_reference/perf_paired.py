@@ -85,6 +85,7 @@ def run(
     *,
     only=(),
     negative=None,
+    declarations=None,
     python=sys.executable,
     launcher=launch,
     gpu=gpu_apps,
@@ -117,6 +118,7 @@ def run(
         "python": python,
         "tools": {name: sha256(TOOLS / f"{name}.py") for name in ("perf_paired", "perf_sample")},
         "negative_control": negative,
+        "declarations_sha256": sha256(declarations) if declarations else None,
         "discard_limit": protocol["discard_limit"],
         "started": time.time(),
         "items": {},
@@ -148,12 +150,16 @@ def run(
                 record["exit"] = launcher(command, env, cwd, SAMPLE_TIMEOUT)
                 after = gpu()
                 inside = []
+                record["before"], record["after"] = before, after
                 if file.is_file():
+                    record["sha256"] = sha256(file)
                     sample = json.loads(file.read_text())
                     record["pid"] = sample.get("pid")
                     record["status"] = sample.get("status")
-                    boundaries = (sample.get("measurement") or {}).get("boundaries") or []
-                    inside = [app for b in boundaries for app in b.get("other_compute_apps", [])]
+                    # Boundaries sit at the top level, so a sample whose own idle check raised still shows why.
+                    inside = [app for b in sample.get("boundaries") or [] for app in b.get("other_compute_apps", [])]
+                    if "Another process is using the GPU" in str(sample.get("error")):
+                        inside = inside or ["reported by the sample's idle check"]
                 else:
                     record["status"] = "MISSING"
                 contended = before or after or inside
@@ -191,6 +197,7 @@ def main(argv=None):
     r.add_argument("--output", type=Path, required=True)
     r.add_argument("--only", nargs="+", default=[])
     r.add_argument("--negative-control")
+    r.add_argument("--declarations", type=Path, help="the stage's numerics_declarations.json, bound into the run")
     args = parser.parse_args(argv)
     report = run(
         args.suite,
@@ -200,6 +207,7 @@ def main(argv=None):
         args.output,
         only=args.only,
         negative=parse_negative(args.negative_control),
+        declarations=args.declarations,
     )
     print(json.dumps({item: (e["status"], e["discards"]) for item, e in report["items"].items()}))
     return 0 if all(e["status"] == "COMPLETE" for e in report["items"].values()) else 1

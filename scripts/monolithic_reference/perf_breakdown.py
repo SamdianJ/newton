@@ -71,15 +71,22 @@ def scope_patches(solver, scopes, profiler, calls):
 
 
 def read_counter(profiler, reads):
-    """Count device-array numpy() reads per innermost profiler scope while a step runs."""
-    original = wp.array.numpy
+    """Count blocking reads per innermost profiler scope while a step runs: ``numpy()`` of a device array, and a
+    ``wp.copy`` from a device array into host memory (a pinned staging copy is still a read)."""
+    numpy_original, copy_original = wp.array.numpy, wp.copy
 
     def numpy(self, *args, **kwargs):
         if profiler.stack and self.device is not None and self.device.is_cuda:
             reads[profiler.stack[-1]["name"]] += 1
-        return original(self, *args, **kwargs)
+        return numpy_original(self, *args, **kwargs)
 
-    return patch.object(wp.array, "numpy", numpy)
+    def copy(dest, src, *args, **kwargs):
+        if profiler.stack and getattr(src, "device", None) is not None and src.device.is_cuda:
+            if getattr(dest, "device", None) is not None and not dest.device.is_cuda:
+                reads[profiler.stack[-1]["name"]] += 1
+        return copy_original(dest, src, *args, **kwargs)
+
+    return [patch.object(wp.array, "numpy", numpy), patch.object(wp, "copy", copy)]
 
 
 def instrumented(case, precision, scopes):
@@ -102,7 +109,8 @@ def instrumented(case, precision, scopes):
     with ExitStack() as stack:
         for p in scope_patches(solver, scopes, profiler, calls):
             stack.enter_context(p)
-        stack.enter_context(read_counter(profiler, reads))
+        for p in read_counter(profiler, reads):
+            stack.enter_context(p)
         captures = capture_count(solver)
         wp.synchronize_device(solver.model.device)
         begin = time.perf_counter()
@@ -113,7 +121,7 @@ def instrumented(case, precision, scopes):
                 row.update(
                     pcg=int(stats.linear_iterations),
                     trials=int(stats.line_search_iterations),
-                    assemblies=int(getattr(stats, "matrix_assembly_count", 0)),
+                    assemblies=int(stats.matrix_assembly_count),
                 )
                 rows.append(row)
         wp.synchronize_device(solver.model.device)
@@ -138,7 +146,7 @@ def summarize(item, uninstrumented, instrumented_result, steps):
             "inclusive_ms": m["host_ms"]["inclusive"] / steps,
             "self_ms": m["host_ms"]["self"] / steps,
             "calls": m["calls"] / steps,
-            "gpu_interval_self_ms": (m.get("gpu_interval_ms") or {}).get("self", 0.0) / steps,
+            "gpu_interval_self_ms": m["gpu_interval_ms"]["self"] / steps if "gpu_interval_ms" in m else None,
         }
         for name, m in modules.items()
     }

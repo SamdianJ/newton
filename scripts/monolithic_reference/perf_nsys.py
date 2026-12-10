@@ -11,7 +11,9 @@
 the warmed window, exports SQLite and writes ``nsys.json``. The busy time is the union of kernel, memcpy, memset
 and graph-execution intervals inside the CUDA API window; launches count ``cudaGraphLaunch`` and kernel-launch API
 calls. The SQLite export is deleted after the analysis; the ``.nsys-rep`` stays. nsys adds overhead, so the wall
-time here is not a timing result; the busy fraction and the counts are what this records.
+time here is not a timing result; the busy fraction and the counts are what this records. With graph-level tracing
+an executing graph counts as busy for its whole span, idle gaps inside it included, so the busy fraction is an
+upper bound; copies inside graphs are not counted as D2H.
 """
 
 import argparse
@@ -121,15 +123,22 @@ def inner(protocol, item, result_path):
     cuda.cuProfilerStart()
     begin = time.perf_counter()
     newton = 0
+    rolled_back = 0
     for _ in range(steps):
         window._control(window.steps + 1)
         window.solver.step(window.state, window.state, window.control, dt=window.dt)
-        newton += window.solver.last_stats.nonlinear_iterations
-        window.steps += 1
+        stats = window.solver.last_stats
+        newton += stats.nonlinear_iterations
+        if stats.rolled_back:
+            rolled_back += 1  # as in quick_scenes' advance: the control program does not move on
+        else:
+            window.steps += 1
     wp.synchronize_device(device)
     elapsed = time.perf_counter() - begin
     cuda.cuProfilerStop()
-    Path(result_path).write_text(json.dumps({"steps": steps, "wall_s": elapsed, "newton": newton}) + "\n")
+    Path(result_path).write_text(
+        json.dumps({"steps": steps, "wall_s": elapsed, "newton": newton, "rolled_back": rolled_back}) + "\n"
+    )
 
 
 def capture(protocol_path, item, checkout, output):
@@ -186,9 +195,13 @@ def capture(protocol_path, item, checkout, output):
     )
     result = analyze(sqlite, measured["steps"])
     sqlite.unlink()
+    from scripts.monolithic_reference.perf_sample import identity  # noqa: PLC0415
+
     result.update(
         schema=SCHEMA,
         item=item,
+        identity=identity(checkout),
+        rolled_back=measured["rolled_back"],
         tool_sha256=sha256(TOOL),
         protocol_sha256=sha256(protocol_path),
         settings=settings,

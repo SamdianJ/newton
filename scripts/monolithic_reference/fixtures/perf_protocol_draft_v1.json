@@ -1,7 +1,8 @@
 {
   "schema": "p10b-perf-protocol/1",
   "status": "DRAFT",
-  "note": "P10b timing protocol (plan section 2). DRAFT until PR-00 measures the A/A noise; the frozen copy perf_protocol_frozen_v1.json adds delta and is never edited to obtain a PASS. Each sample is a fresh process (perf_sample): a whole warm-up window, then the window timed from the same snapshot. A pair 'AB' runs A then B; its ratio is t_B / t_A. Items of kind quick are quick_cases_v1 ids; pr_e2e items are pr_e2e_cases_frozen_v1 ids.",
+  "note": "P10b timing protocol (plan section 2). DRAFT until PR-00 measures the A/A noise; the frozen copy perf_protocol_frozen_v1.json adds delta and is never edited to obtain a PASS. A is baseline_sha; harness_pins lists harness modules (imported from a checkout outside the solver) that may differ between the sides, with each side's sha256. Each sample is a fresh process (perf_sample): a whole warm-up window, then the window timed from the same snapshot. A pair 'AB' runs A then B; its ratio is t_B / t_A. Items of kind quick are quick_cases_v1 ids; pr_e2e items are pr_e2e_cases_frozen_v1 ids.",
+  "baseline_sha": "c6777eb533bdd2dc7f99e7618164beaf13d46ce4",
   "device": "cuda:0",
   "gpu_name": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
   "items": {
@@ -43,11 +44,27 @@
       "items": ["franka-release", "sharpa-lift-fp32", "franka-grasp-fp64", "franka-release-fp64", "sharpa-close-fp64",
                 "sharpa-lift-fp64", "pr-floating-hold", "pr-convex-capsule-drop", "pr-fist-self", "pr-tet-stack",
                 "pr-cloth-point-cloud", "pr-cable-pile", "pr-cable-cross", "pr-admittance-hold", "pr-rigid-stack-short"],
-      "pairs": ["AB", "BA", "AB"],
+      "pairs": ["AA", "AB", "BA", "AB"],
       "limits": {"fp32": "1+delta", "fp64": 1.05}
     },
     "negative-timing": {"items": ["franka-grasp", "sharpa-close-fp32"], "pairs": ["AB", "BA", "AB"]}
   },
+  "negative_control": {
+    "delay_ms": 7.5,
+    "max_fraction": {"franka-grasp": 0.30, "sharpa-close-fp32": 0.35},
+    "note": "B = A plus delay_ms after every timed step; the injected fraction (delay x steps / t_A) must not exceed 1 - the item's E1 target, so the control is no easier than the target"
+  },
+  "e3": {
+    "configurations": [
+      "quick-franka-grasp/cuda:0/fp32", "quick-franka-grasp/cuda:0/fp64",
+      "quick-franka-release/cuda:0/fp32", "quick-franka-release/cuda:0/fp64",
+      "quick-sharpa-close/cuda:0/fp32", "quick-sharpa-close/cuda:0/fp64",
+      "quick-sharpa-lift/cuda:0/fp32", "quick-sharpa-lift/cuda:0/fp64"
+    ],
+    "steps": 100,
+    "command": "tet_bitwise_trace trace --scenes quick-franka-grasp quick-franka-release quick-sharpa-close quick-sharpa-lift --devices cuda:0"
+  },
+  "harness_pins": {},
   "delta": null,
   "day_noise_factor": 2.0,
   "discard_limit": 3,

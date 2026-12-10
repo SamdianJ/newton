@@ -161,11 +161,11 @@ def _delayed_step(delay_ms):
     return patch.object(SolverMonolithic, "step", step)
 
 
-def run_quick(item, output, delay_ms):
+def run_quick(item, output, delay_ms, boundaries):
     """The checkout's benchmark_robot_windows on one quick case; GPU state and builds at each phase boundary."""
     from scripts.monolithic_reference import benchmark_robot_windows as bench  # noqa: PLC0415
 
-    counter, boundaries = BuildCounter(), []
+    counter = BuildCounter()
     check = bench.check_gpu_idle
 
     def observed(device):
@@ -222,11 +222,12 @@ def run_quick(item, output, delay_ms):
         "source_unchanged": report["source_unchanged"],
         "precision": solver_facts.get("precision"),
         "graph": solver_facts.get("graph"),
+        "device": report.get("device"),
         "boundaries": boundaries,
     }
 
 
-def run_pr_e2e(item, output, delay_ms):
+def run_pr_e2e(item, output, delay_ms, boundaries):
     """The checkout's run_pr_e2e case twice; the second run is timed by synchronized solver steps."""
     import warp as wp  # noqa: PLC0415
     from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
@@ -237,19 +238,25 @@ def run_pr_e2e(item, output, delay_ms):
     case = next((c for c in manifest["cases"] if c["id"] == item["case"]), None)
     if case is None:
         raise ValueError(f"pr case {item['case']} is not in {runner.MANIFEST}")
-    counter, boundaries, timing = BuildCounter(), [], {"on": False, "seconds": [], "graph": set(), "precision": set()}
+    from scripts.monolithic_reference.profiling import capture_count  # noqa: PLC0415
+
+    counter = BuildCounter()
+    timing = {"on": False, "seconds": [], "graph": set(), "precision": set(), "captures": 0, "warmup_calls": 0}
     original = SolverMonolithic.step
 
     def step(self, *args, **kwargs):
         if not timing["on"]:
+            timing["warmup_calls"] += 1
             return original(self, *args, **kwargs)
         timing["graph"].add(bool(self.use_cuda_graph))
         timing["precision"].add(precision_name(self))
+        captures = capture_count(self)
         wp.synchronize_device(self.model.device)
         start = time.perf_counter()
         result = original(self, *args, **kwargs)
         wp.synchronize_device(self.model.device)
         timing["seconds"].append(time.perf_counter() - start)
+        timing["captures"] += capture_count(self) - captures
         if delay_ms:
             time.sleep(delay_ms / 1000.0)
             timing["seconds"][-1] += delay_ms / 1000.0
@@ -272,12 +279,16 @@ def run_pr_e2e(item, output, delay_ms):
     measured = receipts["measured"]
     if measured.get("status") == "ERROR":
         raise RuntimeError(measured.get("error"))
+    gates = measured.get("gates") or {}
+    counts = {name: (gates.get(name) or {}).get("value") for name in ("stopped_steps", "hard_failures")}
     return {
         "expected_steps": case["steps"],
         "steps": len(timing["seconds"]),
+        "warmup_steps": timing["warmup_calls"],
         "seconds": sum(timing["seconds"]),
         "step_seconds": timing["seconds"],
-        "counts": {k: v for k, v in (measured.get("values") or {}).items() if k in ("hard_failures", "stopped_steps")},
+        "captures": timing["captures"],
+        "counts": counts if all(isinstance(v, int) for v in counts.values()) else None,
         "builds": {
             "warmup": boundaries[1]["builds"] - boundaries[0]["builds"],
             "measured": boundaries[3]["builds"] - boundaries[2]["builds"],
@@ -285,11 +296,31 @@ def run_pr_e2e(item, output, delay_ms):
         "gates": {"warmup": receipts["warmup"]["status"], "measured": measured["status"], "status": measured["status"]},
         "precision": timing["precision"].pop() if len(timing["precision"]) == 1 else sorted(timing["precision"]),
         "graph": sorted(timing["graph"]) == [True],
+        "device": "cuda:0",
         "boundaries": boundaries,
     }
 
 
 KINDS = {"quick": run_quick, "pr_e2e": run_pr_e2e}
+SOLVER = "newton/_src/solvers/monolithic/"
+
+
+def closure(checkout):
+    """sha256 of every module this process imported from the checkout, by path; ``harness`` leaves out the solver
+    under test (``newton/_src/solvers/monolithic``), which the sides may differ in."""
+    checkout = Path(checkout).resolve()
+    files = {}
+    for module in list(sys.modules.values()):
+        path = getattr(module, "__file__", None)
+        if not path:
+            continue
+        path = Path(path).resolve()
+        if checkout in path.parents and path.suffix == ".py":
+            files[str(path.relative_to(checkout))] = sha256(path)
+    return {
+        "all": dict(sorted(files.items())),
+        "harness": {k: v for k, v in sorted(files.items()) if not k.startswith(SOLVER)},
+    }
 
 
 def main(argv=None):
@@ -318,11 +349,13 @@ def main(argv=None):
         "instrumented": False,
         "started": time.time(),
     }
+    record["boundaries"] = boundaries = []
     try:
         record["identity"] = identity(args.checkout)
         record["source_before"] = source_hashes(args.checkout)
-        record["measurement"] = KINDS[item["kind"]](item, work, args.delay_ms)
+        record["measurement"] = KINDS[item["kind"]](item, work, args.delay_ms, boundaries)
         record["source_after"] = source_hashes(args.checkout)
+        record["closure"] = closure(args.checkout)
         record["status"] = "OK"
     except Exception as failure:
         record.update(status="ERROR", error=f"{type(failure).__name__}: {failure}", traceback=traceback.format_exc())
