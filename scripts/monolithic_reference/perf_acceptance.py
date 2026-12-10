@@ -798,6 +798,17 @@ def _applies(rule, stats):
     return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
 
 
+def _fewer_replays(a, b):
+    """``graph_captures`` ({segment: (captures, replays)}): the same segments, equal captures, replays not more."""
+    x, y = _value(a), _value(b)
+    if not isinstance(x, dict) or not isinstance(y, dict) or set(x) != set(y):
+        return False
+    pairs = [(x[k], y[k]) for k in x]
+    if not all(isinstance(v, tuple) and len(v) == 2 and all(isinstance(n, int) for n in v) for p in pairs for v in p):
+        return False
+    return all(u[0] == v[0] and v[1] <= u[1] for u, v in pairs)
+
+
 def compare_traces(a, b, rules, required):
     """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart."""
     verdicts, problems = {}, []
@@ -823,6 +834,10 @@ def compare_traces(a, b, rules, required):
                 if not applicable:
                     if sa.get(name) != sb.get(name):
                         fields.append(f"stats.{name}")
+                    continue
+                if any(r.get("replays_not_more") for r in applicable):
+                    if not _fewer_replays(sa.get(name), sb.get(name)):
+                        fields.append(f"stats.{name}: graph captures differ or replays grew")
                     continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
                 if _value(sb.get(name)) != expected:
@@ -868,8 +883,8 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
     if entry.get("changes_numerics"):
         findings.add("REFUSED", f"{pr} is declared as changing numerics; judge it by re-qualification, not e3")
     rules = entry.get("stats", [])
-    if any(r.get("any") or not isinstance(r.get("delta"), (int, float)) for r in rules):
-        findings.add("REFUSED", f"{pr} declares a Stats rule without an exact delta")
+    if any(r.get("any") or not (isinstance(r.get("delta"), (int, float)) or r.get("replays_not_more")) for r in rules):
+        findings.add("REFUSED", f"{pr} declares a Stats rule without an exact relation")
         rules = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:

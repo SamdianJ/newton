@@ -1003,6 +1003,29 @@ class TestPerfTrace(unittest.TestCase):
         self.declarations.write_text(json.dumps(data))
         self.assertEqual(self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))["verdict"], "REFUSED")
 
+    def graph_rule(self):
+        data = json.loads(self.declarations.read_text())
+        data["prs"]["PR-01"]["stats"].append({"field": "graph_captures", "replays_not_more": True})
+        self.declarations.write_text(json.dumps(data))
+
+    def with_graphs(self, report, graphs):
+        for record in report["scenes"][CONFIG]["records"]:
+            record["stats"]["graph_captures"] = repr(graphs)
+        return report
+
+    def test_fewer_graph_replays_with_equal_captures_is_identical(self):
+        self.graph_rule()
+        self.parent = self.write("parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (2, 9)}))
+        perturbed = self.with_graphs(trace(["s1", "sX"], [3, 4]), {"owners": (2, 9)})
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+        child = self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), {"owners": (2, 7)})
+        self.assertEqual(self.judge(child)["verdict"], "IDENTICAL")
+        child = self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), {"owners": (3, 7)})
+        self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
+        child = self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), {"owners": (2, 10)})
+        self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
+
     def test_state_digest_difference_never_allowed(self):
         self.assertEqual(self.judge(trace(["s1", "sY"], [2, 3], head=CHILD))["verdict"], "DIFFERENT")
 
