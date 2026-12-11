@@ -1,0 +1,332 @@
+{
+  "schema": "p10b-perf-protocol/1",
+  "status": "FROZEN",
+  "note": "P10b timing protocol (plan section 2). DRAFT until PR-00 measures the A/A noise; the frozen copy perf_protocol_frozen_v1.json adds delta and is never edited to obtain a PASS. A is baseline_sha. Harness modules (imported from a checkout outside the solver) that may differ between the baseline and the judged checkout are pinned in perf_harness_pins_v1.json, which changes with the PR that changes such a module. Each sample is a fresh process (perf_sample): a whole warm-up window, then the window timed from the same snapshot. A pair 'AB' runs A then B; its ratio is t_B / t_A. Items of kind quick are quick_cases_v1 ids; pr_e2e items are pr_e2e_cases_frozen_v1 ids.",
+  "baseline_sha": "c6777eb533bdd2dc7f99e7618164beaf13d46ce4",
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+  "items": {
+    "franka-grasp": {
+      "kind": "quick",
+      "case": "franka-grasp",
+      "precision": "fp32"
+    },
+    "sharpa-close-fp32": {
+      "kind": "quick",
+      "case": "sharpa-close-fp32",
+      "precision": "fp32"
+    },
+    "franka-release": {
+      "kind": "quick",
+      "case": "franka-release",
+      "precision": "fp32"
+    },
+    "sharpa-lift-fp32": {
+      "kind": "quick",
+      "case": "sharpa-lift-fp32",
+      "precision": "fp32"
+    },
+    "franka-grasp-fp64": {
+      "kind": "quick",
+      "case": "franka-grasp",
+      "precision": "fp64"
+    },
+    "franka-release-fp64": {
+      "kind": "quick",
+      "case": "franka-release",
+      "precision": "fp64"
+    },
+    "sharpa-close-fp64": {
+      "kind": "quick",
+      "case": "sharpa-close",
+      "precision": "fp64"
+    },
+    "sharpa-lift-fp64": {
+      "kind": "quick",
+      "case": "sharpa-lift",
+      "precision": "fp64"
+    },
+    "pr-floating-hold": {
+      "kind": "pr_e2e",
+      "case": "floating-hold",
+      "precision": "fp32"
+    },
+    "pr-convex-capsule-drop": {
+      "kind": "pr_e2e",
+      "case": "convex-capsule-drop",
+      "precision": "fp32"
+    },
+    "pr-fist-self": {
+      "kind": "pr_e2e",
+      "case": "fist-self",
+      "precision": "fp32"
+    },
+    "pr-tet-stack": {
+      "kind": "pr_e2e",
+      "case": "tet-stack",
+      "precision": "fp32"
+    },
+    "pr-cloth-point-cloud": {
+      "kind": "pr_e2e",
+      "case": "cloth-point-cloud",
+      "precision": "fp32"
+    },
+    "pr-cable-pile": {
+      "kind": "pr_e2e",
+      "case": "cable-pile",
+      "precision": "fp32"
+    },
+    "pr-cable-cross": {
+      "kind": "pr_e2e",
+      "case": "cable-cross",
+      "precision": "fp32"
+    },
+    "pr-admittance-hold": {
+      "kind": "pr_e2e",
+      "case": "admittance-hold",
+      "precision": "fp32"
+    },
+    "pr-rigid-stack-short": {
+      "kind": "pr_e2e",
+      "case": "rigid-stack-short",
+      "precision": "fp32"
+    }
+  },
+  "suites": {
+    "noise-e1": {
+      "items": [
+        "franka-grasp",
+        "sharpa-close-fp32"
+      ],
+      "pairs": [
+        "AA",
+        "AA",
+        "AA",
+        "AA",
+        "AA"
+      ]
+    },
+    "noise-e2": {
+      "items": [
+        "franka-release",
+        "sharpa-lift-fp32",
+        "franka-grasp-fp64",
+        "franka-release-fp64",
+        "sharpa-close-fp64",
+        "sharpa-lift-fp64",
+        "pr-floating-hold",
+        "pr-convex-capsule-drop",
+        "pr-fist-self",
+        "pr-tet-stack",
+        "pr-cloth-point-cloud",
+        "pr-cable-pile",
+        "pr-cable-cross",
+        "pr-admittance-hold",
+        "pr-rigid-stack-short"
+      ],
+      "pairs": [
+        "AA",
+        "AA",
+        "AA"
+      ]
+    },
+    "e1": {
+      "items": [
+        "franka-grasp",
+        "sharpa-close-fp32"
+      ],
+      "pairs": [
+        "AA",
+        "AA",
+        "AA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "final": "A",
+      "targets": {
+        "franka-grasp": 0.7,
+        "sharpa-close-fp32": 0.65
+      },
+      "extension": "suite e1-extension, once per item, only when the item's mean ratio lies within delta of its target"
+    },
+    "e1-extension": {
+      "items": [
+        "franka-grasp",
+        "sharpa-close-fp32"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ]
+    },
+    "e2": {
+      "items": [
+        "franka-release",
+        "sharpa-lift-fp32",
+        "franka-grasp-fp64",
+        "franka-release-fp64",
+        "sharpa-close-fp64",
+        "sharpa-lift-fp64",
+        "pr-floating-hold",
+        "pr-convex-capsule-drop",
+        "pr-fist-self",
+        "pr-tet-stack",
+        "pr-cloth-point-cloud",
+        "pr-cable-pile",
+        "pr-cable-cross",
+        "pr-admittance-hold",
+        "pr-rigid-stack-short"
+      ],
+      "pairs": [
+        "AA",
+        "AB",
+        "BA",
+        "AB"
+      ],
+      "limits": {
+        "fp32": "1+delta",
+        "fp64": 1.05
+      }
+    },
+    "negative-timing": {
+      "items": [
+        "franka-grasp",
+        "sharpa-close-fp32",
+        "franka-grasp-fp64",
+        "pr-cable-pile"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB"
+      ]
+    },
+    "pr": {
+      "items": [
+        "franka-grasp",
+        "sharpa-close-fp32"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB"
+      ],
+      "note": "PR-level paired timing (plan 1.2 step 4); diagnostic, not a stage verdict"
+    }
+  },
+  "negative_control": {
+    "delay_ms": 6.5,
+    "max_fraction": {
+      "franka-grasp": 0.3,
+      "sharpa-close-fp32": 0.35,
+      "franka-grasp-fp64": 0.25,
+      "pr-cable-pile": 0.25
+    },
+    "note": "B = A plus delay_ms after every timed step (after the step's GPU work). The injected fraction (delay x steps / t_A) must not exceed max_fraction: 1 - the E1 target for E1 windows (6.5 ms is about 0.25 of a franka-grasp FP32 step at c6777eb5, leaving room for day-to-day variation), 0.25 for the E2 paths (FP64 window, pr_e2e timer), so the control is no easier than what it stands for. E1 and E2 accept a control only if it covers every timing path (kind, precision) they judge."
+  },
+  "e3": {
+    "configurations": {
+      "quick-franka-grasp/cuda:0/fp32": 500,
+      "quick-franka-grasp/cuda:0/fp64": 500,
+      "quick-franka-release/cuda:0/fp32": 300,
+      "quick-franka-release/cuda:0/fp64": 300,
+      "quick-sharpa-close/cuda:0/fp32": 270,
+      "quick-sharpa-close/cuda:0/fp64": 270,
+      "quick-sharpa-lift/cuda:0/fp32": 200,
+      "quick-sharpa-lift/cuda:0/fp64": 200
+    },
+    "command": "tet_bitwise_trace trace --scenes quick-franka-grasp quick-franka-release quick-sharpa-close quick-sharpa-lift --devices cuda:0 --scene-steps quick-franka-grasp=500 quick-franka-release=300 quick-sharpa-close=270 quick-sharpa-lift=200",
+    "note": "whole quick windows, both precisions (plan 1.2 step 3); a PR's numerics claim covers every step"
+  },
+  "delta": {
+    "franka-grasp": 0.034741,
+    "franka-grasp-fp64": 0.018201,
+    "franka-release": 0.023275,
+    "franka-release-fp64": 0.022876,
+    "pr-admittance-hold": 0.028597,
+    "pr-cable-cross": 0.043436,
+    "pr-cable-pile": 0.064487,
+    "pr-cloth-point-cloud": 0.062314,
+    "pr-convex-capsule-drop": 0.017859,
+    "pr-fist-self": 0.035912,
+    "pr-floating-hold": 0.019466,
+    "pr-rigid-stack-short": 0.060641,
+    "pr-tet-stack": 0.021529,
+    "sharpa-close-fp32": 0.022919,
+    "sharpa-close-fp64": 0.080403,
+    "sharpa-lift-fp32": 0.034292,
+    "sharpa-lift-fp64": 0.007234
+  },
+  "day_noise_factor": 2.0,
+  "discard_limit": 3,
+  "cpu_contention": {
+    "total_max_cores": 4.0,
+    "process_max_cores": 0.3,
+    "steady": [
+      "ToDesk",
+      "gnome-shell",
+      "Xorg"
+    ],
+    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude \u51b3\u5b9a\uff0c\u5f85\u7528\u6237\u590d\u6838"
+  },
+  "w6_gpu_busy_threshold": 0.8,
+  "nsys": {
+    "cuda_graph_trace": "graph",
+    "trace": "cuda",
+    "steps": 200
+  },
+  "breakdown_scopes": [
+    [
+      "problem",
+      "evaluate",
+      "evaluate.tangent|evaluate.residual"
+    ],
+    [
+      "problem",
+      "refresh",
+      "candidate_refresh"
+    ],
+    [
+      "problem",
+      "assess",
+      "assess"
+    ],
+    [
+      "problem",
+      "domain",
+      "domain"
+    ],
+    [
+      "problem",
+      "merit",
+      "merit"
+    ],
+    [
+      "problem",
+      "trial_summary",
+      "trial_summary"
+    ],
+    [
+      "iteration",
+      "solve_direction",
+      "solve_direction"
+    ]
+  ],
+  "pcg_mode": "production",
+  "noise_runs": {
+    "/home/lightwheel/Desktop/newton/SamiulJ/dev/monolithic/test/results/P10b/PR-00/noise-e1-c6777eb5": "fffa4327773f5157b6b779c4abfc379a2dbeb2dc89a2ce6d7e2656bf9e28d370",
+    "/home/lightwheel/Desktop/newton/SamiulJ/dev/monolithic/test/results/P10b/PR-00/noise-e2-c6777eb5": "3d792f2275db56a8cd7344f64360baac08b363e7fb9b2cd443b4e2f60c8627b0"
+  }
+}
