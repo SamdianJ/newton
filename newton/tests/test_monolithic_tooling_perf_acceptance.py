@@ -1041,9 +1041,9 @@ class TestPerfTrace(unittest.TestCase):
         self.declarations.write_text(json.dumps(data))
         self.assertEqual(self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))["verdict"], "REFUSED")
 
-    def graph_rule(self):
+    def graph_rule(self, **declared):
         data = json.loads(self.declarations.read_text())
-        data["prs"]["PR-01"]["stats"].append({"field": "graph_captures", "replays_not_more": True})
+        data["prs"]["PR-01"]["stats"].append({"field": "graph_captures", "replays_not_more": True, **declared})
         self.declarations.write_text(json.dumps(data))
 
     def with_graphs(self, report, graphs):
@@ -1063,6 +1063,26 @@ class TestPerfTrace(unittest.TestCase):
         self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
         child = self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), {"owners": (2, 10)})
         self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
+
+    def test_declared_segment_restructuring(self):
+        # Three trial segments merged into one: the old one gone, the new one present, fewer replays in total.
+        self.graph_rule(removed=["trial"], added=["metrics"])
+        before = {"owners": (2, 9), "trial": (1, 5)}
+        self.parent = self.write("parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), before))
+        perturbed = self.with_graphs(trace(["s1", "sX"], [3, 4]), before)
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+
+        def child(graphs):
+            return self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), graphs)
+
+        self.assertEqual(self.judge(child({"owners": (2, 9), "metrics": (1, 4)}))["verdict"], "IDENTICAL")
+        # The removed segment still in use, or more replays in total, or an undeclared new segment.
+        self.assertEqual(
+            self.judge(child({"owners": (2, 9), "trial": (1, 1), "metrics": (1, 3)}))["verdict"], "DIFFERENT"
+        )
+        self.assertEqual(self.judge(child({"owners": (2, 9), "metrics": (1, 6)}))["verdict"], "DIFFERENT")
+        self.assertEqual(self.judge(child({"owners": (2, 9), "other": (1, 1)}))["verdict"], "DIFFERENT")
 
     def test_state_digest_difference_never_allowed(self):
         self.assertEqual(self.judge(trace(["s1", "sY"], [2, 3], head=CHILD))["verdict"], "DIFFERENT")

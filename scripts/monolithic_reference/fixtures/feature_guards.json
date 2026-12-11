@@ -3242,6 +3242,7 @@
      "TestPerfTrace.test_declared_delta_is_identical",
      "TestPerfTrace.test_declared_delta_must_happen",
      "TestPerfTrace.test_declared_delta_must_hold_exactly",
+     "TestPerfTrace.test_declared_segment_restructuring",
      "TestPerfTrace.test_dirty_perturbed_trace_is_refused",
      "TestPerfTrace.test_dirty_trace_is_refused",
      "TestPerfTrace.test_error_records_are_not_identical",

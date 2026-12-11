@@ -807,15 +807,22 @@ def _applies(rule, stats):
     return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
 
 
-def _fewer_replays(a, b):
-    """``graph_captures`` ({segment: (captures, replays)}): the same segments, equal captures, replays not more."""
+def _fewer_replays(a, b, removed=(), added=()):
+    """``graph_captures`` ({segment: (captures, replays)}): the same segments with equal captures and replays not
+    more, except the declared ``removed`` segments (absent from the child) and ``added`` ones (absent from the
+    parent, any counts); with either declared, the child's replays over all segments are also not more."""
     x, y = _value(a), _value(b)
-    if not isinstance(x, dict) or not isinstance(y, dict) or set(x) != set(y):
+    if not isinstance(x, dict) or not isinstance(y, dict):
         return False
-    pairs = [(x[k], y[k]) for k in x]
-    if not all(isinstance(v, tuple) and len(v) == 2 and all(isinstance(n, int) for n in v) for p in pairs for v in p):
+    counts = [*x.values(), *y.values()]
+    if not all(isinstance(v, tuple) and len(v) == 2 and all(isinstance(n, int) for n in v) for v in counts):
         return False
-    return all(u[0] == v[0] and v[1] <= u[1] for u, v in pairs)
+    removed, added = set(removed), set(added)
+    if removed & set(y) or added & set(x) or set(x) - removed != set(y) - added:
+        return False
+    if (removed or added) and sum(v[1] for v in y.values()) > sum(v[1] for v in x.values()):
+        return False
+    return all(x[k][0] == y[k][0] and y[k][1] <= x[k][1] for k in set(x) - removed)
 
 
 def compare_traces(a, b, rules, required):
@@ -844,8 +851,11 @@ def compare_traces(a, b, rules, required):
                     if sa.get(name) != sb.get(name):
                         fields.append(f"stats.{name}")
                     continue
-                if any(r.get("replays_not_more") for r in applicable):
-                    if not _fewer_replays(sa.get(name), sb.get(name)):
+                replay_rules = [r for r in applicable if r.get("replays_not_more")]
+                if replay_rules:
+                    removed = [k for r in replay_rules for k in r.get("removed", ())]
+                    added = [k for r in replay_rules for k in r.get("added", ())]
+                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added):
                         fields.append(f"stats.{name}: graph captures differ or replays grew")
                     continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
