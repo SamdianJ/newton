@@ -310,13 +310,10 @@ def _bend_twist(
 class CableObjective:
     """Own one cable's reference strains and fixed-size device element buffers."""
 
-    def __init__(self, positions, theta, directors, stiffness, *, dtype, device, straighten=False):
+    def __init__(self, positions, theta, directors, stiffness, *, dtype, device):
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
-        # ``straighten`` must match the material reference (``_straightens`` of the cable).
-        lengths, tangents, kb, phi = _cable_geometry(
-            np.asarray(positions), np.asarray(directors), straighten=straighten
-        )
+        lengths, tangents, kb, phi = _cable_geometry(np.asarray(positions), np.asarray(directors))
         theta = np.asarray(theta)
         perpendicular = np.cross(tangents, directors)
         m1 = np.cos(theta[:, None]) * directors + np.sin(theta[:, None]) * perpendicular

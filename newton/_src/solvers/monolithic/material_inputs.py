@@ -60,23 +60,11 @@ def _rounding_tilt(positions, roundoff):
     return roundoff * (norms[:-1] + norms[1:]) / np.linalg.norm(np.diff(positions, axis=0), axis=1)
 
 
-def _straightens(bending, fixed_theta):
-    """Whether a straight-to-rounding cable gets zero rest curvature: only when its common spin can be a null mode.
-
-    That needs isotropic bending and every theta free; then a rounding-level bend would leave the spin a near-null
-    mode that neither the permanent nor the per-iteration gauge can pin.
-    """
-    bending = np.asarray(bending, dtype=float)
-    return bool(np.array_equal(bending, np.eye(2) * bending[0, 0]) and not np.asarray(fixed_theta).any())
-
-
-def _cable_geometry(positions, director, *, tilt=0.0, straighten=False):
+def _cable_geometry(positions, director, *, tilt=0.0):
     """Return edge lengths, tangents, curvature binormals and the frames' principal twist.
 
     ``tilt`` bounds each edge's direction error from rounded positions; the
-    orthogonality test admits twice that error. ``straighten`` zeroes the
-    curvature of a cable that is straight up to FP32 rounding of its
-    coordinates; pass ``_straightens`` of the cable.
+    orthogonality test admits twice that error.
     """
     edges = np.diff(positions, axis=0)
     lengths = np.linalg.norm(edges, axis=1)
@@ -100,20 +88,7 @@ def _cable_geometry(positions, director, *, tilt=0.0, straighten=False):
         np.sum(tangent[1:] * np.cross(carried, director[1:]), axis=1),
         np.sum(carried * director[1:], axis=1),
     )
-    kb = 2 * cross / (1 + dot[:, None])
-    if straighten and kb.size and np.any(kb != 0):
-        # Model coordinates are FP32: rounding moves each point by at most eps32/2 * |x|, so it turns
-        # each edge by at most eps32 * M / L and a straight cable by eps32 * M * (1/L_prev + 1/L_next) at
-        # each vertex (M the largest |x| of its three points), to first order. A cable whose every vertex
-        # stays within twice that (second-order terms, the FP64 evaluation) is straight; zero its
-        # curvature so its common spin stays a null mode. A cable already at zero keeps its bytes (signed
-        # zeros). Other cables keep the curvature of their stored coordinates and start without prestress.
-        norms = np.linalg.norm(positions, axis=1)
-        reach = np.maximum(np.maximum(norms[:-2], norms[1:-1]), norms[2:])
-        bound = np.finfo(np.float32).eps * reach * (1 / lengths[:-1] + 1 / lengths[1:])
-        if np.all(np.linalg.norm(kb, axis=1) <= 2 * bound):
-            kb = np.zeros_like(kb)
-    return lengths, tangent, kb, twist
+    return lengths, tangent, 2 * cross / (1 + dot[:, None]), twist
 
 
 def _shell_adjacency(triangles, positions):
@@ -304,8 +279,7 @@ class _MaterialInputs:
             ne = len(ids) - 1
             if theta.shape != (ne,) or not np.isfinite(theta).all() or fixed.shape != (ne,) or fixed.dtype != np.bool_:
                 raise ValueError("Cable requires finite per-edge theta and boolean fixed_theta")
-            straighten = _straightens(bending, fixed)
-            lengths, tangent, kb, twist = _cable_geometry(positions[ids], director, straighten=straighten)
+            lengths, tangent, kb, twist = _cable_geometry(positions[ids], director)
             d2 = np.cross(tangent, director)
             m1 = np.cos(theta[:, None]) * director + np.sin(theta[:, None]) * d2
             m2 = -np.sin(theta[:, None]) * director + np.cos(theta[:, None]) * d2
@@ -317,13 +291,10 @@ class _MaterialInputs:
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2
             fields.update(common(ids, mass))
-            # Surface friction and finite quadrature can constrain common spin, so a model with
-            # particle-colliding shapes leaves it to the per-iteration gauge (cable_gauge).
-            gauge = bool(
-                straighten
-                and np.all(curvature == 0)
-                and not np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES))
-            )
+            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(curvature == 0) and not fixed.any()
+            # Surface friction and finite quadrature can constrain common spin.
+            if np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)):
+                gauge = False
             eliminated = fixed.copy()
             if gauge:
                 eliminated[0] = True

@@ -193,10 +193,9 @@ def _load_block(
                 d[g, p, q] = assembled[i, p - q]
             value = assembled[i, 0]
             value = value + regularization + shift * wp.abs(value)
-            # Lift only a verified instantaneous null direction in the PRECONDITIONER, which
-            # also holds that row at zero (``_gather``/``_scatter``). The physical matrix and
-            # residual are unchanged; the delivered theta increment is projected to zero mean
-            # by the common-angle constraint.
+            # Lift only a verified instantaneous null direction in the PRECONDITIONER.
+            # The physical matrix/residual are unchanged; the delivered theta increment
+            # is projected to zero mean by the common-angle constraint.
             if rows[i] == gauge_row:
                 value = value + d.dtype(1.0)
             d[g, p, p] = value
@@ -487,22 +486,14 @@ def _subtract_transposed(r: wp.array2d[Any], g: int, w: wp.array3d[Any], gx: int
 
 @wp.kernel
 def _gather(
-    slot_rows: wp.array[int],
-    rows: wp.array[int],
-    row_actor: wp.array[int],
-    gauge_rows: wp.array[int],
-    rhs: wp.array[Any],
-    r: wp.array2d[Any],
-    active: wp.array[int],
+    slot_rows: wp.array[int], rows: wp.array[int], rhs: wp.array[Any], r: wp.array2d[Any], active: wp.array[int]
 ):
     s = wp.tid()
     if active[0] == 0:
         return
     i = slot_rows[s]
     value = r.dtype(0.0)
-    # A pinned common-angle row is held at zero: P M^-1 P keeps every PCG direction in the
-    # pinned subspace, where the operator is definite, so no null-mode component accumulates.
-    if i >= 0 and rows[i] != gauge_rows[row_actor[i]]:
+    if i >= 0:
         value = rhs[rows[i]]
     r[s // BLOCK, s % BLOCK] = value
 
@@ -560,22 +551,13 @@ def _backward_odd(
 
 @wp.kernel
 def _scatter(
-    row_slots: wp.array[int],
-    rows: wp.array[int],
-    row_actor: wp.array[int],
-    gauge_rows: wp.array[int],
-    r: wp.array2d[Any],
-    result: wp.array[Any],
-    active: wp.array[int],
+    row_slots: wp.array[int], rows: wp.array[int], r: wp.array2d[Any], result: wp.array[Any], active: wp.array[int]
 ):
     i = wp.tid()
     if active[0] == 0:
         return
     s = row_slots[i]
-    value = r[s // BLOCK, s % BLOCK]
-    if rows[i] == gauge_rows[row_actor[i]]:
-        value = result.dtype(0.0)
-    result[rows[i]] = value
+    result[rows[i]] = r[s // BLOCK, s % BLOCK]
 
 
 @wp.func_native("""
@@ -1214,12 +1196,7 @@ class CablePreconditioner:
     def _apply_levels(self, rhs, result, active):
         device = self.device
         r = self.block_rhs
-        wp.launch(
-            _gather,
-            self.slot_rows.shape[0],
-            [self.slot_rows, self.rows, self.row_actor, self.gauge_rows, rhs, r, active],
-            device=device,
-        )
+        wp.launch(_gather, self.slot_rows.shape[0], [self.slot_rows, self.rows, rhs, r, active], device=device)
         for odd, even in zip(self.odd_jobs, self.even_jobs, strict=True):
             wp.launch(_forward_odd, odd.shape[0], [odd, self.block_factor, r, active], device=device)
             wp.launch(_forward_even, even.shape[0], [even, self.block_left, self.block_right, r, active], device=device)
@@ -1231,12 +1208,7 @@ class CablePreconditioner:
                 [odd, self.block_factor, self.block_left, self.block_right, r, active],
                 device=device,
             )
-        wp.launch(
-            _scatter,
-            self.row_slots.shape[0],
-            [self.row_slots, self.rows, self.row_actor, self.gauge_rows, r, result, active],
-            device=device,
-        )
+        wp.launch(_scatter, self.row_slots.shape[0], [self.row_slots, self.rows, r, result, active], device=device)
 
     def dense_factors(self):
         """Per cable, a dense ``L`` in band order with ``L Lᵀ`` equal to the factored matrix (host; tests).

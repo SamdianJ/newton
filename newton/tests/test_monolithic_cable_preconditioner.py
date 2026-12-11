@@ -230,12 +230,7 @@ def test_factor_reproduces_the_shifted_band(test, device):
 
 
 def test_apply_solves_with_the_factor(test, device):
-    """Apply returns P M^-1 P r with M = L L^T: a pinned gauge row is held at zero, every other cable row is solved.
-
-    It leaves other rows untouched and honours ``active``. Cable 0 carries the gauge row (band position 1): its
-    entry is exactly zero whatever r holds there, and the free rows solve M y = P r for some y_pin (the pinned row
-    of y is discarded). Without a pin (``gauge_rows`` = -1, same factor) the whole cable solves M x = r.
-    """
+    """Apply returns L^-T L^-1 r on every cable row, leaves other rows untouched and honours ``active``."""
     for dtype in (wp.float32, wp.float64):
         data = _synthetic(np.random.default_rng(3), LENGTHS)
         run = _Run(device, dtype, data)
@@ -243,30 +238,15 @@ def test_apply_solves_with_the_factor(test, device):
         size = len(data["inverse"])
         rhs_host = np.random.default_rng(4).normal(size=size)
         rhs = wp.array(rhs_host, dtype=dtype, device=device)
-        gamma = 4 * _gamma(len(run.pre.odd_jobs), dtype)
-        pinned = data["gauge"].copy()
-        for pins in (pinned, np.full_like(pinned, -1)):
-            run.pre.gauge_rows.assign(pins)
-            result = wp.full(size, 7.0, dtype=dtype, device=device)
-            run.pre.apply(rhs, result)
-            x = result.numpy().astype(np.float64)
-            for actor, ((start, end), lower) in enumerate(zip(data["spans"], run.pre.dense_factors(), strict=True)):
-                rows = data["order"][start:end]
-                y, r = x[rows].copy(), rhs_host[rows].copy()
-                if pins[actor] >= 0:
-                    p = int(np.flatnonzero(rows == pins[actor])[0])
-                    test.assertEqual(x[pins[actor]], 0.0)
-                    matrix = lower @ lower.T
-                    # The discarded pinned entry of y: the pinned row of M y = P r with r_pin = 0.
-                    y[p] = -(matrix[p] @ y - matrix[p, p] * y[p]) / matrix[p, p]
-                    r[p] = 0.0
-                residual = lower @ (lower.T @ y) - r
-                bound = gamma * (np.abs(lower) @ (np.abs(lower).T @ np.abs(y)) + np.abs(r))
-                np.testing.assert_array_less(np.abs(residual), bound + np.finfo(np.float64).tiny)
-        run.pre.gauge_rows.assign(pinned)
         result = wp.full(size, 7.0, dtype=dtype, device=device)
         run.pre.apply(rhs, result)
         x = result.numpy().astype(np.float64)
+        gamma = 4 * _gamma(len(run.pre.odd_jobs), dtype)
+        for (start, end), lower in zip(data["spans"], run.pre.dense_factors(), strict=True):
+            rows = data["order"][start:end]
+            residual = lower @ (lower.T @ x[rows]) - rhs_host[rows]
+            bound = gamma * (np.abs(lower) @ (np.abs(lower).T @ np.abs(x[rows])) + np.abs(rhs_host[rows]))
+            np.testing.assert_array_less(np.abs(residual), bound + np.finfo(np.float64).tiny)
         outside = np.setdiff1d(np.arange(size), data["order"])
         np.testing.assert_array_equal(x[outside], 7.0)
         again = wp.full(size, 7.0, dtype=dtype, device=device)
