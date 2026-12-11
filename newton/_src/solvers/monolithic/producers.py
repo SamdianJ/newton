@@ -3,14 +3,16 @@
 
 """Step contract shared by every monolithic physical producer."""
 
-from functools import cache
+from functools import cache, partial
 from typing import Any, Protocol
 
 import numpy as np
 import warp as wp
 
 from ...sim import JointType
+from . import ball
 from . import coupled_kernels as kernels
+from .articulation import D6_AXIS_TOL
 from .articulation_state import _predict, _recover_step
 from .contact import ContactStatus
 from .material_batch import _DeviceRecords
@@ -19,6 +21,7 @@ from .rigid_pose import _pose_coordinates, _pose_difference
 from .solver_types import _StepFailure
 from .state_checks import scalar_view
 from .tet_assembly import TetScatterBuffers, assemble_tet_residual_tangent
+from .tet_precision import _limit_tet_seed, _reject_tet_seeds
 
 wp.set_module_options({"enable_backward": False})
 
@@ -161,20 +164,50 @@ def _articulation_domain(
     types: wp.array[int],
     rotations: wp.array[Any],
     rn: wp.array[Any],
-    revolute: int,
+    starts: wp.array[int],
+    step: wp.array[Any],
     half_pi: Any,
     flags: wp.array[int],
 ):
     i = wp.tid()
-    if i < q.shape[0] and types[dof_joint[i]] == revolute:
-        if wp.abs(q[i] - qn[i]) >= half_pi:
+    if i < dof_joint.shape[0]:
+        j = dof_joint[i]
+        if types[j] == JointType.REVOLUTE and wp.abs(q[i] - qn[i]) >= half_pi:
             wp.atomic_max(flags, 0, 1)
+        if (types[j] == JointType.BALL and i == starts[j]) or (types[j] == JointType.FREE and i == starts[j] + 3):
+            if wp.length(ball.triplet(step, i)) >= half_pi:
+                wp.atomic_max(flags, 0, 1)
     if i < rotations.shape[0]:
         value = type(q[0])(0.0)
         for a in range(3):
             for b in range(3):
                 value += rotations[i][a, b] * rn[i][a, b]
         if not (value > type(q[0])(1.0)):
+            wp.atomic_max(flags, 0, 1)
+
+
+@wp.kernel
+def _d6_domain(
+    joints: wp.array[int],
+    starts: wp.array[int],
+    angular_start: wp.array[int],
+    step: wp.array[Any],
+    axes_n: wp.array[Any],
+    axes: wp.array[Any],
+    half_pi: Any,
+    tol: Any,
+    flags: wp.array[int],
+):
+    j = joints[wp.tid()]
+    a, end = angular_start[j], starts[j + 1]
+    for i in range(a, end):
+        if wp.abs(step[i]) >= half_pi:
+            wp.atomic_max(flags, 0, 1)
+    if end - a == 3:
+        # On this bounded chart step the signed volume changes sign across a gimbal lock.
+        before = wp.dot(axes_n[a], wp.cross(axes_n[a + 1], axes_n[a + 2]))
+        after = wp.dot(axes[a], wp.cross(axes[a + 1], axes[a + 2]))
+        if wp.abs(after) <= tol or before * after <= step.dtype(0):
             wp.atomic_max(flags, 0, 1)
 
 
@@ -337,6 +370,47 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
+        # Drive prediction writes scalar coordinates only (coords >= 0); BALL rotations and mimic followers are
+        # advanced from the predicted leaders below.
+        if solver._options.joint_initial_guess in ("implicit_drive", "contact_balanced_drive"):
+            wp.launch(
+                kernels._drive_predictor,
+                k.count,
+                [
+                    obj.qn,
+                    obj.vn,
+                    dt,
+                    k.coord_map,
+                    k.dof_map,
+                    accepted.joint_q,
+                    accepted.joint_qd,
+                    solver._joint_step(accepted),
+                    obj.params,
+                    obj.qt,
+                    obj.vt,
+                    obj.damping,
+                    obj.armature,
+                    obj.joint_force,
+                    obj.force,
+                    k.mass,
+                    k.second,
+                    k.rotations,
+                    k.jt,
+                    k.jw,
+                    k.jac_offsets,
+                    k.body_dof_starts,
+                    k.dof_body_starts,
+                    k.dof_body_ends,
+                    history.contact_joint_force,
+                    history.force_valid,
+                    int(solver._options.joint_initial_guess == "contact_balanced_drive"),
+                ],
+                device=device,
+            )
+        if k.relative_rotation_count:
+            self._advance_relative_pose(solver, accepted, accepted, solver._delta, predict=True)
+        if solver._mimic is not None:
+            solver._mimic.expand(accepted, solver._joint_step(accepted))
         solver._floating.begin_step(state_in, accepted, solver._root_steps(accepted), obj, dt)
         solver._floating.begin_drive()
 
@@ -360,9 +434,37 @@ class ArticulationProducer(_Producer):
             ],
             device=solver.model.device,
         )
+        if k.relative_rotation_count:
+            self._advance_relative_pose(solver, accepted, trial, direction, predict=False)
+        if solver._mimic is not None:
+            solver._mimic.expand(trial, solver._joint_step(trial))
         solver._floating.trial(
             solver._root_steps(accepted), trial, solver._root_steps(trial), direction, solver._problem.alpha
         )
+
+    def _advance_relative_pose(self, solver, accepted, trial, direction, *, predict):
+        k, obj = solver._kinematics, solver._objective
+        wp.launch(
+            ball.advance,
+            k.relative_rotation_count,
+            [
+                k.relative_rotations,
+                obj.qn,
+                obj.vn,
+                solver._joint_step(accepted),
+                solver._linear.q_rows,
+                direction,
+                solver._problem.alpha,
+                solver._problem.dt,
+                predict,
+                trial.joint_q,
+                trial.joint_qd,
+                solver._joint_step(trial),
+            ],
+            device=k.device,
+        )
+
+        k.internal_free_translation(obj.qn, solver._joint_step(trial), trial.joint_q, recover=False)
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         k, obj = solver._kinematics, solver._objective
@@ -422,10 +524,41 @@ class ArticulationProducer(_Producer):
             [solver._joint_step(accepted), solver._joint_step(trial), solver._linear.q_rows, out],
             device=solver.model.device,
         )
+        k = solver._kinematics
+        if k.relative_rotation_count:
+            wp.launch(
+                ball.trial_difference,
+                k.relative_rotation_count,
+                [
+                    k.relative_rotations,
+                    solver._linear.q_rows,
+                    solver._joint_step(accepted),
+                    solver._joint_step(trial),
+                    out,
+                ],
+                device=k.device,
+            )
         solver._floating.difference(solver._root_steps(accepted), solver._root_steps(trial), out)
 
     def domain(self, solver, accepted, candidate, flags):
         k, obj = solver._kinematics, solver._objective
+        if k.d6_joints.size:
+            wp.launch(
+                _d6_domain,
+                k.d6_joints.size,
+                [
+                    k.d6_joints,
+                    k.starts,
+                    k.angular_start,
+                    solver._joint_step(candidate),
+                    obj.axes_n,
+                    k.world_axes,
+                    k.dtype(np.pi / 2),
+                    k.dtype(D6_AXIS_TOL),
+                    flags,
+                ],
+                device=k.device,
+            )
         wp.launch(
             _articulation_domain,
             max(k.count, k.bodies),
@@ -436,7 +569,8 @@ class ArticulationProducer(_Producer):
                 k.types,
                 k.rotations,
                 obj.rn,
-                int(JointType.REVOLUTE),
+                k.starts,
+                solver._joint_step(candidate),
                 solver._dtype(np.pi / 2),
                 flags,
             ],
@@ -469,9 +603,9 @@ class ArticulationProducer(_Producer):
             ],
             device=device,
         )
-        # Root mirrors use the recovered link rates; body outputs then read them.
+        # Publish FREE joint rates from the recovered world link motion before deriving body twists.
         solver._floating.publish(state)
-        k.evaluate(q, state=state, roots=k.state_roots(state))
+        k.evaluate(q, state=state, roots=k.state_roots(state), recovered_rates=(final.link_v_com, final.link_omega))
 
 
 class RigidProducer(_Producer):
@@ -565,6 +699,10 @@ class TetProducer(_Producer):
 
     def __init__(self, solver):
         super().__init__("tet", solver._layout.indices("tet"))
+        self.seed_policy = solver._options.tet_initial_guess
+        self.rejected_seeds = (
+            wp.zeros(1, dtype=int, device=solver.model.device) if self.seed_policy == "feasible_velocity" else None
+        )
         self.energies = ((solver._tet, "parts", None),)
         message = "Invalid tet candidate"
         if getattr(solver._tet, "tet_min_det_f", None) is not None:
@@ -598,6 +736,11 @@ class TetProducer(_Producer):
 
     def begin_step(self, solver, state_in):
         accepted = solver._accepted
+        if self.seed_policy == "previous_position":
+            wp.copy(accepted.particle_q, state_in.particle_q)
+            accepted.particle_qd.zero_()
+            solver._displacement(accepted).zero_()
+            return
         wp.launch(
             kernels.particle_predict,
             solver.model.particle_count,
@@ -612,6 +755,30 @@ class TetProducer(_Producer):
             ],
             device=solver.model.device,
         )
+
+        if self.rejected_seeds is not None:
+            self.rejected_seeds.zero_()
+            dx = solver._displacement(accepted)
+            model = solver.model
+            wp.launch(
+                _reject_tet_seeds,
+                model.tet_count,
+                [
+                    state_in.particle_q,
+                    dx,
+                    model.tet_indices,
+                    model.tet_poses,
+                    solver._dtype(solver._guard),
+                    self.rejected_seeds,
+                ],
+                device=model.device,
+            )
+            wp.launch(
+                _limit_tet_seed,
+                model.particle_count,
+                [state_in.particle_q, dx, accepted.particle_q, accepted.particle_qd, self.rejected_seeds],
+                device=model.device,
+            )
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         wp.launch(
@@ -961,10 +1128,13 @@ class ContactProducer(_Producer):
         surface = contact._batch.material_surface
         if surface is not None:
             try:
-                surface.update(state, solver._displacement(state), check=False)
+                surface.evaluate(state, solver._displacement(state))
             except ValueError as error:
                 raise _StepFailure(solver.Status.NONFINITE, str(error)) from error
-        contact.evaluate(
+        evaluate = contact.evaluate
+        if solver._contact_spatial and contact._trial_buffers is not None and not reference_mode:
+            evaluate = partial(contact.evaluate_newton, state, not build_tangent)
+        evaluate(
             state.particle_q,
             k.poses,
             k.com,
@@ -1426,9 +1596,11 @@ def _declare_overloads():
             _material_difference, {"a": vectors, "b": vectors, "theta_a": scalars, "theta_b": scalars, "out": scalars}
         )
         wp.overload(
-            _articulation_domain, {"q": scalars, "qn": scalars, "rotations": matrices, "rn": matrices, "half_pi": dtype}
+            _articulation_domain,
+            {"q": scalars, "qn": scalars, "rotations": matrices, "rn": matrices, "step": scalars, "half_pi": dtype},
         )
         wp.overload(_rotation_domain, {"rotations": matrices, "original": matrices})
+        wp.overload(_d6_domain, {"step": scalars, "axes_n": vectors, "axes": vectors, "half_pi": dtype, "tol": dtype})
         wp.overload(_contact_reaction, {"materials": wp.array[material], "residual": scalars, "forces": scalars})
         wp.overload(_particle_coordinates, {"x": vectors, "output": scalars})
         wp.overload(_material_coordinates, {"x": vectors, "theta": scalars, "output": scalars})

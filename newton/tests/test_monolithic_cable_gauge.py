@@ -199,7 +199,7 @@ def test_fp32_applied_axial_torque_is_still_rejected(test, device):
     test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
 
 
-def _clamped_cable(device, precision, direction, *, far_shape=False):
+def _clamped_cable(device, precision, direction, *, far_shape=False, pcg_mode="diagnostic"):
     """A straight-rest isotropic cable along ``direction`` with vertex 0 clamped and every angle free.
 
     The Model stores positions in float32, so a straight cable along a general direction keeps a rest curvature
@@ -235,6 +235,8 @@ def _clamped_cable(device, precision, direction, *, far_shape=False):
         model,
         cable_inputs=[rod],
         precision=precision,
+        pcg_mode=pcg_mode,
+        use_cuda_graph=pcg_mode == "production" and wp.get_device(device).is_cuda,
         newton_max_iterations=30,
         publish_policy="strict",
         friction_velocity_scale=0.1,
@@ -281,7 +283,7 @@ def test_generic_direction_straight_cable(test, device):
             test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
 
 
-def test_bent_straight_cable_pins_common_spin(test, device):
+def test_bent_straight_cable_pins_common_spin(test, device, pcg_mode="diagnostic"):
     """Pin the free common spin of a bent cable whose rest shape is straight but which has no permanent gauge.
 
     Isotropic bending about a straight rest shape does not constrain a common rotation of the material angles,
@@ -291,7 +293,7 @@ def test_bent_straight_cable_pins_common_spin(test, device):
     for direction in ((1.0, 0.0, 0.0), (1.0, 2.0, 3.0)):
         for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
             with test.subTest(direction=direction, precision=precision.name):
-                solver, force = _clamped_cable(device, precision, direction, far_shape=True)
+                solver, force = _clamped_cable(device, precision, direction, far_shape=True, pcg_mode=pcg_mode)
                 test.assertFalse(bool(solver._materials.cable[0]["gauge"]))
                 state, control = solver.create_state(dt=0.01), solver.create_control()
                 gauges = solver._gauges
@@ -310,6 +312,14 @@ def test_bent_straight_cable_pins_common_spin(test, device):
                 solver.step(state, state, control, dt=0.01)
                 test.assertTrue(solver.last_stats.rolled_back)
                 test.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
+
+
+def test_bent_straight_cable_pins_common_spin_production(test, device):
+    """The pinned common spin in production PCG, with CUDA graphs on CUDA.
+
+    On CUDA in FP32 a cable of at most 32 blocks applies its factor in one launch (``_apply_short_cables``); it must
+    solve the pinned row as the level kernels do, so the preconditioner agrees with the lifted PCG operator."""
+    test_bent_straight_cable_pins_common_spin(test, device, pcg_mode="production")
 
 
 class TestCableGauge(unittest.TestCase):
@@ -340,6 +350,12 @@ add_function_test(
     TestCableGauge,
     "test_bent_straight_cable_pins_common_spin",
     test_bent_straight_cable_pins_common_spin,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestCableGauge,
+    "test_bent_straight_cable_pins_common_spin_production",
+    test_bent_straight_cable_pins_common_spin_production,
     devices=get_test_devices(),
 )
 

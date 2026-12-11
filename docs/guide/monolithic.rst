@@ -103,6 +103,27 @@ point in the same direction. Robot surface contact can instead explicitly use
 forces. This existing one-sided sampling model retains invalid-geometry checks
 and does not provide continuous collision or continuous normals at sharp edges.
 
+On a box target the nearest face can change at an interior medial plane.
+Even nearly perpendicular normals can trigger the guard there. If a restart
+accepts no trial, retrying the same state, controls and time step repeats the
+rollback. The frozen orientation option below is an alternative physical model.
+
+For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
+face-grid cell edge length. The default uses three interior points on each of
+12 triangles. Smaller cells resolve narrower loaded patches at a higher sample
+and memory cost. For example, a 5 mm grid resolves a tilted 60 × 40 × 30 mm
+box with one edge 1 mm below a plane. Same-tree pairs use their own
+``self_collision["box_sample_spacing"]``. Both rules integrate surface area.
+Finite samples can still miss an edge or corner between points.
+
+The inspection capture (schema 5) includes ``contact_gap`` [m] and
+``contact_normal_force`` [N] for each published shape-contact pool record,
+in ``contact_identity`` order. The gap includes the contact offsets. The force
+is the magnitude of the applied normal component after orientation weighting.
+The cloth point-cloud, cable and tet-tet contact pools are not included;
+they report through their own diagnostics.
+``load_capture`` accepts only the current schema version.
+
 Every contact pair uses ``friction_coefficient`` unless the experimental
 ``contact_friction`` option resolves coefficients per shape and pair. With
 ``"source": "model"`` each shape uses its ``Model.shape_material_mu``; cloth and
@@ -398,6 +419,189 @@ Rigid ``body_f`` and FREE ``control.joint_f`` each contribute a world COM wrench
 Nonzero rigid torque is accepted through the residual-norm predicate; its
 energy acceptance is reported as heuristic.
 
+Articulated links also accept a world-frame wrench about the link's COM in
+``state.body_f``. A force applied at an offset contributes the moment
+``(point - COM) × force``. A nonzero link moment uses the same heuristic
+energy acceptance and physical residual checks as a rigid-body moment.
+
+A D6 joint may have up to three linear and three angular axes. Zero axes
+give a fixed connection. Linear coordinates translate the joint along axes in
+the parent anchor frame. Rotations act about that translated point, in the
+declared intrinsic order. Each later angular axis moves with the preceding
+rotations. Two angular axes use Newton's offset-quaternion basis, computed in
+FP32 on the Model device as Newton's own FK does, also for an FP64 solve. For
+oblique axes near a branch of the matrix-to-quaternion conversion, CPU and CUDA
+can select different bases for the same authored axes; the configuration digest
+binds the authored axes only, so do not move a checkpoint of such a joint between
+devices. Three angular axes preserve the authored order, including left-handed
+triples. A torque that drives a three-angle joint into the singular chart is not
+integrated across it: the step that would cross is rejected and rolled back.
+
+Each D6 axis has its own scalar coordinate, speed, drive, limits and generalized
+load in Model order, with translations first. Linear rows carry force in N
+and angular rows carry torque in N·m. Directions within each group must be
+independent. Three-angle trials stay on the same side of the Euler singularity.
+The chart check uses the signed volume of the three unit angular columns,
+with a singularity tolerance of eight times FP32 machine epsilon.
+
+An open-chain BALL joint stores its relative orientation as a unit xyzw
+quaternion. Its three velocity components and the torque in
+``control.joint_f`` are expressed in the parent joint anchor frame.
+Newton trials left-multiply the relative orientation by the rotation increment.
+At publication, the relative rotation vector divided by the timestep gives
+``joint_qd``. Link loads and contact wrenches project through the moving
+parent anchor onto all three axes. With a nonzero BALL torque the incremental
+work estimate is heuristic, as for world link torques. BALL supports passive
+motion with zero drive gains, armature,
+damping and friction, and unbounded angular motion.
+
+An internal FREE joint stores the child anchor's translation and xyzw unit quaternion
+relative to the parent anchor. Its six velocities are the relative linear velocity
+at the child center of mass and the relative angular velocity, both expressed in
+the moving parent anchor frame. A relative rotation about the center of mass can
+therefore change the stored anchor translation. At the end of a step, the solver
+recovers the public relative velocity from the child body's world twist and the
+velocity its parent imparts at that same point. Internal FREE joints are passive
+and support unbounded motion with zero target gains, armature, damping and friction.
+
+The six ``control.joint_f`` entries of an internal FREE joint apply a world-space
+force and torque at the child center of mass. The solver projects this load through
+the child Jacobian, including the movable ancestors. Contact feedback reports the
+generalized force conjugate to each joint velocity, in parent-anchor axes for an
+internal FREE joint.
+
+Monolithic enforces enabled same-tree scalar mimic relations on single-axis D6,
+prismatic and revolute joints. For ``follower = offset + ratio * leader``, the
+initial positions and velocities must satisfy the relation. Drives, limits, friction,
+armature and contact on either joint act through the transmission. Chained,
+negative and zero ratios are supported. The public coordinates retain Model
+order. ``get_mimic_forces(state)`` returns each enabled follower's signed reaction
+in N or N·m, the corresponding source descriptions, generation and validity.
+The reaction is the transmission's generalized force on the follower: it balances the
+follower's other loads, so a +1 N load on a free unit-mass follower of a unit-mass
+leader (ratio 1) gives -0.5 N.
+Reset clears these reactions and checkpoints restore them.
+
+An affine two-joint MJCF equality uses the same elimination within a tree. A
+cross-tree mimic or a higher-order MJCF JOINT equality enters the hard constraint
+solve alongside the geometric connections. For a polynomial relation
+``y = P(x)``, the follower and leader coordinates are relative to their MJCF
+reference values. A single-ended JOINT row fixes the follower to the constant
+term. A converted row uses all five authored coefficients and contributes once.
+The velocity projection enforces ``v_y = P'(x) v_x`` in the mechanical mass
+metric. The hard equations use no MuJoCo compliance parameters.
+
+``get_mimic_forces(state)`` includes the velocity impulse divided by the time
+step in the reported follower reaction. The ``leader_force`` entry is
+``-P'(x) * force``, or zero for a single-ended row. The entries
+``position_error`` and ``velocity_error`` are signed follower errors in its
+joint units. Rows follow raw equality order, then unprojected native mimic order.
+
+Hard point and frame connections
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+An MJCF CONNECT or a native tree-external BALL joint constrains two anchor
+points to coincide and leaves their relative rotation free. The endpoints can
+belong to the same tree, separate trees, independent rigid actors or the world.
+A converted MJCF row and its projected joint contribute one constraint.
+Initialize both anchors at the same world point with matching point velocities.
+
+An MJCF WELD or a tree-external FIXED joint also aligns the two constraint
+frames and their angular velocities. Native FIXED uses both authored joint
+transforms. A body-based WELD places its anchor on body2. If the reference
+quaternion is all zero, the reference body poses supply the matching point on
+body1 and the relative rotation. An explicit target gives the point on body1
+and body2's orientation relative to body1. A site-based WELD aligns the two
+local site frames. A zero ``torquescale`` leaves the relative rotation free.
+Positive values enforce the same hard orientation after row normalization.
+
+A passive tree-external REVOLUTE joint closes both anchor points and aligns
+the hinge axes. A PRISMATIC joint locks rotation and transverse motion while
+allowing travel along its parent-frame axis. Its reaction force on both bodies
+acts at the sliding child anchor. The equal and opposite forces there, together
+with the reported reaction couple, give zero work for allowed sliding and
+transport with the rotating parent. The public scalar coordinate and speed are
+reconstructed from both endpoints. Hinge angles follow their continuous branch.
+
+A tree-external D6 joint uses its declared linear axes in the parent frame
+and the same ordered intrinsic rotations as the tree joint. Linear velocity
+is measured at the child anchor, including transport by the rotating parent.
+Only locked directions generate force or torque. A fully free six-axis loop
+publishes coordinates and zero reaction. Rank-deficient axes and singular
+rotational readback fail with the joint identity.
+
+A native DISTANCE joint measures the distance between the two
+authored anchors. A negative minimum or maximum disables that side. Equal
+positive limits fix the separation, and a zero maximum joins the points.
+Within an interval, the radial force is zero. At the upper limit it pulls the
+endpoints together, and at the lower limit it pushes them apart. A step that
+reaches a bound also projects the approaching radial velocity in the mass
+metric. A positive minimum with coincident anchors requires a previously
+defined normal. Each accepted state carries this direction through checkpoint
+and restart. The public seven coordinates hold the relative anchor pose.
+The six velocities give the relative child COM twist in the parent anchor frame.
+
+Within a mechanical tree, DISTANCE gives its child the same seven coordinates,
+six velocity components and inertia as FREE. The radial constraint acts at the
+two joint anchors, including their moments about the COM. A moving parent's
+motion contributes to both endpoint velocities. A tree-owned joint accepts a
+world-space child COM wrench in ``control.joint_f``. An additional tree-external
+distance edge carries the constraint reaction and reads back relative motion.
+
+When a fast step crosses the lower sphere and passes the closest point of its
+relative anchor chord, the first intersection supplies a supporting plane for
+that step. An exactly tangent chord passes freely. The reported force includes
+the impact impulse divided by the step duration, even if the anchors finish
+separating beyond the bound.
+
+``get_distance_limits(state)`` reports both authored bounds, length in metres,
+separation rate in m/s and signed tension in N. Positive tension pulls B toward
+A along the world normal. A zero-length pin can also carry a tangential force,
+which is available as the full vector from ``get_constraint_forces(state)``.
+
+The solver reuses the current positive-definite mechanical operator for the
+constraint directions and solves a small dense Schur system. Dependent rows
+share the minimum-norm reaction. Each step also projects the endpoint velocities
+in the mechanical mass metric. For models with point connections, the small
+constraint solves run on the host. MJCF compliance parameters do not enter the
+hard connection law.
+
+Hard constraints have these known limits:
+
+- Feasibility uses absolute tolerances: 5e-7 m (FP32) and 5e-8 m (FP64) for
+  positions, 2e-6 m/s and 2e-7 m/s for velocities. They do not scale with the
+  coordinates. In FP32, a constraint whose anchors lie more than about 4 m
+  from the origin can stop at the iteration limit, because one rounding step
+  of the world anchor exceeds the tolerance. Scalar rows behave the same at
+  large joint coordinates. Keep constrained mechanisms near the origin in FP32
+  or use FP64.
+- The tangent omits the constraint curvature (for example the
+  ``lambda (I - n n^T) / L`` term of a DISTANCE row), so Newton converges
+  linearly while a constraint carries load. The converged state is correct.
+  Steps with large constraint loads on light bodies may need more iterations.
+- Each Newton direction solves one extra PCG system for every nonzero
+  constraint row. These solves rebuild the PCG plan and, on CUDA, recapture its
+  graph. Hard constraints are therefore much more expensive per iteration than
+  tree joints.
+- The velocity projection does not include contact. When a constrained body is
+  in contact, the published velocity at that contact can point into the
+  surface by about ``v^2 h / L`` per step, where ``v`` is the endpoint speed, ``h`` the
+  step and ``L`` the constraint length. The published contact force does not
+  include this impulse. Penetration does not accumulate, because the next
+  step's contact solve absorbs the velocity.
+
+``get_constraint_forces(state)`` returns a world force in N on each second
+endpoint, ordered by source. The first endpoint receives its opposite. For coincident-point connections, both
+forces act at their own anchor, with the corresponding moment about the body COM.
+The ``torque`` entry is the world-space pure couple in N·m acting on the
+second anchor. Add the moment of the anchor force to obtain its torque about
+the body COM. Generation and validity follow contact force publication. A native or converted
+BALL loop also publishes its relative quaternion and relative angular velocity.
+
+With scalar implicit drives enabled, POSITION damps the actual velocity toward
+zero, VELOCITY tracks the velocity target, and POSITION_VELOCITY combines both
+terms before effort saturation. EFFORT uses the explicit generalized load.
+
 Smooth SDF construction still produces common offline FP64 coefficients.
 The FP32 solver derives a separately identified coefficient copy and retains
 construction-time validation of the reference source. Both fields must remain
@@ -542,10 +746,9 @@ frame (a driven root's target quaternion must be unit within 1e-5, otherwise
 ``step`` raises), and ``joint_target_qd`` the target COM linear and angular
 velocity in the parent anchor frame, the convention of ``joint_qd``. ``control.joint_f`` on the root is a
 world COM wrench [N, N·m] applied once; a root torque makes energy acceptance
-heuristic. Unsupported, with an error that names the joint: FREE joints below
-the root or several per tree, kinematic floating roots, and BALL, D6 and
-DISTANCE joints. Root armature, damping, friction and limits must be zero and
-fail construction otherwise. Each published step
+heuristic. Kinematic floating roots raise a construction error. Root armature, damping,
+friction and scalar limit gains must be zero. A DISTANCE root uses its first-axis
+bounds for the hard radial constraint described above. Each published step
 reports ``Stats.variational["floating_root_saturation"]``: per root, whether its
 force and torque limits clip the drive.
 

@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ...sim import JointType
 from .articulation import _inner
 from .articulation_state import _initial_symmetric, _predict, _skew
 from .convergence import abs3, axial_absolute
@@ -248,7 +249,10 @@ class RigidObjective:
                 "joint_damping",
                 "joint_armature",
             ):
-                if np.any(getattr(model, name).numpy()[self.dof_indices] != 0):
+                values = getattr(model, name).numpy()[self.dof_indices]
+                if name in ("joint_limit_ke", "joint_limit_kd"):
+                    values[model.joint_type.numpy()[joint_indices] == JointType.DISTANCE, 0] = 0
+                if np.any(values != 0):
                     raise ValueError(f"Unsupported FREE joint term: {name}")
         else:
             self.values = {}

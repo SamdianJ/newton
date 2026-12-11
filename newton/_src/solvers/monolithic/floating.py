@@ -23,6 +23,7 @@ import warp as wp
 
 from ...sim import JointTargetMode
 from .articulation import _rotation_step
+from .ball import log_rotation
 from .convergence import abs3
 from .numeric_parameters import scalar_value
 from .rigid import _initialize, _mirrors
@@ -72,21 +73,6 @@ def _scatter_mirrors(
     if rates != 0:
         for j in range(6):
             qd[vs[f] + j] = vlocal[f, j]
-
-
-@wp.func
-def _quat_log(q: Any):
-    """Rotation vector of a unit quaternion, using the short representative (angle <= pi)."""
-    v = wp.vector(q[0], q[1], q[2])
-    w = q[3]
-    if w < type(w)(0.0):
-        v = -v
-        w = -w
-    length = wp.length(v)
-    factor = type(w)(2.0)
-    if length > type(w)(0.0):
-        factor = type(w)(2.0) * wp.atan2(length, w) / length
-    return factor * v
 
 
 @wp.func
@@ -209,7 +195,7 @@ def _drive_start(
     target_c = wp.transform_get_translation(body) + wp.quat_rotate(rotation, local_com[f])
     error_t[f] = tn[f] - target_c
     # Rotation from the target to the step start: Log(R_n R_t^T).
-    error_r[f] = _quat_log(quat_n[f] * wp.quat_inverse(rotation))
+    error_r[f] = log_rotation(quat_n[f] * wp.quat_inverse(rotation))
     parent = wp.transform_get_rotation(xp[f])
     target_v[f] = wp.quat_rotate(parent, type(tn[0])(rate[f, 0], rate[f, 1], rate[f, 2]))
     target_w[f] = wp.quat_rotate(parent, type(tn[0])(rate[f, 3], rate[f, 4], rate[f, 5]))
@@ -241,7 +227,7 @@ def _drive_terms(
     limited = int(0)
     zero = type(h)(0.0)
     dc = steps[f]
-    phi = _quat_log(rotation_steps[f])
+    phi = log_rotation(rotation_steps[f])
     e = -wp.dot(force[f], dc) + type(h)(0.5) * wp.trace(wp.skew(torque[f]) * _rotation_step(rotation_steps[f]))
     gt, gr = -force[f], -torque[f]
     at, ar = abs3(force[f]), abs3(torque[f])
@@ -324,7 +310,9 @@ class FloatingRoots:
         self.mirror_q = wp.zeros((self.count, 7), dtype=self.dtype, device=self.device)
         self.mirror_v = wp.zeros((self.count, 6), dtype=self.dtype, device=self.device)
         self.poses = wp.zeros(self.count, dtype=self.transform, device=self.device)
-        self.params = array(self._drive_parameters(model, implicit_pd), self.dtype)
+        self._nominal_drives = self._drive_parameters(model, implicit_pd)
+        self._step_limits = ()
+        self.params = array(self._nominal_drives, self.dtype)
         # Local tree rows and flat tangent entries of each root's 6 x 6 block.
         local = k.root_rows.numpy().reshape(-1, 6)
         self.local_rows = array(local, int)
@@ -353,6 +341,37 @@ class FloatingRoots:
         self.saturation = wp.zeros(self.count, dtype=int, device=self.device)
         self.status = wp.zeros(self.count, dtype=int, device=self.device)
         self.has_torque = False
+
+    def set_step_limits(self, limits):
+        """Apply per-step force and torque caps, keyed by Model FREE joint index."""
+        if limits is None:
+            items = ()
+        elif isinstance(limits, dict):
+            items = tuple(sorted(limits.items()))
+        else:
+            raise ValueError("Expected per-joint floating drive limits")
+        if not items and not self._step_limits:
+            return
+        active = self._nominal_drives.copy()
+        new_limits = []
+        for joint, limits in items:
+            match = np.flatnonzero(self.joint_indices == joint)
+            caps = np.asarray(limits, dtype=float)
+            if type(joint) is not int or len(match) != 1 or caps.shape != (2,) or not np.isfinite(caps).all():
+                raise ValueError("Invalid floating root or effort limits")
+            i = int(match[0])
+            if np.any(caps < 0) or np.any(caps > active[i, [2, 5]]):
+                raise ValueError("Floating drive limits must lie within the Model effort limits")
+            new_limits.append((joint, float(caps[0]), float(caps[1])))
+            for offset, cap in zip((0, 3), caps, strict=True):
+                if cap == 0:
+                    active[i, offset : offset + 2] = 0
+                else:
+                    active[i, offset + 2] = cap
+        key = tuple(new_limits)
+        if key != self._step_limits:
+            self.params.assign(active)
+            self._step_limits = key
 
     def _root_name(self, f):
         joint = int(self.joint_indices[f])

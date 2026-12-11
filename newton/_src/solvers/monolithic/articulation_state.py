@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType, Model
-from . import state_checks
+from . import ball, state_checks
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
@@ -73,7 +73,9 @@ def _initial_link_rates(
 def _initial_joint_rates(
     types: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
     axes: wp.array[Any],
+    q: wp.array[Any],
     qd: wp.array[Any],
     v: wp.array[Any],
     omega: wp.array[Any],
@@ -84,10 +86,22 @@ def _initial_joint_rates(
     s = starts[j]
     if types[j] == JointType.REVOLUTE:
         omega[j] = axes[s] * qd[s]
+    elif types[j] == JointType.D6:
+        linear, angular = type(v[0])(0.0), type(v[0])(0.0)
+        prefix = wp.quat_identity(dtype=q.dtype)
+        for i in range(s, angular_start[j]):
+            linear += axes[i] * qd[i]
+        for i in range(angular_start[j], starts[j + 1]):
+            angular += wp.quat_rotate(prefix, axes[i]) * qd[i]
+            prefix = prefix * wp.quat_from_axis_angle(axes[i], q[i])
+        v[j] = linear
+        omega[j] = angular
+    elif types[j] == JointType.BALL:
+        omega[j] = ball.triplet(qd, s)
     elif types[j] == JointType.PRISMATIC:
         v[j] = axes[s] * qd[s]
     elif types[j] == JointType.FREE:
-        # Floating-root rates are gathered as world COM velocity and angular velocity.
+        # Rates refer to the child COM, in world axes for a root or parent-anchor axes internally.
         v[j] = type(v[0])(qd[s], qd[s + 1], qd[s + 2])
         omega[j] = type(v[0])(qd[s + 3], qd[s + 4], qd[s + 5])
 
@@ -276,8 +290,9 @@ class ArticulationState:
             ):
                 raise ValueError(f"Invalid articulation state array: {name}")
         size = len(fields)
-        if self._validation_status is None or self._validation_status.size != size + 3:
-            self._validation_status = wp.zeros(size + 3, dtype=int, device=self.device)
+        status_size = size + 3 + int(k.relative_rotation_count > 0)
+        if self._validation_status is None or self._validation_status.size != status_size:
+            self._validation_status = wp.zeros(status_size, dtype=int, device=self.device)
         status = self._validation_status
         checks = [
             (index, state_checks.scalar_view(array))
@@ -290,6 +305,13 @@ class ArticulationState:
             for index, values in checks:
                 if values.size:
                     wp.launch(state_checks.finite, values.size, [values, status, index], device=self.device)
+            if k.relative_rotation_count:
+                wp.launch(
+                    ball.check_unit,
+                    k.relative_rotation_count,
+                    [k.relative_rotations, state.joint_q, status, size + 3],
+                    device=self.device,
+                )
             if bound:
                 wp.launch(
                     state_checks.history_check,
@@ -329,8 +351,12 @@ class ArticulationState:
         ):
             if result[size + index]:
                 raise ValueError(message)
+        if k.relative_rotation_count and result[size + 3]:
+            # The device check flagged a quaternion; name it from the host copy (failure path only).
+            k.check_unit_quaternions(state.joint_q.numpy(), tolerance=1.0e-5)  # same bound as ball.check_unit
+            raise ValueError("BALL and internal FREE coordinates require unit quaternions")
         k.evaluate_state(state)
-        k.validate_inertia()
+        k.validate_inertia(reuse=k.count >= 16)
         return history
 
     def reset(self, state, *, dt):
@@ -351,12 +377,17 @@ class ArticulationState:
                 velocity[dof : dof + count],
             )
             body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        if len(k.d6_indices):
+            parents = k.values["joint_parent"][k.d6_indices]
+            relative = omega[k.values["joint_child"][k.d6_indices]].copy()
+            relative[parents >= 0] -= omega[parents[parents >= 0]]
+            if np.any(dt * np.linalg.norm(relative, axis=1) >= 1):
+                raise ValueError("Initial D6 angular velocity requires dt * |omega| < 1")
         if (
             not np.isfinite(omega).all()
+            or np.any(dt * np.linalg.norm(velocity[k.rotation_starts[:, None] + np.arange(3)], axis=1) >= 1)
             or np.any(dt * np.linalg.norm(omega, axis=1) >= 1)
-            or np.any(
-                dt * abs(local_qd.numpy()[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1
-            )
+            or np.any(dt * abs(velocity[k.values["joint_type"][k.dof_joint.numpy()] == JointType.REVOLUTE]) >= 1)
         ):
             raise ValueError("Initial angular velocity requires dt * |omega| < 1")
         wp.launch(
@@ -377,7 +408,16 @@ class ArticulationState:
         wp.launch(
             _initial_joint_rates,
             k.joints,
-            [k.types, k.starts, k.axes, local_qd, history.joint_v, history.joint_omega],
+            [
+                k.types,
+                k.starts,
+                k.angular_start,
+                k.axes,
+                k.gather_q(state),
+                local_qd,
+                history.joint_v,
+                history.joint_omega,
+            ],
             device=self.device,
         )
         for prefix, count in (("joint", k.joints), ("link", k.bodies)):
@@ -415,7 +455,9 @@ def _declare_overloads():
         wp.overload(
             _initial_link_rates, {"jt": vectors2d, "jw": vectors2d, "qd": scalars, "v": vectors, "omega": vectors}
         )
-        wp.overload(_initial_joint_rates, {"axes": vectors, "qd": scalars, "v": vectors, "omega": vectors})
+        wp.overload(
+            _initial_joint_rates, {"axes": vectors, "q": scalars, "qd": scalars, "v": vectors, "omega": vectors}
+        )
         wp.overload(_initial_symmetric, {"omega": vectors, "h": dtype, "sym": scalars2d})
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for h in (dtype, scalars):

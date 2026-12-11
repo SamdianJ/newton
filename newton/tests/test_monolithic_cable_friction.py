@@ -889,8 +889,8 @@ class TestMonolithicCableFrictionSlidingOnset(unittest.TestCase):
             loaded = np.linalg.norm(contact.lag_load.numpy()[:count], axis=1)[order] > 0
             return contact.pool.candidates.weights.numpy()[:count, 1:][order][loaded]
 
-        def recorded(dt):
-            result = evaluate_accepted(dt)
+        def recorded(dt, **kwargs):
+            result = evaluate_accepted(dt, **kwargs)
             snapshots.append(weights())
             return result
 

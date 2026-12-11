@@ -15,7 +15,12 @@ import warp as wp
 import newton
 from newton._src.geometry.sdf_texture import TextureSDFData
 from newton._src.geometry.soft_contacts_sdf import eval_shape_sdf
-from newton.examples.softbody.monolithic_sharpa_assets import build_contact_hand, load_hand_ball
+from newton.examples.softbody.monolithic_sharpa_assets import (
+    build_contact_hand,
+    load_hand_ball,
+    sdf_build_identity,
+    sdf_build_identity_matches,
+)
 from newton.examples.softbody.sharpa_close import load_fixture
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -162,6 +167,36 @@ def test_unvalidated_resolution(test, device):
 
 class TestMonolithicSharpaAssets(unittest.TestCase):
     pass
+
+
+class TestSharpaSdfBuildIdentity(unittest.TestCase):
+    """CPU checks of the contact-asset identity; they read only manifests, no SDF is built."""
+
+    BUNDLE = Path(__file__).parents[2] / "asset/monolithic/data/inputs/sharpa/hand/manifest.json"
+
+    def test_bundle_manifest_matches(self):
+        """The frozen bundle's contact assets load: a builder.py change does not invalidate them."""
+        if not self.BUNDLE.exists():
+            self.skipTest("Asset bundle not linked")
+        recorded = json.loads(self.BUNDLE.read_text())["sdf_build_identity"]
+        self.assertTrue(sdf_build_identity_matches(recorded), recorded)
+
+    def test_identity_comparison(self):
+        current = sdf_build_identity()
+        self.assertNotIn("_src/sim/builder.py", current["source_sha256"])
+        self.assertTrue(sdf_build_identity_matches(current))
+        older = json.loads(json.dumps(current))
+        older["source_sha256"]["_src/sim/builder.py"] = "0" * 64
+        self.assertTrue(sdf_build_identity_matches(older))
+        for name in current["source_sha256"]:
+            stale = json.loads(json.dumps(current))
+            stale["source_sha256"][name] = "0" * 64
+            self.assertFalse(sdf_build_identity_matches(stale), name)
+        missing = json.loads(json.dumps(current))
+        del missing["source_sha256"]["_src/geometry/sdf_texture.py"]
+        self.assertFalse(sdf_build_identity_matches(missing))
+        self.assertFalse(sdf_build_identity_matches({**current, "warp_version": "0.0.0"}))
+        self.assertFalse(sdf_build_identity_matches(None))
 
 
 for device in get_test_devices():

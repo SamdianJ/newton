@@ -648,6 +648,103 @@
    ],
    "disposition": "whole",
    "gap": "the fast tier checks completion in FP32 and the reversal tangent, not FP64 convergence after a reversal (Claude 决定，待用户复核 2026-12-09, TT-SLOW-01)"
+  },
+  {
+   "id": "TestMonolithicJointMimic.test_follower_contact_cpu",
+   "seconds": {
+    "cpu": 59.8
+   },
+   "reason": "whole: momentum balance of a sphere-on-ground contact carried through a mimic transmission, every published step in FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestMonolithicJointMimic.test_mimic_load_cpu",
+    "TestMonolithicJointMimic.test_follower_impedance_cpu",
+    "TestMonolithicJointMimic.test_link_torque_cpu"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test loads a mimic follower through ground contact; the guards check transmission loads without contact"
+  },
+  {
+   "id": "TestMonolithicJointMimic.test_follower_contact_cuda_0",
+   "seconds": {
+    "cuda": 47.8
+   },
+   "reason": "whole: momentum balance of a sphere-on-ground contact carried through a mimic transmission, every published step in FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestMonolithicJointMimic.test_mimic_load_cuda_0",
+    "TestMonolithicJointMimic.test_follower_impedance_cuda_0",
+    "TestMonolithicJointMimic.test_link_torque_cuda_0"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test loads a mimic follower through ground contact; the guards check transmission loads without contact"
+  },
+  {
+   "id": "TestScalarLoopJoint.test_four_bar_cpu",
+   "seconds": {
+    "cpu": 60.3
+   },
+   "reason": "whole: 80-step driven four-bar against circle-intersection kinematics and rocker angular momentum, FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestScalarLoopJoint.test_loaded_loop_cpu",
+    "TestScalarLoopJoint.test_hinge_angle_crossing_cpu",
+    "TestScalarLoopJoint.test_finite_pose_jacobian_cpu"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test follows a moving closed loop over many steps against closed-form kinematics"
+  },
+  {
+   "id": "TestScalarLoopJoint.test_four_bar_cuda_0",
+   "seconds": {
+    "cuda": 54.7
+   },
+   "reason": "whole: 80-step driven four-bar against circle-intersection kinematics and rocker angular momentum, FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestScalarLoopJoint.test_loaded_loop_cuda_0",
+    "TestScalarLoopJoint.test_hinge_angle_crossing_cuda_0",
+    "TestScalarLoopJoint.test_finite_pose_jacobian_cuda_0"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test follows a moving closed loop over many steps against closed-form kinematics"
+  },
+  {
+   "id": "TestWeldJoint.test_articulated_endpoint_cpu",
+   "seconds": {
+    "cpu": 44.8
+   },
+   "reason": "whole: weld endpoint on a driven rotating articulated link: gap, rate, frame and wrench balance over 20 steps, FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestWeldJoint.test_world_support_wrench_cpu",
+    "TestWeldJoint.test_weld_frame_compatibility_cpu",
+    "TestWeldJoint.test_off_manifold_rotation_columns_cpu"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test puts a weld endpoint on a moving articulated link (the angular columns and their frame and sign)"
+  },
+  {
+   "id": "TestWeldJoint.test_articulated_endpoint_cuda_0",
+   "seconds": {
+    "cuda": 49.4
+   },
+   "reason": "whole: weld endpoint on a driven rotating articulated link: gap, rate, frame and wrench balance over 20 steps, FP64 and FP32; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestWeldJoint.test_world_support_wrench_cuda_0",
+    "TestWeldJoint.test_weld_frame_compatibility_cuda_0",
+    "TestWeldJoint.test_off_manifold_rotation_columns_cuda_0"
+   ],
+   "disposition": "whole",
+   "gap": "no fast test puts a weld endpoint on a moving articulated link (the angular columns and their frame and sign)"
+  },
+  {
+   "id": "TestWeldJoint.test_spatial_wrench_cuda_0",
+   "seconds": {
+    "cuda": 31.4
+   },
+   "reason": "whole: seven weld routes x two precisions of COM accelerations under spatial wrenches; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
+   "guarded_by": [
+    "TestWeldJoint.test_spatial_wrench_cpu",
+    "TestWeldJoint.test_world_support_wrench_cuda_0"
+   ],
+   "disposition": "whole",
+   "gap": "the seven spatial-wrench routes run on the CPU only in the unit tier (27.8 s there)"
   }
  ]
 }

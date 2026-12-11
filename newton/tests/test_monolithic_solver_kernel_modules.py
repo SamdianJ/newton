@@ -42,6 +42,8 @@ import warp._src.types as wtypes
 SINGLE_PRECISION = {
     # The external Style3D and Kamino PCG backends are FP32 only.
     "scripts.monolithic_reference.pcg_backends:_scale_vector",
+    # The cooperative Smith tet path is CUDA FP32 only; its blocks are FP32 arrays.
+    "newton._src.solvers.monolithic.tet_assembly:_scatter_smith_elements",
 }
 
 

@@ -17,6 +17,7 @@ load cannot be diluted by the size of the model.
 
 import enum
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,24 @@ class Unit(enum.IntEnum):
     """Force [N]."""
     TORQUE = 1
     """Torque [N m]."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResidualTolerances:
+    """Experimental per-scene targets for the monolithic nonlinear force balance."""
+
+    relative: float
+    """Dimensionless fraction of the initial block residual."""
+    force: float
+    """Absolute tolerance for each force row [N]."""
+    torque: float
+    """Absolute tolerance for each torque row [N m]."""
+
+    def __post_init__(self):
+        for name in ("relative", "force", "torque"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not np.isfinite(value) or value <= 0:
+                raise ValueError(f"Residual tolerance {name} must be a positive finite number")
 
 
 @dataclass(frozen=True)
@@ -226,6 +245,24 @@ def _rounding(
 
 
 @wp.kernel
+def _rounding_rows(
+    rows: wp.array[int],
+    offsets: wp.array[int],
+    columns: wp.array[int],
+    absolute: wp.array[Any],
+    coordinates: wp.array[Any],
+    contributions: wp.array[Any],
+    magnitude: wp.array[Any],
+):
+    # As _rounding, for selected rows, with sum |triplet| per entry instead of |merged entry|.
+    row = rows[wp.tid()]
+    total = contributions[row]
+    for j in range(offsets[row], offsets[row + 1]):
+        total += type(total)(absolute[j]) * coordinates[columns[j]]
+    magnitude[row] = total
+
+
+@wp.kernel
 def _assess_rows(
     residual: wp.array[Any],
     tau: wp.array[Any],
@@ -294,7 +331,7 @@ class Criterion:
         self.block.zero_()
         wp.launch(_group_reference, reference.size, [reference, self.groups, self.block], device=self.groups.device)
 
-    def round(self, matrix, coordinates, contributions, operator=None):
+    def round(self, matrix, coordinates, contributions, operator=None, *, rows=None, absolute=None):
         """Set rounding magnitudes to the summed absolute contributions plus ``|B| |u|``.
 
         Args:
@@ -302,6 +339,9 @@ class Criterion:
             coordinates: Magnitude ``|u|`` of each row's coordinate as represented.
             contributions: Absolute contributions summed into each residual row.
             operator: Element tangents applied outside ``matrix``, whose ``|B| |u|`` is added.
+            rows: Rows whose ``|B|`` is taken from ``absolute`` instead of ``matrix.values``: rows into which other
+                rows were folded (mimic leaders), whose merged entries can cancel.
+            absolute: Per entry of ``matrix``, the sum of |value| of the triplets merged into it.
         """
         wp.launch(
             _rounding,
@@ -309,6 +349,15 @@ class Criterion:
             [matrix.offsets, matrix.columns, matrix.values, coordinates, contributions, self.magnitude],
             device=self.groups.device,
         )
+        if rows is not None and rows.size:
+            if absolute is None or absolute.shape != matrix.values.shape:
+                raise ValueError("Row-wise rounding needs the absolute entries of the assembled tangent")
+            wp.launch(
+                _rounding_rows,
+                rows.size,
+                [rows, matrix.offsets, matrix.columns, absolute, coordinates, contributions, self.magnitude],
+                device=self.groups.device,
+            )
         if operator is not None:
             operator.add_abs_coordinates(coordinates, self.magnitude)
         self.update(self.magnitude)
@@ -349,6 +398,10 @@ def _declare_overloads():
     for dtype in (wp.float32, wp.float64):
         scalars = wp.array[dtype]
         wp.overload(_group_reference, {"reference": scalars, "block": scalars})
+        wp.overload(
+            _rounding_rows,
+            {"absolute": scalars, "coordinates": scalars, "contributions": scalars, "magnitude": scalars},
+        )
         wp.overload(
             _row_tolerance,
             {

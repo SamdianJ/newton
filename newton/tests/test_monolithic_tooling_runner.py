@@ -314,6 +314,148 @@ class TestSceneRunner(unittest.TestCase):
                 baseline.module_origins(ROOT, {})
 
 
+class TestFrankaMimicRunner(unittest.TestCase):
+    """The Franka mimic E2E judge records every outcome and never leaves an older result in place."""
+
+    @classmethod
+    def setUpClass(cls):
+        from scripts.monolithic_reference import run_franka_mimic  # noqa: PLC0415
+
+        cls.runner = run_franka_mimic
+
+    def test_failed_run_replaces_older_result(self):
+        """A run that fails before judging (a missing URDF) replaces an older PASS file with an ERROR record."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.monolithic_reference.run_franka_mimic",
+                    "--urdf",
+                    str(Path(directory) / "missing.urdf"),
+                    "--output",
+                    str(output),
+                ],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            record = json.loads(output.read_text())
+            self.assertEqual(record["verdict"], "ERROR", result.stderr)
+            self.assertIn("FileNotFoundError", record["failure"])
+            head = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, capture_output=True, check=True
+            )
+            self.assertEqual(record["source_commit"], head.stdout.strip())
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["case.json"])
+
+    def test_invalid_arguments_replace_older_result(self):
+        """A rejected argument still replaces an older PASS file at --output with an ERROR record."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            arguments = ["--precision", "fp16", "--output", str(output)]
+            with self.assertRaises(SystemExit):
+                self.runner.main(arguments)
+            record = json.loads(output.read_text())
+            self.assertEqual(record["verdict"], "ERROR")
+            self.assertEqual(record["failure"], "invalid arguments")
+            self.assertEqual(record["arguments"], arguments)
+            # From the command line the record carries the same arguments.
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            result = subprocess.run(
+                [sys.executable, "-m", "scripts.monolithic_reference.run_franka_mimic", *arguments],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(json.loads(output.read_text())["arguments"], arguments)
+
+    def test_help_leaves_result_alone(self):
+        """--help runs nothing, exits 0 and does not touch an existing file at --output."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            with self.assertRaises(SystemExit) as stop:
+                self.runner.main(["--help", "--output", str(output)])
+            self.assertIn(stop.exception.code, (0, None))
+            self.assertEqual(json.loads(output.read_text()), {"verdict": "PASS"})
+
+    def test_identity_failure_is_recorded(self):
+        """Without a usable source identity the run stops and the record says ERROR, not the older verdict."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(self.runner, "identity", side_effect=RuntimeError("no checkout")),
+        ):
+            output = Path(directory) / "case.json"
+            output.write_text(json.dumps({"verdict": "PASS"}))
+            with self.assertRaises(RuntimeError):
+                self.runner.main(["--output", str(output)])
+            record = json.loads(output.read_text())
+            self.assertEqual(record["verdict"], "ERROR")
+            self.assertIn("no checkout", record["failure"])
+
+    def test_exit_code_follows_verdict(self):
+        """Only PASS exits 0; a FAIL record (failed check or nonconverged step) exits 1; the file is standard JSON."""
+        for verdict, code in (("PASS", 0), ("FAIL", 1)):
+            with (
+                self.subTest(verdict=verdict),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(self.runner, "identity", return_value={"source_commit": "0" * 40}),
+                patch.object(
+                    self.runner,
+                    "run",
+                    return_value={"verdict": verdict, "checks": [], "samples": [[float("nan"), 1.0]]},
+                ),
+            ):
+                output = Path(directory) / "case.json"
+                self.assertEqual(self.runner.main(["--output", str(output)]), code)
+                record = json.loads(output.read_text())
+                self.assertEqual(record["verdict"], verdict)
+                self.assertEqual(record["samples"], [["nan", 1.0]])
+
+    def test_checks_keep_original_criteria(self):
+        """The recorded checks apply the original thresholds, strict bounds and exact equalities."""
+        block = np.zeros((600, 7))
+        block[:, 0] = block[:, 1] = 0.03
+        block[100:, 0] = block[100:, 1] = 0.01
+        block[400:500, 5] = 1.0
+        block[400:500, 4] = -1.0
+        block[400:500, 6] = -2.0
+        free = np.zeros((600, 7))
+        free[:, 0] = free[:, 1] = 0.03
+        free[100:, 0] = free[100:, 1] = 0.01
+        free[300:500, 0] = free[300:500, 1] = 0.011
+        free[499, [4, 6]] = -2.0
+
+        def failed(history, block_case, replay=None):
+            replay = history[400:].copy() if replay is None else replay
+            return [c["name"] for c in self.runner.checks(history, replay, block_case) if not c["passed"]]
+
+        self.assertEqual(failed(block, True), [])
+        self.assertEqual(failed(free, False), [])
+        touching = block.copy()
+        touching[450, 5] = 0.1  # the original requires min contact > 0.1 N
+        touching[450, 4], touching[450, 6] = -0.1, -0.2
+        self.assertEqual(failed(touching, True), ["minimum finger contact force while holding [N]"])
+        follower = block.copy()
+        follower[200, 1] = np.nextafter(follower[200, 0], 1.0)
+        self.assertEqual(failed(follower, True), ["follower position equals leader"])
+        self.assertIn("checkpoint replay matches", failed(block, True, replay=block[400:599]))
+        drifting = block[400:].copy()
+        drifting[10, 0] *= 1.0 + 1e-4  # error 1e-6 against a bound of 2e-7
+        self.assertEqual(failed(block, True, replay=drifting), ["checkpoint replay matches"])
+        opened = free.copy()
+        opened[300:500, 0] = opened[300:500, 1] = 0.0115  # 1.5 mm is outside (0.8, 1.2) mm
+        self.assertEqual(failed(opened, False), ["opening under 2 N follower effort, steps 300-500 [m]"])
+
+
 class TestManualAcceptance(unittest.TestCase):
     def setUp(self):
         path = ROOT.parent.parent / "dev/monolithic/test/run_manual_acceptance.py"

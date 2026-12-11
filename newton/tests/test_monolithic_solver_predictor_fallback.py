@@ -874,7 +874,14 @@ def test_restart_keeps_prescribed_cable_targets(test, device):
                 evaluate = problem.evaluate_accepted
 
                 def first_evaluation(
-                    dt, run=run, problem=problem, evaluate=evaluate, starts=starts, calls=calls, trigger=trigger
+                    dt,
+                    run=run,
+                    problem=problem,
+                    evaluate=evaluate,
+                    starts=starts,
+                    calls=calls,
+                    trigger=trigger,
+                    **kwargs,
                 ):
                     calls.append(dt)
                     if trigger == "contact_geometry" and len(calls) == 1:
@@ -897,7 +904,7 @@ def test_restart_keeps_prescribed_cable_targets(test, device):
                                 "dtheta": run._theta_step(accepted).numpy().copy(),
                             }
                         )
-                    return evaluate(dt)
+                    return evaluate(dt, **kwargs)
 
                 with ExitStack() as stack:
                     stack.enter_context(patch.object(problem, "evaluate_accepted", side_effect=first_evaluation))

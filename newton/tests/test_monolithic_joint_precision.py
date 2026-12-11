@@ -182,6 +182,35 @@ def test_rejection(test, device):
         np.testing.assert_array_equal(obj.residual.numpy(), saved)
 
 
+def test_inertia_validation_reuse(test, device):
+    case = specification()["cases"][0]
+    for dtype in (wp.float32, wp.float64):
+        k, _, _, _, _ = component(case, device, dtype)
+        rotation = k.rotations.numpy().copy()
+        eigen = np.linalg.eigvalsh
+        with patch("numpy.linalg.eigvalsh", wraps=eigen) as checked:
+            k.validate_inertia(reuse=True)
+            calls = checked.call_count
+            test.assertGreater(calls, 0)
+            k.validate_inertia(reuse=True)
+            test.assertEqual(checked.call_count, calls)
+            mass = k.values["body_mass"]
+            mass[0] *= 2
+            k.validate_inertia(reuse=True)
+            test.assertGreater(checked.call_count, calls)
+        armature = k.values["joint_armature"]
+        initial = armature.copy()
+        armature.fill(-1e10)
+        with test.assertRaisesRegex(ValueError, "positive definite"):
+            k.validate_inertia(reuse=True)
+        armature[:] = initial
+        k.validate_inertia(reuse=True)
+        rotation[0, 0, 0] = np.nan
+        k.rotations.assign(rotation)
+        with test.assertRaisesRegex(ValueError, "positive definite"):
+            k.validate_inertia(reuse=True)
+
+
 def test_graphs(test, device):
     """Keep both precision graphs alive and replay them against eager evaluation."""
     setups = [component(specification()["cases"][-1], device, dtype) for dtype in (wp.float64, wp.float32)]
@@ -231,6 +260,9 @@ class TestArticulationPrecision(unittest.TestCase):
 
 for _device in get_test_devices():
     add_function_test(TestArticulationPrecision, "test_components", test_components, devices=[_device])
+    add_function_test(
+        TestArticulationPrecision, "test_inertia_validation_reuse", test_inertia_validation_reuse, devices=[_device]
+    )
     add_function_test(TestArticulationPrecision, "test_rejection", test_rejection, devices=[_device])
     if _device.is_cuda:
         add_function_test(TestArticulationPrecision, "test_graphs", test_graphs, devices=[_device])

@@ -97,6 +97,7 @@ def local_law(device, alignment, current_alignment=None):
             wp.array([1], dtype=int, device=device),
             _response(wp.float64, 1, device),
             wp.zeros((1, 2), dtype=wp.float64, device=device),
+            wp.zeros((1, 2), dtype=wp.float64, device=device),
             wp.float64(np.finfo(float).eps),
         ],
         device=device,
@@ -409,6 +410,98 @@ def test_smoothing_identity_and_budget(test, device):
     test.assertLess(np.linalg.norm(force - np.array([0.0001, 0, 0])) / 0.0001, 0.01)
 
 
+def test_recorded_gap_and_normal_force(test, device):
+    """The recorded gap is the law's offset gap; the recorded normal force is the applied normal residual.
+
+    One frozen-orientation sample with a fractional weight, a non-unit field gradient and a nonzero gap offset,
+    without friction, so the law's residual is purely normal: |r| = weight * load * |g|.
+    """
+    distance, offset, stiffness, gradient = -1.0e-3, 2.0e-4, 1.0e4, (0.0, 0.0, 1.3)
+    for dtype in (wp.float32, wp.float64):
+        with test.subTest(dtype=dtype.__name__):
+            vector = wp.vec3d if dtype == wp.float64 else wp.vec3
+            scalar = np.float64 if dtype == wp.float64 else np.float32
+            geometry = _geometry_type(dtype)()
+            alignment = 0.05  # inside the (0, width) transition: weight 0.5
+            for name, value in (
+                ("y", [0.0, 0.0, distance]),
+                ("slip", [0.0, 0.0, 0.0]),
+                ("gradient", gradient),
+                ("soft_normal", [np.sqrt(1.0 - alignment**2), 0.0, alignment]),
+            ):
+                setattr(geometry, name, wp.array([value], dtype=vector, device=device))
+            geometry.distance = wp.array([distance], dtype=dtype, device=device)
+            geometry.uncertified = wp.zeros(1, dtype=int, device=device)
+            geometry.orientation = wp.zeros(1, dtype=dtype, device=device)
+            for name in ("orientation_magnitude", "orientation_condition", "field_magnitude"):
+                setattr(geometry, name, wp.zeros(1, dtype=dtype, device=device))
+            for name in ("gradient_magnitude", "normal_magnitude", "slip_magnitude"):
+                setattr(geometry, name, wp.zeros(1, dtype=vector, device=device))
+            eps = dtype(np.finfo(scalar).eps)
+            count = wp.array([1], dtype=int, device=device)
+            wp.launch(_freeze_orientation, 1, [geometry, dtype(0.1), eps, count], device=device)
+            ints = wp.zeros(1, dtype=int, device=device)
+            flags = wp.zeros(3, dtype=int, device=device)
+            residual = wp.zeros(1, dtype=vector, device=device)
+            response = _response(dtype, 1, device)
+            recorded = wp.zeros((1, 2), dtype=dtype, device=device)
+            declared = set(_law.overloads)
+            wp.launch(
+                _law,
+                1,
+                [
+                    geometry,
+                    geometry,
+                    ints,
+                    wp.zeros(1, dtype=dtype, device=device),
+                    wp.ones(1, dtype=dtype, device=device),
+                    dtype(0),
+                    dtype(stiffness),
+                    dtype(0),
+                    wp.zeros(1, dtype=dtype, device=device),  # per-sample friction coefficients
+                    dtype(1e-5),
+                    2,
+                    flags,
+                    wp.zeros((1, 2), dtype=dtype, device=device),
+                    wp.empty(0, dtype=dtype, device=device),
+                    wp.zeros_like(residual),
+                    wp.zeros_like(residual),
+                    wp.zeros((1, 3), dtype=dtype, device=device),
+                    residual,
+                    wp.zeros((1, 4), dtype=dtype, device=device),
+                    wp.zeros(1, dtype=int, device=device),
+                    3,
+                    0,
+                    wp.array([offset], dtype=dtype, device=device),
+                    ints,
+                    ints,
+                    wp.empty(0, dtype=vector, device=device),
+                    count,
+                    response,
+                    wp.zeros((1, 2), dtype=dtype, device=device),
+                    recorded,
+                    eps,
+                ],
+                device=device,
+            )
+            # A launch outside the overloads declared at import rebuilds the contact module (stage TT E1).
+            test.assertEqual(set(_law.overloads), declared, "_law launched with undeclared types")
+            test.assertEqual(flags.numpy()[0], 0, flags.numpy())
+            weight = float(response.orientation.numpy()[0])
+            test.assertGreater(weight, 0.05)
+            test.assertLess(weight, 0.95)
+            gap, force = (float(v) for v in recorded.numpy()[0])
+            rtol = 1e-12 if dtype == wp.float64 else 2e-6
+            expected_gap = distance - offset
+            test.assertAlmostEqual(gap, expected_gap, delta=rtol * abs(expected_gap))
+            applied = float(np.linalg.norm(residual.numpy()[0].astype(np.float64)))
+            test.assertGreater(applied, 0.0)
+            test.assertAlmostEqual(force, applied, delta=4 * rtol * applied)
+            # Independent of the kernel: weight * k * (-gap) * |g| for a linear penalty without smoothing.
+            analytic = weight * stiffness * -expected_gap * float(np.linalg.norm(gradient))
+            test.assertAlmostEqual(force, analytic, delta=4 * rtol * analytic)
+
+
 class TestContactContinuity(unittest.TestCase):
     pass
 
@@ -423,6 +516,7 @@ for _device in get_test_devices():
         test_frozen_candidate_refresh,
         test_translated_torque_magnitude,
         test_smoothing_identity_and_budget,
+        test_recorded_gap_and_normal_force,
     ):
         add_function_test(TestContactContinuity, _test.__name__, _test, devices=[_device])
 

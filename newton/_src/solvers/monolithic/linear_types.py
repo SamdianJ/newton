@@ -34,6 +34,8 @@ class MonolithicLinearStatus(enum.IntEnum):
 class MonolithicPcgWarmStart(enum.IntEnum):
     ZERO = 0
     SAME_GENERATION = 1
+    REFINED_BANDED = 2
+    SPARSE_CHOLESKY = 3
 
 
 class MonolithicContactFactorKind(enum.IntEnum):
@@ -409,6 +411,7 @@ class MonolithicLinearGeneration:
     assembly_sequence: int
     config_generation: int = 0
     history_epoch: int = 0
+    project_contact: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -14,9 +14,9 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import warp as wp
 
-from ...sim import JointType, Model
+from ...sim import Model
 from ..solver import SolverBase
-from . import convergence, iteration_device, state_checks
+from . import constraints, convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
 from .actors import ActorTable, articulation_view, tet_view
 from .articulation import ArticulationObjective, _TreeKinematics
@@ -44,9 +44,11 @@ from .linear_types import (
     MonolithicLinearStatus,
 )
 from .material_inputs import _MaterialInputs
+from .mimic import ScalarMimic, scalar_relations
 from .problem import _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
+from .scalar_constraints import HardScalarRows, ScalarCoordinates, partition
 from .segment_graph import _SegmentGraphCache
 from .self_collision import SelfCollision
 from .solver_types import (
@@ -104,6 +106,23 @@ class SolverMonolithic(SolverBase):
     changes; runtime mutation of these inputs is unsupported and not checked.
     Control targets/forces, state external forces, gravity and dt are step inputs.
     Edit coordinates through reset_state or load_checkpoint to keep history valid.
+
+    The optional experimental ``residual_tolerances`` accepts a
+    ``SolverMonolithic.ResidualTolerances`` with one dimensionless relative
+    target and absolute force [N] and torque [N m] targets for each row.
+    The chosen values enter the checkpoint identity. Omit the option to use
+    the precision-specific production targets.
+
+    Set ``pcg_initial_guess="refined_banded"`` to seed small explicitly
+    assembled CUDA FP32 cloth operators with a SciPy banded Cholesky solve
+    and FP32 residual refinement. Unsupported operators, unavailable SciPy
+    or failed factorizations use the zero initial guess. All candidates pass
+    through the normal PCG true-residual checks and direction qualification.
+
+    With pcg_initial_guess="sparse_cholesky", CUDA FP32 assembled systems can
+    use an optional cuDSS 0.6 Cholesky seed. A retained factor must satisfy a
+    residual test against the current unsymmetrized matrix. Without the library
+    or on an unsuccessful factorization, PCG starts from zero.
 
     Spatial contact candidates refresh at Newton boundaries and remain frozen
     through trials, with zero additional law margin. Unbounded trials can miss
@@ -201,6 +220,9 @@ class SolverMonolithic(SolverBase):
     ``get_tet_contact_diagnostics``; the checkpoint schema version is the
     one without tet contact plus 200.
 
+    ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
+    same-tree pairs. By default these faces use 12 triangles with three samples each.
+
     Experimental ``contact_friction`` sets friction coefficients per shape and
     per contact pair for shape contact and cloth point-cloud contact; without it
     every pair uses ``friction_coefficient``. ``source`` is ``"global"``
@@ -249,6 +271,10 @@ class SolverMonolithic(SolverBase):
     (not in ``actor_contact_pairs``), and its pair table, coefficients and
     velocity scale are part of the checkpoint identity.
 
+    With ``contact_search_tangent="positive_semidefinite"``, Newton directions discard
+    negative local contact curvature. Physical forces, trial evaluations and the
+    final signed tangent check use the scene's contact law.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -277,6 +303,9 @@ class SolverMonolithic(SolverBase):
     checkpoint identity. Self pairs add their samples to the static contact set; set
     ``contact_factor_capacity`` so the contact pool stays bounded.
 
+    An internal FREE joint uses relative COM translation and left rotation in the moving parent
+    anchor frame. Its six control forces apply a world-space wrench at the child COM.
+
     A FREE root with descendant links makes a floating tree (six root rows: world COM and left
     rotation increments). With ``JointTerms(implicit_pd=True)`` and POSITION_VELOCITY root DoFs
     whose gains and effort limits are equal within the linear and the angular triple, the root
@@ -295,6 +324,7 @@ class SolverMonolithic(SolverBase):
     supports_collision_pipeline = False
     Status = Status
     Stats = Stats
+    ResidualTolerances = convergence.ResidualTolerances
     JointTerms = JointTerms
     PCGMode = PCGMode
     MaterialModel = MaterialModel
@@ -314,19 +344,26 @@ class SolverMonolithic(SolverBase):
         mass_mode="consistent",
         tet_rest_density=None,
         min_det_f_guard=0.2,
+        tet_initial_guess="velocity",
+        joint_initial_guess="velocity",
+        contact_search_tangent="signed",
+        floating_drive_joints=(),
         contact_factor_capacity=None,
         contact_candidate_capacity=None,
         publish_policy="strict",
         smooth_sdf=None,
         alignment_policy="guard",
         box_smoothing=0.0,
+        box_sample_spacing=None,
         alignment_smoothing=0.0,
         joint_terms=None,
         newton_max_iterations=10,
         line_search_max_iterations=8,
         linear_max_iterations=200,
         linear_tolerance=1e-4,
+        residual_tolerances: convergence.ResidualTolerances | None = None,
         pcg_mode=PCGMode.DIAGNOSTIC,
+        pcg_initial_guess="zero",
         use_cuda_graph=False,
         precision=Precision.FP64,
         cloth_inputs=(),
@@ -347,6 +384,9 @@ class SolverMonolithic(SolverBase):
             material_model=material_model,
             mass_mode=mass_mode,
             min_det_f_guard=min_det_f_guard,
+            tet_initial_guess=tet_initial_guess,
+            joint_initial_guess=joint_initial_guess,
+            contact_search_tangent=contact_search_tangent,
             contact_factor_capacity=contact_factor_capacity,
             contact_candidate_capacity=contact_candidate_capacity,
             publish_policy=publish_policy,
@@ -358,15 +398,31 @@ class SolverMonolithic(SolverBase):
             linear_max_iterations=linear_max_iterations,
             linear_tolerance=linear_tolerance,
             pcg_mode=pcg_mode,
+            pcg_initial_guess=pcg_initial_guess,
             use_cuda_graph=use_cuda_graph,
             precision=precision,
         )
+        policy = convergence.ConvergencePolicy()
+        if residual_tolerances is not None:
+            if not isinstance(residual_tolerances, convergence.ResidualTolerances):
+                raise ValueError("residual_tolerances must be SolverMonolithic.ResidualTolerances")
+            relative = (residual_tolerances.relative,) * 2
+            policy = replace(
+                policy,
+                absolute=(residual_tolerances.force, residual_tolerances.torque),
+                relative=relative if options.precision == Precision.FP64 else policy.relative,
+                relative_fp32=relative if options.precision == Precision.FP32 else policy.relative_fp32,
+            )
         self._options = options
         if use_cuda_graph and not model.device.is_cuda:
             raise ValueError("use_cuda_graph requires CUDA production PCG and a bool")
         cloth_inputs, cable_inputs = tuple(cloth_inputs), tuple(cable_inputs)
         self._materials = _MaterialInputs(model, cloth_inputs, cable_inputs) if cloth_inputs or cable_inputs else None
-        self._actors = ActorTable.from_model(model, materials=self._materials)
+        point_rows = constraints.connections(model)
+        relations = scalar_relations(model)
+        self._actors = ActorTable.from_model(
+            model, materials=self._materials, floating_drive_joints=floating_drive_joints
+        )
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
@@ -377,6 +433,14 @@ class SolverMonolithic(SolverBase):
         self._precision = options.precision
         self._dtype = wp.float64 if self._precision == self.Precision.FP64 else wp.float32
         self._numpy_dtype = np.float64 if self._precision == self.Precision.FP64 else np.float32
+        exact, hard = partition(model, self._actors, relations) if relations else ([], [])
+        affine = [(r.follower, r.leader, *r.coefficients[:2], r.source) for r in (relations[i] for i in exact)]
+        self._mimic = (
+            ScalarMimic(model, self._actors, self._articulation_actor, affine, self._dtype) if affine else None
+        )
+        self._scalar_feedback = ScalarCoordinates(model, relations, self._numpy_dtype) if relations else None
+        self._scalar_order = np.argsort(exact + hard)
+        hard_scalars = HardScalarRows(model, [relations[i] for i in hard], self) if hard else None
         self._rigid = RigidObjective(model, self._actors, dtype=self._dtype)
         if smooth_sdf is not None:
             smooth_sdf = smooth_sdf.for_precision(self._dtype)
@@ -416,9 +480,11 @@ class SolverMonolithic(SolverBase):
         options = {name: getattr(joint_terms, name) for name in joint_terms.__dataclass_fields__}
         self._joint_terms = JointParameters(model, actor=view, **options)
         for name in ("joint_target_ke", "joint_target_kd", "joint_limit_ke", "joint_limit_kd", "joint_friction"):
-            if name not in self._joint_terms.allowed_properties and np.any(
-                getattr(model, name).numpy()[list(view.dof_indices)] != 0
-            ):
+            values = getattr(model, name).numpy()[list(view.dof_indices)]
+            if name in ("joint_limit_ke", "joint_limit_kd"):
+                # Passive quaternion joints can carry inert default gains on their unbounded axes.
+                values = values[~self._joint_terms.passive_rows]
+            if name not in self._joint_terms.allowed_properties and np.any(values != 0):
                 raise ValueError(f"Disabled joint term has nonzero parameters: {name}")
         parameters = self._joint_terms.params.numpy()
         device = model.device
@@ -493,6 +559,10 @@ class SolverMonolithic(SolverBase):
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)
             global_columns.append(block.triplet_columns)
+        if self._mimic is not None:
+            self._mimic.padding = sum(map(len, global_rows))
+            global_rows.append(self._mimic.rows_host)
+            global_columns.append(self._mimic.rows_host)
         global_rows = np.concatenate(global_rows).astype(np.int32)
         global_columns = np.concatenate(global_columns).astype(np.int32)
 
@@ -530,6 +600,7 @@ class SolverMonolithic(SolverBase):
             alignment_smoothing=alignment_smoothing,
             dtype=self._dtype,
             _materials=self._materials,
+            box_sample_spacing=box_sample_spacing,
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
             _friction=friction,
@@ -625,7 +696,6 @@ class SolverMonolithic(SolverBase):
         self._physics_values = {name: value.numpy().copy() for name, value in physics_sources.items()}
         self._sdf_fields = self._freeze_sdf(model)
         # Options plus the values resolved from the Model and contact resources.
-        policy = convergence.ConvergencePolicy()
         self._coupled_config = {
             **self._options.identity_fields(),
             "convergence_policy": np.array(
@@ -663,6 +733,34 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["tet_contact"] = self._tet_contact.identity
         if self._self_collision.enabled:
             self._coupled_config["self_collision"] = self._self_collision.identity
+        if self._mimic is not None:
+            self._coupled_config["mimic"] = self._mimic.identity
+        if hard_scalars is not None:
+            self._coupled_config["scalar_constraints"] = hard_scalars.identity
+        if point_rows:
+            self._coupled_config["connections"] = np.array(
+                [(*r.bodies, r.joint, *r.anchors[0], *r.anchors[1]) for r in point_rows]
+            )
+        if any(r.axis is not None for r in point_rows):
+            self._coupled_config["loop_axes"] = np.array(
+                [(i, int(r.motion), *r.axis) for i, r in enumerate(point_rows) if r.axis is not None]
+            )
+        for i, row in enumerate(point_rows):
+            if row.d6 is not None:
+                self._coupled_config[f"loop_d6_linear_{i}"] = row.d6.linear
+                self._coupled_config[f"loop_d6_angular_{i}"] = row.d6.angular
+        if any(r.bounds is not None for r in point_rows):
+            self._coupled_config["distance_bounds"] = np.array(
+                [(i, *r.bounds) for i, r in enumerate(point_rows) if r.bounds is not None]
+            )
+        if any(r.frames is not None for r in point_rows):
+            self._coupled_config["weld_frames"] = np.array(
+                [
+                    (i, *r.frames[0], *r.frames[1], r.torque_scale)
+                    for i, r in enumerate(point_rows)
+                    if r.frames is not None
+                ]
+            )
         if self._angular is not None:
             self._coupled_config["contact_angular"] = self._angular.identity
         if friction is not None:
@@ -680,13 +778,17 @@ class SolverMonolithic(SolverBase):
             },
         )
         SolverBase.__init__(self, model)
+        self._connections = (
+            constraints.PointConnections(point_rows, self, hard_scalars) if point_rows or hard_scalars else None
+        )
         self._floating = FloatingRoots(self._kinematics, model, implicit_pd=self._joint_terms.implicit_pd)
-        self._self_collision.bind(self._articulation_actors)
+        self._self_collision.bind(self._articulation_actors, mimic=self._mimic)
         self._self_collision.check()
         self._states = self._make_states()
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
-        self._input_status = wp.zeros(4, dtype=int, device=device)
+        self._has_link_torque = False
+        self._input_status = wp.zeros(5, dtype=int, device=device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
             regularization_values=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0),
@@ -732,6 +834,8 @@ class SolverMonolithic(SolverBase):
             # Preconditioner (c): with cable contact the band factor keeps only template slots.
             cable_contact=self._cable_contact is not None,
             dtype=self._dtype,
+            # Mimic leader rows take their rounding |B| |u| from per-triplet absolute values (P11).
+            absolute_tangent=self._mimic is not None,
         )
         self._linear._set_fixed_triplet_pattern(
             global_rows=global_rows,
@@ -799,14 +903,7 @@ class SolverMonolithic(SolverBase):
         self._coordinate_scale = wp.array(scale, dtype=self._dtype, device=device)
         self._coordinate_mask = wp.array(mask, dtype=wp.int32, device=device)
         k = self._kinematics
-        dof_types = k.types.numpy()[k.dof_joint.numpy()]
-        # Floating-root rows 3-5 are rotations, like revolute rows.
-        root_rotation = (dof_types == int(JointType.FREE)) & (
-            np.arange(k.count) - k.starts.numpy()[k.dof_joint.numpy()] >= 3
-        )
-        units = np.where(
-            (dof_types == int(JointType.REVOLUTE)) | root_rotation, convergence.Unit.TORQUE, convergence.Unit.FORCE
-        )
+        units = np.where(k.angular_rows, convergence.Unit.TORQUE, convergence.Unit.FORCE)
         self._criterion = convergence.Criterion(
             convergence.row_groups(layout, units), self._config.convergence, dtype=self._dtype, device=device
         )
@@ -911,7 +1008,9 @@ class SolverMonolithic(SolverBase):
             fields.update(self._contact.actor_samples.fields)
         fields.update(self._coupled_config)
         fields.update(self._sdf_fields)
-        return _TreeKinematics(model, actors=self._articulation_actors, extra_config=fields, dtype=self._dtype)
+        return _TreeKinematics(
+            model, actors=self._articulation_actors, extra_config=fields, dtype=self._dtype, mimic=self._mimic
+        )
 
     def _make_states(self):
         return CoupledState(
@@ -923,6 +1022,8 @@ class SolverMonolithic(SolverBase):
             cable_contact=self._cable_contact is not None,
             tet_contact=self._tet_contact is not None,
             floating=self._floating,
+            mimic=self._mimic,
+            connections=self._connections,
         )
 
     def get_cloth_contact_diagnostics(self, state):
@@ -1058,9 +1159,82 @@ class SolverMonolithic(SolverBase):
         backup = self._states.copy(state)
         try:
             self._states.load_checkpoint(state, path)
+            if self._mimic is not None:
+                self._mimic.check_state(state)
+            if self._connections is not None and self._connections.scalar is not None:
+                self._connections.scalar.check_state(state, max(2e-7, self._connections.tolerance))
         except Exception:
             state.assign(backup)
             raise
+
+    def get_constraint_forces(self, state):
+        """Return world force [N] and pure couple [N m] on the second anchor of each accepted connection."""
+        history = self._states.validate(state)
+        return {
+            "sources": () if self._connections is None else tuple(c.source for c in self._connections.rows),
+            "force": np.empty((0, 3), dtype=self._numpy_dtype)
+            if self._connections is None
+            else _diagnostic_snapshot(history.connection_force),
+            "torque": _diagnostic_snapshot(history.connection_torque)
+            if hasattr(history, "connection_torque")
+            else np.zeros(
+                (len(self._connections.rows) if self._connections is not None else 0, 3), dtype=self._numpy_dtype
+            ),
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
+
+    def get_distance_limits(self, state):
+        """Return anchor distance [m], separation rate [m/s] and signed tension [N] for each DISTANCE joint."""
+        history = self._states.validate(state)
+        if self._connections is not None and self._connections.distance is not None:
+            sources, bounds, normal, length, speed, tension = self._connections.distance.measurements(self.model, state)
+        else:
+            sources, bounds = (), np.empty((0, 2))
+            normal = np.empty((0, 3), dtype=self._numpy_dtype)
+            length, speed, tension = np.empty((3, 0), dtype=self._numpy_dtype)
+        result = {"bounds": bounds, "normal": normal, "length": length, "radial_speed": speed, "tension": tension}
+        for array in result.values():
+            array.setflags(write=False)
+        return {
+            **result,
+            "sources": sources,
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
+
+    def get_mimic_forces(self, state):
+        """Return the published generalized reaction on each active follower [N or N·m].
+
+        The reaction is the transmission's generalized force acting on the follower; it balances the
+        follower's other loads (inertia, drives, limits, contact and applied forces).
+
+        Entries follow raw equality order, then unprojected Newton mimic order.
+        ``leader_force`` is the reaction on the independent joint, or zero for a fixed-value row.
+        Position and velocity errors are the follower values minus their prescribed values.
+        The source descriptions distinguish rows with identical labels.
+        Generation and validity follow contact force publication.
+        """
+        history = self._states.validate(state)
+        if self._scalar_feedback is None:
+            data = {
+                key: np.empty(0, dtype=self._numpy_dtype)
+                for key in ("force", "leader_force", "position_error", "velocity_error")
+            }
+            data["sources"] = ()
+        else:
+            pieces = [
+                getattr(history, name).numpy() for name in ("mimic_force", "scalar_force") if hasattr(history, name)
+            ]
+            data = self._scalar_feedback.diagnostics(state, np.concatenate(pieces)[self._scalar_order])
+        for value in data.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        return {
+            **data,
+            "generation": int(history.force_generation.numpy()[0]),
+            "valid": bool(history.force_valid.numpy()[0]),
+        }
 
     def get_contact_forces(self, state):
         """Return an independent, read-only snapshot of this state's final contact forces."""
@@ -1115,7 +1289,7 @@ class SolverMonolithic(SolverBase):
             if getattr(self._rigid, name) is not source:
                 raise ValueError(f"Rigid mapping changed: {name}")
 
-    def step(self, state_in, state_out, control, contacts=None, dt=0.0):
+    def step(self, state_in, state_out, control, contacts=None, dt=0.0, *, root_drive_limits=None):
         if self._materials is not None:
             self._snapshot_material_control(control)
         self._validate_components()
@@ -1150,23 +1324,37 @@ class SolverMonolithic(SolverBase):
                 self.model.body_world,
                 k.body_map,
                 k.dof_map,
+                k.types,
+                k.dof_joint,
                 control.joint_f,
                 control.joint_target_q,
                 control.joint_target_qd,
                 obj.force,
+                obj.torque,
                 obj.joint_force,
                 self._input_status,
             ],
             device=self.model.device,
         )
+        if k.internal_free.size:
+            wp.launch(
+                kernels.apply_internal_free_wrenches,
+                k.internal_free.size,
+                [k.internal_free, k.starts, k.children, obj.joint_force, obj.force, obj.torque, self._input_status],
+                device=k.device,
+            )
+        if self._connections is not None:
+            self._connections.check_control(control)
         input_status = self._input_status.numpy()
         for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
             if input_status[index]:
                 raise ValueError(f"Invalid articulation control: {name}")
         self._joint_terms.snapshot_targets(control)
+        self._floating.set_step_limits(root_drive_limits)
         self._floating.snapshot(control, obj)
         if input_status[3]:
-            raise ValueError("Articulation requires finite forces and zero spatial torque")
+            raise ValueError("Articulation requires finite spatial wrenches and gravity")
+        self._has_link_torque = bool(input_status[4])
         self._rigid.prepare(state_in, control, dt)
         if self._original is None:
             self._original = self._states.copy(state_in)
@@ -1184,6 +1372,8 @@ class SolverMonolithic(SolverBase):
             self._steps[id(state)][4].fill_(wp.quat_identity(self._dtype))
             self._steps[id(state)][6].fill_(wp.quat_identity(self._dtype))
         self._prepare_step(state_in, state_out, dt)
+        if self._connections is not None:
+            self._connections.begin(self._accepted, self._trial, state_in, dt)
         self._step_generation += 1
         self._metrics = {
             "matrix_assembly_count": 0,
@@ -1215,7 +1405,7 @@ class SolverMonolithic(SolverBase):
                 self._validate_final(dt, status)
                 # A PD-stabilized B cannot certify the candidate's physical inertia.
                 try:
-                    k.validate_inertia()
+                    k.validate_inertia(reuse=k.count >= 16)
                 except ValueError as error:
                     raise _StepFailure(self.Status.NONFINITE, str(error)) from error
                 self._finish_candidate(self._accepted, dt)
@@ -1232,7 +1422,7 @@ class SolverMonolithic(SolverBase):
             raise
         finally:
             if not published:
-                self._restore(state_out)
+                self._restore(state_out, in_place=state_out is state_in)
                 for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                     self._variational.pop(key, None)
             if isinstance(self._variational.get("residual"), wp.array):
@@ -1396,15 +1586,14 @@ class SolverMonolithic(SolverBase):
 
     def _prepare_step(self, state_in, state_out, dt):
         self._dt = dt
-        self._step_generation = max(
-            self._step_generation,
-            int(state_in._monolithic_coupled.force_generation.numpy()[0]),
-            int(state_out._monolithic_coupled.force_generation.numpy()[0]),
-        )
-        if self._out_backup is None:
-            self._out_backup = self._states.copy(state_out)
-        else:
-            self._out_backup.assign(state_out)
+        generation = int(state_in._monolithic_coupled.force_generation.numpy()[0])
+        if state_out is not state_in:
+            generation = max(generation, int(state_out._monolithic_coupled.force_generation.numpy()[0]))
+            if self._out_backup is None:
+                self._out_backup = self._states.copy(state_out)
+            else:
+                self._out_backup.assign(state_out)
+        self._step_generation = max(self._step_generation, generation)
         wp.copy(self._frozen_force, state_in.particle_f)
         wp.copy(self._frozen_gravity, self.model.gravity)
         self._problem.predict(state_in)
@@ -1452,6 +1641,7 @@ class SolverMonolithic(SolverBase):
     def _conservative_energy(self):
         return (
             self._contact.conservative_energy
+            and not self._has_link_torque
             and not self._rigid.has_torque
             and not self._floating.has_torque
             and (self._cloth_contact is None or not self._cloth_contact.friction_active)
@@ -1513,9 +1703,8 @@ class SolverMonolithic(SolverBase):
             return steps[2]
         k, obj = self._kinematics, self._objective
         if k.count:
-            wp.launch(
-                kernels.step_displacement, k.count, [k.gather_q(state), obj.qn, obj.step], device=self.model.device
-            )
+            q = k.gather_q(state)
+            k.coordinate_difference(q, obj.qn, obj.step)
         return obj.step
 
     def _rigid_steps(self, state):
@@ -1548,7 +1737,7 @@ class SolverMonolithic(SolverBase):
         displacement = self._problem.difference(self._accepted, self._trial)
         return displacement if device_result else displacement.numpy().copy()
 
-    def _assemble(self, iteration, *, device_result=False):
+    def _assemble(self, iteration, *, device_result=False, project_contact=False):
         k, linear, obj = self._kinematics, self._linear, self._objective
         self._assembly_sequence += 1
         self._generation = MonolithicLinearGeneration(
@@ -1557,9 +1746,12 @@ class SolverMonolithic(SolverBase):
             self._contact.evaluation_generation,
             self._assembly_sequence,
             history_epoch=self._step_generation,
+            project_contact=project_contact,
         )
         assembly = linear.begin_assembly(self._generation)
         self._problem.assemble(assembly, self._dt)
+        if self._mimic is not None:
+            self._mimic.restrict_matrix(assembly.global_scalar_triplets)
         self._require_linear(linear.finalize_assembly(generation=self._generation).status)
         wp.launch(
             kernels.dynamic_diagonal,
@@ -1584,6 +1776,8 @@ class SolverMonolithic(SolverBase):
             ],
             device=self.model.device,
         )
+        if self._mimic is not None:
+            self._mimic.scale_diagonal(self._diagonal)
         epsilon_d = self._config.epsilon_d
         if self._coordinate_rows:
             status = linear.build_mixed_scaling(
@@ -1658,6 +1852,10 @@ class SolverMonolithic(SolverBase):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
         if not self._domain(self._accepted):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
+        if self._connections is not None and self._connections.feasibility(self._accepted) > 1:
+            raise _StepFailure(
+                self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed hard constraint geometry"
+            )
         if not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
             raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
 
@@ -1670,6 +1868,16 @@ class SolverMonolithic(SolverBase):
         for array in arrays:
             array.zero_()
         self._problem.publish(state)
+        if self._connections is not None:
+            self._connections.publish(self, state)
+            arrays.append(history.connection_force)
+            if self._connections.scalar is not None:
+                arrays.append(history.scalar_force)
+            if self._connections.has_weld:
+                arrays.append(history.connection_torque)
+        if self._mimic is not None:
+            self._mimic.publish(history.mimic_force)
+            arrays.append(history.mimic_force)
         if self._cloths or self._cables:
             self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
@@ -1693,8 +1901,9 @@ class SolverMonolithic(SolverBase):
         self._variational["contact_force_generation"] = self._step_generation
         self._variational["contact_keys"] = self._contact.count
 
-    def _restore(self, state):
-        state.assign(self._out_backup)
+    def _restore(self, state, *, in_place=False):
+        # The original state already snapshots every input field for in-place steps.
+        state.assign(self._original if in_place else self._out_backup)
 
     def _domain(self, state):
         return self._problem.domain(self._accepted, state)
@@ -1718,7 +1927,8 @@ class SolverMonolithic(SolverBase):
     def _joint_force_metrics(self, state):
         """Bind scalar force diagnostics to the successfully published state."""
         p = self._joint_parameters_host
-        q, v = self._kinematics.gather_q(state).numpy(), self._kinematics.gather_qd(state).numpy()
+        k = self._kinematics
+        q, v = k.gather_q(state).numpy()[: k.count], k.gather_qd(state).numpy()
         raw = p[:, 0] * (q - self._objective.qt.numpy()) + p[:, 1] * (v - self._objective.vt.numpy())
         pd = -np.clip(raw, -p[:, 2], p[:, 2])
         limit, power = np.zeros_like(q), np.zeros_like(q)

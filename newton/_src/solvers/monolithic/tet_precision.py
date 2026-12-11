@@ -74,6 +74,63 @@ def _particles(
 
 
 @wp.kernel
+def _reject_tet_seeds(
+    xn: wp.array[Any],
+    displacement: wp.array[Any],
+    indices: wp.array2d[int],
+    poses: wp.array[wp.mat33],
+    guard: Any,
+    rejected: wp.array[int],
+):
+    """Reject a shared inertial seed if any element violates the objective's determinant guard."""
+    e = wp.tid()
+    a, b, c, d = indices[e, 0], indices[e, 1], indices[e, 2], indices[e, 3]
+    rest = wp.matrix(poses[e], shape=(3, 3), dtype=type(guard))
+    start = wp.matrix_from_cols(xn[b] - xn[a], xn[c] - xn[a], xn[d] - xn[a]) * rest
+    delta = (
+        wp.matrix_from_cols(
+            displacement[b] - displacement[a], displacement[c] - displacement[a], displacement[d] - displacement[a]
+        )
+        * rest
+    )
+    mask = int(0)
+    for level in range(4):
+        scale = type(guard)(1.0) / type(guard)(1 << level)
+        det = wp.determinant(start + scale * delta)
+        if not wp.isfinite(det) or det < guard:
+            mask = mask | (1 << level)
+    if mask:
+        wp.atomic_or(rejected, 0, mask)
+
+
+@wp.kernel
+def _limit_tet_seed(
+    xn: wp.array[Any],
+    displacement: wp.array[Any],
+    position: wp.array[Any],
+    velocity: wp.array[Any],
+    rejected: wp.array[int],
+):
+    i = wp.tid()
+    mask = rejected[0]
+    if mask == 0 or (mask & 1) == 0:
+        return
+    scale = type(xn[0][0])(0.0)
+    for level in range(1, 4):
+        if (mask & (1 << level)) == 0:
+            scale = type(xn[0][0])(1.0) / type(xn[0][0])(1 << level)
+            break
+    if scale == type(scale)(0.0):
+        displacement[i] = type(xn[0])(0.0)
+        position[i] = xn[i]
+        velocity[i] = type(xn[0])(0.0)
+    else:
+        displacement[i] = scale * displacement[i]
+        position[i] = xn[i] + displacement[i]
+        velocity[i] = scale * velocity[i]
+
+
+@wp.kernel
 def _elements(
     xn: wp.array[Any],
     dx: wp.array[Any],
@@ -454,6 +511,8 @@ def _declare_overloads():
             )
         wp.overload(_combine_parts, {"particle": scalars2d, "element": scalars2d, "parts": scalars})
         wp.overload(_finite, {"residual": vectors})
+        wp.overload(_reject_tet_seeds, {"xn": vectors, "displacement": vectors, "guard": dtype})
+        wp.overload(_limit_tet_seed, {"xn": vectors, "displacement": vectors, "position": vectors, "velocity": vectors})
 
 
 _declare_overloads()

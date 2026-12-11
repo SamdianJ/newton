@@ -6079,6 +6079,45 @@ class TestMuJoCoConversion(unittest.TestCase):
 
         np.testing.assert_array_equal(model.shape_scale.numpy(), expected_shape_scale)
 
+    def test_single_joint_equality_has_no_second_joint(self):
+        """A single-ended MJCF joint equality holds joint1 at its constant and couples no other joint.
+
+        MuJoCo ignores the higher polynomial coefficients of a single-ended row; exported with the
+        last joint as joint2 they would make ``ja`` follow the falling ``jc``.
+        """
+        xml = """<mujoco><worldbody>
+          <body name="a"><joint name="ja" type="slide" axis="1 0 0"/><geom type="sphere" size=".1" mass="1"/></body>
+          <body name="b"><joint name="jb" type="slide" axis="0 1 0"/><geom type="sphere" size=".1" mass="1" pos="1 0 0"/></body>
+          <body name="c"><joint name="jc" type="slide" axis="0 0 1"/><geom type="sphere" size=".1" mass="1" pos="2 0 0"/></body>
+          </worldbody><equality><joint name="hold" joint1="ja" polycoef="0.25 1 0 0 0"/></equality></mujoco>"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(xml)
+
+        def simulate(source, convert):
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            builder.add_mjcf(source, convert_mjc_equality_constraints=convert)
+            model = builder.finalize(device="cpu")
+            solver = SolverMuJoCo(model, use_mujoco_cpu=True, disable_contacts=True)
+            state, out, control = model.state(), model.state(), model.control()
+            for _ in range(200):
+                solver.step(state, out, control, None, 0.002)
+                state, out = out, state
+            return solver, state.joint_q.numpy()
+
+        # Without the equality, gravity (the builder default, -z) drives only jc.
+        _, free = simulate(
+            xml.replace('<equality><joint name="hold" joint1="ja" polycoef="0.25 1 0 0 0"/></equality>', ""), True
+        )
+        self.assertLess(free[2], -0.5)
+        for convert in (True, False):
+            with self.subTest(convert=convert):
+                solver, q = simulate(xml, convert)
+                np.testing.assert_array_equal(solver.mj_model.eq_obj1id, native.eq_obj1id)
+                np.testing.assert_array_equal(solver.mj_model.eq_obj2id, native.eq_obj2id)
+                np.testing.assert_allclose(q[0], 0.25, atol=1e-6)
+                np.testing.assert_allclose(q[1:], free[1:], atol=1e-6)
+
     def test_no_shapes_separate_worlds_false(self):
         """Testing that an articulation without any shapes can be converted successfully when setting separate_worlds=False."""
         builder = newton.ModelBuilder()

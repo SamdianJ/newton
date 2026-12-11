@@ -11,6 +11,7 @@ import warp as wp
 
 from newton._src.geometry import GeoType
 from newton._src.geometry.sdf_texture import TextureSDFData, create_sparse_sdf_textures
+from newton._src.solvers.monolithic import contact_batch
 from newton._src.solvers.monolithic.contact import ContactStatus
 from newton._src.solvers.monolithic.contact_batch import (
     _add_reference,
@@ -490,7 +491,20 @@ def test_batch_reported_codes(test, device):
 
 
 class TestContactBatch(unittest.TestCase):
-    pass
+    def test_nested_storage_intervals(self):
+        """Overlapping subviews must retain the outermost end and allow touching boundaries."""
+        base = wp.zeros(64, dtype=wp.uint8, device="cpu")
+        spans = [(26, 40), (5, 11), (34, 36), (21, 40), (45, 49)]
+        for ranges in ([], spans, list(reversed(spans))):
+            buffers = [base[lo:hi] for lo, hi in ranges]
+            bounds = contact_batch._storage_bounds(buffers)
+            for begin in range(54):
+                for length in (1, 2, 7, 23):
+                    end = begin + length
+                    expected = any(begin < hi and lo < end for lo, hi in ranges)
+                    self.assertEqual(
+                        contact_batch._overlaps_storage(base.ptr + begin, base.ptr + end, bounds), expected
+                    )
 
 
 for _device in get_test_devices():

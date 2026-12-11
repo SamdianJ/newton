@@ -7,6 +7,7 @@ from typing import Any
 
 import warp as wp
 
+from ...sim import JointType
 from .articulation import _packed_column
 from .numeric_parameters import scalar_value
 
@@ -21,10 +22,13 @@ def freeze_step_forces(
     worlds: wp.array[int],
     bodies: wp.array[int],
     dofs: wp.array[int],
+    types: wp.array[int],
+    dof_joint: wp.array[int],
     joint_f: wp.array[float],
     target_q: wp.array[float],
     target_qd: wp.array[float],
     force: wp.array[Any],
+    torque: wp.array[Any],
     joint_force: wp.array[Any],
     status: wp.array[int],
 ):
@@ -40,13 +44,18 @@ def freeze_step_forces(
             wp.atomic_max(status, 2, 1)
     if i < dofs.shape[0]:
         joint_force[i] = type(joint_force[0])(joint_f[dofs[i]])
+        if types[dof_joint[i]] == JointType.BALL and joint_f[dofs[i]] != 0.0:
+            wp.atomic_max(status, 4, 1)
     if i < gravity.shape[0]:
         if not wp.isfinite(gravity[i]):
             wp.atomic_max(status, 3, 1)
     if i < bodies.shape[0]:
         body = bodies[i]
         f = body_f[body]
-        if not wp.isfinite(f) or f[3] != 0.0 or f[4] != 0.0 or f[5] != 0.0:
+        if f[3] != 0.0 or f[4] != 0.0 or f[5] != 0.0:
+            wp.atomic_max(status, 4, 1)
+        torque[i] = type(force[0])(type(mass[0])(f[3]), type(mass[0])(f[4]), type(mass[0])(f[5]))
+        if not wp.isfinite(f):
             wp.atomic_max(status, 3, 1)
         g = gravity[worlds[body]]
         external = type(force[0])(type(mass[0])(f[0]), type(mass[0])(f[1]), type(mass[0])(f[2]))
@@ -204,6 +213,30 @@ def _scatter(
 
 
 @wp.kernel
+def apply_internal_free_wrenches(
+    joints: wp.array[int],
+    starts: wp.array[int],
+    children: wp.array[int],
+    joint_force: wp.array[Any],
+    force: wp.array[Any],
+    torque: wp.array[Any],
+    status: wp.array[int],
+):
+    # The public control is a world wrench at this child COM. The link Jacobian
+    # projects it onto all ancestors. Clear its raw rows to count the load once.
+    j = joints[wp.tid()]
+    s, b = starts[j], children[j]
+    f = wp.vector(joint_force[s], joint_force[s + 1], joint_force[s + 2])
+    t = wp.vector(joint_force[s + 3], joint_force[s + 4], joint_force[s + 5])
+    force[b] = force[b] + f
+    torque[b] = torque[b] + t
+    if t[0] != 0 or t[1] != 0 or t[2] != 0:
+        wp.atomic_max(status, 4, 1)
+    for i in range(6):
+        joint_force[s + i] = joint_force.dtype(0.0)
+
+
+@wp.kernel
 def _coordinate_trial(
     accepted_step: wp.array[Any],
     direction: wp.array[Any],
@@ -227,6 +260,77 @@ def _coordinate_trial(
     step[i] = accepted_step[i] + alpha * type(h)(direction[rows[i]])
     out[coords[i]] = qn[i] + step[i]
     vout[dofs[i]] = step[i] / h
+
+
+@wp.kernel
+def _drive_predictor(
+    q: wp.array[Any],
+    v: wp.array[Any],
+    dt_arg: Any,
+    coords: wp.array[int],
+    dofs: wp.array[int],
+    out: wp.array[Any],
+    vout: wp.array[Any],
+    step: wp.array[Any],
+    params: wp.array2d[Any],
+    qt: wp.array[Any],
+    vt: wp.array[Any],
+    damping: wp.array[Any],
+    armature: wp.array[Any],
+    joint_force: wp.array[Any],
+    force: wp.array[Any],
+    mass: wp.array[Any],
+    second: wp.array[Any],
+    rotations: wp.array[Any],
+    jt: wp.array2d[Any],
+    jw: wp.array2d[Any],
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    lo: wp.array[int],
+    hi: wp.array[int],
+    contact_force: wp.array[Any],
+    force_valid: wp.array[int],
+    balance_contact: int,
+):
+    """Seed the driven scalar coordinates with a diagonal backward-Euler motor solve."""
+    i = wp.tid()
+    if coords[i] < 0:
+        return
+    h = scalar_value(dt_arg)
+    kp, kd, effort = params[i, 0], params[i, 1], params[i, 2]
+    slope = kp + kd / h
+    if slope <= type(h)(0.0) or effort <= type(h)(0.0):
+        return
+    inertia, load = armature[i] + type(h)(0.0), joint_force[i] + type(h)(0.0)
+    for body in range(lo[i], hi[i]):
+        entry = offsets[body] + i - starts[body]
+        t, w = _packed_column(jt, entry), _packed_column(jw, entry)
+        omega = wp.transpose(rotations[body]) * w
+        moment = wp.trace(second[body]) * omega - second[body] * omega
+        inertia += mass[body] * wp.dot(t, t) + wp.dot(omega, moment)
+        load += wp.dot(t, force[body])
+    diagonal = inertia / (h * h) + damping[i] / h
+    rhs = inertia * v[i] / h + load
+    drive = kp * (qt[i] - q[i]) + kd * vt[i]
+    if diagonal > type(h)(0.0):
+        delta = (rhs + drive) / (diagonal + slope)
+        motor = drive - slope * delta
+        if wp.abs(motor) > effort:
+            delta = (rhs + wp.clamp(motor, -effort, effort)) / diagonal
+        if balance_contact != 0 and force_valid[0] == 1:
+            # A reaction on the previous contact manifold may oppose the new
+            # free prediction. Limit its correction to arresting that motion.
+            reaction = contact_force[dofs[i]]
+            if wp.isfinite(reaction) and reaction * delta < type(h)(0.0):
+                tangent = diagonal + slope
+                if wp.abs(motor) > effort:
+                    tangent = diagonal
+                correction = wp.clamp(reaction / tangent, -wp.abs(delta), wp.abs(delta))
+                delta += correction
+        if wp.isfinite(delta):
+            step[i] = delta
+            out[coords[i]] = q[i] + delta
+            vout[dofs[i]] = delta / h
 
 
 @wp.kernel
@@ -256,7 +360,8 @@ def _declare_overloads():
         vectors = wp.array[vector]
         matrices = wp.array[matrix]
         vectors2d = wp.array2d[vector]
-        wp.overload(freeze_step_forces, {"mass": scalars, "force": vectors, "joint_force": scalars})
+        wp.overload(freeze_step_forces, {"mass": scalars, "force": vectors, "torque": vectors, "joint_force": scalars})
+        wp.overload(apply_internal_free_wrenches, {"joint_force": scalars, "force": vectors, "torque": vectors})
         wp.overload(
             particle_trial,
             {
@@ -328,6 +433,30 @@ def _declare_overloads():
             "step": scalars,
         }
         wp.overload(_coordinate_trial, trial)
+        wp.overload(
+            _drive_predictor,
+            {
+                "q": scalars,
+                "v": scalars,
+                "dt_arg": scalars,
+                "out": scalars,
+                "vout": scalars,
+                "step": scalars,
+                "params": wp.array2d[dtype],
+                "qt": scalars,
+                "vt": scalars,
+                "damping": scalars,
+                "armature": scalars,
+                "joint_force": scalars,
+                "force": vectors,
+                "mass": scalars,
+                "second": matrices,
+                "rotations": matrices,
+                "jt": vectors2d,
+                "jw": vectors2d,
+                "contact_force": scalars,
+            },
+        )
         if dtype == wp.float64:  # an FP32 direction with host scalars on FP64 coordinates
             wp.overload(
                 _coordinate_trial, trial | {"direction": wp.array[wp.float32], "alpha_arg": dtype, "h_arg": dtype}

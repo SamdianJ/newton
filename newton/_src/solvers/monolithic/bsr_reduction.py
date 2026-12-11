@@ -407,6 +407,73 @@ def _fixed_bsr_entries(
 
 
 @wp.kernel
+def _fixed_bsr_work_absolute(
+    keys: wp.array[wp.uint64],
+    indices: wp.array[int],
+    values: wp.array[Any],
+    work: wp.array[Any],
+    count: wp.array[int],
+    workers: int,
+):
+    # Same slots as _fixed_bsr_work (which owns starts and live); absolute values only.
+    i = wp.tid()
+    n = count[0]
+    if n < 0 or n > keys.shape[0] // 2:
+        return
+    while i < n:
+        value = values.dtype(0.0)
+        if keys[i] != wp.uint64(0) - wp.uint64(1):
+            value = wp.abs(values[indices[i]])
+        work[i] = value
+        i += workers
+
+
+@wp.kernel
+def _fixed_bsr_pair_absolute(
+    keys: wp.array[wp.uint64],
+    starts: wp.array[int],
+    work: wp.array[Any],
+    count: wp.array[int],
+    stride: int,
+    workers: int,
+):
+    # The pairing tree of _fixed_bsr_pair. A nonfinite magnitude is not an assembly failure: its row's tolerance
+    # becomes nonfinite and the row cannot pass.
+    i = wp.tid()
+    n = count[0]
+    if n < 0 or n > keys.shape[0] // 2 or stride >= n:
+        return
+    while i < n:
+        if keys[i] != wp.uint64(0) - wp.uint64(1) and (i - starts[i]) % (2 * stride) == 0:
+            right = i + stride
+            if right < n:
+                if keys[right] == keys[i]:
+                    value = work[i] + work[right]
+                    work[i] = value
+        i += workers
+
+
+@wp.kernel
+def _fixed_bsr_entries_absolute(
+    starts: wp.array[int],
+    live: wp.array[int],
+    work: wp.array[Any],
+    prefix: wp.array[int],
+    values: wp.array[Any],
+    count: wp.array[int],
+    workers: int,
+):
+    i = wp.tid()
+    n = count[0]
+    if n < 0 or n > starts.shape[0]:
+        return
+    while i < n:
+        if starts[i] == i and live[i] != 0:
+            values[prefix[i]] = work[i]
+        i += workers
+
+
+@wp.kernel
 def _fixed_bsr_clear_failed(values: wp.array[Any], status: wp.array[int]):
     if status[0] != 0:
         values[wp.tid()] = values.dtype(0)
@@ -426,11 +493,14 @@ class _FixedScalarBsrReduction:
     topology builder or floating atomic sum runs.
     Generation/token guards stay with the assembly workspace. This private
     component owns its compact matrix; nnz is a capacity bound until nnz_sync.
+    With ``absolute=True`` it also sums |value| of every triplet through the same
+    tree into ``absolute_values``, aligned with ``matrix.columns``; the signed
+    build is unchanged.
     """
 
     MAX_WORKERS = _CONTACT_WORKERS
 
-    def __init__(self, size, capacity, device, *, use_cuda_graph, dtype=wp.float32):
+    def __init__(self, size, capacity, device, *, use_cuda_graph, dtype=wp.float32, absolute=False):
         for name, value, maximum in (("size", size, 2**31 - 2), ("capacity", capacity, 2**30 - 1)):
             if (
                 isinstance(value, (bool, np.bool_))
@@ -443,6 +513,8 @@ class _FixedScalarBsrReduction:
         p = 1 << capacity.bit_length()  # Always has a terminal prefix[capacity].
         scalar_bytes = wp.types.type_size_in_bytes(dtype)
         byte_count = (32 + scalar_bytes) * capacity + 4 * p + 8 + 4 * (size + 1) + (4 + scalar_bytes) * output_capacity
+        if absolute:
+            byte_count += scalar_bytes * (capacity + output_capacity)
         if byte_count >= 2**63:
             raise ValueError("Fixed scalar BSR byte capacity exceeds int64")
         self.size, self.capacity, self.output_capacity = size, capacity, output_capacity
@@ -454,6 +526,9 @@ class _FixedScalarBsrReduction:
         for name, (length, scalar) in self._spec.items():
             setattr(self, name, wp.zeros(length, dtype=scalar, device=self.device))
         self.matrix = sparse.bsr_zeros(size, size, dtype, device=self.device, nnz_capacity=output_capacity)
+        self.absolute = bool(absolute)
+        self.work_absolute = wp.zeros(capacity, dtype=dtype, device=self.device) if absolute else None
+        self.absolute_values = wp.zeros(output_capacity, dtype=dtype, device=self.device) if absolute else None
         # Construction also establishes Warp's fixed pinned nnz readback/event.
         self.matrix.notify_nnz_changed(nnz=output_capacity, nnz_capacity=output_capacity)
         self.payload_bytes = byte_count
@@ -461,11 +536,13 @@ class _FixedScalarBsrReduction:
         self._storage_bindings = None
 
     def buffers(self):
+        absolute = (self.work_absolute, self.absolute_values) if self.absolute else ()
         return (
             *(getattr(self, name) for name in self._spec),
             self.matrix.offsets,
             self.matrix.columns,
             self.matrix.values,
+            *absolute,
         )
 
     def build(self, triplets, *, layout_identity="", active_count=None):
@@ -485,6 +562,7 @@ class _FixedScalarBsrReduction:
             (self.size + 1, wp.int32),
             (self.output_capacity, wp.int32),
             (self.output_capacity, self.dtype),
+            *(((self.capacity, self.dtype), (self.output_capacity, self.dtype)) if self.absolute else ()),
         ]
         for name, spec in (
             ("rows", (self.capacity, wp.int32)),
@@ -522,7 +600,10 @@ class _FixedScalarBsrReduction:
         matrix, n = self.matrix, span
         prefix_size = min(self.prefix.size, 1 << n.bit_length())
         rows = triplets.rows[:n] if n else triplets.rows
-        for array in (matrix.offsets, matrix.columns, matrix.values):
+        outputs = (matrix.offsets, matrix.columns, matrix.values)
+        if self.absolute:
+            outputs = (*outputs, self.absolute_values)
+        for array in outputs:
             array.zero_()
         wp.launch(
             _fixed_bsr_begin, 1, [triplets.count, triplets.status, self.status, self.scan_size, n], device=self.device
@@ -565,6 +646,13 @@ class _FixedScalarBsrReduction:
                 [keys, indices, triplets.values, self.starts, self.work, self.live, triplets.count, workers],
                 device=self.device,
             )
+            if self.absolute:
+                wp.launch(
+                    _fixed_bsr_work_absolute,
+                    workers,
+                    [keys, indices, triplets.values, self.work_absolute, triplets.count, workers],
+                    device=self.device,
+                )
             stride = 1
             while stride < n:
                 wp.launch(
@@ -573,6 +661,13 @@ class _FixedScalarBsrReduction:
                     [keys, self.starts, self.work, triplets.count, stride, workers, self.status],
                     device=self.device,
                 )
+                if self.absolute:
+                    wp.launch(
+                        _fixed_bsr_pair_absolute,
+                        workers,
+                        [keys, self.starts, self.work_absolute, triplets.count, stride, workers],
+                        device=self.device,
+                    )
                 stride *= 2
         workers = min(prefix_size, self.MAX_WORKERS)
         wp.launch(
@@ -627,7 +722,22 @@ class _FixedScalarBsrReduction:
                 ],
                 device=self.device,
             )
-        for array in (matrix.offsets, matrix.columns, matrix.values):
+            if self.absolute:
+                wp.launch(
+                    _fixed_bsr_entries_absolute,
+                    workers,
+                    [
+                        self.starts,
+                        self.live,
+                        self.work_absolute,
+                        self.prefix,
+                        self.absolute_values,
+                        triplets.count,
+                        workers,
+                    ],
+                    device=self.device,
+                )
+        for array in outputs:
             if array.size:
                 wp.launch(_fixed_bsr_clear_failed, array.size, [array, self.status], device=self.device)
         wp.launch(_fixed_bsr_publish_status, 1, [self.status, triplets.status], device=self.device)
@@ -983,6 +1093,10 @@ def _declare_overloads():
         wp.overload(_fixed_bsr_value_keys, {"values": scalars, "bits": words})
         wp.overload(_fixed_bsr_work, {"values": scalars, "work": scalars})
         wp.overload(_fixed_bsr_pair, {"work": scalars})
+        # Rounding magnitudes of the same reduction (P11).
+        wp.overload(_fixed_bsr_work_absolute, {"values": scalars, "work": scalars})
+        wp.overload(_fixed_bsr_pair_absolute, {"work": scalars})
+        wp.overload(_fixed_bsr_entries_absolute, {"work": scalars, "values": scalars})
         wp.overload(_fixed_bsr_entries, {"work": scalars, "values": scalars})
         wp.overload(_fixed_internal_validate, {"values": matrices})
         wp.overload(_fixed_internal_finite, {"values": matrices})

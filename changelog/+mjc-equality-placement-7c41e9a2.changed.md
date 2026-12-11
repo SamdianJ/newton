@@ -1,0 +1,1 @@
+Raise `ValueError` when an MJCF equality constraint references an unknown body, site or joint, including a site removed by `ignore_names`, instead of dropping the constraint or attaching it to the world. Remove the equality or keep the element it references to import such files.

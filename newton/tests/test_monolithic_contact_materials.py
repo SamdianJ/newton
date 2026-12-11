@@ -759,6 +759,54 @@ def test_material_plane_rotation(test, device):
         test.assertAlmostEqual((energy[1] - energy[0]) / (2 * epsilon), torque[axis], delta=1e-9)
 
 
+def test_cable_surface_evaluation(test, device):
+    """Compare eager and replayed geometry after input and sample storage replacements."""
+    solver = contact_solver(
+        cable=True,
+        body=True,
+        device=device,
+        precision="fp32",
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        use_cuda_graph=device.is_cuda,
+    )
+    state = solver.create_state(dt=0.001)
+    surface = solver._contact._batch.material_surface
+    samples = surface.batch.all_samples
+    surface.update(state, begin=True)
+    steps = wp.zeros_like(state.particle_q)
+    x = state.particle_q.numpy().copy()
+    for i in range(4):
+        if i == 2:
+            steps = wp.clone(steps)
+            samples.normals = wp.clone(samples.normals)
+            surface.jacobian = wp.clone(surface.jacobian)
+        x[1, 2] += 0.002
+        if i == 3:
+            x[1] = x[0]
+        state.particle_q.assign(x)
+        steps.assign(x - surface.anchor_x.numpy())
+        arrays = (
+            surface.points,
+            surface.directions,
+            surface.point_steps,
+            surface.jacobian,
+            surface.flags,
+            samples.points,
+            samples.normals,
+        )
+        surface.update(state, steps, check=False)
+        expected = [a.numpy().tobytes() for a in arrays]
+        test.assertEqual(bool(surface.flags.numpy()[0]), i == 3)
+        if i != 3:
+            for a in arrays:
+                a.zero_()
+        surface.evaluate(state, steps)
+        test.assertEqual([a.numpy().tobytes() for a in arrays], expected)
+    if device.is_cuda:
+        test.assertEqual(surface.batch.graphs.captures["cable_surface_evaluate"], 2)
+        test.assertEqual(surface.batch.graphs.replays["cable_surface_evaluate"], 4)
+
+
 class TestMaterialContactDevices(unittest.TestCase):
     pass
 
@@ -769,6 +817,13 @@ add_function_test(
 
 add_function_test(
     TestMaterialContactDevices, "test_native_precision", test_material_contact_precision, devices=get_test_devices()
+)
+
+add_function_test(
+    TestMaterialContactDevices,
+    "test_cable_surface_evaluation",
+    test_cable_surface_evaluation,
+    devices=get_test_devices(),
 )
 
 add_function_test(TestMaterialContactDevices, "test_mesh", test_material_contact_mesh, devices=get_test_devices())

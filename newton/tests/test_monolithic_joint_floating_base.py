@@ -221,52 +221,6 @@ def test_mirrors_match_newton_fk(test, device):
 def test_rejections(test, device):
     """Unsupported floating-base inputs fail at construction or step with the joint or field named."""
 
-    cases = []
-
-    def free_below_root(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        builder.add_articulation(
-            [
-                builder.add_joint_revolute(-1, parent, axis=(0, 0, 1)),
-                builder.add_joint_free(child, parent=parent, label="inner_free"),
-            ]
-        )
-
-    cases.append((free_below_root, "FREE joint 'inner_free'.*not the world root"))
-
-    def ball(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        builder.add_articulation(
-            [builder.add_joint_free(parent), builder.add_joint_ball(parent, child, label="shoulder")]
-        )
-
-    cases.append((ball, "Joint 'shoulder'.*BALL"))
-
-    def d6(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        axis = newton.ModelBuilder.JointDofConfig(axis=(1.0, 0.0, 0.0))
-        builder.add_articulation(
-            [builder.add_joint_free(parent), builder.add_joint_d6(parent, child, linear_axes=[axis], label="slide6")]
-        )
-
-    cases.append((d6, "Joint 'slide6'.*D6"))
-
-    def distance(builder):
-        parent = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        child = builder.add_link(mass=0.1, inertia=wp.diag(wp.vec3(1e-4)))
-        builder.add_articulation(
-            [builder.add_joint_free(parent), builder.add_joint_distance(parent, child, label="tether")]
-        )
-
-    cases.append((distance, "Joint 'tether'.*DISTANCE"))
-    for edit, message in cases:
-        with test.subTest(message=message):
-            with test.assertRaisesRegex(ValueError, message):
-                ActorTable.from_model(floating_chain(device, edit=edit))
-
     def kinematic(builder):
         builder.body_flags[0] = int(newton.BodyFlags.KINEMATIC)
 

@@ -52,7 +52,9 @@ def targets(high, low, time_s):
     return poses[i] + blend * delta, rate * delta, PHASES[i]
 
 
-def build_model(cache, device="cuda:0", *, material="reference", paper_stiffness_scale=1.0):
+def build_model(
+    cache, device="cuda:0", *, material="reference", paper_stiffness_scale=1.0, frozen_independent_fingers=False
+):
     """Keep URDF masses/colliders; build a 40 mm elastic cube or free open paper shell."""
     if material not in (*CUBE_MATERIALS, "paper-box"):
         raise ValueError(f"Unknown cube material: {material}")
@@ -74,9 +76,11 @@ def build_model(cache, device="cuda:0", *, material="reference", paper_stiffness
         mimic["joint1"][0]
     ].endswith("finger_joint1"):
         raise ValueError("Expected the single symmetric finger mimic")
-    # Approved example approximation: both fingers remain dynamic, with equal PD targets.
-    for name in mimic_names:
-        getattr(builder, "constraint_mimic_" + name).clear()
+    follower_dof = builder.joint_qd_start[mimic["joint0"][0]]
+    if frozen_independent_fingers:
+        # Historical snapshots retain independent finger coordinates and drives.
+        for name in mimic_names:
+            getattr(builder, "constraint_mimic_" + name).clear()
     collision = int(newton.ShapeFlags.COLLIDE_PARTICLES)
     for i, flags in enumerate(builder.shape_flags):
         if flags & collision and builder.shape_type[i] == newton.GeoType.MESH:
@@ -95,6 +99,9 @@ def build_model(cache, device="cuda:0", *, material="reference", paper_stiffness
         builder.joint_target_mode[j] = int(newton.JointTargetMode.POSITION_VELOCITY)
         builder.joint_limit_ke[j] = 10000.0
         builder.joint_limit_kd[j] = 10.0
+    if not frozen_independent_fingers:
+        builder.joint_target_ke[follower_dof] = builder.joint_target_kd[follower_dof] = 0.0
+        builder.joint_target_mode[follower_dof] = int(newton.JointTargetMode.NONE)
     cube = REPO / "scripts/monolithic_reference/fixtures/soft_cube_40mm/cube_r2.npz"
     object_position = CUBE_POSITION
     if material == "paper-box":
@@ -131,10 +138,12 @@ def build_model(cache, device="cuda:0", *, material="reference", paper_stiffness
         "material": properties,
         "asset_hashes": {str(p.relative_to(asset)): sha(p) for p in asset.rglob("*") if p.is_file()},
         "cube_position_m": CUBE_POSITION if material != "paper-box" else None,
-        "finger_coupling": "independent dynamic PD with symmetric targets",
+        "finger_coupling": "independent dynamic PD with symmetric targets"
+        if frozen_independent_fingers
+        else "URDF mimic with leader-only PD",
         "finger_open_target_m": 0.04,
         "finger_closed_target_m": 0.014,
-        "removed_mimic": mimic,
+        ("removed_mimic" if frozen_independent_fingers else "finger_mimic"): mimic,
         "collision_scope": "rigid-soft and soft-ground; no rigid-rigid",
         "joint_ke": model.joint_target_ke.numpy().tolist(),
         "joint_kd": model.joint_target_kd.numpy().tolist(),
@@ -398,6 +407,7 @@ class FrankaGrasp:
         precision="fp64",
         solver_factory=SolverMonolithic,
         material="reference",
+        frozen_independent_fingers=False,
         paper_stiffness_scale=1.0,
         linear_max_iterations=200,
         newton_max_iterations=10,
@@ -409,7 +419,11 @@ class FrankaGrasp:
         cache = Path(cache)
         cache.mkdir(parents=True, exist_ok=True)
         self.model, self.metadata = build_model(
-            cache, device=device, material=material, paper_stiffness_scale=paper_stiffness_scale
+            cache,
+            device=device,
+            material=material,
+            paper_stiffness_scale=paper_stiffness_scale,
+            frozen_independent_fingers=frozen_independent_fingers,
         )
         self.high, self.low, plan = plan_poses(self.model)
         smooth, checks = smooth_fields(self.model)

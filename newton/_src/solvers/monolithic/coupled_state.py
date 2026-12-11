@@ -29,11 +29,16 @@ class CoupledState(ArticulationState):
         cable_contact=False,
         tet_contact=False,
         floating=None,
+        mimic=None,
+        connections=None,
     ):
+        self.mimic = mimic
+        self.connections = connections
         self.actors = actors
         self.rigid = rigid
         self.floating = floating
         self.materials = materials
+        self._material_host = {}
         self._cloth_neighbors = []
         if materials is not None:
             for obj in materials.cloth:
@@ -70,6 +75,18 @@ class CoupledState(ArticulationState):
             force_valid=((1,), wp.int32),
             precision=((1,), wp.int32),
         )
+        if connections is not None:
+            self.schema["connection_force"] = ((len(connections.rows),), self.vector)
+            if connections.scalar is not None:
+                self.schema["scalar_force"] = ((len(connections.scalar.rows),), self.dtype)
+            if connections.distance is not None:
+                self.schema["distance_normal"] = ((len(connections.distance.rows),), self.vector)
+            if connections.has_weld:
+                self.schema["connection_torque"] = ((len(connections.rows),), self.vector)
+        if mimic is not None:
+            # No version change: the checkpoint field set (mimic_force present or not) and the configuration digest
+            # (which carries the mimic relations) already reject a checkpoint from a different transmission.
+            self.schema["mimic_force"] = ((mimic.rows.size,), self.dtype)
         self.cloth_contact = cloth_contact
         if cloth_contact:
             self.version = 8
@@ -280,14 +297,47 @@ class CoupledState(ArticulationState):
             self._validate_material_history(state, history, bound=bound)
         return history
 
+    def _read_material_history(self, state, history, bound):
+        sources = {"positions": state.particle_q}
+        if self.materials.cable:
+            for name in ("theta", "ref_director", "ref_twist"):
+                sources[name] = getattr(history, "cable_" + name)
+                if bound:
+                    sources["bound_" + name] = getattr(history, "cable_bound_" + name)
+        if not self.device.is_cuda or not all(array.is_contiguous for array in sources.values()):
+            return {name: array.numpy() for name, array in sources.items()}
+
+        # Host geometry checks consume one snapshot. Submit all D2H transfers on the
+        # same stream and wait once before exposing the reusable pinned views.
+        for name, array in sources.items():
+            if name not in self._material_host:
+                self._material_host[name] = wp.empty(array.shape, dtype=array.dtype, device="cpu", pinned=True)
+        destinations = tuple(self._material_host[name] for name in sources)
+
+        def readback():
+            for destination, source in zip(destinations, sources.values(), strict=True):
+                wp.copy(destination, source)
+
+        if self._graphs is None:
+            readback()
+        else:
+            self._graphs.run(
+                "material_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False
+            )
+        wp.synchronize_stream(wp.get_stream(self.device))
+        return {name: self._material_host[name].numpy() for name in sources}
+
     def _validate_material_history(self, state, history, *, bound):
-        positions = state.particle_q.numpy()
+        snapshot = self._read_material_history(state, history, bound)
+        positions = snapshot["positions"]
         for obj, neighbors in zip(self.materials.cloth, self._cloth_neighbors, strict=True):
             areas = _shell_geometry(obj["triangles"], positions, neighbors)
             if np.any(areas / obj["areas"] <= 1e-8):
                 raise ValueError("Cloth state has collapsed triangles")
-        theta = history.cable_theta.numpy()
-        directors, twists = history.cable_ref_director.numpy(), history.cable_ref_twist.numpy()
+        if not self.materials.cable:
+            return
+        theta = snapshot["theta"]
+        directors, twists = snapshot["ref_director"], snapshot["ref_twist"]
         cursor = 0
         tolerance = 2e-6 if self.dtype == wp.float32 else 1e-6
         # Frames follow the exact increment-form edges, not the rounded stored positions.
@@ -309,20 +359,24 @@ class CoupledState(ArticulationState):
             cursor += len(principal)
         if bound:
             for name in ("theta", "ref_director", "ref_twist"):
-                if not np.array_equal(
-                    getattr(history, "cable_" + name).numpy(), getattr(history, "cable_bound_" + name).numpy()
-                ):
+                if not np.array_equal(snapshot[name], snapshot["bound_" + name]):
                     raise ValueError("Cable coordinates/frames changed; explicitly reset coupled history")
 
     def reset(self, state, *, dt):
         # Native poses (rigid actors, floating roots) are initialized before validation, so reset
         # them in scratch: a failed reset leaves the state untouched.
-        native = (self.rigid is not None and self.rigid.count) or (self.floating is not None and self.floating.count)
-        if self.materials is not None or native:
+        native = (
+            self.kinematics.relative_rotation_count
+            or (self.rigid is not None and self.rigid.count)
+            or (self.floating is not None and self.floating.count)
+        )
+        if self.materials is not None or native or self.mimic is not None or self.connections is not None:
             scratch = self._copy_unchecked(state)
             self._reset(scratch, dt=dt)
             if self.rigid is not None and self.rigid.count:
                 self.rigid.initialize(scratch, dt)
+            if self.connections is not None:
+                self.connections.reset(scratch)
             self.bind(scratch, dt=dt)
             self.validate(scratch)
             state.assign(scratch)
@@ -334,6 +388,18 @@ class CoupledState(ArticulationState):
             self.floating.initialize(state)
 
     def _reset(self, state, *, dt):
+        if self.connections is not None:
+            getattr(state, self.namespace).connection_force.zero_()
+            if self.connections.scalar is not None:
+                getattr(state, self.namespace).scalar_force.zero_()
+            if self.connections.distance is not None:
+                getattr(state, self.namespace).distance_normal.zero_()
+            if self.connections.has_weld:
+                getattr(state, self.namespace).connection_torque.zero_()
+        if self.mimic is not None:
+            self.mimic.check_state(state)
+            self.mimic.expand(state)
+            getattr(state, self.namespace).mimic_force.zero_()
         super().reset(state, dt=dt)
         history = getattr(state, self.namespace)
         if self.materials is not None:
