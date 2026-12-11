@@ -3,10 +3,10 @@
 
 """Finite-EA DER strains and analytic first derivatives in a committed frame chart.
 
-The native-precision residual is exact. The tangent is the full
-strain-Jacobian Gauss-Newton matrix in the solver precision, including all
-position/theta blocks; it omits the stress-weighted second derivatives.
-No finite differences, numerical differentiation or theta inertia are used.
+The native-precision residual is exact. The PSD tangent includes tensile
+geometric stiffness and coupled bend/twist Gauss-Newton terms. Isotropic
+bending uses a mean-angle strain frame, preserving the material free-spin
+mode at zero natural curvature. The edge angles have no artificial inertia.
 """
 
 from typing import Any
@@ -119,6 +119,7 @@ def _edges(
     # follows those operands, zero where an axis-aligned product is exact.
     varying = (type(ea)(2.0) * _abs_dot(anchor_edge, change) + _abs_dot(change, change)) / (length + lengths0[i])
     energy[i] = type(ea)(0.5) * stiffness * extension * extension
+    transverse = stiffness * (wp.max(extension, type(ea)(0.0)) / length)
     for a in range(6):
         gradient = t[a % 3]
         if a < 3:
@@ -129,7 +130,11 @@ def _edges(
             other = t[b % 3]
             if b < 3:
                 other = -other
-            matrix[i, a, b] = stiffness * gradient * other
+            # Project the force-direction derivative onto its tensile (PSD) part.
+            identity = type(ea)(0.0)
+            if a % 3 == b % 3:
+                identity = wp.where((a < 3) == (b < 3), type(ea)(1.0), type(ea)(-1.0))
+            matrix[i, a, b] = stiffness * gradient * other + transverse * (identity - gradient * other)
 
 
 @wp.kernel
@@ -145,7 +150,9 @@ def _bend_twist(
     lengths: wp.array[Any],
     dual: wp.array[Any],
     rest_strain: wp.array[Any],
+    straight: wp.array[int],
     bending: wp.array2d[Any],
+    isotropic: int,
     gj: Any,
     phi_out: wp.array[Any],
     energy: wp.array[Any],
@@ -285,6 +292,17 @@ def _bend_twist(
         )
         for row in range(3):
             jacobian[i, row, a] = ds[row]
+    if isotropic != 0:
+        # Differentiate the isotropic bending strain in the mean-angle frame.
+        # Equal rotations leave only the derivative of the rotated rest curvature.
+        common = type(t0)(rest_strain[i][1], -rest_strain[i][0], type(gj)(0.0))
+        if straight[i] != 0:
+            # Rounding of a straight rest shape is not natural curvature: leave the common spin free.
+            common = type(t0)(type(gj)(0.0), type(gj)(0.0), type(gj)(0.0))
+        for row in range(2):
+            relative = jacobian[i, row, 9] - jacobian[i, row, 10]
+            jacobian[i, row, 9] = type(gj)(0.5) * (common[row] + relative)
+            jacobian[i, row, 10] = type(gj)(0.5) * (common[row] - relative)
     for a in range(11):
         for b in range(11):
             matrix[i, a, b] = (
@@ -297,7 +315,9 @@ def _bend_twist(
 class CableObjective:
     """Own one cable's reference strains and fixed-size device element buffers."""
 
-    def __init__(self, positions, theta, directors, stiffness, *, dtype, device):
+    def __init__(self, positions, theta, directors, stiffness, *, dtype, device, straight=None):
+        """``straight`` marks the interior vertices whose rest curvature is rounding of a straight shape (the
+        material inputs' mask); the tangent leaves the common spin free there. None marks none."""
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         lengths, tangents, kb, phi = _cable_geometry(np.asarray(positions), np.asarray(directors))
@@ -312,6 +332,15 @@ class CableObjective:
                 np.diff(theta) + phi,
             )
         )
+        straight = np.zeros(len(strain), dtype=bool) if straight is None else np.asarray(straight)
+        if straight.shape != (len(strain),) or straight.dtype != np.bool_:
+            raise ValueError(
+                f"Cable straight-rest mask needs {len(strain)} booleans, got {straight.dtype} {straight.shape}"
+            )
+        self.straight = wp.array(straight.astype(np.int32), dtype=int, device=device)
+        bending = np.asarray(stiffness[1], dtype=float)
+        # Decided once in float64, as the permanent gauge is, so every precision uses the same bending frame.
+        self.isotropic = int(np.array_equal(bending, np.eye(2) * bending[0, 0]))
         self.ea, self.gj = dtype(stiffness[0]), dtype(stiffness[2])
         self.lengths0 = wp.array(lengths, dtype=dtype, device=device)
         self.rest_edges = wp.array(
@@ -401,7 +430,9 @@ class CableObjective:
                 self.lengths,
                 self.dual,
                 self.rest_strain,
+                self.straight,
                 self.bending,
+                self.isotropic,
                 self.gj,
                 self.phi,
                 self.bend_twist_energy,

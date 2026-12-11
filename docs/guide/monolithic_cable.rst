@@ -125,20 +125,50 @@ Numerical contract
 The nonlinear energy and residual use the selected native precision. The
 position and massless material-angle coordinates share one Newton direction,
 line search and publication transaction. There is no separate theta equilibration
-loop and no theta inertia. The full strain-Jacobian Gauss-Newton matrix includes
-position/angle cross terms; only Dirichlet constraints and the specified permanent
-isotropic gauge are eliminated when contact is absent. A temporary common
-angle mode is rechecked at each assembly and released when bending or contact
-constrains it.
+loop and no theta inertia. The tangent is the strain-Jacobian Gauss-Newton
+matrix with position/angle cross terms, plus the tensile geometric stiffness
+``k (l - l0) / l (I - t t^T)`` of every stretched edge, where ``k = EA / l0``
+[N/m], ``l`` and ``l0`` are the current and rest edge lengths and ``t`` is the
+unit edge tangent; it is zero in compression, so the tangent stays positive
+semidefinite. Isotropic, uncoupled bending (decided once from the float64 input)
+is differentiated in the mean material-angle frame of its two edges: an isotropic
+bending energy does not depend on the angle of the strain frame, and at zero
+natural curvature the tangent gives a common change of the edge angles no
+stiffness either. Anisotropic or coupled bending keeps the per-edge frame, whose
+Gauss-Newton tangent gives that change a stiffness the energy does not have, so
+such cables converge linearly when bent. A rest curvature within twice the
+direction error that one rounding of the Model's rest positions can give its two
+edges is rounding of a straight shape: the energy keeps it, so the stored shape is
+at rest, but it does not constrain the common angle, so a straight cable laid along
+any direction gets the same gauge and common-spin tangent as one laid along an
+axis. Positions rounded more than once (for example local points offset into
+another world) can exceed that bound; such a cable is then treated as curved, and
+its common spin gets neither gauge, only the stiffness of that rounding.
+Only Dirichlet constraints and the specified permanent isotropic gauge are
+eliminated when contact is absent. A temporary common angle mode is rechecked at
+each assembly and released when natural curvature, anisotropic bending or contact
+constrains it. While a mode is pinned, its net residual is removed from the
+cable's free-angle rows, so convergence, the line search and the published
+residual measure that cable's equilibrium apart from the common spin; the net is
+left to a reaction spread evenly over the free angles.
+``Stats.variational["cable_pinned_net_torque"]`` reports, per cable, the net [N m]
+removed at the last evaluation that reached this removal (NaN when the cable was
+not pinned there), so a removed load stays visible. Read it for a published step:
+a step rejected before that point, for example with ``CABLE_SPIN_INCOMPATIBLE``,
+keeps an earlier evaluation's value. PCG lifts the pinned row as
+the preconditioner does, so the linear system is consistent and nonsingular;
+without regularization the pinned angle's increment is zero before the direction
+is projected to zero mean.
 
 The matrix, preconditioner and PCG vectors use the solver precision. Per-cable
 band Cholesky uses interleaved vertex and angle rows only in the
 preconditioner; cross-object entries remain in the global operator. The fixed
 angle unit scale is the inverse median rest-edge length. A matrix that loses
 positive definiteness can retry with diagonal regularization; the original
-energy and residual remain the convergence criteria. The tangent omits the
-stress-weighted second derivatives of the strains, so strongly loaded or
-twisted cables converge linearly. Each published reference director is
+energy and residual (with a pinned common spin's net removed) remain the
+convergence criteria. Apart from the tensile
+term, the tangent omits the stress-weighted second derivatives of the strains,
+so strongly loaded or twisted cables can converge linearly. Each published reference director is
 projected onto the normal plane of its edge and normalized, so transport
 rounding does not accumulate across steps.
 
@@ -147,8 +177,14 @@ position roundoff cannot hide unresolved torque.
 
 Every cable position and free-angle row must satisfy the solver's per-row force
 [N] and torque [N m] tolerance described in :doc:`monolithic`. A common-angle
-null mode additionally requires the net free-angle torque to stay within the
-absolute torque target. Prescribed boundary reactions are excluded from free equilibrium.
+null mode additionally requires the net load on it to stay within the absolute
+torque target: the applied control torques and the shape-contact torques on its
+free angles, summed in FP64. Internal bend-twist torques do no work on it, up to
+their rounding and, on a straight cable stored along a general direction, the
+bending of its rounding-level rest curvature; they are not summed, so they cannot
+reject a step. A net load rolls the
+step back with ``Status.CABLE_SPIN_INCOMPATIBLE``. Prescribed boundary reactions
+are excluded from free equilibrium.
 FP32 cables are not yet qualified: the cantilever's terminal velocity and
 axial strain gates lie at FP32 coordinate resolution, and a generally oriented
 cable can stop before it resolves a small load. These accuracy requirements

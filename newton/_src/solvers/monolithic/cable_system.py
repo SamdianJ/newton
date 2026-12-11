@@ -190,7 +190,7 @@ def _path_domain(
 class CableBlock:
     """Own immutable topology, local device terms and exact global scalar maps."""
 
-    def __init__(self, obj, actor, *, dtype, device, phi_offset):
+    def __init__(self, obj, actor, *, dtype, device, phi_offset, straight=None):
         self.reference, self.actor = obj, actor
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
@@ -203,6 +203,7 @@ class CableBlock:
             (obj["EA"], obj["bending"], obj["GJ"]),
             dtype=dtype,
             device=device,
+            straight=straight,
         )
         nv = len(obj["particle_ids"])
         rows = np.full(3 * nv + nv - 1, -1, dtype=np.int32)

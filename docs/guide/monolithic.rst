@@ -333,7 +333,8 @@ matrix and its scaling, preconditioner factors, and PCG vectors and scalars.
 There is no mixed-precision correction. The PCG stopping test stores per-block
 thresholds in FP32 and compares them with residual norms in FP64; cable
 common-angle direction projection retains its FP64 mean before storing the
-projected direction in the selected precision.
+projected direction in the selected precision, and the net load on a free cable
+common angle and the net residual removed from a pinned one are summed in FP64.
 Reductions use fixed orders: global matrix assembly orders duplicate
 contributions by row, column and value bits and sums them with a fixed pairwise
 tree, residual, energy and PCG reductions use fixed traversal orders, and the solve path

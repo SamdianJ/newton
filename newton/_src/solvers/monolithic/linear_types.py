@@ -451,6 +451,9 @@ class MonolithicLinearBuildResult:
 
 @dataclass(frozen=True, slots=True)
 class MonolithicDenseLinearOracle:
+    """Host copies of the current operator. ``scaled_matrix`` is the production PCG operator, including the unit
+    lift of pinned cable common-angle rows; ``regularized_matrix`` is the physical matrix without it."""
+
     raw_matrix: np.ndarray
     dynamic_diagonal: np.ndarray | None = None
     scale: np.ndarray | None = None

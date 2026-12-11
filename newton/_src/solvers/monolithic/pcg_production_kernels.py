@@ -140,6 +140,7 @@ def _masked_scaled_csr_mv(
     values: wp.array[Any],
     scale: wp.array[Any],
     regularization: wp.array[Any],
+    lift: wp.array[Any],
     x: wp.array[Any],
     out: wp.array[Any],
     state: wp.array[_DeviceResult],
@@ -155,7 +156,8 @@ def _masked_scaled_csr_mv(
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
         total += values[k] * (scale[j] * x[j])
-    value = scale[i] * total + regularization[0] * x[i]
+    # lift is one on a pinned cable common-angle row and zero elsewhere, where the sum is regularization exactly.
+    value = scale[i] * total + (regularization[0] + lift[i]) * x[i]
     out[i] = value
     if not wp.isfinite(value):
         wp.atomic_max(error, 0, _NONFINITE)
@@ -473,6 +475,7 @@ def _masked_scaled_abs_mv(
     values: wp.array[Any],
     scale: wp.array[Any],
     regularization: wp.array[Any],
+    lift: wp.array[Any],
     x: wp.array[Any],
     out: wp.array[Any],
     state: wp.array[_DeviceResult],
@@ -486,7 +489,7 @@ def _masked_scaled_abs_mv(
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
         total += wp.abs(values[k] * (scale[j] * x[j]))
-    out[i] = scale[i] * total + wp.abs(regularization[0] * x[i])
+    out[i] = scale[i] * total + wp.abs((regularization[0] + lift[i]) * x[i])
 
 
 @wp.kernel
@@ -793,7 +796,14 @@ def _declare_overloads():
         wp.overload(_initialize_vectors, {"y": scalars, "r": scalars})
         wp.overload(
             _masked_scaled_csr_mv,
-            {"values": scalars, "scale": scalars, "regularization": scalars, "x": scalars, "out": scalars},
+            {
+                "values": scalars,
+                "scale": scalars,
+                "regularization": scalars,
+                "lift": scalars,
+                "x": scalars,
+                "out": scalars,
+            },
         )
         wp.overload(_masked_q_solve, {"lower": scalars, "r": scalars, "temporary": scalars, "z": scalars})
         wp.overload(_masked_rigid_solve, {"factor": scalars3d, "r": scalars, "z": scalars})
@@ -806,7 +816,14 @@ def _declare_overloads():
         wp.overload(_masked_direction, {"z": scalars, "p": scalars, "scalars": scalars})
         wp.overload(
             _masked_scaled_abs_mv,
-            {"values": scalars, "scale": scalars, "regularization": scalars, "x": scalars, "out": scalars},
+            {
+                "values": scalars,
+                "scale": scalars,
+                "regularization": scalars,
+                "lift": scalars,
+                "x": scalars,
+                "out": scalars,
+            },
         )
         wp.overload(_clear_norm_work, {"maxima": scalars, "sums": scalars})
         wp.overload(
