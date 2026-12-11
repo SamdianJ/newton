@@ -1,0 +1,214 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host reads of the problem layer (P10b W2a): one per evaluation and one per trial after its evaluation, each a
+packet whose values match the device arrays it gathers.
+
+A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory,
+issued from ``problem.py``, ``iteration.py`` or ``iteration_device.py``. Reads of the contact pool, the contact
+diagnostics, cable producers and gauges (W2a part b) and of the linear assembly (part c) are not counted here."""
+
+import traceback
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import warp as wp
+
+from newton._src.solvers.monolithic import iteration, solver_monolithic
+from newton._src.solvers.monolithic.solver_types import _StepFailure
+from newton.tests.test_monolithic_solver_final_validation import coupled, rigid
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+PROBLEM_LAYER = {"problem.py", "iteration.py", "iteration_device.py"}
+SCENES = {"coupled": coupled, "rigid": rigid}
+
+
+class ReadCounter:
+    """Problem-layer reads per evaluation call and per trial (from ``candidate`` to the next trial, evaluation of
+    the accepted iterate, assembly, candidate refresh or the end of the Newton loop)."""
+
+    def __init__(self, run):
+        self.run, self.device = run, run.model.device
+        self.scopes, self.trial, self.reading = [], None, False
+        self.evaluations, self.trials = [], []
+
+    def _problem_site(self):
+        for frame in reversed(traceback.extract_stack()[:-2]):
+            name = Path(frame.filename).name
+            if "warp" in Path(frame.filename).parts or frame.filename == __file__:
+                continue
+            return name in PROBLEM_LAYER
+        return False
+
+    def _count(self):
+        if not self._problem_site():
+            return
+        if self.scopes and self.scopes[-1] == "evaluate":
+            self.evaluations[-1] += 1
+        elif not self.scopes and self.trial is not None:
+            self.trials[self.trial] += 1
+
+    def patches(self):
+        counter, numpy_original, copy_original = self, wp.array.numpy, wp.copy
+
+        def numpy(array, *args, **kwargs):
+            if array.device == counter.device and not counter.reading:
+                counter._count()
+            # A device array's numpy() copies to the host itself; that copy is the same read.
+            reading, counter.reading = counter.reading, True
+            try:
+                return numpy_original(array, *args, **kwargs)
+            finally:
+                counter.reading = reading
+
+        def copy(dest, src, *args, **kwargs):
+            device = getattr(src, "device", None)
+            if device is not None and device.is_cuda and not dest.device.is_cuda and not counter.reading:
+                counter._count()
+            return copy_original(dest, src, *args, **kwargs)
+
+        problem = self.run._problem
+
+        def scoped(name, label, *, opens_trial=False, closes_trial=False, counts_evaluation=False):
+            original = getattr(problem, name)
+
+            def wrapper(*args, **kwargs):
+                if closes_trial:
+                    counter.trial = None
+                if opens_trial:
+                    counter.trials.append(0)
+                    counter.trial = len(counter.trials) - 1
+                if counts_evaluation:
+                    counter.evaluations.append(0)
+                counter.scopes.append(label)
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    counter.scopes.pop()
+
+            return patch.object(problem, name, wrapper)
+
+        iterate = iteration.iterate
+
+        def iterate_scoped(*args, **kwargs):
+            try:
+                return iterate(*args, **kwargs)
+            finally:
+                counter.trial = None
+
+        solve = iteration.solve_direction
+
+        def solve_scoped(*args, **kwargs):
+            counter.scopes.append("linear")
+            try:
+                return solve(*args, **kwargs)
+            finally:
+                counter.scopes.pop()
+
+        return [
+            patch.object(wp.array, "numpy", numpy),
+            patch.object(wp, "copy", copy),
+            scoped("evaluate", "evaluate", counts_evaluation=True),
+            scoped("candidate", "candidate", opens_trial=True),
+            scoped("evaluate_accepted", "evaluate_accepted", closes_trial=True),
+            scoped("linearize", "assembly", closes_trial=True),
+            scoped("assess", "assess", closes_trial=True),
+            scoped("refresh", "refresh", closes_trial=True),
+            patch.object(solver_monolithic, "iterate", iterate_scoped),
+            patch.object(iteration, "solve_direction", solve_scoped),
+        ]
+
+
+def count_reads(build, device, steps=None):
+    run, state, control, dt, default_steps = build(device)
+    counter = ReadCounter(run)
+    with ExitStack() as stack:
+        for p in counter.patches():
+            stack.enter_context(p)
+        for _ in range(steps or default_steps):
+            run.step(state, state, control, dt=dt)
+    return counter
+
+
+def test_one_read_per_evaluation(test, device):
+    """Check flags, the reduced energy and min det F come back in one packet."""
+    for name, build in SCENES.items():
+        with test.subTest(scene=name):
+            counter = count_reads(build, device)
+            test.assertTrue(counter.evaluations)
+            test.assertLessEqual(max(counter.evaluations), 1, (name, counter.evaluations))
+
+
+def test_one_read_per_trial(test, device):
+    """Domain, merit, step statistics and representability of a trial come back in one packet."""
+    for name, build in SCENES.items():
+        with test.subTest(scene=name):
+            counter = count_reads(build, device)
+            test.assertTrue(counter.trials)
+            test.assertLessEqual(max(counter.trials), 1, (name, counter.trials))
+
+
+def test_evaluation_packet_matches_its_sources(test, device):
+    """The packet carries each value of the arrays it gathers, in place (a shifted packet fails here)."""
+    run, state, control, dt, _ = coupled(device)
+    problem = run._problem
+    evaluate = problem.evaluate
+    seen = []
+
+    def checked(state_, dt_, *, build_tangent):
+        energy, residual, absolute = evaluate(state_, dt_, build_tangent=build_tangent)
+        reduced = problem.energy_reduction.result.numpy()[0]
+        np.testing.assert_equal((energy, absolute), (reduced[0], reduced[1]))
+        test.assertEqual(type(energy), type(reduced[0]))
+        test.assertEqual(run._metrics["min_det_f"], float(problem._min_det_f().numpy().min()))
+        seen.append(energy)
+        return energy, residual, absolute
+
+    with patch.object(problem, "evaluate", checked):
+        run.step(state, state, control, dt=dt)
+    test.assertTrue(seen)
+
+
+def test_failed_check_reports_its_own_status(test, device):
+    """A check flag read from the packet raises that check's status, binding and message source."""
+    run, state, control, dt, _ = coupled(device)
+    problem = run._problem
+    run.step(state, state, control, dt=dt)
+    read = problem._read
+    for index, (_source, statuses, _message) in enumerate(problem.checks, 1):
+        code = next(iter(statuses), 1)
+
+        def flagged(packet, host, index=index, code=code):
+            values = np.array(read(packet, host), copy=True)
+            if packet is problem._evaluation_packet:
+                values[index] = code
+            return values
+
+        with test.subTest(check=index), patch.object(problem, "_read", flagged):
+            with test.assertRaises(_StepFailure) as raised:
+                problem.evaluate(run._accepted, dt, build_tangent=False)
+            test.assertIs(raised.exception.check, problem._check_bindings[index - 1])
+            test.assertEqual(raised.exception.code, code)
+            test.assertEqual(raised.exception.status, statuses.get(code, run.Status.NONFINITE))
+
+
+class TestMonolithicSolverReadbacks(unittest.TestCase):
+    pass
+
+
+devices = get_test_devices()
+for function in (
+    test_one_read_per_evaluation,
+    test_one_read_per_trial,
+    test_evaluation_packet_matches_its_sources,
+    test_failed_check_reports_its_own_status,
+):
+    add_function_test(TestMonolithicSolverReadbacks, function.__name__, function, devices=devices)
+
+
+if __name__ == "__main__":
+    wp.clear_kernel_cache()
+    unittest.main(verbosity=2)

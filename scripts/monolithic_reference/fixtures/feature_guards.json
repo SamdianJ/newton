@@ -3087,6 +3087,10 @@
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32_cpu",
      "TestMonolithicSolverFinalValidation.test_stale_verdict_is_validated_again_cpu",
      "TestMonolithicSolverFinalValidation.test_stopped_step_is_still_validated_again_cpu",
+     "TestMonolithicSolverReadbacks.test_evaluation_packet_matches_its_sources_cpu",
+     "TestMonolithicSolverReadbacks.test_failed_check_reports_its_own_status_cpu",
+     "TestMonolithicSolverReadbacks.test_one_read_per_evaluation_cpu",
+     "TestMonolithicSolverReadbacks.test_one_read_per_trial_cpu",
      "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
      "TestPerfBreakdown.test_missing_scope_raises",
      "TestPerfBreakdown.test_reads_counted_per_scope_on_device_arrays_only",
@@ -3266,7 +3270,11 @@
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_cuda_0",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32_cuda_0",
      "TestMonolithicSolverFinalValidation.test_stale_verdict_is_validated_again_cuda_0",
-     "TestMonolithicSolverFinalValidation.test_stopped_step_is_still_validated_again_cuda_0"
+     "TestMonolithicSolverFinalValidation.test_stopped_step_is_still_validated_again_cuda_0",
+     "TestMonolithicSolverReadbacks.test_evaluation_packet_matches_its_sources_cuda_0",
+     "TestMonolithicSolverReadbacks.test_failed_check_reports_its_own_status_cuda_0",
+     "TestMonolithicSolverReadbacks.test_one_read_per_evaluation_cuda_0",
+     "TestMonolithicSolverReadbacks.test_one_read_per_trial_cuda_0"
     ]
    },
    "pr": [],
