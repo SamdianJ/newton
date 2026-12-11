@@ -3500,6 +3500,70 @@
      "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
     }
    }
+  },
+  {
+   "id": "floating-drive-options",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestJointFloatingDrive.test_floating_drive_joints_actor_kind_cpu",
+     "TestJointFloatingDrive.test_floating_drive_single_body_implicit_step_cpu",
+     "TestJointFloatingDrive.test_root_drive_limits_cpu"
+    ],
+    "cuda": [
+     "TestJointFloatingDrive.test_floating_drive_joints_actor_kind_cuda_0",
+     "TestJointFloatingDrive.test_floating_drive_single_body_implicit_step_cuda_0",
+     "TestJointFloatingDrive.test_root_drive_limits_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests; the unit tests check the analytic implicit step, the force and torque caps and their restore",
+     "approved": "Claude 2026-12-11, pending user review (P11 pre-review r1)"
+    },
+    "daily": {
+     "reason": "opt-in options of #3 (floating_drive_joints, step(root_drive_limits=)); no stage or feature scene enables them",
+     "approved": "Claude 2026-12-11, pending user review (P11 pre-review r1)"
+    }
+   }
+  },
+  {
+   "id": "solver-initial-guess-options",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestSolverInitialGuess.test_options_validated_and_in_identity_cpu",
+     "TestSolverInitialGuess.test_implicit_drive_seed_is_the_backward_euler_step_cpu",
+     "TestSolverInitialGuess.test_drive_seed_precedes_mimic_expansion_cpu",
+     "TestSolverInitialGuess.test_contact_balanced_seed_arrests_motion_into_contact_cpu",
+     "TestSolverInitialGuess.test_tet_initial_guesses_publish_the_same_steps_cpu",
+     "TestSolverInitialGuess.test_feasible_velocity_limits_an_inverting_seed_cpu",
+     "TestSolverInitialGuess.test_positive_semidefinite_search_tangent_cpu"
+    ],
+    "cuda": [
+     "TestSolverInitialGuess.test_options_validated_and_in_identity_cuda_0",
+     "TestSolverInitialGuess.test_implicit_drive_seed_is_the_backward_euler_step_cuda_0",
+     "TestSolverInitialGuess.test_drive_seed_precedes_mimic_expansion_cuda_0",
+     "TestSolverInitialGuess.test_contact_balanced_seed_arrests_motion_into_contact_cuda_0",
+     "TestSolverInitialGuess.test_tet_initial_guesses_publish_the_same_steps_cuda_0",
+     "TestSolverInitialGuess.test_feasible_velocity_limits_an_inverting_seed_cuda_0",
+     "TestSolverInitialGuess.test_positive_semidefinite_search_tangent_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests; the unit tests check each seed against its formula, that the published solution is unchanged, and the PSD search tangent",
+     "approved": "Claude 2026-12-11, pending user review (P11 pre-review r1)"
+    },
+    "daily": {
+     "reason": "opt-in options of #3 (joint_initial_guess, tet_initial_guess, contact_search_tangent), defaults unchanged; no stage or feature scene enables them",
+     "approved": "Claude 2026-12-11, pending user review (P11 pre-review r1)"
+    }
+   }
   }
  ]
 }

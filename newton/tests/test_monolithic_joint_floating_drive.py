@@ -738,6 +738,194 @@ def test_drive_rejections(test, device):
         run.step(state, state, control, dt=H)
 
 
+_BODY = {"mass": 0.5, "inertia": 2e-3, "kt": 400.0, "dt": 40.0, "kr": 2.0, "dr": 0.3, "limit": 1e6}
+
+
+def _free_body(device, *, label="free"):
+    """A single FREE body at rest without gravity: COM at the body origin, identity joint frames, isotropic
+    inertia and an isotropic POSITION_VELOCITY root drive (gains and effort limits from ``_BODY``)."""
+    p = _BODY
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=p["mass"], inertia=wp.diag(wp.vec3(p["inertia"])), label="body")
+    joint = builder.add_joint_free(body, label=label)
+    builder.add_articulation([joint])
+    model = builder.finalize(device=device)
+    for name, values in (
+        ("joint_target_ke", (p["kt"],) * 3 + (p["kr"],) * 3),
+        ("joint_target_kd", (p["dt"],) * 3 + (p["dr"],) * 3),
+        ("joint_effort_limit", (p["limit"],) * 6),
+    ):
+        array = getattr(model, name).numpy()
+        array[:6] = values
+        getattr(model, name).assign(array)
+    modes = model.joint_target_mode.numpy()
+    modes[:6] = int(newton.JointTargetMode.POSITION_VELOCITY)
+    model.joint_target_mode.assign(modes)
+    return model, joint
+
+
+_OFFSET = np.array([0.01, -0.02, 0.005])
+_TURN = 0.2  # target rotation about world z [rad]
+
+
+def _driven_body_solver(device, precision):
+    model, joint = _free_body(device)
+    run = make_solver(model, precision, floating_drive_joints=(joint,), **_drive_terms_options())
+    state, control = run.create_state(dt=H), run.create_control()
+    targets = control.joint_target_q.numpy()
+    targets[:3] = model.joint_q.numpy()[:3] + _OFFSET
+    targets[3:7] = (0.0, 0.0, np.sin(_TURN / 2), np.cos(_TURN / 2))
+    control.joint_target_q.assign(targets)
+    return run, state, control, joint
+
+
+def _root_step(run, state, control, **kwargs):
+    """Step once; return the published root COM increment and rotation vector (world) of the step."""
+    history = state._monolithic_coupled
+    com = history.floating_com.numpy()[0].astype(np.float64)
+    quat = history.floating_rotation.numpy()[0].astype(np.float64)
+    run.step(state, state, control, dt=H, **kwargs)
+    stats = run.last_stats
+    if not stats.converged:
+        raise AssertionError(f"step did not converge: {stats.status} {stats.failure_reason}")
+    after = rotation_matrix(history.floating_rotation.numpy()[0].astype(np.float64))
+    relative = after @ rotation_matrix(quat).T
+    angle = np.arccos(np.clip((np.trace(relative) - 1) / 2, -1.0, 1.0))
+    axis = np.array([relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0], relative[1, 0] - relative[0, 1]])
+    phi = angle * axis / max(np.linalg.norm(axis), 1e-300)
+    return history.floating_com.numpy()[0].astype(np.float64) - com, phi
+
+
+def _implicit_step(stiffness, damping, inertia, error):
+    """Backward-Euler step from rest of an unsaturated PD drive with energy gradient u = k (e0 + x) + d x / h."""
+    return -stiffness * np.asarray(error) / (inertia / H**2 + stiffness + damping / H)
+
+
+def test_floating_drive_joints_actor_kind(test, device):
+    """``floating_drive_joints`` turns a world-root FREE single body from a rigid actor into an articulation
+    actor (layout identity changes with it); without the option the driven body keeps the rigid path and its
+    rejection. A FREE root with descendants is already an articulation: the option leaves its layout alone.
+    Non-FREE, non-root, out-of-range, non-int and repeated joint indices fail by name."""
+    from newton._src.solvers.monolithic.actors import ActorTable  # noqa: PLC0415
+
+    model, joint = _free_body(device)
+    rigid = ActorTable.from_model(model)
+    driven = ActorTable.from_model(model, floating_drive_joints=(joint,))
+    test.assertEqual([a.kind for a in rigid.actors], ["rigid"])
+    test.assertEqual([a.kind for a in driven.actors], ["articulation"])
+    test.assertEqual((driven.actors[0].dof_count, driven.actors[0].state_count), (6, 7))
+    # The actor kind is part of the layout payload, hence of the checkpoint's layout digest.
+    test.assertNotEqual(rigid.identity, driven.identity)
+    test.assertNotEqual(rigid.layout_payload(), driven.layout_payload())
+    with test.assertRaisesRegex(ValueError, "Unsupported FREE joint term: joint_target_ke"):
+        make_solver(model, **_drive_terms_options())
+    run = make_solver(model, floating_drive_joints=(joint,), **_drive_terms_options())
+    test.assertEqual(run._floating.count, 1)
+    test.assertEqual(run._actors.identity, driven.identity)
+
+    tree = floating_chain(device)
+    free = root_offsets(tree)[0]
+    test.assertEqual(
+        ActorTable.from_model(tree, floating_drive_joints=(free,)).identity, ActorTable.from_model(tree).identity
+    )
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    base = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(1e-3)))
+    child = builder.add_link(mass=1.0, inertia=wp.diag(wp.vec3(1e-3)))
+    root = builder.add_joint_free(base)
+    internal = builder.add_joint_free(child, parent=base)
+    builder.add_articulation([root, internal])
+    nested = builder.finalize(device=device)
+    hinge = tree.joint_label.index("hinge")
+    for case, source, joints, message in (
+        ("revolute", tree, (hinge,), "A floating drive requires a world-root FREE joint"),
+        ("internal FREE", nested, (internal,), "A floating drive requires a world-root FREE joint"),
+        ("repeated", model, (joint, joint), "Expected unique floating-drive joint indices"),
+        ("out of range", model, (model.joint_count,), "Expected unique floating-drive joint indices"),
+        ("negative", model, (-1,), "Expected unique floating-drive joint indices"),
+        ("not an int", model, (float(joint),), "Expected unique floating-drive joint indices"),
+    ):
+        with test.subTest(case=case), test.assertRaisesRegex(ValueError, message):
+            ActorTable.from_model(source, floating_drive_joints=joints)
+
+
+def test_floating_drive_single_body_implicit_step(test, device):
+    """One step from rest of a driven single FREE body (``floating_drive_joints``) is the backward-Euler step of
+    its PD drive: the COM moves by k_t o / (m / h^2 + k_t + d_t / h) toward the target offset o, and the body turns
+    about the target axis by k_r theta / (I / h^2 + k_r + d_r / h); no limit clips the drive.
+
+    Measured relative errors on CPU: translation 2.2e-8 (FP64), 1.2e-7 (FP32); rotation 8.3e-8 (FP64), 1.7e-7
+    (FP32), at the solver's residual tolerance. The rotation formula drops the O(phi) terms of the left Jacobian
+    and the rotational inertia, phi = 1.7e-4 rad, below that tolerance.
+    """
+    p = _BODY
+    expected_dc = _implicit_step(p["kt"], p["dt"], p["mass"], -_OFFSET)
+    expected_phi = _implicit_step(p["kr"], p["dr"], p["inertia"], (0.0, 0.0, -_TURN))
+    for precision, rtol in (("fp64", 1e-6), ("fp32", 2e-5)):
+        with test.subTest(precision=precision):
+            run, state, control, _joint = _driven_body_solver(device, precision)
+            dc, phi = _root_step(run, state, control)
+            np.testing.assert_allclose(dc, expected_dc, rtol=rtol, atol=rtol * np.abs(expected_dc).max())
+            np.testing.assert_allclose(phi, expected_phi, rtol=rtol, atol=rtol * np.abs(expected_phi).max())
+            (report,) = run.last_stats.variational["floating_root_saturation"]
+            test.assertEqual(
+                (report["root"], report["force_limited"], report["torque_limited"]), ("free", False, False)
+            )
+
+
+def test_root_drive_limits(test, device):
+    """``step(root_drive_limits={joint: (F, tau)})`` caps the root drive for that step only.
+
+    From rest without gravity: a force cap F far below |u| = k_t |o| moves the COM by F h^2 / m along o, a torque
+    cap tau turns the body by tau h^2 / I about the target axis, and the saturation report names both limits. A
+    zero cap removes that half of the drive (gains zeroed; the body stays at rest). ``None`` on the next step
+    restores the nominal drive: from rest again, the unsaturated backward-Euler step. Caps outside
+    [0, Model effort limit], unknown roots and malformed limits fail before the step changes anything.
+    """
+    p = _BODY
+    free_dc = _implicit_step(p["kt"], p["dt"], p["mass"], -_OFFSET)
+    free_phi = _implicit_step(p["kr"], p["dr"], p["inertia"], (0.0, 0.0, -_TURN))
+    force, torque = 0.5, 0.01  # |u_t| = k_t |o| = 9.2 N and |u_r| = k_r theta = 0.4 N m at the step start
+    unit = _OFFSET / np.linalg.norm(_OFFSET)
+    for precision, rtol in (("fp64", 1e-6), ("fp32", 2e-5)):
+        with test.subTest(precision=precision, limits="saturating"):
+            run, state, control, joint = _driven_body_solver(device, precision)
+            dc, phi = _root_step(run, state, control, root_drive_limits={joint: (force, torque)})
+            np.testing.assert_allclose(dc, force * H**2 / p["mass"] * unit, rtol=rtol, atol=rtol * 1e-6)
+            np.testing.assert_allclose(phi, (0.0, 0.0, torque * H**2 / p["inertia"]), rtol=rtol, atol=rtol * 5e-6)
+            (report,) = run.last_stats.variational["floating_root_saturation"]
+            test.assertEqual((report["force_limited"], report["torque_limited"]), (True, True))
+        with test.subTest(precision=precision, limits="zero then nominal"):
+            run, state, control, joint = _driven_body_solver(device, precision)
+            nominal = run._floating.params.numpy().copy()
+            for bad, message in (
+                ({joint: (2 * p["limit"], 1.0)}, "within the Model effort limits"),
+                ({joint: (-1.0, 1.0)}, "within the Model effort limits"),
+                ({joint: (1.0, np.inf)}, "Invalid floating root or effort limits"),
+                ({joint + 1: (1.0, 1.0)}, "Invalid floating root or effort limits"),
+                ({joint: (1.0, 1.0, 1.0)}, "Invalid floating root or effort limits"),
+                ([(joint, (1.0, 1.0))], "Expected per-joint floating drive limits"),
+            ):
+                with test.assertRaisesRegex(ValueError, message):
+                    run.step(state, state, control, dt=H, root_drive_limits=bad)
+                np.testing.assert_array_equal(run._floating.params.numpy(), nominal)
+            dc, phi = _root_step(run, state, control, root_drive_limits={joint: (0.0, 0.0)})
+            np.testing.assert_array_equal(dc, 0.0)
+            np.testing.assert_array_equal(phi, 0.0)
+            np.testing.assert_array_equal(run._floating.params.numpy()[0, [0, 1, 3, 4]], 0.0)
+            (report,) = run.last_stats.variational["floating_root_saturation"]
+            test.assertEqual((report["force_limited"], report["torque_limited"]), (False, False))
+            dc, phi = _root_step(run, state, control)
+            np.testing.assert_array_equal(run._floating.params.numpy(), nominal)
+            np.testing.assert_allclose(dc, free_dc, rtol=rtol, atol=rtol * np.abs(free_dc).max())
+            np.testing.assert_allclose(phi, free_phi, rtol=rtol, atol=rtol * np.abs(free_phi).max())
+        with test.subTest(precision=precision, limits="torque half off"):
+            run, state, control, joint = _driven_body_solver(device, precision)
+            dc, phi = _root_step(run, state, control, root_drive_limits={joint: (p["limit"], 0.0)})
+            np.testing.assert_allclose(dc, free_dc, rtol=rtol, atol=rtol * np.abs(free_dc).max())
+            np.testing.assert_array_equal(phi, 0.0)
+
+
 class TestJointFloatingDrive(unittest.TestCase):
     pass
 
@@ -756,6 +944,9 @@ for _test in (
     test_tangent_entries_in_packed_trees,
     test_snapshot_names_root_and_field,
     test_drive_rejections,
+    test_floating_drive_joints_actor_kind,
+    test_floating_drive_single_body_implicit_step,
+    test_root_drive_limits,
 ):
     add_function_test(TestJointFloatingDrive, _test.__name__, _test, devices=get_test_devices())
 add_function_test(
