@@ -507,25 +507,8 @@ class _MonolithicProblem:
         moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
         return merit, sums[0, 0], sums[0, 1], moved, small
 
-    def merit(self):
-        solver, criterion = self.solver, self.solver._criterion
-        criterion.assess(solver._complete_r)
-        native = solver._numpy_dtype
-        return native(np.sqrt(criterion.square_sum.numpy()[0] / native(max(1, criterion.tau.size))))
-
     def posterior_norms(self, error):
         return iteration_device.posterior(self.solver, error)
-
-    def trial_summary(self, residual, effective):
-        values = iteration_device.trial(self.solver, residual, effective)
-        # Global statistics retain scaled motion; rigid groups report physical
-        # COM/rotation increments, as in the existing publication contract.
-        squares = np.where(self._step_physical, values[:, 3], values[:, 2])
-        moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
-        return values[0, 0], values[0, 1], moved
-
-    def unrepresentable(self, effective, eps):
-        return iteration_device.representable(self.solver, effective, eps)
 
     def candidate(self, alpha, dt):
         solver = self.solver

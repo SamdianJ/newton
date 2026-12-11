@@ -198,20 +198,6 @@ def posterior(solver, error):
     return values
 
 
-def trial(solver, residual, effective):
-    """Read slope, noise scale and actual per-group step norms together."""
-    self = solver
-    reduction = self._group_reduction
-    buffers = [residual, self._linear.scale, self._delta, effective, self._row_terms]
-
-    def execute():
-        wp.launch(trial_rows, residual.size, buffers, device=self.model.device)
-        reduction.reduce(self._row_terms)
-
-    self._graphs.run("nonlinear_trial", (), [*buffers, *reduction.buffers()], execute)
-    return reduction.result.numpy()
-
-
 def assessment(solver, residual, reference):
     """Build the RHS and collect linear and physical summaries at one boundary."""
     self = solver
@@ -236,19 +222,6 @@ def assessment(solver, residual, reference):
         execute,
     )
     return self._assessment_packet.numpy()
-
-
-def representable(solver, effective, eps):
-    """Return whether no accepted row moved by more than its coordinate rounding."""
-    self = solver
-    self._unrepresentable.zero_()
-    wp.launch(
-        unrepresentable_rows,
-        effective.size,
-        [effective, self._coordinates, self._dtype(eps), self._unrepresentable],
-        device=self.model.device,
-    )
-    return not bool(self._unrepresentable.numpy()[0])
 
 
 def _declare_overloads():

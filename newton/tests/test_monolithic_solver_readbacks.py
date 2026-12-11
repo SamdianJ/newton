@@ -5,8 +5,10 @@
 packet whose values match the device arrays it gathers.
 
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory,
-issued from ``problem.py``, ``iteration.py`` or ``iteration_device.py``. Reads of the contact pool, the contact
-diagnostics, cable producers and gauges (W2a part b) and of the linear assembly (part c) are not counted here."""
+issued from ``problem.py``, ``iteration.py`` or ``iteration_device.py`` (the innermost such frame of the call). A
+read moved into a helper module or done through ``array.assign`` would not be counted: the bound covers the problem
+layer's own reads. Reads of the contact pool, the contact diagnostics, cable producers and gauges (W2a part b) and
+of the linear assembly (part c) are not counted here."""
 
 import traceback
 import unittest
@@ -152,24 +154,79 @@ def test_one_read_per_trial(test, device):
 
 
 def test_evaluation_packet_matches_its_sources(test, device):
-    """The packet carries each value of the arrays it gathers, in place (a shifted packet fails here)."""
+    """The evaluation packet carries each value of the arrays it gathers, in place and in the solver precision (a
+    shifted packet fails here)."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run, state, control, dt, _ = coupled(device, precision)
+            problem = run._problem
+            evaluate = problem.evaluate
+            seen = []
+
+            def checked(state_, dt_, *, build_tangent, evaluate=evaluate, problem=problem, run=run, seen=seen):
+                energy, residual, absolute = evaluate(state_, dt_, build_tangent=build_tangent)
+                reduced = problem.energy_reduction.result.numpy()[0]
+                np.testing.assert_equal((energy, absolute), (reduced[0], reduced[1]))
+                test.assertEqual(type(energy), type(reduced[0]))
+                test.assertEqual(run._metrics["min_det_f"], float(problem._min_det_f().numpy().min()))
+                seen.append(energy)
+                return energy, residual, absolute
+
+            with patch.object(problem, "evaluate", checked):
+                run.step(state, state, control, dt=dt)
+            test.assertTrue(seen)
+
+
+def test_trial_packet_matches_its_sources(test, device):
+    """The trial packet carries the domain flag, merit square sum, group statistics and representability count in
+    place: each returned value equals its source array."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run, state, control, dt, _ = coupled(device, precision)
+            problem, native = run._problem, run._numpy_dtype
+            trial_metrics = problem.trial_metrics
+            seen = []
+
+            def checked(residual, eps, trial_metrics=trial_metrics, problem=problem, run=run, native=native, seen=seen):
+                metrics = trial_metrics(residual, eps)
+                test.assertEqual(metrics is None, bool(problem.domain_flags.numpy()[0]))
+                if metrics is not None:
+                    merit, dot, noise, _moved, small = metrics
+                    criterion = run._criterion
+                    sums = run._group_reduction.result.numpy()
+                    square = criterion.square_sum.numpy()[0]
+                    test.assertEqual(merit, native(np.sqrt(square / native(max(1, criterion.tau.size)))))
+                    np.testing.assert_equal((dot, noise), (sums[0, 0], sums[0, 1]))
+                    test.assertEqual(type(dot), type(sums[0, 0]))
+                    test.assertEqual(small, not bool(run._unrepresentable.numpy()[0]))
+                seen.append(metrics)
+                return metrics
+
+            with patch.object(problem, "trial_metrics", checked):
+                for _ in range(2):
+                    run.step(state, state, control, dt=dt)
+            test.assertTrue(any(m is not None for m in seen))
+
+
+def test_trial_that_left_a_domain_returns_none(test, device):
+    """A trial whose domain check fails returns None, so the line search moves on to the next alpha."""
     run, state, control, dt, _ = coupled(device)
+    run.step(state, state, control, dt=dt)
     problem = run._problem
-    evaluate = problem.evaluate
-    seen = []
+    producer = problem.producers[0]
+    domain = producer.domain
 
-    def checked(state_, dt_, *, build_tangent):
-        energy, residual, absolute = evaluate(state_, dt_, build_tangent=build_tangent)
-        reduced = problem.energy_reduction.result.numpy()[0]
-        np.testing.assert_equal((energy, absolute), (reduced[0], reduced[1]))
-        test.assertEqual(type(energy), type(reduced[0]))
-        test.assertEqual(run._metrics["min_det_f"], float(problem._min_det_f().numpy().min()))
-        seen.append(energy)
-        return energy, residual, absolute
+    def failing(solver, accepted, candidate, flags):
+        domain(solver, accepted, candidate, flags)
+        flags.fill_(1)
 
-    with patch.object(problem, "evaluate", checked):
-        run.step(state, state, control, dt=dt)
-    test.assertTrue(seen)
+    run._delta.zero_()
+    problem.candidate(1.0, dt)
+    eps = np.finfo(run._numpy_dtype).eps
+    test.assertIsNotNone(problem.trial_metrics(run._accepted_r, eps))
+    # Eagerly, so the patched domain check runs instead of a captured graph.
+    with patch.object(producer, "domain", failing), patch.object(run._graphs, "enabled", False):
+        test.assertIsNone(problem.trial_metrics(run._accepted_r, eps))
 
 
 def test_failed_check_reports_its_own_status(test, device):
@@ -193,6 +250,12 @@ def test_failed_check_reports_its_own_status(test, device):
             test.assertIs(raised.exception.check, problem._check_bindings[index - 1])
             test.assertEqual(raised.exception.code, code)
             test.assertEqual(raised.exception.status, statuses.get(code, run.Status.NONFINITE))
+            test.assertFalse(raised.exception.concurrent)
+            # The message still comes from the failed check's own source, read on this failure path only.
+            source, _, message = problem.checks[index - 1]
+            values = tuple(int(value) for value in source.numpy())
+            expected = message(run, source) if callable(message) else f"{message}: {list(values)}"
+            test.assertEqual(str(raised.exception), expected)
 
 
 class TestMonolithicSolverReadbacks(unittest.TestCase):
@@ -204,6 +267,8 @@ for function in (
     test_one_read_per_evaluation,
     test_one_read_per_trial,
     test_evaluation_packet_matches_its_sources,
+    test_trial_packet_matches_its_sources,
+    test_trial_that_left_a_domain_returns_none,
     test_failed_check_reports_its_own_status,
 ):
     add_function_test(TestMonolithicSolverReadbacks, function.__name__, function, devices=devices)

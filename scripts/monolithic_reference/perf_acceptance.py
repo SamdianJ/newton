@@ -809,8 +809,10 @@ def _applies(rule, stats):
 
 def _fewer_replays(a, b, removed=(), added=()):
     """``graph_captures`` ({segment: (captures, replays)}): the same segments with equal captures and replays not
-    more, except the declared ``removed`` segments (absent from the child) and ``added`` ones (absent from the
-    parent, any counts); with either declared, the child's replays over all segments are also not more."""
+    more. A PR that restructures segments declares ``removed`` ones (absent from the child) and ``added`` ones
+    (absent from the parent); then the remaining segments keep captures and replays not more each (a segment that
+    loses some of its uses also loses bindings), and the child's captures and replays over all segments are not
+    more (an added segment cannot recapture more than the work it replaces)."""
     x, y = _value(a), _value(b)
     if not isinstance(x, dict) or not isinstance(y, dict):
         return False
@@ -820,9 +822,12 @@ def _fewer_replays(a, b, removed=(), added=()):
     removed, added = set(removed), set(added)
     if removed & set(y) or added & set(x) or set(x) - removed != set(y) - added:
         return False
-    if (removed or added) and sum(v[1] for v in y.values()) > sum(v[1] for v in x.values()):
+    kept = set(x) - removed
+    if not (removed or added):
+        return all(x[k][0] == y[k][0] and y[k][1] <= x[k][1] for k in kept)
+    if not all(y[k][0] <= x[k][0] and y[k][1] <= x[k][1] for k in kept):
         return False
-    return all(x[k][0] == y[k][0] and y[k][1] <= x[k][1] for k in set(x) - removed)
+    return all(sum(v[i] for v in y.values()) <= sum(v[i] for v in x.values()) for i in (0, 1))
 
 
 def compare_traces(a, b, rules, required):
@@ -905,6 +910,12 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
     if any(r.get("any") or not (isinstance(r.get("delta"), (int, float)) or r.get("replays_not_more")) for r in rules):
         findings.add("REFUSED", f"{pr} declares a Stats rule without an exact relation")
         rules = []
+    for rule in rules:
+        for key in ("removed", "added"):
+            names = rule.get(key, [])
+            if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+                findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")
+                rules = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")

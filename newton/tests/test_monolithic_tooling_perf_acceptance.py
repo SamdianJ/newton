@@ -1077,12 +1077,24 @@ class TestPerfTrace(unittest.TestCase):
             return self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), graphs)
 
         self.assertEqual(self.judge(child({"owners": (2, 9), "metrics": (1, 4)}))["verdict"], "IDENTICAL")
-        # The removed segment still in use, or more replays in total, or an undeclared new segment.
-        self.assertEqual(
-            self.judge(child({"owners": (2, 9), "trial": (1, 1), "metrics": (1, 3)}))["verdict"], "DIFFERENT"
-        )
-        self.assertEqual(self.judge(child({"owners": (2, 9), "metrics": (1, 6)}))["verdict"], "DIFFERENT")
-        self.assertEqual(self.judge(child({"owners": (2, 9), "other": (1, 1)}))["verdict"], "DIFFERENT")
+        # A remaining segment that lost some of its uses (fewer bindings captured, fewer replays) is fine.
+        self.assertEqual(self.judge(child({"owners": (1, 8), "metrics": (1, 4)}))["verdict"], "IDENTICAL")
+        # The removed segment still in use, more replays or captures in total, a remaining segment capturing
+        # more, or an undeclared new segment.
+        for graphs in (
+            {"owners": (2, 9), "trial": (1, 1), "metrics": (1, 3)},
+            {"owners": (2, 9), "metrics": (1, 6)},
+            {"owners": (2, 9), "metrics": (2, 4)},
+            {"owners": (3, 8), "metrics": (0, 4)},
+            {"owners": (2, 9), "other": (1, 1)},
+        ):
+            self.assertEqual(self.judge(child(graphs))["verdict"], "DIFFERENT", graphs)
+
+    def test_segment_names_must_be_a_list(self):
+        self.graph_rule(removed="trial", added=["metrics"])
+        result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("not a list of names", json.dumps(result["findings"]))
 
     def test_state_digest_difference_never_allowed(self):
         self.assertEqual(self.judge(trace(["s1", "sY"], [2, 3], head=CHILD))["verdict"], "DIFFERENT")

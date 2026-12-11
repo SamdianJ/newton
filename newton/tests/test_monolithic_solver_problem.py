@@ -305,20 +305,26 @@ def test_step_inputs(test, device):
 
 
 def test_step_group_units(test, device):
-    """Keep global scaled RMS and rigid physical RMS distinct in the same reduction."""
+    """The trial statistics keep global scaled RMS and rigid physical RMS distinct, from the same packet as the
+    trial's merit and representability."""
     for precision in ("fp32", "fp64"):
         _, run = scene(mechanical=True, rigid=True, tet=True, precision=precision, device=device)
+        state, control = run.create_state(dt=0.001), run.create_control()
+        run.step(state, state, control, dt=0.001)
         native, n = run._numpy_dtype, run._delta.size
+        eps = np.finfo(native).eps
         residual = np.linspace(-1, 1, n, dtype=native)
-        effective = np.linspace(0.1, 0.2, n, dtype=native)
-        direction = -2 * effective
+        direction = np.linspace(-1e-6, 2e-6, n).astype(native)
         scale = np.geomspace(0.5, 2, n).astype(native)
         run._accepted_r.assign(residual)
-        run._effective_device.assign(effective)
         run._delta.assign(direction)
         run._linear.scale.assign(scale)
-        dot, noise, moved = run._problem.trial_summary(run._accepted_r, run._effective_device)
-        tolerance = 64 * np.finfo(native).eps
+        run._problem.candidate(1.0, 0.001)
+        metrics = run._problem.trial_metrics(run._accepted_r, eps)
+        test.assertIsNotNone(metrics, "the small trial must stay in every local domain")
+        merit, dot, noise, moved, small = metrics
+        effective = run._effective_device.numpy()
+        tolerance = 64 * eps
         np.testing.assert_allclose(
             [dot, noise], [residual @ effective, abs(residual * direction).sum()], rtol=tolerance, atol=tolerance
         )
@@ -328,6 +334,9 @@ def test_step_group_units(test, device):
             values = effective[part] if kind.startswith("rigid_") else effective[part] / scale[part]
             expected.append(np.sqrt(np.mean(values * values)))
         np.testing.assert_allclose(moved, expected, rtol=tolerance)
+        criterion = run._criterion
+        test.assertEqual(merit, native(np.sqrt(criterion.square_sum.numpy()[0] / native(max(1, criterion.tau.size)))))
+        test.assertEqual(small, not np.any(np.abs(effective) > eps * run._coordinates.numpy()))
 
 
 COMPOSED_KINDS = ("trees", "materials", "rigid")
