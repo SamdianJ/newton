@@ -3091,6 +3091,8 @@
      "TestMonolithicSolverReadbacks.test_failed_check_reports_its_own_status_cpu",
      "TestMonolithicSolverReadbacks.test_one_read_per_evaluation_cpu",
      "TestMonolithicSolverReadbacks.test_one_read_per_trial_cpu",
+     "TestMonolithicSolverReadbacks.test_trial_packet_matches_its_sources_cpu",
+     "TestMonolithicSolverReadbacks.test_trial_that_left_a_domain_returns_none_cpu",
      "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
      "TestPerfBreakdown.test_missing_scope_raises",
      "TestPerfBreakdown.test_reads_counted_per_scope_on_device_arrays_only",
@@ -3254,6 +3256,7 @@
      "TestPerfTrace.test_requires_perturbed_trace",
      "TestPerfTrace.test_rule_without_exact_delta_is_refused",
      "TestPerfTrace.test_scene_modules_and_assets_must_match",
+     "TestPerfTrace.test_segment_names_must_be_a_list",
      "TestPerfTrace.test_short_perturbed_trace_is_refused",
      "TestPerfTrace.test_state_digest_difference_never_allowed",
      "TestPerfTrace.test_trace_missing_step_is_fail",
@@ -3275,7 +3278,9 @@
      "TestMonolithicSolverReadbacks.test_evaluation_packet_matches_its_sources_cuda_0",
      "TestMonolithicSolverReadbacks.test_failed_check_reports_its_own_status_cuda_0",
      "TestMonolithicSolverReadbacks.test_one_read_per_evaluation_cuda_0",
-     "TestMonolithicSolverReadbacks.test_one_read_per_trial_cuda_0"
+     "TestMonolithicSolverReadbacks.test_one_read_per_trial_cuda_0",
+     "TestMonolithicSolverReadbacks.test_trial_packet_matches_its_sources_cuda_0",
+     "TestMonolithicSolverReadbacks.test_trial_that_left_a_domain_returns_none_cuda_0"
     ]
    },
    "pr": [],
