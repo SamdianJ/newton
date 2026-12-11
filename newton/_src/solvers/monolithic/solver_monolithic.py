@@ -689,6 +689,8 @@ class SolverMonolithic(SolverBase):
         self._objective = ArticulationObjective(self._kinematics, parameters)
         self._joint_parameters_host = parameters.astype(self._numpy_dtype)
         self._input_status = wp.zeros(4, dtype=int, device=device)
+        # The step's own checks: one read for its inputs and two for its publication.
+        self._checks = state_checks.Checks(device)
         self._config = replace(
             _SolverMonolithicInternalConfig(),
             regularization_values=(0.0, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 1.0),
@@ -1126,50 +1128,71 @@ class SolverMonolithic(SolverBase):
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
-        self._states.validate(state_in)
-        if state_out is not state_in:
-            self._states.validate(state_out)
-        for name in ("joint_f", "joint_target_q", "joint_target_qd"):
-            array = getattr(control, name, None)
-            if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
-                (
-                    self.model.joint_target_q.size
-                    if name == "joint_target_q" and self.model.joint_count
-                    else self.model.joint_dof_count,
-                ),
-                wp.float32,
-                self.model.device,
-            ):
-                raise ValueError(f"Invalid articulation control: {name}")
-        k, obj = self._kinematics, self._objective
-        self._input_status.zero_()
-        wp.launch(
-            kernels.freeze_step_forces,
-            max(self.model.joint_dof_count, control.joint_target_q.size, k.bodies, self.model.gravity.size),
-            [
-                state_in.body_f,
-                self.model.gravity,
-                k.mass,
-                self.model.body_world,
-                k.body_map,
-                k.dof_map,
-                control.joint_f,
-                control.joint_target_q,
-                control.joint_target_qd,
-                obj.force,
-                obj.joint_force,
-                self._input_status,
-            ],
-            device=self.model.device,
-        )
-        input_status = self._input_status.numpy()
-        for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
-            if input_status[index]:
-                raise ValueError(f"Invalid articulation control: {name}")
-        self._joint_terms.snapshot_targets(control)
-        self._floating.snapshot(control, obj)
-        if input_status[3]:
-            raise ValueError("Articulation requires finite forces and zero spatial torque")
+        checks = self._checks
+        # The input checks are judged in their original order after one read.
+        with checks.batch():
+            self._states.validate(state_in, checks=checks)
+            if state_out is not state_in:
+                self._states.validate(state_out, checks=checks)
+            for name in ("joint_f", "joint_target_q", "joint_target_qd"):
+                array = getattr(control, name, None)
+                if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
+                    (
+                        self.model.joint_target_q.size
+                        if name == "joint_target_q" and self.model.joint_count
+                        else self.model.joint_dof_count,
+                    ),
+                    wp.float32,
+                    self.model.device,
+                ):
+                    raise ValueError(f"Invalid articulation control: {name}")
+            k, obj = self._kinematics, self._objective
+            self._input_status.zero_()
+            wp.launch(
+                kernels.freeze_step_forces,
+                max(self.model.joint_dof_count, control.joint_target_q.size, k.bodies, self.model.gravity.size),
+                [
+                    state_in.body_f,
+                    self.model.gravity,
+                    k.mass,
+                    self.model.body_world,
+                    k.body_map,
+                    k.dof_map,
+                    control.joint_f,
+                    control.joint_target_q,
+                    control.joint_target_qd,
+                    obj.force,
+                    obj.joint_force,
+                    self._input_status,
+                ],
+                device=self.model.device,
+            )
+
+            def controls(status):
+                for index, name in enumerate(("joint_f", "joint_target_q", "joint_target_qd")):
+                    if status[index]:
+                        raise ValueError(f"Invalid articulation control: {name}")
+
+            def forces(status):
+                if status[3]:
+                    raise ValueError("Articulation requires finite forces and zero spatial torque")
+
+            def generations(state_in_generation, state_out_generation):
+                self._step_generation = max(
+                    self._step_generation, int(state_in_generation[0]), int(state_out_generation[0])
+                )
+
+            checks.add(self._input_status, controls)
+            self._joint_terms.snapshot_targets(control, checks)
+            if self._floating.count:
+                # The root snapshot reads its own status; the checks before it report first.
+                checks.run()
+            self._floating.snapshot(control, obj)
+            checks.add(self._input_status, forces)
+            checks.add(
+                (state_in._monolithic_coupled.force_generation, state_out._monolithic_coupled.force_generation),
+                generations,
+            )
         self._rigid.prepare(state_in, control, dt)
         if self._original is None:
             self._original = self._states.copy(state_in)
@@ -1215,17 +1238,17 @@ class SolverMonolithic(SolverBase):
         try:
             status = self._iterate_articulation(dt)
             if self._can_publish(status):
-                self._validate_final(dt, status)
-                # A PD-stabilized B cannot certify the candidate's physical inertia.
-                try:
-                    k.validate_inertia()
-                except ValueError as error:
-                    raise _StepFailure(self.Status.NONFINITE, str(error)) from error
-                self._finish_candidate(self._accepted, dt)
-                self._states.bind(self._accepted, dt=dt)
-                self._states.validate(self._accepted)
-                state_out.assign(self._accepted)
-                self._metrics.update(self._joint_force_metrics(state_out))
+                with checks.batch():
+                    self._validate_final(dt, status)
+                    # A PD-stabilized B cannot certify the candidate's physical inertia.
+                    k.validate_inertia(checks, error=lambda message: _StepFailure(self.Status.NONFINITE, message))
+                # The publication's checks and force diagnostics: one read; a failure restores state_out.
+                with checks.batch():
+                    self._finish_candidate(self._accepted, dt)
+                    self._states.bind(self._accepted, dt=dt)
+                    self._states.validate(self._accepted, checks=checks)
+                    state_out.assign(self._accepted)
+                    self._joint_force_metrics(state_out)
                 self._publish_diagnostics()
                 published = True
         except _StepFailure as error:
@@ -1399,11 +1422,6 @@ class SolverMonolithic(SolverBase):
 
     def _prepare_step(self, state_in, state_out, dt):
         self._dt = dt
-        self._step_generation = max(
-            self._step_generation,
-            int(state_in._monolithic_coupled.force_generation.numpy()[0]),
-            int(state_out._monolithic_coupled.force_generation.numpy()[0]),
-        )
         if self._out_backup is None:
             self._out_backup = self._states.copy(state_out)
         else:
@@ -1688,10 +1706,18 @@ class SolverMonolithic(SolverBase):
         # Objective/scaling boundaries already check every residual/scale entry on device.
         if not np.isfinite(energy):
             raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate contains nonfinite E/r/scale")
-        if not self._domain(self._accepted):
-            raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
-        if not self._can_publish(status) or (status == self.Status.SUCCESS and not converged):
-            raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
+
+        def domain(flags):
+            if flags[0]:
+                raise _StepFailure(self.Status.NONFINITE, "Final coupled candidate left the local domain")
+
+        # Judged with the step's checks: the gate failure below first runs the pending domain judgement.
+        with self._checks.batch():
+            self._checks.add(self._problem.check_domain(self._accepted, self._accepted), domain)
+            if not self._can_publish(status) or (status == self.Status.SUCCESS and not converged):
+                raise _StepFailure(
+                    self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates"
+                )
 
     def _finish_candidate(self, state, dt):
         history = getattr(state, self._states.namespace)
@@ -1717,13 +1743,19 @@ class SolverMonolithic(SolverBase):
                     [values, self._force_status, min(index, 2)],
                     device=self.model.device,
                 )
-        if self._force_status.numpy().any():
-            raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
+
+        def finish(status):
+            if status.any():
+                raise _StepFailure(self.Status.NONFINITE, "Final contact force is nonfinite")
+            self._variational["contact_model"] = self._contact.contact_model
+            self._variational["contact_force_generation"] = self._step_generation
+            self._variational["contact_keys"] = self._contact.count
+
+        # Judged with the step's checks; the force history below is written on the device before the judgement
+        # and belongs to the private accepted state.
+        self._checks.add(self._force_status, finish)
         history.force_generation.fill_(self._step_generation)
         history.force_valid.fill_(1)
-        self._variational["contact_model"] = self._contact.contact_model
-        self._variational["contact_force_generation"] = self._step_generation
-        self._variational["contact_keys"] = self._contact.count
 
     def _restore(self, state):
         state.assign(self._out_backup)
@@ -1748,29 +1780,36 @@ class SolverMonolithic(SolverBase):
             self._variational["self_collision"] = {"pairs": len(self._self_collision.pairs), "active_pairs": active}
 
     def _joint_force_metrics(self, state):
-        """Bind scalar force diagnostics to the successfully published state."""
+        """Bind scalar force diagnostics to the successfully published state: added to the step's metrics when the
+        step's checks are judged."""
         p = self._joint_parameters_host
-        q, v = self._kinematics.gather_q(state).numpy(), self._kinematics.gather_qd(state).numpy()
-        raw = p[:, 0] * (q - self._objective.qt.numpy()) + p[:, 1] * (v - self._objective.vt.numpy())
-        pd = -np.clip(raw, -p[:, 2], p[:, 2])
-        limit, power = np.zeros_like(q), np.zeros_like(q)
-        for sign, bound in ((1.0, p[:, 4]), (-1.0, p[:, 3])):
-            d = sign * (q - bound)
-            z = np.clip(d / p[:, 7], 0.0, 1.0)
-            activation = z * z * (3.0 - 2.0 * z)
-            damper = p[:, 6] * activation * np.maximum(sign * v, 0.0)
-            limit -= sign * (p[:, 5] * np.maximum(d, 0.0) + damper)
-            power -= damper * sign * v
-        friction = -p[:, 8] * v / np.hypot(v, p[:, 9])
-        return {
-            "joint_force_generation": self._step_generation,
-            "joint_pd_force": tuple(pd.tolist()),
-            "joint_limit_force": tuple(limit.tolist()),
-            "joint_friction_force": tuple(friction.tolist()),
-            "joint_pd_saturated": tuple(((p[:, 0] + p[:, 1] > 0) & (abs(raw) >= p[:, 2])).tolist()),
-            "joint_limit_damping_power": tuple(power.tolist()),
-            "joint_friction_power": tuple((friction * v).tolist()),
-        }
+
+        def metrics(q, v, qt, vt):
+            raw = p[:, 0] * (q - qt) + p[:, 1] * (v - vt)
+            pd = -np.clip(raw, -p[:, 2], p[:, 2])
+            limit, power = np.zeros_like(q), np.zeros_like(q)
+            for sign, bound in ((1.0, p[:, 4]), (-1.0, p[:, 3])):
+                d = sign * (q - bound)
+                z = np.clip(d / p[:, 7], 0.0, 1.0)
+                activation = z * z * (3.0 - 2.0 * z)
+                damper = p[:, 6] * activation * np.maximum(sign * v, 0.0)
+                limit -= sign * (p[:, 5] * np.maximum(d, 0.0) + damper)
+                power -= damper * sign * v
+            friction = -p[:, 8] * v / np.hypot(v, p[:, 9])
+            self._metrics.update(
+                {
+                    "joint_force_generation": self._step_generation,
+                    "joint_pd_force": tuple(pd.tolist()),
+                    "joint_limit_force": tuple(limit.tolist()),
+                    "joint_friction_force": tuple(friction.tolist()),
+                    "joint_pd_saturated": tuple(((p[:, 0] + p[:, 1] > 0) & (abs(raw) >= p[:, 2])).tolist()),
+                    "joint_limit_damping_power": tuple(power.tolist()),
+                    "joint_friction_power": tuple((friction * v).tolist()),
+                }
+            )
+
+        k = self._kinematics
+        self._checks.add((k.gather_q(state), k.gather_qd(state), self._objective.qt, self._objective.vt), metrics)
 
     @property
     def last_stats(self):

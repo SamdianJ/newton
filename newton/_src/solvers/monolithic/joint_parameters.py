@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointTargetMode, JointType, Model
+from . import state_checks
 from .actors import _joint_layout
 
 wp.set_module_options({"enable_backward": False})
@@ -218,9 +219,11 @@ class JointParameters:
         self.target_q = wp.zeros(nq, dtype=float, device=model.device)
         self.target_qd = wp.zeros(nq, dtype=float, device=model.device)
         self.status = wp.zeros(1, dtype=int, device=model.device)
+        self._checks = state_checks.Checks(model.device)
 
-    def snapshot_targets(self, control) -> None:
-        """Validate before copying inputs; no public/candidate state is mutated."""
+    def snapshot_targets(self, control, checks=None) -> None:
+        """Validate before copying inputs; no public/candidate state is mutated. With ``checks``
+        (``state_checks.Checks``) the validation is judged and the inputs copied after its read."""
         if not self.implicit_pd:
             return
         for name, count in (
@@ -246,19 +249,23 @@ class JointParameters:
             ],
             device=self.device,
         )
-        code = int(self.status.numpy()[0])
-        if code:
-            raise ValueError("Duplicate driven joint_f" if code == 2 else "Nonfinite joint control")
-        wp.launch(
-            _gather_joint_targets,
-            self.count,
-            [
-                control.joint_target_q,
-                control.joint_target_qd,
-                self.target_map,
-                self.dof_map,
-                self.target_q,
-                self.target_qd,
-            ],
-            device=self.device,
-        )
+
+        def copy(status):
+            code = int(status[0])
+            if code:
+                raise ValueError("Duplicate driven joint_f" if code == 2 else "Nonfinite joint control")
+            wp.launch(
+                _gather_joint_targets,
+                self.count,
+                [
+                    control.joint_target_q,
+                    control.joint_target_qd,
+                    self.target_map,
+                    self.dof_map,
+                    self.target_q,
+                    self.target_qd,
+                ],
+                device=self.device,
+            )
+
+        (self._checks if checks is None else checks).add(self.status, copy)

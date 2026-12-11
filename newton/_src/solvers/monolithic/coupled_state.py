@@ -215,11 +215,16 @@ class CoupledState(ArticulationState):
         n = self.model.particle_count
         return {"particle_q": ((n,), self.vector), "particle_qd": ((n,), self.vector), "particle_f": ((n,), wp.vec3)}
 
-    def validate(self, state, *, bound=True):
+    def validate(self, state, *, bound=True, checks=None):
+        checks = self._checks if checks is None else checks
+        with checks.batch():
+            return self._validate_coupled(state, bound, checks)
+
+    def _validate_coupled(self, state, bound, checks):
         for name in self._particle_schema():
             if getattr(state, name, None) is None:
                 raise ValueError(f"Missing coupled state array: {name}")
-        history = super().validate(state, bound=bound)
+        history = super().validate(state, bound=bound, checks=checks)
         bits = self.precision_bits if "precision" in self.schema else 0
         precision = history.precision if bits else history.force_valid
         buffers = [
@@ -248,21 +253,29 @@ class CoupledState(ArticulationState):
             validate_device()
         else:
             self._graphs.run("particle_state_validate", (bound, bits), buffers, validate_device)
-        result = self._particle_status.numpy()
-        for index, message in enumerate(
-            (
-                "Fixed particles must retain their position and zero velocity",
-                "Incompatible state precision",
-                "Particle coordinates/rates changed; explicitly reset coupled history",
-                "Invalid coupled force generation",
-            )
-        ):
-            if result[index]:
-                raise ValueError(message)
+
+        def particles(result):
+            for index, message in enumerate(
+                (
+                    "Fixed particles must retain their position and zero velocity",
+                    "Incompatible state precision",
+                    "Particle coordinates/rates changed; explicitly reset coupled history",
+                    "Invalid coupled force generation",
+                )
+            ):
+                if result[index]:
+                    raise ValueError(message)
+
+        checks.add(self._particle_status, particles)
         if bound:
-            if self.rigid is not None and self.rigid.count:
+            rigid = self.rigid is not None and self.rigid.count
+            floating = self.floating is not None and self.floating.count
+            if rigid or floating:
+                # Their host checks read on their own; the checks before them report first.
+                checks.run()
+            if rigid:
                 self.rigid.validate(state)
-            if self.floating is not None and self.floating.count:
+            if floating:
                 self.floating.validate(state)
             self._layout_status.zero_()
             for index, (name, expected) in enumerate(self._layout_expected.items()):
@@ -273,10 +286,15 @@ class CoupledState(ArticulationState):
                         [getattr(history, name), expected, self._layout_status, index],
                         device=self.device,
                     )
-            for index, failed in enumerate(self._layout_status.numpy()):
-                if failed:
-                    raise ValueError(f"Incompatible actor layout: {tuple(self.layout_metadata)[index]}")
+
+            def layout(result):
+                for index, failed in enumerate(result):
+                    if failed:
+                        raise ValueError(f"Incompatible actor layout: {tuple(self.layout_metadata)[index]}")
+
+            checks.add(self._layout_status, layout)
         if self.materials is not None:
+            checks.run()
             self._validate_material_history(state, history, bound=bound)
         return history
 

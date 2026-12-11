@@ -3,8 +3,10 @@
 
 """Device checks for mutable state, history and published force arrays."""
 
+from contextlib import contextmanager
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 wp.set_module_options({"enable_backward": False})
@@ -117,8 +119,84 @@ def equal(values: wp.array[Any], expected: wp.array[Any], flags: wp.array[int], 
         wp.atomic_max(flags, slot, 1)
 
 
+@wp.kernel
+def pack(values: wp.array[Any], packet: wp.array[wp.float64], offset: int):
+    i = wp.tid()
+    packet[offset + i] = wp.float64(values[i])
+
+
+class Checks:
+    """Device statuses and small values of several checks, read back together and judged in order.
+
+    ``add`` copies arrays' current values into one FP64 packet at once (FP64 holds every int flag, an int64
+    generation below 2**53 and every FP32 value exactly), so the arrays may be reused afterwards. Inside ``batch``
+    the judges wait; when the outermost batch ends, ``run`` reads the packet once and calls each judge, in the order
+    added, with the arrays' values in their own dtypes. A judge raises its check's error, or continues work that
+    waited for the check. An error raised inside a batch first runs the pending judges, so a check added earlier
+    reports first, as when each read at once.
+    """
+
+    def __init__(self, device):
+        self.device = wp.get_device(device)
+        self._packet = self._host = None
+        self._pending, self._size, self._depth = [], 0, 0
+
+    def add(self, arrays, judge):
+        """Pack ``arrays`` (one array or a sequence; empty for a host judge) for ``judge(*values)``."""
+        arrays = (arrays,) if isinstance(arrays, wp.array) else tuple(arrays)
+        slots = []
+        for array in arrays:
+            self._reserve(self._size + array.size)
+            if array.size:
+                wp.launch(pack, array.size, [array, self._packet, self._size], device=self.device)
+            slots.append((self._size, array.size, wp.dtype_to_numpy(array.dtype)))
+            self._size += array.size
+        self._pending.append((slots, judge))
+        if not self._depth:
+            self.run()
+
+    def _reserve(self, size):
+        if self._packet is not None and self._packet.size >= size:
+            return
+        packet = wp.zeros(max(64, 2 * size), dtype=wp.float64, device=self.device)
+        if self._size:
+            wp.copy(packet, self._packet, count=self._size)
+        self._packet = packet
+        self._host = wp.zeros_like(packet, device="cpu", pinned=True) if self.device.is_cuda else None
+
+    def run(self):
+        """Read the pending values once and judge them in order."""
+        pending, size = self._pending, self._size
+        self._pending, self._size = [], 0
+        if not size:
+            values = np.zeros(0)
+        elif self._host is None:
+            values = self._packet.numpy()
+        else:
+            wp.copy(self._host, self._packet, count=size)
+            wp.synchronize_stream(wp.get_stream(self.device))
+            values = self._host.numpy()
+        for slots, judge in pending:
+            judge(*(values[start : start + n].astype(dtype) for start, n, dtype in slots))
+
+    @contextmanager
+    def batch(self):
+        self._depth += 1
+        try:
+            yield self
+        except BaseException:
+            self._depth -= 1
+            self.run()
+            raise
+        self._depth -= 1
+        if not self._depth:
+            self.run()
+
+
 def _declare_overloads():
     """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
+    for dtype in (wp.int32, wp.int64, wp.float32, wp.float64):
+        wp.overload(pack, {"values": wp.array[dtype]})
     for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
         scalars = wp.array[dtype]
         vectors = wp.array[vector]

@@ -631,6 +631,10 @@ class _MonolithicProblem:
 
     def domain(self, accepted, candidate):
         """Check all local charts and trial paths with one status read."""
+        return not bool(self.check_domain(accepted, candidate).numpy()[0])
+
+    def check_domain(self, accepted, candidate):
+        """The local chart and trial path checks on the device: flags, nonzero when the candidate left a domain."""
         solver = self.solver
 
         def execute():
@@ -644,7 +648,7 @@ class _MonolithicProblem:
             [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags],
             execute,
         )
-        return not bool(self.domain_flags.numpy()[0])
+        return self.domain_flags
 
     def _buffers(self, state):
         solver = self.solver

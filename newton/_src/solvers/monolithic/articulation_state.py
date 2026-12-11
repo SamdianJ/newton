@@ -157,6 +157,7 @@ class ArticulationState:
         self.model, self.device = kinematics.model, kinematics.device
         j, b = kinematics.joints, kinematics.bodies
         self._validation_status = None
+        self._checks = state_checks.Checks(self.device)
         self._validation_digest = wp.array(
             np.frombuffer(kinematics.digest, dtype=np.uint8), dtype=wp.uint8, device=self.device
         )
@@ -243,8 +244,16 @@ class ArticulationState:
         self.validate(scratch)
         state.assign(scratch)
 
-    def validate(self, state, *, bound=True):
-        """Reject incomplete, incompatible, nonfinite or externally edited states."""
+    def validate(self, state, *, bound=True, checks=None):
+        """Reject incomplete, incompatible, nonfinite or externally edited states.
+
+        The device checks are judged with ``checks`` (``state_checks.Checks``; inside its batch, when the batch
+        ends) or after one read."""
+        checks = self._checks if checks is None else checks
+        with checks.batch():
+            return self._validate(state, bound, checks)
+
+    def _validate(self, state, bound, checks):
         k = self.kinematics
         history = getattr(state, self.namespace, None)
         if not isinstance(history, Model.AttributeNamespace):
@@ -279,7 +288,7 @@ class ArticulationState:
         if self._validation_status is None or self._validation_status.size != size + 3:
             self._validation_status = wp.zeros(size + 3, dtype=int, device=self.device)
         status = self._validation_status
-        checks = [
+        finite = [
             (index, state_checks.scalar_view(array))
             for index, (array, _, _) in enumerate(fields.values())
             if getattr(array.dtype, "_wp_scalar_type_", array.dtype) in (wp.float32, wp.float64)
@@ -287,7 +296,7 @@ class ArticulationState:
 
         def validate_device():
             status.zero_()
-            for index, values in checks:
+            for index, values in finite:
                 if values.size:
                     wp.launch(state_checks.finite, values.size, [values, status, index], device=self.device)
             if bound:
@@ -314,23 +323,27 @@ class ArticulationState:
         if self._graphs is None:
             validate_device()
         else:
-            buffers = [status, self._validation_digest, *(item[0] for item in fields.values()), *(v for _, v in checks)]
+            buffers = [status, self._validation_digest, *(item[0] for item in fields.values()), *(v for _, v in finite)]
             self._graphs.run("state_validate", (bound, self.version), buffers, validate_device)
-        result = status.numpy()
-        for index, name in enumerate(fields):
-            if result[index]:
-                raise ValueError(f"Nonfinite articulation state: {name}")
-        for index, message in enumerate(
-            (
-                "Invalid articulation state version/validity",
-                "Incompatible articulation state configuration",
-                "Coordinates/rates changed; explicitly reset articulation history",
-            )
-        ):
-            if result[size + index]:
-                raise ValueError(message)
+
+        def judge(result):
+            for index, name in enumerate(fields):
+                if result[index]:
+                    raise ValueError(f"Nonfinite articulation state: {name}")
+            for index, message in enumerate(
+                (
+                    "Invalid articulation state version/validity",
+                    "Incompatible articulation state configuration",
+                    "Coordinates/rates changed; explicitly reset articulation history",
+                )
+            ):
+                if result[size + index]:
+                    raise ValueError(message)
+
+        checks.add(status, judge)
+        # Judged after the checks above: an invalid state's FK is evaluated but never certified.
         k.evaluate_state(state)
-        k.validate_inertia()
+        k.validate_inertia(checks)
         return history
 
     def reset(self, state, *, dt):

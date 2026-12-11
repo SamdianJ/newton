@@ -14,6 +14,7 @@ import warp as wp
 
 from ...geometry import ShapeFlags
 from ...sim import BodyFlags, JointType
+from . import state_checks
 from .actors import articulation_view
 from .convergence import abs3, axial_absolute
 from .joint_parameters import _validate_joint_coordinate_layout
@@ -287,6 +288,56 @@ def _configuration_digest(fields):
             digest.update(struct.pack("<Q", len(part)))
             digest.update(part)
     return digest.digest()
+
+
+@wp.kernel
+def _inertia_positive(
+    jt: wp.array[Any],
+    jw: wp.array[Any],
+    rotations: wp.array[Any],
+    mass: wp.array[Any],
+    inertia: wp.array[Any],
+    armature: wp.array[Any],
+    jac_offsets: wp.array[int],
+    tree_bodies: wp.array[int],
+    tree_dofs: wp.array[int],
+    work: wp.array2d[Any],
+    status: wp.array[int],
+    index: int,
+):
+    """Flag ``status[index]`` when a tree's effective inertia on its free DOFs, sum m t t^T + w (R I R^T) w^T +
+    diag(armature), is not positive definite: a Cholesky factorization in the solver precision meets a pivot that
+    is not finite and positive."""
+    tree = wp.tid()
+    b0, b1, d0 = tree_bodies[tree], tree_bodies[tree + 1], tree_dofs[tree]
+    n = tree_dofs[tree + 1] - d0
+    for i in range(n):
+        for j in range(i + 1):
+            total = mass.dtype(0.0)
+            for b in range(b0, b1):
+                o = jac_offsets[b]
+                rotation = rotations[b]
+                # w_i^T R I R^T w_j in the body frame.
+                wi = wp.transpose(rotation) * jw[o + i]
+                wj = wp.transpose(rotation) * jw[o + j]
+                total += mass[b] * wp.dot(jt[o + i], jt[o + j]) + wp.dot(wi, inertia[b] * wj)
+            if i == j:
+                total += armature[d0 + i]
+            work[tree, i * n + j] = total
+    for j in range(n):
+        pivot = work[tree, j * n + j]
+        for k in range(j):
+            pivot -= work[tree, j * n + k] * work[tree, j * n + k]
+        if not (wp.isfinite(pivot) and pivot > mass.dtype(0.0)):
+            status[index] = 1
+            return
+        root = wp.sqrt(pivot)
+        work[tree, j * n + j] = root
+        for i in range(j + 1, n):
+            value = work[tree, i * n + j]
+            for k in range(j):
+                value -= work[tree, i * n + k] * work[tree, j * n + k]
+            work[tree, i * n + j] = value / root
 
 
 @wp.kernel
@@ -566,6 +617,16 @@ class _TreeKinematics:
         jac_shape = (self.bodies, self.count) if self.tree_count <= 1 else (int(jac_offsets[-1]), 1)
         self.jt = wp.zeros(jac_shape, dtype=self.vector, device=self.device)
         self.jw = wp.zeros_like(self.jt)
+        # Positive-definite effective inertia, checked on the device (validate_inertia, check_inertia).
+        self._tree_bodies = array(tree_bodies, int)
+        self._tree_dofs = array(tree_dofs, int)
+        self._local_inertia = array(inertia, self.matrix)
+        self._armature = array(v["joint_armature"].astype(self.numpy_dtype), self.dtype)
+        self._inertia_work = wp.zeros(
+            (max(1, self.tree_count), max(1, self.max_dofs) ** 2), dtype=self.dtype, device=self.device
+        )
+        self._inertia_status = wp.zeros(1, dtype=int, device=self.device)
+        self._checks = state_checks.Checks(self.device)
         # Floating roots always gather: their rows have no coordinate and rotate their rates.
         self._direct_q = coord_ids == list(range(model.joint_coord_count)) and not self.floating_count
         self._direct_qd = dof_ids == list(range(model.joint_dof_count)) and not self.floating_count
@@ -671,23 +732,46 @@ class _TreeKinematics:
             raise ValueError("Articulation requires a representable finite positive dt")
         return value
 
-    def validate_inertia(self):
-        """Require physical positive inertia at the currently evaluated private FK."""
+    INERTIA_MESSAGE = "Articulation inertia must be positive definite on every free DOF"
+
+    def check_inertia(self, status, index):
+        """Set ``status[index]`` (device) when the effective inertia at the currently evaluated private FK is not
+        positive definite on some tree's free DOFs; nothing is read back."""
         if not self.count:
             return
-        v = self.values
-        jt, jw, rotation = self.jt.numpy().reshape(-1, 3), self.jw.numpy().reshape(-1, 3), self.rotations.numpy()
-        world_inertia = rotation @ v["body_inertia"].astype(self.numpy_dtype) @ rotation.transpose(0, 2, 1)
-        body, dof, offset = 0, 0, 0
-        for bodies, _, count in self._tree_sizes:
-            t = jt[offset : offset + bodies * count].reshape(bodies, count, 3)
-            w = jw[offset : offset + bodies * count].reshape(bodies, count, 3)
-            effective_inertia = np.einsum("bni,bmi,b->nm", t, t, v["body_mass"][body : body + bodies])
-            effective_inertia += np.einsum("bni,bij,bmj->nm", w, world_inertia[body : body + bodies], w)
-            effective_inertia += np.diag(v["joint_armature"][dof : dof + count].astype(self.numpy_dtype))
-            if not np.isfinite(effective_inertia).all() or np.linalg.eigvalsh(effective_inertia).min() <= 0:
-                raise ValueError("Articulation inertia must be positive definite on every free DOF")
-            body, dof, offset = body + bodies, dof + count, offset + bodies * count
+        wp.launch(
+            _inertia_positive,
+            self.tree_count,
+            [
+                self.jt.flatten(),
+                self.jw.flatten(),
+                self.rotations,
+                self.mass,
+                self._local_inertia,
+                self._armature,
+                self.jac_offsets,
+                self._tree_bodies,
+                self._tree_dofs,
+                self._inertia_work,
+                status,
+                index,
+            ],
+            device=self.device,
+        )
+
+    def validate_inertia(self, checks=None, error=ValueError):
+        """Require physical positive inertia at the currently evaluated private FK: raise ``error`` with
+        ``INERTIA_MESSAGE``, judged with ``checks`` (``state_checks.Checks``) or after one read."""
+        if not self.count:
+            return
+        self._inertia_status.zero_()
+        self.check_inertia(self._inertia_status, 0)
+
+        def judge(status):
+            if status[0]:
+                raise error(self.INERTIA_MESSAGE)
+
+        (self._checks if checks is None else checks).add(self._inertia_status, judge)
 
     def validate_identity(self):
         """Reject storage replacement and in-place configuration edits."""
@@ -1276,6 +1360,18 @@ def _declare_overloads():
         wp.overload(_jacobians, {"axes": vectors, "pivots": vectors, "com": vectors, "jt": vectors2d, "jw": vectors2d})
         wp.overload(_root_world_rates, {"xp": transforms, "qd": scalars})
         wp.overload(_difference, {"a": scalars, "b": scalars, "out": scalars})
+        wp.overload(
+            _inertia_positive,
+            {
+                "jt": vectors,
+                "jw": vectors,
+                "rotations": matrices,
+                "mass": scalars,
+                "inertia": matrices,
+                "armature": scalars,
+                "work": scalars2d,
+            },
+        )
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for h in (dtype, scalars):
             wp.overload(
