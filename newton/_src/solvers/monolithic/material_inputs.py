@@ -159,8 +159,13 @@ class _MaterialInputs:
 
     def __init__(self, model, cloth_inputs=(), cable_inputs=()):
         self.cloth, self.cable = [], []
+        # Per cable, interior vertices whose rest curvature is rounding of a straight shape; outside the identity.
+        self.cable_straight = []
         self.theta_count = 0
-        positions = model.particle_q.numpy().astype(np.float64)
+        stored = model.particle_q.numpy()
+        positions = stored.astype(np.float64)
+        # Unit roundoff of the stored rest positions (Model positions are float32; integer test data is exact).
+        roundoff = np.finfo(stored.dtype).eps / 2 if np.issubdtype(stored.dtype, np.floating) else 0.0
         inv_mass, masses = model.particle_inv_mass.numpy(), model.particle_mass.numpy()
         worlds = model.particle_world.numpy()
         flags = model.particle_flags.numpy()
@@ -287,11 +292,18 @@ class _MaterialInputs:
                 np.stack((np.sum(kb * (m2[:-1] + m2[1:]), axis=1), -np.sum(kb * (m1[:-1] + m1[1:]), axis=1)), axis=1)
                 / 2
             )
+            # A straight rest shape stored in rounded positions keeps a curvature within its edges' direction error.
+            # The energy keeps it (the stored shape is at rest), but it does not constrain the free common spin.
+            # The bound assumes one rounding of each stored coordinate; a shape rounded more than once (local points
+            # offset into another world) can exceed it and is then treated as curved, as before.
+            tilt = _rounding_tilt(positions[ids], roundoff)
+            straight = np.linalg.norm(curvature, axis=1) <= 2 * (tilt[:-1] + tilt[1:])
+            straight.setflags(write=False)
             mass = np.zeros(len(ids))
             mass[:-1] += lengths * fields["linear_density"] / 2
             mass[1:] += lengths * fields["linear_density"] / 2
             fields.update(common(ids, mass))
-            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(curvature == 0) and not fixed.any()
+            gauge = np.array_equal(bending, np.eye(2) * bending[0, 0]) and np.all(straight) and not fixed.any()
             # Surface friction and finite quadrature can constrain common spin.
             if np.any(model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_PARTICLES)):
                 gauge = False
@@ -317,7 +329,9 @@ class _MaterialInputs:
                 fields["friction_coefficient"] = mu
             self.theta_count += ne
             self.cable.append(_freeze(fields))
+            self.cable_straight.append(straight)
         self.cloth, self.cable = tuple(self.cloth), tuple(self.cable)
+        self.cable_straight = tuple(self.cable_straight)
         digest = hashlib.sha256()
         for kind, objects in (("cloth", self.cloth), ("cable", self.cable)):
             for index, fields in enumerate(objects):

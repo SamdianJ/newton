@@ -230,6 +230,12 @@ class MaskedPcgPlan:
         self.n = y.size
         # Owned vectors use the solution's precision; stopping thresholds are FP32 and compared in FP64.
         self.dtype = y.dtype
+        # Operator lift of pinned cable common-angle rows, owned by the cable preconditioner that lifts its factor.
+        self.lift = (
+            cable_preconditioner.gauge_lift
+            if cable_preconditioner is not None
+            else wp.zeros(self.n, dtype=self.dtype, device=self.device)
+        )
         self.matrix_type = wp.mat33d if self.dtype == wp.float64 else wp.mat33
         self.nq = q_cholesky.shape[0] if layout is None else layout.q_dof_count
         self.nx = x_cholesky.size
@@ -545,6 +551,7 @@ class MaskedPcgPlan:
                 self.values,
                 self.scale,
                 self.regularization,
+                self.lift,
                 x,
                 self.ap,
                 self.state,
@@ -562,6 +569,7 @@ class MaskedPcgPlan:
                     self.values,
                     self.scale,
                     self.regularization,
+                    self.lift,
                     x,
                     self.magnitude,
                     self.state,

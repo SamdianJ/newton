@@ -121,6 +121,7 @@ class TestMonolithicCableSolver(unittest.TestCase):
         solver.step(state, state, control, dt=0.01)
         self.assertTrue(solver.last_stats.rolled_back)
         self.assertFalse(solver.last_stats.converged)
+        self.assertEqual(solver.last_stats.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
         for name, values in snapshot(state).items():
             np.testing.assert_array_equal(values, before[name], err_msg=name)
 

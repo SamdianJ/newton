@@ -237,6 +237,37 @@ class TestMaterialInputs(unittest.TestCase):
         self.assertFalse(value["gauge"])
         np.testing.assert_array_equal(value["free_theta"], [0, 1])
 
+    def test_straight_rest_within_rounding(self):
+        """Give a straight cable stored in float32 along a general direction the permanent gauge.
+
+        Its rest curvature is rounding of a straight line: the energy keeps it, so the stored shape stays at rest,
+        but it marks the cable straight for the common-spin gauge. A real 1e-3 bend is not straight."""
+        direction = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        normal = np.cross(direction, (0.0, 0.0, 1.0))
+        normal /= np.linalg.norm(normal)
+        item = cable_input(bending=((2, 0), (0, 2)), rest_director=(normal, normal), fixed_theta=(False, False))
+        for offset, straight in ((0.0, True), (1e-3, False)):
+            model = material_model()
+            # Unit edges match the reference lumped masses of material_model.
+            points = np.arange(3)[:, None] * direction + (0.11, 0.23, 0.05)
+            # A real bend, in the plane normal to the directors so they stay perpendicular to both edges.
+            points[1] += offset * np.cross(direction, normal)
+            q = model.particle_q.data.astype(np.float32)
+            q[3:] = points
+            model.particle_q.data = q
+            with self.subTest(offset=offset):
+                materials = _MaterialInputs(model, (), (item,))
+                value = materials.cable[0]
+                curvature = np.abs(value["rest_curvature"]).max()
+                self.assertEqual(bool(value["gauge"]), straight)
+                np.testing.assert_array_equal(materials.cable_straight[0], [straight])
+                if straight:
+                    # The float32 points are not collinear, and the rest strain is that of the stored points.
+                    self.assertGreater(curvature, 0)
+                    self.assertLess(curvature, 1e-6)
+                else:
+                    self.assertGreater(curvature, 1e-4)
+
     def test_nonfinite_fixed_mass_rejected(self):
         """Reject invalid Model mass even on a vertex with zero inverse mass."""
         for mass in (np.nan, -1):
