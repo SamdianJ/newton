@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The step's own checks (P10b W2b): its input checks come back in one read before the inertial prediction's
+domain check, its publication checks in two; each check keeps its message and its place in the order, and a failed
+publication restores the output.
+
+A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory.
+The input phase runs from the step's entry to the Newton loop, the publication phase from the end of the loop to
+the publication diagnostics; a repeated final evaluation and assembly inside the publication phase (a stopped or
+not reused verdict) is not counted. Reads of scene kinds that keep their own host checks (rigid and floating
+actors, cloth and cable material history) do not occur in these scenes."""
+
+import contextlib
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import warp as wp
+
+from newton.tests.test_monolithic_solver_coupled import assert_snapshot, scene, snapshot, solver
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+PRECISIONS = ("fp64", "fp32")
+INERTIA = "Articulation inertia must be positive definite on every free DOF"
+
+
+def build(device, precision):
+    model = scene(device)
+    run = solver(model, precision=precision, mode="production", graph=device.is_cuda)
+    state = run.create_state(dt=0.001)
+    return model, run, state
+
+
+class PhaseReads:
+    """Reads per step in the input phase and the publication phase."""
+
+    def __init__(self, run):
+        self.run, self.device = run, run.model.device
+        self.phase, self.reading, self.excluded = None, False, 0
+        self.steps = []
+
+    def _count(self):
+        if self.phase is not None and not self.excluded:
+            self.steps[-1][self.phase] += 1
+
+    def patches(self):
+        counter, run = self, self.run
+        numpy_original, copy_original = wp.array.numpy, wp.copy
+
+        def numpy(array, *args, **kwargs):
+            if array.device == counter.device and not counter.reading:
+                counter._count()
+            # A device array's numpy() copies to the host itself; that copy is the same read.
+            reading, counter.reading = counter.reading, True
+            try:
+                return numpy_original(array, *args, **kwargs)
+            finally:
+                counter.reading = reading
+
+        def copy(dest, src, *args, **kwargs):
+            device = getattr(src, "device", None)
+            if device is not None and device.is_cuda and not dest.device.is_cuda and not counter.reading:
+                counter._count()
+            return copy_original(dest, src, *args, **kwargs)
+
+        step, iterate, diagnostics = run.step, run._iterate_articulation, run._publish_diagnostics
+
+        def counted_step(*args, **kwargs):
+            counter.steps.append({"input": 0, "publication": 0})
+            counter.phase = "input"
+            try:
+                return step(*args, **kwargs)
+            finally:
+                counter.phase = None
+
+        def counted_iterate(*args, **kwargs):
+            counter.phase = None
+            try:
+                return iterate(*args, **kwargs)
+            finally:
+                counter.phase = "publication"
+
+        def counted_diagnostics(*args, **kwargs):
+            counter.phase = None
+            return diagnostics(*args, **kwargs)
+
+        def excluded(owner, name):
+            original = getattr(owner, name)
+
+            def wrapper(*args, **kwargs):
+                counter.excluded += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    counter.excluded -= 1
+
+            return patch.object(owner, name, wrapper)
+
+        return [
+            patch.object(wp.array, "numpy", numpy),
+            patch.object(wp, "copy", copy),
+            patch.object(run, "step", counted_step),
+            patch.object(run, "_iterate_articulation", counted_iterate),
+            patch.object(run, "_publish_diagnostics", counted_diagnostics),
+            excluded(run._problem, "evaluate_accepted"),
+            excluded(run._problem, "linearize"),
+            excluded(run._problem, "record_residual"),
+        ]
+
+
+def test_step_checks_read_once_before_the_prediction_and_twice_to_publish(test, device):
+    """After the first step (which allocates its scratch states): at most two reads in the input phase (the input
+    checks and the inertial prediction's domain) and two in the publication phase (the final candidate's domain,
+    gates and inertia; the publication's force, state checks and joint force diagnostics)."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            model, run, state = build(device, precision)
+            out = run.create_state(dt=0.001)
+            control = model.control()
+            run.step(state, out, control, dt=0.001)
+            counter = PhaseReads(run)
+            with contextlib.ExitStack() as stack:
+                for p in counter.patches():
+                    stack.enter_context(p)
+                for _ in range(3):
+                    run.step(state, out, control, dt=0.001)
+                    test.assertTrue(run.last_stats.converged, run.last_stats)
+                    state, out = out, state
+            for reads in counter.steps:
+                test.assertLessEqual(reads["input"], 2, counter.steps)
+                test.assertLessEqual(reads["publication"], 2, counter.steps)
+
+
+def test_input_errors_keep_their_order(test, device):
+    """With several invalid inputs the step reports the one the checks met first, leaves both states untouched and
+    steps normally once the inputs are valid again."""
+
+    def nonfinite(array, index=0):
+        values = array.numpy().copy()
+        values.reshape(len(values), -1)[index, 0] = np.nan
+        array.assign(values)
+
+    def spatial_torque(state):
+        values = state.body_f.numpy().copy()
+        values[0, 3] = 1.0
+        state.body_f.assign(values)
+
+    def changed_rate(state):
+        bound = state._monolithic_coupled.bound_qd
+        values = bound.numpy().copy()
+        values[-1] += 0.01
+        bound.assign(values)
+
+    def short_control(control):
+        control.joint_f = wp.zeros(control.joint_f.size + 1, dtype=wp.float32, device=control.joint_f.device)
+
+    cases = (
+        # (edits of state_in, state_out and control, expected message)
+        (
+            "state_in before control",
+            lambda s, o, c: (nonfinite(s.particle_q), nonfinite(c.joint_f)),
+            "Nonfinite articulation state: particle_q",
+        ),
+        (
+            "state_out before a host control check",
+            lambda s, o, c: (changed_rate(o), short_control(c)),
+            "Coordinates/rates changed",
+        ),
+        (
+            "control before forces",
+            lambda s, o, c: (nonfinite(c.joint_f), spatial_torque(s)),
+            "Invalid articulation control: joint_f",
+        ),
+        ("forces", lambda s, o, c: spatial_torque(s), "Articulation requires finite forces and zero spatial torque"),
+        ("host control check", lambda s, o, c: short_control(c), "Invalid articulation control: joint_f"),
+    )
+    for precision in PRECISIONS:
+        for name, edit, message in cases:
+            with test.subTest(precision=precision, case=name):
+                model, run, state = build(device, precision)
+                out = run.create_state(dt=0.001)
+                run.step(state, out, model.control(), dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                saved = snapshot(state), snapshot(out)
+                control = model.control()
+                edit(state, out, control)
+                before, after = snapshot(state), snapshot(out)
+                with test.assertRaisesRegex(ValueError, message):
+                    run.step(state, out, control, dt=0.001)
+                assert_snapshot(test, state, before)
+                assert_snapshot(test, out, after)
+                for target, values in zip((state, out), saved, strict=True):
+                    for key, value in values.items():
+                        owner = target._monolithic_coupled if key.startswith("history.") else target
+                        getattr(owner, key.removeprefix("history.")).assign(value)
+                run.step(state, out, model.control(), dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+
+
+def test_publication_failures_keep_their_messages_and_output(test, device):
+    """A final candidate outside its domain, with non-positive inertia or nonfinite contact force fails the step
+    with its own status and message, and an invalid published state raises; the first failure in the original
+    order reports, the output keeps its previous values and the next step publishes."""
+
+    @contextlib.contextmanager
+    def final_domain(run):
+        validate, check = run._validate_final, run._problem.check_domain
+
+        def outside(*args, **kwargs):
+            flags = check(*args, **kwargs)
+            flags.fill_(1)
+            return flags
+
+        def validate_final(*args, **kwargs):
+            with patch.object(run._problem, "check_domain", outside):
+                return validate(*args, **kwargs)
+
+        with patch.object(run, "_validate_final", validate_final):
+            yield
+
+    @contextlib.contextmanager
+    def final_inertia(run):
+        validate, armature = run._validate_final, run._kinematics._armature
+        saved = armature.numpy().copy()
+
+        def validate_final(*args, **kwargs):
+            result = validate(*args, **kwargs)
+            armature.fill_(armature.dtype(-1e3))
+            return result
+
+        try:
+            with patch.object(run, "_validate_final", validate_final):
+                yield
+        finally:
+            armature.assign(saved)
+
+    @contextlib.contextmanager
+    def contact_force(run):
+        publish = run._problem.publish
+
+        def nonfinite(state, *args, **kwargs):
+            result = publish(state, *args, **kwargs)
+            force = state._monolithic_coupled.contact_particle_force
+            force.fill_(force.dtype(np.nan))
+            return result
+
+        with patch.object(run._problem, "publish", nonfinite):
+            yield
+
+    @contextlib.contextmanager
+    def published_state(run):
+        bind = run._states.bind
+
+        def invalid(state, *args, **kwargs):
+            bind(state, *args, **kwargs)
+            state._monolithic_coupled.valid.fill_(0)
+
+        with patch.object(run._states, "bind", invalid):
+            yield
+
+    cases = (
+        ("domain", (final_domain,), "Final coupled candidate left the local domain", False),
+        ("inertia", (final_inertia,), INERTIA, False),
+        (
+            "domain before inertia",
+            (final_domain, final_inertia),
+            "Final coupled candidate left the local domain",
+            False,
+        ),
+        ("contact force", (contact_force,), "Final contact force is nonfinite", False),
+        ("published state", (published_state,), "Invalid articulation state version/validity", True),
+        (
+            "contact force before the published state",
+            (contact_force, published_state),
+            "Final contact force is nonfinite",
+            False,
+        ),
+    )
+    for precision in PRECISIONS:
+        for name, injections, message, raises in cases:
+            with test.subTest(precision=precision, case=name):
+                model, run, state = build(device, precision)
+                out = run.create_state(dt=0.001)
+                control = model.control()
+                run.step(state, out, control, dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                before, after = snapshot(state), snapshot(out)
+                with contextlib.ExitStack() as stack:
+                    for injection in injections:
+                        stack.enter_context(injection(run))
+                    if raises:
+                        with test.assertRaisesRegex(ValueError, message):
+                            run.step(state, out, control, dt=0.001)
+                    else:
+                        run.step(state, out, control, dt=0.001)
+                stats = run.last_stats
+                test.assertTrue(stats.rolled_back, stats)
+                test.assertEqual(stats.status, run.Status.NONFINITE)
+                test.assertEqual(stats.failure_reason, message)
+                if not raises:
+                    # The contact force identity is recorded only for a published force.
+                    test.assertNotIn("contact_force_generation", stats.variational)
+                assert_snapshot(test, state, before)
+                assert_snapshot(test, out, after)
+                run.step(state, out, control, dt=0.001)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+
+
+class TestMonolithicSolverStepChecks(unittest.TestCase):
+    pass
+
+
+devices = get_test_devices()
+for function in (
+    test_step_checks_read_once_before_the_prediction_and_twice_to_publish,
+    test_input_errors_keep_their_order,
+    test_publication_failures_keep_their_messages_and_output,
+):
+    add_function_test(TestMonolithicSolverStepChecks, function.__name__, function, devices=devices)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
