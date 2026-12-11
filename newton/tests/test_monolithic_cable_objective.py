@@ -20,6 +20,13 @@ def _rotation(axis, angle):
     return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
 
 
+def _arc(vertices, segment, turning):
+    """Planar polyline in the xy plane whose edges turn by ``turning`` [rad] at every interior vertex."""
+    angles = turning * np.arange(vertices - 1)
+    edges = segment * np.column_stack((np.cos(angles), np.sin(angles), np.zeros(vertices - 1)))
+    return np.vstack((np.zeros(3), np.cumsum(edges, axis=0)))
+
+
 class TestMonolithicCableObjective(unittest.TestCase):
     device = "cpu"
 
@@ -61,6 +68,58 @@ class TestMonolithicCableObjective(unittest.TestCase):
             np.testing.assert_allclose(first, second, atol=1e-12)
         self.assertGreater(tangent[-2, -2] - tangent[-2, -1], 1)
         self.assertGreaterEqual(np.linalg.eigvalsh(tangent).min(), -1e-11)
+
+    def test_near_isotropic_bending_uses_one_frame_in_both_precisions(self):
+        """Choose the bending frame from the float64 input, so FP32 and FP64 linearize the same way.
+
+        diag(b, b (1 + 1e-10)) is anisotropic, but its FP32 entries are equal; an FP32-only mean-angle frame
+        would drop the common-spin stiffness that FP64 keeps."""
+        x = np.column_stack((np.arange(3.0), np.zeros((3, 2))))
+        theta = np.array([0.21, -0.36])
+        d = np.tile([0.0, 0.0, 1.0], (2, 1))
+        stiffness = (10.0, np.diag([1.0, 1.0 + 1e-10]), 2.0)
+        frame = CableFrame(x, d)
+        trial = x.copy()
+        trial[-1] += [0.1, 0.55, -0.24]
+        common = np.r_[np.zeros(x.size), 1.0, 1.0]
+        actions = {}
+        for dtype in (wp.float64, wp.float32):
+            objective = CableObjective(x, theta, d, stiffness, dtype=dtype, device=self.device)
+            _, _, tangent = objective.evaluate_host(trial, theta, frame)
+            actions[dtype] = np.asarray(tangent, dtype=float) @ common
+        self.assertGreater(np.abs(actions[wp.float64]).max(), 1e-2)
+        np.testing.assert_allclose(actions[wp.float32], actions[wp.float64], rtol=1e-4, atol=1e-5)
+
+    def test_isotropic_bent_rod_frame_window_rotation(self):
+        """Leave interior rows unchanged under a common rotation of a window of material frames.
+
+        An isotropic rod's bending energy depends on |kappa| only, so the rotation changes only the twist at the
+        two ends of the window. A tangent in the common material frame gave it a stiffness of order EI |kb|^2 / l
+        per edge (P9c-TAN-01; |kb| 0.35 is the P9c E3 hold peak).
+        """
+        vertices, segment, radius = 16, 0.007, 0.002
+        young, poisson = 2.0e6, 0.3
+        inertia = np.pi * radius**4 / 4
+        stiffness = (young * np.pi * radius**2, np.eye(2) * young * inertia, young / (1 + poisson) * inertia)
+        rest = np.column_stack((segment * np.arange(vertices), np.zeros((vertices, 2))))
+        directors = np.tile([0.0, 0.0, 1.0], (vertices - 1, 1))
+        theta = np.zeros(vertices - 1)
+        bent = _arc(vertices, segment, 2 * np.arctan(0.175))
+        objective = CableObjective(rest, theta, directors, stiffness, dtype=wp.float64, device=self.device)
+        frame = CableFrame(bent, directors)
+        window = np.arange(4, 11)
+        mode = np.zeros(theta.size)
+        mode[window] = 1.0
+        direction = np.r_[np.zeros(bent.size), mode]
+        _, _, matrix = objective.evaluate_host(bent, theta, frame)
+        h = 1e-6
+        plus = objective.evaluate_host(bent, theta + h * mode, frame)[1]
+        minus = objective.evaluate_host(bent, theta - h * mode, frame)[1]
+        exact = (plus - minus) / (2 * h)
+        # Theta rows strictly inside the window: only bending acts there, and isotropy leaves them unchanged.
+        rows = bent.size + window[1:-1]
+        self.assertLess(np.abs(exact[rows]).max(), 1e-9 * np.abs(exact).max())
+        np.testing.assert_allclose((matrix @ direction)[rows], exact[rows], atol=1e-6 * np.abs(exact).max())
 
     def test_transport_chart_and_unwrapped_history(self):
         """Differentiate away from the committed chart origin without wrapping theta."""

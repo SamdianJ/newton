@@ -382,6 +382,27 @@ def test_gauge_binding(test, device):
             if device.is_cuda:
                 captures = run._graphs.summary()["segments"]["cable_gauge_qualify"]["captures"]
                 test.assertEqual(captures, binding + 1)
+        # A pinned cable's net free-angle residual is removed and recorded; an unpinned cable keeps its residual.
+        free = cable.rows_host[start:][cable.rows_host[start:] >= 0]
+        for null in (True, False):
+            jacobian[0, 0, 10] = -1 if null else np.nextafter(native(-1), native(0))
+            cable.objective.jacobian.assign(jacobian)
+            residual = np.zeros(run._complete_r.size, dtype=native)
+            residual[free] = np.linspace(0.5, -0.2, free.size, dtype=native)
+            run._complete_r.assign(residual)
+            run._settle_cable_gauges()
+            after = run._complete_r.numpy()
+            removed = float(gauges.removed_net.numpy()[-1])
+            if null:
+                net = float(residual[free].sum(dtype=np.float64))
+                test.assertAlmostEqual(removed, net, delta=4 * np.finfo(native).eps * np.abs(residual).sum())
+                test.assertLessEqual(abs(float(after[free].sum(dtype=np.float64))), 8 * np.finfo(native).eps)
+                np.testing.assert_array_equal(np.delete(after, free), np.delete(residual, free))
+            else:
+                test.assertTrue(np.isnan(removed))
+                np.testing.assert_array_equal(after, residual)
+        jacobian[0, 0, 10] = -1
+        cable.objective.jacobian.assign(jacobian)
         # Assembly can round equal and opposite internal torques differently.
         # Only physical loads do work on the free common-spin direction.
         raw[start] = np.nextafter(native(0.25), native(1.0))
@@ -390,6 +411,18 @@ def test_gauge_binding(test, device):
         torque = run._cable_torque.numpy()
         torque[cable.theta_offset] = 1
         run._cable_torque.assign(torque)
+        with test.assertRaisesRegex(_StepFailure, "incompatible net torque") as raised:
+            run._settle_cable_gauges()
+        test.assertEqual(raised.exception.status, SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE)
+        np.testing.assert_array_equal(gauges.accepted_pins.numpy(), accepted)
+        # Shape contact on a free angle does work on the common spin too, in the residual's sign: a contact
+        # residual that balances the applied torque is compatible, one that adds to it is not.
+        contact = run._contact.residual.numpy()
+        contact[cable.rows_host[start]] = 1
+        run._contact.residual.assign(contact)
+        run._settle_cable_gauges()
+        contact[cable.rows_host[start]] = -1
+        run._contact.residual.assign(contact)
         with test.assertRaisesRegex(_StepFailure, "incompatible net torque"):
             run._settle_cable_gauges()
         np.testing.assert_array_equal(gauges.accepted_pins.numpy(), accepted)

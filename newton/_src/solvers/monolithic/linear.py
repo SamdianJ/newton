@@ -785,6 +785,9 @@ class MonolithicLinearWorkspace:
             return MonolithicDenseLinearOracle(dense)
         diagonal, scale = self.diagonal.numpy().astype(np.float64), self.scale.numpy().astype(np.float64)
         regularized = dense + self._lambda * np.diag(diagonal)
-        # Match the production S*K*S + lambda*I operator, avoiding a second assembly.
+        # Match the production S*K*S + lambda*I operator (plus the unit lift of pinned cable common-angle rows),
+        # avoiding a second assembly.
         scaled = scale[:, None] * dense * scale[None, :] + self._lambda * np.eye(matrix.nrow)
+        if self._cable_preconditioner is not None:
+            scaled += np.diag(self._cable_preconditioner.gauge_lift.numpy().astype(np.float64))
         return MonolithicDenseLinearOracle(dense, self.dynamic_diagonal.numpy(), scale, regularized, scaled)

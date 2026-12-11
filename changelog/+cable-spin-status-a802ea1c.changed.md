@@ -1,0 +1,1 @@
+Report a Monolithic cable common-angle mode that carries a net applied or contact torque as `SolverMonolithic.Status.CABLE_SPIN_INCOMPATIBLE` instead of `LINEAR_NON_POSITIVE_CURVATURE`; the step still rolls back.

@@ -42,6 +42,13 @@ _SKIPPED = wp.constant(4)  # a retry slot of a cable whose first attempt did not
 
 
 @wp.kernel
+def _gauge_lift(rows: wp.array[int], lift: wp.array[Any]):
+    row = rows[wp.tid()]
+    if row >= 0:
+        lift[row] = lift.dtype(1.0)
+
+
+@wp.kernel
 def _assemble_rows(
     offsets: wp.array[int],
     columns: wp.array[int],
@@ -193,9 +200,9 @@ def _load_block(
                 d[g, p, q] = assembled[i, p - q]
             value = assembled[i, 0]
             value = value + regularization + shift * wp.abs(value)
-            # Lift only a verified instantaneous null direction in the PRECONDITIONER.
-            # The physical matrix/residual are unchanged; the delivered theta increment
-            # is projected to zero mean by the common-angle constraint.
+            # Lift only a verified instantaneous null direction. PCG adds the same unit lift to
+            # its operator and the gauge removed the mode's net from the residual; the physical
+            # matrix is unchanged and the delivered theta increment is projected to zero mean.
             if rows[i] == gauge_row:
                 value = value + d.dtype(1.0)
             d[g, p, p] = value
@@ -685,8 +692,6 @@ def _apply_short_cables(
     spans: wp.array2d[int],
     slot_rows: wp.array[int],
     rows: wp.array[int],
-    row_actor: wp.array[int],
-    gauge_rows: wp.array[int],
     rhs: wp.array[float],
     lower: wp.array3d[float],
     left: wp.array3d[float],
@@ -705,8 +710,7 @@ def _apply_short_cables(
         slot = first * BLOCK + j
         i = slot_rows[slot]
         value = float(0.0)
-        # The pinned common-angle row is held at zero, as in _gather and _scatter.
-        if i >= 0 and rows[i] != gauge_rows[row_actor[i]]:
+        if i >= 0:
             value = rhs[rows[i]]
         work[slot // BLOCK, slot % BLOCK] = value
     _block_barrier()
@@ -749,10 +753,7 @@ def _apply_short_cables(
         slot = first * BLOCK + j
         i = slot_rows[slot]
         if i >= 0:
-            value = work[slot // BLOCK, slot % BLOCK]
-            if rows[i] == gauge_rows[row_actor[i]]:
-                value = float(0.0)
-            result[rows[i]] = value
+            result[rows[i]] = work[slot // BLOCK, slot % BLOCK]
 
 
 def _reduction_tables(spans):
@@ -833,6 +834,9 @@ class CablePreconditioner:
         self.spans = wp.array(np.asarray(spans, dtype=np.int32).reshape(-1, 2), dtype=int, device=device)
         self.gauge_rows = wp.full(len(spans), -1, dtype=int, device=device)
         self.dtype = dtype
+        # Unit lift of each pinned common-angle row, in scaled units: the preconditioner adds it to its factor and
+        # PCG to its operator, so the pinned system is nonsingular and keeps the pinned row's increment at zero.
+        self.gauge_lift = wp.zeros(layout.scalar_dof_count, dtype=dtype, device=device)
         # Each band row's element part plus its assembled matrix entries (``band`` keeps the element part).
         self.assembled = wp.zeros((count, 11), dtype=dtype, device=device)
         self.row_actor = wp.array(
@@ -956,6 +960,7 @@ class CablePreconditioner:
             self.inverse,
             self.spans,
             self.gauge_rows,
+            self.gauge_lift,
             self.active,
             self.shifts,
             self.used_shift,
@@ -991,6 +996,12 @@ class CablePreconditioner:
             self._records.bind(self._views())
             arrays += self._records.buffers()
         return arrays
+
+    def set_gauge_rows(self, pins):
+        """Take the pinned common-angle row of each cable (-1 for none) and lift those rows."""
+        wp.copy(self.gauge_rows, pins)
+        self.gauge_lift.zero_()
+        wp.launch(_gauge_lift, self.gauge_rows.size, [self.gauge_rows, self.gauge_lift], device=self.device)
 
     def signature(self):
         """Bind cached plans to owned topology and numerical storage."""
@@ -1177,8 +1188,6 @@ class CablePreconditioner:
                     self.block_spans,
                     self.slot_rows,
                     self.rows,
-                    self.row_actor,
-                    self.gauge_rows,
                     rhs,
                     self.block_factor,
                     self.block_left,
@@ -1245,6 +1254,7 @@ def _declare_overloads():
         scalars = wp.array[dtype]
         scalars2d = wp.array2d[dtype]
         scalars3d = wp.array3d[dtype]
+        wp.overload(_gauge_lift, {"lift": scalars})
         wp.overload(_assemble_rows, {"values": scalars, "scale": scalars, "band": scalars, "assembled": scalars2d})
         wp.overload(
             _load_blocks,

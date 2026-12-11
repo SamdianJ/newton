@@ -745,20 +745,6 @@
    ],
    "disposition": "whole",
    "gap": "the seven spatial-wrench routes run on the CPU only in the unit tier (27.8 s there)"
-  },
-  {
-   "id": "TestCableGaugeOffContact.test_pinned_spin_stays_bounded_cpu",
-   "seconds": {
-    "cpu": 65.0
-   },
-   "reason": "whole: regression test of d52fb43b (P11 PR-04): 30 steps x 2 PCG modes x 2 cable orientations x 2 precisions; isolated warm-cache run at 51ce4b22 (dev/monolithic/test/results/P11/PR-05/timing-51ce4b22)",
-   "guarded_by": [
-    "TestCableGaugeOffContact.test_pinned_spin_stays_bounded_cuda_0",
-    "TestCableGauge.test_straight_generic_cable_keeps_spin_gauge",
-    "TestCableGauge.test_gauge_device_cpu"
-   ],
-   "disposition": "whole",
-   "gap": "on the CPU the unit tier no longer runs the pinned-spin regression; its CUDA variant (29.9 s) stays in the unit tier and runs in the pr tier when a cable module changes"
   }
  ]
 }
