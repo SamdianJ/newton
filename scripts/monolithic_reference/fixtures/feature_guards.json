@@ -3046,6 +3046,460 @@
      "approved": "user 2026-12-08"
     }
    }
+  },
+  {
+   "id": "joint-mimic",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestMonolithicJointMimic.test_chain_and_checkpoint_cpu",
+     "TestMonolithicJointMimic.test_checkpoint_rejects_other_transmissions_cpu",
+     "TestMonolithicJointMimic.test_cross_tree_raw_rows_cpu",
+     "TestMonolithicJointMimic.test_disabled_constraints_cpu",
+     "TestMonolithicJointMimic.test_equal_labels_cpu",
+     "TestMonolithicJointMimic.test_equality_import_cpu",
+     "TestMonolithicJointMimic.test_follower_contact_cpu",
+     "TestMonolithicJointMimic.test_follower_impedance_cpu",
+     "TestMonolithicJointMimic.test_follower_limit_cpu",
+     "TestMonolithicJointMimic.test_import_paths_cpu",
+     "TestMonolithicJointMimic.test_invalid_relations_cpu",
+     "TestMonolithicJointMimic.test_link_torque_cpu",
+     "TestMonolithicJointMimic.test_massless_follower_cpu",
+     "TestMonolithicJointMimic.test_mimic_load_cpu",
+     "TestMonolithicJointMimic.test_offset_wrench_cpu",
+     "TestMonolithicJointMimic.test_projected_closures_cpu",
+     "TestMonolithicJointMimic.test_reduced_rounding_magnitude_cpu",
+     "TestMonolithicJointMimic.test_reduced_rounding_negative_ratio_two_followers_cpu",
+     "TestMonolithicJointMimic.test_revolute_mimic_in_second_tree_cpu",
+     "TestMonolithicJointMimic.test_scalar_modes_cpu",
+     "TestMonolithicJointMimic.test_symmetric_gripper_on_moving_arm_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicJointMimic.test_chain_and_checkpoint_cuda_0",
+     "TestMonolithicJointMimic.test_checkpoint_rejects_other_transmissions_cuda_0",
+     "TestMonolithicJointMimic.test_cross_tree_raw_rows_cuda_0",
+     "TestMonolithicJointMimic.test_disabled_constraints_cuda_0",
+     "TestMonolithicJointMimic.test_equal_labels_cuda_0",
+     "TestMonolithicJointMimic.test_equality_import_cuda_0",
+     "TestMonolithicJointMimic.test_follower_contact_cuda_0",
+     "TestMonolithicJointMimic.test_follower_impedance_cuda_0",
+     "TestMonolithicJointMimic.test_follower_limit_cuda_0",
+     "TestMonolithicJointMimic.test_import_paths_cuda_0",
+     "TestMonolithicJointMimic.test_invalid_relations_cuda_0",
+     "TestMonolithicJointMimic.test_link_torque_cuda_0",
+     "TestMonolithicJointMimic.test_massless_follower_cuda_0",
+     "TestMonolithicJointMimic.test_mimic_load_cuda_0",
+     "TestMonolithicJointMimic.test_offset_wrench_cuda_0",
+     "TestMonolithicJointMimic.test_projected_closures_cuda_0",
+     "TestMonolithicJointMimic.test_reduced_rounding_magnitude_cuda_0",
+     "TestMonolithicJointMimic.test_reduced_rounding_negative_ratio_two_followers_cuda_0",
+     "TestMonolithicJointMimic.test_revolute_mimic_in_second_tree_cuda_0",
+     "TestMonolithicJointMimic.test_scalar_modes_cuda_0",
+     "TestMonolithicJointMimic.test_symmetric_gripper_on_moving_arm_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "the production Franka model drives its gripper through URDF mimic by default (#4), so the nightly stage job's Franka trajectory runs it every daily outside the registry; the stage E2E-3 (run_franka_mimic) is not a CI job yet",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "joint-d6",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestMultiAxisD6.test_contact_work_cpu",
+     "TestMultiAxisD6.test_fk_and_columns_cpu",
+     "TestMultiAxisD6.test_floating_drives_and_replay_cpu",
+     "TestMultiAxisD6.test_gimbal_lock_is_not_crossed_cpu",
+     "TestMultiAxisD6.test_multitree_layout_cpu",
+     "TestMultiAxisD6.test_rank_and_chart_cpu",
+     "TestMultiAxisD6.test_step_and_sweep_cpu",
+     "TestMultiAxisD6.test_virtual_work_and_load_cpu",
+     "TestSingleAxisD6.test_axis_counts_cpu",
+     "TestSingleAxisD6.test_contact_reaction_cpu",
+     "TestSingleAxisD6.test_floating_mimic_cpu",
+     "TestSingleAxisD6.test_kinematics_cpu",
+     "TestSingleAxisD6.test_loaded_trajectory_cpu",
+     "TestSingleAxisD6.test_sweep_and_identity_cpu",
+     "TestSingleAxisD6.test_usd_pendulum_cpu"
+    ],
+    "cuda": [
+     "TestMultiAxisD6.test_contact_work_cuda_0",
+     "TestMultiAxisD6.test_fk_and_columns_cuda_0",
+     "TestMultiAxisD6.test_floating_drives_and_replay_cuda_0",
+     "TestMultiAxisD6.test_gimbal_lock_is_not_crossed_cuda_0",
+     "TestMultiAxisD6.test_multitree_layout_cuda_0",
+     "TestMultiAxisD6.test_rank_and_chart_cuda_0",
+     "TestMultiAxisD6.test_step_and_sweep_cuda_0",
+     "TestMultiAxisD6.test_virtual_work_and_load_cuda_0",
+     "TestSingleAxisD6.test_axis_counts_cuda_0",
+     "TestSingleAxisD6.test_contact_reaction_cuda_0",
+     "TestSingleAxisD6.test_floating_mimic_cuda_0",
+     "TestSingleAxisD6.test_kinematics_cuda_0",
+     "TestSingleAxisD6.test_loaded_trajectory_cuda_0",
+     "TestSingleAxisD6.test_sweep_and_identity_cuda_0",
+     "TestSingleAxisD6.test_usd_pendulum_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f C added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "joint-ball",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestBallJoint.test_anchor_columns_cpu",
+     "TestBallJoint.test_ball_torque_uses_heuristic_energy_cpu",
+     "TestBallJoint.test_contact_projection_cpu",
+     "TestBallJoint.test_packed_trees_and_reset_cpu",
+     "TestBallJoint.test_passive_parameters_cpu",
+     "TestBallJoint.test_relative_step_cpu",
+     "TestBallJoint.test_sweep_short_arc_cpu",
+     "TestBallJoint.test_torque_projection_cpu"
+    ],
+    "cuda": [
+     "TestBallJoint.test_anchor_columns_cuda_0",
+     "TestBallJoint.test_ball_torque_uses_heuristic_energy_cuda_0",
+     "TestBallJoint.test_contact_projection_cuda_0",
+     "TestBallJoint.test_packed_trees_and_reset_cuda_0",
+     "TestBallJoint.test_passive_parameters_cuda_0",
+     "TestBallJoint.test_relative_step_cuda_0",
+     "TestBallJoint.test_sweep_short_arc_cuda_0",
+     "TestBallJoint.test_torque_projection_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f C added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "joint-internal-free",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestInternalFreeJoint.test_combined_joints_with_contact_cpu",
+     "TestInternalFreeJoint.test_kinematics_cpu",
+     "TestInternalFreeJoint.test_packed_trees_cpu",
+     "TestInternalFreeJoint.test_stationary_free_children_cpu",
+     "TestInternalFreeJoint.test_wrench_projection_cpu"
+    ],
+    "cuda": [
+     "TestInternalFreeJoint.test_combined_joints_with_contact_cuda_0",
+     "TestInternalFreeJoint.test_kinematics_cuda_0",
+     "TestInternalFreeJoint.test_packed_trees_cuda_0",
+     "TestInternalFreeJoint.test_stationary_free_children_cuda_0",
+     "TestInternalFreeJoint.test_wrench_projection_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f C added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "loop-connect",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestConnectJoint.test_checkpoint_and_rollback_cpu",
+     "TestConnectJoint.test_cross_tree_sliders_cpu",
+     "TestConnectJoint.test_distinct_site_anchors_cpu",
+     "TestConnectJoint.test_mimic_and_endpoint_force_balance_cpu",
+     "TestConnectJoint.test_pinned_sliders_with_disparate_masses_cpu",
+     "TestConnectJoint.test_same_tree_load_rounding_magnitude_cpu",
+     "TestConnectJoint.test_spatial_reaction_cpu",
+     "TestConnectJoint.test_world_connect_placement_cpu",
+     "TestConnectJoint.test_world_pinned_rigid_actor_cpu"
+    ],
+    "cuda": [
+     "TestConnectJoint.test_checkpoint_and_rollback_cuda_0",
+     "TestConnectJoint.test_cross_tree_sliders_cuda_0",
+     "TestConnectJoint.test_distinct_site_anchors_cuda_0",
+     "TestConnectJoint.test_mimic_and_endpoint_force_balance_cuda_0",
+     "TestConnectJoint.test_pinned_sliders_with_disparate_masses_cuda_0",
+     "TestConnectJoint.test_same_tree_load_rounding_magnitude_cuda_0",
+     "TestConnectJoint.test_spatial_reaction_cuda_0",
+     "TestConnectJoint.test_world_connect_placement_cuda_0",
+     "TestConnectJoint.test_world_pinned_rigid_actor_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f D added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "loop-weld",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestCollapsedJointConstraints.test_collapsed_anchors_and_projection",
+     "TestCollapsedJointConstraints.test_collapsed_body_form_and_native",
+     "TestWeldJoint.test_articulated_endpoint_cpu",
+     "TestWeldJoint.test_off_manifold_rotation_columns_cpu",
+     "TestWeldJoint.test_slider_weld_cpu",
+     "TestWeldJoint.test_spatial_wrench_cpu",
+     "TestWeldJoint.test_unknown_equality_endpoints",
+     "TestWeldJoint.test_weld_frame_compatibility_cpu",
+     "TestWeldJoint.test_world_support_wrench_cpu",
+     "TestWeldPlacement.test_world_weld_placement_cpu"
+    ],
+    "cuda": [
+     "TestWeldJoint.test_articulated_endpoint_cuda_0",
+     "TestWeldJoint.test_off_manifold_rotation_columns_cuda_0",
+     "TestWeldJoint.test_slider_weld_cuda_0",
+     "TestWeldJoint.test_spatial_wrench_cuda_0",
+     "TestWeldJoint.test_weld_frame_compatibility_cuda_0",
+     "TestWeldJoint.test_world_support_wrench_cuda_0",
+     "TestWeldPlacement.test_world_weld_placement_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f D added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "loop-scalar",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestD6Loop.test_d6_reaction_cpu",
+     "TestD6Loop.test_d6_singular_axes_cpu",
+     "TestD6Loop.test_oblique_universal_coordinates_cpu",
+     "TestD6Loop.test_universal_differential_cpu",
+     "TestD6Loop.test_universal_half_turns_cpu",
+     "TestScalarLoopJoint.test_constrained_direction_failure_is_named_cpu",
+     "TestScalarLoopJoint.test_finite_pose_jacobian_cpu",
+     "TestScalarLoopJoint.test_four_bar_cpu",
+     "TestScalarLoopJoint.test_hinge_angle_crossing_cpu",
+     "TestScalarLoopJoint.test_loaded_loop_cpu",
+     "TestScalarLoopJoint.test_loop_rollback_cpu",
+     "TestScalarLoopJoint.test_projection_failure_is_named_cpu",
+     "TestScalarLoopJoint.test_reversed_hinge_assembly_cpu",
+     "TestScalarLoopJoint.test_reversed_hinge_trial_is_rejected_cpu"
+    ],
+    "cuda": [
+     "TestD6Loop.test_d6_reaction_cuda_0",
+     "TestD6Loop.test_d6_singular_axes_cuda_0",
+     "TestD6Loop.test_oblique_universal_coordinates_cuda_0",
+     "TestD6Loop.test_universal_differential_cuda_0",
+     "TestD6Loop.test_universal_half_turns_cuda_0",
+     "TestScalarLoopJoint.test_constrained_direction_failure_is_named_cuda_0",
+     "TestScalarLoopJoint.test_finite_pose_jacobian_cuda_0",
+     "TestScalarLoopJoint.test_four_bar_cuda_0",
+     "TestScalarLoopJoint.test_hinge_angle_crossing_cuda_0",
+     "TestScalarLoopJoint.test_loaded_loop_cuda_0",
+     "TestScalarLoopJoint.test_loop_rollback_cuda_0",
+     "TestScalarLoopJoint.test_projection_failure_is_named_cuda_0",
+     "TestScalarLoopJoint.test_reversed_hinge_assembly_cuda_0",
+     "TestScalarLoopJoint.test_reversed_hinge_trial_is_rejected_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f D added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "scalar-transmission",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestScalarConstraints.test_cross_tree_polynomial_cpu",
+     "TestScalarConstraints.test_d6_and_scalar_row_packing_cpu",
+     "TestScalarConstraints.test_invalid_scalar_and_rollback_cpu",
+     "TestScalarConstraints.test_native_with_eliminated_endpoint_cpu",
+     "TestScalarConstraints.test_single_joint_and_restart_cpu",
+     "TestScalarConstraints.test_sliding_to_rotating_polynomial_cpu",
+     "TestScalarConstraints.test_world_support_and_scalar_cpu"
+    ],
+    "cuda": [
+     "TestScalarConstraints.test_cross_tree_polynomial_cuda_0",
+     "TestScalarConstraints.test_d6_and_scalar_row_packing_cuda_0",
+     "TestScalarConstraints.test_invalid_scalar_and_rollback_cuda_0",
+     "TestScalarConstraints.test_native_with_eliminated_endpoint_cuda_0",
+     "TestScalarConstraints.test_single_joint_and_restart_cuda_0",
+     "TestScalarConstraints.test_sliding_to_rotating_polynomial_cuda_0",
+     "TestScalarConstraints.test_world_support_and_scalar_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f D added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "joint-distance",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestDistanceJoint.test_distance_input_cpu",
+     "TestDistanceJoint.test_distance_restart_cpu",
+     "TestDistanceJoint.test_distance_with_scalar_and_free_loop_cpu",
+     "TestDistanceJoint.test_graph_distance_cpu",
+     "TestDistanceJoint.test_grazing_chord_cpu",
+     "TestDistanceJoint.test_impact_and_release_cpu",
+     "TestDistanceJoint.test_interval_cpu",
+     "TestDistanceJoint.test_overlapping_bounds_cpu",
+     "TestDistanceJoint.test_spatial_tension_cpu",
+     "TestTreeDistance.test_moving_parent_cpu",
+     "TestTreeDistance.test_root_distance_cpu",
+     "TestTreeDistance.test_tree_distance_graph_cpu",
+     "TestTreeDistance.test_tree_distance_lower_with_scalar_limits_cpu"
+    ],
+    "cuda": [
+     "TestDistanceJoint.test_distance_input_cuda_0",
+     "TestDistanceJoint.test_distance_restart_cuda_0",
+     "TestDistanceJoint.test_distance_with_scalar_and_free_loop_cuda_0",
+     "TestDistanceJoint.test_graph_distance_cuda_0",
+     "TestDistanceJoint.test_grazing_chord_cuda_0",
+     "TestDistanceJoint.test_impact_and_release_cuda_0",
+     "TestDistanceJoint.test_interval_cuda_0",
+     "TestDistanceJoint.test_overlapping_bounds_cuda_0",
+     "TestDistanceJoint.test_spatial_tension_cuda_0",
+     "TestTreeDistance.test_moving_parent_cuda_0",
+     "TestTreeDistance.test_root_distance_cuda_0",
+     "TestTreeDistance.test_tree_distance_graph_cuda_0",
+     "TestTreeDistance.test_tree_distance_lower_with_scalar_limits_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "no E2E scene of its own (P9f D added none)",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "contact-sample-loads",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestActorContactPairs.test_surface_area_cpu",
+     "TestStaticArticulationContact.test_tilted_box_face_grid_cpu"
+    ],
+    "cuda": [
+     "TestActorContactPairs.test_surface_area_cuda_0",
+     "TestStaticArticulationContact.test_tilted_box_face_grid_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "#16: opt-in box_sample_spacing, per-sample gap and normal-force capture fields and the cylinder/cone source error; no E2E scene, default sampling unchanged",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
+  },
+  {
+   "id": "fp32-solver-options",
+   "stage": "P11",
+   "unit": {
+    "cpu": [
+     "TestMonolithicBandedSeed.test_option_defaults_and_validation",
+     "TestMonolithicBandedSeed.test_refines_the_current_operator",
+     "TestMonolithicConvergence.test_scene_residual_tolerances_cpu",
+     "TestMonolithicConvergence.test_scene_tolerance_validation",
+     "TestMonolithicSparseSeed.test_option"
+    ],
+    "cuda": [
+     "TestMonolithicConvergence.test_scene_residual_tolerances_cuda_0",
+     "TestMonolithicSparseSeed.test_current_matrix_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no frozen pr-e2e case: the P11 stage froze the quick and pr-e2e manifests (PRD 2.3), so the unit tier guards it",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    },
+    "daily": {
+     "reason": "opt-in options of #3 (banded and cuDSS seeds, scene residual tolerances), off by default; no scene enables them",
+     "approved": "Claude 2026-12-11, pending user review (P11 PR-05)"
+    }
+   }
   }
  ]
 }

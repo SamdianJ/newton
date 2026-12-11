@@ -246,6 +246,13 @@
     "cpu-unit"
    ],
    "reason": "CUDA graph capture requires a CUDA device"
+  },
+  {
+   "id": "TestMonolithicSparseSeed.test_current_matrix_cuda_0",
+   "kinds": [
+    "cuda-affected"
+   ],
+   "reason": "Optional CUDA 12 cuDSS 0.6 library unavailable"
   }
  ]
 }
