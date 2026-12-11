@@ -27,6 +27,8 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 import newton
 
 DT = 0.001
+STEPS = 600
+REPLAY_START = 400  # the checkpoint is saved after this many steps and the replay runs from it to STEPS
 ROOT = Path(__file__).resolve().parents[2]
 URDF = Path("asset/monolithic/data/inputs/franka/franka_emika_panda/urdf/fr3_franka_hand.urdf")
 SHA256 = "2a270e19a9b9c7ca5eb62ec9d503d779281605b6bba881f5ac6e8090aa382497"
@@ -142,7 +144,7 @@ def checks(history, replay, block):
     Strict inequalities stay strict. NaN or infinite values fail (numpy's ``assert_allclose`` would accept two NaNs).
     """
     result = [
-        _allclose_check("checkpoint replay matches", replay, history[400:], 1e-5, 1e-7),
+        _allclose_check("checkpoint replay matches", replay, history[REPLAY_START:], 1e-5, 1e-7),
         _allclose_check("follower position equals leader", history[:, 1], history[:, 0], 0.0, 0.0),
         _allclose_check("follower speed equals leader", history[:, 3], history[:, 2], 0.0, 0.0),
         _bound_check("leader open at step 100 [m]", history[99, 0], low=0.028),
@@ -229,12 +231,12 @@ def run(args):
     try:
         with tempfile.TemporaryDirectory() as temporary:
             checkpoint = Path(temporary) / "hold.npz"
-            for i in range(600):
+            for i in range(STEPS):
                 samples.append(advance(i, "trajectory"))
-                if i == 399:
+                if i == REPLAY_START - 1:
                     solver.save_checkpoint(state, checkpoint)
             solver.load_checkpoint(state, checkpoint)
-            for i in range(400, 600):
+            for i in range(REPLAY_START, STEPS):
                 replay.append(advance(i, "replay"))
     except _StepNotConverged as failure:
         result.update(verdict="FAIL", failure=str(failure), checks=[], replay_samples=replay)

@@ -8,7 +8,7 @@
 Writes ``<stem>.png`` for each record into ``--output`` (default: ``media/`` next to the record) with two panels over
 simulated time: the leader and follower finger positions, and the follower reaction, the finger contact force and the
 leader drive force. The checkpoint replay (steps 400-600) is drawn over the trajectory when the record has it. A record
-that stopped early is plotted up to its last sample; a record without samples is refused.
+that stopped early is plotted up to its last sample; a record without samples or without its step ``dt`` is refused.
 """
 
 import argparse
@@ -17,11 +17,11 @@ from pathlib import Path
 
 import numpy as np
 
-DT = 0.001  # run_franka_mimic.DT; the record stores one sample per step
+from .run_franka_mimic import REPLAY_START
 
 
 def load(path):
-    """The record's samples as an array with named columns, its replay samples, and its verdict."""
+    """The record's samples as an array with named columns, its replay samples, its step dt and its verdict."""
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     columns = record.get("columns")
     samples = record.get("samples") or []
@@ -31,7 +31,10 @@ def load(path):
     if history.ndim != 2 or history.shape[1] != len(columns):
         raise ValueError(f"{path}: samples have shape {history.shape}, expected (n, {len(columns)})")
     replay = np.asarray(record.get("replay_samples") or [], dtype=float).reshape(-1, len(columns))
-    return {name: i for i, name in enumerate(columns)}, history, replay, record.get("verdict")
+    dt = record.get("dt")
+    if not isinstance(dt, (int, float)) or not dt > 0:
+        raise ValueError(f"{path}: no positive step dt in the record (got {dt!r})")
+    return {name: i for i, name in enumerate(columns)}, history, replay, float(dt), record.get("verdict")
 
 
 def render(path, *, output=None):
@@ -42,11 +45,11 @@ def render(path, *, output=None):
     import matplotlib.pyplot as plt
 
     path = Path(path)
-    column, history, replay, verdict = load(path)
+    column, history, replay, dt, verdict = load(path)
     output = Path(output) if output is not None else path.parent / "media"
     output.mkdir(parents=True, exist_ok=True)
-    t = np.arange(len(history)) * DT
-    t_replay = (400 + np.arange(len(replay))) * DT
+    t = np.arange(len(history)) * dt
+    t_replay = (REPLAY_START + np.arange(len(replay))) * dt
     fig, (top, bottom) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
     top.plot(t, 1000 * history[:, column["leader_m"]], label="leader")
     top.plot(t, 1000 * history[:, column["follower_m"]], "--", label="follower")

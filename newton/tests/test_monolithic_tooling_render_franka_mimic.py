@@ -14,6 +14,7 @@ from scripts.monolithic_reference import render_franka_mimic, run_franka_mimic
 def _record(path, samples, replay=(), verdict="PASS"):
     record = {
         "verdict": verdict,
+        "dt": run_franka_mimic.DT,
         "columns": run_franka_mimic.COLUMNS,
         "samples": samples,
         "replay_samples": list(replay),
@@ -39,6 +40,15 @@ class TestRenderFrankaMimic(unittest.TestCase):
             record = Path(directory) / "incomplete.json"
             record.write_text(json.dumps({"verdict": "INCOMPLETE"}))
             with self.assertRaisesRegex(ValueError, "no samples"):
+                render_franka_mimic.render(record)
+
+    def test_record_without_dt_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = _record(Path(directory) / "old.json", [[0.0] * len(run_franka_mimic.COLUMNS)])
+            data = json.loads(record.read_text())
+            del data["dt"]
+            record.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "dt"):
                 render_franka_mimic.render(record)
 
     def test_mismatched_columns_are_refused(self):

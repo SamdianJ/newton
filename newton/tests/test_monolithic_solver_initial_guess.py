@@ -33,14 +33,27 @@ TET_GUESSES = ("velocity", "feasible_velocity", "previous_position")
 
 @contextlib.contextmanager
 def _first_iterates(run, record):
-    """Call ``record()`` at every step's first Newton iterate (after all producers seeded the accepted state)."""
-    iterate = run._iterate_articulation
+    """Call ``record()`` at every step's first Newton iterate (after all producers seeded the accepted state).
+
+    Each ``run.step`` must reach exactly one first iterate, so the records stay aligned with the steps (a restart
+    inside a step would otherwise shift them).
+    """
+    iterate, step = run._iterate_articulation, run.step
+    calls = [0]
 
     def start(dt):
+        calls[0] += 1
         record()
         return iterate(dt)
 
-    with patch.object(run, "_iterate_articulation", side_effect=start):
+    def one_step(*args, **kwargs):
+        calls[0] = 0
+        result = step(*args, **kwargs)
+        if calls[0] != 1:
+            raise AssertionError(f"a step reached {calls[0]} first iterates, expected 1")
+        return result
+
+    with patch.object(run, "_iterate_articulation", side_effect=start), patch.object(run, "step", side_effect=one_step):
         yield
 
 
@@ -53,8 +66,8 @@ def _assert_converged(test, run, message=""):
 # Joint initial guess -------------------------------------------------------------------------------------------
 
 
-def _slider(device, *, mass=0.5, ke=400.0, kd=4.0, contact=False):
-    """A world prismatic joint along z at 0.05 m with a POSITION_VELOCITY drive (effort limit 1e6 N).
+def _slider(device, *, mass=0.5, ke=400.0, kd=4.0, effort=1e6, contact=False):
+    """A world prismatic joint along z at 0.05 m with a POSITION_VELOCITY drive (effort limit ``effort`` [N]).
 
     With ``contact`` a massless 10 mm sphere on the link starts touching a ground plane, under gravity.
     """
@@ -70,7 +83,7 @@ def _slider(device, *, mass=0.5, ke=400.0, kd=4.0, contact=False):
     )
     builder.add_articulation([joint])
     builder.joint_target_mode[0] = int(newton.JointTargetMode.POSITION_VELOCITY)
-    builder.joint_target_ke[0], builder.joint_target_kd[0], builder.joint_effort_limit[0] = ke, kd, 1e6
+    builder.joint_target_ke[0], builder.joint_target_kd[0], builder.joint_effort_limit[0] = ke, kd, effort
     if contact:
         builder.add_shape_sphere(body, radius=0.01, cfg=builder.ShapeConfig(density=0.0))
         builder.joint_q[0] = -0.04
@@ -196,71 +209,106 @@ def test_drive_seed_precedes_mimic_expansion(test, device):
             np.testing.assert_allclose(trajectories[guess], trajectories["velocity"], atol=atol, err_msg=guess)
 
 
+def _expected_drive_seed(s, *, mass, gravity, ke, kd, effort, qt, balance):
+    """The seed increment of ``_drive_predictor`` for one prismatic joint along z (no armature, damping or joint force):
+    the backward-Euler motor solve, its effort clamp, and with ``balance`` the contact correction. Returns
+    (increment, branch) with branch "none" (no correction), "same_sign" (a valid reaction that does not oppose the
+    motion), "corrected" or "clamped"."""
+    inertia_diagonal = mass / H**2
+    slope = ke + kd / H
+    rhs = mass * s["v"] / H + gravity * mass
+    drive = ke * (qt - s["q"])
+    delta = (rhs + drive) / (inertia_diagonal + slope)
+    motor = drive - slope * delta
+    saturated = abs(motor) > effort
+    if saturated:
+        delta = (rhs + np.clip(motor, -effort, effort)) / inertia_diagonal
+    if not balance or s["valid"] != 1:
+        return delta, "none"
+    if not s["reaction"] * delta < 0:
+        return delta, "same_sign" if s["reaction"] != 0 else "none"
+    correction = s["reaction"] / (inertia_diagonal if saturated else inertia_diagonal + slope)
+    clamped = abs(correction) >= abs(delta)
+    return delta + np.clip(correction, -abs(delta), abs(delta)), "clamped" if clamped else "corrected"
+
+
 def test_contact_balanced_seed_arrests_motion_into_contact(test, device):
-    """A light slider (50 g) driven 40 mm below a ground plane presses its sphere into the ground.
+    """A light slider (50 g) driven 40 mm below a ground plane presses its sphere into the ground, then is driven
+    50 mm above it and lifts off.
 
-    At every step the seeds match their formulas: the drive seed delta = (m v / h - m g + kp (q_t - q)) /
-    (m / h^2 + kp + kd / h); the balanced seed adds clamp(R / (m / h^2 + kp + kd / h), -|delta|, |delta|) when the
-    previous step's valid contact reaction R on the joint opposes delta, and equals delta otherwise. The
-    correction applies on some steps and saturates the clamp on some (the seed stays at q_n). Where it applies the
-    balanced seed lies between q_n and q_n + delta and is no farther from the published state than the drive
-    seed. Both options publish the same trajectory.
+    At every step the seeds match the predictor's formula (``_expected_drive_seed``): the backward-Euler motor
+    solve, clamped at the effort limit, plus, for ``contact_balanced_drive``, clamp(R / tangent, -|delta|, |delta|)
+    when the previous step's valid contact reaction R on the joint opposes delta, with the tangent losing the drive
+    slope when the motor saturates. Every branch is reached: a correction inside the clamp, a clamped one (the
+    seed stays at q_n), and a valid reaction that does not oppose the lift-off (no correction), with an unsaturated
+    and a saturated (0.3 N) motor. Where the correction applies the balanced seed is no farther from the published
+    state than the drive seed. Both options publish the same trajectory.
     """
-    model = _slider(device, mass=0.05, ke=100.0, kd=5.0, contact=True)
-    target = -0.08
-    # The Model's FP32 inputs, as the kernel reads them.
-    mass, gravity = float(model.body_mass.numpy()[0]), float(model.gravity.numpy().ravel()[2])
-    ke, kd = float(model.joint_target_ke.numpy()[0]), float(model.joint_target_kd.numpy()[0])
-    diagonal = mass / H**2 + ke + kd / H
-    for precision in PRECISIONS:
-        trajectories = {}
-        for guess in JOINT_GUESSES[1:]:
-            with test.subTest(precision=precision, guess=guess):
-                run = _joint_solver(model, precision, guess, contact_stiffness=1e8)
-                state, control = run.create_state(dt=H), model.control()
-                control.joint_target_q.assign(np.array([target], dtype=np.float32))
-                qt = float(control.joint_target_q.numpy()[0])
-                steps = []
+    for effort in (1e6, 0.3):
+        model = _slider(device, mass=0.05, ke=100.0, kd=5.0, effort=effort, contact=True)
+        # The Model's FP32 inputs, as the kernel reads them.
+        mass, gravity = float(model.body_mass.numpy()[0]), float(model.gravity.numpy().ravel()[2])
+        ke, kd = float(model.joint_target_ke.numpy()[0]), float(model.joint_target_kd.numpy()[0])
+        limit = float(model.joint_effort_limit.numpy()[0])
+        for precision in PRECISIONS:
+            trajectories = {}
+            for guess in JOINT_GUESSES[1:]:
+                with test.subTest(effort=effort, precision=precision, guess=guess):
+                    run = _joint_solver(model, precision, guess, contact_stiffness=1e8)
+                    state, control = run.create_state(dt=H), model.control()
+                    steps, targets = [], []
 
-                def record(run=run, state=state, steps=steps):
-                    history = state._monolithic_coupled
-                    steps.append(
-                        {
-                            "seed": float(run._accepted.joint_q.numpy()[0]),
-                            "q": float(state.joint_q.numpy()[0]),
-                            "v": float(state.joint_qd.numpy()[0]),
-                            "reaction": float(history.contact_joint_force.numpy()[0]),
-                            "valid": int(history.force_valid.numpy()[0]),
-                        }
-                    )
+                    def record(run=run, state=state, steps=steps):
+                        history = state._monolithic_coupled
+                        steps.append(
+                            {
+                                "seed": float(run._accepted.joint_q.numpy()[0]),
+                                "q": float(state.joint_q.numpy()[0]),
+                                "v": float(state.joint_qd.numpy()[0]),
+                                "reaction": float(history.contact_joint_force.numpy()[0]),
+                                "valid": int(history.force_valid.numpy()[0]),
+                            }
+                        )
 
-                with _first_iterates(run, record):
-                    for _ in range(15):
-                        run.step(state, state, control, dt=H)
-                        _assert_converged(test, run)
-                        steps[-1]["published"] = float(state.joint_q.numpy()[0])
-                trajectories[guess] = np.array([s["published"] for s in steps])
-                corrected = clamped = 0
-                for i, s in enumerate(steps):
-                    delta = (mass * s["v"] / H + gravity * mass + ke * (qt - s["q"])) / diagonal
-                    expected = delta
-                    if guess == "contact_balanced_drive" and s["valid"] == 1 and s["reaction"] * delta < 0:
-                        correction = s["reaction"] / diagonal
-                        clamped += abs(correction) >= abs(delta)
-                        expected = delta + np.clip(correction, -abs(delta), abs(delta))
-                        corrected += 1
-                        test.assertLessEqual(abs(s["seed"] - s["published"]), abs(s["q"] + delta - s["published"]), i)
-                    # Measured worst errors: 3e-18 m (FP64) and 0.5 FP32 rounding units of q (FP32).
-                    tolerance = 1e-15 if precision == "fp64" else 2 * abs(float(np.spacing(np.float32(s["q"]))))
-                    test.assertAlmostEqual(s["seed"] - s["q"], expected, delta=tolerance, msg=f"step {i}")
-                if guess == "contact_balanced_drive":
-                    test.assertGreater(corrected, 0)
-                    test.assertGreater(clamped, 0)
-        # Measured: 3.5e-10 m (FP64), 1.1e-8 m (FP32, three rounding units of the 40 mm coordinate).
-        tolerance = 2e-9 if precision == "fp64" else 2e-7
-        np.testing.assert_allclose(
-            trajectories["contact_balanced_drive"], trajectories["implicit_drive"], rtol=0, atol=tolerance
-        )
+                    with _first_iterates(run, record):
+                        for i in range(16):
+                            control.joint_target_q.assign(np.array([-0.08 if i < 11 else 0.0], dtype=np.float32))
+                            targets.append(float(control.joint_target_q.numpy()[0]))
+                            run.step(state, state, control, dt=H)
+                            _assert_converged(test, run, f"step {i}")
+                            steps[-1]["published"] = float(state.joint_q.numpy()[0])
+                    trajectories[guess] = np.array([s["published"] for s in steps])
+                    branches = []
+                    for i, (s, qt) in enumerate(zip(steps, targets, strict=True)):
+                        expected, branch = _expected_drive_seed(
+                            s,
+                            mass=mass,
+                            gravity=gravity,
+                            ke=ke,
+                            kd=kd,
+                            effort=limit,
+                            qt=qt,
+                            balance=guess == "contact_balanced_drive",
+                        )
+                        branches.append(branch)
+                        if branch in ("corrected", "clamped"):
+                            free, _ = _expected_drive_seed(
+                                s, mass=mass, gravity=gravity, ke=ke, kd=kd, effort=limit, qt=qt, balance=False
+                            )
+                            test.assertLessEqual(
+                                abs(s["seed"] - s["published"]), abs(s["q"] + free - s["published"]), f"step {i}"
+                            )
+                        # Measured worst errors: 3e-18 m (FP64) and 0.5 FP32 rounding units of q (FP32).
+                        tolerance = 1e-15 if precision == "fp64" else 2 * abs(float(np.spacing(np.float32(s["q"]))))
+                        test.assertAlmostEqual(s["seed"] - s["q"], expected, delta=tolerance, msg=f"step {i} {branch}")
+                    if guess == "contact_balanced_drive":
+                        for branch in ("corrected", "clamped", "same_sign"):
+                            test.assertIn(branch, branches)
+            # Measured: 3.5e-10 m (FP64), 1.1e-8 m (FP32, three rounding units of the 40 mm coordinate).
+            tolerance = 2e-9 if precision == "fp64" else 2e-7
+            np.testing.assert_allclose(
+                trajectories["contact_balanced_drive"], trajectories["implicit_drive"], rtol=0, atol=tolerance
+            )
 
 
 # Tet initial guess ---------------------------------------------------------------------------------------------
@@ -378,8 +426,7 @@ def test_feasible_velocity_limits_an_inverting_seed(test, device):
     seed's displacement and velocity (det F 0.5, rejected mask 1: only the full seed failed) and the step
     converges, as from ``previous_position``, to the same state with det F above the guard. At -40 m/s the
     full and half seeds fail (mask 3) and the seed is a quarter. The seed scale is the largest of 1, 1/2, 1/4,
-    1/8 whose det F stays above the guard (zero if none does), checked on the host. One mask covers every tet:
-    the whole particle seed is scaled together, not per tet.
+    1/8 whose det F stays above the guard (zero if none does), checked on the host.
 
     Measured on CPU: 11 Newton iterations (FP64), 7 (FP32) in the first step, so the iteration budget is 30;
     |x_feasible - x_previous| 1.3e-8 m (FP64), 9.2e-7 m (FP32); the tolerances are 1e-6 m and 1e-5 m.
