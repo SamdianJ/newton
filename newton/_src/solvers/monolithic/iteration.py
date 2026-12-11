@@ -227,12 +227,15 @@ def iterate(solver, dt):
                 self._metrics["line_search_iterations"] += 1
                 problem.candidate(alpha, dt)
                 trial = problem.evaluate_trial(dt)
-                if trial is None or not problem.domain(self._accepted, self._trial):
+                if trial is None:
+                    continue
+                # Domain, merit, step statistics and representability of the trial, read together (None: it left
+                # a domain).
+                metrics = problem.trial_metrics(residual, eps)
+                if metrics is None:
                     continue
                 te, _, ta = trial
-                trial_value = problem.merit()
-                effective = problem.difference(self._accepted, self._trial)
-                slope_dot, weighted, moved = problem.trial_summary(residual, effective)
+                trial_value, slope_dot, weighted, moved, trial_small = metrics
                 slope = slope_dot / alpha
                 # Rounding allowances in the selected precision for energy, merit and slope.
                 allowance = native(128) * eps
@@ -279,7 +282,7 @@ def iterate(solver, dt):
                 if passes:
                     problem.record_step(moved)
                     # No coordinate changed by more than its rounding: further iterations cannot move.
-                    small = problem.unrepresentable(effective, eps)
+                    small = trial_small
                     problem.accept()
                     self._metrics["accepted_alpha"] = alpha
                     accepted = True

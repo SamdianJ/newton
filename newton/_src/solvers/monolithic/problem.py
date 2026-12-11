@@ -38,6 +38,44 @@ def _copy_flag(source: wp.array[int], index: int, flags: wp.array[int]):
     flags[index] = source[0]
 
 
+@wp.kernel
+def _pack_evaluation(
+    flags: wp.array[int], energy: wp.array2d[Any], minimum: wp.array[Any], packet: wp.array[wp.float64]
+):
+    """The host packet of one evaluation: check flags, reduced energy and absolute energy, min det F (FP64 holds
+    every int flag and FP32 value exactly)."""
+    i = wp.tid()
+    n = flags.shape[0]
+    if i < n:
+        packet[i] = wp.float64(flags[i])
+    elif i < n + 2:
+        packet[i] = wp.float64(energy[0, i - n])
+    else:
+        packet[i] = wp.float64(minimum[i - n - 2])
+
+
+@wp.kernel
+def _pack_trial(
+    domain: wp.array[int],
+    moved: wp.array[int],
+    square_sum: wp.array[Any],
+    rows: wp.array2d[Any],
+    packet: wp.array[wp.float64],
+):
+    """The host packet of one trial after its evaluation: domain flag, count of rows that moved by more than their
+    rounding, merit square sum, per-group step sums."""
+    i = wp.tid()
+    if i == 0:
+        packet[i] = wp.float64(domain[0])
+    elif i == 1:
+        packet[i] = wp.float64(moved[0])
+    elif i == 2:
+        packet[i] = wp.float64(square_sum[0])
+    else:
+        j = i - 3
+        packet[i] = wp.float64(rows[j / rows.shape[1], j % rows.shape[1]])
+
+
 @dataclass(frozen=True)
 class Assessment:
     """Physical row convergence, normalized merit and sufficient linear accuracy."""
@@ -112,6 +150,19 @@ class _MonolithicProblem:
         )
         self.flags = wp.zeros(1 + len(self.checks), dtype=int, device=solver.model.device)
         self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
+        # One host read per evaluation and one per trial (P10b W2a): the values travel in FP64 packets, through
+        # pinned host buffers on CUDA.
+        self._evaluation_packet = wp.zeros(
+            self.flags.size + 2 + self._min_det_f().size, dtype=wp.float64, device=solver.model.device
+        )
+        self._trial_packet = wp.zeros(
+            3 + solver._group_reduction.result.size, dtype=wp.float64, device=solver.model.device
+        )
+        pinned = solver.model.device.is_cuda
+        self._evaluation_host, self._trial_host = (
+            wp.zeros_like(packet, device="cpu", pinned=True) if pinned else None
+            for packet in (self._evaluation_packet, self._trial_packet)
+        )
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
         self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
         self.dt = wp.zeros(1, dtype=solver._dtype, device=solver.model.device)
@@ -385,6 +436,77 @@ class _MonolithicProblem:
         merit = native(np.sqrt(merit_square / native(max(1, criterion.tau.size))))
         return Assessment(bool(ratios[0] <= 1), merit, caps)
 
+    def _min_det_f(self):
+        """The tet evaluation's min det F: one value, or one per tet when there are several."""
+        tet = self.solver._tet
+        per_tet = getattr(tet, "tet_min_det_f", None)
+        return tet.min_det_f if per_tet is None else per_tet
+
+    @staticmethod
+    def _read(packet, host):
+        """One blocking read of a device packet; on CUDA through its pinned host buffer, whose values the caller
+        uses before the next read of the same packet."""
+        if host is None:
+            return packet.numpy()
+        wp.copy(host, packet)
+        wp.synchronize_stream(wp.get_stream(packet.device))
+        return host.numpy()
+
+    def trial_metrics(self, residual, eps):
+        """After a trial evaluation: whether the trial stayed in every local domain, its merit, the slope, noise
+        scale and per-group motion of the step, and whether no row moved by more than its rounding (``eps`` times
+        the coordinate magnitude), computed together and read in one packet. None when the trial left a domain (its
+        other values were computed and are not used)."""
+        solver = self.solver
+        criterion, reduction, native = solver._criterion, solver._group_reduction, solver._numpy_dtype
+        accepted, trial, effective = solver._accepted, solver._trial, solver._effective_device
+        packet = self._trial_packet
+        rows = [residual, solver._linear.scale, solver._delta, effective, solver._row_terms]
+        moved_rows = [effective, solver._coordinates, solver._dtype(eps), solver._unrepresentable]
+
+        def execute():
+            self.domain_flags.zero_()
+            for producer in self.producers:
+                producer.domain(solver, accepted, trial, self.domain_flags)
+            criterion.assess(solver._complete_r)
+            for producer in self.owners:
+                producer.difference(solver, accepted, trial, effective)
+            wp.launch(iteration_device.trial_rows, residual.size, rows, device=solver.model.device)
+            reduction.reduce(solver._row_terms)
+            solver._unrepresentable.zero_()
+            wp.launch(iteration_device.unrepresentable_rows, effective.size, moved_rows, device=solver.model.device)
+            wp.launch(
+                _pack_trial,
+                packet.size,
+                [self.domain_flags, solver._unrepresentable, criterion.square_sum, reduction.result, packet],
+                device=solver.model.device,
+            )
+
+        buffers = [
+            *self._buffers(accepted),
+            *self._buffers(trial),
+            self.domain_flags,
+            solver._complete_r,
+            *criterion.buffers(),
+            *rows,
+            *reduction.buffers(),
+            solver._coordinates,
+            solver._unrepresentable,
+            packet,
+        ]
+        solver._graphs.run("nonlinear_trial_metrics", (float(eps),), buffers, execute)
+        values = self._read(packet, self._trial_host)
+        if values[0]:
+            return None
+        small = not bool(values[1])
+        merit = native(np.sqrt(native(values[2]) / native(max(1, criterion.tau.size))))
+        sums = values[3:].reshape(reduction.result.shape).astype(native)
+        # Global statistics retain scaled motion; rigid groups report physical
+        # COM/rotation increments, as in the existing publication contract.
+        squares = np.where(self._step_physical, sums[:, 3], sums[:, 2])
+        moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
+        return merit, sums[0, 0], sums[0, 1], moved, small
+
     def merit(self):
         solver, criterion = self.solver, self.solver._criterion
         criterion.assess(solver._complete_r)
@@ -622,15 +744,29 @@ class _MonolithicProblem:
                 wp.launch(state_checks.finite, values.size, [values, self.flags, 0], device=solver.model.device)
             for index, (flags, _, _) in enumerate(self.checks, 1):
                 wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
+            wp.launch(
+                _pack_evaluation,
+                packet.size,
+                [self.flags, self.energy_reduction.result, minimum, packet],
+                device=solver.model.device,
+            )
 
+        minimum, packet = self._min_det_f(), self._evaluation_packet
+        if packet.size != self.flags.size + 2 + minimum.size:
+            raise RuntimeError(
+                f"min det F storage changed size to {minimum.size} after the evaluation packet was built"
+            )
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+        result_buffers += [minimum, packet]
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)
         solver._graphs.run(
             "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
         )
-        flags = self.flags.numpy()
+        values = self._read(packet, self._evaluation_host)
+        count, native = self.flags.size, solver._numpy_dtype
+        flags = values[:count].astype(np.int64)
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 code = int(flags[index])
@@ -645,18 +781,17 @@ class _MonolithicProblem:
                     # The first failed check is raised; the finiteness flag and later checks may hide behind it.
                     concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
                 )
-        energy, absolute = self.energy_reduction.result.numpy()[0]
+        energy, absolute = native(values[count]), native(values[count + 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
-        per_tet = getattr(solver._tet, "tet_min_det_f", None)
-        if per_tet is None:
-            solver._metrics["min_det_f"] = float(solver._tet.min_det_f.numpy()[0])
+        minima = values[count + 2 :].astype(native)
+        if getattr(solver._tet, "tet_min_det_f", None) is None:
+            solver._metrics["min_det_f"] = float(minima[0])
         else:
-            # Several tets: one read of the min det F of each tet k (diagnostic); the global value is their exact
-            # minimum (the tet evaluation does not write min_det_f then).
-            values = per_tet.numpy()
-            solver._metrics["min_det_f"] = float(values.min())
-            solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in values)
+            # Several tets: the min det F of each tet k (diagnostic); the global value is their exact minimum (the
+            # tet evaluation does not write min_det_f then).
+            solver._metrics["min_det_f"] = float(minima.min())
+            solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in minima)
         solver._current_state = state
         solver._settle_cable_gauges()
         return energy, solver._complete_r, absolute
@@ -668,6 +803,8 @@ def _declare_overloads():
         scalars = wp.array[dtype]
         scalars2d = wp.array2d[dtype]
         wp.overload(_energy_terms, {"values": scalars, "absolute": scalars, "terms": scalars2d})
+        wp.overload(_pack_evaluation, {"energy": scalars2d, "minimum": scalars})
+        wp.overload(_pack_trial, {"square_sum": scalars, "rows": scalars2d})
 
 
 _declare_overloads()
