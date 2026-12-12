@@ -7,8 +7,9 @@ packet whose values match the device arrays it gathers.
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory,
 issued from ``problem.py``, ``iteration.py`` or ``iteration_device.py`` (the innermost such frame of the call). A
 read moved into a helper module or done through ``array.assign`` would not be counted: the bound covers the problem
-layer's own reads. Reads of the contact pool, the contact diagnostics, cable producers and gauges (W2a part b) are
-not counted here; a round of assembly and assessment (part c) is bounded by its own test, counting every module."""
+layer's own reads. A round of assembly and assessment (part c), a candidate refresh and a whole evaluation (part b:
+the contact pool, the contact diagnostics and the contact producers' status) are bounded by their own tests, counting
+every module."""
 
 import traceback
 import unittest
@@ -319,6 +320,150 @@ def reads_per_round(run, steps, state, control, dt):
     return rounds, total[0]
 
 
+def reads_per_call(run, steps, state, control, dt, name):
+    """Blocking reads (any module) in each outermost call of ``problem.<name>`` that captures no new CUDA graph, and
+    the number of calls, captured or not."""
+    device, problem = run.model.device, run._problem
+    calls, depth, reading, captured, total = [], [0], [False], [False], [0]
+    numpy_original, copy_original = wp.array.numpy, wp.copy
+    original = getattr(problem, name)
+    run_segment = segment_graph._SegmentGraphCache.run
+
+    def segment(cache, key, *args, **kwargs):
+        before = cache.captures[key]
+        try:
+            return run_segment(cache, key, *args, **kwargs)
+        finally:
+            captured[0] |= cache.captures[key] != before
+
+    def numpy(array, *args, **kwargs):
+        if depth[0] and array.device == device and not reading[0]:
+            calls[-1] += 1
+        previous, reading[0] = reading[0], True
+        try:
+            return numpy_original(array, *args, **kwargs)
+        finally:
+            reading[0] = previous
+
+    def copy(dest, src, *args, **kwargs):
+        if depth[0] and src.device.is_cuda and not dest.device.is_cuda and not reading[0]:
+            calls[-1] += 1
+        return copy_original(dest, src, *args, **kwargs)
+
+    def scoped(*args, **kwargs):
+        if not depth[0]:
+            calls.append(0)
+            captured[0] = False
+        depth[0] += 1
+        try:
+            return original(*args, **kwargs)
+        finally:
+            depth[0] -= 1
+            if not depth[0]:
+                total[0] += 1
+                if captured[0]:
+                    calls.pop()
+
+    with (
+        patch.object(wp.array, "numpy", numpy),
+        patch.object(wp, "copy", copy),
+        patch.object(segment_graph._SegmentGraphCache, "run", segment),
+        patch.object(problem, name, scoped),
+    ):
+        for _ in range(steps):
+            run.step(state, state, control, dt=dt)
+    return calls, total[0]
+
+
+def bounded_reads(test, device, name, limits):
+    for scene, limit in limits.items():
+        for precision in ("fp64", "fp32"):
+            with test.subTest(scene=scene, precision=precision):
+                run, state, control, dt, steps = ROUND_SCENES[scene](device, precision)
+                calls, total = reads_per_call(run, steps, state, control, dt, name)
+                test.assertGreaterEqual(2 * len(calls), total, f"{len(calls)} of {total} calls without a capture")
+                test.assertLessEqual(max(calls), limit, calls)
+
+
+def test_one_read_per_candidate_refresh(test, device):
+    """A spatial candidate refresh reads once: the query count (it chooses the sort span) with the selection flags,
+    the mode counts (they choose the evaluation batches) and the dropped candidates. Cable contact reads its own
+    candidate count, which bounds its work."""
+    bounded_reads(test, device, "refresh", {"coupled": 1, "rigid": 1, "cable": 2})
+
+
+def test_two_reads_per_evaluation(test, device):
+    """An evaluation reads twice: the contact pool counts (they choose its finishing sorts), then the evaluation
+    packet with the contact diagnostics, the status of every contact producer and the cable gauge summary."""
+    bounded_reads(test, device, "evaluate", {"coupled": 2, "rigid": 2, "cable": 2})
+
+
+def test_contact_failures_keep_their_order(test, device):
+    """An incomplete contact evaluation, invalid angular friction records and a nonfinite residual fail the step
+    with their own status and reason; with several, the first in the original order (the contact producers in
+    their order, then the evaluation's own checks) reports."""
+
+    def tainted(run):
+        contact = run._contact
+        begin = contact.begin_step
+
+        def begin_tainted(*args, **kwargs):
+            result = begin(*args, **kwargs)
+            contact._tainted = True
+            return result
+
+        return [patch.object(contact, "begin_step", begin_tainted)]
+
+    def angular(run):
+        producer = next(p for p in run._problem.interactions if hasattr(p, "friction"))
+        friction = producer.friction
+        evaluate = friction.evaluate
+
+        def invalid(*args, **kwargs):
+            result = evaluate(*args, **kwargs)
+            friction.pool.status[2:3].fill_(1)
+            return result
+
+        return [patch.object(friction, "evaluate", invalid)]
+
+    def nonfinite(run):
+        producer = run._problem.interactions[-1]
+        evaluate = producer.evaluate
+
+        def poisoned(solver, state, dt, residual, **kwargs):
+            evaluate(solver, state, dt, residual, **kwargs)
+            residual[:1].fill_(float("nan"))
+
+        return [patch.object(producer, "evaluate", poisoned)]
+
+    overflow = ("CONTACT_OVERFLOW", "Incomplete contact evaluation")
+    records = ("NONFINITE", "Invalid angular friction records")
+    residual = ("NONFINITE", "Nonfinite coupled E/r")
+    cases = (
+        ("tainted", (tainted,), overflow),
+        ("angular", (angular,), records),
+        ("nonfinite", (nonfinite,), residual),
+        ("tainted before angular", (tainted, angular), overflow),
+        ("tainted before nonfinite", (tainted, nonfinite), overflow),
+        ("angular before nonfinite", (angular, nonfinite), records),
+    )
+    for precision in ("fp64", "fp32"):
+        for name, injections, (status, reason) in cases:
+            with test.subTest(precision=precision, case=name):
+                run, state, control, dt, _ = rigid(device, precision)
+                before = state.body_q.numpy().copy()
+                with ExitStack() as stack:
+                    for injection in injections:
+                        for p in injection(run):
+                            stack.enter_context(p)
+                    run.step(state, state, control, dt=dt)
+                stats = run.last_stats
+                test.assertTrue(stats.rolled_back, stats)
+                test.assertEqual(stats.status, run.Status[status], stats)
+                test.assertIn(reason, stats.failure_reason)
+                np.testing.assert_array_equal(state.body_q.numpy(), before)
+
+
 def test_two_reads_per_assembly_and_assessment(test, device):
     """A round of assembly and assessment reads twice: the assembly flags, counts and triplet checks before the
     build (the counts choose it), then the built values, the scaling and the assessment together. On CPU the fixed
@@ -435,6 +580,9 @@ for function in (
     test_failed_check_reports_its_own_status,
     test_two_reads_per_assembly_and_assessment,
     test_assembly_failures_keep_their_order,
+    test_one_read_per_candidate_refresh,
+    test_two_reads_per_evaluation,
+    test_contact_failures_keep_their_order,
 ):
     add_function_test(TestMonolithicSolverReadbacks, function.__name__, function, devices=devices)
 
