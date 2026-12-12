@@ -82,9 +82,12 @@ def _validate_selection(
     while i < n:
         if ids[i] >= wp.uint64(limit):
             wp.atomic_or(records.flags, 0, 2)
-        # Identities out of (strictly increasing) order: a failed sort, reported apart from invalid identities.
-        if i > 0 and ids[i] <= ids[i - 1]:
+        # Identities out of order (a failed sort) and duplicates, reported apart from invalid identities as the ordered
+        # stream reports them.
+        if i > 0 and ids[i] < ids[i - 1]:
             wp.atomic_or(records.flags, 0, ORDER_FLAG)
+        if i > 0 and ids[i] == ids[i - 1]:
+            wp.atomic_or(records.flags, 0, 8)
         i += workers
 
 
