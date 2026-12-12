@@ -5,14 +5,15 @@
 packet whose values match the device arrays it gathers.
 
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory,
-issued from ``problem.py``, ``iteration.py`` or ``iteration_device.py`` (the innermost such frame of the call). A
-read moved into a helper module or done through ``array.assign`` would not be counted: the bound covers the problem
-layer's own reads. A round of assembly and assessment (part c), a candidate refresh and a whole evaluation (part b:
+issued from ``problem.py``, ``iteration.py``, ``iteration_device.py`` or ``state_checks.py`` (the innermost such frame
+of the call; the evaluation packet is read through the solver's checks). A read moved into another helper module or
+done through ``array.assign`` would not be counted: the bound covers the problem layer's own reads. A round of assembly and assessment (part c), a candidate refresh and a whole evaluation (part b:
 the contact pool, the contact diagnostics and the contact producers' status) are bounded by their own tests, counting
 every module."""
 
 import traceback
 import unittest
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,10 +24,11 @@ import warp as wp
 
 from newton._src.solvers.monolithic import iteration, segment_graph, solver_monolithic
 from newton._src.solvers.monolithic.solver_types import _StepFailure
+from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
 from newton.tests.test_monolithic_solver_final_validation import cable, coupled, rigid
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-PROBLEM_LAYER = {"problem.py", "iteration.py", "iteration_device.py"}
+PROBLEM_LAYER = {"problem.py", "iteration.py", "iteration_device.py", "state_checks.py"}
 SCENES = {"coupled": coupled, "rigid": rigid}
 #: Scenes whose rounds of assembly and assessment are bounded; cable gauges commit during the round.
 ROUND_SCENES = {**SCENES, "cable": cable}
@@ -393,25 +395,21 @@ def test_one_read_per_candidate_refresh(test, device):
 
 def test_two_reads_per_evaluation(test, device):
     """An evaluation reads twice: the contact pool counts (they choose its finishing sorts), then the evaluation
-    packet with the contact diagnostics, the status of every contact producer and the cable gauge summary."""
+    packet with the contact diagnostics, the status of every contact producer and the cable gauge summary. Where
+    spatial contact keeps its trial's results (CUDA FP32 rigid scenes), the evaluation of the accepted trial first
+    compares its inputs with that trial's (one more read, structural: equal inputs skip the contact evaluation)."""
     bounded_reads(test, device, "evaluate", {"coupled": 2, "rigid": 2, "cable": 2})
 
 
 def test_contact_failures_keep_their_order(test, device):
-    """An incomplete contact evaluation, invalid angular friction records and a nonfinite residual fail the step
-    with their own status and reason; with several, the first in the original order (the contact producers in
-    their order, then the evaluation's own checks) reports."""
+    """An incomplete contact evaluation, invalid contact records of a later producer, a nonfinite residual and an
+    incompatible cable spin fail the step with their own status and reason; with several, the first in the original
+    order (the contact producers in their order, the evaluation's own checks, then the cable gauge) reports, also
+    when a later producer raises on the host. The contact pool diagnostics are recorded as read directly."""
 
-    def tainted(run):
-        contact = run._contact
-        begin = contact.begin_step
-
-        def begin_tainted(*args, **kwargs):
-            result = begin(*args, **kwargs)
-            contact._tainted = True
-            return result
-
-        return [patch.object(contact, "begin_step", begin_tainted)]
+    def dropped(run):
+        # Built with one contact factor: the spatial pool drops complete contacts.
+        return []
 
     def angular(run):
         producer = next(p for p in run._problem.interactions if hasattr(p, "friction"))
@@ -425,6 +423,33 @@ def test_contact_failures_keep_their_order(test, device):
 
         return [patch.object(friction, "evaluate", invalid)]
 
+    def angular_raises(run):
+        producer = next(p for p in run._problem.interactions if hasattr(p, "friction"))
+        return [patch.object(producer.friction, "evaluate", side_effect=ValueError("injected host error"))]
+
+    def cable_records(run):
+        contact = run._cable_contact
+        evaluate = contact.evaluate
+
+        def invalid(*args, **kwargs):
+            result = evaluate(*args, **kwargs)
+            contact.pool.status[2:3].fill_(1)
+            return result
+
+        return [patch.object(contact, "evaluate", invalid)]
+
+    def spin(run):
+        graphs, gauges = run._graphs, run._gauges
+        launch = graphs.run
+
+        def incompatible(name, *args, **kwargs):
+            result = launch(name, *args, **kwargs)
+            if name == "cable_gauge_qualify":
+                gauges.summary.fill_(1.0)
+            return result
+
+        return [patch.object(graphs, "run", incompatible)]
+
     def nonfinite(run):
         producer = run._problem.interactions[-1]
         evaluate = producer.evaluate
@@ -436,22 +461,30 @@ def test_contact_failures_keep_their_order(test, device):
         return [patch.object(producer, "evaluate", poisoned)]
 
     overflow = ("CONTACT_OVERFLOW", "Incomplete contact evaluation")
-    records = ("NONFINITE", "Invalid angular friction records")
+    angular_records = ("NONFINITE", "Invalid angular friction records")
+    cable_invalid = ("NONFINITE", "Invalid cable contact records")
     residual = ("NONFINITE", "Nonfinite coupled E/r")
+    incompatible = ("CABLE_SPIN_INCOMPATIBLE", "Cable common-angle mode has incompatible net torque")
     cases = (
-        ("tainted", (tainted,), overflow),
-        ("angular", (angular,), records),
-        ("nonfinite", (nonfinite,), residual),
-        ("tainted before angular", (tainted, angular), overflow),
-        ("tainted before nonfinite", (tainted, nonfinite), overflow),
-        ("angular before nonfinite", (angular, nonfinite), records),
+        (rigid, "dropped", (dropped,), overflow),
+        (rigid, "angular", (angular,), angular_records),
+        (rigid, "nonfinite", (nonfinite,), residual),
+        (rigid, "dropped before angular", (dropped, angular), overflow),
+        (rigid, "dropped before a host error", (dropped, angular_raises), overflow),
+        (rigid, "dropped before nonfinite", (dropped, nonfinite), overflow),
+        (rigid, "angular before nonfinite", (angular, nonfinite), angular_records),
+        (cable, "spin", (spin,), incompatible),
+        (cable, "cable records before spin", (cable_records, spin), cable_invalid),
+        (cable, "nonfinite before spin", (nonfinite, spin), residual),
     )
     for precision in ("fp64", "fp32"):
-        for name, injections, (status, reason) in cases:
+        for build, name, injections, (status, reason) in cases:
             with test.subTest(precision=precision, case=name):
-                run, state, control, dt, _ = rigid(device, precision)
-                before = state.body_q.numpy().copy()
+                options = {"contact_factor_capacity": 1} if dropped in injections else {}
+                run, state, control, dt, _ = build(device, precision, **options)
+                before = snapshot(state)
                 with ExitStack() as stack:
+                    stack.enter_context(warnings.catch_warnings(record=True))
                     for injection in injections:
                         for p in injection(run):
                             stack.enter_context(p)
@@ -460,7 +493,18 @@ def test_contact_failures_keep_their_order(test, device):
                 test.assertTrue(stats.rolled_back, stats)
                 test.assertEqual(stats.status, run.Status[status], stats)
                 test.assertIn(reason, stats.failure_reason)
-                np.testing.assert_array_equal(state.body_q.numpy(), before)
+                assert_snapshot(test, state, before)
+                if dropped in injections:
+                    pool = run._variational["contact_pool"]
+                    test.assertTrue(pool["tainted"], pool)
+                    test.assertGreater(pool["dropped"], 0, pool)
+    # A published step records the diagnostics of its last evaluation, as a direct read finds them.
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision, case="diagnostics"):
+            run, state, control, dt, _ = rigid(device, precision)
+            run.step(state, state, control, dt=dt)
+            test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+            test.assertEqual(run._variational["contact_pool"], run._contact.evaluation_diagnostics())
 
 
 def test_two_reads_per_assembly_and_assessment(test, device):
