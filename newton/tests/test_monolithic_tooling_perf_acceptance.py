@@ -1244,6 +1244,21 @@ class TestPerfTrace(unittest.TestCase):
                 record = self.chain_record()
                 self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], verdict)
 
+    def test_chain_without_the_frozen_protocol_is_refused(self):
+        """A missing frozen protocol (no stage start, no configurations) refuses the chain instead of crashing."""
+        record = self.chain_record()
+        (self.r.root / pa.FROZEN).unlink()
+        self.r.files.pop(pa.FROZEN, None)
+
+        def is_ancestor(ancestor, descendant):
+            # As git does: a commit must be named.
+            if ancestor is None or descendant is None:
+                raise TypeError("expected str, bytes or os.PathLike object, not NoneType")
+            return True
+
+        with patch.object(pa, "is_ancestor", is_ancestor):
+            self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "REFUSED")
+
     def test_chain_with_no_pr_is_fail(self):
         self.declarations.write_text(json.dumps({"order": [], "prs": {}}))
         self.assertEqual(pa.e3_chain(self.declarations, [], A_HEAD)["verdict"], "FAIL")
