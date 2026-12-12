@@ -1628,8 +1628,8 @@ class SolverMonolithic(SolverBase):
         energy, residual, absolute = self._problem.evaluate(state, dt, build_tangent=build_tangent)
         return energy, residual if device_result else residual.numpy().copy(), absolute
 
-    def _settle_cable_gauges(self):
-        self._gauges.qualify(self)
+    def _settle_cable_gauges(self, checks=None):
+        self._gauges.qualify(self, checks)
 
     def _initial_reference(self, dt, *, device_result=False):
         if self._contact_spatial:

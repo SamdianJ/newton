@@ -190,11 +190,9 @@ class _MonolithicProblem:
         self._trial_packet = wp.zeros(
             3 + solver._group_reduction.result.size, dtype=wp.float64, device=solver.model.device
         )
+        # The evaluation packet is read through the solver's checks (``evaluate``).
         pinned = solver.model.device.is_cuda
-        self._evaluation_host, self._trial_host = (
-            wp.zeros_like(packet, device="cpu", pinned=True) if pinned else None
-            for packet in (self._evaluation_packet, self._trial_packet)
-        )
+        self._trial_host = wp.zeros_like(self._trial_packet, device="cpu", pinned=True) if pinned else None
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
         self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
         self.dt = wp.zeros(1, dtype=solver._dtype, device=solver.model.device)
@@ -783,95 +781,119 @@ class _MonolithicProblem:
         reference = solver._contact_spatial and solver._contact._reference_mode
         parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
         solver._graphs.run("problem_owners", parameters, buffers, owners)
-        for producer in self.interactions:
-            producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
+        # One read after the contact pool counts: each contact producer's status, the evaluation packet and the
+        # cable gauge summary, judged in that order (as when each was read and judged in turn).
+        checks = solver._checks
+        with checks.batch():
+            for producer in self.interactions:
+                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
-        if solver._connections is not None:
-            solver._connections.prepare_residual(state)
-        check_physical_bound = self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
-        operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
-
-        def summarize():
-            solver._complete_a.zero_()
-            for producer in self.producers:
-                producer.magnitude(solver, solver._complete_a)
             if solver._connections is not None:
-                solver._connections.add_residual(solver._complete_r, solver._complete_a)
-            if solver._mimic is not None:
-                solver._mimic.reduce(solver._complete_r, solver._complete_a)
-            # Refresh packed views only after producers have written this evaluation.
-            for source, target in self._evaluation_copies.values():
-                wp.copy(target, source)
-            offset = 0
-            for energy, absolute in self.energies:
+                solver._connections.prepare_residual(state)
+            check_physical_bound = (
+                self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
+            )
+            operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
+
+            def summarize():
+                solver._complete_a.zero_()
+                for producer in self.producers:
+                    producer.magnitude(solver, solver._complete_a)
+                if solver._connections is not None:
+                    solver._connections.add_residual(solver._complete_r, solver._complete_a)
+                if solver._mimic is not None:
+                    solver._mimic.reduce(solver._complete_r, solver._complete_a)
+                # Refresh packed views only after producers have written this evaluation.
+                for source, target in self._evaluation_copies.values():
+                    wp.copy(target, source)
+                offset = 0
+                for energy, absolute in self.energies:
+                    wp.launch(
+                        _energy_terms,
+                        energy.size,
+                        [
+                            energy,
+                            energy if absolute is None else absolute,
+                            absolute is not None,
+                            offset,
+                            self.energy_terms,
+                        ],
+                        device=solver.model.device,
+                    )
+                    offset += energy.size
+                self.energy_reduction.reduce(self.energy_terms)
+                self.flags.zero_()
+                for values in (*self.finite_values, self.energy_terms.flatten()):
+                    wp.launch(state_checks.finite, values.size, [values, self.flags, 0], device=solver.model.device)
+                for index, (flags, _, _) in enumerate(self.checks, 1):
+                    wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
+
+                if check_physical_bound:
+                    criterion = solver._criterion
+                    magnitude = solver._complete_a
+                    if operator is not None:
+                        # The full check also adds the nonnegative assembled CSR terms.
+                        coordinates, magnitude = self._bound_work
+                        for producer in self.producers:
+                            producer.coordinates(solver, state, coordinates)
+                        wp.copy(magnitude, solver._complete_a)
+                        operator.add_abs_coordinates(coordinates, magnitude)
+                    wp.launch(
+                        _outside_physical_bound,
+                        solver._complete_r.size,
+                        [
+                            solver._complete_r,
+                            magnitude,
+                            criterion.physical,
+                            criterion.noise,
+                            self.flags,
+                            len(self.checks) + 1,
+                        ],
+                        device=solver.model.device,
+                    )
+
                 wp.launch(
-                    _energy_terms,
-                    energy.size,
-                    [energy, energy if absolute is None else absolute, absolute is not None, offset, self.energy_terms],
+                    _pack_evaluation,
+                    packet.size,
+                    [self.flags, self.energy_reduction.result, minimum, packet],
                     device=solver.model.device,
                 )
-                offset += energy.size
-            self.energy_reduction.reduce(self.energy_terms)
-            self.flags.zero_()
-            for values in (*self.finite_values, self.energy_terms.flatten()):
-                wp.launch(state_checks.finite, values.size, [values, self.flags, 0], device=solver.model.device)
-            for index, (flags, _, _) in enumerate(self.checks, 1):
-                wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
 
+            minimum, packet = self._min_det_f(), self._evaluation_packet
+            if packet.size != self.flags.size + 2 + minimum.size:
+                raise RuntimeError(
+                    f"min det F storage changed size to {minimum.size} after the evaluation packet was built"
+                )
+            result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
+            result_buffers += [minimum, packet]
+            if solver._connections is not None:
+                result_buffers.extend((solver._connections.full_force, solver._connections.full_magnitude))
+            if operator is not None:
+                result_buffers.extend((*self._bound_work, *operator.buffers()))
             if check_physical_bound:
-                criterion = solver._criterion
-                magnitude = solver._complete_a
-                if operator is not None:
-                    # The full check also adds the nonnegative assembled CSR terms.
-                    coordinates, magnitude = self._bound_work
-                    for producer in self.producers:
-                        producer.coordinates(solver, state, coordinates)
-                    wp.copy(magnitude, solver._complete_a)
-                    operator.add_abs_coordinates(coordinates, magnitude)
-                wp.launch(
-                    _outside_physical_bound,
-                    solver._complete_r.size,
-                    [
-                        solver._complete_r,
-                        magnitude,
-                        criterion.physical,
-                        criterion.noise,
-                        self.flags,
-                        len(self.checks) + 1,
-                    ],
-                    device=solver.model.device,
-                )
-
-            wp.launch(
-                _pack_evaluation,
-                packet.size,
-                [self.flags, self.energy_reduction.result, minimum, packet],
-                device=solver.model.device,
+                result_buffers.extend((solver._criterion.physical, solver._criterion.noise))
+            result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
+            result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
+            result_buffers.extend(flags for flags, _, _ in self.checks)
+            solver._graphs.run(
+                "problem_summary",
+                (*parameters, check_physical_bound),
+                [*buffers, *result_buffers, *self._interaction_buffers()],
+                summarize,
             )
-
-        minimum, packet = self._min_det_f(), self._evaluation_packet
-        if packet.size != self.flags.size + 2 + minimum.size:
-            raise RuntimeError(
-                f"min det F storage changed size to {minimum.size} after the evaluation packet was built"
+            judged = []
+            checks.add(
+                packet, lambda values: judged.append(self._judge_evaluation(state, values, check_physical_bound))
             )
-        result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
-        result_buffers += [minimum, packet]
-        if solver._connections is not None:
-            result_buffers.extend((solver._connections.full_force, solver._connections.full_magnitude))
-        if operator is not None:
-            result_buffers.extend((*self._bound_work, *operator.buffers()))
-        if check_physical_bound:
-            result_buffers.extend((solver._criterion.physical, solver._criterion.noise))
-        result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
-        result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
-        result_buffers.extend(flags for flags, _, _ in self.checks)
-        solver._graphs.run(
-            "problem_summary",
-            (*parameters, check_physical_bound),
-            [*buffers, *result_buffers, *self._interaction_buffers()],
-            summarize,
-        )
-        values = self._read(packet, self._evaluation_host)
+            # The cable gauge summary is judged after the evaluation's own checks.
+            solver._settle_cable_gauges(checks)
+            checks.run()
+        energy, absolute = judged[0]
+        return energy, solver._complete_r, absolute
+
+    def _judge_evaluation(self, state, values, check_physical_bound):
+        """Judge the evaluation packet ``values``: the first failed check, the reduced energy and min det F."""
+        solver = self.solver
         count, native = self.flags.size, solver._numpy_dtype
         flags = values[:count].astype(np.int64)
         for index, (source, statuses, message) in enumerate(self.checks, 1):
@@ -902,8 +924,7 @@ class _MonolithicProblem:
             solver._metrics["min_det_f"] = float(minima.min())
             solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in minima)
         solver._current_state = state
-        solver._settle_cable_gauges()
-        return energy, solver._complete_r, absolute
+        return energy, absolute
 
 
 def _declare_overloads():

@@ -81,6 +81,7 @@ def test_grouped_candidates(test, device, *, mesh=False):
         np.testing.assert_array_equal(expected, np.flatnonzero(samples.faces.numpy() == 0))
         # Compare the unchanged general query, including its outward FP32 conversion.
         spatial.query.update(spatial.face_lo, spatial.face_hi, spatial.target_lo, spatial.target_hi, sort=False)
+        spatial._select()
         spatial._order(spatial.capacity)
         np.testing.assert_array_equal(spatial.identities.numpy()[: int(spatial.count.numpy()[0])], expected)
         query(solver, state)
@@ -88,6 +89,7 @@ def test_grouped_candidates(test, device, *, mesh=False):
         values = [a.numpy().copy() for a in (contact.energy, contact.residual)]
         matrix = batch_matrix(contact._batch)
         spatial.query.update(spatial.face_lo, spatial.face_hi, spatial.target_lo, spatial.target_hi, sort=False)
+        spatial._select()
         spatial._order(spatial.capacity)
         inputs, options = native_inputs(solver, state)
         contact.evaluate(*inputs, dt=0.001, **options)
@@ -133,6 +135,7 @@ def test_grouped_candidates(test, device, *, mesh=False):
                 test.assertEqual(int(spatial.count.numpy()[0]), len(expected))
                 np.testing.assert_array_equal(spatial.identities.numpy()[: len(expected)], expected)
                 spatial.query.update(spatial.face_lo, spatial.face_hi, spatial.target_lo, spatial.target_hi, sort=False)
+                spatial._select()
                 spatial._order(spatial.capacity)
                 np.testing.assert_array_equal(spatial.identities.numpy()[: int(spatial.count.numpy()[0])], expected)
         test.assertEqual(pointers, [a.ptr for a in spatial.buffers()])
@@ -147,6 +150,7 @@ def test_grouped_candidates(test, device, *, mesh=False):
             test.assertEqual(len(expected), 6)
             test.assertGreater(float(spatial.target_local_hi.numpy()[0, 2]), 0.55)
             spatial.query.update(spatial.face_lo, spatial.face_hi, spatial.target_lo, spatial.target_hi, sort=False)
+            spatial._select()
             spatial._order(spatial.capacity)
             np.testing.assert_array_equal(spatial.identities.numpy()[: int(spatial.count.numpy()[0])], expected)
 

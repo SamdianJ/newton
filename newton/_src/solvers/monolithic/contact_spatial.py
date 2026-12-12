@@ -219,35 +219,32 @@ def _selection_packet(
     count: wp.array[int],
     status: wp.array[int],
     query_status: wp.array[int],
+    query_count: wp.array[int],
     dropped: wp.array[wp.int64],
     legacy: int,
     material: int,
     packet: wp.array[wp.int64],
 ):
+    """Flags, the identities below ``legacy`` and below ``material``, the selection count, the dropped candidates
+    and the query count, one thread per identity slot into a zeroed packet. Counted on the mapped identities before
+    they are sorted: the counts equal the positions a search of the sorted identities finds."""
+    i = wp.tid()
     n = count[0]
-    flag = status[0] | query_status[0]
-    if n < 0 or n > ids.shape[0]:
-        flag = flag | 1
-        n = 0
-    lo, hi = int(0), n + 0
-    while lo < hi:
-        mid = lo + (hi - lo) // 2
-        if ids[mid] < wp.uint64(legacy):
-            lo = mid + 1
-        else:
-            hi = mid
-    packet[0] = wp.int64(flag)
-    packet[1] = wp.int64(lo)
-    packet[2] = wp.int64(n - lo)
-    packet[3] = dropped[0]
-    lo, hi = int(0), n + 0
-    while lo < hi:
-        mid = lo + (hi - lo) // 2
-        if ids[mid] < wp.uint64(material):
-            lo = mid + 1
-        else:
-            hi = mid
-    packet[4] = wp.int64(lo)
+    valid = n >= 0 and n <= ids.shape[0]
+    if i == 0:
+        flag = status[0] | query_status[0]
+        if not valid:
+            flag = flag | 1
+        packet[0] = wp.int64(flag)
+        if valid:
+            packet[2] = wp.int64(n)
+        packet[3] = dropped[0]
+        packet[5] = wp.int64(query_count[0])
+    if valid and i < n:
+        if ids[i] < wp.uint64(legacy):
+            wp.atomic_add(packet, 1, wp.int64(1))
+        if ids[i] < wp.uint64(material):
+            wp.atomic_add(packet, 4, wp.int64(1))
 
 
 def _corners(lower, upper):
@@ -363,7 +360,7 @@ class _ContactSpatial:
         # Floating-root start poses; their sweep runs from here to the current roots.
         self.root_com0, self.root_rotation0 = (wp.clone(a) for a in (roots0 or k._empty_roots))
         self.status, self.count = (wp.zeros(1, dtype=int, device=self.device) for _ in range(2))
-        self.packet = wp.zeros(5, dtype=wp.int64, device=self.device)
+        self.packet = wp.zeros(6, dtype=wp.int64, device=self.device)
         self.mode_counts = None
         kinds, indices, body_com = (getattr(batch.support, n).numpy() for n in ("kinds", "indices", "com"))
         transforms, bodies, types, scales = (getattr(c, n).numpy() for n in ("transforms", "bodies", "types", "scales"))
@@ -593,6 +590,7 @@ class _ContactSpatial:
             wp.copy(target, source)
         self.count.zero_()
         self.status.zero_()
+        self.packet.zero_()
         self.mode_counts = None
 
     def _bounds(self, q, x, com, roots):
@@ -653,6 +651,14 @@ class _ContactSpatial:
         self._query(q, x, rigid_com=rigid_com, roots=roots)
         self._order(self.capacity)
 
+    def mode_bounds(self):
+        """The first identity of the shape-contact mode and of the material mode (the contact count without
+        material samples): the mode counts count the identities below each."""
+        c = self.batch.contact
+        if self.batch.material_surface is None:
+            return c.legacy_count, c.count
+        return c.legacy_count, c.legacy_count + c.actor_samples.material_start
+
     def _query(self, q, x, *, rigid_com=None, roots=None):
         self.validate_storage()
         self.mode_counts = None
@@ -702,11 +708,14 @@ class _ContactSpatial:
             )
         else:
             self.query.update(self.face_lo, self.face_hi, self.target_lo, self.target_hi, sort=False)
+        self._select()
 
-    def _order(self, span):
+    def _select(self):
+        """Map the query keys to contact identities and pack the selection's flags and counts: read once, the count
+        chooses the sort span and the mode counts the evaluation batches."""
         wp.launch(
             _map_query_keys,
-            max(1, span),
+            max(1, self.capacity),
             [
                 self.query.keys,
                 self.query.count,
@@ -721,6 +730,29 @@ class _ContactSpatial:
             device=self.device,
         )
         wp.launch(_selection_count, 1, [self.query.count, self.status, self.count], device=self.device)
+        self._summarize(self._ids)
+
+    def _summarize(self, ids):
+        """Pack the flags and counts of the selection of ``ids`` (in any order) and ``count``."""
+        self.packet.zero_()
+        wp.launch(
+            _selection_packet,
+            max(1, ids.size),
+            [
+                ids,
+                self.count,
+                self.status,
+                self.query.status,
+                self.query.count,
+                self.query.dropped,
+                *self.mode_bounds(),
+                self.packet,
+            ],
+            device=self.device,
+        )
+
+    def _order(self, span):
+        """Sort the mapped identities; ``span`` (a power of two at least the count) bounds the merge passes."""
         ids, scratch, indices, scratch_indices = self._ids, self._scratch_ids, self._indices, self._scratch_indices
         run, workers = 1, min(span, _CONTACT_WORKERS)
         while run < span:
@@ -735,26 +767,14 @@ class _ContactSpatial:
         if span and ids is not self.identities:
             wp.copy(self.identities, ids, count=span)
 
-    def check(self, *, warn=True):
-        """Freeze host batch counts once with the existing Newton status readback."""
-        wp.launch(
-            _selection_packet,
-            1,
-            [
-                self.identities,
-                self.count,
-                self.status,
-                self.query.status,
-                self.query.dropped,
-                self.batch.contact.legacy_count,
-                self.batch.contact.legacy_count + self.batch.contact.actor_samples.material_start
-                if self.batch.material_surface is not None
-                else self.batch.contact.count,
-                self.packet,
-            ],
-            device=self.device,
-        )
-        flags, left, right, dropped, middle = map(int, self.packet.numpy())
+    def read(self):
+        """The selection packet written with the query: flags, mode counts, dropped candidates, query count."""
+        return tuple(int(value) for value in self.packet.numpy())
+
+    def check(self, *, warn=True, values=None):
+        """Freeze host batch counts from the selection packet (``values`` when already read)."""
+        flags, left, count, dropped, middle, _ = self.read() if values is None else values
+        right = count - left
         self.mode_counts = (left, right) if flags == 0 else (0, 0)
         if self.batch.material_surface is not None:
             self.mode_counts = (left, middle - left, left + right - middle) if flags == 0 else (0, 0, 0)

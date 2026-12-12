@@ -289,6 +289,23 @@ def _raise_coordinates(
         wp.atomic_max(output, columns[3 * begin + j], rounding[contact])
 
 
+def _judge_pool(solver, pool, incomplete, invalid):
+    """Judge a contact pool's status (candidate overflow, dropped contacts, record flags) with the solver's pending
+    checks (``state_checks.Checks``): an incomplete evaluation (``incomplete``, a message or a function of the
+    dropped count) or invalid records fail the step. The status is copied when added, before the next evaluation
+    rewrites it."""
+
+    def judge(status):
+        overflow, dropped, flags = (int(value) for value in status)
+        if overflow or dropped:
+            message = incomplete(dropped) if callable(incomplete) else incomplete
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, message)
+        if flags:
+            raise _StepFailure(solver.Status.NONFINITE, invalid)
+
+    solver._checks.add(pool.status, judge)
+
+
 class _Producer:
     """Name, owned rows and declared policies; concrete types supply their phases."""
 
@@ -1145,11 +1162,14 @@ class ContactProducer(_Producer):
             rigid_rotation=history.rigid_rotation,
             steps=solver._contact_steps(state),
         )
-        diagnostics = {} if reference_mode else contact.evaluation_diagnostics()
         if not reference_mode:
-            solver._variational["contact_pool"] = diagnostics
-        if diagnostics.get("tainted", False):
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
+
+            def judge(diagnostics):
+                solver._variational["contact_pool"] = diagnostics
+                if diagnostics["tainted"]:
+                    raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
+
+            contact.evaluation_diagnostics(solver._checks, judge)
 
         reactions = self._reactions.bind(self._reaction_views())
 
@@ -1241,11 +1261,7 @@ class _ClothContactProducer(_Producer):
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt)
-        overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
-        if overflow or dropped:
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete cloth contact evaluation")
-        if flags:
-            raise _StepFailure(solver.Status.NONFINITE, "Invalid cloth contact records")
+        _judge_pool(solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
         reactions = self._reactions.bind(self._reaction_views())
         wp.launch(
@@ -1333,11 +1349,7 @@ class _CableContactProducer(_Producer):
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt, build_tangent)
-        overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
-        if overflow or dropped:
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete cable contact evaluation")
-        if flags:
-            raise _StepFailure(solver.Status.NONFINITE, "Invalid cable contact records")
+        _judge_pool(solver, contact.pool, "Incomplete cable contact evaluation", "Invalid cable contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
         reactions = self._reactions.bind(self._reaction_views())
         wp.launch(
@@ -1425,11 +1437,7 @@ class _AngularFrictionProducer(_Producer):
         friction.evaluate(k.jw, steps[2], steps[4], dt, build_tangent=build_tangent)
         # The pool holds every pair (capacity = pair count), so overflow and dropped records cannot occur today;
         # they still fail the step rather than drop a pair's torque silently.
-        overflow, dropped, flags = (int(value) for value in friction.pool.status.numpy())
-        if overflow or dropped:
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete angular friction evaluation")
-        if flags:
-            raise _StepFailure(solver.Status.NONFINITE, "Invalid angular friction records")
+        _judge_pool(solver, friction.pool, "Incomplete angular friction evaluation", "Invalid angular friction records")
         wp.launch(_add_values, residual.size, [friction.pool.residual.result, residual], device=solver.model.device)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
@@ -1497,11 +1505,7 @@ class _TetContactProducer(_Producer):
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt)
-        overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
-        if overflow or dropped:
-            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, contact.overflow_message(dropped))
-        if flags:
-            raise _StepFailure(solver.Status.NONFINITE, "Invalid tet contact records")
+        _judge_pool(solver, contact.pool, contact.overflow_message, "Invalid tet contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):

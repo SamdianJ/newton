@@ -220,9 +220,16 @@ class _PooledContactObjective(ContactObjective):
         self.evaluation_generation += 1
         self._evaluated = True
 
-    def evaluation_diagnostics(self):
+    def evaluation_diagnostics(self, checks=None, judge=None):
+        """The pool counts of the last evaluation and whether an evaluation of the step was incomplete: returned at
+        once, or with ``checks`` (``state_checks.Checks``) handed to ``judge`` when they are judged."""
         wp.launch(_pool_counts, 1, [self.pool.records, self._packet], device=self.model.device)
-        counts = self._packet.numpy()
+        if checks is None:
+            return self._diagnostics(self._packet.numpy())
+        checks.add(self._packet, lambda counts: judge(self._diagnostics(counts)))
+        return None
+
+    def _diagnostics(self, counts):
         self._tainted |= bool(counts[3])
         if counts[3] and not self._warned:
             warnings.warn(
@@ -477,18 +484,20 @@ class _SpatialContactObjective(_PooledContactObjective):
         selection.validate_storage()
         self.query_graphs.run(
             "contact_candidates",
-            (),
+            selection.mode_bounds(),
             (q, x, rigid_com, *(roots or ()), *selection.buffers()),
             lambda: selection._query(q, x, rigid_com=rigid_com, roots=roots),
             # BVH refit/query must not have an in-flight warmup at capture.
             warmup=False,
         )
-        count = int(selection.query.count.numpy()[0])
+        # One read: the query count chooses the sort span, the mode counts the evaluation batches.
+        values = selection.read()
+        count = values[5]
         if not 0 <= count <= selection.capacity:
             raise ValueError("Invalid spatial candidate count")
         span = min(selection.capacity, 1 << (max(1, count) - 1).bit_length())
         self.query_graphs.run("contact_candidate_order", (span,), selection.buffers(), lambda: selection._order(span))
-        dropped = selection.check(warn=False)
+        dropped = selection.check(warn=False, values=values)
         self._query_dropped += dropped
         if dropped and not self._query_warned:
             warnings.warn(
@@ -560,8 +569,8 @@ class _SpatialContactObjective(_PooledContactObjective):
             "reference_graphs": self._batch.reference_rows.graphs.summary(),
         }
 
-    def evaluation_diagnostics(self):
-        result = super().evaluation_diagnostics()
+    def _diagnostics(self, counts):
+        result = super()._diagnostics(counts)
         result["tainted"] |= bool(self._query_dropped)
         return result
 

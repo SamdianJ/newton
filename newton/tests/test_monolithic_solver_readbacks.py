@@ -238,17 +238,16 @@ def test_failed_check_reports_its_own_status(test, device):
     run, state, control, dt, _ = coupled(device)
     problem = run._problem
     run.step(state, state, control, dt=dt)
-    read = problem._read
+    judge = problem._judge_evaluation
     for index, (_source, statuses, _message) in enumerate(problem.checks, 1):
         code = next(iter(statuses), 1)
 
-        def flagged(packet, host, index=index, code=code):
-            values = np.array(read(packet, host), copy=True)
-            if packet is problem._evaluation_packet:
-                values[index] = code
-            return values
+        def flagged(state_, values, check_physical_bound, index=index, code=code):
+            values = np.array(values, copy=True)
+            values[index] = code
+            return judge(state_, values, check_physical_bound)
 
-        with test.subTest(check=index), patch.object(problem, "_read", flagged):
+        with test.subTest(check=index), patch.object(problem, "_judge_evaluation", flagged):
             with test.assertRaises(_StepFailure) as raised:
                 problem.evaluate(run._accepted, dt, build_tangent=False)
             test.assertIs(raised.exception.check, problem._check_bindings[index - 1])

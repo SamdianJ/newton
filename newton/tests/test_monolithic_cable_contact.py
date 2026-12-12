@@ -246,13 +246,13 @@ class TestMonolithicCableContact(unittest.TestCase):
             gauges = solver._gauges
             original = gauges.qualify
 
-            def qualify(owner, gauges=gauges, original=original, key=config is None):
+            def qualify(owner, checks=None, gauges=gauges, original=original, key=config is None):
                 if key not in seen:
                     raw = [block.raw.numpy()[3 * len(block.ids) :].copy() for block in owner._cables]
-                    original(owner)
+                    original(owner, checks)
                     seen[key] = (raw, gauges.blocked.numpy().copy(), gauges.pins.numpy().copy())
                     return None
-                return original(owner)
+                return original(owner, checks)
 
             gauges.qualify = qualify
             solver.step(state, state, solver.create_control(), dt=0.001)

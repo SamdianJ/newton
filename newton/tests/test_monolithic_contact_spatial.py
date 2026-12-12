@@ -411,6 +411,7 @@ def test_spatial_chunk_counts(test, device):
         if len(ids):
             spatial.identities[: len(ids)].assign(ids)
         spatial.count.fill_(len(ids))
+        spatial._summarize(spatial.identities)
         spatial.check()
         actual = []
         for mode in batch._chunks(spatial):
@@ -442,6 +443,7 @@ def test_spatial_active_order(test, device):
         spatial.query.count.fill_(count)
         span = min(spatial.capacity, 1 << (max(1, count) - 1).bit_length())
         spatial.identities.fill_(2**64 - 1)
+        spatial._select()
         spatial._order(span)
         spatial.check()
         expected = np.sort(original[np.searchsorted(dictionary, keys[:count])])

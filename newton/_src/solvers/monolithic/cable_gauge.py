@@ -204,7 +204,9 @@ class CableGauges:
             for c, offset in zip(self.cables, self.offsets, strict=True)
         ]
 
-    def qualify(self, solver):
+    def qualify(self, solver, checks=None):
+        """Qualify each cable's common spin for the evaluation just made, then remove a pinned spin's net residual.
+        With ``checks`` (``state_checks.Checks``) the summary is judged, and the residual removed, when they are."""
         if not self.cables:
             solver._cable_raw_theta_norms = {}
             return
@@ -249,7 +251,12 @@ class CableGauges:
             )
 
         solver._graphs.run("cable_gauge_qualify", (reference,), buffers, execute)
-        summary = self.summary.numpy()
+        if checks is None:
+            self._settle(solver, self.summary.numpy())
+        else:
+            checks.add(self.summary.flatten(), lambda values: self._settle(solver, values.reshape(self.summary.shape)))
+
+    def _settle(self, solver, summary):
         solver._cable_raw_theta_norms = {
             f"cable_{cable.actor.source_index}_theta": float(summary[index, 0])
             for index, cable in enumerate(self.cables)
