@@ -12,6 +12,7 @@ assembly inside the publication phase (a stopped or not reused verdict) is not c
 cable material history keep their own host checks; these scenes have none."""
 
 import contextlib
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 PRECISIONS = ("fp64", "fp32")
 INERTIA = "Articulation inertia must be positive definite on every free DOF"
+UNIT_TARGET = "Floating root joint .*: a driven root's target quaternion must be unit"
 
 
 def build(device, precision):
@@ -65,6 +67,23 @@ def build_floating(device, precision):
 
     model = floating_chain(device, edit=fixed_tree)
     run = make_solver(model, precision, pcg_mode="production", use_cuda_graph=device.is_cuda)
+    state = run.create_state(dt=0.001)
+    return model, run, state
+
+
+def build_driven_floating(device, precision):
+    """The floating chain with its root driven (its target quaternion is checked by the root snapshot)."""
+    from newton.tests.test_monolithic_joint_floating_base import make_solver  # noqa: PLC0415
+    from newton.tests.test_monolithic_joint_floating_drive import driven_chain  # noqa: PLC0415
+
+    model = driven_chain(device)
+    run = make_solver(
+        model,
+        precision,
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+        joint_terms=SolverMonolithic.JointTerms(implicit_pd=True),
+    )
     state = run.create_state(dt=0.001)
     return model, run, state
 
@@ -195,6 +214,15 @@ def test_input_errors_keep_their_order(test, device):
     def short_control(control):
         control.joint_f = wp.zeros(control.joint_f.size + 1, dtype=wp.float32, device=control.joint_f.device)
 
+    current = {}
+
+    def nonunit_root_target(control):
+        # The w component of the driven root's target quaternion (finite, so only the root snapshot sees it).
+        t = int(current["run"]._floating.target_starts.numpy()[0])
+        values = control.joint_target_q.numpy()
+        values[t + 6] = 2.0
+        control.joint_target_q.assign(values)
+
     def duplicate_drive(control):
         # A force on the driven DOF, with new targets that a copy before the check would take.
         control.joint_f.assign(np.array([1.0, 0.0], dtype=np.float32))
@@ -232,11 +260,29 @@ def test_input_errors_keep_their_order(test, device):
             lambda s, o, c: (nonfinite(s.joint_q), duplicate_drive(c)),
             "Nonfinite articulation state: joint_q",
         ),
+        ("floating: root target", lambda s, o, c: nonunit_root_target(c), UNIT_TARGET),
+        (
+            "floating: root target before forces",
+            lambda s, o, c: (nonunit_root_target(c), spatial_torque(s)),
+            UNIT_TARGET,
+        ),
+        (
+            "floating: control before root target",
+            lambda s, o, c: (nonunit_root_target(c), nonfinite(c.joint_f)),
+            "Invalid articulation control: joint_f",
+        ),
+        (
+            "floating: state before root target",
+            lambda s, o, c: (nonfinite(s.joint_q, -1), nonunit_root_target(c)),
+            "Nonfinite articulation state: joint_q",
+        ),
     )
+    builders = {"driven": build_driven, "floating": build_driven_floating}
     for precision in PRECISIONS:
         for name, edit, message in cases:
             with test.subTest(precision=precision, case=name):
-                model, run, state = (build_driven if name.startswith("driven") else build)(device, precision)
+                model, run, state = builders.get(name.split(":")[0], build)(device, precision)
+                current["run"] = run
                 out = run.create_state(dt=0.001)
                 run.step(state, out, model.control(), dt=0.001)
                 test.assertTrue(run.last_stats.converged, run.last_stats)
@@ -262,7 +308,8 @@ def test_input_errors_keep_their_order(test, device):
 def test_publication_failures_keep_their_messages_and_output(test, device):
     """A final candidate outside its domain, with non-positive inertia or nonfinite contact force fails the step
     with its own status and message, and an invalid published state raises; the first failure in the original
-    order reports, the output keeps its previous values and the next step publishes."""
+    order reports, the output keeps its previous values, the failed step records no published-step diagnostics
+    (contact force identity, floating-root saturation) and the next step publishes them."""
 
     @contextlib.contextmanager
     def final_domain(run):
@@ -302,7 +349,7 @@ def test_publication_failures_keep_their_messages_and_output(test, device):
 
         def nonfinite(state, *args, **kwargs):
             result = publish(state, *args, **kwargs)
-            force = state._monolithic_coupled.contact_particle_force
+            force = state._monolithic_coupled.contact_joint_force
             force.fill_(force.dtype(np.nan))
             return result
 
@@ -338,34 +385,38 @@ def test_publication_failures_keep_their_messages_and_output(test, device):
             False,
         ),
     )
-    for precision in PRECISIONS:
-        for name, injections, message, raises in cases:
-            with test.subTest(precision=precision, case=name):
-                model, run, state = build(device, precision)
-                out = run.create_state(dt=0.001)
-                control = model.control()
-                run.step(state, out, control, dt=0.001)
-                test.assertTrue(run.last_stats.converged, run.last_stats)
-                before, after = snapshot(state), snapshot(out)
-                with contextlib.ExitStack() as stack:
-                    for injection in injections:
-                        stack.enter_context(injection(run))
-                    if raises:
-                        with test.assertRaisesRegex(ValueError, message):
-                            run.step(state, out, control, dt=0.001)
-                    else:
+    for (scene_name, builder), precision, (name, injections, message, raises) in itertools.product(
+        (("coupled", build), ("floating", build_floating)), PRECISIONS, cases
+    ):
+        with test.subTest(scene=scene_name, precision=precision, case=name):
+            model, run, state = builder(device, precision)
+            out = run.create_state(dt=0.001)
+            control = model.control()
+            run.step(state, out, control, dt=0.001)
+            test.assertTrue(run.last_stats.converged, run.last_stats)
+            before, after = snapshot(state), snapshot(out)
+            with contextlib.ExitStack() as stack:
+                for injection in injections:
+                    stack.enter_context(injection(run))
+                if raises:
+                    with test.assertRaisesRegex(ValueError, message):
                         run.step(state, out, control, dt=0.001)
-                stats = run.last_stats
-                test.assertTrue(stats.rolled_back, stats)
-                test.assertEqual(stats.status, run.Status.NONFINITE)
-                test.assertEqual(stats.failure_reason, message)
-                if not raises:
-                    # The contact force identity is recorded only for a published force.
-                    test.assertNotIn("contact_force_generation", stats.variational)
-                assert_snapshot(test, state, before)
-                assert_snapshot(test, out, after)
-                run.step(state, out, control, dt=0.001)
-                test.assertTrue(run.last_stats.converged, run.last_stats)
+                else:
+                    run.step(state, out, control, dt=0.001)
+            stats = run.last_stats
+            test.assertTrue(stats.rolled_back, stats)
+            test.assertEqual(stats.status, run.Status.NONFINITE)
+            test.assertEqual(stats.failure_reason, message)
+            # Diagnostics of a published step are recorded only after its checks pass.
+            if not raises:
+                test.assertNotIn("contact_force_generation", stats.variational)
+            test.assertNotIn("floating_root_saturation", stats.variational)
+            assert_snapshot(test, state, before)
+            assert_snapshot(test, out, after)
+            run.step(state, out, control, dt=0.001)
+            test.assertTrue(run.last_stats.converged, run.last_stats)
+            test.assertIn("contact_force_generation", run.last_stats.variational)
+            test.assertEqual("floating_root_saturation" in run.last_stats.variational, scene_name == "floating")
 
 
 class TestMonolithicSolverStepChecks(unittest.TestCase):

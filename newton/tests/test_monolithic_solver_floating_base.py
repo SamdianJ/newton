@@ -443,7 +443,9 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
 def test_root_state_checks_keep_their_messages(test, device):
     """An edited floating-root state is rejected with its own message in the original order (non-unit native
     rotation, then a changed bound pose, then a disagreeing joint_q mirror), on its own and inside a step, which
-    leaves the state untouched; a joint_q quaternion of the other sign is the same pose and passes."""
+    leaves the state untouched; a joint_q quaternion of the other sign is the same pose and passes. The rotation
+    norm and the mirror are compared within 1e-10 (FP64) or 1e-6 (FP32): ten times that is rejected, a tenth
+    passes."""
     model = floating_chain(device)
     for precision in ("fp64", "fp32"):
         run = make_solver(model, precision, pcg_mode="production", use_cuda_graph=device.is_cuda)
@@ -495,6 +497,36 @@ def test_root_state_checks_keep_their_messages(test, device):
                     run.step(state, state, control, dt=H)
                 for key, value in before.items():
                     np.testing.assert_array_equal(getattr(history, key).numpy(), value, err_msg=key)
+                for key, value in saved.items():
+                    getattr(history, key).assign(value)
+                state.joint_q.assign(q)
+        tolerance = 1e-10 if precision == "fp64" else 1e-6
+        for factor, rejected in ((10.0, True), (0.1, False)):
+            with test.subTest(precision=precision, case=f"tolerance x {factor}"):
+                saved = {
+                    key: value.numpy().copy() for key, value in vars(history).items() if isinstance(value, wp.array)
+                }
+                q = state.joint_q.numpy().copy()
+                # A rotation norm off by the factor, its bound pose alike (the pose has not changed).
+                for name in ("floating_rotation", "floating_bound_rotation"):
+                    array = getattr(history, name)
+                    array.assign(array.numpy() * (1.0 + factor * tolerance))
+                if rejected:
+                    with test.assertRaisesRegex(ValueError, "Invalid native floating-root quaternion"):
+                        run._states.validate(state)
+                else:
+                    run._states.validate(state)
+                for key, value in saved.items():
+                    getattr(history, key).assign(value)
+                # A joint_q mirror off by the factor, relative to the coordinate's magnitude.
+                offset = np.zeros(7)
+                offset[0] = factor * tolerance * (1.0 + abs(float(q[root[0]])))
+                moved_mirror(state, offset=offset)
+                if rejected:
+                    with test.assertRaisesRegex(ValueError, "Floating-root joint_q mirror disagrees"):
+                        run._states.validate(state)
+                else:
+                    run._states.validate(state)
                 for key, value in saved.items():
                     getattr(history, key).assign(value)
                 state.joint_q.assign(q)
