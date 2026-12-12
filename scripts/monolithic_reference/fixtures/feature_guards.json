@@ -3572,6 +3572,9 @@
    "stage": "P10b",
    "unit": {
     "cpu": [
+     "TestContactPool.test_native_ordered_stream_cpu",
+     "TestContactSpatial.test_spatial_order_failure_cpu",
+     "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cpu",
      "TestHardStepAudit.test_changes_of_opposite_sign_are_not_a_step",
      "TestHardStepAudit.test_classify_refuses_bad_records",
      "TestHardStepAudit.test_converged_steps_count_their_failed_retries",
@@ -3810,6 +3813,9 @@
      "TestPerfTrace.test_unrelated_perturbed_trace_is_refused"
     ],
     "cuda": [
+     "TestContactPool.test_native_ordered_stream_cuda_0",
+     "TestContactSpatial.test_spatial_order_failure_cuda_0",
+     "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cuda_0",
      "TestMonolithicJointInertiaCheck.test_device_check_matches_host_eigenvalues_cuda_0",
      "TestMonolithicJointInertiaCheck.test_every_tree_is_checked_cuda_0",
      "TestMonolithicJointInertiaCheck.test_validate_inertia_reads_once_and_keeps_its_message_cuda_0",
