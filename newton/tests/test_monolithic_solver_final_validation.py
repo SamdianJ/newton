@@ -7,6 +7,7 @@ contact forces and Stats, apart from one assembly fewer on converged steps whose
 that met its physical bounds before assembling validates once either way). On CUDA the scenes run with production
 CUDA graphs; the equivalence is checked in FP64 and FP32, and on a step restarted from its start (S-003)."""
 
+import contextlib
 import dataclasses
 import unittest
 from unittest.mock import patch
@@ -101,8 +102,10 @@ def restart(device, precision="fp64"):
 SCENES = {"coupled": coupled, "cable": cable, "tet": tet, "cloth": cloth, "rigid": rigid, "restart": restart}
 
 
-def run_steps(build, device, *, precision="fp64", repeat_final=False, **options):
-    """Step a scene; ``repeat_final`` forces the repeated final evaluation on every step (the previous path)."""
+def run_steps(build, device, *, precision="fp64", repeat_final=False, assessed=False, **options):
+    """Step a scene; ``repeat_final`` forces the repeated final evaluation on every step (the previous path);
+    ``assessed`` makes every converged step converge by its assessment (an FP32 iterate inside its physical bounds
+    is assembled and assessed instead of returned)."""
     run, state, control, dt, steps = build(device, precision, **options)
     original, reusable = run._validate_final, [False]
 
@@ -119,7 +122,8 @@ def run_steps(build, device, *, precision="fp64", repeat_final=False, **options)
         return original(dt_, status)
 
     rows, records = [], []
-    with patch.object(run, "_validate_final", final):
+    bound = patch.object(run._problem, "side_conditions", return_value=False) if assessed else contextlib.nullcontext()
+    with patch.object(run, "_validate_final", final), bound:
         for _ in range(steps):
             reusable[0] = False
             run.step(state, state, control, dt=dt)
@@ -224,12 +228,12 @@ def test_converged_step_assembles_once_per_round(test, device):
 SCENE_GROUPS = (("coupled", "cable", "rigid"), ("tet", "cloth", "restart"))
 
 
-def assert_reuse_matches_repetition(test, device, precision, names):
+def assert_reuse_matches_repetition(test, device, precision, names, *, assessed=False):
     for name in names:
         build = SCENES[name]
-        with test.subTest(scene=name, precision=precision):
-            rows, records = run_steps(build, device, precision=precision)
-            old_rows, old_records = run_steps(build, device, precision=precision, repeat_final=True)
+        with test.subTest(scene=name, precision=precision, assessed=assessed):
+            rows, records = run_steps(build, device, precision=precision, assessed=assessed)
+            old_rows, old_records = run_steps(build, device, precision=precision, repeat_final=True, assessed=assessed)
             # The comparison must cover converged steps (and the restart, where the scene has one).
             test.assertTrue(any(r[0] == "CONVERGED" and r[1] >= 1 for r in rows), (name, rows))
             if name == "restart":
@@ -251,7 +255,7 @@ def assert_reuse_matches_repetition(test, device, precision, names):
                 test.assertEqual(old_assemblies - assemblies, int(reusable), (name, rows))
                 if precision == "fp64":
                     test.assertEqual(reusable, publication == "CONVERGED", (name, rows))
-            if precision == "fp64":
+            if precision == "fp64" or assessed:
                 test.assertTrue(any(r[4] for r in rows), (name, rows))
 
 
@@ -274,6 +278,12 @@ def test_reuse_publishes_what_the_repeated_validation_published_fp32(test, devic
 def test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32(test, device):
     """The same in FP32 for tet, cloth and the restarted step."""
     assert_reuse_matches_repetition(test, device, "fp32", SCENE_GROUPS[1])
+
+
+def test_reuse_publishes_what_the_repeated_validation_published_assessed_fp32(test, device):
+    """FP32 steps that converge by their assessment (their physical-bound return disabled) reuse it and publish
+    what the repeated validation published (contact scenes)."""
+    assert_reuse_matches_repetition(test, device, "fp32", ("coupled", "rigid"), assessed=True)
 
 
 def test_stale_verdict_is_validated_again(test, device):
@@ -337,6 +347,7 @@ for function in (
     test_reuse_publishes_what_the_repeated_validation_published_volumes,
     test_reuse_publishes_what_the_repeated_validation_published_fp32,
     test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32,
+    test_reuse_publishes_what_the_repeated_validation_published_assessed_fp32,
     test_stale_verdict_is_validated_again,
     test_comparison_sees_one_ulp,
     test_stopped_step_is_still_validated_again,

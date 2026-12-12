@@ -221,6 +221,49 @@ def test_massless_follower(test, device):
     np.testing.assert_allclose(state.joint_q.numpy(), [0.0001, 0.0001], rtol=1e-5)
 
 
+def test_inertia_check_with_a_mimic_tree(test, device):
+    """Beside a plain tree, a tree whose follower is massless: its projected inertia P^T M P passes (the full M is
+    singular) and is checked on the host in the solver precision; the plain tree is checked on the device. A
+    non-positive armature in either tree is rejected with the same message."""
+    from unittest.mock import patch  # noqa: PLC0415
+
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    _hinges(builder, 1)
+    root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(1)))
+    joints = [builder.add_joint_fixed(-1, root)]
+    for i in range(2):
+        body = builder.add_link(mass=0 if i else 1, inertia=wp.mat33(0) if i else wp.diag(wp.vec3(1)))
+        joints.append(builder.add_joint_prismatic(root, body, axis="x", limit_ke=0, limit_kd=0, label=f"slider{i}"))
+    builder.add_articulation(joints)
+    builder.add_constraint_mimic(joints[2], joints[1])
+    model = builder.finalize(device=device)
+    for precision in (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32):
+        with test.subTest(precision=precision.value):
+            solver = SolverMonolithic(model, friction_velocity_scale=0.01, precision=precision)
+            k = solver._kinematics
+            np.testing.assert_array_equal(k._inertia_on_device.numpy(), [1, 0])
+            eigen = np.linalg.eigvalsh
+            with patch("numpy.linalg.eigvalsh", wraps=eigen) as checked:
+                k.validate_inertia()
+            test.assertEqual(checked.call_count, 1)
+            test.assertEqual(checked.call_args.args[0].dtype, k.numpy_dtype)
+            starts = k._tree_dofs.numpy()
+            armature = k._armature.numpy().copy()
+            broken = armature.copy()
+            broken[starts[0]] = -1e3
+            k._armature.assign(broken)
+            with test.assertRaisesRegex(ValueError, k.INERTIA_MESSAGE):
+                k.validate_inertia()
+            k._armature.assign(armature)
+            host = k.values["joint_armature"]
+            saved = host.copy()
+            host[starts[1]] = -1e3
+            with test.assertRaisesRegex(ValueError, k.INERTIA_MESSAGE):
+                k.validate_inertia()
+            host[:] = saved
+            k.validate_inertia()
+
+
 def test_cross_tree_raw_rows(test, device):
     """Transmit load across two initially independent slider trees through a raw MJCF equality."""
     kind = EqType.JOINT
@@ -662,6 +705,7 @@ for fn in (
     test_disabled_constraints,
     test_follower_impedance,
     test_massless_follower,
+    test_inertia_check_with_a_mimic_tree,
     test_cross_tree_raw_rows,
     test_equal_labels,
     test_projected_closures,

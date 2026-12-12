@@ -1352,6 +1352,8 @@ class SolverMonolithic(SolverBase):
                     device=k.device,
                 )
             if self._connections is not None:
+                # Hard constraints check their control on the host (a read in scenes with passive distance or loop
+                # DOFs); an error there reports after the checks above.
                 self._connections.check_control(control)
 
             def controls(status):
