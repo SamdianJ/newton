@@ -539,6 +539,33 @@ def _rigid_worlds(device, worlds, count):
     )
 
 
+def test_large_ordered_products(test, device):
+    """Match each serial partial, including the last partial when a nonfinite input prevents publication."""
+    plan = _rigid_worlds(device, 1, 343)
+    rng = np.random.default_rng(37)
+    left, right = rng.normal(size=(2, plan.n)).astype(np.float32)
+    a, b = wp.array(left, device=device), wp.array(right, device=device)
+    expected = wp.empty_like(plan.product_partials)
+    expected_error = wp.zeros_like(plan.error)
+    wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
+    for valid in (True, False):
+        if not valid:
+            left[-1] = np.inf
+            a.assign(left)
+        expected.fill_(17)
+        plan.product_partials.fill_(17)
+        wp.launch(
+            impl._chunk_products,
+            expected.size,
+            [a, b, plan.product_start, plan.product_end, expected, plan.state, expected_error],
+            device=device,
+        )
+        plan._emit_products(a, b)
+        test.assertEqual(expected.numpy().tobytes(), plan.product_partials.numpy().tobytes())
+        test.assertEqual(int(plan.error.numpy()[0]), int(expected_error.numpy()[0]))
+        test.assertEqual(bool(plan.error.numpy()[0]), not valid)
+
+
 def test_world_segment_products(test, device):
     """Reduce each world's products over its own chunk tree, whatever the other worlds hold."""
     count = 50  # 300 rows per world, so each world spans two chunks.
@@ -598,6 +625,7 @@ for fn in (
     test_one_numerical_path,
     test_no_stagnation_exit,
     test_fixed_order_reductions,
+    test_large_ordered_products,
     test_world_segment_products,
     test_world_segment_layout,
 ):

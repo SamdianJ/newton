@@ -7162,7 +7162,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 j1_idx = int(eq_constraint_joint1[i])
                 j2_idx = int(eq_constraint_joint2[i])
                 eq.name1 = joint_mapping.get(j1_idx, model.joint_label[j1_idx].replace("/", "_"))
-                eq.name2 = joint_mapping.get(j2_idx, model.joint_label[j2_idx].replace("/", "_"))
+                if j2_idx >= 0:
+                    # A single-ended row holds joint1 at a constant; leave name2 empty so
+                    # MuJoCo sets eq_obj2id = -1 instead of indexing the last joint.
+                    eq.name2 = joint_mapping.get(j2_idx, model.joint_label[j2_idx].replace("/", "_"))
                 eq.data[0:5] = eq_constraint_polycoef[i]
                 if eq_constraint_solref is not None:
                     eq.solref = eq_constraint_solref[i]

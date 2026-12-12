@@ -124,13 +124,15 @@ def _box_grid_triangles(half_extents, spacing):
     if not np.isfinite(spacing) or spacing <= 0:
         raise ValueError(f"Box sample spacing must be positive and finite, got {spacing}")
     # The relative slack keeps an edge of an exact multiple of the spacing (FP32 scales) at that many cells.
-    cells = np.maximum(1, np.ceil(2 * h / spacing * (1 - 1e-6))).astype(int)
-    count = 4 * (cells[0] * cells[1] + cells[1] * cells[2] + cells[0] * cells[2])
+    with np.errstate(over="ignore"):
+        cells = np.maximum(1, np.ceil(2 * h / spacing * (1 - 1e-6)))
+        count = 4 * (cells[0] * cells[1] + cells[1] * cells[2] + cells[0] * cells[2])
     if count > MAX_BOX_GRID_TRIANGLES:
         raise ValueError(
-            f"Box of half extents {h.tolist()} m at box_sample_spacing {spacing} m needs {count} triangles "
+            f"Box of half extents {h.tolist()} m at box_sample_spacing {spacing} m needs {count:.0f} triangles "
             f"(limit {MAX_BOX_GRID_TRIANGLES}); use a larger spacing"
         )
+    cells = cells.astype(int)
     tris = []
     for axis in range(3):
         u, v = (a for a in range(3) if a != axis)
@@ -193,6 +195,8 @@ def _surface_samples(geo, scale, mesh=None, *, box_spacing=None, _return_triangl
         points = normals * scale[0]
         tri = tri * scale[0]
     else:
+        if geo != GeoType.BOX and (geo not in MESH_TYPES or not isinstance(mesh, Mesh)):
+            raise ValueError(f"Unsupported contact source shape: {GeoType(int(geo)).name}")
         if not np.isfinite(scale).all() or np.any(scale <= 0):
             raise ValueError("Invalid source shape scale")
         if geo == GeoType.BOX and box_spacing is not None:
@@ -200,8 +204,6 @@ def _surface_samples(geo, scale, mesh=None, *, box_spacing=None, _return_triangl
         else:
             if geo == GeoType.BOX:
                 mesh = Mesh.create_box(1.0, compute_inertia=False)
-            elif geo not in MESH_TYPES or not isinstance(mesh, Mesh):
-                raise ValueError("Unsupported contact source shape")
             indices = np.asarray(mesh.indices)
             vertices = np.asarray(mesh.vertices, dtype=np.float64)
             if indices.size % 3 or vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all():
@@ -257,6 +259,7 @@ class ContactSamples:
         _materials=None,
         _self_pairs=frozenset(),
         _self_box_spacing=None,
+        box_sample_spacing=None,
     ):
         if type(_expand_support) is not bool:
             raise ValueError("Contact support expansion mode must be boolean")
@@ -272,8 +275,16 @@ class ContactSamples:
         shape_types = model.shape_type.numpy()
         if _self_box_spacing is None and any(shape_types[s] == GeoType.BOX for p in _self_pairs for s in p):
             raise ValueError("Same-tree box pairs need a box sample spacing (the rest check samples the face grid)")
-        # Box sources with face-grid samples (same-tree pairs) -> spacing. Their grid faces are numbered
-        # after the box's 12 triangles, so a box that is also an ordinary source keeps faces 0-11.
+        if box_sample_spacing is not None and (
+            isinstance(box_sample_spacing, bool)
+            or not isinstance(box_sample_spacing, (float, int))
+            or not np.isfinite(box_sample_spacing)
+            or box_sample_spacing <= 0
+        ):
+            raise ValueError("box_sample_spacing must be a positive finite length [m]")
+        self.box_spacing = box_sample_spacing
+        # Reserve distinct face identifiers for the independently sampled same-tree pairs.
+        self.self_face_offset = BOX_TRIANGLES if box_sample_spacing is None else MAX_BOX_GRID_TRIANGLES
         self.grid_sources = {}
         self.keys, self.supports, self.selectors = [], [], []
         self.body_kind = np.full(model.body_count, -1, dtype=np.int32)
@@ -444,8 +455,9 @@ class ContactSamples:
             for source, target, enabled in ((a, b, dynamic[0]), (b, a, dynamic[1])):
                 if not enabled:
                     continue
-                # Box sources of same-tree pairs use the finer face grid; every other source is unchanged.
-                spacing = _self_box_spacing if self_pair and types[source] == GeoType.BOX else None
+                spacing = None
+                if types[source] == GeoType.BOX:
+                    spacing = _self_box_spacing if self_pair else box_sample_spacing
                 if (source, spacing) not in surfaces:
                     surfaces[source, spacing] = _surface_samples(
                         types[source], scales[source].astype(float), model.shape_source[source], box_spacing=spacing
@@ -457,9 +469,9 @@ class ContactSamples:
                 targets_used.add(target)
                 ps, ns, ws = surfaces[source, spacing]
                 first_face = 0
-                if spacing is not None:
+                if self_pair and spacing is not None:
                     self.grid_sources[source] = spacing
-                    first_face = BOX_TRIANGLES
+                    first_face = self.self_face_offset
                 cols, sels = [], []
                 ends = [support.get(int(bodies[s]), ()) for s in (source, target)]
                 # Same-tree ends share the columns on their common ancestors' root path (a prefix of both

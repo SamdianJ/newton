@@ -19,15 +19,33 @@ from newton.examples.softbody.sharpa_close import build_hand, finalize_hand, sha
 
 
 def sdf_build_identity():
-    """Bind cached SDFs to the build/query implementation and Warp version."""
+    """Bind cached SDFs to the build/query implementation and Warp version.
+
+    The sources are the files that build and sample mesh SDFs. ``ModelBuilder`` only stores the prebuilt SDFs it is
+    given, so ``builder.py`` is not part of the identity: its joint and equality changes do not change the SDF data
+    (P11 PR-03 regenerated the assets on both sides of such a change and got the same data).
+    """
     root = Path(newton.__file__).parent
     sources = (
         "_src/geometry/types.py",
         "_src/geometry/sdf_utils.py",
         "_src/geometry/sdf_texture.py",
-        "_src/sim/builder.py",
     )
     return {"warp_version": wp.__version__, "source_sha256": {name: sha256(root / name) for name in sources}}
+
+
+def sdf_build_identity_matches(recorded):
+    """Return whether a manifest's recorded identity matches the current one on every current source.
+
+    Manifests written before ``builder.py`` left the identity also record its hash; that extra entry is ignored.
+    """
+    current = sdf_build_identity()
+    if not isinstance(recorded, dict) or recorded.get("warp_version") != current["warp_version"]:
+        return False
+    sources = recorded.get("source_sha256")
+    if not isinstance(sources, dict):
+        return False
+    return all(sources.get(name) == value for name, value in current["source_sha256"].items())
 
 
 def build_contact_hand(asset_dir, contact_dir, *, device, parameters, resolution=128, _mount=None):
@@ -43,7 +61,7 @@ def build_contact_hand(asset_dir, contact_dir, *, device, parameters, resolution
         raise ValueError("Incomplete Sharpa contact manifest")
     if manifest["urdf_sha256"] != sha256(asset_dir / "left_sharpa_wave.urdf"):
         raise ValueError("Stale Sharpa URDF hash")
-    if manifest.get("sdf_build_identity") != sdf_build_identity():
+    if not sdf_build_identity_matches(manifest.get("sdf_build_identity")):
         raise ValueError("Stale SDF build identity; regenerate the contact assets")
     for name, expected in manifest.get("cache_sha256", {}).items():
         path = (contact_dir / "sdf-cache" / name).resolve()

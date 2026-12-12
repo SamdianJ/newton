@@ -28,11 +28,11 @@ from newton.tests.test_monolithic_solver_actor_contacts import CASE, contact_sce
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
-# Frozen schema version 4: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
+# Frozen schema version 5: name -> (binding, unit, frame). A change here needs a new schema version. Version 2
 # (P9e K8) added tet_element_tet and pair_tet to version 1; version 3 (P9e PR3b) the tet contact state fields;
-# version 4 (P9f PR3b) the angular friction pair fields. The
-# P9d-INSP-01 trunk change also targets 2, so the stage merged later keeps the next number (user 2026-11-29).
-FIELDS_V4 = {
+# version 4 (P9f PR3b) the angular friction pair fields; version 5 (#16, P11, merged after P9f) contact_gap
+# and contact_normal_force. A stage merged later takes the next number (user 2026-11-29).
+FIELDS_V5 = {
     "joint_q": ("state", "joint", "joint"),
     "joint_qd": ("state", "joint_rate", "joint"),
     "particle_q": ("state", "m", "world"),
@@ -64,6 +64,8 @@ FIELDS_V4 = {
     "contact_identity": ("last_evaluation", "1", "none"),
     "contact_source": ("last_evaluation", "1", "none"),
     "contact_target": ("last_evaluation", "1", "none"),
+    "contact_gap": ("last_evaluation", "m", "none"),
+    "contact_normal_force": ("last_evaluation", "N", "none"),
     "contact_wrench": ("last_evaluation", "N|N m", "world"),
     "pair_source": ("last_evaluation", "1", "none"),
     "pair_target": ("last_evaluation", "1", "none"),
@@ -77,8 +79,8 @@ FIELDS_V4 = {
     "angular_pair_rotation": ("last_evaluation", "rad", "world"),
     "angular_pair_torque": ("last_evaluation", "N m", "world"),
 }
-ANGULAR = tuple(name for name in FIELDS_V4 if name.startswith("angular_"))
-STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V4.items() if binding in ("last_evaluation", "derived")}
+ANGULAR = tuple(name for name in FIELDS_V5 if name.startswith("angular_"))
+STEP_BOUND = {name for name, (binding, _, _) in FIELDS_V5.items() if binding in ("last_evaluation", "derived")}
 
 
 def chain(device, precision="fp64", *, graph=False, mode="production"):
@@ -100,8 +102,9 @@ def precisions():
 
 
 def test_schema_stable(test, device):
-    """Freeze schema version 4 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; P9f: 4 the
-    angular friction pair fields and the angular_cancelled_pairs scalar) and round-trip it through disk."""
+    """Freeze schema version 5 (P9e: 2 added tet_element_tet and pair_tet, 3 the tet contact state fields; P9f: 4 the
+    angular friction pair fields and the angular_cancelled_pairs scalar; P11 (#16): 5 the per-contact gap and normal
+    force) and round-trip it through disk."""
     shapes = {}
     for precision in precisions():
         with test.subTest(precision=precision):
@@ -109,18 +112,18 @@ def test_schema_stable(test, device):
             step_chain(run, state, control, 0)
             result = inspection.capture(run, state)
             schema, arrays = result["schema"], result["arrays"]
-            test.assertEqual(schema["schema_version"], 4)
-            test.assertEqual(inspection.SCHEMA_VERSION, 4)
+            test.assertEqual(schema["schema_version"], 5)
+            test.assertEqual(inspection.SCHEMA_VERSION, 5)
             for name in ("tet_contact_particle_force", "tet_contact_summary"):
                 test.assertEqual(schema["absent"][name], "tet contact not enabled")
             for name in ANGULAR:
                 test.assertEqual(schema["absent"][name], "angular friction not enabled")
             test.assertIsNone(schema["scalars"]["angular_cancelled_pairs"])
             names = set(schema["fields"]) | set(schema["absent"])
-            test.assertEqual(names, set(FIELDS_V4))
+            test.assertEqual(names, set(FIELDS_V5))
             test.assertEqual(set(schema["fields"]), set(arrays))
             for name, spec in schema["fields"].items():
-                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name], name)
+                test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V5[name], name)
                 for key in ("dtype", "shape", "meaning", "source", "valid_when"):
                     test.assertIn(key, spec, name)
                 test.assertEqual(spec["dtype"], str(arrays[name].dtype), name)
@@ -128,7 +131,7 @@ def test_schema_stable(test, device):
             for key in ("precision", "device", "configuration", "layout", "step_generation", "role"):
                 test.assertIn(key, schema)
             for name, spec in schema["fields"].items():
-                binding = FIELDS_V4[name][0]
+                binding = FIELDS_V5[name][0]
                 expected_role = "published" if binding in ("last_evaluation", "derived") else binding
                 test.assertEqual(spec["role"], expected_role, name)
                 if binding in ("last_evaluation", "derived"):
@@ -185,6 +188,14 @@ def test_schema_stable(test, device):
                 test.assertEqual(json.loads(text, parse_constant=reject)["metadata"], {"sha": "test"})
                 with test.assertRaises(FileExistsError):
                     inspection.save_capture(result, target)
+
+                # Only the current version loads; older captures are read with the code that wrote them.
+                document = json.loads(text, parse_constant=reject)
+                for version in (*range(1, inspection.SCHEMA_VERSION), inspection.SCHEMA_VERSION + 1):
+                    with test.subTest(schema_version=version):
+                        (target / "schema.json").write_text(json.dumps({**document, "schema_version": version}))
+                        with test.assertRaisesRegex(ValueError, "Unsupported capture schema version"):
+                            inspection.load_capture(target)
     test.assertEqual(shapes["fp32"], shapes["fp64"])
 
 
@@ -654,7 +665,7 @@ def test_tet_contact_capture(test, device):
     for name in ("tet_contact_particle_force", "tet_contact_summary"):
         test.assertNotIn(name, schema["absent"])
         spec = schema["fields"][name]
-        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V4[name])
+        test.assertEqual((spec["binding"], spec["unit"], spec["frame"]), FIELDS_V5[name])
         test.assertIn("tet_contact enabled", spec["valid_when"])
         np.testing.assert_array_equal(arrays[name], getattr(history, name).numpy())
     test.assertIn("tet-tet", schema["fields"]["tet_contact_summary"]["meaning"])
@@ -668,7 +679,7 @@ def test_tet_contact_capture(test, device):
 
 
 def test_several_tets_capture(test, device):
-    """Schema 3 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
+    """Schema 4 with two tets on the ground: tet_element_tet numbers each element, pair_tet each tet-shape pair."""
     from newton.tests.test_monolithic_tet_multibody import (  # noqa: PLC0415
         face_tet_by_position,
         make_solver,
@@ -683,7 +694,7 @@ def test_several_tets_capture(test, device):
     test.assertTrue(run.last_stats.converged, run.last_stats)
     result = inspection.capture(run, state)
     schema, arrays = result["schema"], result["arrays"]
-    test.assertEqual(schema["schema_version"], 4)
+    test.assertEqual(schema["schema_version"], 5)
     # Element -> tet from rest positions (grid 0 near x = 0, grid 1 near x = 0.1), independent of the solver tables.
     centers = model.particle_q.numpy()[model.tet_indices.numpy()][:, :, 0].mean(axis=1)
     element_tet = np.where(centers < 0.05, 0, 1)
@@ -738,7 +749,7 @@ def test_angular_friction_capture(test, device):
     _spin(run, state, (0.0, 0.0, 2.0))
     unpublished = inspection.capture(run, state)["schema"]["absent"]
     for name in ANGULAR:
-        if FIELDS_V4[name][0] == "last_evaluation":
+        if FIELDS_V5[name][0] == "last_evaluation":
             test.assertIn("not the published step", unpublished[name], name)
     run.step(state, state, control, dt=0.002)
     result = inspection.capture(run, state)

@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic.iteration import blocks
+from newton._src.solvers.monolithic.mimic import _reduce
 from scripts.monolithic_reference.contact_audit import verify_contract
 
 
@@ -67,6 +68,10 @@ class ContactSystemAudit:
         self.state = complete.create_state(dt=0.001)
         self.residual = wp.zeros_like(run._complete_r)
         self.shell_residual = wp.zeros_like(run._complete_r) if run._cloths else None
+        # A mimic transmission solves for leader rows only: the solver reduces its complete residual in place
+        # (follower rows into their leader, follower rows zero). The audit applies the same kernel on its own buffers.
+        self._mimic_raw = wp.zeros_like(run._complete_r) if run._mimic is not None else None
+        self._mimic_absolute = wp.zeros_like(run._complete_r) if run._mimic is not None else None
 
     def _contact(self, source, *, begin):
         audit, state = self.complete, self.state
@@ -130,10 +135,27 @@ class ContactSystemAudit:
         if self.shell_residual is not None:
             owned += self.shell_residual.numpy()
 
+        connections = run._connections
+        load = None if connections is None else connections.full_force.numpy()
+
         def total(contact):
-            # This offline oracle adds contact once to the native owned rows.
+            # This offline oracle adds contact once to the native owned rows, then the
+            # hard-constraint load J^T lambda in the solver's order.
             result = owned + contact.numpy()
+            if load is not None:
+                result = result + load
             self.residual.assign(result)
+            mimic = run._mimic
+            if mimic is not None:
+                wp.copy(self._mimic_raw, self.residual)
+                wp.launch(
+                    _reduce,
+                    mimic.groups.size,
+                    [mimic.groups, mimic.offsets, mimic.members, mimic.ratio, self._mimic_raw, self._mimic_absolute],
+                    outputs=[self.residual],
+                    device=self.residual.device,
+                )
+                result = self.residual.numpy()
             return result
 
         clipped = total(c.residual)

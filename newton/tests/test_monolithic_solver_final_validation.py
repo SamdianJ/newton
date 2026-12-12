@@ -3,10 +3,10 @@
 
 """Final validation before publication: a converged step reuses the loop's last evaluation, assembly and
 assessment instead of repeating them (P10b W1); a stopped step is still re-evaluated. Both publish the same state,
-contact forces and Stats, apart from one assembly fewer on converged steps. On CUDA the scenes run with production
+contact forces and Stats, apart from one assembly fewer on converged steps whose loop verdict applies (an FP32 step
+that met its physical bounds before assembling validates once either way). On CUDA the scenes run with production
 CUDA graphs; the equivalence is checked in FP64 and FP32, and on a step restarted from its start (S-003)."""
 
-import contextlib
 import dataclasses
 import unittest
 from unittest.mock import patch
@@ -104,15 +104,24 @@ SCENES = {"coupled": coupled, "cable": cable, "tet": tet, "cloth": cloth, "rigid
 def run_steps(build, device, *, precision="fp64", repeat_final=False, **options):
     """Step a scene; ``repeat_final`` forces the repeated final evaluation on every step (the previous path)."""
     run, state, control, dt, steps = build(device, precision, **options)
-    original = run._validate_final
+    original, reusable = run._validate_final, [False]
 
-    def repeated(dt_, status):
-        run._converged_energy = None
+    def final(dt_, status):
+        # Whether the loop's verdict applies to this iterate (an FP32 step that met its physical bounds returns
+        # before assembling and has none).
+        reusable[0] = (
+            status == run.Status.SUCCESS
+            and run._converged_energy is not None
+            and run._converged_token == run._iterate_token()
+        )
+        if repeat_final:
+            run._converged_energy = None
         return original(dt_, status)
 
     rows, records = [], []
-    with patch.object(run, "_validate_final", repeated) if repeat_final else contextlib.nullcontext():
+    with patch.object(run, "_validate_final", final):
         for _ in range(steps):
+            reusable[0] = False
             run.step(state, state, control, dt=dt)
             stats = run.last_stats
             rows.append(
@@ -121,6 +130,7 @@ def run_steps(build, device, *, precision="fp64", repeat_final=False, **options)
                     int(stats.nonlinear_iterations),
                     int(stats.matrix_assembly_count),
                     int(stats.predictor_fallbacks),
+                    reusable[0],
                 )
             )
             records.append(
@@ -202,8 +212,8 @@ def test_converged_step_assembles_once_per_round(test, device):
         with test.subTest(scene=name):
             rows, _ = run_steps(build, device)
             converged = [r for r in rows if r[0] == "CONVERGED"]
-            test.assertTrue(any(n >= 1 for _, n, _, _ in converged), rows)
-            for _, newton, assemblies, _ in converged:
+            test.assertTrue(any(n >= 1 for _, n, *_ in converged), rows)
+            for _, newton, assemblies, *_ in converged:
                 test.assertEqual(assemblies, newton + 1, (name, rows))
             if name == "restart":
                 test.assertEqual(rows[0][0], "CONVERGED", rows)
@@ -233,8 +243,16 @@ def assert_reuse_matches_repetition(test, device, precision, names):
                 for key, value in counters.items():
                     if value is not None:
                         test.assertLessEqual(value, old_counters[key], (name, key))
-            for (publication, _, assemblies, _), (_, _, old_assemblies, _) in zip(rows, old_rows, strict=True):
-                test.assertEqual(old_assemblies - assemblies, 1 if publication == "CONVERGED" else 0)
+            for (publication, _, assemblies, _, reusable), (_, _, old_assemblies, *_) in zip(
+                rows, old_rows, strict=True
+            ):
+                # One assembly fewer where the loop's verdict was reused. In FP64 that is every converged step; an
+                # FP32 step that met its physical bounds before assembling validates once either way.
+                test.assertEqual(old_assemblies - assemblies, int(reusable), (name, rows))
+                if precision == "fp64":
+                    test.assertEqual(reusable, publication == "CONVERGED", (name, rows))
+            if precision == "fp64":
+                test.assertTrue(any(r[4] for r in rows), (name, rows))
 
 
 def test_reuse_publishes_what_the_repeated_validation_published(test, device):
@@ -304,7 +322,7 @@ def test_stopped_step_is_still_validated_again(test, device):
     rows, _ = run_steps(coupled, device, newton_max_iterations=1, publish_policy="last_accepted")
     stopped = [r for r in rows if r[0] == "STOPPED_ACCEPTED"]
     test.assertTrue(stopped, rows)
-    for _, newton, assemblies, _ in stopped:
+    for _, newton, assemblies, *_ in stopped:
         test.assertEqual(assemblies, newton + 2, rows)
 
 

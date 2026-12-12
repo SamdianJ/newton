@@ -116,15 +116,14 @@ def _assemble_monolithic_x_preconditioner(
     result[particle] = block
 
 
-@wp.kernel
-def _factor_monolithic_q_cholesky(
+@wp.func
+def _factor_q_serial(
     matrix: wp.array[Any],
     factor: wp.array[Any],
-    blocks: wp.array[wp.vec3i],
+    block: wp.vec3i,
     tolerance: Any,
     status: wp.array[int],
 ):
-    block = blocks[wp.tid()]
     n, offset = block[1], block[2]
     for i in range(n):
         for j in range(i + 1):
@@ -141,6 +140,78 @@ def _factor_monolithic_q_cholesky(
                 factor[offset + i * n + j] = wp.sqrt(value)
             else:
                 factor[offset + i * n + j] = value / factor[offset + j * n + j]
+
+
+@wp.kernel
+def _factor_monolithic_q_cholesky(
+    matrix: wp.array[Any],
+    factor: wp.array[Any],
+    blocks: wp.array[wp.vec3i],
+    tolerance: Any,
+    status: wp.array[int],
+):
+    _factor_q_serial(matrix, factor, blocks[wp.tid()], tolerance, status)
+
+
+@wp.func_native("""
+#ifdef __CUDA_ARCH__
+    __syncwarp();
+#endif
+""")
+def _sync_factor_warp():
+    pass
+
+
+@wp.func_native("""
+#ifdef __CUDA_ARCH__
+    return __any_sync(0xffffffff, invalid);
+#else
+    return invalid;
+#endif
+""")
+def _warp_invalid_pivot(invalid: int) -> int:
+    pass
+
+
+@wp.kernel(enable_backward=False)
+def _factor_q_columns(
+    matrix: wp.array[Any],
+    factor: wp.array[Any],
+    blocks: wp.array[wp.vec3i],
+    tolerance: Any,
+    status: wp.array[int],
+):
+    actor, lane = wp.tid()
+    block = blocks[actor]
+    n, offset = block[1], block[2]
+    if n < 16:
+        if lane == 0:
+            _factor_q_serial(matrix, factor, block, tolerance, status)
+        return
+    # One full warp owns the block. Each row retains the original FP operation
+    # order. The new column is visible to every lane before the next dot product.
+    for j in range(n):
+        invalid = int(0)
+        for i in range(j + lane, n, 32):
+            value = matrix[offset + i * n + j]
+            for k in range(j):
+                value -= factor[offset + i * n + k] * factor[offset + j * n + k]
+            if not wp.isfinite(value) or (i == j and value <= tolerance):
+                invalid = 1
+            if i == j:
+                value = wp.sqrt(value)
+            factor[offset + i * n + j] = value
+        if _warp_invalid_pivot(invalid):
+            _sync_factor_warp()
+            # Report the first failure in the reference row traversal order.
+            if lane == 0:
+                _factor_q_serial(matrix, factor, block, tolerance, status)
+            return
+        _sync_factor_warp()
+        pivot = factor[offset + j * n + j]
+        for i in range(j + 1 + lane, n, 32):
+            factor[offset + i * n + j] /= pivot
+        _sync_factor_warp()
 
 
 @wp.kernel
@@ -365,12 +436,11 @@ def _factor_actor_device(self, pivot_tolerance):
             ],
             device=self.device,
         )
-    wp.launch(
-        _factor_monolithic_q_cholesky,
-        self.q_blocks.size,
-        [self._q_preconditioner.flatten(), self._q_cholesky.flatten(), self.q_blocks, tolerance, self._status],
-        device=self.device,
-    )
+    factor_args = [self._q_preconditioner.flatten(), self._q_cholesky.flatten(), self.q_blocks, tolerance, self._status]
+    if self.device.is_cuda and any(size >= 16 for _, _, size in self.layout.articulation_ranges):
+        wp.launch(_factor_q_columns, (self.q_blocks.size, 32), factor_args, block_dim=32, device=self.device)
+    else:
+        wp.launch(_factor_monolithic_q_cholesky, self.q_blocks.size, factor_args, device=self.device)
     if self.layout.dynamic_particle_count:
         wp.launch(
             _factor_monolithic_x_cholesky,
@@ -401,6 +471,7 @@ def _declare_overloads():
             {"values": scalars, "scale": scalars, "regularization": dtype, "result": matrices},
         )
         wp.overload(_factor_monolithic_q_cholesky, {"matrix": scalars, "factor": scalars, "tolerance": dtype})
+        wp.overload(_factor_q_columns, {"matrix": scalars, "factor": scalars, "tolerance": dtype})
         wp.overload(_factor_monolithic_x_cholesky, {"matrix": matrices, "factor": matrices, "tolerance": dtype})
         wp.overload(_apply_q_preconditioner, {"factor": scalars, "x": scalars, "temporary": scalars})
         wp.overload(_apply_x_preconditioner, {"factor": matrices, "x": scalars, "temporary": scalars})

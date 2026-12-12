@@ -80,6 +80,7 @@ def mjc_loop_joint_xforms(
     body1: int,
     body2: int,
     anchor: wp.vec3,
+    anchor2: wp.vec3 | None = None,
 ) -> tuple[int, int, wp.transform, wp.transform]:
     """Compute Newton loop-joint endpoints and local anchors for a MuJoCo body equality."""
     if body2 >= 0:
@@ -99,6 +100,11 @@ def mjc_loop_joint_xforms(
     else:
         parent_anchor = world_anchor
     child_anchor = wp.transform_point(wp.transform_inverse(child_xform_world), world_anchor)
+    if anchor2 is not None:
+        if body2 == child:
+            child_anchor = anchor2
+        else:
+            parent_anchor = anchor2
     return (
         parent,
         child,
@@ -118,9 +124,11 @@ def mjc_add_equality_loop_joint(
     label: str | None,
     enabled: bool,
     custom_attrs: dict[str, Any],
+    *,
+    anchor2: wp.vec3 | None = None,
 ) -> tuple[int, int]:
     """Add a Newton loop joint and its authoritative MuJoCo equality row."""
-    parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(builder, body1, body2, anchor)
+    parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(builder, body1, body2, anchor, anchor2)
     add_joint = builder.add_joint_ball if eq_type == EqType.CONNECT else builder.add_joint_fixed
     joint_idx = add_joint(
         parent=parent,
@@ -138,6 +146,7 @@ def mjc_add_equality_loop_joint(
         body1=body1,
         body2=body2,
         anchor=anchor,
+        anchor2=anchor2,
         relpose=relpose,
         torquescale=torquescale,
         label=label,

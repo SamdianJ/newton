@@ -125,7 +125,7 @@ class JointTerms:
     """
 
     implicit_pd: bool = False
-    """Use POSITION_VELOCITY targets and saturate the total PD output."""
+    """Use the scalar target mode and saturate the total drive effort."""
     limits: bool = False
     """Enable lower/upper penalty and outward-only limit damping."""
     friction: bool = False

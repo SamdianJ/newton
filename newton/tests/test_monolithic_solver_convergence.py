@@ -3,7 +3,9 @@
 
 """Check that nonlinear convergence is judged per row in physical units."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import warp as wp
@@ -11,6 +13,7 @@ import warp as wp
 from newton._src.solvers.monolithic import convergence
 from newton._src.solvers.monolithic.convergence import ConvergencePolicy, Criterion, Unit
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_benchmarks import TetBenchmark
 
@@ -158,6 +161,37 @@ def test_moving_body_resolves_its_load(test, device):
                 test.assertLess(abs(vz / (-g * dt) - 1), 1e-2)
 
 
+def test_scene_residual_tolerances(test, device):
+    """Bind solver-specific physical tolerances to device rows and checkpoint identity."""
+    from scripts.monolithic_reference.run_precision_checks import _moving_tet  # noqa: PLC0415
+
+    for precision in ("fp32", "fp64"):
+        model, baseline = _moving_tet(0.0, 0.05, precision, device)
+        options = {
+            "friction_velocity_scale": 0.01,
+            "tet_rest_density": wp.full(model.tet_count, 1000, dtype=float, device=device),
+            "joint_terms": SolverMonolithic.JointTerms(limits=True, limit_width=(0.01,)),
+            "precision": precision,
+        }
+        tolerances = SolverMonolithic.ResidualTolerances(relative=0.005, force=0.001, torque=1e-5)
+        solver = SolverMonolithic(model, residual_tolerances=tolerances, **options)
+        criterion = solver._criterion
+        targets = np.asarray((0.001, 1e-5), dtype=criterion.native)
+        np.testing.assert_array_equal(criterion.absolute.numpy(), targets[criterion.rows.units])
+        np.testing.assert_array_equal(criterion.relative.numpy(), criterion.native(0.005))
+        np.testing.assert_array_equal(criterion.noise.numpy(), baseline._criterion.noise.numpy())
+        test.assertEqual(baseline._config.convergence, ConvergencePolicy())
+        state = solver.create_state(dt=0.001)
+        solver.step(state, state, solver.create_control(), dt=0.001)
+        test.assertTrue(solver.last_stats.converged)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.npz"
+            solver.save_checkpoint(state, path)
+            solver.load_checkpoint(solver.create_state(dt=0.001), path)
+            with test.assertRaises(ValueError):
+                baseline.load_checkpoint(baseline.create_state(dt=0.001), path)
+
+
 class TestMonolithicConvergence(unittest.TestCase):
     def test_default_policy(self):
         """Keep the approved per-unit targets, relative tolerances and rounding multipliers."""
@@ -198,6 +232,14 @@ class TestMonolithicConvergence(unittest.TestCase):
         _, physical = convergence.tolerances([1e-2, -3e-2, 0.0], [0.0, 0.0, 0.0], rows, policy, np.float32)
         np.testing.assert_allclose(physical, [3e-6, 3e-6, 1e-10], rtol=1e-6)
 
+    def test_scene_tolerance_validation(self):
+        for invalid in (0.0, -1.0, float("nan"), float("inf"), True):
+            for key in ("relative", "force", "torque"):
+                values = {"relative": 0.001, "force": 0.0001, "torque": 1e-6}
+                values[key] = invalid
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    SolverMonolithic.ResidualTolerances(**values)
+
     def test_policy_validation(self):
         """Reject missing, nonpositive or nonfinite policy values."""
         for values in ((1e-9,), (0.0, 1.0), (1.0, float("nan"))):
@@ -205,6 +247,12 @@ class TestMonolithicConvergence(unittest.TestCase):
                 ConvergencePolicy(absolute=values)
 
 
+add_function_test(
+    TestMonolithicConvergence,
+    "test_scene_residual_tolerances",
+    test_scene_residual_tolerances,
+    devices=get_test_devices(),
+)
 add_function_test(
     TestMonolithicConvergence,
     "test_criterion_matches_oracle",

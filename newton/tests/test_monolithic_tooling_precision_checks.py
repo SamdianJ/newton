@@ -101,6 +101,17 @@ class TestMargins(unittest.TestCase):
 
 
 class TestSolverTrace(unittest.TestCase):
+    def test_fp32_update_at_physical_bound(self):
+        case = CableBenchmark("cantilever", segments=16, angle=30, precision="fp32")
+        force = np.zeros((17, 3), dtype=np.float32)
+        force[-1] = 1.5e-8 * case.rotation[:, case.axis]
+        case.state.particle_f.assign(force)
+        with SolverTrace(case.solver) as trace:
+            step = trace.step(lambda: case.solver.step(case.state, case.state, case.control, dt=case.dt))
+        self.assertTrue(case.solver.last_stats.converged)
+        self.assertGreater(case.solver.last_stats.nonlinear_iterations, 0)
+        self.assertEqual(step.updates, case.solver.last_stats.nonlinear_iterations)
+
     def test_records_iterates_and_restores(self):
         """Trace a loaded FP64 step, then leave the iteration module untouched."""
         originals = (iteration.measure, iteration.solve_direction)

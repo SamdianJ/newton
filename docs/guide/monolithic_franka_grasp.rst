@@ -37,13 +37,15 @@ The cube is the existing P3 40 mm r2 tetrahedral fixture: 343 dynamic nodes,
 1296 tetrahedra, density 1000 kg/m³, Young's modulus 10000 Pa and Poisson ratio
 0.3. Its initial center is (0.45, 0, 0.02) m, on the z=0 support plane.
 
-The two-finger mimic constraint is intentionally replaced by independent PD
-actuation with equal targets. This approved example approximation preserves
-finger mass, inertia and contact response, but permits asymmetric finger motion
-under asymmetric loads. It is not an exact model of the mechanical coupling.
+The hand retains the URDF mimic relation. Only the leader finger receives
+a PD drive. Both fingers contribute mass, damping and contact forces to the
+same independent coordinate, including when one finger meets an object first.
+The one leader drive therefore carries both fingers: at a given position error each
+finger squeezes half as hard as with two independent drives of the same gains, and the
+leader's effort limit bounds the sum of both finger forces.
 
-Arm PD gains are 20000 N·m/rad and 200 N·m·s/rad. Finger gains are 2000 N/m and
-10 N·s/m; imported effort limits are retained. Each finger opens to 40 mm and
+Arm PD gains are 20000 N·m/rad and 200 N·m·s/rad. The leader gains are
+2000 N/m and 10 N·s/m. Imported effort limits are retained. Each finger opens to 40 mm and
 closes toward 14 mm. Targets are cubic smoothstep segments in joint space,
 with matching analytic target velocities. IK computes the two downward TCP
 poses before simulation; it does not overwrite the dynamic state each frame.

@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointType
+from . import ball
 from .articulation import _forward
 
 wp.set_module_options({"enable_backward": False})
@@ -49,6 +50,8 @@ def _ancestor_displacement(
     parents: wp.array[int],
     types: wp.array[int],
     starts: wp.array[int],
+    angular_start: wp.array[int],
+    rotation_w: wp.array[int],
     parent_length: wp.array[wp.float64],
     child_length: wp.array[wp.float64],
     axis_length: wp.array[wp.float64],
@@ -88,12 +91,13 @@ def _ancestor_displacement(
         if not wp.isfinite(a + b + axis) or a < wp.float64(0.0) or b < wp.float64(0.0) or axis < wp.float64(0.0):
             valid = False
             break
+        body_tail = tail
         radius = _sum_upper(tail, b)
         # <=512 primitive rounding/trig allowances per FK joint, with a
         # factor-two propagation allowance through quaternion normalization.
         operations = _sum_upper(_product_upper(wp.float64(2.0), operations), wp.float64(512.0))
         kind = types[joint]
-        if kind == JointType.FREE:
+        if kind == JointType.FREE and parents[joint] < 0:
             # Floating root: points move by the COM step plus a rotation about the COM, whose
             # chord is <= min(theta, 2) * rho with rho bounding the points about the root COM.
             f = joint_floating[joint]
@@ -137,25 +141,72 @@ def _ancestor_displacement(
             cursor = parents[joint]
             continue
         tail = _sum_upper(a, radius)
-        if kind == JointType.REVOLUTE or kind == JointType.PRISMATIC:
-            index = starts[joint]
-            if index < 0 or index >= q0.shape[0]:
+        if kind == JointType.REVOLUTE or kind == JointType.PRISMATIC or kind == JointType.D6:
+            first, stop = starts[joint], starts[joint + 1]
+            if first < 0 or stop > q0.shape[0] or first >= stop:
                 valid = False
                 break
-            start, end = wp.float64(q0[index]), wp.float64(q1[index])
-            if not wp.isfinite(start) or not wp.isfinite(end):
+            if kind == JointType.D6:
+                operations = _sum_upper(operations, wp.float64(512 * (stop - first - 1)))
+            for index in range(first, stop):
+                start, end = wp.float64(q0[index]), wp.float64(q1[index])
+                if not wp.isfinite(start) or not wp.isfinite(end):
+                    valid = False
+                    break
+                delta = wp.float64(0.0)
+                if start != end:
+                    delta = _next_upper(wp.abs(end - start))
+                if index >= angular_start[joint]:
+                    angle = _sum_upper(angle, wp.max(wp.abs(start), wp.abs(end)))
+                    # Telescope the ordered rotation product, using each unwrapped coordinate.
+                    distance = _sum_upper(distance, _product_upper(wp.min(delta, wp.float64(2.0)), radius))
+                else:
+                    distance = _sum_upper(distance, _product_upper(delta, axis))
+                    tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
+        elif kind == JointType.BALL or kind == JointType.FREE:
+            s = starts[joint]
+            angular = angular_start[joint]
+            w = rotation_w[joint]
+            # Same defensive bounds as the scalar branch: an inconsistent index invalidates the bound.
+            if (
+                angular < 0
+                or angular + 3 > q0.shape[0]
+                or angular + 3 > q1.shape[0]
+                or w < 0
+                or w >= q0.shape[0]
+                or w >= q1.shape[0]
+                or (kind == JointType.FREE and (s < 0 or s + 3 > q0.shape[0] or s + 3 > q1.shape[0]))
+            ):
                 valid = False
                 break
-            delta = wp.float64(0.0)
-            if start != end:
-                delta = _next_upper(wp.abs(end - start))
-            if kind == JointType.REVOLUTE:
-                angle = _sum_upper(angle, wp.max(wp.abs(start), wp.abs(end)))
-                # ||R(alpha*dq)-I|| <= min(|dq|,2); never wrap whole revolutions.
-                distance = _sum_upper(distance, _product_upper(wp.min(delta, wp.float64(2.0)), radius))
-            else:
-                distance = _sum_upper(distance, _product_upper(delta, axis))
-                tail = _sum_upper(tail, _product_upper(wp.max(wp.abs(start), wp.abs(end)), axis))
+            q_start = wp.quatd(ball.packed_rotation(q0, angular, w))
+            q_end = wp.quatd(ball.packed_rotation(q1, angular, w))
+            if (
+                not wp.isfinite(q_start)
+                or not wp.isfinite(q_end)
+                or wp.length(q_start) == 0.0
+                or wp.length(q_end) == 0.0
+            ):
+                valid = False
+                break
+            relative = q_end * wp.quat_inverse(q_start)
+            theta = _sum_upper(wp.length(ball.log_rotation(relative)), wp.float64(64.0) * unit_roundoff)
+            if kind == JointType.FREE:
+                # The relative COM follows a segment and the child rotates about it.
+                # Bound |du| by |dt| + chord * |X_c^-1 com| using outward-rounded lengths.
+                lever = _sum_upper(b, com_length[joint])
+                rho = _sum_upper(com_length[joint], body_tail)
+                radius = _sum_upper(lever, rho)
+                tail = _sum_upper(a, radius)
+                for k in range(3):
+                    t0, t1 = wp.float64(q0[s + k]), wp.float64(q1[s + k])
+                    if not wp.isfinite(t0) or not wp.isfinite(t1):
+                        valid = False
+                        break
+                    distance = _sum_upper(distance, _next_upper(wp.abs(t1 - t0)))
+                    tail = _sum_upper(tail, wp.max(wp.abs(t0), wp.abs(t1)))
+            distance = _sum_upper(distance, _product_upper(wp.min(theta, wp.float64(2.0)), radius))
+            angle = _sum_upper(angle, wp.float64(3.141592653589794))
         elif kind != JointType.FIXED:
             valid = False
             break
@@ -214,7 +265,7 @@ class _ArticulationSweep:
 
     Radii are about body-frame origins, including all local offsets. This scalar
     component does not select contacts, assert law support, perform CCD, or cover
-    an arbitrary trial outside the defined linear joint path.
+    an arbitrary trial outside the scalar interpolation or shortest quaternion arc.
     """
 
     def __init__(self, kinematics, radii):
@@ -237,6 +288,8 @@ class _ArticulationSweep:
         lengths = np.zeros(kinematics.joints)
         moving = np.flatnonzero(types != int(JointType.FIXED))
         lengths[moving] = _length_upper(axes[starts[moving]])
+        for j in kinematics.d6_indices:
+            lengths[j] = _length_upper(axes[starts[j] : starts[j + 1]]).max()
         self.incoming = wp.array(incoming, dtype=int, device=self.device)
         self.parent_length = wp.array(_length_upper(kinematics.xp.numpy()[:, :3]), dtype=wp.float64, device=self.device)
         self.child_length = wp.array(_length_upper(kinematics.xc.numpy()[:, :3]), dtype=wp.float64, device=self.device)
@@ -246,7 +299,8 @@ class _ArticulationSweep:
         joint_floating[root_joints] = np.arange(len(root_joints))
         com_length = np.zeros(kinematics.joints)
         children = kinematics.children.numpy()
-        com_length[root_joints] = _length_upper(kinematics.local_com.numpy()[children[root_joints]])
+        free = types == JointType.FREE
+        com_length[free] = _length_upper(kinematics.local_com.numpy()[children[free]])
         self.joint_floating = wp.array(joint_floating, dtype=int, device=self.device)
         self.com_length = wp.array(com_length, dtype=wp.float64, device=self.device)
         self.radii = wp.array(value.astype(np.float64), dtype=wp.float64, device=self.device)
@@ -268,7 +322,9 @@ class _ArticulationSweep:
                 "status",
             )
         }
-        self._borrowed = {name: getattr(kinematics, name) for name in ("parents", "types", "starts")}
+        self._borrowed = {
+            name: getattr(kinematics, name) for name in ("parents", "types", "starts", "angular_start", "rotation_w")
+        }
         self.payload_bytes = 28 * kinematics.bodies + 36 * kinematics.joints + 4
 
     def buffers(self):
@@ -295,7 +351,8 @@ class _ArticulationSweep:
         if roots0 is None:
             roots0 = roots1 = k._empty_roots
         if any(
-            (q.shape, q.dtype, q.device) != ((k.count,), k.dtype, self.device) or not q.is_contiguous for q in (q0, q1)
+            (q.shape, q.dtype, q.device) != ((k.position_count,), k.dtype, self.device) or not q.is_contiguous
+            for q in (q0, q1)
         ):
             raise ValueError("Articulation sweep requires native coordinates on its device")
         if any(
@@ -313,6 +370,8 @@ class _ArticulationSweep:
                 k.parents,
                 k.types,
                 k.starts,
+                k.angular_start,
+                k.rotation_w,
                 self.parent_length,
                 self.child_length,
                 self.axis_length,

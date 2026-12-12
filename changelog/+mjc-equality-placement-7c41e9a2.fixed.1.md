@@ -1,0 +1,1 @@
+Keep MJCF WELD targets consistent with the reference pose: scale `relpose` positions with the MJCF `scale`, build site-based WELD targets from both site frames, and keep the body1 point when `ModelBuilder.collapse_fixed_joints()` merges body2 into its parent.

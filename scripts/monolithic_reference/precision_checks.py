@@ -109,10 +109,8 @@ class StepTrace:
     iterates: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     attempts: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
-    @property
-    def updates(self) -> int:
-        """Accepted Newton updates: assessed iterates after the first."""
-        return max(0, len(self.iterates) - 1)
+    # A terminal FP32 physical-bound check can finish before the next full assessment.
+    updates: int = 0
 
     @property
     def regularized(self) -> bool:
@@ -178,6 +176,7 @@ class SolverTrace:
             raise RuntimeError("SolverTrace.step requires an active context")
         self.steps.append(StepTrace())
         advance()
+        self.steps[-1].updates = self.solver.last_stats.nonlinear_iterations
         return self.steps[-1]
 
     def _record_iterate(self, assessment):

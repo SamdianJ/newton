@@ -207,22 +207,95 @@ def _joint_name(model, joint):
     return f"{label!r} (index {joint})" if label else f"index {joint}"
 
 
+def _tree_joint_mask(model):
+    starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
+    if (
+        starts.shape != (model.articulation_count + 1,)
+        or ends.shape != (model.articulation_count,)
+        or starts[-1] != model.joint_count
+        or np.any(starts < 0)
+        or np.any(ends <= starts[:-1])
+        or np.any(ends > starts[1:])
+    ):
+        raise ValueError("Invalid articulation joint ranges")
+    owned = np.zeros(model.joint_count, dtype=bool)
+    for start, end in zip(starts[:-1], ends, strict=True):
+        owned[start:end] = True
+    return owned
+
+
+def _joint_motion_types(types, dimensions):
+    """Select the mechanical coordinates for reduced D6 joints and hard radial constraints."""
+    d6 = types == JointType.D6
+    radial = types == JointType.DISTANCE
+    if not (d6.any() or radial.any()):
+        return types
+    motion = types.copy()
+    motion[radial] = JointType.FREE
+    motion[d6 & (dimensions == (0, 0)).all(axis=1)] = JointType.FIXED
+    motion[d6 & (dimensions == (1, 0)).all(axis=1)] = JointType.PRISMATIC
+    motion[d6 & (dimensions == (0, 1)).all(axis=1)] = JointType.REVOLUTE
+    return motion
+
+
 def _joint_layout(model):
-    """Validate Model prefixes before distinguishing scalar joints from FREE coordinates."""
+    """Validate the authored Model layout and return the motion types used by the solver."""
     types = model.joint_type.numpy()
     if types.shape != (model.joint_count,):
         raise ValueError("Invalid joint_type")
-    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.FREE]
-    unsupported = np.flatnonzero(~np.isin(types, supported))
+    supported = [JointType.FIXED, JointType.REVOLUTE, JointType.PRISMATIC, JointType.BALL, JointType.FREE, JointType.D6]
+    owned = _tree_joint_mask(model)
+    active_extra = np.flatnonzero(
+        ~owned
+        & model.joint_enabled.numpy()
+        & ~np.isin(
+            types,
+            [
+                JointType.BALL,
+                JointType.FIXED,
+                JointType.REVOLUTE,
+                JointType.PRISMATIC,
+                JointType.D6,
+                JointType.DISTANCE,
+            ],
+        )
+    )
+    if active_extra.size:
+        j = active_extra[0]
+        parent, child = model.joint_parent.numpy()[j], model.joint_child.numpy()[j]
+        raise ValueError(
+            f"Unsupported Newton loop {JointType(int(types[j])).name} {_joint_name(model, j)}, endpoints ({parent}, {child})"
+        )
+    actual_dimensions = model.joint_dof_dim.numpy()
+    if model.joint_count and actual_dimensions.shape != (model.joint_count, 2):
+        raise ValueError("Invalid joint_dof_dim")
+    types = _joint_motion_types(types, actual_dimensions)
+    d6 = types == JointType.D6
+    counts = actual_dimensions.reshape(-1, 2)
+    invalid = d6 & ((counts < 0).any(axis=1) | (counts > 3).any(axis=1))
+    if np.any(owned & invalid):
+        joint = int(np.flatnonzero(owned & invalid)[0])
+        linear, angular = counts[joint]
+        raise ValueError(
+            f"Joint {_joint_name(model, joint)} is D6 with {linear} linear and {angular} angular axes; "
+            "expected up to three of each"
+        )
+    unsupported = np.flatnonzero(owned & ~np.isin(types, supported))
     if unsupported.size:
         joint = int(unsupported[0])
         raise ValueError(
             f"Joint {_joint_name(model, joint)} is {JointType(int(types[joint])).name}; Monolithic supports only "
-            "FIXED, REVOLUTE and PRISMATIC joints, and FREE as a single rigid body or the world root of a tree"
+            "FIXED, REVOLUTE, PRISMATIC, BALL, D6 and FREE joints"
         )
     free, moving = types == JointType.FREE, types != JointType.FIXED
     widths = np.where(free, 7, moving.astype(int))
     speeds = np.where(free, 6, moving.astype(int))
+    ball = types == JointType.BALL
+    widths[ball], speeds[ball] = 4, 3
+    widths[d6] = speeds[d6] = counts[d6].sum(axis=1)
+    # A disabled extra edge retains the public Model slots allocated by its type.
+    for j in np.flatnonzero(~owned):
+        speeds[j], widths[j] = JointType(int(types[j])).dof_count(int(sum(actual_dimensions[j])))
     prefixes = []
     for name, sizes, count in (
         ("joint_q_start", widths, model.joint_coord_count),
@@ -235,10 +308,10 @@ def _joint_layout(model):
             raise ValueError(f"Invalid joint coordinate prefix layout: {name}")
         prefixes.append(expected)
     dimensions = np.stack(
-        (np.where(free, 3, types == JointType.PRISMATIC), np.where(free, 3, types == JointType.REVOLUTE)), axis=1
+        (np.where(free, 3, types == JointType.PRISMATIC), np.where(free | ball, 3, types == JointType.REVOLUTE)), axis=1
     )
-    actual_dimensions = model.joint_dof_dim.numpy()
-    if not np.array_equal(actual_dimensions, dimensions) and not (
+    dimensions[d6] = counts[d6]
+    if not np.array_equal(actual_dimensions[owned], dimensions[owned]) and not (
         model.joint_count == 0 and actual_dimensions.size == 0
     ):
         raise ValueError("Invalid joint_dof_dim")
@@ -323,26 +396,27 @@ class ActorTable:
     """Tet number ``k`` of each Model tetrahedron. Not part of :meth:`layout_payload` or ``identity``."""
 
     @classmethod
-    def from_model(cls, model, *, actor_order=None, materials=None):
+    def from_model(cls, model, *, actor_order=None, materials=None, floating_drive_joints=()):
         """Classify mechanical trees and independently owned rigid/material actors."""
         types, qs, vs, ts = _joint_layout(model)
         starts, ends = model.articulation_start.numpy(), model.articulation_end.numpy()
-        if (
-            starts.shape != (model.articulation_count + 1,)
-            or ends.shape != (model.articulation_count,)
-            or starts[0] != 0
-            or starts[-1] != model.joint_count
-            or not np.array_equal(ends, starts[1:])
-            or np.any(np.diff(starts) <= 0)
-        ):
-            raise ValueError("Every joint must have exactly one articulation owner")
         parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
+        driven_roots = set()
+        for joint in floating_drive_joints:
+            if type(joint) is not int or joint < 0 or joint >= len(types) or joint in driven_roots:
+                raise ValueError("Expected unique floating-drive joint indices")
+            if types[joint] != JointType.FREE or parents[joint] != -1:
+                raise ValueError("A floating drive requires a world-root FREE joint")
+            driven_roots.add(joint)
         flags, worlds = model.body_flags.numpy(), model.body_world.numpy()
         shape_bodies = model.shape_body.numpy()
         if np.any(shape_bodies < -1) or np.any(shape_bodies >= model.body_count):
             raise ValueError("Invalid shape body owner")
         masses, inertias = model.body_mass.numpy(), model.body_inertia.numpy().astype(float)
-        if not model.joint_enabled.numpy().all() or not np.isin(flags, [BodyFlags.DYNAMIC, BodyFlags.KINEMATIC]).all():
+        if (
+            not model.joint_enabled.numpy()[_tree_joint_mask(model)].all()
+            or not np.isin(flags, [BodyFlags.DYNAMIC, BodyFlags.KINEMATIC]).all()
+        ):
             raise ValueError("Actors require enabled joints and supported body flags")
         material_mode = materials is not None and bool(materials.cloth or materials.cable)
         actor_worlds = np.r_[worlds, model.particle_world.numpy()]
@@ -376,12 +450,6 @@ class ActorTable:
             if roots != 1:
                 raise ValueError("Each actor requires one world root")
             free = types[list(joints)] == JointType.FREE
-            if free[1:].any():
-                joint = joints[1 + int(np.flatnonzero(free[1:])[0])]
-                raise ValueError(
-                    f"FREE joint {_joint_name(model, joint)} is not the world root of its tree; only a tree's "
-                    "first joint, with world parent, may be FREE (one floating base per tree)"
-                )
             # A FREE single body is a rigid actor; a FREE root with descendants is a floating-base tree.
             kind = "rigid" if free[0] and len(joints) == 1 else "articulation"
             if kind == "rigid":
@@ -397,6 +465,8 @@ class ActorTable:
                     or np.linalg.eigvalsh(second).min() < 0
                 ):
                     raise ValueError("FREE actors require positive physical mass and inertia")
+            if joints[0] in driven_roots:
+                kind = "articulation"
             coords = tuple(range(int(qs[start]), int(qs[end])))
             dofs = tuple(range(int(vs[start]), int(vs[end])))
             targets = tuple(range(int(ts[start]), int(ts[end])))

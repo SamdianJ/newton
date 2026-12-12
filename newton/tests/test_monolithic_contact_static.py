@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import inspection
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_contact_actor_pairs import native_batch, query
 from newton.tests.test_monolithic_contact_components import batch_matrix
@@ -19,7 +20,7 @@ from scripts.monolithic_reference.articulation_oracle import Kinematics, transfo
 from scripts.monolithic_reference.contact_oracle import geometry, local
 
 
-def static_scene(device, *, kind="plane", static_first=False, filtered=False, root_shape=False):
+def static_scene(device, *, kind="plane", static_first=False, filtered=False, root_shape=False, d6=False):
     """Build a fixed root with revolute/prismatic coordinates and a world target."""
     builder = newton.ModelBuilder(gravity=(0, 0, 0))
     cfg = builder.ShapeConfig(density=0, margin=0.0002, has_particle_collision=False)
@@ -36,21 +37,16 @@ def static_scene(device, *, kind="plane", static_first=False, filtered=False, ro
     root = builder.add_link(mass=1, inertia=wp.diag(wp.vec3(0.01)))
     joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((0, 0, 0.01), wp.quat_identity()))]
     parent = root
-    for method in (builder.add_joint_revolute, builder.add_joint_prismatic):
+    for angular in (True, False):
         body = builder.add_link(mass=0.2, com=(0.002, 0.001, 0.001), inertia=wp.diag(wp.vec3(0.001)))
-        joints.append(
-            method(
-                parent,
-                body,
-                axis=newton.Axis.Y if parent == root else newton.Axis.Z,
-                limit_ke=0,
-                limit_kd=0,
-                armature=0,
-                damping=0,
-                friction=0,
-                collision_filter_parent=False,
-            )
-        )
+        axis = builder.JointDofConfig(axis=newton.Axis.Y if angular else newton.Axis.Z, limit_ke=0, limit_kd=0)
+        if d6:
+            axes = {"angular_axes": [axis]} if angular else {"linear_axes": [axis]}
+            joint = builder.add_joint_d6(parent, body, **axes, collision_filter_parent=False)
+        else:
+            method = builder.add_joint_revolute if angular else builder.add_joint_prismatic
+            joint = method(parent, body, axis=axis, collision_filter_parent=False)
+        joints.append(joint)
         parent = body
     builder.add_articulation(joints)
     builder.joint_q[:] = [0.03, 0.0001]
@@ -114,6 +110,42 @@ def static_terms(model, source, target, q, qn):
         wrench[:3] += force
         wrench[3:] += np.cross(world - com[body], force)
     return energy, residual, matrix, wrench
+
+
+def test_tilted_box_face_grid(test, device):
+    """A 1 mm submerged edge must carry load on a 5 mm box face grid."""
+    half = (0.03, 0.02, 0.015)
+    angle = np.pi / 6
+    z = half[1] * np.sin(angle) + half[2] * np.cos(angle) - 0.001
+    pose = wp.transform((0.0, 0.0, z), wp.quat_from_axis_angle(wp.vec3(1, 0, 0), angle))
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(density=500, margin=0, has_particle_collision=False)
+    body = builder.add_link(xform=pose)
+    builder.add_shape_box(body, hx=half[0], hy=half[1], hz=half[2], cfg=cfg)
+    builder.add_articulation([builder.add_joint_free(body, parent_xform=pose)])
+    builder.add_shape_plane(body=-1, width=0, length=0, cfg=cfg)
+    model = builder.finalize(device=device)
+    for invalid in (True, 0.0, -0.01, float("nan"), float("inf")):
+        with test.assertRaisesRegex(ValueError, "box_sample_spacing"):
+            SolverMonolithic(model, box_sample_spacing=invalid, friction_velocity_scale=0.01)
+    run = SolverMonolithic(
+        model, box_sample_spacing=0.005, friction_velocity_scale=0.01, contact_stiffness=1e9, alignment_policy="mask"
+    )
+    state = run.create_state(dt=1e-3)
+    run.step(state, state, model.control(), dt=1e-3)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    arrays = inspection.capture(run, state, fields=["contact_identity", "contact_gap", "contact_normal_force"])[
+        "arrays"
+    ]
+    test.assertGreater(len(arrays["contact_identity"]), 0)
+    # Independent box pose and plane z=0. Every recorded sample is in the same order as its load.
+    pose = state.body_q.numpy()[body]
+    rotation = np.array(wp.quat_to_matrix(wp.quat(*pose[3:]))).reshape(3, 3)
+    points = run._contact.actor_samples.points[arrays["contact_identity"]]
+    np.testing.assert_allclose(arrays["contact_gap"], points @ rotation[2] + pose[2], atol=1e-8)
+    wrench = run.get_contact_forces(state).body_wrench
+    np.testing.assert_allclose(np.sum(arrays["contact_normal_force"]), wrench[body, 2], rtol=1e-8)
+    test.assertGreater(float(wrench[body, 2]), 9.81 * float(model.body_mass.numpy()[body]))
 
 
 def test_static_contact_terms(test, device):
@@ -264,6 +296,7 @@ class TestStaticArticulationContact(unittest.TestCase):
 
 
 for _test in (
+    test_tilted_box_face_grid,
     test_static_contact_terms,
     test_static_contact_derivatives,
     test_static_contact_filtering,

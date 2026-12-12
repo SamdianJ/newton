@@ -19,6 +19,7 @@ from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
 from ..geometry.types import Heightfield
 from ..geometry.utils import compute_aabb, compute_inertia_box_mesh, remesh_convex_hull
 from ..sim import JointTargetMode, JointType, ModelBuilder
+from ..sim.builder import _place_world_weld
 from ..sim.model import Model
 from ..solvers.mujoco import SolverMuJoCo
 from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
@@ -2395,31 +2396,23 @@ def parse_mjcf(
                 "active": attribs.get("active", "true").lower() == "true",
             }
 
-        def get_site_body_and_anchor(site_name: str) -> tuple[int, wp.vec3] | None:
-            """Look up a site by name and return its body index and position (anchor).
-
-            Returns:
-                Tuple of (body_idx, anchor_position) or None if site not found or not a site.
-            """
-            site_key = sanitize_name(site_name)
-            if site_key not in site_name_to_idx:
-                if verbose:
-                    print(f"Warning: Site '{site_name}' not found")
-                return None
-            site_idx = site_name_to_idx[site_key]
-            if not (builder.shape_flags[site_idx] & ShapeFlags.SITE):
-                if verbose:
-                    print(f"Warning: Shape '{site_name}' is not a site")
-                return None
-            body_idx = builder.shape_body[site_idx]
-            site_xform = builder.shape_transform[site_idx]
-            anchor = wp.vec3(site_xform[0], site_xform[1], site_xform[2])
-            return (body_idx, anchor)
-
         def equality_label(common: dict[str, Any]) -> str | None:
             if articulation_label and common["name"]:
                 return f"{articulation_label}/{common['name']}"
             return common["name"]
+
+        def equality_body(name, common):
+            if name in body_name_to_idx:
+                return body_name_to_idx[name]
+            if name is None or name in ("world", "worldbody"):
+                return -1
+            raise ValueError(f"Equality {equality_label(common)!r} references unknown body {name!r}")
+
+        def get_site_frame(name, common):
+            idx = site_name_to_idx.get(sanitize_name(name))
+            if idx is None or not (builder.shape_flags[idx] & ShapeFlags.SITE):
+                raise ValueError(f"Equality {equality_label(common)!r} references unknown site {name!r}")
+            return builder.shape_body[idx], builder.shape_transform[idx]
 
         def add_converted_loop_joint(
             eq_type: EqType,
@@ -2430,6 +2423,7 @@ def parse_mjcf(
             torquescale: float,
             common: dict[str, Any],
             custom_attrs: dict[str, Any],
+            anchor2: wp.vec3 | None = None,
         ) -> None:
             try:
                 mjc_add_equality_loop_joint(
@@ -2443,6 +2437,7 @@ def parse_mjcf(
                     equality_label(common),
                     common["active"],
                     custom_attrs,
+                    anchor2=anchor2,
                 )
             except ValueError:
                 if verbose:
@@ -2465,8 +2460,11 @@ def parse_mjcf(
 
                 anchor_vec = wp.vec3(*[float(x) * scale for x in anchor.split()]) if anchor else None
 
-                body1_idx = body_name_to_idx.get(body1_name, -1) if body1_name else -1
-                body2_idx = body_name_to_idx.get(body2_name, -1) if body2_name else -1
+                body1_idx = equality_body(body1_name, common)
+                body2_idx = equality_body(body2_name, common)
+                if body1_idx == -1:
+                    # The anchor is a world point; body2's point follows from its placed pose.
+                    anchor_vec = wp.transform_point(xform, anchor_vec)
 
                 if convert_mjc_equality_constraints:
                     add_converted_loop_joint(
@@ -2490,49 +2488,38 @@ def parse_mjcf(
                         enabled=common["active"],
                         custom_attributes=custom_attrs,
                     )
-            elif site1:
-                if site2:
-                    # Site-based connect: both site1 and site2 must be specified
-                    site1_info = get_site_body_and_anchor(site1)
-                    site2_info = get_site_body_and_anchor(site2)
-                    if site1_info is None or site2_info is None:
-                        if verbose:
-                            print(f"Warning: Connect constraint '{common['name']}' failed.")
-                        continue
-                    body1_idx, anchor_vec = site1_info
-                    body2_idx, _ = site2_info
-                    if verbose:
-                        print(
-                            f"Connect constraint (site-based): site '{site1}' on body {body1_idx} to body {body2_idx}"
-                        )
-                    if convert_mjc_equality_constraints:
-                        add_converted_loop_joint(
-                            EqType.CONNECT,
-                            body1_idx,
-                            body2_idx,
-                            anchor_vec,
-                            None,
-                            0.0,
-                            common,
-                            custom_attrs,
-                        )
-                    else:
-                        _add_equality_constraint(
-                            builder,
-                            constraint_type=EqType.CONNECT,
-                            body1=body1_idx,
-                            body2=body2_idx,
-                            anchor=anchor_vec,
-                            label=equality_label(common),
-                            enabled=common["active"],
-                            custom_attributes=custom_attrs,
-                        )
+            elif (site1 or site2) and parse_sites:
+                if not site1 or not site2:
+                    raise ValueError(f"Equality {equality_label(common)!r} requires both site1 and site2")
+                body1_idx, frame1 = get_site_frame(site1, common)
+                body2_idx, frame2 = get_site_frame(site2, common)
+                anchor_vec, anchor2 = frame1.p, frame2.p
+                if verbose:
+                    print(f"Connect constraint (site-based): site '{site1}' on body {body1_idx} to body {body2_idx}")
+                if convert_mjc_equality_constraints:
+                    add_converted_loop_joint(
+                        EqType.CONNECT,
+                        body1_idx,
+                        body2_idx,
+                        anchor_vec,
+                        None,
+                        0.0,
+                        common,
+                        custom_attrs,
+                        anchor2=anchor2,
+                    )
                 else:
-                    if verbose:
-                        print(
-                            f"Warning: Connect constraint '{common['name']}' has site1 but no site2. "
-                            "When using sites, both site1 and site2 must be specified. Skipping."
-                        )
+                    _add_equality_constraint(
+                        builder,
+                        constraint_type=EqType.CONNECT,
+                        body1=body1_idx,
+                        body2=body2_idx,
+                        anchor=anchor_vec,
+                        anchor2=anchor2,
+                        label=equality_label(common),
+                        enabled=common["active"],
+                        custom_attributes=custom_attrs,
+                    )
 
         for weld in equality.findall("weld"):
             attribs = resolve_element_attrib(weld, "equality")
@@ -2552,13 +2539,16 @@ def parse_mjcf(
 
                 anchor_vec = wp.vec3(*[float(x) * scale for x in anchor.split()])
 
-                body1_idx = body_name_to_idx.get(body1_name, -1) if body1_name else -1
-                body2_idx = body_name_to_idx.get(body2_name, -1) if body2_name else -1
+                body1_idx = equality_body(body1_name, common)
+                body2_idx = equality_body(body2_name, common)
 
                 relpose_list = [float(x) for x in relpose.split()]
                 relpose_transform = wp.transform(
-                    wp.vec3(relpose_list[0], relpose_list[1], relpose_list[2]),
+                    wp.vec3(relpose_list[0], relpose_list[1], relpose_list[2]) * scale,
                     wp.quat(relpose_list[4], relpose_list[5], relpose_list[6], relpose_list[3]),
+                )
+                anchor_vec, relpose_transform = _place_world_weld(
+                    xform, body1_idx, body2_idx, anchor_vec, relpose_transform
                 )
 
                 if convert_mjc_equality_constraints:
@@ -2585,54 +2575,41 @@ def parse_mjcf(
                         enabled=common["active"],
                         custom_attributes=custom_attrs,
                     )
-            elif site1:
-                if site2:
-                    # Site-based weld: both site1 and site2 must be specified
-                    site1_info = get_site_body_and_anchor(site1)
-                    site2_info = get_site_body_and_anchor(site2)
-                    if site1_info is None or site2_info is None:
-                        if verbose:
-                            print(f"Warning: Weld constraint '{common['name']}' failed.")
-                        continue
-                    body1_idx, _ = site1_info
-                    body2_idx, anchor_vec = site2_info
-                    relpose_list = [float(x) for x in relpose.split()]
-                    relpose_transform = wp.transform(
-                        wp.vec3(relpose_list[0], relpose_list[1], relpose_list[2]),
-                        wp.quat(relpose_list[4], relpose_list[5], relpose_list[6], relpose_list[3]),
+            elif (site1 or site2) and parse_sites:
+                if not site1 or not site2:
+                    raise ValueError(f"Equality {equality_label(common)!r} requires both site1 and site2")
+                body1_idx, frame1 = get_site_frame(site1, common)
+                body2_idx, frame2 = get_site_frame(site2, common)
+                # Preserve both site frames in the body-form equality. The first
+                # local point and relative target rotation belong to relpose.
+                anchor_vec = frame2.p
+                relpose_transform = wp.transform(frame1.p, wp.normalize(frame1.q * wp.quat_inverse(frame2.q)))
+                if verbose:
+                    print(f"Weld constraint (site-based): body {body1_idx} to body {body2_idx}")
+                if convert_mjc_equality_constraints:
+                    add_converted_loop_joint(
+                        EqType.WELD,
+                        body1_idx,
+                        body2_idx,
+                        anchor_vec,
+                        relpose_transform,
+                        torquescale,
+                        common,
+                        custom_attrs,
                     )
-                    if verbose:
-                        print(f"Weld constraint (site-based): body {body1_idx} to body {body2_idx}")
-                    if convert_mjc_equality_constraints:
-                        add_converted_loop_joint(
-                            EqType.WELD,
-                            body1_idx,
-                            body2_idx,
-                            anchor_vec,
-                            relpose_transform,
-                            torquescale,
-                            common,
-                            custom_attrs,
-                        )
-                    else:
-                        _add_equality_constraint(
-                            builder,
-                            constraint_type=EqType.WELD,
-                            body1=body1_idx,
-                            body2=body2_idx,
-                            anchor=anchor_vec,
-                            relpose=relpose_transform,
-                            torquescale=torquescale,
-                            label=equality_label(common),
-                            enabled=common["active"],
-                            custom_attributes=custom_attrs,
-                        )
                 else:
-                    if verbose:
-                        print(
-                            f"Warning: Weld constraint '{common['name']}' has site1 but no site2. "
-                            "When using sites, both site1 and site2 must be specified. Skipping."
-                        )
+                    _add_equality_constraint(
+                        builder,
+                        constraint_type=EqType.WELD,
+                        body1=body1_idx,
+                        body2=body2_idx,
+                        anchor=anchor_vec,
+                        relpose=relpose_transform,
+                        torquescale=torquescale,
+                        label=equality_label(common),
+                        enabled=common["active"],
+                        custom_attributes=custom_attrs,
+                    )
 
         for joint in equality.findall("joint"):
             attribs = resolve_element_attrib(joint, "equality")
@@ -2642,42 +2619,46 @@ def parse_mjcf(
             joint2_name = attribs.get("joint2")
             polycoef = attribs.get("polycoef", "0 1 0 0 0")
 
-            if joint1_name:
-                if verbose:
-                    print(f"Joint constraint: {joint1_name} coupled to {joint2_name} with polycoef {polycoef}")
+            if not joint1_name or joint1_name not in joint_name_to_idx:
+                raise ValueError(f"Joint equality {common['name']!r} has unknown joint1 {joint1_name!r}")
+            if joint2_name is not None and joint2_name not in joint_name_to_idx:
+                raise ValueError(f"Joint equality {common['name']!r} has unknown joint2 {joint2_name!r}")
+            if verbose:
+                print(f"Joint constraint: {joint1_name} coupled to {joint2_name} with polycoef {polycoef}")
 
-                joint1_idx = joint_name_to_idx.get(joint1_name, -1) if joint1_name else -1
-                joint2_idx = joint_name_to_idx.get(joint2_name, -1) if joint2_name else -1
-                polycoef_values = mjc_parse_polycoef(polycoef)
+            joint1_idx = joint_name_to_idx[joint1_name]
+            joint2_idx = joint_name_to_idx[joint2_name] if joint2_name is not None else -1
+            polycoef_values = mjc_parse_polycoef(polycoef)
 
-                if convert_mjc_equality_constraints:
-                    if mjc_polycoef_has_higher_order(polycoef_values):
-                        warnings.warn(
-                            f"Warning: Joint equality '{common['name']}' uses higher-order polycoef terms. "
-                            "They are preserved for SolverMuJoCo, but generic Newton mimic constraints use "
-                            "only coef0/coef1.",
-                            stacklevel=2,
-                        )
-                    mjc_add_equality_mimic(
-                        builder,
-                        joint1_idx,
-                        joint2_idx,
-                        polycoef_values,
-                        equality_label(common),
-                        common["active"],
-                        custom_attrs,
+            # A single-ended equality fixes joint1 to the constant term and has no native mimic proxy.
+            if convert_mjc_equality_constraints and joint2_idx >= 0:
+                if mjc_polycoef_has_higher_order(polycoef_values):
+                    warnings.warn(
+                        f"Warning: Joint equality '{common['name']}' uses higher-order polycoef terms. "
+                        "They are preserved on the MuJoCo equality row, but its Newton mimic projection uses "
+                        "only coef0/coef1.",
+                        stacklevel=2,
                     )
-                else:
-                    _add_equality_constraint(
-                        builder,
-                        constraint_type=EqType.JOINT,
-                        joint1=joint1_idx,
-                        joint2=joint2_idx,
-                        polycoef=polycoef_values,
-                        label=equality_label(common),
-                        enabled=common["active"],
-                        custom_attributes=custom_attrs,
-                    )
+                mjc_add_equality_mimic(
+                    builder,
+                    joint1_idx,
+                    joint2_idx,
+                    polycoef_values,
+                    equality_label(common),
+                    common["active"],
+                    custom_attrs,
+                )
+            else:
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=EqType.JOINT,
+                    joint1=joint1_idx,
+                    joint2=joint2_idx,
+                    polycoef=polycoef_values,
+                    label=equality_label(common),
+                    enabled=common["active"],
+                    custom_attributes=custom_attrs,
+                )
 
         # TODO: add support for equality constraint type "flex" once Newton supports it
 

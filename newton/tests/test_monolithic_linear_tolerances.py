@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 from newton._src.solvers.monolithic import pcg_production_kernels
-from newton._src.solvers.monolithic.pcg_production import MaskedPcgConfig
+from newton._src.solvers.monolithic.pcg_production import MaskedPcgConfig, _plan_identity
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.monolithic_test_utils import build_contact_free_coupled_fixture, build_tiny_cpu_fixture
 from newton.tests.test_monolithic_linear_production import make_plan
@@ -170,6 +170,16 @@ def test_limits_reuse_graph(test, device):
 
 
 class TestMonolithicPcgTolerances(unittest.TestCase):
+    def test_validated_schedule_identity(self):
+        config = MaskedPcgConfig(group_residual_floors=(1e-6, 1e-6, 1e-6))
+        tolerance = replace(config, linear_absolute_tolerance=0)
+        schedule = replace(config, true_residual_interval=2)
+        floors = replace(config, group_residual_floors=(1e-5, 1e-5, 1e-5))
+        with patch.object(MaskedPcgConfig, "__post_init__", side_effect=AssertionError("duplicated validation")):
+            self.assertEqual(_plan_identity(config), _plan_identity(tolerance))
+            self.assertNotEqual(_plan_identity(config), _plan_identity(schedule))
+            self.assertNotEqual(_plan_identity(config), _plan_identity(floors))
+
     def test_provisional_default(self):
         """Keep the provisional PCG default; the solver derives its targets from physical limits."""
         self.assertNotIn("linear_absolute_tolerance", inspect.signature(SolverMonolithic).parameters)

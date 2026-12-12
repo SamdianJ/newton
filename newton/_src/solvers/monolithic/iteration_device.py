@@ -198,6 +198,16 @@ def posterior(solver, error):
     return values
 
 
+def reduce_trial(solver, residual, effective):
+    wp.launch(
+        trial_rows,
+        residual.size,
+        [residual, solver._linear.scale, solver._delta, effective, solver._row_terms],
+        device=solver.model.device,
+    )
+    solver._group_reduction.reduce(solver._row_terms)
+
+
 def assessment(solver, residual, reference):
     """Build the RHS and collect linear and physical summaries at one boundary."""
     self = solver

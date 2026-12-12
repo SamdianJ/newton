@@ -163,8 +163,8 @@ def test_evaluation_packet_matches_its_sources(test, device):
             evaluate = problem.evaluate
             seen = []
 
-            def checked(state_, dt_, *, build_tangent, evaluate=evaluate, problem=problem, run=run, seen=seen):
-                energy, residual, absolute = evaluate(state_, dt_, build_tangent=build_tangent)
+            def checked(state_, dt_, *, evaluate=evaluate, problem=problem, run=run, seen=seen, **options):
+                energy, residual, absolute = evaluate(state_, dt_, **options)
                 reduced = problem.energy_reduction.result.numpy()[0]
                 np.testing.assert_equal((energy, absolute), (reduced[0], reduced[1]))
                 test.assertEqual(type(energy), type(reduced[0]))

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monolithic 接触开放项审计 · 2026-12-03</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#172e34;background:#f2f5f3;line-height:1.65}
+body{max-width:1090px;margin:0 auto;background:white;padding:clamp(16px,4vw,56px)}
+h1,h2,h3{line-height:1.3;color:#123e40}h1{font-size:clamp(2rem,4vw,3.25rem);margin:.3em 0}
+h2{margin-top:2.4em;padding-top:.6em;border-top:2px solid #428477}
+small,.source{color:#4c6669}code{font: .91em ui-monospace,monospace;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse;margin:1em 0}th,td{vertical-align:top;text-align:left;padding:.55em .75em;border-bottom:1px solid #d4dfdb}
+thead{background:#e5eeea}td:first-child{font-weight:600}caption{text-align:left;font-weight:700}
+nav a{margin-right:1em}a{color:#116053}section{scroll-margin-top:1rem}
+.note{background:#edf5f1;padding:.6em 1em;border-left:.25em solid #418374}
+@media(max-width:680px){body{padding:15px}th,td{padding:.4em;font-size:.9rem}.ledger td:first-child{overflow-wrap:anywhere}.ledger{table-layout:fixed}.ledger th:first-child{width:24%}}
+@media print{body{max-width:none;padding:0}nav{display:none}tr{break-inside:avoid}h2,h3{break-after:avoid}}
+</style>
+</head>
+<body>
+<header>
+<small>Newton · 2026-12-03 · 集成主干 <code>7d078e4a</code></small>
+<h1>接触开放项审计</h1>
+<p>同样表现为物体停止运动，盒棱漏采会得到零接触力，法向守卫会拒绝试探步，有限的负切线对角元也可能在组装后触发回滚。这三个案例分别检查采样、几何和线性缩放。</p>
+<nav aria-label="目录"><a href="#changes">本次修改与复现</a><a href="#ledger">接触条目逐项核对</a><a href="#related">跨章节条目</a><a href="#evidence">证据与复验</a></nav>
+</header>
+<section id="changes"><h2>本次修改与复现</h2>
+<h3>混合刚体落下后反复回滚 · RIGID-DIAG-01</h3>
+<p>CUDA、生产 PCG、<code>mask</code>、步长 1/120 s。原 FP32 和 FP64 都在前 30 步收敛，随后连续回滚 270 步。本次 FP32 从初态重放，在第 30 步（从 0 起算）找到出错的转动自由度，第 10 行。该行惯性对角元为 +8.52，接触对角贡献中正项合计 +23.73、负项合计 −44.50，最终装配值为 −12.18（转动行单位 N·m/rad，另含该行其他项）。</p>
+<p>旧的缩放函数要求装配对角元为正，因而在正则化循环之前返回 <code>INVALID_DIAGONAL</code>。现在对有限且非正的对角元使用正尺度 <code>D = max(惯性对角元 − 装配对角元, 缩放下限)</code>。这让既有正则化可以尝试方向，原矩阵的符号、PCG 方向检查、试探步接受条件仍参与判断。非有限值和非正惯性仍触发错误。</p>
+<p><strong>合入状态：</strong>这一缩放修改没有随 #16 合入主干（P11 PR-01，用户 2026-12-05）。审查指出两点：放行对所有行生效，不只是接触行，任何生产者的符号错误都会不经报告地通过；尺度在装配值 0 两侧相差 1/ε<sub>d</sub>（10⁶ 倍）。另外 mixed-drop 场景不在仓库中，没有求解器级回归测试。合入的代码中非正对角元仍返回 <code>INVALID_DIAGONAL</code>；RIGID-DIAG-01 保持开放，另立 spike。下表是本分支上的结果，不代表合入后的行为。</p>
+<table><caption>同一 mixed-drop 场景，修改缩放后的 300 步重放</caption>
+<thead><tr><th>精度</th><th>收敛</th><th>以 STOPPED 发布</th><th>回滚</th></tr></thead>
+<tbody><tr><td>FP32</td><td>291</td><td>9</td><td>0</td></tr><tr><td>FP64</td><td>290</td><td>10</td><td>0</td></tr></tbody></table>
+<h3>盒棱穿入平面却没有支撑力 · P9d-BOX-01</h3>
+<p>60 × 40 × 30 mm 的盒子倾斜 30°，最低棱初始压入平面 1 mm。原来的 12 个三角面共取 36 个面内样本，最近样本仍在作用区外。CPU FP64 单步（1 ms，刚度 10⁹）测得竖直力为 0 N，棱下沉到 1.010 mm。</p>
+<p>新增 <code>SolverMonolithic(..., box_sample_spacing=0.005)</code>，让普通 box 接触也能使用面积加权的面网格。对照只改变间距，反力变为 14.447 N（自重 0.353 N），一步后穿透降到 0.560 mm。该力是瞬态纠正力。普通场景默认沿用 36 点，同树自碰撞继续使用其独立间距。有限采样仍有盲区，更细的网格也增加容量和计算成本。此项为可选缓解，P9d E2 原轨迹仍需重新验证。</p>
+<h3>无法从发布状态查到逐接触间隙与法向力 · S001-F1</h3>
+<p>间隙和法向载荷原先只存在于当前接触批次的临时存储中。现在在计算接触律时保存带偏移的间隙及实际施加的法向力大小，随相同记录一同压紧。<code>inspection.capture</code> 在 schema 4 里按 <code>contact_identity</code> 导出 <code>contact_gap</code>（m）与 <code>contact_normal_force</code>（N）。后者包含朝向权重和距离场梯度的模，排除摩擦力。盒–平面测试逐点用刚体位姿重算间隙，并核对各点法向力之和与整盒竖直反力。</p>
+<p>字段覆盖共享的形状接触池，包括可变形体–形状接触。布料点云自接触与 cable 线间接触各有自己的池。失败或回滚后沿用原有状态归属规则。加载器只接受当前版本；只接受旧版本的外部工具需适配 v4。</p>
+<h3>不支持的源形状报了尺寸错误 · GAP-INPUT-01（第 3 项）</h3>
+<p>圆柱和圆锥的尺寸第三分量可为零。原路径先用 box/mesh 的尺度规则检查三个分量，报出 <code>Invalid source shape scale</code>。采样器现在先检查类型，并在错误信息里写出 <code>CYLINDER</code> 或 <code>CONE</code>。这两种源形状仍不受支持。</p>
+<h3>默认 guard 在两盒撞击后停住 · S003-F5 / RIGID-FREEZE-01</h3>
+<p>原例的盒面样本距目标侧面约 0.70 mm，压过该距离时最近面从底面换为侧面。近乎垂直的法向点积变正，guard 拒绝试探步。随后从同一输入重启并回滚。CPU FP64 的 65 步对照中，默认 guard 连续回滚三次即结束；把普通盒面细化至 12.5 mm 仍连续回滚。只改为已有的 <code>alignment_policy="frozen"</code> 时，65 步均收敛。该选择把朝向固定到步首，会改变物理模型。</p>
+<p>本分支补写 guard 的边界与重复回滚行为。生产修法仍需比较跨棱时的连续距离及对应导数，并验证真正反向穿透仍会被拒绝。其他几何要先重放各自的失败样本。该短窗对照只覆盖两盒。</p>
+</section>
+<section id="ledger"><h2>“接触与完整手任务”逐项核对</h2>
+<p>下面按登记编号列出全部 18 条。“历史”表示核对了登记引用的实验或阶段记录。“本次”表示在本分支或其基线上作了新的实验。建议中的实验尚待执行。</p>
+<table class="ledger"><thead><tr><th>编号</th><th>现象与目前能确认的原因</th><th>处置与验证办法</th></tr></thead><tbody>
+<tr><td>ADMITTANCE-HOLD-01</td><td>历史。抓瓶末 0.5 s 中心速度峰值 57.736 mm/s，门槛 10 mm/s。唯一失败项是持握速度，根因未定。</td><td>从持握窗口重放，按指分解法向、切向载荷和目标轨迹；冻结控制作对照，再评估反馈、接触和瓶体振动的贡献。</td></tr>
+<tr><td>P8S-H2</td><td>历史。同一浅接触姿态将盒面从 36 点加密到 576 点，配对法向力范数和增加 83.27%。积分精度影响载荷。</td><td>本次提供普通盒面间距。对手上每个接触对扫多档间距，检查力方向、合力收敛及执行成本。</td></tr>
+<tr><td>P8S-H3</td><td>历史。原腕姿态和闭合路径先扫过桌面，触桌保护虽有效，释放和放置仍未达标。</td><td>先更换预抓姿态及接近路径，再顺序检查离桌、承载、卸载、释放；保持原穿透与放置门槛。</td></tr>
+<tr><td>P8S-H4</td><td>历史。浅穿透时 BOX 最近面切换，引起二值 mask 和能量跳变。旧刚体窗口另有历史接受门槛影响。</td><td>固定到同一状态，分别改变目标场平滑和朝向选择，用双侧方向导数与力跳变量验证；完整手任务仍开放。</td></tr>
+<tr><td>P7-CONTACT-01</td><td>方法边界。当前只在离散状态检测接触，步内跨越薄面可能漏检。</td><td>增加扫过的点–面、边–边候选和首次接触时间约束，用端点都分离而步中相交的轨迹验收。</td></tr>
+<tr><td>P8s-R2</td><td>源码。guard/mask 的收敛幅值采用合残差，但列投影仍计算舍入幅值，容量筛选会读它。当前池也检查双端力矩，是否额外占槽须看具体记录。</td><td>先构造投影残差为零、幅值非零的样本，核对整条记录的 active 判定；把仅 frozen 需要的估计限定到该策略。</td></tr>
+<tr><td>S001-F1</td><td>本次。批处理会覆盖样本临时量，发布记录原来只留下合力、合力矩。</td><td>已在共享接触池保存并导出两个逐样本量，按上文的解析平面和合力对照复验。</td></tr>
+<tr><td>P9b-CONTACT-01</td><td>历史。布料点云排斥半径同时控制覆盖和承载层距。0.5 mm 材料在特定粗网格下实测层距 8.236 mm。</td><td>将邻域查询范围与物理厚度分离，并改为按面距离响应。扫网格疏密与相位，同时测漏检、层距和成本。</td></tr>
+<tr><td>P9b-CONTACT-02</td><td>历史。布三角面已入指盒 1.077 mm，三个采样点仍全在作用区外。加密试验降低部分穿入，但提前滑脱。</td><td>在夹指附近使用局部细分或三角面–形状距离；从首次穿入检查点分别检验防穿、持握和释放。</td></tr>
+<tr><td>P9b-CONTACT-03</td><td>历史。离散检测与试探步冻结候选缺少连续防穿保障，参考距离过滤也会永久排除参考姿态相邻的非局部衣片。</td><td>按拓扑邻接做排除，比较扫过的 VF/EE 检测。用非相邻衣片交叉与折叠全轨迹测严格相交。</td></tr>
+<tr><td>P9d-BOX-01</td><td>本次。斜盒着地时，原 36 个面内点在棱压入后仍没有法向载荷。</td><td>已有 5 mm 面网格的单步反力与退穿对照。默认采样仍粗，全轨迹物理门槛仍开放。</td></tr>
+<tr><td>P9d-SELF-01</td><td>历史。Allegro 手指棱对棱时已有三十多个样本进入，但承载面积很小，间距减半后穿透仍约 3.1 mm。</td><td>比较有物理依据的棱部承载项与独立自碰刚度，同时测指尖穿透和关节力矩平衡。仅增加采样不能解决此例。</td></tr>
+<tr><td>P9e-SLIDE-01</td><td>历史。不对齐软块叠放中块滑出，最近三角形与光滑最小距离两种实现都出现；已并入 STACK。</td><td>与对齐叠放共用实验，分别记录切向力、横移和 det F，保留初始偏转角。</td></tr>
+<tr><td>P9e-RIM-01</td><td>历史。样本落在凸棱外时最近点方向外倾，产生增大偏移的切向分力。旧修正原型将峰值集中到过渡带。</td><td>P9e 已决定保留该定律。任何替代距离都应比较力–偏移曲线、路径功和 Newton 收敛。</td></tr>
+<tr><td>P9e-SEED-01</td><td>历史。对齐网格顶点附近，soft-min 混入投影落在外侧的共面三角形，微偏移产生侧向负刚度。</td><td>尝试合并共面片或采用一致面投影。在 20、50、100 µm 偏移下分别测切向力与一阶导数。</td></tr>
+<tr><td>P9e-STACK-01</td><td>历史。无摩擦软块叠放侧向中性，网格各向异性、棱部力与罚能释放都可能放大微扰。E1 已知失败。</td><td>保留无摩擦对照，分别改变网格朝向与 tet–tet 摩擦。检查侧移、承载、相交与 det F。</td></tr>
+<tr><td>P9e-RING-01</td><td>分支代码与历史。固定支撑 7 个目标顶点，高价顶点附近可能溢出；短边跨两个顶点环是源码推导。</td><td>已有高价顶点警告。按实际邻域预计算支撑宽度或采用变长记录，以高价、短边和普通网格测内存与回滚。</td></tr>
+<tr><td>P9e-E2-01</td><td>历史。无球间摩擦的两软球在板间受压后滚出，既有门槛漏查了球是否仍在板间；保持和卸载行为未验收。</td><td>增加在板间、达到目标压缩量的前置判据；使用与任务匹配的摩擦或侧向约束，再检查卸载后分离。</td></tr>
+</tbody></table></section>
+<section id="related"><h2>其他章节里直接相关的条目</h2>
+<table class="ledger"><thead><tr><th>编号</th><th>原因或证据边界</th><th>方案与验证</th></tr></thead><tbody>
+<tr><td>GAP-CONTACT-01 / GAP-INPUT-01</td><td>主干只支持部分形状、配对和全局材料，部分 Newton 输入无效果。外部 Contacts、CCD 也缺失。</td><td>已修正源形状诊断。其余按输入逐项实现或显式拒绝；对逐对摩擦、刚度用异材质双接触测力。</td></tr>
+<tr><td>S003-F5 / RIGID-FREEZE-01</td><td>两盒的最近面切换已复现。mixed-drop、ball-ramp 及细分盒也曾在 guard 下无可接受试探步，后几例不能凭状态码归为同一几何机制。</td><td>两盒可用 frozen 作对照。其他案例记录首个失败样本、两端法向及目标特征；对重复回滚提供可操作的失败反馈，另验连续几何方案。</td></tr>
+<tr><td>RIGID-DIAG-01</td><td>本次原始矩阵和接触三元组定位到负对角元。原始保护把有限负曲率与坏数据合并处理。</td><td>本分支修正了缩放，双精度路径均跑完 300 步；该修改未随 P11 合入（见上），仍开放。穿透、静止速度及默认 guard 的表现仍需单独评估。</td></tr>
+<tr><td>S002-F1 / S002-F2 / S002-F3</td><td>切线缺少随法向转动的摩擦导数；BOX 棱附近解析 Hessian 随距离倒数增长。F3 是曲率、缩放网格和 FP32 滑动的测试缺口。</td><td>用穿棱两侧的方向差分分解法向与摩擦项，补充滑动和变换后的 mesh 对照。本分支的负对角缩放覆盖有限负曲率（未合入），BOX 的边界行为仍开放。</td></tr>
+<tr><td>S003-F2 / S003-F3</td><td>布料、cable 的几何错误和刷新后已接受点的几何错误，目前仍可硬失败。预测点回退只覆盖有限几类。</td><td>区分预测点、试探点与已接受点，逐一注入单故障；先验证恢复到的状态有效，再扩展可重试条件。</td></tr>
+<tr><td>P9e-VTX-01 / TAPER-01</td><td>PR3s 用平滑最小距离缓解最近三角形切换；符号过渡带会重新带回部分梯度跳变，也可能产生负曲率。</td><td>在 P9e 上对齐单顶点、共面和凹折痕探针，测带内能量、导数和窗口宽度。本分支以未合入 P9e 的主干为基线。</td></tr>
+<tr><td>P9e-STOP-01 / CONV-01</td><td>剩余 STOPPED 有多种机制。已定位的 E1 第 73 步有显著接触负刚度与弹性抵消，残差约以 0.86 的比率下降。</td><td>重放代表步，比较接触 Hessian 方向差分、受保护的不定切线和原 GN。其他停止帧按特征切换与相交状态分别归因。</td></tr>
+<tr><td>P9c-BASE-01 / TAN-01</td><td>cable–形状接触的慢收敛尚待按帧定位；另有弯扭 GN 遗漏应力二阶项，在整段材料标架转动时引入假刚度。</td><td>BASE 做同状态有无摩擦对照，TAN 比较候选二阶切线与弯曲能方向差分；保留既有两类基线。</td></tr>
+<tr><td>P9f-FRIC-01 / NRM-01 / TAU-01</td><td>滑动区切向径向曲率为零可能引起滑移反转；受压 cable 法向切线遗漏法向转动；FP32 容差会把接触坐标误差放大到高刚度整行。</td><td>FRIC 在 P9f 的 cable 路径已有反转保护，对形状和布料需测各自历史。NRM 用横越接触的差分补曲率。TAU 按贡献项估计舍入界，以小拉力下的位移检验假收敛。</td></tr>
+<tr><td>P9c-CAP-01 / TEST-01</td><td>密堆积示例需 43,163 个候选，超过已冻结的 32,768。部分回滚测试初态全零，测不出历史被误清。</td><td>按密度预估并设置容量，检测溢出并回滚；以非零已发布力和历史验证失败步、独立软体组合。</td></tr>
+<tr><td>P9d-PERF-01 / P9b-PERF-01 / P8b-F7</td><td>同树自碰扫描许多远离的样本，三角形–形状查询重复，FP32 保守包络也可能放大候选数量。</td><td>先按物体包围盒剔除，再按三角形共享查询；用相同状态验证候选完整性和力，并分别记录有载与无载成本。</td></tr>
+<tr><td>P9e-MEM-01 / GWN-01</td><td>tet 支撑宽度提高导致三元组预留近似平方增长；广义绕数对每个样本遍历目标全部三角形。</td><td>以实际支撑压紧预留，比较分层绕数或有认证的符号查询；测试大网格峰值内存、符号和后备路径。</td></tr>
+<tr><td>P9-P1 / P9-P2 / ARCH-05 / P9b-R5-F1</td><td>池按潜在样本预留；span 或 dt 进入 graph 键可能反复捕获，点云响应的局部索引缓冲漏列绑定。</td><td>按峰值需求制定容量，统计缓存淘汰及空算，补绑定后用替换缓冲的短窗验证。</td></tr>
+<tr><td>ARCH-09 / ARCH-10</td><td>受载自接触状态可能触发初态重叠拒绝；共享前缀投影依赖不同树之间无共享支撑列。</td><td>续跑用完整 checkpoint；如增加承载态重置或闭环，分别验证受载历史和跨树投影的力与切线。</td></tr>
+</tbody></table></section>
+<section id="evidence"><h2>证据与复验</h2>
+<p>原始登记是工作区 <code>dev/monolithic/open_items.md</code> 的 2026-12-03 版本，SHA-256 前缀 <code>236a38da7bdac892</code>。P9e 阶段记录核对到 <code>0b0a5a16</code>；cable 摩擦核对 P9f 的 PR-01 和当前工作树 <code>2e4ef3d8</code>。P9e、P9f 的专属实验使用原阶段记录。HTML 中逐项列出的后续实验不代表这些条目已经关闭。</p>
+<p>工作区 <code>dev/monolithic/test/results/contact-open-items/</code> 保存 <code>mixed-source.log</code>（原矩阵和逐项分解）、<code>mixed-final/</code>（双精度 300 步）、<code>edge-comparison.log</code>（同姿态单步反力）、<code>pile.log</code>（guard、frozen、网格对照）。quick 使用项目的 CUDA FP64、FP32 固定窗口及其内置小场景，运行结果随 PR 提供。</p>
+<p>可从代码仓库运行的短回归包括 <code>test_tilted_box_face_grid</code>、<code>test_nonpositive_scaling_diagonal</code>（P11 合入后检验非正对角元仍报错）、<code>test_scaling_guards</code>、<code>test_schema_stable</code> 和 <code>test_binding_roles</code>。完整手的历史记录见 P8-spike PR-11 至 PR-13，布料见 P9b 的 W5 与 RELEASE 审计，tet 见 P9e PR-03r、PR-04。</p>
+</section></body></html>

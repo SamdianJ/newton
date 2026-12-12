@@ -179,6 +179,29 @@ def test_rejection(test, device):
         np.testing.assert_array_equal(obj.residual.numpy(), saved)
 
 
+def test_inertia_validation(test, device):
+    """The effective-inertia check sees the device inertia inputs and the current FK on every call: a non-positive
+    armature or a nonfinite rotation is rejected and the restored inputs pass, in both precisions."""
+    case = specification()["cases"][0]
+    for dtype in (wp.float32, wp.float64):
+        k, _, _, _, _ = component(case, device, dtype)
+        k.validate_inertia()
+        armature = k._armature.numpy().copy()
+        k._armature.fill_(dtype(-1e10))
+        with test.assertRaisesRegex(ValueError, "positive definite"):
+            k.validate_inertia()
+        k._armature.assign(armature)
+        k.validate_inertia()
+        rotation = k.rotations.numpy().copy()
+        broken = rotation.copy()
+        broken[0, 0, 0] = np.nan
+        k.rotations.assign(broken)
+        with test.assertRaisesRegex(ValueError, "positive definite"):
+            k.validate_inertia()
+        k.rotations.assign(rotation)
+        k.validate_inertia()
+
+
 def test_graphs(test, device):
     """Keep both precision graphs alive and replay them against eager evaluation."""
     setups = [component(specification()["cases"][-1], device, dtype) for dtype in (wp.float64, wp.float32)]
@@ -228,6 +251,7 @@ class TestArticulationPrecision(unittest.TestCase):
 
 for _device in get_test_devices():
     add_function_test(TestArticulationPrecision, "test_components", test_components, devices=[_device])
+    add_function_test(TestArticulationPrecision, "test_inertia_validation", test_inertia_validation, devices=[_device])
     add_function_test(TestArticulationPrecision, "test_rejection", test_rejection, devices=[_device])
     if _device.is_cuda:
         add_function_test(TestArticulationPrecision, "test_graphs", test_graphs, devices=[_device])

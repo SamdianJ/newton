@@ -384,6 +384,7 @@ def _law_probe(
             wp.array([1], dtype=int, device=device),
             response,
             energy_magnitude,
+            wp.zeros_like(energy),
             dtype(np.finfo(native).eps),
         ],
         device=device,

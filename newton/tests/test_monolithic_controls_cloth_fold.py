@@ -262,6 +262,32 @@ class TestClothFoldControls(unittest.TestCase):
         np.testing.assert_allclose(np.linalg.norm(rotations, axis=1), 1.0)
         self.assertEqual(len(positions), 33)
 
+    @requires_folding_assets
+    def test_recorded_recipes_keep_independent_fingers(self):
+        """The v1/v2 recipes keep the two dynamic fingers they were recorded with; the mimic hand is opt-in."""
+        for coupling, mimic_count in ((None, 0), ("independent", 0), ("mimic", 1)):
+            recipe = load_recipe(DEFAULT_RECIPE)
+            recipe["keyframes"] = recipe["keyframes"][:3]
+            if coupling is not None:
+                recipe["robot"]["finger_coupling"] = coupling
+            with self.subTest(coupling=coupling):
+                model, _, metadata = build_model(recipe, device="cpu", cache="/tmp/cloth-fold-test", prepare_sdf=False)
+                self.assertEqual(model.constraint_mimic_count, mimic_count)
+                ke = model.joint_target_ke.numpy()
+                if mimic_count:
+                    self.assertEqual(ke[8], 0.0)
+                    self.assertIn("finger_mimic", metadata)
+                else:
+                    self.assertEqual(ke[7], ke[8])
+                    self.assertGreater(ke[8], 0.0)
+                    self.assertIn("removed_mimic", metadata)
+
+    def test_unknown_finger_coupling_is_rejected(self):
+        recipe = load_recipe(DEFAULT_RECIPE)
+        for value in ("both", True, None, 1):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finger_coupling"):
+                load_recipe(recipe | {"robot": recipe["robot"] | {"finger_coupling": value}})
+
     def test_invalid_recipe_rejected_before_assets(self):
         recipe = load_recipe(DEFAULT_RECIPE)
         for path, value in (

@@ -1,0 +1,1 @@
+Anchor the child end of a loop BALL joint converted from a site-based MJCF CONNECT at the second site instead of at the first site's reference position, and store that point in the equality row, so solvers that simulate the loop joint hold the two sites together.

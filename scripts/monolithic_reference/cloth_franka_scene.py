@@ -61,6 +61,8 @@ def load_recipe(source):
         raise ValueError("Initial velocity damping must be a finite nonnegative rate [1/s]")
     if drag > 0 and r["initial_hold_s"] == 0:
         raise ValueError("Initial velocity damping requires a positive initial hold")
+    if robot.get("finger_coupling", "independent") not in ("independent", "mimic"):
+        raise ValueError("robot.finger_coupling must be 'independent' (two driven fingers, the default) or 'mimic'")
     compensate = robot.get("gravity_compensation", False)
     if not isinstance(compensate, bool):
         raise ValueError("Gravity compensation must be a boolean")
@@ -195,17 +197,27 @@ def build_model(recipe, *, device, cache, prepare_sdf=True):
     )
     if builder.joint_dof_count != 9 or builder.body_count != 9:
         raise ValueError("Expected seven dynamic arm joints and two dynamic fingers")
-    # Match the existing Monolithic Franka: both fingers stay dynamic with equal targets.
-    mimic = {}
-    for name in ("joint0", "joint1", "coef0", "coef1", "enabled", "label", "world"):
-        values = getattr(builder, "constraint_mimic_" + name)
-        mimic[name] = list(values)
-        values.clear()
+    mimic = {
+        name: list(getattr(builder, "constraint_mimic_" + name))
+        for name in ("joint0", "joint1", "coef0", "coef1", "enabled", "label", "world")
+    }
+    if len(mimic["joint0"]) != 1 or not mimic["enabled"][0]:
+        raise ValueError("Expected the Franka hand's active finger mimic")
+    follower_dof = builder.joint_qd_start[mimic["joint0"][0]]
+    # Recipes record their finger mechanism: "independent" (the default, as recorded for v1/v2) keeps both fingers
+    # dynamic with equal PD targets; "mimic" keeps the URDF transmission and drives only the leader.
+    coupled = robot.get("finger_coupling", "independent") == "mimic"
+    if not coupled:
+        for name in mimic:
+            getattr(builder, "constraint_mimic_" + name).clear()
     for j in range(9):
         builder.joint_target_ke[j] = robot["arm_kp" if j < 7 else "finger_kp"]
         builder.joint_target_kd[j] = robot["arm_kd" if j < 7 else "finger_kd"]
         builder.joint_target_mode[j] = int(newton.JointTargetMode.POSITION_VELOCITY)
         builder.joint_limit_ke[j], builder.joint_limit_kd[j] = 1e4, 10.0
+    if coupled:
+        builder.joint_target_ke[follower_dof] = builder.joint_target_kd[follower_dof] = 0.0
+        builder.joint_target_mode[follower_dof] = int(newton.JointTargetMode.NONE)
     for i, kind in enumerate(builder.shape_type):
         builder.shape_margin[i] = 0.0
         if (
@@ -293,7 +305,7 @@ def build_model(recipe, *, device, cache, prepare_sdf=True):
             "alpha_N_m": alpha,
             "beta_N_m": beta,
         },
-        "removed_mimic": mimic,
+        ("finger_mimic" if coupled else "removed_mimic"): mimic,
         "collision_scope": "cloth-shape, method cloth-cloth and eight finger-box/table A-static pairs; no arm-table collision",
         "finger_table_pairs": [[i, table_id] for i in _finger_shapes(model)],
         "finger_table_actor_samples": 288,

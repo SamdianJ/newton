@@ -12,9 +12,17 @@ from newton.tests.test_monolithic_material_state import scene
 from scripts.monolithic_reference.cable_benchmarks import CableBenchmark
 
 
-def loaded_case(precision, *, segments, angle, steps, device):
+def loaded_case(precision, *, segments, angle, steps, device, use_cuda_graph=False):
     """Return a rotated cantilever after ``steps`` loaded steps, with its operator and free rows."""
-    case = CableBenchmark("cantilever", segments=segments, angle=angle, precision=precision, device=device)
+    case = CableBenchmark(
+        "cantilever",
+        segments=segments,
+        angle=angle,
+        precision=precision,
+        device=device,
+        use_cuda_graph=use_cuda_graph,
+        pcg_mode="production" if use_cuda_graph else "diagnostic",
+    )
     force = np.zeros((segments + 1, 3), dtype=np.float32)
     force[-1] = 3e-6 * case.rotation[:, case.axis]
     for _ in range(steps):
@@ -146,6 +154,46 @@ class TestMonolithicCableOperator(unittest.TestCase):
 @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
 class TestMonolithicCableOperatorCUDA(TestMonolithicCableOperator):
     device = "cuda:0"
+
+    def test_final_evaluation_leaves_prepublication_bound_inactive(self):
+        """Only a Newton iterate can defer its assembly to the following publication check."""
+        case, _, _ = loaded_case("fp32", segments=8, angle=30.0, steps=1, device=self.device, use_cuda_graph=True)
+        problem = case.solver._problem
+        case.solver._criterion.physical.fill_(1e6)
+        problem.evaluate_accepted(case.dt)
+        self.assertFalse(problem.meets_physical_bound)
+        problem.evaluate_accepted(case.dt, check_physical_bound=True)
+        self.assertTrue(problem.meets_physical_bound)
+
+    def test_element_rounding_is_a_lower_bound_before_assembly(self):
+        """Exercise a residual between the force-only and cable-element rounding allowances."""
+        case, operator, _ = loaded_case(
+            "fp32", segments=8, angle=30.0, steps=2, device=self.device, use_cuda_graph=True
+        )
+        solver, dt = case.solver, case.dt
+        problem, criterion = solver._problem, solver._criterion
+        _, residual, _ = problem.evaluate_accepted(dt)
+        problem.coordinates()
+        magnitude = wp.clone(solver._complete_a)
+        operator.add_abs_coordinates(solver._coordinates, magnitude)
+        weak, strong = solver._complete_a.numpy(), magnitude.numpy()
+        r = np.abs(residual.numpy())
+        candidates = np.flatnonzero((strong > 2 * weak) & (r > 0))
+        self.assertGreater(candidates.size, 0)
+        i = candidates[0]
+        physical = np.full(r.size, 1e6, dtype=np.float32)
+        physical[i] = 0
+        criterion.physical.assign(physical)
+        noise = np.zeros(r.size, dtype=np.float32)
+        noise[i] = r[i] / (0.5 * weak[i] + 0.5 * strong[i])
+        criterion.noise.assign(noise)
+        self.assertGreater(r[i], noise[i] * weak[i])
+        problem.evaluate_accepted(dt, check_physical_bound=True)
+        self.assertTrue(problem.meets_physical_bound)
+        noise[i] = 0
+        criterion.noise.assign(noise)
+        problem.evaluate_accepted(dt, check_physical_bound=True)
+        self.assertFalse(problem.meets_physical_bound)
 
 
 if __name__ == "__main__":

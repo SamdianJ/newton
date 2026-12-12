@@ -177,6 +177,30 @@ def test_joint_particle_step(test, device):
         before, after = after, before
 
 
+def test_inplace_publication_rollback(test, device):
+    """Restore distinct or aliased outputs even after the publication copy has happened."""
+    model = scene(device, fixed=True)
+    run = solver(model, precision="fp32")
+    a, b = run.create_state(dt=0.001), run.create_state(dt=0.001)
+    ctl = model.control()
+    for current, target in ((a, a), (a, b), (b, b), (b, a)):
+        expected = snapshot(target)
+
+        def fail_after_copy(output=target):
+            output.particle_f.fill_(wp.vec3(2.0, 3.0, 4.0))
+            raise _StepFailure(run.Status.NONFINITE, "failure after output assignment")
+
+        with patch.object(run, "_publish_diagnostics", side_effect=fail_after_copy):
+            run.step(current, target, ctl, dt=0.001)
+        test.assertTrue(run.last_stats.rolled_back)
+        test.assertEqual(run.last_stats.failure_reason, "failure after output assignment")
+        assert_snapshot(test, target, expected)
+        if current is a and target is a:
+            test.assertIsNone(run._out_backup)
+        run.step(current, target, ctl, dt=0.001)
+        test.assertFalse(run.last_stats.rolled_back)
+
+
 def test_state_and_rollback(test, device):
     """Preserve distinct outputs and every history/force array on failed publication."""
     model = scene(device, fixed=True)
@@ -650,6 +674,9 @@ class TestCoupled(unittest.TestCase):
 for _device in get_test_devices():
     add_function_test(TestCoupled, "test_joint_particle_step", test_joint_particle_step, devices=[_device])
     add_function_test(TestCoupled, "test_state_and_rollback", test_state_and_rollback, devices=[_device])
+    add_function_test(
+        TestCoupled, "test_inplace_publication_rollback", test_inplace_publication_rollback, devices=[_device]
+    )
     for _test in (
         test_modes_and_sparse_posterior,
         test_failure_gates,

@@ -269,7 +269,8 @@ def _extract_scalar_diagonal(
     offsets: wp.array[int], columns: wp.array[int], values: wp.array[Any], diagonal: wp.array[Any]
 ):
     row = wp.tid()
-    value = values.dtype(0.0)
+    # A missing sparse diagonal is distinct from an explicitly assembled zero.
+    value = values.dtype(wp.nan)
     for index in range(offsets[row], offsets[row + 1]):
         if columns[index] == row:
             value = values[index]

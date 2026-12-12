@@ -17,6 +17,8 @@ from newton._src.solvers.monolithic.bsr import (
     _accumulate_monolithic_internal_x_block,
     _append_monolithic_contact_factor_triplets,
     _append_monolithic_scalar_triplet,
+    _build_monolithic_symmetric_scaling,
+    _extract_scalar_diagonal,
     _reserve_monolithic_contact_factor,
 )
 from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
@@ -741,6 +743,117 @@ def test_scaling_guards(test, device):
                 workspace.operator.matvec(workspace.scale, scratch, scratch, 1.0, 0.0)
 
 
+def test_invalid_scaling_rows_both_precisions(test, device):
+    """Rows that remain assembly errors fail the scaling in FP32 and FP64 alike.
+
+    Kernel-level: a missing sparse diagonal (NaN sentinel), a nonfinite or nonpositive assembled entry and a
+    nonpositive or nonfinite dynamic diagonal each set INVALID_DIAGONAL (10); a valid row alone does not.
+    """
+    nan, inf = float("nan"), float("inf")
+    invalid = (
+        ("missing diagonal", nan, 8.0),
+        ("infinite entry", inf, 8.0),
+        ("negative infinite entry", -inf, 8.0),
+        ("zero entry", 0.0, 8.0),
+        ("negative entry", -12.0, 8.0),
+        ("negative entry below the floor", -1e-30, 8.0),
+        ("zero dynamic", 1.0, 0.0),
+        ("negative dynamic", 1.0, -1.0),
+        ("nonfinite dynamic", 1.0, nan),
+    )
+    for dtype in (wp.float32, wp.float64):
+        for label, raw, dynamic in (("valid", 4.0, 8.0), *invalid):
+            with test.subTest(dtype=dtype.__name__, row=label):
+                status = wp.zeros(1, dtype=int, device=device)
+                wp.launch(
+                    _build_monolithic_symmetric_scaling,
+                    1,
+                    [
+                        wp.array([raw], dtype=dtype, device=device),
+                        wp.array([dynamic], dtype=dtype, device=device),
+                        dtype(1e-6),
+                        wp.zeros(1, dtype=dtype, device=device),
+                        wp.zeros(1, dtype=dtype, device=device),
+                        wp.zeros(1, dtype=int, device=device),
+                        status,
+                    ],
+                    device=device,
+                )
+                test.assertEqual(int(status.numpy()[0]), 0 if label == "valid" else 10)
+
+
+def test_missing_diagonal_extraction_both_precisions(test, device):
+    """A row without a stored diagonal entry extracts as NaN and fails the scaling, in FP32 and FP64.
+
+    Row 0 stores its diagonal; row 1 stores only an off-diagonal entry. An explicit zero would read as 0.
+    """
+    for dtype in (wp.float32, wp.float64):
+        with test.subTest(dtype=dtype.__name__):
+            diagonal = wp.zeros(2, dtype=dtype, device=device)
+            wp.launch(
+                _extract_scalar_diagonal,
+                2,
+                [
+                    wp.array([0, 2, 3], dtype=int, device=device),
+                    wp.array([0, 1, 0], dtype=int, device=device),
+                    wp.array([4.0, 0.5, 0.5], dtype=dtype, device=device),
+                    diagonal,
+                ],
+                device=device,
+            )
+            values = diagonal.numpy()
+            test.assertEqual(float(values[0]), 4.0)
+            test.assertTrue(np.isnan(values[1]), values)
+            status = wp.zeros(1, dtype=int, device=device)
+            wp.launch(
+                _build_monolithic_symmetric_scaling,
+                2,
+                [
+                    diagonal,
+                    wp.full(2, 8.0, dtype=dtype, device=device),
+                    dtype(1e-6),
+                    wp.zeros(2, dtype=dtype, device=device),
+                    wp.zeros(2, dtype=dtype, device=device),
+                    wp.zeros(1, dtype=int, device=device),
+                    status,
+                ],
+                device=device,
+            )
+            test.assertEqual(int(status.numpy()[0]), 10)
+
+
+def test_nonpositive_scaling_diagonal(test, device):
+    """A finite nonpositive assembled diagonal remains an assembly error, also when the inertia is positive.
+
+    RIGID-DIAG-01 (a contact row of -12.18 against +8.52 inertia) is not regularized in the scaling; fork PR #16's
+    signed metric was taken out in stage P11 (user 2026-12-05) pending its own spike.
+    """
+    for raw in (-12.0, 0.0):
+        with test.subTest(raw=raw):
+            workspace, generation = _ready_system(device, contact=False)
+            values = workspace.k_global_scalar_bsr.values.numpy()
+            values[0] = raw
+            workspace.k_global_scalar_bsr.values.assign(values)
+            mass = wp.full(11, 8.0, dtype=wp.float32, device=device)
+            test.assertEqual(
+                workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation),
+                MonolithicLinearStatus.INVALID_DIAGONAL,
+            )
+
+
+def test_missing_scaling_diagonal(test, device):
+    """An absent sparse entry is still an assembly error."""
+    workspace, generation = _ready_system(device, contact=False)
+    matrix = workspace.k_global_scalar_bsr
+    cols = matrix.columns.numpy()
+    cols[0] = 1
+    matrix.columns.assign(cols)
+    mass = wp.ones(11, dtype=wp.float32, device=device)
+    test.assertEqual(
+        workspace.build_scaling(mass, epsilon_d=1e-6, generation=generation), MonolithicLinearStatus.INVALID_DIAGONAL
+    )
+
+
 def test_lambda_and_warm_start(test, device):
     """Invalidate factors after lambda changes and reject stale solution generations."""
     workspace, generation = _ready_system(device)
@@ -1072,6 +1185,10 @@ for device in get_test_devices():
         test_pcg_dense_and_allocations,
         test_pcg_plan_survives_absolute_tolerance,
         test_scaling_guards,
+        test_nonpositive_scaling_diagonal,
+        test_missing_scaling_diagonal,
+        test_invalid_scaling_rows_both_precisions,
+        test_missing_diagonal_extraction_both_precisions,
         test_lambda_and_warm_start,
         test_pcg_curvature_guards,
         test_pcg_true_block_gate_and_replacement,

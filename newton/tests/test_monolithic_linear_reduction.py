@@ -169,6 +169,27 @@ def test_reduction_graph_storage(test, device):
     test.assertEqual(_dense_bsr(workspace.k_global_scalar_bsr)[1, 1], 7)
 
 
+def test_assembly_validation_replay(test, device):
+    """A replacement result packet must report overflow and then recover with new values."""
+    workspace = _workspace(device)
+    cache = _SegmentGraphCache(wp.get_device(device), enabled=True)
+    workspace._segment_graphs = cache
+    _, first = _assemble(workspace, 1, [1, 1], [1, 1], [4.0, 2.0])
+    test.assertEqual(first.status, MonolithicLinearStatus.SUCCESS)
+    previous = workspace._assembly_result
+    workspace._assembly_result = wp.full(3, -1, dtype=int, device=device)
+    large = np.finfo(np.float32).max
+    _, failed = _assemble(workspace, 2, [1, 1], [1, 1], [large, large])
+    test.assertEqual(failed.status, MonolithicLinearStatus.NONFINITE_CONTRIBUTION)
+    np.testing.assert_array_equal(previous.numpy(), [0, 1, 0])
+    _, recovered = _assemble(workspace, 3, [1, 1], [1, 1], [5.0, 2.0])
+    test.assertEqual(recovered.status, MonolithicLinearStatus.SUCCESS)
+    test.assertEqual(_dense_bsr(workspace.k_global_scalar_bsr)[1, 1], 7.0)
+    np.testing.assert_array_equal(workspace._assembly_result.numpy(), [0, 1, 0])
+    test.assertEqual(cache.captures["assembly_validate"], 2)
+    test.assertEqual(cache.replays["assembly_validate"], 3)
+
+
 class TestMonolithicLinearReduction(unittest.TestCase):
     def test_sort_capacity_before_allocation(self):
         """Reject double-buffer sorting overflow before allocating device storage."""
@@ -180,6 +201,13 @@ class TestMonolithicLinearReduction(unittest.TestCase):
 
 
 for device in get_test_devices():
+    if device.is_cuda:
+        add_function_test(
+            TestMonolithicLinearReduction,
+            "test_assembly_validation_replay",
+            test_assembly_validation_replay,
+            devices=[device],
+        )
     for function in (
         test_fixed_order_tree,
         test_coordinate_key_width,

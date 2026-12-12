@@ -1,0 +1,1 @@
+Place the world-side points of MuJoCo WELD and CONNECT equality constraints with the transform given to `ModelBuilder.add_mjcf()`, `ModelBuilder.add_builder()` and `ModelBuilder.add_world()` and with `ModelBuilder.replicate()` spacing; they previously stayed at their authored coordinates in every world.

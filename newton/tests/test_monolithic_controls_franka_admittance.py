@@ -115,6 +115,25 @@ class TestFrankaAdmittance(unittest.TestCase):
             self.assertEqual(options["box_smoothing"], box)
             self.assertEqual((options["alignment_policy"], options["alignment_smoothing"]), expected)
 
+    def test_admittance_keeps_two_driven_fingers(self):
+        """Per-finger admittance commands both fingers, so it builds the historical independent finger drives."""
+        module = "newton.examples.softbody.monolithic_franka"
+        model = SimpleNamespace(tet_count=0, device="cpu")
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            patch(module + ".build_model", return_value=(model, {"material": {"density_kg_m3": 1000}})) as build,
+            patch(module + ".plan_poses", return_value=(None, None, {})),
+            patch(module + ".smooth_fields", return_value=(SimpleNamespace(identity="fixture"), [])),
+            patch(module + ".wp.full"),
+            patch(
+                "scripts.monolithic_reference.run_franka_admittance.FrozenRobotFactory",
+                return_value=Mock(side_effect=RuntimeError("captured constructor")),
+            ),
+            self.assertRaisesRegex(RuntimeError, "captured constructor"),
+        ):
+            FrankaAdmittance(cache, device="cpu")
+        self.assertIs(build.call_args.kwargs["frozen_independent_fingers"], True)
+
     def test_invalid_contact_options_are_rejected_before_assets(self):
         """Reject unsupported contact combinations before creating the asset cache."""
         for options in (

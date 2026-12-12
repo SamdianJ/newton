@@ -39,6 +39,22 @@ def _copy_flag(source: wp.array[int], index: int, flags: wp.array[int]):
 
 
 @wp.kernel
+def _outside_physical_bound(
+    residual: wp.array[Any],
+    magnitude: wp.array[Any],
+    physical: wp.array[Any],
+    noise: wp.array[Any],
+    flags: wp.array[int],
+    slot: int,
+):
+    i = wp.tid()
+    # Assembly only adds nonnegative |K_ij| |x_j| terms to this rounding allowance.
+    bound = wp.max(physical[i], noise[i] * magnitude[i])
+    if not wp.isfinite(bound) or wp.abs(residual[i]) > bound:
+        wp.atomic_max(flags, slot, 1)
+
+
+@wp.kernel
 def _pack_evaluation(
     flags: wp.array[int], energy: wp.array2d[Any], minimum: wp.array[Any], packet: wp.array[wp.float64]
 ):
@@ -148,10 +164,26 @@ class _MonolithicProblem:
         self.energy_reduction = SegmentedReduction(
             count, [np.arange(count)], 2, dtype=solver._dtype, device=solver.model.device
         )
-        self.flags = wp.zeros(1 + len(self.checks), dtype=int, device=solver.model.device)
+        self._physical_bound = solver._dtype == wp.float32
+        self.meets_physical_bound = False
+        self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
+        # Cable-only FP32 CUDA graph scenes add the assembled operator terms to the physical bound, only in the
+        # evaluations that ask for the check (these work arrays select that mode).
+        self._bound_work = ()
+        if (
+            solver.model.device.is_cuda
+            and solver._graphs.enabled
+            and solver._dtype == wp.float32
+            and solver._materials is not None
+            and solver._materials.cable
+            and not solver._materials.cloth
+            and not solver._has_tet
+            and solver._linear._material_operator is not None
+        ):
+            self._bound_work = (wp.empty_like(solver._complete_a), wp.empty_like(solver._complete_a))
         self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
-        # One host read per evaluation and one per trial (P10b W2a): the values travel in FP64 packets, through
-        # pinned host buffers on CUDA.
+        # One host read per evaluation and one per trial: the values travel in FP64 packets, through pinned host
+        # buffers on CUDA.
         self._evaluation_packet = wp.zeros(
             self.flags.size + 2 + self._min_det_f().size, dtype=wp.float64, device=solver.model.device
         )
@@ -233,7 +265,7 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_predict",
             (),
-            [*self._buffers(state_in), *self._buffers(solver._accepted), solver._delta],
+            [*self._buffers(state_in, solver._accepted), solver._delta],
             execute,
         )
 
@@ -359,9 +391,11 @@ class _MonolithicProblem:
             residual_floor_x=solver._config.residual_floor_x,
         )
 
-    def evaluate_accepted(self, dt):
+    def evaluate_accepted(self, dt, *, check_physical_bound=False):
         solver = self.solver
-        energy, residual, absolute = self.evaluate(solver._accepted, dt, build_tangent=True)
+        energy, residual, absolute = self.evaluate(
+            solver._accepted, dt, build_tangent=True, check_physical_bound=check_physical_bound
+        )
         wp.copy(solver._accepted_r, residual)
         return energy, solver._accepted_r, absolute
 
@@ -376,8 +410,9 @@ class _MonolithicProblem:
         wp.copy(solver._stats_residual, residual)
         solver._variational.update(objective_total=energy, residual=solver._stats_residual)
 
-    def linearize(self, iteration):
-        return self.solver._assemble(iteration, device_result=True)[1]
+    def linearize(self, iteration, *, search=False):
+        project = search and self.solver._options.contact_search_tangent == "positive_semidefinite"
+        return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""
@@ -401,11 +436,14 @@ class _MonolithicProblem:
         solver, criterion = self.solver, self.solver._criterion
         native = solver._numpy_dtype
         self.coordinates()
+        mimic = solver._mimic
         criterion.round(
             solver._linear.k_global_scalar_bsr,
             solver._coordinates,
             solver._complete_a,
             solver._linear._material_operator,
+            rows=None if mimic is None else mimic.groups,
+            absolute=None if mimic is None else solver._linear.k_global_scalar_absolute,
         )
         packet = iteration_device.assessment(solver, residual, reference)
         linear = packet[: len(self.blocks)]
@@ -433,8 +471,32 @@ class _MonolithicProblem:
             group: {"ratio": float(value), "rounding_limited": int(count)}
             for group, value, count in zip(criterion.rows.names, worst, limited, strict=True)
         }
-        merit = native(np.sqrt(merit_square / native(max(1, criterion.tau.size))))
-        return Assessment(bool(ratios[0] <= 1), merit, caps)
+        merit = self._merit_from_square_sum(merit_square)
+        feasible = self._feasibility(solver._accepted)
+        return Assessment(bool(ratios[0] <= 1 and feasible <= 1.0), max(merit, feasible), caps)
+
+    def _merit_from_square_sum(self, square_sum):
+        native = self.solver._numpy_dtype
+        return native(np.sqrt(square_sum / native(max(1, self.solver._criterion.tau.size))))
+
+    def _feasibility(self, state):
+        """Hard-constraint feasibility ratio of ``state`` (0 without constraints); at most 1 is feasible."""
+        connections = self.solver._connections
+        return connections.feasibility(state) if connections is not None else 0.0
+
+    def side_conditions(self):
+        """Whether the accepted iterate meets the conditions of ``assess`` that per-row bounds do not see."""
+        return self._feasibility(self.solver._accepted) <= 1.0
+
+    def posterior_norms(self, error):
+        return iteration_device.posterior(self.solver, error)
+
+    def _step_summary(self, values):
+        # Global statistics retain scaled motion; rigid groups report physical
+        # COM/rotation increments, as in the existing publication contract.
+        squares = np.where(self._step_physical, values[:, 3], values[:, 2])
+        moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
+        return values[0, 0], values[0, 1], moved
 
     def _min_det_f(self):
         """The tet evaluation's min det F: one value, or one per tet when there are several."""
@@ -453,15 +515,14 @@ class _MonolithicProblem:
         return host.numpy()
 
     def trial_metrics(self, residual, eps):
-        """After a trial evaluation: whether the trial stayed in every local domain, its merit, the slope, noise
-        scale and per-group motion of the step, and whether no row moved by more than its rounding (``eps`` times
-        the coordinate magnitude), computed together and read in one packet. None when the trial left a domain (its
-        other values were computed and are not used)."""
+        """After a trial evaluation: whether the trial stayed in every local domain, its merit (with the
+        hard-constraint feasibility ratio), the slope, noise scale and per-group motion of the step, and whether no
+        row moved by more than its rounding (``eps`` times the coordinate magnitude), computed together and read in
+        one packet. None when the trial left a domain (its other values were computed and are not used)."""
         solver = self.solver
         criterion, reduction, native = solver._criterion, solver._group_reduction, solver._numpy_dtype
         accepted, trial, effective = solver._accepted, solver._trial, solver._effective_device
         packet = self._trial_packet
-        rows = [residual, solver._linear.scale, solver._delta, effective, solver._row_terms]
         moved_rows = [effective, solver._coordinates, solver._dtype(eps), solver._unrepresentable]
 
         def execute():
@@ -469,10 +530,8 @@ class _MonolithicProblem:
             for producer in self.producers:
                 producer.domain(solver, accepted, trial, self.domain_flags)
             criterion.assess(solver._complete_r)
-            for producer in self.owners:
-                producer.difference(solver, accepted, trial, effective)
-            wp.launch(iteration_device.trial_rows, residual.size, rows, device=solver.model.device)
-            reduction.reduce(solver._row_terms)
+            self._write_difference(accepted, trial)
+            iteration_device.reduce_trial(solver, residual, effective)
             solver._unrepresentable.zero_()
             wp.launch(iteration_device.unrepresentable_rows, effective.size, moved_rows, device=solver.model.device)
             wp.launch(
@@ -483,12 +542,15 @@ class _MonolithicProblem:
             )
 
         buffers = [
-            *self._buffers(accepted),
-            *self._buffers(trial),
+            *self._buffers(accepted, trial),
             self.domain_flags,
             solver._complete_r,
             *criterion.buffers(),
-            *rows,
+            residual,
+            solver._linear.scale,
+            solver._delta,
+            effective,
+            solver._row_terms,
             *reduction.buffers(),
             solver._coordinates,
             solver._unrepresentable,
@@ -499,16 +561,9 @@ class _MonolithicProblem:
         if values[0]:
             return None
         small = not bool(values[1])
-        merit = native(np.sqrt(native(values[2]) / native(max(1, criterion.tau.size))))
+        merit = max(self._merit_from_square_sum(native(values[2])), self._feasibility(trial))
         sums = values[3:].reshape(reduction.result.shape).astype(native)
-        # Global statistics retain scaled motion; rigid groups report physical
-        # COM/rotation increments, as in the existing publication contract.
-        squares = np.where(self._step_physical, sums[:, 3], sums[:, 2])
-        moved = np.sqrt(squares / np.maximum(self._group_sizes, 1))
-        return merit, sums[0, 0], sums[0, 1], moved, small
-
-    def posterior_norms(self, error):
-        return iteration_device.posterior(self.solver, error)
+        return merit, *self._step_summary(sums), small
 
     def candidate(self, alpha, dt):
         solver = self.solver
@@ -520,13 +575,14 @@ class _MonolithicProblem:
                 producer.candidate(solver, solver._accepted, solver._trial, solver._delta, alpha, dt)
 
         buffers = [
-            *self._buffers(solver._accepted),
-            *self._buffers(solver._trial),
+            *self._buffers(solver._accepted, solver._trial),
             solver._delta,
             solver._cable_target_x,
             solver._cable_target_theta,
         ]
         solver._graphs.run("problem_candidate", (), buffers, execute)
+        if solver._connections is not None:
+            solver._connections.trial(solver._accepted, solver._trial, alpha)
 
     def evaluate_trial(self, dt):
         solver = self.solver
@@ -617,17 +673,18 @@ class _MonolithicProblem:
         """Write actual tangent displacement through each owner's state geometry."""
         solver = self.solver
 
-        def execute():
-            for producer in self.owners:
-                producer.difference(solver, accepted, trial, solver._effective_device)
-
         solver._graphs.run(
             "problem_difference",
             (),
-            [*self._buffers(accepted), *self._buffers(trial), solver._effective_device],
-            execute,
+            [*self._buffers(accepted, trial), solver._effective_device],
+            lambda: self._write_difference(accepted, trial),
         )
         return solver._effective_device
+
+    def _write_difference(self, accepted, trial):
+        solver = self.solver
+        for producer in self.owners:
+            producer.difference(solver, accepted, trial, solver._effective_device)
 
     def domain(self, accepted, candidate):
         """Check all local charts and trial paths with one status read."""
@@ -645,12 +702,13 @@ class _MonolithicProblem:
         solver._graphs.run(
             "problem_domain",
             (),
-            [*self._buffers(accepted), *self._buffers(candidate), self.domain_flags],
+            [*self._buffers(accepted, candidate), self.domain_flags],
             execute,
         )
         return self.domain_flags
 
-    def _buffers(self, state):
+    def _buffers(self, *states):
+        """Bind shared owner and step-start storage once per graph segment."""
         solver = self.solver
         buffers = [
             self.dt,
@@ -664,17 +722,22 @@ class _MonolithicProblem:
             solver._cable_torque,
             solver._cable_target_x,
             solver._cable_target_theta,
-            solver._displacement(state),
-            solver._theta_step(state),
-            solver._joint_step(state),
-            *solver._rigid_steps(state),
-            *solver._root_steps(state),
         ]
+        for state in states:
+            buffers.extend(
+                (
+                    solver._displacement(state),
+                    solver._theta_step(state),
+                    solver._joint_step(state),
+                    *solver._rigid_steps(state),
+                    *solver._root_steps(state),
+                )
+            )
         if self._state_fields is None:
             self._state_fields = tuple(
                 name for name, value in vars(solver._accepted).items() if isinstance(value, wp.array)
             )
-        for source in (state, solver._original):
+        for source in (*states, solver._original):
             buffers.extend(getattr(source, name) for name in self._state_fields)
             history = getattr(source, solver._states.namespace)
             buffers.extend(getattr(history, name) for name in solver._states.schema)
@@ -690,8 +753,10 @@ class _MonolithicProblem:
             buffers.append(value)
         return buffers
 
-    def evaluate(self, state, dt, *, build_tangent):
+    def evaluate(self, state, dt, *, build_tangent, check_physical_bound=False):
         solver = self.solver
+        # Holds only for the evaluation that set it; a failed evaluation leaves it False.
+        self.meets_physical_bound = False
         # Every evaluation changes the solver's last-evaluation identity (``_iterate_token``).
         solver._evaluation_count += 1
         self._set_timestep(dt)
@@ -709,10 +774,19 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
+        if solver._connections is not None:
+            solver._connections.prepare_residual(state)
+        check_physical_bound = self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
+        operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
+
         def summarize():
             solver._complete_a.zero_()
             for producer in self.producers:
                 producer.magnitude(solver, solver._complete_a)
+            if solver._connections is not None:
+                solver._connections.add_residual(solver._complete_r, solver._complete_a)
+            if solver._mimic is not None:
+                solver._mimic.reduce(solver._complete_r, solver._complete_a)
             # Refresh packed views only after producers have written this evaluation.
             for source, target in self._evaluation_copies.values():
                 wp.copy(target, source)
@@ -731,6 +805,31 @@ class _MonolithicProblem:
                 wp.launch(state_checks.finite, values.size, [values, self.flags, 0], device=solver.model.device)
             for index, (flags, _, _) in enumerate(self.checks, 1):
                 wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
+
+            if check_physical_bound:
+                criterion = solver._criterion
+                magnitude = solver._complete_a
+                if operator is not None:
+                    # The full check also adds the nonnegative assembled CSR terms.
+                    coordinates, magnitude = self._bound_work
+                    for producer in self.producers:
+                        producer.coordinates(solver, state, coordinates)
+                    wp.copy(magnitude, solver._complete_a)
+                    operator.add_abs_coordinates(coordinates, magnitude)
+                wp.launch(
+                    _outside_physical_bound,
+                    solver._complete_r.size,
+                    [
+                        solver._complete_r,
+                        magnitude,
+                        criterion.physical,
+                        criterion.noise,
+                        self.flags,
+                        len(self.checks) + 1,
+                    ],
+                    device=solver.model.device,
+                )
+
             wp.launch(
                 _pack_evaluation,
                 packet.size,
@@ -745,11 +844,20 @@ class _MonolithicProblem:
             )
         result_buffers = [self.flags, self.energy_terms, *self.energy_reduction.buffers(), *self.finite_values]
         result_buffers += [minimum, packet]
+        if solver._connections is not None:
+            result_buffers.extend((solver._connections.full_force, solver._connections.full_magnitude))
+        if operator is not None:
+            result_buffers.extend((*self._bound_work, *operator.buffers()))
+        if check_physical_bound:
+            result_buffers.extend((solver._criterion.physical, solver._criterion.noise))
         result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
         result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
         result_buffers.extend(flags for flags, _, _ in self.checks)
         solver._graphs.run(
-            "problem_summary", parameters, [*buffers, *result_buffers, *self._interaction_buffers()], summarize
+            "problem_summary",
+            (*parameters, check_physical_bound),
+            [*buffers, *result_buffers, *self._interaction_buffers()],
+            summarize,
         )
         values = self._read(packet, self._evaluation_host)
         count, native = self.flags.size, solver._numpy_dtype
@@ -757,17 +865,19 @@ class _MonolithicProblem:
         for index, (source, statuses, message) in enumerate(self.checks, 1):
             if flags[index]:
                 code = int(flags[index])
-                values = tuple(int(value) for value in source.numpy())
+                details = tuple(int(value) for value in source.numpy())
                 raise _StepFailure(
                     statuses.get(code, solver.Status.NONFINITE),
                     # A callable message reads its own failure detail (only on this failure path).
-                    message(solver, source) if callable(message) else f"{message}: {list(values)}",
+                    message(solver, source) if callable(message) else f"{message}: {list(details)}",
                     check=self._check_bindings[index - 1],
                     code=code,
-                    values=values,
+                    values=details,
                     # The first failed check is raised; the finiteness flag and later checks may hide behind it.
-                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1:])) > 1,
+                    # The trailing physical-bound slot is not a check: a failed evaluation is outside its bound.
+                    concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1 : 1 + len(self.checks)])) > 1,
                 )
+        self.meets_physical_bound = check_physical_bound and not flags[-1]
         energy, absolute = native(values[count]), native(values[count + 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
@@ -792,6 +902,10 @@ def _declare_overloads():
         wp.overload(_energy_terms, {"values": scalars, "absolute": scalars, "terms": scalars2d})
         wp.overload(_pack_evaluation, {"energy": scalars2d, "minimum": scalars})
         wp.overload(_pack_trial, {"square_sum": scalars, "rows": scalars2d})
+        wp.overload(
+            _outside_physical_bound,
+            {"residual": scalars, "magnitude": scalars, "physical": scalars, "noise": scalars},
+        )
 
 
 _declare_overloads()

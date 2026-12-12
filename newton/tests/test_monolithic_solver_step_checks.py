@@ -7,8 +7,9 @@ and its place in the order, and a failed publication restores the output.
 
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory.
 The input phase runs from the step's entry to the Newton loop, the publication phase from the end of the loop to
-the step's diagnostics, the diagnostics phase from there to the end of the step; a repeated final evaluation and
-assembly inside the publication phase (a stopped or not reused verdict) is not counted. Rigid actors and cloth or
+the step's diagnostics, the diagnostics phase from there to the end of the step; a repeated final evaluation,
+assembly and assessment inside the publication phase (a stopped step, a verdict not reused, or an FP32 step that met
+its physical bounds before assembling) is not counted. Rigid actors and cloth or
 cable material history keep their own host checks; these scenes have none."""
 
 import contextlib
@@ -20,6 +21,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import solver_monolithic
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, scene, snapshot, solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -27,6 +29,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 PRECISIONS = ("fp64", "fp32")
 INERTIA = "Articulation inertia must be positive definite on every free DOF"
 UNIT_TARGET = "Floating root joint .*: a driven root's target quaternion must be unit"
+FORCES = "Articulation requires finite spatial wrenches and gravity"
 
 
 def build(device, precision):
@@ -162,6 +165,7 @@ class PhaseReads:
             excluded(run._problem, "evaluate_accepted"),
             excluded(run._problem, "linearize"),
             excluded(run._problem, "record_residual"),
+            excluded(solver_monolithic, "measure"),
         ]
 
 
@@ -200,10 +204,11 @@ def test_input_errors_keep_their_order(test, device):
         values.reshape(len(values), -1)[index, 0] = np.nan
         array.assign(values)
 
-    def spatial_torque(state):
-        values = state.body_f.numpy().copy()
-        values[0, 3] = 1.0
-        state.body_f.assign(values)
+    def nonfinite_gravity():
+        gravity = current["run"].model.gravity
+        values = gravity.numpy().copy()
+        values[0, 2] = np.nan
+        gravity.assign(values)
 
     def changed_rate(state):
         bound = state._monolithic_coupled.bound_qd
@@ -244,15 +249,15 @@ def test_input_errors_keep_their_order(test, device):
         ),
         (
             "control before forces",
-            lambda s, o, c: (nonfinite(c.joint_f), spatial_torque(s)),
+            lambda s, o, c: (nonfinite(c.joint_f), nonfinite_gravity()),
             "Invalid articulation control: joint_f",
         ),
-        ("forces", lambda s, o, c: spatial_torque(s), "Articulation requires finite forces and zero spatial torque"),
+        ("forces", lambda s, o, c: nonfinite_gravity(), FORCES),
         ("host control check", lambda s, o, c: short_control(c), "Invalid articulation control: joint_f"),
         ("driven: duplicate joint_f", lambda s, o, c: duplicate_drive(c), "Duplicate driven joint_f"),
         (
             "driven: duplicate joint_f before forces",
-            lambda s, o, c: (duplicate_drive(c), spatial_torque(s)),
+            lambda s, o, c: (duplicate_drive(c), nonfinite_gravity()),
             "Duplicate driven joint_f",
         ),
         (
@@ -263,7 +268,7 @@ def test_input_errors_keep_their_order(test, device):
         ("floating: root target", lambda s, o, c: nonunit_root_target(c), UNIT_TARGET),
         (
             "floating: root target before forces",
-            lambda s, o, c: (nonunit_root_target(c), spatial_torque(s)),
+            lambda s, o, c: (nonunit_root_target(c), nonfinite_gravity()),
             UNIT_TARGET,
         ),
         (
@@ -286,7 +291,7 @@ def test_input_errors_keep_their_order(test, device):
                 out = run.create_state(dt=0.001)
                 run.step(state, out, model.control(), dt=0.001)
                 test.assertTrue(run.last_stats.converged, run.last_stats)
-                saved = snapshot(state), snapshot(out)
+                saved, gravity = (snapshot(state), snapshot(out)), model.gravity.numpy().copy()
                 control = model.control()
                 edit(state, out, control)
                 before, after = snapshot(state), snapshot(out)
@@ -297,6 +302,7 @@ def test_input_errors_keep_their_order(test, device):
                 assert_snapshot(test, out, after)
                 # Rejected targets are never copied.
                 np.testing.assert_array_equal(run._joint_terms.target_q.numpy(), targets)
+                model.gravity.assign(gravity)
                 for target, values in zip((state, out), saved, strict=True):
                     for key, value in values.items():
                         owner = target._monolithic_coupled if key.startswith("history.") else target
