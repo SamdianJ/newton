@@ -15,9 +15,27 @@ import warp as wp
 
 import newton
 
-from .cable_benchmarks import CableBenchmark
-from .feature_verdict import run_identity
+from .cable_benchmarks import RECIPES, CableBenchmark
+from .feature_verdict import end_identity, run_identity
 from .numerical_gates import loaded_reference_modules
+
+
+def state_digest(positions, theta, twist, segments):
+    """Hash the three physical cable arrays in checkpoint and result order."""
+    digest = hashlib.sha256()
+    for a, shape in ((positions, (segments + 1, 3)), (theta, (segments,)), (twist, (segments - 1,))):
+        if a.shape != shape or not np.isfinite(a).all():
+            raise ValueError("Incomplete or nonfinite cable state")
+        digest.update(a.tobytes())
+    return digest.hexdigest()
+
+
+def checkpoint_state(path, step, segments):
+    """Read the actual published step and cable state from a solver checkpoint."""
+    with np.load(path, allow_pickle=False) as data:
+        if not np.array_equal(data["history.force_generation"], [step]):
+            raise ValueError("Wrong checkpoint generation")
+        return state_digest(data["particle_q"], data["history.cable_theta"], data["history.cable_ref_twist"], segments)
 
 
 def balance_peaks(rows, gates, steps):
@@ -27,12 +45,17 @@ def balance_peaks(rows, gates, steps):
     result = {}
     for name in ("position", "theta"):
         gate = gates[f"raw_{name}_residual"]
-        if not np.isfinite(gate) or gate <= 0:
+        if type(gate) not in (float, int) or not np.isfinite(gate) or gate <= 0:
             raise ValueError(f"Invalid {name} gate")
         peak = {"first_excess": None, "step": None, "ratio": 0.0}
         for row in rows:
             value, floor = row[name], row[name + "_floor"]
-            if not np.isfinite([value, floor]).all() or min(value, floor) < 0:
+            if (
+                type(value) not in (float, int)
+                or type(floor) not in (float, int)
+                or not np.isfinite([value, floor]).all()
+                or min(value, floor) < 0
+            ):
                 raise ValueError(f"Invalid {name} balance at step {row['step']}")
             ratio = value / max(gate, floor)
             if ratio > 1 and peak["first_excess"] is None:
@@ -91,25 +114,46 @@ def main():
     recipe = Path(__file__).with_name("cable_recipes.json")
     receipt["identity"] = run_identity(newton.__file__, recipe)
     progress = None
+    progress_path = args.output / "progress.json"
+    receipt_path = args.output / "receipt.json"
     if args.resume:
         previous = json.loads((args.output / "receipt.json").read_text())
         if previous["status"] == "FAIL":
             raise ValueError("A failed experiment cannot be resumed into an acceptance PASS")
         # The progress cadence only decides where a run can be resumed, like the step limit.
         ignored = {"output", "resume", "max_steps", "progress_every"}
-        if previous.get("identity") != receipt["identity"] or previous.get("identity_end") != receipt["identity"]:
+        if previous.get("identity") != receipt["identity"] or (
+            previous["status"] != "INCOMPLETE" and previous.get("identity_end") != receipt["identity"]
+        ):
             raise ValueError("Resume requires identical source identity before and after the previous run")
         if previous["sha256"] != receipt["sha256"] or any(
             previous["arguments"].get(k) != v for k, v in receipt["arguments"].items() if k not in ignored
         ):
             raise ValueError("Resume requires identical source, recipe and execution arguments")
-        progress = json.loads((args.output / "progress.json").read_text())
+        raw = progress_path.read_bytes()
+        progress = json.loads(raw)
+        if (
+            hashlib.sha256(raw).hexdigest() != previous.get("progress_sha256")
+            or progress.get("identity") != receipt["identity"]
+        ):
+            raise ValueError("Progress was modified or belongs to another source")
+        receipt["progress_sha256"] = previous["progress_sha256"]
         if hashlib.sha256((args.output / "progress.npz").read_bytes()).hexdigest() != progress["checkpoint_sha256"]:
             raise ValueError("Progress checkpoint and metadata do not match")
         receipt["resumed_from_step"] = progress["step"]
-        if "checkpoint" in previous:
-            receipt["checkpoint"] = previous["checkpoint"]
-    (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        checkpoint_step = RECIPES[args.kind]["checkpoint_step"]
+        if progress["step"] >= checkpoint_step:
+            checkpoint = {
+                "step": checkpoint_step,
+                "sha256": hashlib.sha256((args.output / "checkpoint.npz").read_bytes()).hexdigest(),
+            }
+            checkpoint["restored_state"] = checkpoint_state(
+                args.output / "checkpoint.npz", checkpoint_step, args.segments or RECIPES[args.kind]["segments"][-1]
+            )
+            if progress.get("checkpoint") != checkpoint:
+                raise ValueError("Missing or changed benchmark checkpoint")
+            receipt["checkpoint"] = checkpoint
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     start = time.perf_counter()
     elapsed = 0.0 if progress is None else progress["seconds"]
     case = None
@@ -129,6 +173,8 @@ def main():
         if progress is not None:
             case.solver.load_checkpoint(case.state, args.output / "progress.npz")
             case.steps = progress["step"]
+            if case.state._monolithic_coupled.force_generation.numpy()[0] != case.steps:
+                raise ValueError("Progress step differs from the restored state")
             case.maximum_residual = progress["maximum_residual"]
             if args.kind == "localized_helix":
                 case.balance_history = progress["balance_history"]
@@ -144,7 +190,17 @@ def main():
             if case.steps == case.recipe["checkpoint_step"]:
                 checkpoint = args.output / "checkpoint.npz"
                 case.restore_checkpoint(checkpoint)
+                history = case.state._monolithic_coupled
+                restored = state_digest(
+                    case.state.particle_q.numpy(),
+                    history.cable_theta.numpy(),
+                    history.cable_ref_twist.numpy(),
+                    case.segments,
+                )
+                if restored != checkpoint_state(checkpoint, case.steps, case.segments):
+                    raise ValueError("Restored cable state differs from checkpoint")
                 receipt["checkpoint"] = {
+                    "restored_state": restored,
                     "step": case.steps,
                     "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                 }
@@ -157,9 +213,17 @@ def main():
                     "maximum_residual": case.maximum_residual,
                     "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                 }
+                progress["identity"] = run_identity(newton.__file__, recipe)
+                if progress["identity"] != receipt["identity"]:
+                    raise ValueError("Benchmark source changed before saving progress")
+                if "checkpoint" in receipt:
+                    progress["checkpoint"] = receipt["checkpoint"]
                 if args.kind == "localized_helix":
                     progress["balance_history"] = case.balance_history
-                (args.output / "progress.json").write_text(json.dumps(progress, indent=2) + "\n")
+                raw = (json.dumps(progress, indent=2, allow_nan=False) + "\n").encode()
+                progress_path.write_bytes(raw)
+                receipt["progress_sha256"] = hashlib.sha256(raw).hexdigest()
+                receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
                 print(json.dumps({"step": case.steps, "seconds": progress["seconds"]}), flush=True)
         receipt["metrics"] = case.metrics()
         if args.kind == "localized_helix":
@@ -186,7 +250,7 @@ def main():
                 receipt["checkpoint_error"] = str(checkpoint_error)
         raise
     finally:
-        receipt["identity_end"] = run_identity(newton.__file__, recipe)
+        receipt["identity_end"] = end_identity(newton.__file__, recipe)
         receipt["seconds"] = elapsed + time.perf_counter() - start
         if case is not None:
             if args.kind == "localized_helix":
@@ -199,6 +263,7 @@ def main():
                 theta=case.state._monolithic_coupled.cable_theta.numpy(),
                 reference_twist=case.state._monolithic_coupled.cable_ref_twist.numpy(),
             )
+            receipt["final_sha256"] = hashlib.sha256((args.output / "final.npz").read_bytes()).hexdigest()
         (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps({k: v for k, v in receipt.items() if k not in ("sha256", "error")}), flush=True)
 

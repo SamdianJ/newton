@@ -21,7 +21,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 import newton
 
 from .cloth_contact_geometry import inspect_geometry
-from .feature_verdict import run_identity
+from .feature_verdict import end_identity, run_identity
 
 
 def _plain(value):
@@ -496,7 +496,7 @@ def execute(scene_factory, args):
             for name, digest in hashes.items()
             if not Path(name).is_file() or hashlib.sha256(Path(name).read_bytes()).hexdigest() != digest
         ]
-        manifest["identity_end"] = run_identity(newton.__file__, args.recipe, args.method_config)
+        manifest["identity_end"] = end_identity(newton.__file__, args.recipe, args.method_config)
         manifest["status"] = summary["status"]
         write_json(args.output / "manifest.json", manifest)
         write_json(args.output / "summary.json", summary)

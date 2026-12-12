@@ -720,6 +720,13 @@ class TestCableContactReceipt(unittest.TestCase):
             run.manifest["scene"]["method_config"] = {k: v for k, v in sidecar.items() if k != "candidate_capacity"}
             self.assertEqual(evaluate(run, frozen)[0]["verdict"], "NOT_FROZEN_METHOD")
             run.manifest["scene"]["method_config"] = dict(sidecar)
+            method = FIXTURES / "cable_contact_method_frozen_v1.json"
+            run.manifest["arguments"]["method_config"] = str(method)
+            hashes = run.manifest["source_files_sha256"]
+            self.assertEqual(evaluate(run, frozen)[0]["verdict"], "NOT_FROZEN_METHOD")
+            hashes[str(method)] = hashlib.sha256(method.read_bytes() + b" ").hexdigest()
+            self.assertEqual(evaluate(run, frozen)[0]["verdict"], "NOT_FROZEN_METHOD")
+            hashes[str(method)] = hashlib.sha256(method.read_bytes()).hexdigest()
             criteria = evaluate(run, frozen)[0]
             self.assertEqual(criteria["verdict"], "PASS")
             self.assertTrue(criteria["method_frozen"])
