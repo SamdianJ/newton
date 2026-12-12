@@ -7,9 +7,9 @@ packet whose values match the device arrays it gathers.
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory,
 issued from ``problem.py``, ``iteration.py``, ``iteration_device.py`` or ``state_checks.py`` (the innermost such frame
 of the call; the evaluation packet is read through the solver's checks). A read moved into another helper module or
-done through ``array.assign`` would not be counted: the bound covers the problem layer's own reads. A round of assembly and assessment (part c), a candidate refresh and a whole evaluation (part b:
-the contact pool, the contact diagnostics and the contact producers' status) are bounded by their own tests, counting
-every module."""
+done through ``array.assign`` would not be counted: the bound covers the problem layer's own reads. A round of
+assembly and assessment (part c), a candidate refresh and a whole evaluation (part b: the contact pool, the contact
+diagnostics and the contact producers' status) are bounded by their own tests, counting every module."""
 
 import traceback
 import unittest
@@ -22,7 +22,7 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic import iteration, segment_graph, solver_monolithic
+from newton._src.solvers.monolithic import contact_pipeline, iteration, segment_graph, solver_monolithic
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
 from newton.tests.test_monolithic_solver_final_validation import cable, coupled, rigid
@@ -322,13 +322,20 @@ def reads_per_round(run, steps, state, control, dt):
 
 
 def reads_per_call(run, steps, state, control, dt, name):
-    """Blocking reads (any module) in each outermost call of ``problem.<name>`` that captures no new CUDA graph, and
-    the number of calls, captured or not."""
+    """Blocking reads (any module) in each outermost call of ``problem.<name>`` that captures no new CUDA graph, the
+    spatial trial-cache misses in each of those calls, and the number of calls, captured or not."""
     device, problem = run.model.device, run._problem
-    calls, depth, reading, captured, total = [], [0], [False], [False], [0]
+    calls, misses, depth, reading, captured, total = [], [], [0], [False], [False], [0]
     numpy_original, copy_original = wp.array.numpy, wp.copy
     original = getattr(problem, name)
     run_segment = segment_graph._SegmentGraphCache.run
+    matches = contact_pipeline._TrialContactBuffers.matches
+
+    def counted_matches(cache, *args, **kwargs):
+        result = matches(cache, *args, **kwargs)
+        if depth[0] and not result:
+            misses[-1] += 1
+        return result
 
     def segment(cache, key, *args, **kwargs):
         before = cache.captures[key]
@@ -354,6 +361,7 @@ def reads_per_call(run, steps, state, control, dt, name):
     def scoped(*args, **kwargs):
         if not depth[0]:
             calls.append(0)
+            misses.append(0)
             captured[0] = False
         depth[0] += 1
         try:
@@ -364,16 +372,18 @@ def reads_per_call(run, steps, state, control, dt, name):
                 total[0] += 1
                 if captured[0]:
                     calls.pop()
+                    misses.pop()
 
     with (
         patch.object(wp.array, "numpy", numpy),
         patch.object(wp, "copy", copy),
         patch.object(segment_graph._SegmentGraphCache, "run", segment),
+        patch.object(contact_pipeline._TrialContactBuffers, "matches", counted_matches),
         patch.object(problem, name, scoped),
     ):
         for _ in range(steps):
             run.step(state, state, control, dt=dt)
-    return calls, total[0]
+    return calls, misses, total[0]
 
 
 def bounded_reads(test, device, name, limits):
@@ -382,9 +392,10 @@ def bounded_reads(test, device, name, limits):
             with test.subTest(scene=scene, precision=precision):
                 run, state, control, dt, steps = ROUND_SCENES[scene](device, precision)
                 # Twice the scene's steps: on CUDA the first ones capture their graph variants.
-                calls, total = reads_per_call(run, 2 * steps, state, control, dt, name)
+                calls, misses, total = reads_per_call(run, 2 * steps, state, control, dt, name)
                 test.assertGreaterEqual(2 * len(calls), total, f"{len(calls)} of {total} calls without a capture")
-                test.assertLessEqual(max(calls), limit, calls)
+                # A trial-cache miss reads its comparison besides the reads of the evaluation it then makes.
+                test.assertLessEqual(max(r - m for r, m in zip(calls, misses, strict=True)), limit, (calls, misses))
 
 
 def test_one_read_per_candidate_refresh(test, device):
@@ -398,7 +409,8 @@ def test_two_reads_per_evaluation(test, device):
     """An evaluation reads twice: the contact pool counts (they choose its finishing sorts), then the evaluation
     packet with the contact diagnostics, the status of every contact producer and the cable gauge summary. Where
     spatial contact keeps its trial's results (CUDA FP32 rigid scenes), the evaluation of the accepted trial first
-    compares its inputs with that trial's (one more read, structural: equal inputs skip the contact evaluation)."""
+    compares its inputs with that trial's (structural): equal inputs skip the contact evaluation and its pool counts
+    (two reads), different ones read three times; the bound allows the comparison of each miss."""
     bounded_reads(test, device, "evaluate", {"coupled": 2, "rigid": 2, "cable": 2})
 
 
@@ -485,7 +497,8 @@ def test_contact_failures_keep_their_order(test, device):
                 run, state, control, dt, _ = build(device, precision, **options)
                 before = snapshot(state)
                 with ExitStack() as stack:
-                    stack.enter_context(warnings.catch_warnings(record=True))
+                    caught = stack.enter_context(warnings.catch_warnings(record=True))
+                    warnings.simplefilter("always")
                     for injection in injections:
                         for p in injection(run):
                             stack.enter_context(p)
@@ -499,6 +512,13 @@ def test_contact_failures_keep_their_order(test, device):
                     pool = run._variational["contact_pool"]
                     test.assertTrue(pool["tainted"], pool)
                     test.assertGreater(pool["dropped"], 0, pool)
+                    test.assertTrue(
+                        any(
+                            issubclass(w.category, RuntimeWarning) and "Contact capacity exceeded" in str(w.message)
+                            for w in caught
+                        ),
+                        [str(w.message) for w in caught],
+                    )
     # A published step records the diagnostics of its last evaluation, as a direct read finds them.
     for precision in ("fp64", "fp32"):
         with test.subTest(precision=precision, case="diagnostics"):
@@ -609,6 +629,10 @@ def test_assembly_failures_keep_their_order(test, device):
         ("overflow before triplet", (overflow, triplet), "CONTACT_OVERFLOW", "GLOBAL_TRIPLET_OVERFLOW"),
         # Checked before the build: built values would otherwise overwrite the triplet status.
         ("triplet before built values", (triplet, built_values), nonfinite, "TRIPLET_INDEX_OUT_OF_RANGE"),
+        # Structural and triplet value failures stop before the build: a failing build is never called.
+        ("triplet before build failure", (triplet, build_failure), nonfinite, "TRIPLET_INDEX_OUT_OF_RANGE"),
+        ("triplet value before build failure", (triplet_value, build_failure), nonfinite, "NONFINITE_CONTRIBUTION"),
+        ("overflow before build failure", (overflow, build_failure), "CONTACT_OVERFLOW", "GLOBAL_TRIPLET_OVERFLOW"),
         ("flag before built values", (assembly_flag, built_values), nonfinite, "injected assembly flag"),
         ("built values before scaling", (built_values, scaling), nonfinite, "NONFINITE_CONTRIBUTION"),
     )
@@ -618,15 +642,17 @@ def test_assembly_failures_keep_their_order(test, device):
                 run, state, control, dt, _ = coupled(device, precision)
                 before = state.joint_q.numpy().copy()
                 with ExitStack() as stack:
-                    for injection in injections:
-                        for p in injection(run):
-                            stack.enter_context(p)
+                    entered = {injection: [stack.enter_context(p) for p in injection(run)] for injection in injections}
                     run.step(state, state, control, dt=dt)
                 stats = run.last_stats
                 test.assertTrue(stats.rolled_back, stats)
                 test.assertEqual(stats.status, run.Status[status], stats)
                 test.assertEqual(stats.failure_reason, reason)
                 np.testing.assert_array_equal(state.joint_q.numpy(), before)
+                if build_failure in entered:
+                    builds = entered[build_failure]
+                    test.assertTrue(builds)
+                    test.assertEqual(any(b.called for b in builds), reason == "BSR_BUILD_FAILURE")
                 linear = run._linear
                 test.assertFalse(linear._scaling_valid)
                 x = wp.zeros(linear._operator_shape[0], dtype=linear.dtype, device=run.model.device)
