@@ -919,7 +919,9 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")
-    if expect_parent == expect_child:
+    if not expect_parent or not expect_child:
+        findings.add("REFUSED", f"the parent {expect_parent!r} and child {expect_child!r} commits must be named")
+    elif expect_parent == expect_child:
         findings.add("REFUSED", "parent and child are the same commit")
     elif not is_ancestor(expect_parent, expect_child):
         findings.add("REFUSED", f"{expect_parent} is not an ancestor of {expect_child}")
@@ -1008,6 +1010,9 @@ def e3_chain(declarations_path, records, head):
             if not info.get("path") or not Path(info["path"]).is_file() or sha256(info["path"]) != info.get("sha256"):
                 findings.add("REFUSED", f"{pr}: the {side} trace is missing or changed after the verdict")
     previous = protocol.get("stage_start_sha") or protocol.get("baseline_sha")
+    if not previous:
+        findings.add("REFUSED", "the frozen protocol names no stage start or baseline to begin the chain")
+        order = []
     for pr in order:
         entry = prs.get(pr) or {}
         pr_head = entry.get("head")
