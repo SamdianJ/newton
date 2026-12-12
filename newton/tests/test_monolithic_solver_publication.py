@@ -17,6 +17,7 @@ from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton._src.solvers.monolithic.solver_monolithic import _StepFailure
 from newton.tests.test_monolithic_contact_components import fixture, native, state
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, scene, snapshot, solver
+from newton.tests.test_monolithic_solver_final_validation import cable, cloth, rigid, tet
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -248,6 +249,39 @@ def test_publication_checkpoint_identity(test, device):
                     other._states.validate(state)
 
 
+def test_inplace_publication_rollback_restores_every_owner(test, device):
+    """A failure after an in-place step has copied its publication restores the step's original state in every
+    owner: cable angles and their history, tet and cloth particles, rigid bodies with contact and friction history.
+    The step without the failure changes that state, so the restore is not vacuous."""
+    for name, build in (("cable", cable), ("tet", tet), ("cloth", cloth), ("rigid", rigid)):
+        for precision in ("fp64", "fp32"):
+            with test.subTest(scene=name, precision=precision):
+                run, state, control, dt, _ = build(device, precision)
+                # Start from a published step, so that histories and contact forces are not all zero.
+                run.step(state, state, control, dt=dt)
+                test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+                expected = snapshot(state)
+
+                def fail_after_copy(output=state, run=run):
+                    # Overwrite every published field and history array before the failure.
+                    for owner in (output, output._monolithic_coupled):
+                        for value in vars(owner).values():
+                            if isinstance(value, wp.array) and value.size:
+                                scalar = getattr(value.dtype, "_wp_scalar_type_", value.dtype)
+                                value.fill_(7.0 if scalar in (wp.float16, wp.float32, wp.float64) else 7)
+                    raise _StepFailure(run.Status.NONFINITE, "failure after output assignment")
+
+                with patch.object(run, "_publish_diagnostics", side_effect=fail_after_copy):
+                    run.step(state, state, control, dt=dt)
+                test.assertTrue(run.last_stats.rolled_back, run.last_stats)
+                test.assertEqual(run.last_stats.failure_reason, "failure after output assignment")
+                assert_snapshot(test, state, expected)
+                run.step(state, state, control, dt=dt)
+                test.assertFalse(run.last_stats.rolled_back, run.last_stats)
+                published = snapshot(state)
+                test.assertTrue(any(not np.array_equal(published[key], value) for key, value in expected.items()), name)
+
+
 class TestCoupledProduction(unittest.TestCase):
     pass
 
@@ -260,6 +294,7 @@ for _device in get_test_devices():
         test_stopped_hard_gates,
         test_current_iterate_publication,
         test_publication_checkpoint_identity,
+        test_inplace_publication_rollback_restores_every_owner,
     ):
         add_function_test(TestCoupledProduction, _test.__name__, _test, devices=[_device])
 

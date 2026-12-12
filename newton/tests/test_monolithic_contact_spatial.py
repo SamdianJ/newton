@@ -23,6 +23,7 @@ from newton.tests.test_monolithic_contact_actor_pairs import native_inputs, pert
 from newton.tests.test_monolithic_contact_components import batch_matrix, fixture
 from newton.tests.test_monolithic_contact_mesh import synthetic
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
+from newton.tests.test_monolithic_solver_final_validation import coupled
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -451,6 +452,50 @@ def test_spatial_active_order(test, device):
         test.assertEqual(sum(spatial.mode_counts), count)
 
 
+def test_spatial_order_failure(test, device):
+    """Identities out of order are reported as such, apart from identities out of range: in the selection a batch
+    evaluates, in the stream its pool finishes, and in the step's failure message."""
+    run, state, batch, spatial = spatial_fixture(device, "chain")
+    inputs, options = native_inputs(run, state)
+    legacy = run._contact.legacy_count
+    for ids, bit in (([1, 0, 2], 32), ([0, 1, 1], 32), ([0, 1, run._contact.count], 2)):
+        with test.subTest(ids=ids):
+            values = np.asarray(ids, dtype=np.uint64)
+            spatial.identities[: len(values)].assign(values)
+            spatial.count.fill_(len(values))
+            spatial._summarize(spatial.identities)
+            spatial.check()
+            batch.evaluate(*inputs, dt=0.001, selection=spatial, **options)
+            flags = int(batch.pool.records.flags.numpy()[0])
+            test.assertTrue(flags & bit, flags)
+            test.assertFalse(flags & (34 - bit), flags)
+            test.assertEqual(bool(int(batch.flags.numpy()[2]) & 128), bit == 32)
+    test.assertGreater(legacy, 2)
+
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run, state, control, dt, _ = coupled(device, precision)
+            spans, first = [], wp.empty(1, dtype=wp.uint64, device=device)
+            original = _ContactSpatial._order
+
+            def swapped(selection, span, spans=spans, first=first, original=original):
+                spans.append(span)
+                original(selection, span)
+                # Exchange the first two sorted identities (a broken sort).
+                ids = selection.identities
+                wp.copy(first, ids, count=1)
+                wp.copy(ids, ids, dest_offset=0, src_offset=1, count=1)
+                wp.copy(ids, first, dest_offset=1, count=1)
+
+            with patch.object(_ContactSpatial, "_order", swapped):
+                run.step(state, state, control, dt=dt)
+            stats = run.last_stats
+            test.assertTrue(spans)
+            test.assertTrue(stats.rolled_back, stats)
+            test.assertTrue(stats.failure_reason.startswith("Invalid contact geometry: [2, "), stats.failure_reason)
+            test.assertIn("contact identities out of order", stats.failure_reason)
+
+
 class TestContactSpatial(unittest.TestCase):
     pass
 
@@ -466,6 +511,7 @@ for _device in get_test_devices():
         test_spatial_native_precision,
         test_spatial_mesh_domain,
         test_spatial_chunk_counts,
+        test_spatial_order_failure,
     ):
         add_function_test(TestContactSpatial, _test.__name__, _test, devices=[_device])
 

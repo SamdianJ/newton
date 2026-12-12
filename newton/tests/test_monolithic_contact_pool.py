@@ -967,9 +967,10 @@ def test_native_ordered_stream(test, device):
         np.testing.assert_array_equal(owner.result.numpy(), reference)
     test.assertTrue(evaluate(left, [4, 6, 7, 8, 9], True) & 8)
     test.assertFalse(pool.records.accepted.numpy().any())
-    test.assertTrue(evaluate(left, [7, 6, 5, 8, 9], True) & 2)
+    # Out of order (32) is reported apart from out of range (2).
+    test.assertEqual(evaluate(left, [7, 6, 5, 8, 9], True) & 34, 32)
     test.assertEqual(evaluate(left, [7, 6, 5, 8, 9], False), 0)
-    test.assertTrue(evaluate(left, [5, 6, 7, 8, 64], True) & 2)
+    test.assertEqual(evaluate(left, [5, 6, 7, 8, 64], True) & 34, 2)
 
 
 def test_pool_packed_status(test, device):
