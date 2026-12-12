@@ -29,7 +29,10 @@ def digest(path):
 
 
 def lines(path):
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f"Invalid record in {path.name}")
+    return rows
 
 
 def check_identity(record, expected):
@@ -41,7 +44,7 @@ def check_identity(record, expected):
         raise ValueError("Newton import does not belong to the recorded checkout")
 
 
-def check_cloth_rows(rows, quality, summary):
+def check_cloth_rows(rows, quality, summary, config):
     n = summary["planned_steps"]
     if len(rows) != n or len(quality) != n or summary["observer_errors"]:
         raise ValueError("Incomplete cloth observations")
@@ -58,6 +61,15 @@ def check_cloth_rows(rows, quality, summary):
             or row["force_generation"] != step
         ):
             raise ValueError(f"Invalid cloth request or publication {step}")
+        diagnostics = row["method_diagnostics"]
+        if (
+            diagnostics["method"] != config["method"]
+            or diagnostics["enabled"] is not True
+            or diagnostics["force_valid"] is not True
+            or diagnostics["generation"] != step
+            or any(diagnostics["configuration"].get(k) != v for k, v in config.items() if k != "method")
+        ):
+            raise ValueError(f"Invalid cloth contact configuration or feedback at step {step}")
         label = row["publication_status"]
         if label not in ("CONVERGED", "STOPPED_ACCEPTED") or not valid_publication(row["status"], label == "CONVERGED"):
             raise ValueError(f"Invalid publication status at step {step}")
@@ -155,7 +167,7 @@ def check_cloth(folder, case):
         or summary["attempted_requests"] != CLOTH[case]
     ):
         raise ValueError("Incomplete or failed cloth run")
-    check_cloth_rows(lines(folder / "steps.jsonl"), lines(folder / "quality.jsonl"), summary)
+    check_cloth_rows(lines(folder / "steps.jsonl"), lines(folder / "quality.jsonl"), summary, scene["method_config"])
 
 
 def check_helix(folder):
@@ -307,6 +319,8 @@ def check_run(case, folder, precision, device):
             check_cloth(folder, case)
     except (
         AssertionError,
+        AttributeError,
+        OverflowError,
         KeyError,
         IndexError,
         ValueError,

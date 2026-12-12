@@ -174,7 +174,7 @@ def _admittance(data):
 
 def _cloth(data):
     counts = data.get("publication_counts") or {}
-    hard = counts.get("HARD_FAILURE")
+    hard = counts.get("HARD_FAILURE") if isinstance(counts, dict) else None
     gates = {
         "complete": _gate(
             data.get("status") == "COMPLETE"
@@ -198,6 +198,7 @@ def _cloth(data):
             and audit["steps"] == data.get("planned_steps")
             and audit["steps"] > 0
             and data.get("attempted_requests", None if "method" in data else audit["steps"]) == audit["steps"]
+            and isinstance(counts, dict)
             and all(type(counts.get(k)) is int and counts[k] >= 0 for k in ("CONVERGED", "STOPPED_ACCEPTED"))
             and counts["CONVERGED"] + counts["STOPPED_ACCEPTED"] == audit["steps"]
             and all(type(audit.get(k)) is int and audit[k] == 0 for k in drops)
@@ -230,6 +231,7 @@ def _run_identity(data, path):
         for key, value in (
             ("source_sha", manifest.get("source_sha")),
             ("precision", arguments.get("precision")),
+            ("method", arguments.get("method")),
             ("device", manifest.get("device")),
         ):
             if value is not None and key not in found:
@@ -286,6 +288,11 @@ def verdict(family, result, expect=None):
         record["reason"] = f"result {path} is not a JSON object"
         return record
     record["run"] = _run_identity(data, path)
+    if family == "cloth-observation" and "method" in record["run"]:
+        method = record["run"]["method"]
+        if data.setdefault("method", method) != method:
+            record.update(status="FAIL", reason="Cloth method differs from the manifest")
+            return record
     try:
         status, reason, gates = FAMILIES[family](data)
     except DuplicateCheck as error:

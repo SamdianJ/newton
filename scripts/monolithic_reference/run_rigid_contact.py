@@ -116,7 +116,7 @@ def measure(history, mass, inertia):
     omega = np.einsum("nji,nj->ni", rot, history.rigid_omega.numpy())
     energy = mass @ (9.81 * p[:, 2] + 0.5 * np.sum(v * v, axis=1)) + 0.5 * np.einsum("ni,nij,nj", omega, inertia, omega)
     overlap, depth = depths(p, rot)
-    return p, {"energy": float(energy), "penetration": depth, "impact": overlap >= 0}
+    return p, {"energy": float(energy), "penetration": depth, "impact": bool(overlap >= 0)}
 
 
 def judge(rows, initial_energy):
@@ -124,7 +124,7 @@ def judge(rows, initial_energy):
     failures = []
     if [r["step"] for r in rows] != list(range(1, STEPS + 1)):
         failures.append("incomplete")
-    if not any(r["impact"] for r in rows):
+    if not any(r["impact"] is True for r in rows) or any(type(r["impact"]) is not bool for r in rows):
         failures.append("no impact")
     if not np.isfinite(initial_energy) or initial_energy <= 0:
         failures.append("invalid initial energy")
