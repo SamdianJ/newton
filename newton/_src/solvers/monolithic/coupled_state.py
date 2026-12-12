@@ -268,15 +268,12 @@ class CoupledState(ArticulationState):
 
         checks.add(self._particle_status, particles)
         if bound:
-            rigid = self.rigid is not None and self.rigid.count
-            floating = self.floating is not None and self.floating.count
-            if rigid or floating:
-                # Their host checks read on their own; the checks before them report first.
+            if self.rigid is not None and self.rigid.count:
+                # Its host checks read on their own; the checks before them report first.
                 checks.run()
-            if rigid:
                 self.rigid.validate(state)
-            if floating:
-                self.floating.validate(state)
+            if self.floating is not None and self.floating.count:
+                self.floating.validate(state, checks)
             self._layout_status.zero_()
             for index, (name, expected) in enumerate(self._layout_expected.items()):
                 if name in self.schema:

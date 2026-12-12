@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The step's own checks (P10b W2b): its input checks come back in one read before the inertial prediction's
-domain check, its publication checks in two; each check keeps its message and its place in the order, and a failed
-publication restores the output.
+domain check, its publication checks in two and the diagnostics of every step in one; each check keeps its message
+and its place in the order, and a failed publication restores the output.
 
 A read is a ``numpy()`` of an array on the solver's device or a ``wp.copy`` from a CUDA array into host memory.
 The input phase runs from the step's entry to the Newton loop, the publication phase from the end of the loop to
-the publication diagnostics; a repeated final evaluation and assembly inside the publication phase (a stopped or
-not reused verdict) is not counted. Reads of scene kinds that keep their own host checks (rigid and floating
-actors, cloth and cable material history) do not occur in these scenes."""
+the step's diagnostics, the diagnostics phase from there to the end of the step; a repeated final evaluation and
+assembly inside the publication phase (a stopped or not reused verdict) is not counted. Rigid actors and cloth or
+cable material history keep their own host checks; these scenes have none."""
 
 import contextlib
 import unittest
@@ -18,6 +18,8 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+import newton
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, scene, snapshot, solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -32,8 +34,43 @@ def build(device, precision):
     return model, run, state
 
 
+def build_driven(device, precision):
+    """The coupled scene with an implicit PD drive on the revolute DOF (its targets are copied after their checks)."""
+    model = scene(device)
+    model.joint_target_ke.assign(np.array([10.0, 0.0], dtype=np.float32))
+    model.joint_target_kd.assign(np.array([0.1, 0.0], dtype=np.float32))
+    modes = model.joint_target_mode.numpy()
+    modes[0] = int(newton.JointTargetMode.POSITION_VELOCITY)
+    model.joint_target_mode.assign(modes)
+    run = SolverMonolithic(
+        model,
+        friction_velocity_scale=0.01,
+        tet_rest_density=wp.full(model.tet_count, 1000, dtype=float, device=device),
+        pcg_mode="production",
+        use_cuda_graph=device.is_cuda,
+        precision=precision,
+        joint_terms=SolverMonolithic.JointTerms(implicit_pd=True, limits=True, limit_width=(0.01, 0.01)),
+    )
+    state = run.create_state(dt=0.001)
+    return model, run, state
+
+
+def build_floating(device, precision):
+    """A floating-base chain beside a fixed-base tree."""
+    from newton.tests.test_monolithic_joint_floating_base import floating_chain, make_solver  # noqa: PLC0415
+
+    def fixed_tree(builder):
+        base = builder.add_link(mass=0.4, inertia=wp.diag(wp.vec3(1e-3)))
+        builder.add_articulation([builder.add_joint_revolute(-1, base, axis=(0, 0, 1), limit_ke=0.0, limit_kd=0.0)])
+
+    model = floating_chain(device, edit=fixed_tree)
+    run = make_solver(model, precision, pcg_mode="production", use_cuda_graph=device.is_cuda)
+    state = run.create_state(dt=0.001)
+    return model, run, state
+
+
 class PhaseReads:
-    """Reads per step in the input phase and the publication phase."""
+    """Reads per step in the input, publication and diagnostics phases."""
 
     def __init__(self, run):
         self.run, self.device = run, run.model.device
@@ -64,10 +101,10 @@ class PhaseReads:
                 counter._count()
             return copy_original(dest, src, *args, **kwargs)
 
-        step, iterate, diagnostics = run.step, run._iterate_articulation, run._publish_diagnostics
+        step, iterate, diagnostics = run.step, run._iterate_articulation, run._step_diagnostics
 
         def counted_step(*args, **kwargs):
-            counter.steps.append({"input": 0, "publication": 0})
+            counter.steps.append({"input": 0, "publication": 0, "diagnostics": 0})
             counter.phase = "input"
             try:
                 return step(*args, **kwargs)
@@ -82,7 +119,7 @@ class PhaseReads:
                 counter.phase = "publication"
 
         def counted_diagnostics(*args, **kwargs):
-            counter.phase = None
+            counter.phase = "diagnostics"
             return diagnostics(*args, **kwargs)
 
         def excluded(owner, name):
@@ -102,7 +139,7 @@ class PhaseReads:
             patch.object(wp, "copy", copy),
             patch.object(run, "step", counted_step),
             patch.object(run, "_iterate_articulation", counted_iterate),
-            patch.object(run, "_publish_diagnostics", counted_diagnostics),
+            patch.object(run, "_step_diagnostics", counted_diagnostics),
             excluded(run._problem, "evaluate_accepted"),
             excluded(run._problem, "linearize"),
             excluded(run._problem, "record_residual"),
@@ -111,25 +148,28 @@ class PhaseReads:
 
 def test_step_checks_read_once_before_the_prediction_and_twice_to_publish(test, device):
     """After the first step (which allocates its scratch states): at most two reads in the input phase (the input
-    checks and the inertial prediction's domain) and two in the publication phase (the final candidate's domain,
-    gates and inertia; the publication's force, state checks and joint force diagnostics)."""
-    for precision in PRECISIONS:
-        with test.subTest(precision=precision):
-            model, run, state = build(device, precision)
-            out = run.create_state(dt=0.001)
-            control = model.control()
-            run.step(state, out, control, dt=0.001)
-            counter = PhaseReads(run)
-            with contextlib.ExitStack() as stack:
-                for p in counter.patches():
-                    stack.enter_context(p)
-                for _ in range(3):
-                    run.step(state, out, control, dt=0.001)
-                    test.assertTrue(run.last_stats.converged, run.last_stats)
-                    state, out = out, state
-            for reads in counter.steps:
-                test.assertLessEqual(reads["input"], 2, counter.steps)
-                test.assertLessEqual(reads["publication"], 2, counter.steps)
+    checks and the inertial prediction's domain), two in the publication phase (the final candidate's domain, gates
+    and inertia; the publication's force, state checks, joint force and floating-root diagnostics) and one for the
+    diagnostics of every step. With floating roots their checks, snapshot and saturation add no read."""
+    for name, builder in (("coupled", build), ("floating", build_floating)):
+        for precision in PRECISIONS:
+            with test.subTest(scene=name, precision=precision):
+                model, run, state = builder(device, precision)
+                out = run.create_state(dt=0.001)
+                control = model.control()
+                run.step(state, out, control, dt=0.001)
+                counter = PhaseReads(run)
+                with contextlib.ExitStack() as stack:
+                    for p in counter.patches():
+                        stack.enter_context(p)
+                    for _ in range(3):
+                        run.step(state, out, control, dt=0.001)
+                        test.assertTrue(run.last_stats.converged, run.last_stats)
+                        state, out = out, state
+                for reads in counter.steps:
+                    test.assertLessEqual(reads["input"], 2, counter.steps)
+                    test.assertLessEqual(reads["publication"], 2, counter.steps)
+                    test.assertLessEqual(reads["diagnostics"], 1, counter.steps)
 
 
 def test_input_errors_keep_their_order(test, device):
@@ -155,13 +195,20 @@ def test_input_errors_keep_their_order(test, device):
     def short_control(control):
         control.joint_f = wp.zeros(control.joint_f.size + 1, dtype=wp.float32, device=control.joint_f.device)
 
+    def duplicate_drive(control):
+        # A force on the driven DOF, with new targets that a copy before the check would take.
+        control.joint_f.assign(np.array([1.0, 0.0], dtype=np.float32))
+        control.joint_target_q.assign(np.full(control.joint_target_q.size, 0.3, dtype=np.float32))
+
     cases = (
-        # (edits of state_in, state_out and control, expected message)
+        # (scene, edits of state_in, state_out and control, expected message)
         (
             "state_in before control",
             lambda s, o, c: (nonfinite(s.particle_q), nonfinite(c.joint_f)),
             "Nonfinite articulation state: particle_q",
         ),
+        # Its FK is not finite either; the state check reports before the inertia check.
+        ("joint_q before the inertia", lambda s, o, c: nonfinite(s.joint_q), "Nonfinite articulation state: joint_q"),
         (
             "state_out before a host control check",
             lambda s, o, c: (changed_rate(o), short_control(c)),
@@ -174,11 +221,22 @@ def test_input_errors_keep_their_order(test, device):
         ),
         ("forces", lambda s, o, c: spatial_torque(s), "Articulation requires finite forces and zero spatial torque"),
         ("host control check", lambda s, o, c: short_control(c), "Invalid articulation control: joint_f"),
+        ("driven: duplicate joint_f", lambda s, o, c: duplicate_drive(c), "Duplicate driven joint_f"),
+        (
+            "driven: duplicate joint_f before forces",
+            lambda s, o, c: (duplicate_drive(c), spatial_torque(s)),
+            "Duplicate driven joint_f",
+        ),
+        (
+            "driven: state before duplicate joint_f",
+            lambda s, o, c: (nonfinite(s.joint_q), duplicate_drive(c)),
+            "Nonfinite articulation state: joint_q",
+        ),
     )
     for precision in PRECISIONS:
         for name, edit, message in cases:
             with test.subTest(precision=precision, case=name):
-                model, run, state = build(device, precision)
+                model, run, state = (build_driven if name.startswith("driven") else build)(device, precision)
                 out = run.create_state(dt=0.001)
                 run.step(state, out, model.control(), dt=0.001)
                 test.assertTrue(run.last_stats.converged, run.last_stats)
@@ -186,10 +244,13 @@ def test_input_errors_keep_their_order(test, device):
                 control = model.control()
                 edit(state, out, control)
                 before, after = snapshot(state), snapshot(out)
+                targets = run._joint_terms.target_q.numpy().copy()
                 with test.assertRaisesRegex(ValueError, message):
                     run.step(state, out, control, dt=0.001)
                 assert_snapshot(test, state, before)
                 assert_snapshot(test, out, after)
+                # Rejected targets are never copied.
+                np.testing.assert_array_equal(run._joint_terms.target_q.numpy(), targets)
                 for target, values in zip((state, out), saved, strict=True):
                     for key, value in values.items():
                         owner = target._monolithic_coupled if key.startswith("history.") else target

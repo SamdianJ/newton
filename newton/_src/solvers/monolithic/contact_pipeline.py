@@ -393,11 +393,17 @@ class _SpatialContactObjective(_PooledContactObjective):
         # repair them here; a later Newton refresh cannot guarantee recovery.
         super().evaluate(*state, selection=self._spatial, **options)
 
-    def spatial_diagnostics(self):
+    @property
+    def spatial_count(self):
+        """Device array holding the current spatial candidate count."""
+        return self._spatial.count
+
+    def spatial_diagnostics(self, count=None):
+        """Spatial candidate diagnostics; ``count`` is ``spatial_count`` read back by the caller, else read here."""
         return {
             "candidate_generation": self.candidate_generation,
             "refreshes": self._refreshes,
-            "candidates": int(self._spatial.count.numpy()[0]),
+            "candidates": int(self._spatial.count.numpy()[0] if count is None else count[0]),
             "capacity_dropped": self._query_dropped,
             "tainted": bool(self._query_dropped),
             "scope": "clipped-system",

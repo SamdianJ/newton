@@ -390,6 +390,13 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
         calls.append(state)
         return False if len(calls) == 1 else original(state)
 
+    # The final candidate's domain is checked on the device and judged with the publication's checks.
+    check_domain, final_checks = fallback._problem.check_domain, []
+
+    def counted_check(*args, **kwargs):
+        final_checks.append(args)
+        return check_domain(*args, **kwargs)
+
     iterate, starts = fallback._iterate_articulation, []
 
     def record_start(dt):
@@ -410,6 +417,7 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
 
     with (
         patch.object(fallback, "_domain", side_effect=first_outside),
+        patch.object(fallback._problem, "check_domain", side_effect=counted_check),
         patch.object(fallback, "_iterate_articulation", side_effect=record_start),
     ):
         fallback.step(states[1][0], states[1][0], states[1][1], dt=H)
@@ -419,7 +427,9 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
     np.testing.assert_array_equal(rot, start_rot)
     np.testing.assert_array_equal(step_com, 0)
     np.testing.assert_array_equal(step_rot, [[0.0, 0.0, 0.0, 1.0]])
-    test.assertGreater(len(calls), 1)
+    # Only the step start went through _domain; the restarted step still checked its final candidate's domain.
+    test.assertEqual(len(calls), 1)
+    test.assertGreater(len(final_checks), 0)
     a, b = states[0][0]._monolithic_coupled, states[1][0]._monolithic_coupled
     np.testing.assert_allclose(b.floating_com.numpy(), a.floating_com.numpy(), atol=1e-10)
     np.testing.assert_allclose(b.floating_rotation.numpy(), a.floating_rotation.numpy(), atol=1e-10)
@@ -428,6 +438,75 @@ def test_predicted_point_outside_domain_restarts_from_step_start(test, device):
     test.assertEqual(fallback.last_stats.predictor_fallbacks, 1)
     test.assertEqual(fallback.last_stats.variational["predictor_fallback"]["trigger"], "domain")
     test.assertEqual(reference.last_stats.predictor_fallbacks, 0)
+
+
+def test_root_state_checks_keep_their_messages(test, device):
+    """An edited floating-root state is rejected with its own message in the original order (non-unit native
+    rotation, then a changed bound pose, then a disagreeing joint_q mirror), on its own and inside a step, which
+    leaves the state untouched; a joint_q quaternion of the other sign is the same pose and passes."""
+    model = floating_chain(device)
+    for precision in ("fp64", "fp32"):
+        run = make_solver(model, precision, pcg_mode="production", use_cuda_graph=device.is_cuda)
+        state, control = run.create_state(dt=H), run.create_control()
+        run.step(state, state, control, dt=H)
+        history = state._monolithic_coupled
+        root = run._floating.coord_indices[0]
+
+        def scaled_rotation(state):
+            rotation = state._monolithic_coupled.floating_rotation
+            rotation.assign(rotation.numpy() * 1.01)
+
+        def moved_com(state):
+            com = state._monolithic_coupled.floating_com
+            com.assign(com.numpy() + 1e-3)
+
+        def moved_mirror(state, offset=(0.01, 0, 0, 0, 0, 0, 0), sign=1.0, root=root):
+            # joint_q and the articulation's bound coordinates move together; the native root pose does not.
+            q = state.joint_q.numpy()
+            q[root] += np.asarray(offset, dtype=q.dtype)
+            q[root[3:]] *= sign
+            state.joint_q.assign(q)
+            state._monolithic_coupled.bound_q.assign(q)
+
+        cases = (
+            ("rotation", scaled_rotation, "Invalid native floating-root quaternion"),
+            (
+                "rotation before pose",
+                lambda s: (scaled_rotation(s), moved_com(s)),
+                "Invalid native floating-root quaternion",
+            ),
+            ("pose", moved_com, "Floating root pose changed; explicitly reset history"),
+            ("pose before mirror", lambda s: (moved_com(s), moved_mirror(s)), "Floating root pose changed"),
+            ("mirror", moved_mirror, "Floating-root joint_q mirror disagrees with native root pose"),
+        )
+        for name, edit, message in cases:
+            with test.subTest(precision=precision, case=name):
+                saved = {
+                    key: value.numpy().copy() for key, value in vars(history).items() if isinstance(value, wp.array)
+                }
+                q = state.joint_q.numpy().copy()
+                edit(state)
+                before = {
+                    key: value.numpy().copy() for key, value in vars(history).items() if isinstance(value, wp.array)
+                }
+                with test.assertRaisesRegex(ValueError, message):
+                    run._states.validate(state)
+                with test.assertRaisesRegex(ValueError, message):
+                    run.step(state, state, control, dt=H)
+                for key, value in before.items():
+                    np.testing.assert_array_equal(getattr(history, key).numpy(), value, err_msg=key)
+                for key, value in saved.items():
+                    getattr(history, key).assign(value)
+                state.joint_q.assign(q)
+        with test.subTest(precision=precision, case="other quaternion sign"):
+            q = state.joint_q.numpy().copy()
+            bound = history.bound_q.numpy().copy()
+            moved_mirror(state, offset=(0,) * 7, sign=-1.0)
+            run._states.validate(state)
+            state.joint_q.assign(q)
+            history.bound_q.assign(bound)
+        run.step(state, state, control, dt=H)
+        test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
 
 
 def test_zero_gravity_conserves_linear_momentum(test, device):
@@ -612,6 +691,7 @@ for _test in (
     test_particle_contact_with_floating_trees,
     test_particle_contact_with_floating_trees_long,
     test_predicted_point_outside_domain_restarts_from_step_start,
+    test_root_state_checks_keep_their_messages,
     test_zero_gravity_conserves_linear_momentum,
     test_zero_gravity_conserves_linear_momentum_long,
     test_floating_chain_contact,

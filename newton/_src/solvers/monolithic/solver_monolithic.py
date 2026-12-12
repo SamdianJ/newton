@@ -1184,10 +1184,7 @@ class SolverMonolithic(SolverBase):
 
             checks.add(self._input_status, controls)
             self._joint_terms.snapshot_targets(control, checks)
-            if self._floating.count:
-                # The root snapshot reads its own status; the checks before it report first.
-                checks.run()
-            self._floating.snapshot(control, obj)
+            self._floating.snapshot(control, obj, checks)
             checks.add(self._input_status, forces)
             checks.add(
                 (state_in._monolithic_coupled.force_generation, state_out._monolithic_coupled.force_generation),
@@ -1242,14 +1239,14 @@ class SolverMonolithic(SolverBase):
                     self._validate_final(dt, status)
                     # A PD-stabilized B cannot certify the candidate's physical inertia.
                     k.validate_inertia(checks, error=lambda message: _StepFailure(self.Status.NONFINITE, message))
-                # The publication's checks and force diagnostics: one read; a failure restores state_out.
+                # The publication's checks and diagnostics: one read; a failure restores state_out.
                 with checks.batch():
                     self._finish_candidate(self._accepted, dt)
                     self._states.bind(self._accepted, dt=dt)
                     self._states.validate(self._accepted, checks=checks)
                     state_out.assign(self._accepted)
                     self._joint_force_metrics(state_out)
-                self._publish_diagnostics()
+                    self._publish_diagnostics()
                 published = True
         except _StepFailure as error:
             status, failure = error.status, str(error)
@@ -1261,19 +1258,21 @@ class SolverMonolithic(SolverBase):
                 self._restore(state_out)
                 for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                     self._variational.pop(key, None)
-            if isinstance(self._variational.get("residual"), wp.array):
-                self._variational["residual"] = _diagnostic_snapshot(self._variational["residual"])
+            read = self._step_diagnostics(cable_preconditioner)
+            if "residual" in read:
+                # An owned read-only copy.
+                read["residual"].setflags(write=False)
+                self._variational["residual"] = read["residual"]
             if cable_preconditioner is not None:
-                # Largest preconditioner-only shift of any cable factor in this step (one read per step).
-                self._variational["cable_used_shift_max"] = float(cable_preconditioner.step_shift_max.numpy()[0])
+                # Largest preconditioner-only shift of any cable factor in this step.
+                self._variational["cable_used_shift_max"] = float(read["shift"][0])
             if self._cables:
                 # Net common-spin residual [N m] the gauge removed from each pinned cable at the last evaluation
-                # that reached the removal (NaN when not pinned), so a removed load stays visible (one read per
-                # step). A step rejected before that point keeps an earlier evaluation's value.
-                removed = self._gauges.removed_net.numpy()
+                # that reached the removal (NaN when not pinned), so a removed load stays visible. A step rejected
+                # before that point keeps an earlier evaluation's value.
                 self._variational["cable_pinned_net_torque"] = {
                     f"cable_{cable.actor.source_index}": float(value)
-                    for cable, value in zip(self._cables, removed, strict=True)
+                    for cable, value in zip(self._cables, read["removed"], strict=True)
                 }
             self._variational["graphs"] = self._graphs.summary()
             if self._contact_pool:
@@ -1289,7 +1288,7 @@ class SolverMonolithic(SolverBase):
                     "pool": self._tet_contact.pool.graphs.summary(),
                 }
             if self._contact_spatial:
-                self._variational["contact_spatial"] = self._contact.spatial_diagnostics()
+                self._variational["contact_spatial"] = self._contact.spatial_diagnostics(read["candidates"])
             self._last_stats = self.Stats(
                 status=status,
                 failure_reason=failure,
@@ -1719,6 +1718,21 @@ class SolverMonolithic(SolverBase):
                     self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates"
                 )
 
+    def _step_diagnostics(self, cable_preconditioner):
+        """Device values for the diagnostics of every step, published or not, from one read: the last residual, the
+        largest cable preconditioner shift, the pinned cables' removed net torque and the spatial candidate count."""
+        checks, read = self._checks, {}
+        with checks.batch():
+            if isinstance(self._variational.get("residual"), wp.array):
+                checks.add(self._variational["residual"], lambda values: read.__setitem__("residual", values))
+            if cable_preconditioner is not None:
+                checks.add(cable_preconditioner.step_shift_max, lambda values: read.__setitem__("shift", values))
+            if self._cables:
+                checks.add(self._gauges.removed_net, lambda values: read.__setitem__("removed", values))
+            if self._contact_spatial:
+                checks.add(self._contact.spatial_count, lambda values: read.__setitem__("candidates", values))
+        return read
+
     def _finish_candidate(self, state, dt):
         history = getattr(state, self._states.namespace)
         arrays = [history.contact_joint_force, history.contact_particle_force, history.contact_body_force]
@@ -1764,20 +1778,32 @@ class SolverMonolithic(SolverBase):
         return self._problem.domain(self._accepted, state)
 
     def _publish_diagnostics(self):
-        """Step diagnostics of the published state, from the final evaluation (no per-iteration reads).
+        """Step diagnostics of the published state, from the final evaluation, recorded when the step's checks are
+        judged (no read of their own).
 
         ``floating_root_saturation``: per floating root, whether the drive's force and torque limits
-        clip it (one read, only with floating roots). ``self_collision``: the resolved self pairs and
-        the A-self pairs carrying force, from ``actor_contact_pairs`` (no device read).
+        clip it (only with floating roots). ``self_collision``: the resolved self pairs and
+        the A-self pairs carrying force, from ``actor_contact_pairs``.
         """
         if self._floating.count:
-            self._variational["floating_root_saturation"] = self._floating.saturation_report()
+
+            def saturation(bits):
+                self._variational["floating_root_saturation"] = self._floating.saturation_report(bits)
+
+            self._checks.add(self._floating.saturation, saturation)
         if self._self_collision.enabled:
-            pairs = self._variational.get("actor_contact_pairs") or ()
-            active = sum(
-                1 for p in pairs if p.get("kind") == "A-self" and any(any(v) for v in p.get("world_wrench", ()))
-            )
-            self._variational["self_collision"] = {"pairs": len(self._self_collision.pairs), "active_pairs": active}
+
+            def self_collision():
+                pairs = self._variational.get("actor_contact_pairs") or ()
+                active = sum(
+                    1 for p in pairs if p.get("kind") == "A-self" and any(any(v) for v in p.get("world_wrench", ()))
+                )
+                self._variational["self_collision"] = {
+                    "pairs": len(self._self_collision.pairs),
+                    "active_pairs": active,
+                }
+
+            self._checks.add((), self_collision)
 
     def _joint_force_metrics(self, state):
         """Bind scalar force diagnostics to the successfully published state: added to the step's metrics when the

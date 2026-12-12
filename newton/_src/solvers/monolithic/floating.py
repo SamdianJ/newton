@@ -22,6 +22,7 @@ import numpy as np
 import warp as wp
 
 from ...sim import JointTargetMode
+from . import state_checks
 from .articulation import _rotation_step
 from .convergence import abs3
 from .numeric_parameters import scalar_value
@@ -72,6 +73,46 @@ def _scatter_mirrors(
     if rates != 0:
         for j in range(6):
             qd[vs[f] + j] = vlocal[f, j]
+
+
+@wp.kernel
+def _validate_roots(
+    rotation: wp.array[Any],
+    com: wp.array[Any],
+    bound_com: wp.array[Any],
+    bound_rotation: wp.array[Any],
+    q: wp.array[Any],
+    qs: wp.array[int],
+    mirror_q: wp.array2d[Any],
+    tolerance: wp.array[Any],
+    status: wp.array[int],
+):
+    """Flag a non-unit native rotation (slot 0), a pose that differs from its bound pose (slot 1) and a ``joint_q``
+    mirror that is not close to the native pose's (slot 2; either quaternion sign), each in the solver precision."""
+    f = wp.tid()
+    tol, r = tolerance[0], rotation[f]
+    one = type(tol)(1.0)
+    if wp.abs(wp.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]) - one) > tol:
+        wp.atomic_max(status, 0, 1)
+    for i in range(3):
+        if com[f][i] != bound_com[f][i]:
+            wp.atomic_max(status, 1, 1)
+    for i in range(4):
+        if r[i] != bound_rotation[f][i]:
+            wp.atomic_max(status, 1, 1)
+    start = qs[f]
+    dot = type(tol)(0.0)
+    for i in range(3, 7):
+        dot += q[start + i] * mirror_q[f, i]
+    sign = one
+    if dot < type(tol)(0.0):
+        sign = -one
+    for i in range(7):
+        expected = mirror_q[f, i]
+        if i >= 3:
+            expected = sign * expected
+        if not (wp.abs(q[start + i] - expected) <= tol + tol * wp.abs(expected)):
+            wp.atomic_max(status, 2, 1)
 
 
 @wp.func
@@ -352,6 +393,9 @@ class FloatingRoots:
         # Drive limits active at the last evaluation (bits _FORCE_LIMITED, _TORQUE_LIMITED).
         self.saturation = wp.zeros(self.count, dtype=int, device=self.device)
         self.status = wp.zeros(self.count, dtype=int, device=self.device)
+        self._tolerance = array([1e-10 if self.dtype == wp.float64 else 1e-6], self.dtype)
+        self._validation = wp.zeros(3, dtype=int, device=self.device)
+        self._checks = state_checks.Checks(self.device)
         self.has_torque = False
 
     def _root_name(self, f):
@@ -401,8 +445,9 @@ class FloatingRoots:
                 params[f, offset : offset + 3] = kp[0], kd[0], limit[0]
         return params
 
-    def snapshot(self, control, objective):
-        """Freeze root targets and the root wrench; zero the root's scalar joint forces."""
+    def snapshot(self, control, objective, checks=None):
+        """Freeze root targets and the root wrench; zero the root's scalar joint forces. The per-root status is
+        judged with ``checks`` (``state_checks.Checks``) or after one read."""
         if not self.count:
             return
         wp.launch(
@@ -425,23 +470,25 @@ class FloatingRoots:
             ],
             device=self.device,
         )
-        # One blocking read per step (floating scenes only): the per-root status bits.
-        status = self.status.numpy()
-        bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
-        for f in np.flatnonzero(status & bad):
-            bits, name = int(status[f]), self._root_name(int(f))
-            for bit, field in (
-                (_NONFINITE_TARGET_Q, "joint_target_q"),
-                (_NONFINITE_TARGET_QD, "joint_target_qd"),
-                (_NONFINITE_JOINT_F, "joint_f"),
-            ):
-                if bits & bit:
-                    raise ValueError(f"Floating root joint {name}: nonfinite {field}")
-            if bits & _NONUNIT_TARGET:
-                raise ValueError(
-                    f"Floating root joint {name}: a driven root's target quaternion must be unit (within 1e-5)"
-                )
-        self.has_torque = bool(np.any(status & _ROOT_TORQUE))
+
+        def judge(status):
+            bad = _NONFINITE_TARGET_Q | _NONFINITE_TARGET_QD | _NONFINITE_JOINT_F | _NONUNIT_TARGET
+            for f in np.flatnonzero(status & bad):
+                bits, name = int(status[f]), self._root_name(int(f))
+                for bit, field in (
+                    (_NONFINITE_TARGET_Q, "joint_target_q"),
+                    (_NONFINITE_TARGET_QD, "joint_target_qd"),
+                    (_NONFINITE_JOINT_F, "joint_f"),
+                ):
+                    if bits & bit:
+                        raise ValueError(f"Floating root joint {name}: nonfinite {field}")
+                if bits & _NONUNIT_TARGET:
+                    raise ValueError(
+                        f"Floating root joint {name}: a driven root's target quaternion must be unit (within 1e-5)"
+                    )
+            self.has_torque = bool(np.any(status & _ROOT_TORQUE))
+
+        (self._checks if checks is None else checks).add(self.status, judge)
 
     def begin_drive(self):
         """Fix the drive's start errors and world target rates at the step start."""
@@ -495,11 +542,13 @@ class FloatingRoots:
             device=self.device,
         )
 
-    def saturation_report(self):
-        """Per root: whether the drive's force and torque limits clip it at the last evaluation (one read)."""
+    def saturation_report(self, bits=None):
+        """Per root: whether the drive's force and torque limits clip it at the last evaluation, from the
+        ``saturation`` bits read back by the caller or here (one read)."""
         if not self.count:
             return ()
-        bits = self.saturation.numpy()
+        if bits is None:
+            bits = self.saturation.numpy()
         labels = getattr(self.model, "joint_label", None) or ()
         names = [labels[j] if j < len(labels) and labels[j] else str(j) for j in (int(x) for x in self.joint_indices)]
         return tuple(
@@ -583,19 +632,13 @@ class FloatingRoots:
             device=self.device,
         )
 
-    def validate(self, state):
-        """Require unit native rotations, unchanged bound poses and agreeing ``joint_q`` mirrors."""
+    def validate(self, state, checks=None):
+        """Require unit native rotations, unchanged bound poses and agreeing ``joint_q`` mirrors (within 1e-10 in
+        FP64, 1e-6 in FP32), checked on the device and judged with ``checks`` (``state_checks.Checks``) or after one
+        read."""
         if not self.count:
             return
         history = state._monolithic_coupled
-        tolerance = 1e-10 if self.dtype == wp.float64 else 1e-6
-        if np.any(abs(np.linalg.norm(history.floating_rotation.numpy(), axis=1) - 1) > tolerance):
-            raise ValueError("Invalid native floating-root quaternion")
-        for name in ("com", "rotation"):
-            if not np.array_equal(
-                getattr(history, "floating_" + name).numpy(), getattr(history, "floating_bound_" + name).numpy()
-            ):
-                raise ValueError("Floating root pose changed; explicitly reset history")
         wp.launch(
             _mirrors,
             self.count,
@@ -613,12 +656,37 @@ class FloatingRoots:
             ],
             device=self.device,
         )
-        q, expected = state.joint_q.numpy()[self.coord_indices], self.mirror_q.numpy()
+        self._validation.zero_()
         # Quaternion signs encode the same rotation; the pose is bound exactly by the native state.
-        sign = np.where(np.sum(q[:, 3:] * expected[:, 3:], axis=1) < 0, -1, 1)
-        expected[:, 3:] *= sign[:, None]
-        if not np.allclose(q, expected, atol=tolerance, rtol=tolerance):
-            raise ValueError("Floating-root joint_q mirror disagrees with native root pose")
+        wp.launch(
+            _validate_roots,
+            self.count,
+            [
+                history.floating_rotation,
+                history.floating_com,
+                history.floating_bound_com,
+                history.floating_bound_rotation,
+                state.joint_q,
+                self.qs,
+                self.mirror_q,
+                self._tolerance,
+                self._validation,
+            ],
+            device=self.device,
+        )
+
+        def judge(status):
+            for index, message in enumerate(
+                (
+                    "Invalid native floating-root quaternion",
+                    "Floating root pose changed; explicitly reset history",
+                    "Floating-root joint_q mirror disagrees with native root pose",
+                )
+            ):
+                if status[index]:
+                    raise ValueError(message)
+
+        (self._checks if checks is None else checks).add(self._validation, judge)
 
     def begin_step(self, state_in, accepted, steps, objective, dt_buffer):
         """Freeze the step start and predict each root as a rigid body from its link history."""
@@ -725,6 +793,18 @@ def _declare_overloads():
         )
         wp.overload(_gather_root_rates, {"v": vectors, "omega": vectors, "out_v": vectors, "out_omega": vectors})
         wp.overload(_scatter_mirrors, {"qlocal": scalars2d, "vlocal": scalars2d, "q": scalars, "qd": scalars})
+        wp.overload(
+            _validate_roots,
+            {
+                "rotation": quats,
+                "com": vectors,
+                "bound_com": vectors,
+                "bound_rotation": quats,
+                "q": scalars,
+                "mirror_q": scalars2d,
+                "tolerance": scalars,
+            },
+        )
         wp.overload(
             _snapshot_controls,
             {
