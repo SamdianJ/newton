@@ -1041,6 +1041,23 @@ class TestPerfTrace(unittest.TestCase):
         self.declarations.write_text(json.dumps(data))
         self.assertEqual(self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))["verdict"], "REFUSED")
 
+    def test_unnamed_commits_are_refused(self):
+        """A parent or child commit that is not named refuses the verdict instead of crashing the ancestry check."""
+
+        def is_ancestor(ancestor, descendant):
+            # As git does: a commit must be named.
+            if ancestor is None or descendant is None:
+                raise TypeError("expected str, bytes or os.PathLike object, not NoneType")
+            return True
+
+        child = trace(["s1", "s2"], [2, 3], head=CHILD)
+        with patch.object(pa, "is_ancestor", is_ancestor):
+            for parent, head in ((None, CHILD), (PARENT, None)):
+                with self.subTest(parent=parent, child=head):
+                    result = self.judge(child, expect_parent=parent, expect_child=head)
+                    self.assertEqual(result["verdict"], "REFUSED")
+                    self.assertIn("must be named", json.dumps(result["findings"]))
+
     def graph_rule(self, **declared):
         data = json.loads(self.declarations.read_text())
         data["prs"]["PR-01"]["stats"].append({"field": "graph_captures", "replays_not_more": True, **declared})

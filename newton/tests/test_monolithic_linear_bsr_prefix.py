@@ -51,6 +51,7 @@ def test_prefix_views_and_parity(test, device):
             )
         calls = []
         reads = []
+        reads_at_build = []
         original_numpy = wp.array.numpy
 
         def read(array, _reads=reads, _numpy=original_numpy):
@@ -58,6 +59,7 @@ def test_prefix_views_and_parity(test, device):
             return _numpy(array)
 
         def build(matrix, rows, columns, values=None, _expected=expected, _calls=calls, **kwargs):
+            reads_at_build.append(len(reads))
             _, buffer, count = _expected[len(_calls)]
             test.assertEqual(rows.size, count, "Builder still sorts unused capacity")
             if matrix is ws.k_global_scalar_bsr:
@@ -78,8 +80,9 @@ def test_prefix_views_and_parity(test, device):
             result = ws.finalize_assembly(generation=generation)
         test.assertEqual(result.status, MonolithicLinearStatus.SUCCESS)
         test.assertEqual(calls, [199, 8])
-        # Counts, buffer codes and the triplet check cross the boundary in one packet, the final status and nnz in
-        # another.
+        # Counts, buffer codes and the triplet check cross the boundary in one packet, read before the build (the
+        # build must not see unchecked indices), the final status and nnz in another.
+        test.assertEqual(reads_at_build, [1, 1], reads)
         test.assertEqual(len(reads), 2, reads)
         test.assertEqual(result.global_nnz, int(ws.k_global_scalar_bsr.offsets.numpy()[-1]))
         test.assertEqual(result.internal_nnz, int(ws.ax_internal_bsr3.offsets.numpy()[-1]))

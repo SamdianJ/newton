@@ -22,11 +22,13 @@ import warp as wp
 
 from newton._src.solvers.monolithic import iteration, segment_graph, solver_monolithic
 from newton._src.solvers.monolithic.solver_types import _StepFailure
-from newton.tests.test_monolithic_solver_final_validation import coupled, rigid
+from newton.tests.test_monolithic_solver_final_validation import cable, coupled, rigid
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 PROBLEM_LAYER = {"problem.py", "iteration.py", "iteration_device.py"}
 SCENES = {"coupled": coupled, "rigid": rigid}
+#: Scenes whose rounds of assembly and assessment are bounded; cable gauges commit during the round.
+ROUND_SCENES = {**SCENES, "cable": cable}
 
 
 class ReadCounter:
@@ -262,9 +264,10 @@ def test_failed_check_reports_its_own_status(test, device):
 def reads_per_round(run, steps, state, control, dt):
     """Blocking reads in each round of assembly and assessment, from ``problem.linearize`` to the end of
     ``problem.assess`` (any module: assembly flags, counts, triplets, built values, scaling and the assessment), for
-    the rounds that capture no new CUDA graph (a segment's first, uncaptured run reads what its replays do not)."""
+    the rounds that capture no new CUDA graph (a segment's first, uncaptured run reads what its replays do not), and
+    the number of rounds, captured or not."""
     device, problem = run.model.device, run._problem
-    rounds, active, reading, captured = [], [False], [False], [False]
+    rounds, active, reading, captured, total = [], [False], [False], [False], [0]
     numpy_original, copy_original = wp.array.numpy, wp.copy
     linearize, assess = problem.linearize, problem.assess
     run_segment = segment_graph._SegmentGraphCache.run
@@ -300,6 +303,7 @@ def reads_per_round(run, steps, state, control, dt):
             return assess(*args, **kwargs)
         finally:
             active[0] = False
+            total[0] += 1
             if captured[0]:
                 rounds.pop()
 
@@ -312,7 +316,7 @@ def reads_per_round(run, steps, state, control, dt):
     ):
         for _ in range(steps):
             run.step(state, state, control, dt=dt)
-    return rounds
+    return rounds, total[0]
 
 
 def test_two_reads_per_assembly_and_assessment(test, device):
@@ -320,18 +324,20 @@ def test_two_reads_per_assembly_and_assessment(test, device):
     build (the counts choose it), then the built values, the scaling and the assessment together. On CPU the fixed
     internal reduction also reads its own status to choose the native sort (not a device synchronization)."""
     limit = 2 if device.is_cuda else 3
-    for name, build in SCENES.items():
+    for name, build in ROUND_SCENES.items():
         for precision in ("fp64", "fp32"):
             with test.subTest(scene=name, precision=precision):
                 run, state, control, dt, steps = build(device, precision)
-                rounds = reads_per_round(run, steps, state, control, dt)
-                test.assertTrue(rounds, "the scene must assemble without a new graph capture")
+                rounds, total = reads_per_round(run, steps, state, control, dt)
+                # Most rounds replay their graphs: the bound must not shrink to a few rounds.
+                test.assertGreaterEqual(2 * len(rounds), total, f"{len(rounds)} of {total} rounds without a capture")
                 test.assertLessEqual(max(rounds), limit, rounds)
 
 
 def test_assembly_failures_keep_their_order(test, device):
-    """An assembly flag, nonfinite built values and a failed scaling fail the step with their own status and
-    reason; with several, the first in the original order (flag, built values, scaling) reports."""
+    """An assembly flag, an invalid triplet, nonfinite built values and a failed scaling fail the step with their
+    own status and reason; with several, the first in the original order (flag, triplets, built values, scaling)
+    reports. A failed round leaves no valid scaling: the scaled operator refuses to run."""
 
     def assembly_flag(run):
         problem = run._problem
@@ -346,6 +352,17 @@ def test_assembly_failures_keep_their_order(test, device):
                 wp.zeros(len(problem._assembly_bindings) + 1, dtype=int, device=run.model.device),
             ),
         ]
+
+    def triplet(run):
+        linear = run._linear
+        finalize = linear.finalize_assembly
+
+        def out_of_range(*args, **kwargs):
+            # A fixed-slot kernel writes raw arrays; the first global triplet now names no row.
+            linear._global.rows[:1].fill_(-1)
+            return finalize(*args, **kwargs)
+
+        return [patch.object(linear, "finalize_assembly", out_of_range)]
 
     def built_values(run):
         linear = run._linear
@@ -375,8 +392,10 @@ def test_assembly_failures_keep_their_order(test, device):
 
     cases = (
         ("assembly flag", (assembly_flag,), "injected assembly flag"),
+        ("triplet", (triplet,), "TRIPLET_INDEX_OUT_OF_RANGE"),
         ("built values", (built_values,), "NONFINITE_CONTRIBUTION"),
         ("scaling", (scaling,), "INVALID_DIAGONAL"),
+        ("flag before triplet", (assembly_flag, triplet), "injected assembly flag"),
         ("flag before built values", (assembly_flag, built_values), "injected assembly flag"),
         ("built values before scaling", (built_values, scaling), "NONFINITE_CONTRIBUTION"),
     )
@@ -395,6 +414,11 @@ def test_assembly_failures_keep_their_order(test, device):
                 test.assertEqual(stats.status, run.Status.NONFINITE, stats)
                 test.assertIn(reason, stats.failure_reason)
                 np.testing.assert_array_equal(state.joint_q.numpy(), before)
+                linear = run._linear
+                test.assertFalse(linear._scaling_valid)
+                x = wp.zeros(linear._operator_shape[0], dtype=linear.dtype, device=run.model.device)
+                with test.assertRaisesRegex(ValueError, "valid scaling"):
+                    linear.operator.matvec(x, x, wp.zeros_like(x), 1.0, 0.0)
 
 
 class TestMonolithicSolverReadbacks(unittest.TestCase):
