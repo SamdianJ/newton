@@ -290,6 +290,13 @@ def test_domain_restart_resets_every_owner(test, device):
                 calls.append(candidate)
                 return False if len(calls) == 1 else original(candidate)
 
+            # The final candidate's domain is checked on the device and judged with the publication's checks.
+            check_domain, final_checks = run._problem.check_domain, []
+
+            def counted_check(*args, check_domain=check_domain, final_checks=final_checks, **kwargs):
+                final_checks.append(args)
+                return check_domain(*args, **kwargs)
+
             iterate = run._iterate_articulation
 
             def record_start(dt, run=run, iterate=iterate, starts=starts):
@@ -307,6 +314,7 @@ def test_domain_restart_resets_every_owner(test, device):
 
             with (
                 patch.object(run, "_domain", side_effect=first_outside),
+                patch.object(run._problem, "check_domain", side_effect=counted_check),
                 patch.object(run, "_iterate_articulation", side_effect=record_start),
             ):
                 run.step(state, state, control, dt=DT)
@@ -323,7 +331,9 @@ def test_domain_restart_resets_every_owner(test, device):
             np.testing.assert_array_equal(start["qd"], 0)
             stats = run.last_stats
             test.assertTrue(stats.converged, stats.failure_reason)
-            test.assertGreater(len(calls), 1)
+            # Only the step start went through _domain; the restarted step still checked its final candidate.
+            test.assertEqual(len(calls), 1)
+            test.assertGreater(len(final_checks), 0)
             test.assertEqual(stats.predictor_fallbacks, 1)
             test.assertEqual(stats.variational["predictor_fallback"]["trigger"], "domain")
             assert_zero_step_rates(

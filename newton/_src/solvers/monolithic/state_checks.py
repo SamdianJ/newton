@@ -125,11 +125,20 @@ def pack(values: wp.array[Any], packet: wp.array[wp.float64], offset: int):
     packet[offset + i] = wp.float64(values[i])
 
 
+@wp.kernel
+def pack_int64(values: wp.array[wp.int64], packet: wp.array[wp.float64], offset: int):
+    """Each value as its signed high and unsigned low 32-bit halves, both exact in FP64."""
+    i = wp.tid()
+    high = values[i] >> wp.int64(32)
+    packet[offset + 2 * i] = wp.float64(high)
+    packet[offset + 2 * i + 1] = wp.float64(values[i] - (high << wp.int64(32)))
+
+
 class Checks:
     """Device statuses and small values of several checks, read back together and judged in order.
 
-    ``add`` copies arrays' current values into one FP64 packet at once (FP64 holds every int flag, an int64
-    generation below 2**53 and every FP32 value exactly), so the arrays may be reused afterwards. Inside ``batch``
+    ``add`` copies arrays' current values into one FP64 packet at once (FP64 holds every int32 and FP32 value
+    exactly; an int64 takes two entries, its 32-bit halves), so the arrays may be reused afterwards. Inside ``batch``
     the judges wait; when the outermost batch ends, ``run`` reads the packet once and calls each judge, in the order
     added, with the arrays' values in their own dtypes. A judge raises its check's error, or continues work that
     waited for the check. An error raised inside a batch first runs the pending judges, so a check added earlier
@@ -146,11 +155,15 @@ class Checks:
         arrays = (arrays,) if isinstance(arrays, wp.array) else tuple(arrays)
         slots = []
         for array in arrays:
-            self._reserve(self._size + array.size)
+            if array.dtype not in (wp.int32, wp.int64, wp.float32, wp.float64) or array.ndim != 1:
+                raise TypeError(f"Checks pack one-dimensional int32, int64, float32 or float64 arrays, not {array}")
+            width = 2 if array.dtype == wp.int64 else 1
+            self._reserve(self._size + width * array.size)
             if array.size:
-                wp.launch(pack, array.size, [array, self._packet, self._size], device=self.device)
-            slots.append((self._size, array.size, wp.dtype_to_numpy(array.dtype)))
-            self._size += array.size
+                kernel = pack_int64 if width == 2 else pack
+                wp.launch(kernel, array.size, [array, self._packet, self._size], device=self.device)
+            slots.append((self._size, array.size, array.dtype))
+            self._size += width * array.size
         self._pending.append((slots, judge))
         if not self._depth:
             self.run()
@@ -171,13 +184,14 @@ class Checks:
         if not size:
             values = np.zeros(0)
         elif self._host is None:
-            values = self._packet.numpy()
+            values = self._packet.numpy()[:size].copy()
         else:
             wp.copy(self._host, self._packet, count=size)
             wp.synchronize_stream(wp.get_stream(self.device))
-            values = self._host.numpy()
+            # Owned: a judge may add or run again and overwrite the packet.
+            values = self._host.numpy()[:size].copy()
         for slots, judge in pending:
-            judge(*(values[start : start + n].astype(dtype) for start, n, dtype in slots))
+            judge(*(_unpack(values, start, n, dtype) for start, n, dtype in slots))
 
     @contextmanager
     def batch(self):
@@ -193,9 +207,16 @@ class Checks:
             self.run()
 
 
+def _unpack(values, start, n, dtype):
+    if dtype == wp.int64:
+        halves = values[start : start + 2 * n].reshape(n, 2).astype(np.int64)
+        return (halves[:, 0] << 32) + halves[:, 1]
+    return values[start : start + n].astype(wp.dtype_to_numpy(dtype))
+
+
 def _declare_overloads():
     """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
-    for dtype in (wp.int32, wp.int64, wp.float32, wp.float64):
+    for dtype in (wp.int32, wp.float32, wp.float64):
         wp.overload(pack, {"values": wp.array[dtype]})
     for dtype, vector in ((wp.float32, wp.vec3f), (wp.float64, wp.vec3d)):
         scalars = wp.array[dtype]

@@ -67,6 +67,41 @@ def test_device_check_matches_host_eigenvalues(test, device):
                     test.assertEqual(device_positive(k), expected)
 
 
+def test_every_tree_is_checked(test, device):
+    """Packed multi-tree layouts, fixed-base trees and a floating root beside a fixed-base tree: a clearly
+    non-positive inertia in any one tree is found, as by the host check, and the physical inertia passes."""
+    from newton.tests.test_monolithic_contact_multitree import contact_trees, trees_solver  # noqa: PLC0415
+    from newton.tests.test_monolithic_joint_floating_base import floating_chain, make_solver  # noqa: PLC0415
+
+    def fixed_tree(builder):
+        base = builder.add_link(mass=0.4, inertia=wp.diag(wp.vec3(1e-3)))
+        builder.add_articulation([builder.add_joint_revolute(-1, base, axis=(0, 0, 1), limit_ke=0.0, limit_kd=0.0)])
+
+    scenes = {
+        "fixed trees": lambda precision: trees_solver(contact_trees(device), precision=precision),
+        "floating and fixed trees": lambda precision: make_solver(floating_chain(device, edit=fixed_tree), precision),
+    }
+    for name, build in scenes.items():
+        for precision in ("fp64", "fp32"):
+            with test.subTest(scene=name, precision=precision):
+                run = build(precision)
+                k = run._kinematics
+                test.assertGreater(k.tree_count, 1)
+                k.evaluate_state(run.create_state(dt=0.001))
+                test.assertTrue(host_positive(k))
+                test.assertTrue(device_positive(k))
+                saved, starts = k._armature.numpy().copy(), k._tree_dofs.numpy()
+                for tree in range(k.tree_count):
+                    if starts[tree + 1] == starts[tree]:
+                        continue
+                    armature = saved.copy()
+                    armature[starts[tree]] = -1e3
+                    k._armature.assign(armature)
+                    test.assertFalse(host_positive(k), tree)
+                    test.assertFalse(device_positive(k), tree)
+                k._armature.assign(saved)
+
+
 def test_validate_inertia_reads_once_and_keeps_its_message(test, device):
     k = component(specification()["cases"][0], device, wp.float32)[0]
     numpy_original = wp.array.numpy
@@ -89,7 +124,11 @@ class TestMonolithicJointInertiaCheck(unittest.TestCase):
 
 
 devices = get_test_devices()
-for function in (test_device_check_matches_host_eigenvalues, test_validate_inertia_reads_once_and_keeps_its_message):
+for function in (
+    test_device_check_matches_host_eigenvalues,
+    test_every_tree_is_checked,
+    test_validate_inertia_reads_once_and_keeps_its_message,
+):
     add_function_test(TestMonolithicJointInertiaCheck, function.__name__, function, devices=devices)
 
 

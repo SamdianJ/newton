@@ -291,7 +291,7 @@ def _configuration_digest(fields):
 
 
 @wp.kernel
-def _inertia_positive(
+def _inertia_entries(
     jt: wp.array[Any],
     jw: wp.array[Any],
     rotations: wp.array[Any],
@@ -302,33 +302,38 @@ def _inertia_positive(
     tree_bodies: wp.array[int],
     tree_dofs: wp.array[int],
     work: wp.array2d[Any],
-    status: wp.array[int],
-    index: int,
 ):
-    """Flag ``status[index]`` when a tree's effective inertia on its free DOFs, sum m t t^T + w (R I R^T) w^T +
-    diag(armature), is not positive definite: a Cholesky factorization in the solver precision meets a pivot that
-    is not finite and positive."""
-    tree = wp.tid()
-    b0, b1, d0 = tree_bodies[tree], tree_bodies[tree + 1], tree_dofs[tree]
+    """Lower-triangle entry (i, j) of a tree's effective inertia on its free DOFs, sum m t t^T + w (R I R^T) w^T +
+    diag(armature), in the solver precision."""
+    tree, i, j = wp.tid()
+    d0 = tree_dofs[tree]
     n = tree_dofs[tree + 1] - d0
-    for i in range(n):
-        for j in range(i + 1):
-            total = mass.dtype(0.0)
-            for b in range(b0, b1):
-                o = jac_offsets[b]
-                rotation = rotations[b]
-                # w_i^T R I R^T w_j in the body frame.
-                wi = wp.transpose(rotation) * jw[o + i]
-                wj = wp.transpose(rotation) * jw[o + j]
-                total += mass[b] * wp.dot(jt[o + i], jt[o + j]) + wp.dot(wi, inertia[b] * wj)
-            if i == j:
-                total += armature[d0 + i]
-            work[tree, i * n + j] = total
+    if i >= n or j > i:
+        return
+    total = mass.dtype(0.0)
+    for b in range(tree_bodies[tree], tree_bodies[tree + 1]):
+        o = jac_offsets[b]
+        rotation = rotations[b]
+        # w_i^T R I R^T w_j in the body frame.
+        wi = wp.transpose(rotation) * jw[o + i]
+        wj = wp.transpose(rotation) * jw[o + j]
+        total += mass[b] * wp.dot(jt[o + i], jt[o + j]) + wp.dot(wi, inertia[b] * wj)
+    if i == j:
+        total += armature[d0 + i]
+    work[tree, i * n + j] = total
+
+
+@wp.kernel
+def _inertia_positive(work: wp.array2d[Any], tree_dofs: wp.array[int], status: wp.array[int], index: int):
+    """Flag ``status[index]`` when a tree's effective inertia (``_inertia_entries``) is not positive definite: its
+    Cholesky factorization in the solver precision meets a pivot that is not finite and positive."""
+    tree = wp.tid()
+    n = tree_dofs[tree + 1] - tree_dofs[tree]
     for j in range(n):
         pivot = work[tree, j * n + j]
         for k in range(j):
             pivot -= work[tree, j * n + k] * work[tree, j * n + k]
-        if not (wp.isfinite(pivot) and pivot > mass.dtype(0.0)):
+        if not (wp.isfinite(pivot) and pivot > work.dtype(0.0)):
             status[index] = 1
             return
         root = wp.sqrt(pivot)
@@ -740,8 +745,8 @@ class _TreeKinematics:
         if not self.count:
             return
         wp.launch(
-            _inertia_positive,
-            self.tree_count,
+            _inertia_entries,
+            (self.tree_count, self.max_dofs, self.max_dofs),
             [
                 self.jt.flatten(),
                 self.jw.flatten(),
@@ -753,9 +758,13 @@ class _TreeKinematics:
                 self._tree_bodies,
                 self._tree_dofs,
                 self._inertia_work,
-                status,
-                index,
             ],
+            device=self.device,
+        )
+        wp.launch(
+            _inertia_positive,
+            self.tree_count,
+            [self._inertia_work, self._tree_dofs, status, index],
             device=self.device,
         )
 
@@ -1361,7 +1370,7 @@ def _declare_overloads():
         wp.overload(_root_world_rates, {"xp": transforms, "qd": scalars})
         wp.overload(_difference, {"a": scalars, "b": scalars, "out": scalars})
         wp.overload(
-            _inertia_positive,
+            _inertia_entries,
             {
                 "jt": vectors,
                 "jw": vectors,
@@ -1372,6 +1381,7 @@ def _declare_overloads():
                 "work": scalars2d,
             },
         )
+        wp.overload(_inertia_positive, {"work": scalars2d})
         # Step parameters (``*_arg``) are host scalars or one-element device arrays, see ``scalar_value``.
         for h in (dtype, scalars):
             wp.overload(
