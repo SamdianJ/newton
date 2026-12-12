@@ -36,6 +36,39 @@ def imported_reference_modules(name):
 
 
 class TestMonolithicCableBenchmark(unittest.TestCase):
+    def test_preserve_before_first_excess(self):
+        """Keep the actual pre-step checkpoint when only the middle residual exceeds its gate."""
+        from scripts.monolithic_reference import run_cable_benchmark as runner  # noqa: PLC0415
+
+        step = runner.CableBenchmark.step
+
+        def inject(case):
+            step(case)
+            if case.steps == 2:
+                case.balance_history[-1]["position"] = 2e-9
+                case.maximum_residual.update(position=2e-9, position_excess=2.0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = [
+                "benchmark",
+                "localized_helix",
+                "--segments",
+                "32",
+                "--output",
+                str(Path(folder) / "case"),
+                "--progress-every",
+                "1",
+            ]
+            with patch("sys.argv", [*args, "--max-steps", "2"]), patch.object(runner.CableBenchmark, "step", inject):
+                runner.main()
+            with patch("sys.argv", [*args, "--max-steps", "3", "--resume"]):
+                runner.main()
+            root = Path(folder) / "case"
+            receipt = json.loads((root / "receipt.json").read_text())
+            self.assertEqual(receipt["balance_peaks"]["position"]["first_excess"], 2)
+            self.assertEqual(receipt["first_excess"]["step"], 2)
+            runner.checkpoint_state(root / "before-first-excess.npz", 1, 32)
+
     def test_progress_resume_and_identity_rejection(self):
         """Shortened ``test_progress_resume_and_identity_rejection_long``: progress every 2 steps, resumed to 3.
 

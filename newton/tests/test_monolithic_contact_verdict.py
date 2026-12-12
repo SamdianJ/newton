@@ -30,6 +30,16 @@ class TestContactVerdict(unittest.TestCase):
             with patch.object(verify_contact_run, "check_cloth") as check:
                 self.assertEqual(verify_contact_run.main(["E2", folder]), 0)
                 self.assertEqual(check.call_count, 5)
+            with patch.object(verify_contact_run, "check_cloth") as check:
+                check.side_effect = [
+                    AttributeError("null record"),
+                    OverflowError("invalid coordinate"),
+                    None,
+                    None,
+                    None,
+                ]
+                self.assertEqual(verify_contact_run.main(["E2", folder]), 1)
+                self.assertEqual(check.call_count, 5)
             (root / "cloth-pair").rmdir()
             with patch.object(verify_contact_run, "check_cloth") as check:
                 self.assertEqual(verify_contact_run.main(["E2", folder]), 2)
@@ -109,8 +119,9 @@ class TestContactVerdict(unittest.TestCase):
                     self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "FAIL")
 
             data.pop("attempted_requests")
-            path.write_text(json.dumps(data | {"method": "point-cloud"}))
-            self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "FAIL")
+            for change in ({}, {"method": "off"}, {"method": "point-cloud"}):
+                path.write_text(json.dumps(data | change))
+                self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "FAIL")
 
     def test_intermediate_balance_peak_and_floor(self):
         """Find intermediate excesses and distinguish the two block floors."""
@@ -166,6 +177,7 @@ class TestContactVerdict(unittest.TestCase):
         self.assertFalse(judge(rows, 1.0))
         for change in (
             {"energy": 1.01},
+            {"impact": "False"},
             {"energy": float("nan")},
             {"penetration": 0.003},
             {"step_motion": 0.09},
@@ -217,8 +229,16 @@ class TestContactVerdict(unittest.TestCase):
             "cloth_dropped": 0,
             "cloth_overflow": 0,
         }
+        config = {"method": "point-cloud", "candidate_capacity": 32768}
         rows = [
             {
+                "method_diagnostics": {
+                    "method": "point-cloud",
+                    "enabled": True,
+                    "force_valid": True,
+                    "generation": i + 1,
+                    "configuration": {"candidate_capacity": 32768},
+                },
                 "request": i,
                 "generation": i + 1,
                 "force_generation": i + 1,
@@ -239,7 +259,18 @@ class TestContactVerdict(unittest.TestCase):
             "stopped_steps": [{"step": 3}],
             "observer_errors": [],
         }
-        check_cloth_rows(rows, quality, summary)
+        check_cloth_rows(rows, quality, summary, config)
+        for change in (
+            {"method": "off"},
+            {"force_valid": False},
+            {"enabled": False},
+            {"generation": 0},
+            {"configuration": {"candidate_capacity": 8192}},
+        ):
+            bad = rows.copy()
+            bad[2] = rows[2] | {"method_diagnostics": rows[2]["method_diagnostics"] | change}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_cloth_rows(bad, quality, summary, config)
         for change in (
             {"request": 1},
             {"stats_fresh": False},
@@ -254,10 +285,10 @@ class TestContactVerdict(unittest.TestCase):
             bad = rows.copy()
             bad[2] = rows[2] | change
             with self.subTest(change=change), self.assertRaises(ValueError):
-                check_cloth_rows(bad, quality, summary)
+                check_cloth_rows(bad, quality, summary, config)
         for bad in (quality[1:], quality[:-1], [*quality[:-2], {"step": 25, "geometry_checked": False}, quality[-1]]):
             with self.assertRaises(ValueError):
-                check_cloth_rows(rows, bad, summary)
+                check_cloth_rows(rows, bad, summary, config)
 
     def test_centered_cannot_stand_in_for_impact(self):
         """Bind case, precision, graph and positions independently of the summary."""

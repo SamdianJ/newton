@@ -141,6 +141,11 @@ def main():
         if hashlib.sha256((args.output / "progress.npz").read_bytes()).hexdigest() != progress["checkpoint_sha256"]:
             raise ValueError("Progress checkpoint and metadata do not match")
         receipt["resumed_from_step"] = progress["step"]
+        if "first_excess" in progress:
+            path = args.output / "before-first-excess.npz"
+            if hashlib.sha256(path.read_bytes()).hexdigest() != progress["first_excess"]["sha256"]:
+                raise ValueError("Changed first-excess checkpoint")
+            receipt["first_excess"] = progress["first_excess"]
         checkpoint_step = RECIPES[args.kind]["checkpoint_step"]
         if progress["step"] >= checkpoint_step:
             checkpoint = {
@@ -187,6 +192,16 @@ def main():
                         raise ValueError("Checkpoint and cable balance history disagree")
         for _ in range(max(0, min(args.max_steps or case.total_steps, case.total_steps) - case.steps)):
             case.step()
+            if (
+                args.kind == "localized_helix"
+                and "first_excess" not in receipt
+                and any(case.maximum_residual[name + "_excess"] > 1 for name in ("position", "theta"))
+            ):
+                # The in-place solver retains the exact rollback state until the next step.
+                path = args.output / "before-first-excess.npz"
+                case.solver.save_checkpoint(case.solver._original, path)
+                checkpoint_state(path, case.steps - 1, case.segments)
+                receipt["first_excess"] = {"step": case.steps, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             if case.steps == case.recipe["checkpoint_step"]:
                 checkpoint = args.output / "checkpoint.npz"
                 case.restore_checkpoint(checkpoint)
@@ -216,8 +231,9 @@ def main():
                 progress["identity"] = run_identity(newton.__file__, recipe)
                 if progress["identity"] != receipt["identity"]:
                     raise ValueError("Benchmark source changed before saving progress")
-                if "checkpoint" in receipt:
-                    progress["checkpoint"] = receipt["checkpoint"]
+                for key in ("checkpoint", "first_excess"):
+                    if key in receipt:
+                        progress[key] = receipt[key]
                 if args.kind == "localized_helix":
                     progress["balance_history"] = case.balance_history
                 raw = (json.dumps(progress, indent=2, allow_nan=False) + "\n").encode()
