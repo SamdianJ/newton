@@ -78,8 +78,9 @@ def test_prefix_views_and_parity(test, device):
             result = ws.finalize_assembly(generation=generation)
         test.assertEqual(result.status, MonolithicLinearStatus.SUCCESS)
         test.assertEqual(calls, [199, 8])
-        # Counts/statuses and final status/nnz cross each boundary together.
-        test.assertEqual(reads, [(6,), (1,), (3,)])
+        # Counts, buffer codes and the triplet check cross the boundary in one packet, the final status and nnz in
+        # another.
+        test.assertEqual(len(reads), 2, reads)
         test.assertEqual(result.global_nnz, int(ws.k_global_scalar_bsr.offsets.numpy()[-1]))
         test.assertEqual(result.internal_nnz, int(ws.ax_internal_bsr3.offsets.numpy()[-1]))
         for (matrix, _, _), oracle in zip(expected, oracles, strict=True):
