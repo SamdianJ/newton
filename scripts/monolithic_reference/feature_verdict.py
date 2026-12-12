@@ -31,7 +31,7 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
-  on completing every planned step with no hard failure (user D2, 2026-12-07).
+  on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts.
 
 Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
 
@@ -60,6 +60,29 @@ def checkout_head():
     """The HEAD of the checkout this tool runs from, which is the source the job ran (None when unreadable)."""
     done = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
     return done.stdout.strip() if done.returncode == 0 else None
+
+
+def run_identity(newton_path, *inputs):
+    """Bind a run to its checkout, solver, reference tools and physical inputs."""
+    if Path(newton_path).resolve() != ROOT / "newton/__init__.py":
+        raise RuntimeError("Newton imported outside the tested checkout")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
+
+    head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    files = [*(ROOT / "newton/_src/solvers/monolithic").glob("*.py"), *Path(__file__).parent.glob("*.py")]
+    code = hashlib.sha256()
+    for path in sorted(files):
+        code.update(str(path.relative_to(ROOT)).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return {
+        "source_sha": head,
+        "tree": tree,
+        "clean": not git("status", "--porcelain"),
+        "code_sha256": code.hexdigest(),
+        "newton": str(Path(newton_path).resolve().relative_to(ROOT)),
+        "inputs": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs if p is not None},
+    }
 
 
 def _number(value):
@@ -143,6 +166,19 @@ def _cloth(data):
         ),
         "hard_failures": _gate(None if hard is None else hard == 0 and not data.get("error"), hard, 0),
     }
+    if "contact_audit" in data or ("attempted_requests" in data and data.get("method") != "off"):
+        audit = data.get("contact_audit")
+        drops = ("shape_dropped", "query_dropped", "cloth_dropped", "cloth_overflow")
+        gates["contact_coverage"] = _gate(
+            isinstance(audit, dict)
+            and type(audit.get("steps")) is int
+            and audit["steps"] == data.get("planned_steps")
+            and audit["steps"] > 0
+            and data.get("attempted_requests", audit["steps"]) == audit["steps"]
+            and all(type(counts.get(k)) is int and counts[k] >= 0 for k in ("CONVERGED", "STOPPED_ACCEPTED"))
+            and counts["CONVERGED"] + counts["STOPPED_ACCEPTED"] == audit["steps"]
+            and all(type(audit.get(k)) is int and audit[k] == 0 for k in drops)
+        )
     if data.get("status") not in ("COMPLETE", "PARTIAL", "HARD_FAILURE"):
         return "ERROR", f"run status {data.get('status')!r}", gates
     if all(g["passed"] for g in gates.values()):

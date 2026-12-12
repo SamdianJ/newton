@@ -21,6 +21,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 import newton
 
 from .cloth_contact_geometry import inspect_geometry
+from .feature_verdict import run_identity
 
 
 def _plain(value):
@@ -115,6 +116,41 @@ def create_solver(model, cloth_inputs, solver_kwargs, method, method_config):
     )
 
 
+def _contact_counts(detail):
+    """Counts for this request, including evaluations of rejected trial states."""
+    shape = detail.get("shape_contact_counts", {})
+    cloth = detail.get("cloth_contact_counts", {})
+    spatial = detail.get("contact_spatial") or {}
+    return {
+        "shape_evaluations": shape.get("evaluations"),
+        "shape_dropped": shape.get("dropped"),
+        "peak_requested": shape.get("peak_requested"),
+        "query_dropped": spatial.get("capacity_dropped"),
+        "cloth_evaluations": cloth.get("evaluations"),
+        "cloth_dropped": cloth.get("dropped"),
+        "cloth_overflow": cloth.get("overflow"),
+    }
+
+
+def contact_totals(rows):
+    """Only count a step as observed when all three capacity checks are present."""
+    totals = dict.fromkeys(("shape_dropped", "query_dropped", "cloth_dropped", "cloth_overflow"), 0)
+    steps = 0
+    for counts in rows:
+        if not isinstance(counts, dict) or not all(type(v) is int and v >= 0 for v in counts.values()):
+            continue
+        if (
+            not counts.get("shape_evaluations")
+            or not counts.get("cloth_evaluations")
+            or not totals.keys() <= counts.keys()
+        ):
+            continue
+        steps += 1
+        for name in totals:
+            totals[name] += counts[name]
+    return {"steps": steps, **totals}
+
+
 def execute(scene_factory, args):
     """Retain each attempt, publication and failure; never award exploratory task PASS."""
     if args.geometry_stride < 1 or (args.max_steps is not None and args.max_steps < 1):
@@ -135,6 +171,7 @@ def execute(scene_factory, args):
     (args.output / "dirty.patch").write_text(git("diff", "--binary", "HEAD"))
     manifest = {
         "schema_version": 3,
+        "identity": run_identity(newton.__file__, args.recipe, args.method_config),
         "status": "STARTING",
         "source": source,
         "source_sha": git("rev-parse", "HEAD"),
@@ -161,6 +198,7 @@ def execute(scene_factory, args):
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     frames, chunks, publications, stopped, construction_start = [], [], 0, [], time.perf_counter()
     attempted_requests, stage = 0, "construction"
+    contact_counts = []
 
     def flush():
         if not frames:
@@ -269,6 +307,10 @@ def execute(scene_factory, args):
                 except Exception as failure:
                     label, forces = "HARD_FAILURE", None
                     step_error = step_error or f"{type(failure).__name__}: {failure}"
+                if args.method == "point-cloud":
+                    audit = _contact_counts(stats.variational or {}) if row["stats_fresh"] else {}
+                    row["contact_counts"] = audit
+                    contact_counts.append(audit)
                 counts[label] += 1
                 row["publication_status"] = label
                 row["force_generation"] = forces.force_generation if forces is not None else None
@@ -417,6 +459,7 @@ def execute(scene_factory, args):
             if scene is not None and publications == scene.total_steps
             else "PARTIAL",
             "task_verdict": "OBSERVATION_ONLY",
+            "method": args.method,
             "error": error,
             "failure_stage": stage if error else None,
             "attempted_requests": attempted_requests,
@@ -442,11 +485,14 @@ def execute(scene_factory, args):
             "continuous_check": False,
             "observer_errors": observer_errors,
         }
+        if args.method == "point-cloud":
+            summary["contact_audit"] = contact_totals(contact_counts)
         manifest["source_files_changed_during_run"] = [
             name
             for name, digest in hashes.items()
             if not Path(name).is_file() or hashlib.sha256(Path(name).read_bytes()).hexdigest() != digest
         ]
+        manifest["identity_end"] = run_identity(newton.__file__, args.recipe, args.method_config)
         manifest["status"] = summary["status"]
         write_json(args.output / "manifest.json", manifest)
         write_json(args.output / "summary.json", summary)

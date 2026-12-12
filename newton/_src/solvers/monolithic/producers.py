@@ -300,14 +300,16 @@ def _contact_geometry_message(solver, flags):
     return message
 
 
-def _judge_pool(solver, pool, incomplete, invalid):
+def _judge_pool(solver, pool, incomplete, invalid, tally=None):
     """Judge a contact pool's status (candidate overflow, dropped contacts, record flags) with the solver's pending
     checks (``state_checks.Checks``): an incomplete evaluation (``incomplete``, a message or a function of the
-    dropped count) or invalid records fail the step. The status is copied when added, before the next evaluation
-    rewrites it."""
+    dropped count) or invalid records fail the step. ``tally(overflow, dropped)``, when given, sees every status
+    first. The status is copied when added, before the next evaluation rewrites it."""
 
     def judge(status):
         overflow, dropped, flags = (int(value) for value in status)
+        if tally is not None:
+            tally(overflow, dropped)
         if overflow or dropped:
             message = incomplete(dropped) if callable(incomplete) else incomplete
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, message)
@@ -1177,6 +1179,14 @@ class ContactProducer(_Producer):
 
             def judge(diagnostics):
                 solver._variational["contact_pool"] = diagnostics
+                if solver._cloth_contact is not None:
+                    # A later evaluation replaces contact_pool. Retain rejected trial counts too.
+                    counts = solver._variational.setdefault(
+                        "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
+                    )
+                    counts["evaluations"] += 1
+                    counts["dropped"] += diagnostics["dropped"]
+                    counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
                 if diagnostics["tainted"]:
                     raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
 
@@ -1272,7 +1282,17 @@ class _ClothContactProducer(_Producer):
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt)
-        _judge_pool(solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records")
+        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
+
+        def tally(overflow, dropped):
+            # Count every evaluation, rejected trials included, before the judge may fail the step.
+            counts["evaluations"] += 1
+            counts["dropped"] += dropped
+            counts["overflow"] += overflow
+
+        _judge_pool(
+            solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records", tally=tally
+        )
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
         reactions = self._reactions.bind(self._reaction_views())
         wp.launch(
