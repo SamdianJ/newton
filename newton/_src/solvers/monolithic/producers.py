@@ -15,6 +15,7 @@ from . import coupled_kernels as kernels
 from .articulation import D6_AXIS_TOL
 from .articulation_state import _predict, _recover_step
 from .contact import ContactStatus
+from .contact_batch import ORDER_SEEN
 from .material_batch import _DeviceRecords
 from .rigid import _matrices, _scatter_residual, _scatter_tangent
 from .rigid_pose import _pose_coordinates, _pose_difference
@@ -287,6 +288,16 @@ def _raise_coordinates(
     # Every factor of a contact shares its support columns; read the first.
     for j in range(end - begin):
         wp.atomic_max(output, columns[3 * begin + j], rounding[contact])
+
+
+def _contact_geometry_message(solver, flags):
+    """The failed contact check's [largest code, smallest key, reported code bits], naming identities out of
+    order."""
+    values = [int(value) for value in flags.numpy()]
+    message = f"Invalid contact geometry: {values}"
+    if len(values) > 2 and values[2] & int(ORDER_SEEN):
+        message += " (contact identities out of order)"
+    return message
 
 
 def _judge_pool(solver, pool, incomplete, invalid):
@@ -1091,7 +1102,7 @@ class ContactProducer(_Producer):
         super().__init__("contact", np.empty(0, dtype=np.int32))
         contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = ((contact, "flags", {}, "Invalid contact geometry"),)
+        self.checks = ((contact, "flags", {}, _contact_geometry_message),)
         self.assembly_checks = (
             (
                 contact,

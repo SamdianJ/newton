@@ -16,6 +16,8 @@ from .segment_graph import _SegmentGraphCache
 wp.set_module_options({"enable_backward": False})
 
 _CONTACT_WORKERS = 262144
+# Record flag of contact identities out of order (a failed sort), reported apart from invalid identities (2).
+ORDER_FLAG = wp.constant(32)
 
 
 @wp.kernel
@@ -749,7 +751,7 @@ def _check_ordered_stream_ids(
             if key == previous:
                 wp.atomic_or(flags, 0, 8)
             elif key < previous:
-                wp.atomic_or(flags, 0, 2)
+                wp.atomic_or(flags, 0, ORDER_FLAG)
 
 
 @wp.kernel

@@ -24,12 +24,15 @@ from .contact import (
     _validate_start,
 )
 from .contact_actor import _absolute_matrix, _actor_geometry, _center, _point_column, _point_column_magnitude
-from .contact_pool import _ContactPool, _ContactRows, _pool_types
+from .contact_pool import ORDER_FLAG, _ContactPool, _ContactRows, _pool_types
 from .contact_roundoff import _abs_vector
 from .contact_sampling import _shared_prefix
 from .segment_graph import _SegmentGraphCache
 
 wp.set_module_options({"enable_backward": False})
+
+# Reported code bit (``flags[2]``) of contact identities out of order (``ORDER_FLAG`` in the pool records).
+ORDER_SEEN = wp.constant(128)
 
 
 @cache
@@ -77,8 +80,11 @@ def _validate_selection(
         wp.atomic_or(records.flags, 0, 2)
         return
     while i < n:
-        if ids[i] >= wp.uint64(limit) or (i > 0 and ids[i] <= ids[i - 1]):
+        if ids[i] >= wp.uint64(limit):
             wp.atomic_or(records.flags, 0, 2)
+        # Identities out of (strictly increasing) order: a failed sort, reported apart from invalid identities.
+        if i > 0 and ids[i] <= ids[i - 1]:
+            wp.atomic_or(records.flags, 0, ORDER_FLAG)
         i += workers
 
 
@@ -239,6 +245,8 @@ def _contact_pool_failure(flags: wp.array[int], records: Any):
         # Record bits that no sample code set (structural or overflow records) are a pool failure of their own.
         if (records.flags[0] & ~20) != 0:
             seen = seen | 64
+        if (records.flags[0] & ORDER_FLAG) != 0:
+            seen = seen | ORDER_SEEN
         wp.atomic_or(flags, 2, seen)
         # Keep the identity a chunk or the step start reported (one thread); -1 marks a failure without one.
         if flags[1] == 2147483647:
@@ -697,7 +705,8 @@ class _ContactBatch:
         self.omitted = wp.zeros((batch_capacity, 4), dtype=self.dtype, device=self.device)
         self.mask = wp.zeros(batch_capacity, dtype=int, device=self.device)
         self.response = _response(self.dtype, batch_capacity, self.device)
-        # [largest code, smallest key, codes reported as bits (bit 6: a pool failure of no sample)]
+        # [largest code, smallest key, codes reported as bits (bit 6: a pool failure of no sample, bit 7: identities
+        # out of order)]
         self.flags, self.start_flags, self._flags = (wp.zeros(3, dtype=int, device=self.device) for _ in range(3))
         self._empty_scalar = wp.empty(0, dtype=self.dtype, device=self.device)
         self._empty_int = wp.empty(0, dtype=int, device=self.device)
