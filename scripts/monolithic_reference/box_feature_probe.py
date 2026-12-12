@@ -5,29 +5,74 @@
 
 This intentionally changes the geometry seen by the contact law. The output
 is diagnostic and cannot replace the unmodified solver's trajectory receipt.
+The smooth control uses all six target planes. Strict also keeps the original
+sharp geometry wherever the original alignment check would reject a sample.
 """
 
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
+import warp as wp
 
 import newton
+from newton._src.geometry import GeoType
+from newton._src.solvers.monolithic.contact_batch import _ContactBatch
+from newton._src.solvers.monolithic.contact_smoothing import box_field
 
 from . import run_rigid_contact as scene
 
+_MODES = ("raw", "step", "persistent", "finite", "smooth", "strict")
+
+
+@wp.kernel(enable_backward=False)
+def _edge_field(
+    g: Any,
+    samples: Any,
+    types: wp.array[int],
+    scales: wp.array[Any],
+    width: Any,
+    strict: bool,
+    rejected: wp.array[int],
+):
+    i = wp.tid()
+    src, dst = samples.sources[i], samples.targets[i]
+    if src < 0 or types[src] != GeoType.BOX or types[dst] != GeoType.BOX:
+        return
+    # Preserve the sharp guard's decision at the same sample before replacing its geometry.
+    if g.distance[i] < type(width)(0.0) and wp.dot(g.soft_normal[i], g.gradient[i]) > type(width)(0.0):
+        rejected[i] = 1
+        if strict:
+            return
+    y = g.y[i]
+    d, n, h = box_field(scales[dst], y, width)
+    g.distance[i] = d
+    g.gradient[i] = n
+    g.hessian[i] = h
+    g.rounding[i] = wp.abs(y[0] * n[0]) + wp.abs(y[1] * n[1]) + wp.abs(y[2] * n[2])
+
 
 class BoxFaces:
-    """Override only the local plane of already loaded, sharp box-box samples."""
+    """Compare sharp, frozen and smooth geometry on box-box samples only."""
 
-    def __init__(self, batch, mode):
+    def __init__(self, batch, mode, *, width=None):
         contact = batch.contact
         if not batch.device.is_cpu or contact.box_smoothing or contact._alignment_policy != "guard":
             raise ValueError("This experiment requires CPU, sharp boxes and guard alignment")
-        if mode not in ("raw", "step", "persistent", "finite"):
+        if mode not in _MODES:
             raise ValueError(mode)
+        self.width = None
+        self.sharp_keys = set()
+        if mode in ("smooth", "strict"):
+            self.width = contact.numpy_dtype(25e-6 if width is None else width)
+            if not np.isfinite(self.width) or self.width <= 0:
+                raise ValueError("Box field width must be finite and positive")
+            self.rejected = wp.zeros(batch.batch_capacity, dtype=int, device=batch.device)
+        elif width is not None:
+            raise ValueError("Width applies only to the smooth and strict controls")
         self.mode = mode
         self.batch = batch
         self.original = batch._query
@@ -41,6 +86,7 @@ class BoxFaces:
         if not rollback and self.mode in ("persistent", "finite"):
             self.history, self.pending = self.pending, self.history
         self.pending.fill(0)
+        self.sharp_keys.clear()
 
     def query(self, state, begin):
         self.original(state, begin)
@@ -59,6 +105,24 @@ class BoxFaces:
         boxes = (src >= 0) & (types[src] == newton.GeoType.BOX) & (types[dst] == newton.GeoType.BOX)
         if np.any(b.samples.gaps.numpy()[:count][boxes] != 0):
             raise ValueError("The rigid replay requires zero box offsets")
+        if self.width is not None:
+            self.rejected.zero_()
+            wp.launch(
+                _edge_field,
+                count,
+                [
+                    b.current,
+                    b.samples,
+                    b.contact.types,
+                    b.contact.scales,
+                    b.dtype(self.width),
+                    self.mode == "strict",
+                    self.rejected,
+                ],
+                device=b.device,
+            )
+            self.sharp_keys.update(ids[self.rejected.numpy()[:count] != 0].tolist())
+            return
         g = b.current
         gradient = g.gradient.numpy()[:count]
         distance = g.distance.numpy()[:count]
@@ -93,16 +157,20 @@ class BoxFaces:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True, choices=("box-pair", "centered", "rigid-pile"))
-    parser.add_argument("--mode", required=True, choices=("raw", "step", "persistent", "finite"))
+    parser.add_argument("--mode", required=True, choices=_MODES)
+    parser.add_argument("--width", type=float, help="Six-plane field width [m] for smooth and strict (default 25e-6)")
     parser.add_argument("--precision", required=True, choices=("fp32", "fp64"))
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    args.output.mkdir(parents=True)
 
     identity = scene.run_identity(newton.__file__, scene.PRESET)
     model, solver = scene.build(args.case, "cpu", args.precision)
     state, control = solver.create_state(dt=scene.DT), solver.create_control()
-    faces = BoxFaces(solver._contact._batch, args.mode)
+    faces = BoxFaces(solver._contact._batch, args.mode, width=args.width)
+    # An independent full batch checks the actual state, including the last
+    # publication. Trial flags alone cannot tell which geometry was published.
+    sharp = _ContactBatch(solver._contact, batch_capacity=solver._contact.count, capacity=None)
+    args.output.mkdir(parents=True)
     mass, inertia = model.body_mass.numpy().astype(float), model.body_inertia.numpy().astype(float)
     previous, initial = scene.measure(state._monolithic_coupled, mass, inertia)
     rows = []
@@ -110,11 +178,20 @@ def main():
         for step in range(1, scene.STEPS + 1):
             solver.step(state, state, control, dt=scene.DT)
             stats = solver.last_stats
+            keys = sorted(faces.sharp_keys) if faces.width is not None else None
             faces.finish(rollback=stats.rolled_back)
+            k = solver._kinematics
+            k.evaluate(k.gather_q(state), roots=k.state_roots(state))
+            h = state._monolithic_coupled
+            sharp.begin_step(
+                state.particle_q, k.poses, k.com, k.jt, k.jw, rigid_com=h.rigid_com, rigid_rotation=h.rigid_rotation
+            )
             pos, row = scene.measure(state._monolithic_coupled, mass, inertia)
             motion = float(np.max(np.linalg.norm(pos - previous, axis=1)))
             row.update(
                 step=step,
+                sharp_query_keys=keys,
+                sharp_state_flags=sharp.start_flags.numpy().tolist(),
                 status=stats.status.value,
                 reason=stats.failure_reason,
                 converged=stats.converged,
@@ -131,6 +208,8 @@ def main():
     result = {
         "scope": "diagnostic",
         "mode": args.mode,
+        "width": float(faces.width) if faces.width is not None else None,
+        "invalid_states": [r["step"] for r in rows if r["sharp_state_flags"][0]],
         "setup": scene.setup(args.case, "cpu", args.precision),
         "identity": identity,
         "initial_energy": initial["energy"],
@@ -142,6 +221,8 @@ def main():
         "failures": scene.judge(rows, initial["energy"]),
         "rows": rows,
     }
+    if result["invalid_states"]:
+        result["failures"].append("sharp state geometry")
     (args.output / "diagnostic.json").write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
     print({k: result[k] for k in ("mode", "converged", "stopped", "rollbacks", "max_depth_mm", "failures")})
     return int(bool(result["failures"]))
