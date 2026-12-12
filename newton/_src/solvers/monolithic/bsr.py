@@ -250,6 +250,25 @@ def _validate_triplets(
 
 
 @wp.kernel
+def _validate_counted_triplets(
+    rows: wp.array[int],
+    columns: wp.array[int],
+    values: wp.array[Any],
+    size: int,
+    count: wp.array[int],
+    status: wp.array[int],
+):
+    """``_validate_triplets`` over the first ``count[0]`` entries (at most the launch dimension, the capacity)."""
+    index = wp.tid()
+    if index >= count[0]:
+        return
+    if rows[index] < 0 or rows[index] >= size or columns[index] < 0 or columns[index] >= size:
+        wp.atomic_max(status, 0, 3)
+    if not wp.isfinite(values[index]):
+        wp.atomic_max(status, 0, 7)
+
+
+@wp.kernel
 def _validate_bsr_finite(offsets: wp.array[int], values: wp.array[Any], status: wp.array[int]):
     row = wp.tid()
     for index in range(offsets[row], offsets[row + 1]):
@@ -412,8 +431,33 @@ def _monolithic_scaled_matvec(workspace, x, y, z, alpha, beta) -> None:
     )
 
 
+def _scaling_status(self, checks, judge):
+    """The scaling status: read at once, or with ``checks`` (``state_checks.Checks``) judged later by ``judge`` (the
+    returned ``SUCCESS`` is then provisional)."""
+    if checks is None:
+        status = self._read_status()
+        self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
+        return status
+
+    def resolve(values):
+        status = MonolithicLinearStatus(int(values[0]))
+        self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
+        if judge is not None:
+            judge(status)
+
+    self._scaling_valid = True
+    checks.add(self._status, resolve)
+    return MonolithicLinearStatus.SUCCESS
+
+
 def build_scaling(
-    self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration
+    self,
+    dynamic_diagonal: wp.array,
+    *,
+    epsilon_d: float,
+    generation: MonolithicLinearGeneration,
+    checks=None,
+    judge=None,
 ) -> MonolithicLinearStatus:
     """Freeze D and S for the current unregularized assembly."""
     if not self._current(generation):
@@ -444,10 +488,8 @@ def build_scaling(
             ),
             lambda: self._build_scaling_device(dynamic_diagonal, epsilon_d),
         )
-    status = self._read_status()
-    self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
     self._lambda = 0.0
-    return status
+    return _scaling_status(self, checks, judge)
 
 
 def build_mixed_scaling(
@@ -458,6 +500,8 @@ def build_mixed_scaling(
     *,
     epsilon_d: float,
     generation: MonolithicLinearGeneration,
+    checks=None,
+    judge=None,
 ) -> MonolithicLinearStatus:
     """Freeze D and S with diagonal rows from the assembly and fixed coordinate rows."""
     if not self._current(generation):
@@ -498,10 +542,8 @@ def build_mixed_scaling(
             ),
             lambda: _build_mixed_scaling_device(self, *inputs, epsilon_d),
         )
-    status = self._read_status()
-    self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
     self._lambda = 0.0
-    return status
+    return _scaling_status(self, checks, judge)
 
 
 def _build_mixed_scaling_device(self, dynamic_diagonal, coordinate_scale, coordinate_mask, epsilon_d):
@@ -573,6 +615,7 @@ def _declare_overloads():
         )
         for values in (scalars, matrices):
             wp.overload(_validate_triplets, {"values": values})
+            wp.overload(_validate_counted_triplets, {"values": values})
             wp.overload(_validate_bsr_finite, {"values": values})
         wp.overload(_validate_aq_finite, {"values": scalars2d})
         wp.overload(_extract_scalar_diagonal, {"values": scalars, "diagonal": scalars})

@@ -190,9 +190,11 @@ def iterate(solver, dt):
             # Row bounds do not see hard-constraint feasibility, which assess also requires.
             self._metrics["nonlinear_iterations"] = iteration
             return self.Status.SUCCESS
-        scale = problem.linearize(iteration, search=True)
-        self._reference_residual = reference
-        assessment = measure(self, residual, reference, scale)
+        # The assembly's value checks are read with the assessment (one read).
+        with self._checks.batch():
+            scale = problem.linearize(iteration, search=True)
+            self._reference_residual = reference
+            assessment = measure(self, residual, reference, scale)
         merit = assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration

@@ -10,7 +10,7 @@ import warp as wp
 import warp.sparse as sparse
 from warp.optim.linear import LinearOperator
 
-from . import bsr, preconditioner
+from . import bsr, preconditioner, state_checks
 from .bsr import (
     ASSEMBLY_STRUCTS,
     MonolithicLinearAssembly,
@@ -20,7 +20,7 @@ from .bsr import (
     _pack_assembly_result,
     _validate_aq_finite,
     _validate_bsr_finite,
-    _validate_triplets,
+    _validate_counted_triplets,
 )
 from .bsr_reduction import (
     _fixed_bsr_publish_status,
@@ -230,7 +230,9 @@ class MonolithicLinearWorkspace:
         factors.token = 0
         self._factors = factors
         self._assembly_counts = wp.zeros(6, dtype=int, device=device)
+        self._triplet_status = wp.zeros(1, dtype=int, device=device)
         self._assembly_result = wp.zeros(3, dtype=int, device=device)
+        self._checks = state_checks.Checks(device)
         n = layout.scalar_dof_count
         for name in (
             "dynamic_diagonal",
@@ -464,7 +466,17 @@ class MonolithicLinearWorkspace:
         self._factors.values.zero_()
         self._factors.weights.zero_()
 
-    def finalize_assembly(self, *, generation: MonolithicLinearGeneration) -> MonolithicLinearBuildResult:
+    def finalize_assembly(
+        self, *, generation: MonolithicLinearGeneration, checks=None, judge=None
+    ) -> MonolithicLinearBuildResult:
+        """Seal the assembly: check the buffer codes, counts and triplets, build the matrices and check their values.
+
+        The counts choose the build, so they are read before it (one read). Without ``checks`` the value checks are
+        read at once and the result is final. With ``checks`` (``state_checks.Checks``), the counts read also judges
+        the checks pending there, and the value checks are added to them: the result returned is then provisional
+        (``SUCCESS``, nnz 0) unless the counts, codes or triplets already failed, and ``judge`` receives the final
+        result when ``checks`` are judged. Only value checks wait: a structural failure is returned before the build.
+        """
         if generation != self._generation or self._sealed:
             return MonolithicLinearBuildResult(MonolithicLinearStatus.STALE_GENERATION, generation, 0, 0, 0, 0, 0)
         self._sealed = True
@@ -475,9 +487,26 @@ class MonolithicLinearWorkspace:
             [self._global, self._internal, self._factors, self._assembly_counts],
             device=self.device,
         )
-        packet = self._assembly_counts.numpy()
+        # Fixed-slot kernels write raw arrays, bypassing append-time validation; checked here up to the device count.
+        self._triplet_status.zero_()
+        for buffer in (self._global, self._internal):
+            if buffer.capacity:
+                wp.launch(
+                    _validate_counted_triplets,
+                    buffer.capacity,
+                    [buffer.rows, buffer.columns, buffer.values, buffer.row_count, buffer.count, self._triplet_status],
+                    device=self.device,
+                )
+        deferred = checks is not None
+        checks = self._checks if checks is None else checks
+        read = {}
+        checks.add(
+            (self._assembly_counts, self._triplet_status),
+            lambda packet, triplets: read.update(packet=packet, triplets=triplets),
+        )
+        checks.run()
+        packet = read["packet"]
         counts = [int(value) for value in packet[:3]]
-        nnz = (0, 0)
         status = MonolithicLinearStatus.SUCCESS
         for index, (buffer, overflow) in enumerate(
             [
@@ -498,16 +527,7 @@ class MonolithicLinearWorkspace:
                 status = overflow
                 break
         if status == MonolithicLinearStatus.SUCCESS:
-            # Fixed-slot kernels write raw arrays, bypassing append-time validation.
-            for buffer, count in zip((self._global, self._internal), counts[:2], strict=True):
-                if count:
-                    wp.launch(
-                        _validate_triplets,
-                        count,
-                        [buffer.rows, buffer.columns, buffer.values, buffer.row_count, self._global.status],
-                        device=self.device,
-                    )
-            status = MonolithicLinearStatus(int(self._global.status.numpy()[0]))
+            status = MonolithicLinearStatus(int(read["triplets"][0]))
         if status == MonolithicLinearStatus.SUCCESS:
             try:
                 for (matrix, triplets), count in zip(
@@ -543,38 +563,44 @@ class MonolithicLinearWorkspace:
                     sparse.bsr_set_from_triplets(matrix, *arrays, count=triplets.count)
             except RuntimeError:
                 status = MonolithicLinearStatus.BSR_BUILD_FAILURE
-        if status == MonolithicLinearStatus.SUCCESS:
-            cache = self._segment_graphs
-            if self.dtype == wp.float32 and cache is not None and cache.enabled:
-                global_matrix = self.k_global_scalar_bsr
-                internal_matrix = self.ax_internal_bsr3
-                cache.run(
-                    "assembly_validate",
-                    (global_matrix.nrow, internal_matrix.nrow),
-                    (
-                        global_matrix.offsets,
-                        global_matrix.values,
-                        internal_matrix.offsets,
-                        internal_matrix.values,
-                        self.aq_actor_dense,
-                        self._global.status,
-                        self._assembly_result,
-                    ),
-                    self._validate_assembled_values,
-                )
-            else:
-                self._validate_assembled_values()
-            result = self._assembly_result.numpy()
-            status = MonolithicLinearStatus(int(result[0]))
-            if status == MonolithicLinearStatus.SUCCESS:
-                nnz = (int(result[1]), int(result[2]))
-        self._valid = status == MonolithicLinearStatus.SUCCESS
-        return MonolithicLinearBuildResult(
-            status,
-            generation,
-            *counts,
-            *nnz,
-        )
+        if status != MonolithicLinearStatus.SUCCESS:
+            self._valid = False
+            return MonolithicLinearBuildResult(status, generation, *counts, 0, 0)
+        cache = self._segment_graphs
+        if self.dtype == wp.float32 and cache is not None and cache.enabled:
+            global_matrix = self.k_global_scalar_bsr
+            internal_matrix = self.ax_internal_bsr3
+            cache.run(
+                "assembly_validate",
+                (global_matrix.nrow, internal_matrix.nrow),
+                (
+                    global_matrix.offsets,
+                    global_matrix.values,
+                    internal_matrix.offsets,
+                    internal_matrix.values,
+                    self.aq_actor_dense,
+                    self._global.status,
+                    self._assembly_result,
+                ),
+                self._validate_assembled_values,
+            )
+        else:
+            self._validate_assembled_values()
+
+        def result(values):
+            status = MonolithicLinearStatus(int(values[0]))
+            nnz = (int(values[1]), int(values[2])) if status == MonolithicLinearStatus.SUCCESS else (0, 0)
+            self._valid = status == MonolithicLinearStatus.SUCCESS
+            return MonolithicLinearBuildResult(status, generation, *counts, *nnz)
+
+        final = []
+        self._valid = True
+        checks.add(self._assembly_result, lambda values: final.append(result(values)))
+        if judge is not None:
+            checks.add((), lambda: judge(final[0]))
+        if deferred:
+            return MonolithicLinearBuildResult(MonolithicLinearStatus.SUCCESS, generation, *counts, 0, 0)
+        return final[0]
 
     def _validate_assembled_values(self):
         # Finite local terms can overflow during owner or duplicate reductions.
@@ -673,9 +699,18 @@ class MonolithicLinearWorkspace:
         return MonolithicLinearStatus(int(self._status.numpy()[0]))
 
     def build_scaling(
-        self, dynamic_diagonal: wp.array, *, epsilon_d: float, generation: MonolithicLinearGeneration
+        self,
+        dynamic_diagonal: wp.array,
+        *,
+        epsilon_d: float,
+        generation: MonolithicLinearGeneration,
+        checks=None,
+        judge=None,
     ) -> MonolithicLinearStatus:
-        return bsr.build_scaling(self, dynamic_diagonal, epsilon_d=epsilon_d, generation=generation)
+        """Freeze D and S; with ``checks`` the status is judged later by ``judge`` (see ``finalize_assembly``)."""
+        return bsr.build_scaling(
+            self, dynamic_diagonal, epsilon_d=epsilon_d, generation=generation, checks=checks, judge=judge
+        )
 
     def _build_scaling_device(self, dynamic_diagonal, epsilon_d):
         return bsr._build_scaling_device(self, dynamic_diagonal, epsilon_d)
@@ -688,10 +723,20 @@ class MonolithicLinearWorkspace:
         *,
         epsilon_d: float,
         generation: MonolithicLinearGeneration,
+        checks=None,
+        judge=None,
     ) -> MonolithicLinearStatus:
-        """Scale diagonal-policy rows from D and masked rows by fixed coordinate units."""
+        """Scale diagonal-policy rows from D and masked rows by fixed coordinate units; with ``checks`` the status is
+        judged later by ``judge``."""
         return bsr.build_mixed_scaling(
-            self, dynamic_diagonal, coordinate_scale, coordinate_mask, epsilon_d=epsilon_d, generation=generation
+            self,
+            dynamic_diagonal,
+            coordinate_scale,
+            coordinate_mask,
+            epsilon_d=epsilon_d,
+            generation=generation,
+            checks=checks,
+            judge=judge,
         )
 
     def build_coordinate_scaling(self, scale, *, generation):

@@ -281,7 +281,9 @@ class _MonolithicProblem:
         for producer in self.interactions:
             producer.publish(solver, state)
 
-    def assemble(self, assembly, dt):
+    def assemble(self, assembly, dt, checks=None):
+        """Assemble every owner and interaction; the assembly flags are judged with ``checks``
+        (``state_checks.Checks``) or after one read."""
         solver = self.solver
         self._set_timestep(dt)
         if solver._has_tet and not self._inverse_valid:
@@ -306,12 +308,15 @@ class _MonolithicProblem:
             producer.assemble(solver, assembly, dt)
         for index, (owner, field, _, _) in enumerate(self._assembly_bindings):
             wp.launch(_copy_flag, 1, [getattr(owner, field), index, self.assembly_flags], device=solver.model.device)
-        flags = self.assembly_flags.numpy()
-        for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
-            if flags[index]:
-                raise _StepFailure(
-                    statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
-                )
+
+        def judge(flags):
+            for index, (_, _, statuses, message) in enumerate(self._assembly_bindings):
+                if flags[index]:
+                    raise _StepFailure(
+                        statuses.get(int(flags[index]), statuses.get(None, solver.Status.NONFINITE)), message
+                    )
+
+        (solver._checks if checks is None else checks).add(self.assembly_flags, judge)
 
     def _bind_groups(self):
         """Derive reporting and linear policy independently of physical row groups."""
@@ -451,7 +456,8 @@ class _MonolithicProblem:
             rows=None if mimic is None else mimic.groups,
             absolute=None if mimic is None else solver._linear.k_global_scalar_absolute,
         )
-        packet = iteration_device.assessment(solver, residual, reference)
+        # The assessment is read with the step's pending checks (the assembly's value checks before it).
+        packet = iteration_device.assessment(solver, residual, reference, solver._checks)
         linear = packet[: len(self.blocks)]
         worst = packet["worst"][: len(criterion.rows.names)].astype(native, copy=False)
         limited = packet["limited"][: len(criterion.rows.names)]

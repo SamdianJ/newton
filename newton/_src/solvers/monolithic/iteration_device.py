@@ -47,6 +47,21 @@ class _AssessmentPacket:
 
 
 @wp.kernel
+def _flatten_assessment(packet: wp.array[_AssessmentPacket], values: wp.array[wp.float64]):
+    """The assessment packet's fields as FP64 values (the int count is exact), eight per row."""
+    i = wp.tid()
+    value = packet[i]
+    values[8 * i + 0] = value.rhs_square
+    values[8 * i + 1] = value.raw_square
+    values[8 * i + 2] = value.residual_square
+    values[8 * i + 3] = value.reference_square
+    values[8 * i + 4] = value.minimum
+    values[8 * i + 5] = value.worst
+    values[8 * i + 6] = wp.float64(value.limited)
+    values[8 * i + 7] = value.merit_square
+
+
+@wp.kernel
 def _pack_assessment(
     sums: wp.array2d[Any],
     worst: wp.array[Any],
@@ -160,6 +175,7 @@ def initialize(solver):
     self._assessment_packet = wp.zeros(
         max(1, group_count, len(self._criterion.rows.names)), dtype=_AssessmentPacket, device=device
     )
+    self._assessment_values = wp.zeros(8 * self._assessment_packet.size, dtype=wp.float64, device=device)
     self._unrepresentable = wp.zeros(1, dtype=int, device=device)
 
 
@@ -208,8 +224,9 @@ def reduce_trial(solver, residual, effective):
     solver._group_reduction.reduce(solver._row_terms)
 
 
-def assessment(solver, residual, reference):
-    """Build the RHS and collect linear and physical summaries at one boundary."""
+def assessment(solver, residual, reference, checks=None):
+    """Build the RHS and collect linear and physical summaries at one boundary; with ``checks``
+    (``state_checks.Checks``) they are read together with the checks pending there, which are judged first."""
     self = solver
     reduction, criterion = self._group_reduction, self._criterion
     inputs = [residual, reference, criterion.tau, self._linear.scale, self._row_terms, self._rhs]
@@ -231,7 +248,29 @@ def assessment(solver, residual, reference):
         [*inputs, *reduction.buffers(), *criterion.buffers(), self._assessment_packet],
         execute,
     )
-    return self._assessment_packet.numpy()
+    if checks is None:
+        return self._assessment_packet.numpy()
+    packet, flat = self._assessment_packet, self._assessment_values
+    wp.launch(_flatten_assessment, packet.size, [packet, flat], device=self.model.device)
+    read = []
+    checks.add(flat, read.append)
+    checks.run()
+    values = read[0].reshape(packet.size, 8)
+    result = np.zeros(packet.size, dtype=packet.dtype.numpy_dtype())
+    for column, name in enumerate(
+        (
+            "rhs_square",
+            "raw_square",
+            "residual_square",
+            "reference_square",
+            "minimum",
+            "worst",
+            "limited",
+            "merit_square",
+        )
+    ):
+        result[name] = values[:, column]
+    return result
 
 
 def _declare_overloads():

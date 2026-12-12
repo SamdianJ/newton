@@ -1774,51 +1774,71 @@ class SolverMonolithic(SolverBase):
             history_epoch=self._step_generation,
             project_contact=project_contact,
         )
-        assembly = linear.begin_assembly(self._generation)
-        self._problem.assemble(assembly, self._dt)
-        if self._mimic is not None:
-            self._mimic.restrict_matrix(assembly.global_scalar_triplets)
-        self._require_linear(linear.finalize_assembly(generation=self._generation).status)
-        wp.launch(
-            kernels.dynamic_diagonal,
-            self._diagonal.size,
-            [
-                k.jt,
-                k.jw,
-                k.rotations,
-                k.mass,
-                k.second,
-                obj.armature,
-                self._tet.ids,
-                self._tet.physics.dynamic_mass_diagonal,
-                self._dtype(self._dt),
-                linear.q_local,
-                k.jac_offsets,
-                k.body_dof_starts,
-                k.dof_body_starts,
-                k.dof_body_ends,
-                self._layout.x_scalar_offset,
-                self._diagonal,
-            ],
-            device=self.model.device,
-        )
-        if self._mimic is not None:
-            self._mimic.scale_diagonal(self._diagonal)
-        epsilon_d = self._config.epsilon_d
-        if self._coordinate_rows:
-            status = linear.build_mixed_scaling(
-                self._diagonal,
-                self._coordinate_scale,
-                self._coordinate_mask,
-                epsilon_d=epsilon_d,
-                generation=self._generation,
+        checks = self._checks
+        # The assembly flags, counts and triplets are read once before the build (the counts choose it); the built
+        # values and the scaling are judged with the next read (the assessment, in the Newton loop).
+        with checks.batch():
+            assembly = linear.begin_assembly(self._generation)
+            self._problem.assemble(assembly, self._dt, checks)
+            if self._mimic is not None:
+                self._mimic.restrict_matrix(assembly.global_scalar_triplets)
+            built = linear.finalize_assembly(generation=self._generation, checks=checks, judge=self._require_built)
+            self._require_linear(built.status)
+            wp.launch(
+                kernels.dynamic_diagonal,
+                self._diagonal.size,
+                [
+                    k.jt,
+                    k.jw,
+                    k.rotations,
+                    k.mass,
+                    k.second,
+                    obj.armature,
+                    self._tet.ids,
+                    self._tet.physics.dynamic_mass_diagonal,
+                    self._dtype(self._dt),
+                    linear.q_local,
+                    k.jac_offsets,
+                    k.body_dof_starts,
+                    k.dof_body_starts,
+                    k.dof_body_ends,
+                    self._layout.x_scalar_offset,
+                    self._diagonal,
+                ],
+                device=self.model.device,
             )
-        else:
-            status = linear.build_scaling(self._diagonal, epsilon_d=epsilon_d, generation=self._generation)
-        self._require_linear(status)
-        self._gauges.commit(linear._cable_preconditioner)
-        self._metrics["matrix_assembly_count"] += 1
+            if self._mimic is not None:
+                self._mimic.scale_diagonal(self._diagonal)
+            epsilon_d = self._config.epsilon_d
+            if self._coordinate_rows:
+                status = linear.build_mixed_scaling(
+                    self._diagonal,
+                    self._coordinate_scale,
+                    self._coordinate_mask,
+                    epsilon_d=epsilon_d,
+                    generation=self._generation,
+                    checks=checks,
+                    judge=self._require_linear,
+                )
+            else:
+                status = linear.build_scaling(
+                    self._diagonal,
+                    epsilon_d=epsilon_d,
+                    generation=self._generation,
+                    checks=checks,
+                    judge=self._require_linear,
+                )
+            self._require_linear(status)
+            self._gauges.commit(linear._cable_preconditioner)
+            checks.add((), self._count_assembly)
         return None, linear.scale if device_result else linear.scale.numpy().astype(self._numpy_dtype)
+
+    def _require_built(self, result):
+        self._require_linear(result.status)
+
+    def _count_assembly(self):
+        # Counted once its checks have passed, as before they were read here.
+        self._metrics["matrix_assembly_count"] += 1
 
     def _physical_linear_error(self, matrix, direction, residual, scale, *, device_result=False):
         if isinstance(residual, wp.array):
@@ -1898,8 +1918,9 @@ class SolverMonolithic(SolverBase):
             converged = True
         else:
             energy, residual, _ = self._problem.evaluate_accepted(dt)
-            scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
-            assessment = measure(self, residual, self._reference_residual, scale)
+            with self._checks.batch():
+                scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
+                assessment = measure(self, residual, self._reference_residual, scale)
             self._problem.record_residual(energy, residual)
             converged = assessment.converged
         # Objective/scaling boundaries already check every residual/scale entry on device.
