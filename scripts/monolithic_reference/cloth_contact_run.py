@@ -137,17 +137,21 @@ def contact_totals(rows):
     totals = dict.fromkeys(("shape_dropped", "query_dropped", "cloth_dropped", "cloth_overflow"), 0)
     steps = 0
     for counts in rows:
-        if not isinstance(counts, dict) or not all(type(v) is int and v >= 0 for v in counts.values()):
+        if not isinstance(counts, dict):
             continue
-        if (
-            not counts.get("shape_evaluations")
-            or not counts.get("cloth_evaluations")
-            or not totals.keys() <= counts.keys()
-        ):
-            continue
-        steps += 1
+        # A shape overflow aborts before the point-cloud producer. Keep known
+        # losses even when the request cannot count towards full coverage.
         for name in totals:
-            totals[name] += counts[name]
+            value = counts.get(name)
+            if type(value) is int and value >= 0:
+                totals[name] += value
+        if (
+            totals.keys() <= counts.keys()
+            and all(type(v) is int and v >= 0 for v in counts.values())
+            and counts.get("shape_evaluations")
+            and counts.get("cloth_evaluations")
+        ):
+            steps += 1
     return {"steps": steps, **totals}
 
 

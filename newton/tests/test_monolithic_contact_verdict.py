@@ -102,6 +102,11 @@ class TestContactVerdict(unittest.TestCase):
             "cloth_overflow": 0,
         }
         self.assertEqual(contact_totals([counts, dict(counts, shape_dropped=2)])["shape_dropped"], 2)
+        # A failed shape evaluation short-circuits the point-cloud producer.
+        interrupted = dict(counts, shape_dropped=22, cloth_evaluations=None, cloth_dropped=None, cloth_overflow=None)
+        total = contact_totals([counts, interrupted])
+        self.assertEqual(total["steps"], 1)
+        self.assertEqual(total["shape_dropped"], 22)
         for missing in counts:
             incomplete = counts.copy()
             del incomplete[missing]
