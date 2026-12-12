@@ -239,17 +239,6 @@ def _create_triplets(struct_type, capacity, size, dtype, device, active_token, t
 
 
 @wp.kernel
-def _validate_triplets(
-    rows: wp.array[int], columns: wp.array[int], values: wp.array[Any], size: int, status: wp.array[int]
-):
-    index = wp.tid()
-    if rows[index] < 0 or rows[index] >= size or columns[index] < 0 or columns[index] >= size:
-        wp.atomic_max(status, 0, 3)
-    if not wp.isfinite(values[index]):
-        wp.atomic_max(status, 0, 7)
-
-
-@wp.kernel
 def _validate_counted_triplets(
     rows: wp.array[int],
     columns: wp.array[int],
@@ -258,7 +247,8 @@ def _validate_counted_triplets(
     count: wp.array[int],
     status: wp.array[int],
 ):
-    """``_validate_triplets`` over the first ``count[0]`` entries (at most the launch dimension, the capacity)."""
+    """Triplet indices in range and values finite, over the first ``count[0]`` entries (at most the launch
+    dimension, the capacity)."""
     index = wp.tid()
     if index >= count[0]:
         return
@@ -441,7 +431,8 @@ def _scaling_status(self, checks, judge):
 
     def resolve(values):
         status = MonolithicLinearStatus(int(values[0]))
-        self._scaling_valid = status == MonolithicLinearStatus.SUCCESS
+        # The values it scales were judged first: a scaling of invalid values is not valid.
+        self._scaling_valid = status == MonolithicLinearStatus.SUCCESS and self._valid
         if judge is not None:
             judge(status)
 
@@ -614,7 +605,6 @@ def _declare_overloads():
             {"global_triplets": assembly.scalar, "internal_triplets": assembly.mat33, "factors": assembly.factors},
         )
         for values in (scalars, matrices):
-            wp.overload(_validate_triplets, {"values": values})
             wp.overload(_validate_counted_triplets, {"values": values})
             wp.overload(_validate_bsr_finite, {"values": values})
         wp.overload(_validate_aq_finite, {"values": scalars2d})

@@ -591,6 +591,9 @@ class MonolithicLinearWorkspace:
             status = MonolithicLinearStatus(int(values[0]))
             nnz = (int(values[1]), int(values[2])) if status == MonolithicLinearStatus.SUCCESS else (0, 0)
             self._valid = status == MonolithicLinearStatus.SUCCESS
+            if not self._valid:
+                # A scaling built since (judged after the values) is not valid either.
+                self._scaling_valid = False
             return MonolithicLinearBuildResult(status, generation, *counts, *nnz)
 
         final = []
