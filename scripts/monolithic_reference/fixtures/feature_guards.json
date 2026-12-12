@@ -3802,6 +3802,7 @@
      "TestPerfTrace.test_truncated_traces_on_both_sides_are_not_identical",
      "TestPerfTrace.test_unapplied_flip_is_refused",
      "TestPerfTrace.test_undeclared_stats_difference_is_different",
+     "TestPerfTrace.test_unnamed_commits_are_refused",
      "TestPerfTrace.test_unrecorded_tool_is_refused",
      "TestPerfTrace.test_unrelated_perturbed_trace_is_refused"
     ],
