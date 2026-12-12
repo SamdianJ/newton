@@ -61,6 +61,55 @@ def test_batch_legacy(test, device):
         test.assertEqual(batch.pool.candidates.factors.shape[0], 2)
 
 
+def test_box_restart_face(test, device):
+    """Rebuild the published FP32 box face at zero slip and reject a genuine crossing."""
+    from scripts.monolithic_reference import run_rigid_contact  # noqa: PLC0415
+    from scripts.monolithic_reference.articulation_oracle import transform  # noqa: PLC0415
+
+    # First two COM poses at the end of request 56 in the rigid-pile replay.
+    poses = np.array(
+        [
+            [2.54110855e-5, -6.30602472e-6, 0.0497067869, 7.84244839e-5, 0.000360575388, -1.68575627e-6, 1.0],
+            [0.0100054527, 4.5138504e-6, 0.138930276, -0.000400314282, -0.000562654575, 0.173648417, 0.984807491],
+        ],
+        dtype=np.float32,
+    )
+    _, run = run_rigid_contact.build("rigid-pile", str(device), "fp32")
+    state = run.create_state(dt=run_rigid_contact.DT)
+    batch = _ContactBatch(run._contact, batch_capacity=run._contact.count, capacity=None, use_cuda_graph=device.is_cuda)
+    h = state._monolithic_coupled
+    com, rotation = h.rigid_com.numpy().copy(), h.rigid_rotation.numpy().copy()
+    # Also check a nearly half-turned source, where the vector part rounds to unit length.
+    half_turn = [2.54110855e-5, -6.30602472e-6, 0.049703877, 2.5240277e-4, -5.4897137e-5, 1.0, 1.6857563e-6]
+    for key, source_pose in ((34, poses[0].copy()), (32, half_turn)):
+        poses[0] = source_pose
+        com[:2], rotation[:2] = poses[:, :3], poses[:, 3:]
+        h.rigid_rotation.assign(rotation)
+        local = run._contact.actor_samples.points[key].astype(float)
+        for dz in (0.0, 1e-5):
+            com[0, 2] = poses[0, 2] + dz
+            h.rigid_com.assign(com)
+            args, options = native_inputs(run, state)
+            batch.begin_step(*args, **options)
+            source, target = (transform(np.r_[com[i], rotation[i]]) for i in (0, 1))
+            y = target[:3, :3].T @ ((source @ np.r_[local, 1.0])[:3] - target[:3, 3])
+            axis = int(np.argmax(np.abs(y)))
+            test.assertEqual(axis, 2 if dz == 0.0 else 1)
+            np.testing.assert_array_equal(batch.start.gradient.numpy()[key], -np.eye(3)[axis])
+            np.testing.assert_array_equal(batch.start.slip.numpy()[key], 0)
+            test.assertAlmostEqual(float(batch.start.distance.numpy()[key]), abs(y[axis]) - 0.04, delta=2e-8)
+            dot = batch.start.soft_normal.numpy()[key] @ batch.start.gradient.numpy()[key]
+            test.assertEqual(bool(dot > 0), dz > 0)
+            if dz == 0:
+                test.assertEqual(int(batch.start_flags.numpy()[0]), 0)
+                batch.evaluate(*args, dt=run_rigid_contact.DT, **options)
+                test.assertEqual(int(batch.flags.numpy()[0]), 0)
+                np.testing.assert_array_equal(batch.current.gradient.numpy()[key], -np.eye(3)[axis])
+                test.assertEqual(batch.current.distance.numpy()[key], batch.start.distance.numpy()[key])
+            else:
+                np.testing.assert_array_equal(batch.start_flags.numpy(), [2, key, 4])
+
+
 def test_batch_actor_pairs(test, device):
     """Generate A-R/R-R/R-T/static contacts from compact metadata, including COM and layout shifts."""
     for kind in ("A-R", "R-R", "R-T", "R-static", "chain"):
@@ -513,6 +562,7 @@ for _device in get_test_devices():
         test_reference_graph_submission,
         test_batch_legacy,
         test_batch_actor_pairs,
+        test_box_restart_face,
         test_batch_trial_and_failure,
         test_batch_precision,
         test_batch_new_activation,

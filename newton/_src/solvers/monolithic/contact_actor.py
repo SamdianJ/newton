@@ -222,8 +222,16 @@ def _actor_geometry(
     else:
         source_body = _body_pose(bodies[source], kinds, indices, body_com, poses, rigid_com, rigid_rotation)
         pose = source_body * transforms[source]
-        point = wp.transform_point(pose, local_points[key])
-        normal = wp.transform_vector(pose, local_normals[key])
+        # When w rounds to +/-1, recover the small rotation from the vector
+        # part. Otherwise keep the direct form, especially near a half turn.
+        source_q = wp.transform_get_rotation(pose)
+        if wp.abs(source_q[3]) == type(source_q[3])(1.0):
+            delta = _rotation_step(source_q)
+            point = wp.transform_get_translation(pose) + (local_points[key] + delta * local_points[key])
+            normal = local_normals[key] + delta * local_normals[key]
+        else:
+            point = wp.transform_point(pose, local_points[key])
+            normal = wp.transform_vector(pose, local_normals[key])
         origin, e = _body_step(
             bodies[source],
             kinds,
