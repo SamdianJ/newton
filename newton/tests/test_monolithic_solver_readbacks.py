@@ -332,8 +332,10 @@ def reads_per_call(run, steps, state, control, dt, name):
     matches = contact_pipeline._TrialContactBuffers.matches
 
     def counted_matches(cache, *args, **kwargs):
+        before = calls[-1] if depth[0] else 0
         result = matches(cache, *args, **kwargs)
-        if depth[0] and not result:
+        # A miss that compared the inputs read once (a structural mismatch returns before any read).
+        if depth[0] and not result and calls[-1] > before:
             misses[-1] += 1
         return result
 

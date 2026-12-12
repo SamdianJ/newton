@@ -252,7 +252,8 @@ def test_publication_checkpoint_identity(test, device):
 def test_inplace_publication_rollback_restores_every_owner(test, device):
     """A failure after an in-place step has copied its publication restores the step's original state in every
     owner: cable angles and their history, tet and cloth particles, rigid bodies with contact and friction history.
-    The step without the failure changes that state, so the restore is not vacuous."""
+    Every published and history array is overwritten before the failure, so the restore is not vacuous; the step
+    without the failure moves the physical state (positions or angles)."""
     for name, build in (("cable", cable), ("tet", tet), ("cloth", cloth), ("rigid", rigid)):
         for precision in ("fp64", "fp32"):
             with test.subTest(scene=name, precision=precision):
@@ -279,7 +280,11 @@ def test_inplace_publication_rollback_restores_every_owner(test, device):
                 run.step(state, state, control, dt=dt)
                 test.assertFalse(run.last_stats.rolled_back, run.last_stats)
                 published = snapshot(state)
-                test.assertTrue(any(not np.array_equal(published[key], value) for key, value in expected.items()), name)
+                physical = ("particle_q", "body_q", "joint_q", "history.cable_theta")
+                moved = [
+                    key for key in physical if key in published and not np.array_equal(published[key], expected[key])
+                ]
+                test.assertTrue(moved, name)
 
 
 class TestCoupledProduction(unittest.TestCase):

@@ -458,7 +458,13 @@ def test_spatial_order_failure(test, device):
     run, state, batch, spatial = spatial_fixture(device, "chain")
     inputs, options = native_inputs(run, state)
     legacy = run._contact.legacy_count
-    for ids, bit in (([1, 0, 2], 32), ([0, 1, 1], 32), ([0, 1, run._contact.count], 2)):
+    # (identities, record bits set, record bits clear): out of order (32) apart from duplicates (8, as the stream
+    # reports them) and out of range (2); only the order is reported as code bit 7.
+    for ids, present, absent in (
+        ([1, 0, 2], 32, 2 | 8),
+        ([0, 1, 1], 8, 2 | 32),
+        ([0, 1, run._contact.count], 2, 8 | 32),
+    ):
         with test.subTest(ids=ids):
             values = np.asarray(ids, dtype=np.uint64)
             spatial.identities[: len(values)].assign(values)
@@ -467,9 +473,9 @@ def test_spatial_order_failure(test, device):
             spatial.check()
             batch.evaluate(*inputs, dt=0.001, selection=spatial, **options)
             flags = int(batch.pool.records.flags.numpy()[0])
-            test.assertTrue(flags & bit, flags)
-            test.assertFalse(flags & (34 - bit), flags)
-            test.assertEqual(bool(int(batch.flags.numpy()[2]) & 128), bit == 32)
+            test.assertEqual(flags & present, present, flags)
+            test.assertFalse(flags & absent, flags)
+            test.assertEqual(bool(int(batch.flags.numpy()[2]) & 128), present == 32)
     test.assertGreater(legacy, 2)
 
     for precision in ("fp64", "fp32"):
@@ -492,6 +498,9 @@ def test_spatial_order_failure(test, device):
             stats = run.last_stats
             test.assertTrue(spans)
             test.assertTrue(stats.rolled_back, stats)
+            # A pool failure of its own: no restart from the step start (S-003), the step fails as before.
+            test.assertEqual(stats.status, run.Status.NONFINITE, stats)
+            test.assertEqual(run._metrics["predictor_fallbacks"], 0)
             test.assertTrue(stats.failure_reason.startswith("Invalid contact geometry: [2, "), stats.failure_reason)
             test.assertIn("contact identities out of order", stats.failure_reason)
 

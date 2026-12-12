@@ -1008,9 +1008,8 @@ def test_restart_trigger_table(test, device):
                 for code in range(1, 6):
                     status = binding[2].get(code, SolverMonolithic.Status.NONFINITE)
                     values = (code, 0, 1 << code)
-                    error = _StepFailure(
-                        status, f"{binding[3]}: {list(values)}", check=binding, code=code, values=values
-                    )
+                    message = "Invalid contact geometry" if callable(binding[3]) else binding[3]
+                    error = _StepFailure(status, f"{message}: {list(values)}", check=binding, code=code, values=values)
                     expected = producer.name == "contact" and index == 0 and code in restart
                     test.assertEqual(
                         problem.contact_geometry_failure(error), expected, f"{producer.name} check {index} code {code}"
@@ -1033,6 +1032,7 @@ def test_restart_trigger_table(test, device):
             (5, (5, 0, 40), False, False),  # code 3 (capacity) hidden behind code 5
             (5, (5, 0, 48), False, False),  # code 4 (assembly) hidden behind code 5
             (2, (2, -1, 68), False, False),  # a pool failure no sample reports
+            (2, (2, -1, 4 | 64 | 128), False, False),  # identities out of order (a pool failure of its own)
             (2, (2, 0, 4), True, False),  # a nonfinite residual or another failed check in the same evaluation
             (2, None, False, False),  # no reported codes
             (2, (2, 0), False, False),
