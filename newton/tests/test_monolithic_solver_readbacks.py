@@ -381,7 +381,8 @@ def bounded_reads(test, device, name, limits):
         for precision in ("fp64", "fp32"):
             with test.subTest(scene=scene, precision=precision):
                 run, state, control, dt, steps = ROUND_SCENES[scene](device, precision)
-                calls, total = reads_per_call(run, steps, state, control, dt, name)
+                # Twice the scene's steps: on CUDA the first ones capture their graph variants.
+                calls, total = reads_per_call(run, 2 * steps, state, control, dt, name)
                 test.assertGreaterEqual(2 * len(calls), total, f"{len(calls)} of {total} calls without a capture")
                 test.assertLessEqual(max(calls), limit, calls)
 
@@ -523,9 +524,10 @@ def test_two_reads_per_assembly_and_assessment(test, device):
 
 
 def test_assembly_failures_keep_their_order(test, device):
-    """An assembly flag, an invalid triplet, nonfinite built values and a failed scaling fail the step with their
-    own status and reason; with several, the first in the original order (flag, triplets, built values, scaling)
-    reports. A failed round leaves no valid scaling: the scaled operator refuses to run."""
+    """An assembly flag, a buffer overflow, an invalid triplet (index or value), a failed BSR build, nonfinite built
+    values and a failed scaling fail the step with their own status and reason, word for word as before their reads
+    were batched; with several, the first in the original order (flag, buffer counts, triplets, build, built values,
+    scaling) reports. A failed round leaves no valid scaling: the scaled operator refuses to run."""
 
     def assembly_flag(run):
         problem = run._problem
@@ -541,16 +543,31 @@ def test_assembly_failures_keep_their_order(test, device):
             ),
         ]
 
-    def triplet(run):
+    def before_finalize(run, action):
         linear = run._linear
         finalize = linear.finalize_assembly
 
-        def out_of_range(*args, **kwargs):
-            # A fixed-slot kernel writes raw arrays; the first global triplet now names no row.
-            linear._global.rows[:1].fill_(-1)
+        def hooked(*args, **kwargs):
+            action(linear)
             return finalize(*args, **kwargs)
 
-        return [patch.object(linear, "finalize_assembly", out_of_range)]
+        return [patch.object(linear, "finalize_assembly", hooked)]
+
+    def triplet(run):
+        # A fixed-slot kernel writes raw arrays; the first global triplet now names no row.
+        return before_finalize(run, lambda linear: linear._global.rows[:1].fill_(-1))
+
+    def triplet_value(run):
+        return before_finalize(run, lambda linear: linear._global.values[:1].fill_(float("nan")))
+
+    def overflow(run):
+        return before_finalize(run, lambda linear: linear._global.count.fill_(linear._global.capacity + 1))
+
+    def build_failure(run):
+        return [
+            patch.object(reduction, "build", side_effect=RuntimeError("injected build failure"))
+            for reduction in run._linear._fixed_bsr or ()
+        ]
 
     def built_values(run):
         linear = run._linear
@@ -578,17 +595,25 @@ def test_assembly_failures_keep_their_order(test, device):
             patches.append(patch.object(linear, name, failed))
         return patches
 
+    nonfinite = "NONFINITE"
     cases = (
-        ("assembly flag", (assembly_flag,), "injected assembly flag"),
-        ("triplet", (triplet,), "TRIPLET_INDEX_OUT_OF_RANGE"),
-        ("built values", (built_values,), "NONFINITE_CONTRIBUTION"),
-        ("scaling", (scaling,), "INVALID_DIAGONAL"),
-        ("flag before triplet", (assembly_flag, triplet), "injected assembly flag"),
-        ("flag before built values", (assembly_flag, built_values), "injected assembly flag"),
-        ("built values before scaling", (built_values, scaling), "NONFINITE_CONTRIBUTION"),
+        ("assembly flag", (assembly_flag,), nonfinite, "injected assembly flag"),
+        ("overflow", (overflow,), "CONTACT_OVERFLOW", "GLOBAL_TRIPLET_OVERFLOW"),
+        ("triplet", (triplet,), nonfinite, "TRIPLET_INDEX_OUT_OF_RANGE"),
+        ("triplet value", (triplet_value,), nonfinite, "NONFINITE_CONTRIBUTION"),
+        ("build failure", (build_failure,), nonfinite, "BSR_BUILD_FAILURE"),
+        ("built values", (built_values,), nonfinite, "NONFINITE_CONTRIBUTION"),
+        ("scaling", (scaling,), nonfinite, "INVALID_DIAGONAL"),
+        ("flag before overflow", (assembly_flag, overflow), nonfinite, "injected assembly flag"),
+        ("flag before triplet", (assembly_flag, triplet), nonfinite, "injected assembly flag"),
+        ("overflow before triplet", (overflow, triplet), "CONTACT_OVERFLOW", "GLOBAL_TRIPLET_OVERFLOW"),
+        # Checked before the build: built values would otherwise overwrite the triplet status.
+        ("triplet before built values", (triplet, built_values), nonfinite, "TRIPLET_INDEX_OUT_OF_RANGE"),
+        ("flag before built values", (assembly_flag, built_values), nonfinite, "injected assembly flag"),
+        ("built values before scaling", (built_values, scaling), nonfinite, "NONFINITE_CONTRIBUTION"),
     )
     for precision in ("fp64", "fp32"):
-        for name, injections, reason in cases:
+        for name, injections, status, reason in cases:
             with test.subTest(precision=precision, case=name):
                 run, state, control, dt, _ = coupled(device, precision)
                 before = state.joint_q.numpy().copy()
@@ -599,8 +624,8 @@ def test_assembly_failures_keep_their_order(test, device):
                     run.step(state, state, control, dt=dt)
                 stats = run.last_stats
                 test.assertTrue(stats.rolled_back, stats)
-                test.assertEqual(stats.status, run.Status.NONFINITE, stats)
-                test.assertIn(reason, stats.failure_reason)
+                test.assertEqual(stats.status, run.Status[status], stats)
+                test.assertEqual(stats.failure_reason, reason)
                 np.testing.assert_array_equal(state.joint_q.numpy(), before)
                 linear = run._linear
                 test.assertFalse(linear._scaling_valid)
