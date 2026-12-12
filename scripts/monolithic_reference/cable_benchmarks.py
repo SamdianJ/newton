@@ -12,7 +12,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 import newton
 
 from .cable_analytic import cantilever_deflection, localized_helix
-from .numerical_gates import block_norms, gate_floor
+from .numerical_gates import block_norms, blocks, gate_floor
 
 RECIPES = json.loads(Path(__file__).with_name("cable_recipes.json").read_text())
 
@@ -141,6 +141,7 @@ class CableBenchmark:
             self.state._monolithic_coupled.cable_ref_twist.assign(phi)
             self.solver.reset_state(self.state, dt=self.dt)
         # Raw block L2 residuals and their ratios to max(gate, precision floor L2).
+        self.balance_history = []
         self.maximum_residual = {"position": 0.0, "theta": 0.0, "position_excess": 0.0, "theta_excess": 0.0}
 
     def step(self):
@@ -165,13 +166,30 @@ class CableBenchmark:
         self.steps = step
         residual = self.solver.last_stats.variational["residual"]
         floor = gate_floor(self.solver)
+        balance = {"step": step, "iterations": self.solver.last_stats.nonlinear_iterations}
         for part, group in (("position", "x"), ("theta", "theta")):
             value, rounding = block_norms(self.solver, residual, floor, f"cable_0_{group}")
             gate = r["gates"][f"raw_{part}_residual"]
+            if not np.isfinite(value) or not np.isfinite(rounding):
+                raise AssertionError(f"Nonfinite {part} balance at step {step}")
+            balance[part] = value
+            balance[part + "_floor"] = rounding
             self.maximum_residual[part] = max(self.maximum_residual[part], value)
             self.maximum_residual[part + "_excess"] = max(
                 self.maximum_residual[part + "_excess"], value / max(gate, rounding)
             )
+
+        if self.kind == "localized_helix":
+            rows = dict(blocks(self.solver))["cable_0_x"]
+            values = np.abs(np.asarray(residual)[rows])
+            worst = int(values.argmax())
+            balance.update(
+                row=int(np.arange(len(residual))[rows][worst]),
+                max_r=float(values[worst]),
+                tau=float(self.solver._criterion.tau.numpy()[rows][worst]),
+                reference_max=float(np.max(np.abs(self.solver._reference_device.numpy()[rows]))),
+            )
+            self.balance_history.append(balance)
 
     def restore_checkpoint(self, path):
         """Replace the solver with a fresh instance and continue the same experiment."""
@@ -266,24 +284,41 @@ class CableBenchmark:
         result = self.metrics()
         if not result["complete"]:
             raise AssertionError(f"Incomplete {self.kind}: {self.steps}/{self.total_steps}")
-        if not all(np.isfinite(value) for value in result.values()):
-            raise AssertionError("Nonfinite cable benchmark metrics")
-        approximation = {
-            "relative_tip_error",
-            "relative_centerline_error",
-            "envelope_max_error",
-            "relative_torque_error",
-            "writhe_turn_error",
-        }
-        # Residual gates admit each block up to the solver's precision floor.
-        floored = {"raw_position_residual", "raw_theta_residual"}
-        failures = {
-            k: (result[k], limit)
-            for k, limit in self.recipe["gates"].items()
-            if k in result
-            and (result[k + "_excess"] > 1 if k in floored else result[k] > limit)
-            and (accuracy or k not in approximation)
-        }
-        if failures:
-            raise AssertionError(failures)
-        return result
+        return check_metrics(self.recipe, result, accuracy=accuracy)
+
+
+def check_metrics(recipe, result, *, accuracy):
+    """Apply the same frozen single-case gates to live and archived metrics."""
+    if not all(np.isfinite(value) for value in result.values()):
+        raise AssertionError("Nonfinite cable benchmark metrics")
+    approximation = {
+        "relative_tip_error",
+        "relative_centerline_error",
+        "envelope_max_error",
+        "relative_torque_error",
+        "writhe_turn_error",
+    }
+    # Residual gates admit each block up to the solver's precision floor.
+    floored = {"raw_position_residual", "raw_theta_residual"}
+    # Mesh and EA comparisons are made by the matrix runner across multiple runs.
+    required = recipe["gates"].keys() - {
+        "refinement_ratio",
+        "finite_EA_response_change",
+        "finite_EA_refinement_ratio",
+    }
+    if not accuracy:
+        required -= approximation
+    required.update(k + "_excess" for k in floored & required)
+    missing = required - result.keys()
+    if missing:
+        raise AssertionError(f"Missing cable gates: {sorted(missing)}")
+    failures = {
+        k: (result[k], limit)
+        for k, limit in recipe["gates"].items()
+        if k in result
+        and (result[k + "_excess"] > 1 if k in floored else result[k] > limit)
+        and (accuracy or k not in approximation)
+    }
+    if failures:
+        raise AssertionError(failures)
+    return result

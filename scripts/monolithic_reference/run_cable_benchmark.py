@@ -16,7 +16,31 @@ import warp as wp
 import newton
 
 from .cable_benchmarks import CableBenchmark
+from .feature_verdict import run_identity
 from .numerical_gates import loaded_reference_modules
+
+
+def balance_peaks(rows, gates, steps):
+    """Locate the first excess and peak of each block using the frozen per-step floor."""
+    if len(rows) != steps or any(type(row["step"]) is not int or row["step"] != i for i, row in enumerate(rows, 1)):
+        raise ValueError("Incomplete cable balance history")
+    result = {}
+    for name in ("position", "theta"):
+        gate = gates[f"raw_{name}_residual"]
+        if not np.isfinite(gate) or gate <= 0:
+            raise ValueError(f"Invalid {name} gate")
+        peak = {"first_excess": None, "step": None, "ratio": 0.0}
+        for row in rows:
+            value, floor = row[name], row[name + "_floor"]
+            if not np.isfinite([value, floor]).all() or min(value, floor) < 0:
+                raise ValueError(f"Invalid {name} balance at step {row['step']}")
+            ratio = value / max(gate, floor)
+            if ratio > 1 and peak["first_excess"] is None:
+                peak["first_excess"] = row["step"]
+            if peak["step"] is None or ratio > peak["ratio"]:
+                peak.update(step=row["step"], ratio=ratio)
+        result[name] = peak
+    return result
 
 
 def main():
@@ -64,6 +88,8 @@ def main():
         "sha256": {str(f.relative_to(source)): hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
         "status": "INCOMPLETE",
     }
+    recipe = Path(__file__).with_name("cable_recipes.json")
+    receipt["identity"] = run_identity(newton.__file__, recipe)
     progress = None
     if args.resume:
         previous = json.loads((args.output / "receipt.json").read_text())
@@ -71,6 +97,8 @@ def main():
             raise ValueError("A failed experiment cannot be resumed into an acceptance PASS")
         # The progress cadence only decides where a run can be resumed, like the step limit.
         ignored = {"output", "resume", "max_steps", "progress_every"}
+        if previous.get("identity") != receipt["identity"] or previous.get("identity_end") != receipt["identity"]:
+            raise ValueError("Resume requires identical source identity before and after the previous run")
         if previous["sha256"] != receipt["sha256"] or any(
             previous["arguments"].get(k) != v for k, v in receipt["arguments"].items() if k not in ignored
         ):
@@ -79,6 +107,8 @@ def main():
         if hashlib.sha256((args.output / "progress.npz").read_bytes()).hexdigest() != progress["checkpoint_sha256"]:
             raise ValueError("Progress checkpoint and metadata do not match")
         receipt["resumed_from_step"] = progress["step"]
+        if "checkpoint" in previous:
+            receipt["checkpoint"] = previous["checkpoint"]
     (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     start = time.perf_counter()
     elapsed = 0.0 if progress is None else progress["seconds"]
@@ -100,10 +130,24 @@ def main():
             case.solver.load_checkpoint(case.state, args.output / "progress.npz")
             case.steps = progress["step"]
             case.maximum_residual = progress["maximum_residual"]
+            if args.kind == "localized_helix":
+                case.balance_history = progress["balance_history"]
+                peaks = balance_peaks(case.balance_history, case.recipe["gates"], case.steps)
+                for name, peak in peaks.items():
+                    if (
+                        peak["ratio"] != case.maximum_residual[name + "_excess"]
+                        or max(row[name] for row in case.balance_history) != case.maximum_residual[name]
+                    ):
+                        raise ValueError("Checkpoint and cable balance history disagree")
         for _ in range(max(0, min(args.max_steps or case.total_steps, case.total_steps) - case.steps)):
             case.step()
             if case.steps == case.recipe["checkpoint_step"]:
-                case.restore_checkpoint(args.output / "checkpoint.npz")
+                checkpoint = args.output / "checkpoint.npz"
+                case.restore_checkpoint(checkpoint)
+                receipt["checkpoint"] = {
+                    "step": case.steps,
+                    "sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+                }
             if case.steps % args.progress_every == 0:
                 checkpoint = args.output / "progress.npz"
                 case.solver.save_checkpoint(case.state, checkpoint)
@@ -113,9 +157,13 @@ def main():
                     "maximum_residual": case.maximum_residual,
                     "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
                 }
+                if args.kind == "localized_helix":
+                    progress["balance_history"] = case.balance_history
                 (args.output / "progress.json").write_text(json.dumps(progress, indent=2) + "\n")
                 print(json.dumps({"step": case.steps, "seconds": progress["seconds"]}), flush=True)
         receipt["metrics"] = case.metrics()
+        if args.kind == "localized_helix":
+            receipt["balance_peaks"] = balance_peaks(case.balance_history, case.recipe["gates"], case.steps)
         if case.steps == case.total_steps:
             if case.segments == case.recipe["segments"][-1]:
                 case.check_final()
@@ -138,8 +186,13 @@ def main():
                 receipt["checkpoint_error"] = str(checkpoint_error)
         raise
     finally:
+        receipt["identity_end"] = run_identity(newton.__file__, recipe)
         receipt["seconds"] = elapsed + time.perf_counter() - start
         if case is not None:
+            if args.kind == "localized_helix":
+                history = args.output / "balance.json"
+                history.write_text(json.dumps(case.balance_history, allow_nan=False) + "\n")
+                receipt["balance_sha256"] = hashlib.sha256(history.read_bytes()).hexdigest()
             np.savez_compressed(
                 args.output / "final.npz",
                 positions=case.state.particle_q.numpy(),

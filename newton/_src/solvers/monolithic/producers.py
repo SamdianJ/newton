@@ -1148,6 +1148,14 @@ class ContactProducer(_Producer):
         diagnostics = {} if reference_mode else contact.evaluation_diagnostics()
         if not reference_mode:
             solver._variational["contact_pool"] = diagnostics
+            if solver._cloth_contact is not None:
+                # A later evaluation replaces contact_pool. Retain rejected trial counts too.
+                counts = solver._variational.setdefault(
+                    "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
+                )
+                counts["evaluations"] += 1
+                counts["dropped"] += diagnostics["dropped"]
+                counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
         if diagnostics.get("tainted", False):
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
 
@@ -1242,6 +1250,10 @@ class _ClothContactProducer(_Producer):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt)
         overflow, dropped, flags = (int(value) for value in contact.pool.status.numpy())
+        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
+        counts["evaluations"] += 1
+        counts["dropped"] += dropped
+        counts["overflow"] += overflow
         if overflow or dropped:
             raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete cloth contact evaluation")
         if flags:

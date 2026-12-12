@@ -144,6 +144,9 @@ def test_candidate_overflow_rollback(test, device, *, precision, graph):
             solver.step(state, state, solver.create_control(), dt=0.001)
             test.assertEqual(solver.last_stats.status, solver.Status.CONTACT_OVERFLOW)
             test.assertTrue(solver.last_stats.rolled_back)
+            counts = solver.last_stats.variational["cloth_contact_counts"]
+            test.assertGreater(counts["overflow"], 0)
+            test.assertEqual(counts["dropped"], 0)
             for key, value in before.items():
                 np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 
