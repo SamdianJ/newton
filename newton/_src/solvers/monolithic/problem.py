@@ -410,8 +410,14 @@ class _MonolithicProblem:
         wp.copy(solver._stats_residual, residual)
         solver._variational.update(objective_total=energy, residual=solver._stats_residual)
 
+    @property
+    def search_projects_contact(self):
+        """Whether Newton search assemblies project the contact tangent (``contact_search_tangent``); the
+        publication then checks the signed tangent in its own assembly."""
+        return self.solver._options.contact_search_tangent == "positive_semidefinite"
+
     def linearize(self, iteration, *, search=False):
-        project = search and self.solver._options.contact_search_tangent == "positive_semidefinite"
+        project = search and self.search_projects_contact
         return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):

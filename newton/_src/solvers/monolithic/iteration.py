@@ -201,8 +201,11 @@ def iterate(solver, dt):
         problem.record_residual(e, residual)
         if assessment.converged:
             # This round evaluated, assembled and assessed the iterate being published; the final validation
-            # reuses that instead of repeating it on the unchanged iterate (see ``_iterate_token``).
-            self._converged_energy, self._converged_token = e, self._iterate_token()
+            # reuses that instead of repeating it on the unchanged iterate (see ``_iterate_token``). A round
+            # assembled with the projected search tangent is not the signed tangent the publication checks: the
+            # final validation assembles and assesses again.
+            if not problem.search_projects_contact:
+                self._converged_energy, self._converged_token = e, self._iterate_token()
             return self.Status.SUCCESS
         if small:
             raise _StepFailure(
