@@ -1,11 +1,11 @@
 {
   "schema": "p10b-perf-protocol/2",
   "status": "DRAFT",
-  "note": "P10b timing protocol v2 (plan section 2; SYNC-2). It replaces v1 (baseline c6777eb53, frozen at abe55c18f) after the stage merged the trunk at 660675d5 (P11): the trunk brought the fork PR #3 performance work and changed the timing harness, so A moves to that trunk commit; the robot quick windows are bitwise identical before and after the merge (states and forces). DRAFT until the A/A noise is measured on the new A; the frozen copy perf_protocol_frozen_v2.json adds delta and is never edited to obtain a PASS. A is baseline_sha; the E3 chain starts at stage_start_sha. Harness modules (imported from a checkout outside the solver) that may differ between the baseline and the judged checkout are pinned in perf_harness_pins_v1.json, which changes with the PR that changes such a module. Each sample is a fresh process (perf_sample): a whole warm-up window, then the window timed from the same snapshot. A pair 'AB' runs A then B; its ratio is t_B / t_A. Items of kind quick are quick_cases_v1 ids; pr_e2e items are pr_e2e_cases_frozen_v1 ids. The breakdown scopes are the methods both sides have.",
+  "note": "P10b timing protocol v2 (plan section 2; SYNC-2). It replaces v1 (baseline c6777eb53, frozen at abe55c18f) after the stage merged the trunk at 660675d5 (P11): the trunk brought the fork PR #3 performance work and changed the timing harness, so A moves to that trunk commit; the robot quick windows are bitwise identical before and after the merge (states and forces). Timed on the cloud server's GPU (robofinals-005, an RTX 5880 Ada vGPU with 32 cores and no desktop load; the laptop's desktop and kernel threads made samples wait or be discarded), so every timing verdict of v2 comes from that machine. DRAFT until the A/A noise is measured on the new A; the frozen copy perf_protocol_frozen_v2.json adds delta and is never edited to obtain a PASS. A is baseline_sha; the E3 chain starts at stage_start_sha. Harness modules (imported from a checkout outside the solver) that may differ between the baseline and the judged checkout are pinned in perf_harness_pins_v1.json, which changes with the PR that changes such a module. Each sample is a fresh process (perf_sample): a whole warm-up window, then the window timed from the same snapshot. A pair 'AB' runs A then B; its ratio is t_B / t_A. Items of kind quick are quick_cases_v1 ids; pr_e2e items are pr_e2e_cases_frozen_v1 ids. The breakdown scopes are the methods both sides have.",
   "baseline_sha": "660675d52a5f8a4780a2fed2d63e7033ea116799",
   "stage_start_sha": "c6777eb533bdd2dc7f99e7618164beaf13d46ce4",
   "device": "cuda:0",
-  "gpu_name": "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+  "gpu_name": "NVIDIA RTX5880-Ada-48Q",
   "items": {
     "franka-grasp": {
       "kind": "quick",
@@ -258,11 +258,13 @@
     "total_max_cores": 4.0,
     "process_max_cores": 0.3,
     "steady": [
+      "AliYunDun",
+      "AliYunDunMonitor",
       "ToDesk",
-      "gnome-shell",
-      "Xorg"
+      "Xorg",
+      "gnome-shell"
     ],
-    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude \u51b3\u5b9a\uff0c\u5f85\u7528\u6237\u590d\u6838"
+    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude \u51b3\u5b9a\uff0c\u5f85\u7528\u6237\u590d\u6838 v2 on robofinals-005 (32 cores), idle 2026-12-12: about 0.1 core in total (a browser content process 0.04, the cloud monitoring agent AliYunDun 0.02, the rest below 0.01)."
   },
   "w6_gpu_busy_threshold": 0.8,
   "nsys": {
