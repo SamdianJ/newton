@@ -3775,6 +3775,7 @@
      "TestPerfTrace.test_chain_refuses_replaced_trace",
      "TestPerfTrace.test_chain_rejudges_the_record",
      "TestPerfTrace.test_chain_requires_requalification_by_pr_and_local_stage",
+     "TestPerfTrace.test_chain_starts_at_the_stage_start",
      "TestPerfTrace.test_chain_with_no_pr_is_fail",
      "TestPerfTrace.test_declared_delta_is_identical",
      "TestPerfTrace.test_declared_delta_must_happen",

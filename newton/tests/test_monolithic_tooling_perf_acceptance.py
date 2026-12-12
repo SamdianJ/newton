@@ -1236,6 +1236,14 @@ class TestPerfTrace(unittest.TestCase):
         with patch.object(pa, "is_ancestor", lambda a, b: False):
             self.assertNotEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], "PASS")
 
+    def test_chain_starts_at_the_stage_start(self):
+        """The chain starts at the protocol's stage_start_sha when it names one, not at the timing baseline."""
+        for start, verdict in ((PARENT, "PASS"), ("s" * 40, "FAIL")):
+            with self.subTest(start=start):
+                self.r = Records(self, protocol=draft() | {"stage_start_sha": start})
+                record = self.chain_record()
+                self.assertEqual(pa.e3_chain(self.declarations, [record], CHILD)["verdict"], verdict)
+
     def test_chain_with_no_pr_is_fail(self):
         self.declarations.write_text(json.dumps({"order": [], "prs": {}}))
         self.assertEqual(pa.e3_chain(self.declarations, [], A_HEAD)["verdict"], "FAIL")

@@ -16,8 +16,8 @@
     python -m scripts.monolithic_reference.perf_acceptance e3-chain --declarations FILE --head SHA --records E3 ...
     python -m scripts.monolithic_reference.perf_acceptance e4 --a DIR --b DIR --e1 RUN --expect-b SHA
 
-The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v1.json``; every
-other verdict uses ``fixtures/perf_protocol_frozen_v1.json``, which must equal the committed draft plus the delta
+The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v2.json``; every
+other verdict uses ``fixtures/perf_protocol_frozen_v2.json``, which must equal the committed draft plus the delta
 that its recorded A/A runs give again. Harness modules that legitimately differ between the baseline and the judged
 checkout are pinned in ``fixtures/perf_harness_pins_v1.json``. Each must be byte-identical to the judge's HEAD.
 
@@ -45,8 +45,8 @@ SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 FIXTURES = "scripts/monolithic_reference/fixtures"
-DRAFT = f"{FIXTURES}/perf_protocol_draft_v1.json"
-FROZEN = f"{FIXTURES}/perf_protocol_frozen_v1.json"
+DRAFT = f"{FIXTURES}/perf_protocol_draft_v2.json"
+FROZEN = f"{FIXTURES}/perf_protocol_frozen_v2.json"
 PINS = f"{FIXTURES}/perf_harness_pins_v1.json"
 TOOL_MODULES = "scripts/monolithic_reference/perf_"
 SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
@@ -986,8 +986,10 @@ REQUALIFICATION = {"pr": PR_CLEAN, "local-stage": STAGE_CLEAN}
 
 
 def e3_chain(declarations_path, records, head):
-    """From the baseline to ``head``, every PR is IDENTICAL to its parent (re-judged now from its bound traces), or
-    is declared numerics-changing and re-qualified at its own head by a CLEAN pr tier and a clean local stage run."""
+    """From the stage start (the protocol's ``stage_start_sha``, else its ``baseline_sha``) to ``head``, every PR is
+    IDENTICAL to its parent (re-judged now from its bound traces), or is declared numerics-changing and re-qualified
+    at its own head by a CLEAN pr tier and a clean local stage run. The timing baseline may move to a later trunk
+    commit; the chain still starts where the stage did."""
     findings = Findings()
     protocol = load_protocol(findings, frozen=True) or {}
     data = json.loads(Path(declarations_path).read_text())
@@ -1005,7 +1007,7 @@ def e3_chain(declarations_path, records, head):
             info = record.get(side) or {}
             if not info.get("path") or not Path(info["path"]).is_file() or sha256(info["path"]) != info.get("sha256"):
                 findings.add("REFUSED", f"{pr}: the {side} trace is missing or changed after the verdict")
-    previous = protocol.get("baseline_sha")
+    previous = protocol.get("stage_start_sha") or protocol.get("baseline_sha")
     for pr in order:
         entry = prs.get(pr) or {}
         pr_head = entry.get("head")
