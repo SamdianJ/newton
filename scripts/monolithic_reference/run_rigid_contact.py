@@ -16,7 +16,7 @@ import newton
 from newton._src.solvers.monolithic import inspection
 
 from .articulation_oracle import transform
-from .feature_verdict import run_identity
+from .feature_verdict import end_identity, run_identity, valid_publication
 
 DT = 0.002
 STEPS = 68
@@ -24,13 +24,35 @@ HALF = (0.05, 0.04)
 PRESET = Path(__file__).with_name("fixtures") / "rigid_pile_v1.json"
 
 
-def build(case, device, precision):
-    """Preserve body order, free-joint frames, zero margins and the preset's initial velocities."""
+def setup(case, device, precision):
+    """Bind the derived initial conditions and solver settings to the trajectory."""
     objects = json.loads(PRESET.read_bytes())["objects"]
     if case != "rigid-pile":
         objects = objects[:2]
     if case == "centered":
         objects[1]["pos"][0] = 0.0
+    return {
+        "case": case,
+        "objects": objects,
+        "device": device,
+        "precision": precision,
+        "dt": DT,
+        "options": {
+            "friction_velocity_scale": 0.01,
+            "contact_stiffness": 1e7,
+            "friction_coefficient": 0.5,
+            "publish_policy": "current_iterate",
+            "alignment_policy": "guard",
+            "newton_max_iterations": 20,
+            "pcg_mode": SolverMonolithic.PCGMode.PRODUCTION.value,
+            "use_cuda_graph": device.startswith("cuda"),
+        },
+    }
+
+
+def build(case, device, precision):
+    """Preserve body order, free-joint frames, zero margins and the preset's initial velocities."""
+    config = setup(case, device, precision)
     b = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     b.add_shape_plane(
         body=-1,
@@ -39,7 +61,7 @@ def build(case, device, precision):
         cfg=b.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=False),
         label="ground",
     )
-    for obj in objects:
+    for obj in config["objects"]:
         # For these four poses the only nonzero angles are x and z, in intrinsic XYZ order.
         x, _, z = np.deg2rad(obj["rot"]) / 2
         sx, cx, sz, cz = np.sin(x), np.cos(x), np.sin(z), np.cos(z)
@@ -59,18 +81,9 @@ def build(case, device, precision):
         start = b.joint_qd_start[joint]
         b.joint_qd[start : start + 6] = obj["lin_vel"] + obj["ang_vel"]
     model = b.finalize(device=device)
-    solver = SolverMonolithic(
-        model,
-        friction_velocity_scale=0.01,
-        contact_stiffness=1e7,
-        friction_coefficient=0.5,
-        publish_policy="current_iterate",
-        alignment_policy="guard",
-        newton_max_iterations=20,
-        precision=SolverMonolithic.Precision(precision),
-        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
-        use_cuda_graph=model.device.is_cuda,
-    )
+    options = config["options"].copy()
+    options["pcg_mode"] = SolverMonolithic.PCGMode(options["pcg_mode"])
+    solver = SolverMonolithic(model, precision=SolverMonolithic.Precision(precision), **options)
     return model, solver
 
 
@@ -116,9 +129,9 @@ def judge(rows, initial_energy):
     if not np.isfinite(initial_energy) or initial_energy <= 0:
         failures.append("invalid initial energy")
     for row in rows:
-        if row["converged"] != (row["status"] == "success"):
+        if not valid_publication(row["status"], row["converged"]):
             failures.append("inconsistent publication")
-        if row["rollback"] or not row["advanced"] or row["step_motion"] <= 0:
+        if row["rollback"] is not False or row["advanced"] is not True or row["step_motion"] <= 0:
             failures.append("no progress")
         values = [row[k] for k in ("energy", "penetration", "step_motion")]
         if not np.isfinite(values).all() or min(values) < 0:
@@ -162,7 +175,12 @@ def main():
                 for key, value in snapshot["arrays"].items()
                 if snapshot["schema"]["fields"][key]["binding"] == "state"
             }
+            if step == 1:
+                row["setup"] = setup(args.case, str(model.device), solver.precision.value)
+                row["initial_energy"] = initial["energy"]
+                row["initial_position"] = previous.tolist()
             row.update(
+                position=pos.tolist(),
                 state_hash=hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest(),
                 step=step,
                 step_motion=motion,
@@ -191,7 +209,7 @@ def main():
         "initial_energy": initial["energy"],
         "source_sha": identity["source_sha"],
         "identity": identity,
-        "identity_end": run_identity(newton.__file__, PRESET),
+        "identity_end": end_identity(newton.__file__, PRESET),
         "steps_sha256": hashlib.sha256((args.output / "steps.jsonl").read_bytes()).hexdigest(),
         "converged": sum(r["converged"] for r in rows),
         "rollbacks": [r["step"] for r in rows if r["rollback"]],

@@ -550,8 +550,13 @@ def evaluate(run, gates):
     # Missing receipt fields count as unclean: a receipt must show a clean, unchanged tree.
     source_clean = run.manifest.get("git_status") == "" and run.manifest.get("source_files_changed_during_run") == []
     # The E2E method parameters are those of the frozen sidecar, key for key (PR3, K4).
-    method_frozen = method == "cable-contact" and run.manifest["scene"].get("method_config") == json.loads(
-        FROZEN_METHOD.read_text()
+    method_path = run.manifest["arguments"].get("method_config")
+    method_frozen = (
+        method == "cable-contact"
+        and bool(method_path)
+        and run.manifest.get("source_files_sha256", {}).get(method_path)
+        == hashlib.sha256(FROZEN_METHOD.read_bytes()).hexdigest()
+        and run.manifest["scene"].get("method_config") == json.loads(FROZEN_METHOD.read_text())
     )
     gated = scene in penetration_gate["scenes"]
     verdict = "PASS" if complete and all(g["pass"] for g in gate_results.values()) else "FAIL"

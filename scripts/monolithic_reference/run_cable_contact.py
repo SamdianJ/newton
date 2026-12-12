@@ -98,7 +98,8 @@ def execute(args):
     files = sorted((source / "newton/_src/solvers/monolithic").glob("*.py"))
     files += [*sorted(Path(__file__).parent.glob("*.py")), args.recipe.resolve()]
     if args.method_config is not None:
-        files.append(args.method_config.resolve())
+        args.method_config = args.method_config.resolve()
+        files.append(args.method_config)
     hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     (args.output / "dirty.patch").write_text(git("diff", "--binary", "HEAD"))
     manifest = {

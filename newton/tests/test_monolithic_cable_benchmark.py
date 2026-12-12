@@ -78,6 +78,12 @@ class TestMonolithicCableBenchmark(unittest.TestCase):
 
             run("resumed", "--max-steps", "2")
             self.assertEqual(json.loads((root / "resumed/progress.json").read_text())["step"], 2)
+            # A killed worker leaves the starting receipt and a complete progress checkpoint.
+            receipt = root / "resumed/receipt.json"
+            interrupted = json.loads(receipt.read_text())
+            interrupted["status"] = "INCOMPLETE"
+            interrupted.pop("identity_end", None)
+            receipt.write_text(json.dumps(interrupted))
             run("resumed", "--resume", "--max-steps", "3")
             run("continuous", "--max-steps", "3")
             receipt = root / "resumed/receipt.json"
@@ -118,6 +124,11 @@ class TestMonolithicCableBenchmark(unittest.TestCase):
             receipt.write_text(json.dumps(record))
             self.assertIn("failed experiment cannot be resumed", reject())
             receipt.write_bytes(original)
+            metadata = root / "resumed/progress.json"
+            raw = metadata.read_bytes()
+            metadata.write_text(json.dumps(json.loads(raw) | {"step": 1}))
+            self.assertIn("Progress was modified", reject())
+            metadata.write_bytes(raw)
             checkpoint = root / "resumed/progress.npz"
             checkpoint.write_bytes(checkpoint.read_bytes() + b"corrupted")
             self.assertIn("checkpoint and metadata do not match", reject())

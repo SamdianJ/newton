@@ -166,7 +166,11 @@ class CableBenchmark:
         self.steps = step
         residual = self.solver.last_stats.variational["residual"]
         floor = gate_floor(self.solver)
-        balance = {"step": step, "iterations": self.solver.last_stats.nonlinear_iterations}
+        balance = {
+            "step": step,
+            "iterations": self.solver.last_stats.nonlinear_iterations,
+            "converged": self.solver.last_stats.converged,
+        }
         for part, group in (("position", "x"), ("theta", "theta")):
             value, rounding = block_norms(self.solver, residual, floor, f"cable_0_{group}")
             gate = r["gates"][f"raw_{part}_residual"]
@@ -183,10 +187,11 @@ class CableBenchmark:
             rows = dict(blocks(self.solver))["cable_0_x"]
             values = np.abs(np.asarray(residual)[rows])
             worst = int(values.argmax())
+            tau = floor if self.solver.precision == self.solver.Precision.FP32 else self.solver._criterion.tau.numpy()
             balance.update(
                 row=int(np.arange(len(residual))[rows][worst]),
                 max_r=float(values[worst]),
-                tau=float(self.solver._criterion.tau.numpy()[rows][worst]),
+                tau=float(tau[rows][worst]),
                 reference_max=float(np.max(np.abs(self.solver._reference_device.numpy()[rows]))),
             )
             self.balance_history.append(balance)

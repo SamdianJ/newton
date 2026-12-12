@@ -85,6 +85,25 @@ def run_identity(newton_path, *inputs):
     }
 
 
+def end_identity(newton_path, *inputs):
+    """Keep the original failure record even when a source or input disappeared."""
+    try:
+        return run_identity(newton_path, *inputs)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        return {"clean": False, "error": str(error)}
+
+
+def valid_publication(status, converged):
+    """Mirror the solver's current-iterate publication policy."""
+    if converged is True:
+        return status == "success"
+    return converged is False and status in (
+        "nonlinear_max_iterations",
+        "nonlinear_stagnation",
+        "regularization_exhausted",
+    )
+
+
 def _number(value):
     """A JSON-safe value: non-finite floats become their string names."""
     if isinstance(value, float) and not math.isfinite(value):
@@ -166,7 +185,11 @@ def _cloth(data):
         ),
         "hard_failures": _gate(None if hard is None else hard == 0 and not data.get("error"), hard, 0),
     }
-    if "contact_audit" in data or ("attempted_requests" in data and data.get("method") != "off"):
+    if (
+        "contact_audit" in data
+        or data.get("method") == "point-cloud"
+        or ("attempted_requests" in data and data.get("method") != "off")
+    ):
         audit = data.get("contact_audit")
         drops = ("shape_dropped", "query_dropped", "cloth_dropped", "cloth_overflow")
         gates["contact_coverage"] = _gate(
@@ -174,7 +197,7 @@ def _cloth(data):
             and type(audit.get("steps")) is int
             and audit["steps"] == data.get("planned_steps")
             and audit["steps"] > 0
-            and data.get("attempted_requests", audit["steps"]) == audit["steps"]
+            and data.get("attempted_requests", None if "method" in data else audit["steps"]) == audit["steps"]
             and all(type(counts.get(k)) is int and counts[k] >= 0 for k in ("CONVERGED", "STOPPED_ACCEPTED"))
             and counts["CONVERGED"] + counts["STOPPED_ACCEPTED"] == audit["steps"]
             and all(type(audit.get(k)) is int and audit[k] == 0 for k in drops)
