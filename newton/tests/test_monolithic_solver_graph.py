@@ -80,10 +80,12 @@ def test_segment_additive_capture(test, device):
 
 
 def test_segments_continuous(test, device):
-    """Match optional linear segments to PCG-only graphs across loads and dt changes."""
+    """Match the linear segments bit for bit to the same linear work launched eagerly, across loads and dt changes."""
     scenes = [build_contact_free_coupled_fixture(device, pcg_mode="production", use_cuda_graph=True) for _ in range(2)]
     cache = _SegmentGraphCache(device, enabled=True)
     scenes[0][1]._linear._segment_graphs = cache
+    # The solver gives the linear workspace its graph cache in the CUDA graph mode; the baseline launches eagerly.
+    scenes[1][1]._linear._segment_graphs = None
     for index in range(16):
         dt = 0.001 if index < 8 else 0.002
         for fixture, solver in scenes:
@@ -93,7 +95,7 @@ def test_segments_continuous(test, device):
         first, second = (coupled.snapshot(fixture.state) for fixture, _ in scenes)
         test.assertEqual(first.keys(), second.keys())
         for name in first:
-            np.testing.assert_allclose(first[name], second[name], rtol=2e-5, atol=2e-6, err_msg=name)
+            np.testing.assert_array_equal(first[name], second[name], err_msg=name)
     test.assertEqual(set(cache.captures), {"assembly_initialize", "scaling", "factor"})
     test.assertGreater(cache.replays["assembly_initialize"], cache.captures["assembly_initialize"])
     test.assertEqual(cache.captures["assembly_initialize"], 1)
