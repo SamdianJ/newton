@@ -165,6 +165,27 @@ def test_linear_segments_match_eager_linear_work(test, device):
                     test.assertGreater(graphs.replays[segment], graphs.captures[segment], segment)
 
 
+def test_regularized_factorization_runs_eagerly(test, device):
+    """Only the unregularized preconditioner factorization runs as a segment graph. The regularization value keys
+    its graph, and rounds that climb the regularization ladder (eight values; the cache keeps six graphs per
+    segment) would recapture the factorization in turn: a recorded Sharpa window captured 229 factorization graphs
+    in 270 steps."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            run, state, control, dt, steps = coupled(device, precision)
+            run._config = dataclasses.replace(run._config, regularization_values=(1e-6, 1e-5))
+            regularizations = []
+            for _ in range(steps):
+                run.step(state, state, control, dt=dt)
+                test.assertTrue(run.last_stats.converged, run.last_stats)
+                regularizations.append(run.last_stats.lambda_value)
+            # Newton directions were factored, each with a regularization.
+            test.assertIn(1e-6, regularizations)
+            segments = run._graphs.summary()["segments"]
+            test.assertNotIn("factor", sorted(segments))
+            test.assertIn("scaling", segments, sorted(segments))
+
+
 #: Eager launches per steady round: the assembly flags, each contact interaction's triplet reservation and copy, the
 #: counts packet and the triplet check of each nonempty buffer before the counts are read; the dynamic diagonal,
 #: rounding, row tolerances, assessment flattening and fixed-BSR status publication after. FP64 also checks its built
@@ -195,6 +216,7 @@ devices = [device for device in get_test_devices() if wp.get_device(device).is_c
 for function in (
     test_linear_segments_run_as_graphs,
     test_linear_segments_match_eager_linear_work,
+    test_regularized_factorization_runs_eagerly,
     test_few_launches_per_round,
 ):
     add_function_test(TestMonolithicSolverLaunches, function.__name__, function, devices=devices)
