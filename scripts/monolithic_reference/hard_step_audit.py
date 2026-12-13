@@ -5,11 +5,16 @@
 
     PYTHONPATH=<checkout> python -m scripts.monolithic_reference.hard_step_audit run --case CASE \\
         --precision fp32 --output RECORD.json [--timing SAMPLE.json ...]
+    PYTHONPATH=<checkout> python -m scripts.monolithic_reference.hard_step_audit run --pr-case ID \\
+        --output RECORD.json
     python -m scripts.monolithic_reference.hard_step_audit classify RECORD.json [--timing SAMPLE.json ...] \
         [--output SUMMARY.json]
 
 ``run`` steps the checkout's quick window from its frozen snapshot and records, per step, the publication, the
-stop status and the per-attempt linear and line-search records of ``Stats.variational``. Step times are the
+stop status and the per-attempt linear and line-search records of ``Stats.variational``. With ``--pr-case`` it runs a
+frozen feature short E2E case of the pr tier (``run_pr_e2e``, in the case's precision) and records every step of the
+case's solver the same way; the record must hold the case's planned steps, and the case's own verdict (PASS or FAIL
+on its gates, judged by ``run_pr_e2e``) is carried into the summary. Step times are the
 synchronized ``solver.step`` wall times of this run, or, with ``--timing`` (``run`` or ``classify``), the per-step
 mean of ``perf_sample`` records of the same window (a quiet, uninstrumented timing).
 
@@ -67,7 +72,7 @@ from pathlib import Path
 SCHEMA = "p10b-hard-step-audit/2"
 TOOL = Path(__file__).resolve()
 #: Scene and snapshot modules ``run`` uses; they must come from the audited checkout.
-SCENE_MODULES = ("quick_manifest", "quick_scenes", "run_quick_regression", "state_snapshots")
+SCENE_MODULES = ("quick_manifest", "quick_scenes", "run_quick_regression", "state_snapshots", "run_pr_e2e")
 CAUSES = (
     "pcg_nonpositive",
     "direction_posterior",
@@ -168,6 +173,55 @@ def collect(case_id, precision, device="cuda:0"):
     }
 
 
+def collect_pr_case(case_id, device="cuda:0"):
+    """Run the frozen pr short E2E case ``case_id`` and return the records of its solver's steps."""
+    import tempfile  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    import warp as wp  # noqa: PLC0415
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    from scripts.monolithic_reference import run_pr_e2e  # noqa: PLC0415
+
+    manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
+    case = next((c for c in manifest["cases"] if c["id"] == case_id), None)
+    if case is None:
+        raise ValueError(f"pr case {case_id!r} is not in {run_pr_e2e.MANIFEST}")
+    records, solvers, original = [], [], SolverMonolithic.step
+
+    def recorded(solver, *args, **kwargs):
+        wp.synchronize_device(device)
+        start = time.perf_counter()
+        try:
+            return original(solver, *args, **kwargs)
+        finally:
+            wp.synchronize_device(device)
+            seconds = time.perf_counter() - start
+            if solver not in solvers:
+                solvers.append(solver)
+            stats = solver.last_stats
+            row = {"publication": (stats.variational or {}).get("publication_status")}
+            records.append(step_record(len(records) + 1, row, stats, seconds))
+
+    with tempfile.TemporaryDirectory() as folder, patch.object(SolverMonolithic, "step", recorded):
+        receipt = run_pr_e2e.run_case(case, Path(folder), device=device)
+    if receipt["status"] == "ERROR":
+        raise RuntimeError(f"pr case {case_id}: {receipt.get('error')}")
+    if len(solvers) != 1:
+        raise ValueError(f"pr case {case_id} stepped {len(solvers)} solvers; the audit reads one")
+    solver = solvers[0]
+    return {
+        "case": f"pr/{case_id}",
+        "precision": case["precision"],
+        "device": device,
+        "expected_steps": case["steps"],
+        "pr_case_status": receipt["status"],
+        "line_search_max_iterations": solver.line_search_max_iterations,
+        "regularization_values": list(solver._config.regularization_values),
+        "records": records,
+    }
+
+
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -220,12 +274,14 @@ def check_identity(found):
         raise ValueError(f"scene modules imported from outside {found['checkout']}: {outside}")
 
 
-def run_audit(case_id, precision, device="cuda:0"):
-    """``collect`` on a clean checkout, bound to its identity and to unchanged sources."""
+def run_audit(case_id, precision, device="cuda:0", *, pr_case=None):
+    """``collect`` (or ``collect_pr_case`` for ``pr_case``) on a clean checkout, bound to its identity and to
+    unchanged sources."""
     found = identity()
     check_identity(found)
     before = source_hashes(found["checkout"])
-    report = {"schema": SCHEMA, "identity": found, **collect(case_id, precision, device)}
+    records = collect_pr_case(pr_case, device) if pr_case is not None else collect(case_id, precision, device)
+    report = {"schema": SCHEMA, "identity": found, **records}
     report["source_unchanged"] = source_hashes(found["checkout"]) == before
     if not report["source_unchanged"]:
         raise ValueError(f"{found['checkout']}: sources changed while the window ran")
@@ -422,6 +478,8 @@ def classify(report, record_sha256=None):
         "tool_sha256": found.get("tool_sha256"),
         "source_unchanged": report["source_unchanged"],
         "case": report.get("case"),
+        # A pr short E2E case's own verdict (PASS or FAIL on its gates); its steps are complete either way.
+        "pr_case_status": report.get("pr_case_status"),
         "precision": report.get("precision"),
         "timing": report.get("timing", {"source": "audit run"}),
         "steps": len(records),
@@ -458,8 +516,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--case", required=True)
-    r.add_argument("--precision", choices=("fp32", "fp64"), required=True)
+    case = r.add_mutually_exclusive_group(required=True)
+    case.add_argument("--case")
+    case.add_argument("--pr-case")
+    r.add_argument("--precision", choices=("fp32", "fp64"))
     r.add_argument("--device", default="cuda:0")
     r.add_argument("--output", type=Path, required=True)
     r.add_argument("--timing", type=Path, nargs="+", default=[])
@@ -469,7 +529,9 @@ def main(argv=None):
     c.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.command == "run":
-        report = run_audit(args.case, args.precision, args.device)
+        if (args.case is not None) != (args.precision is not None):
+            parser.error("--case needs --precision; --pr-case takes the case's own precision")
+        report = run_audit(args.case, args.precision, args.device, pr_case=args.pr_case)
         if args.timing:
             apply_timing(report, args.timing)
         args.output.write_text(json.dumps(report, indent=1, default=_plain) + "\n")

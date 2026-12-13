@@ -6,11 +6,13 @@
 import json
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.monolithic_reference import hard_step_audit as audit
-from scripts.monolithic_reference import perf_acceptance
+from scripts.monolithic_reference import perf_acceptance, run_pr_e2e
 
 IDENTITY = {"checkout": "/ck", "checkout_head": "a" * 40, "checkout_status": "", "tool_sha256": "t" * 64}
 
@@ -305,6 +307,60 @@ class TestHardStepAudit(unittest.TestCase):
             paths[0].write_text(json.dumps({"status": "OK", "measurement": {"step_seconds": [1.0]}}))
             with self.assertRaisesRegex(ValueError, "1 step times for 2"):
                 audit.apply_timing(record, paths)
+
+
+class TestHardStepAuditPrCase(unittest.TestCase):
+    """``run --pr-case`` runs a frozen pr short E2E case and records every step of its solver."""
+
+    MANIFEST = types.MappingProxyType({"cases": ({"id": "demo", "precision": "fp64", "steps": 2},)})
+
+    def run_case(self, solvers=1, status="PASS", steps=None):
+        from newton.tests.test_monolithic_solver_final_validation import coupled  # noqa: PLC0415
+
+        def fake(case, output, *, device):
+            for _ in range(solvers):
+                run, state, control, dt, _ = coupled(device)
+                for _ in range(case["steps"] if steps is None else steps):
+                    run.step(state, state, control, dt=dt)
+            return {"status": status, "error": "broken" if status == "ERROR" else None}
+
+        with (
+            patch.object(run_pr_e2e, "load_manifest", return_value=self.MANIFEST),
+            patch.object(run_pr_e2e, "run_case", fake),
+        ):
+            return audit.collect_pr_case("demo", device="cpu")
+
+    def test_records_every_step_of_the_case_solver(self):
+        report = self.run_case()
+        self.assertEqual((report["case"], report["precision"], report["pr_case_status"]), ("pr/demo", "fp64", "PASS"))
+        self.assertEqual(report["expected_steps"], 2)
+        self.assertEqual([r["step"] for r in report["records"]], [1, 2])
+        self.assertTrue(all(r["publication"] == "CONVERGED" for r in report["records"]), report["records"])
+        self.assertTrue(all(r["trials"] for r in report["records"]))
+        summary = audit.classify({**report, "schema": audit.SCHEMA, "identity": {}, "source_unchanged": True}, "0" * 64)
+        self.assertEqual((summary["stopped_steps"], summary["pr_case_status"]), (0, "PASS"))
+
+    def test_a_failed_case_is_classified_and_a_short_one_refused(self):
+        report = {**self.run_case(status="FAIL"), "schema": audit.SCHEMA, "identity": {}, "source_unchanged": True}
+        self.assertEqual(audit.classify(report)["pr_case_status"], "FAIL")
+        report = {**self.run_case(steps=1), "schema": audit.SCHEMA, "identity": {}, "source_unchanged": True}
+        with self.assertRaisesRegex(ValueError, "1 of 2 window steps"):
+            audit.classify(report)
+
+    def test_refuses_an_error_several_solvers_and_an_unknown_case(self):
+        with self.assertRaisesRegex(RuntimeError, "broken"):
+            self.run_case(status="ERROR")
+        with self.assertRaisesRegex(ValueError, "stepped 2 solvers"):
+            self.run_case(solvers=2)
+        with patch.object(run_pr_e2e, "load_manifest", return_value=self.MANIFEST):
+            with self.assertRaisesRegex(ValueError, "not in"):
+                audit.collect_pr_case("other", device="cpu")
+
+    def test_cli_takes_the_case_precision(self):
+        with self.assertRaises(SystemExit):
+            audit.main(["run", "--pr-case", "demo", "--precision", "fp32", "--output", "x.json"])
+        with self.assertRaises(SystemExit):
+            audit.main(["run", "--case", "sharpa-close", "--output", "x.json"])
 
 
 if __name__ == "__main__":
