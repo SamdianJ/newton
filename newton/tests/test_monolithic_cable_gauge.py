@@ -322,6 +322,43 @@ def test_bent_straight_cable_pins_common_spin_production(test, device):
     test_bent_straight_cable_pins_common_spin(test, device, pcg_mode="production")
 
 
+def test_bound_judges_the_residual_without_the_pinned_mean(test, device, pcg_mode="diagnostic"):
+    """An FP32 evaluation judges each row's physical bound on the residual the criterion assesses: the one without
+    the pinned common spin's mean. Judged with the mean, a row inside its bound only before the removal ended the
+    Newton loop, and the final assessment of the same residual without the mean then failed the step instead of
+    iterating further (P10b PR-08c)."""
+    solver, force = _clamped_cable(
+        device, SolverMonolithic.Precision.FP32, (1.0, 2.0, 3.0), far_shape=True, pcg_mode=pcg_mode
+    )
+    state, control, dt = solver.create_state(dt=0.01), solver.create_control(), 0.01
+    state.particle_f.assign(force)
+    solver.step(state, state, control, dt=dt)
+    test.assertTrue(solver.last_stats.converged, solver.last_stats)
+    problem, criterion, gauges = solver._problem, solver._criterion, solver._gauges
+    with patch.object(gauges, "_remove_mean"):
+        problem.evaluate_accepted(dt, check_physical_bound=True)
+    with_mean = np.abs(solver._complete_r.numpy())
+    problem.evaluate_accepted(dt, check_physical_bound=True)
+    test.assertGreaterEqual(int(gauges.pins.numpy()[0]), 0, "the common spin is pinned")
+    without_mean = np.abs(solver._complete_r.numpy())
+    test.assertTrue((without_mean > with_mean).any(), "the removal enlarges some row")
+    noise = criterion.noise.numpy()
+    criterion.noise.zero_()
+    try:
+        for physical, inside in ((with_mean, False), (np.maximum(with_mean, without_mean), True)):
+            with test.subTest(inside=inside):
+                criterion.physical.assign(physical)
+                problem.evaluate_accepted(dt, check_physical_bound=True)
+                test.assertIs(problem.meets_physical_bound, inside)
+    finally:
+        criterion.noise.assign(noise)
+
+
+def test_bound_judges_the_residual_without_the_pinned_mean_production(test, device):
+    """The same in production PCG, with CUDA graphs on CUDA (where the cable operator's terms join the bound)."""
+    test_bound_judges_the_residual_without_the_pinned_mean(test, device, pcg_mode="production")
+
+
 class TestCableGauge(unittest.TestCase):
     pass
 
@@ -358,6 +395,13 @@ add_function_test(
     test_bent_straight_cable_pins_common_spin_production,
     devices=get_test_devices(),
 )
+
+
+for function in (
+    test_bound_judges_the_residual_without_the_pinned_mean,
+    test_bound_judges_the_residual_without_the_pinned_mean_production,
+):
+    add_function_test(TestCableGauge, function.__name__, function, devices=get_test_devices())
 
 
 if __name__ == "__main__":
