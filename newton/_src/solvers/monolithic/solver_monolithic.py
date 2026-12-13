@@ -848,6 +848,9 @@ class SolverMonolithic(SolverBase):
             internal_columns=internal_columns,
         )
         self._linear._enable_fixed_bsr_storage()
+        if self._graphs.enabled:
+            # Assembly initialization, scaling, preconditioner factorization and FP32 value checks run as segments.
+            self._linear._segment_graphs = self._graphs
         n = layout.scalar_dof_count
         native = (
             "_rhs",

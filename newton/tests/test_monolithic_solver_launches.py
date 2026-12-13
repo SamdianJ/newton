@@ -86,10 +86,12 @@ def test_linear_segments_run_as_graphs(test, device):
                 test.assertLessEqual(expected, segments, sorted(segments))
 
 
-#: Eager launches per steady round: the assembly flags, contact triplet reservation and copy, the counts packet and
-#: triplet checks before the counts are read; the dynamic diagonal, rounding, row tolerances, assessment flattening
-#: and fixed-BSR status publication after (FP64 also checks its built values eagerly).
-ROUND_LIMITS = {"fp32": 12, "fp64": 16}
+#: Eager launches per steady round: the assembly flags, each contact interaction's triplet reservation and copy, the
+#: counts packet and the triplet check of each nonempty buffer before the counts are read; the dynamic diagonal,
+#: rounding, row tolerances, assessment flattening and fixed-BSR status publication after. FP64 also checks its built
+#: values eagerly. The rigid scene has two contact interactions (spatial contact and angular friction) and one
+#: nonempty triplet buffer.
+ROUND_LIMITS = {("coupled", "fp32"): 12, ("coupled", "fp64"): 16, ("rigid", "fp32"): 13, ("rigid", "fp64"): 16}
 
 
 def test_few_launches_per_round(test, device):
@@ -101,7 +103,7 @@ def test_few_launches_per_round(test, device):
                 rounds, total = launches_per_round(run, 2 * steps, state, control, dt)
                 test.assertGreaterEqual(2 * len(rounds), total, f"{len(rounds)} of {total} rounds without a capture")
                 worst = max(rounds, key=len)
-                test.assertLessEqual(len(worst), ROUND_LIMITS[precision], sorted(worst))
+                test.assertLessEqual(len(worst), ROUND_LIMITS[name, precision], sorted(worst))
 
 
 class TestMonolithicSolverLaunches(unittest.TestCase):
