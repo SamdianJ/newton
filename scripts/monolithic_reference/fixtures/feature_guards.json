@@ -3634,6 +3634,8 @@
      "TestMonolithicStateChecks.test_first_failing_judgement_reports_cpu",
      "TestMonolithicStateChecks.test_growth_keeps_earlier_values_cpu",
      "TestMonolithicStateChecks.test_outside_a_batch_each_check_is_judged_at_once_cpu",
+     "TestMonolithicStateChecks.test_recorded_packs_stay_bounded_cpu",
+     "TestMonolithicStateChecks.test_repeated_packs_replay_their_launch_cpu",
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cpu",
      "TestMonolithicStateChecks.test_values_come_back_exactly_cpu",
      "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
@@ -3790,6 +3792,7 @@
      "TestPerfTrace.test_declared_delta_must_happen",
      "TestPerfTrace.test_declared_delta_must_hold_exactly",
      "TestPerfTrace.test_declared_segment_restructuring",
+     "TestPerfTrace.test_declared_wrapped_segments",
      "TestPerfTrace.test_dirty_perturbed_trace_is_refused",
      "TestPerfTrace.test_dirty_trace_is_refused",
      "TestPerfTrace.test_error_records_are_not_identical",
@@ -3810,7 +3813,8 @@
      "TestPerfTrace.test_undeclared_stats_difference_is_different",
      "TestPerfTrace.test_unnamed_commits_are_refused",
      "TestPerfTrace.test_unrecorded_tool_is_refused",
-     "TestPerfTrace.test_unrelated_perturbed_trace_is_refused"
+     "TestPerfTrace.test_unrelated_perturbed_trace_is_refused",
+     "TestPerfTrace.test_wrapped_with_removed_segments_is_refused"
     ],
     "cuda": [
      "TestContactPool.test_native_ordered_stream_cuda_0",
@@ -3829,6 +3833,10 @@
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_fp32_cuda_0",
      "TestMonolithicSolverFinalValidation.test_stale_verdict_is_validated_again_cuda_0",
      "TestMonolithicSolverFinalValidation.test_stopped_step_is_still_validated_again_cuda_0",
+     "TestMonolithicSolverLaunches.test_few_launches_per_round_cuda_0",
+     "TestMonolithicSolverLaunches.test_linear_segments_match_eager_linear_work_cuda_0",
+     "TestMonolithicSolverLaunches.test_linear_segments_run_as_graphs_cuda_0",
+     "TestMonolithicSolverLaunches.test_regularized_factorization_runs_eagerly_cuda_0",
      "TestMonolithicSolverReadbacks.test_assembly_failures_keep_their_order_cuda_0",
      "TestMonolithicSolverReadbacks.test_contact_failures_keep_their_order_cuda_0",
      "TestMonolithicSolverReadbacks.test_evaluation_packet_matches_its_sources_cuda_0",
@@ -3848,6 +3856,8 @@
      "TestMonolithicStateChecks.test_first_failing_judgement_reports_cuda_0",
      "TestMonolithicStateChecks.test_growth_keeps_earlier_values_cuda_0",
      "TestMonolithicStateChecks.test_outside_a_batch_each_check_is_judged_at_once_cuda_0",
+     "TestMonolithicStateChecks.test_recorded_packs_stay_bounded_cuda_0",
+     "TestMonolithicStateChecks.test_repeated_packs_replay_their_launch_cuda_0",
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cuda_0",
      "TestMonolithicStateChecks.test_values_come_back_exactly_cuda_0"
     ]
