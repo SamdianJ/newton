@@ -45,8 +45,43 @@ def acceptance(
     return bool(accepted), bool(a), bool(r), bool(improved)
 
 
+#: An energy step along a direction (P8S-H4): the energy change of the two smallest-alpha trials of a failed line
+#: search is above ``STEP_NOISE`` times its rounding allowance, of one sign, and at least ``STEP_PLATEAU`` of the
+#: larger trial's (it does not shrink with alpha). The hard-step audit's ``energy_step`` criterion.
+STEP_NOISE, STEP_PLATEAU = 10.0, 0.9
+
+
+def energy_step(trials):
+    """Whether a failed line search met an energy step, from its trial records (``alpha``, ``energy_change``,
+    ``energy_noise``): a step up, or a step down the acceptance still refused."""
+    located = sorted((t for t in trials if t.get("alpha") is not None), key=lambda t: -t["alpha"])
+    if len(located) < 2:
+        return False
+    last, previous = located[-1], located[-2]
+
+    def above(trial):
+        change, noise = trial.get("energy_change"), trial.get("energy_noise")
+        return change is not None and noise is not None and abs(float(change)) > STEP_NOISE * float(noise)
+
+    if not (above(last) and above(previous)):
+        return False
+    # In FP64 whatever the solver precision, as the audit judges its records.
+    a, b = float(last["energy_change"]), float(previous["energy_change"])
+    return (a > 0) == (b > 0) and abs(a) >= STEP_PLATEAU * abs(b)
+
+
 def blocks(solver):
     return solver._problem.blocks
+
+
+def _constraint_note(solver, iteration):
+    """The last hard-constraint failure of a direction of ``iteration``, for a stop's message."""
+    reasons = [
+        a["failure_reason"]
+        for a in solver._variational.get("linear_direction_attempts", [])
+        if a["iteration"] == iteration and str(a["failure_reason"]).startswith("constraint_")
+    ]
+    return f"; last hard-constraint direction failure: {reasons[-1]}" if reasons else ""
 
 
 def measure(solver, residual, reference, scale):
@@ -242,6 +277,7 @@ def iterate(solver, dt):
                 self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
             ):
                 continue
+            searched = len(self._variational["trials"])
             for search in range(self.line_search_max_iterations):
                 alpha = native(0.5**search)
                 self._metrics["line_search_iterations"] += 1
@@ -314,14 +350,22 @@ def iterate(solver, dt):
                     break
             if accepted:
                 break
+            # An energy step along the direction (P8S-H4): a larger regularization turns and shortens the direction
+            # toward the gradient, and on the Sharpa windows the trials it then accepted after an earlier accepted
+            # trial were tiny steps that never led the step to converge (P10b PR-10 audits). Once the step has
+            # accepted a trial (any iteration after the first), end it where the policy publishes the stop; under
+            # ``strict`` the stop would roll the step back, so the ladder is still climbed.
+            if (
+                iteration
+                and self._policy_publishes(self.Status.REGULARIZATION_EXHAUSTED)
+                and energy_step(self._variational["trials"][searched:])
+            ):
+                raise _StepFailure(
+                    self.Status.REGULARIZATION_EXHAUSTED,
+                    f"No trial passed at an energy step along the direction (regularization {regularization}); "
+                    "larger regularizations not tried" + _constraint_note(self, iteration),
+                )
         if not accepted:
-            message = "No direction/trial passed unchanged physical gates"
-            reasons = [
-                a["failure_reason"]
-                for a in self._variational.get("linear_direction_attempts", [])
-                if a["iteration"] == iteration and str(a["failure_reason"]).startswith("constraint_")
-            ]
-            if reasons:
-                message += f"; last hard-constraint direction failure: {reasons[-1]}"
+            message = "No direction/trial passed unchanged physical gates" + _constraint_note(self, iteration)
             raise _StepFailure(self.Status.REGULARIZATION_EXHAUSTED, message)
     raise AssertionError("Unreachable")
