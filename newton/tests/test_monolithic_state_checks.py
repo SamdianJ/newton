@@ -134,11 +134,11 @@ def test_recorded_packs_stay_bounded(test, device):
     checks.LAUNCHES = 2
     arrays = [wp.array([value], dtype=wp.int32, device=device) for value in range(4)]
     got = []
-    for _ in range(2):
-        for array in arrays:
+    for array in arrays:
+        for _ in range(3):
             checks.add(array, got.append)
     test.assertEqual(len(checks._launches), 2)
-    test.assertEqual([int(v[0]) for v in got], [0, 1, 2, 3] * 2)
+    test.assertEqual([int(v[0]) for v in got], [value for value in range(4) for _ in range(3)])
     fresh = Checks(device)
     for value in range(20):
         array = wp.array(np.arange(value + 1, dtype=np.float64), dtype=wp.float64, device=device)

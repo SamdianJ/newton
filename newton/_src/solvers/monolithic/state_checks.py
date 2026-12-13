@@ -145,19 +145,21 @@ class Checks:
     waited for the check. An error raised inside a batch first runs the pending judges, so a check added earlier
     reports first, as when each read at once.
 
-    Each pack launch is recorded once per (array storage and layout, packet place, packet) and replayed after: the step
-    checks pack the same arrays at the same places every step, and Warp's argument packing costs several times a
-    replayed launch.
+    A pack launch is recorded the second time its (array storage and layout, packet place, packet) is seen and replayed
+    after: the step checks pack the same arrays at the same places every step, and Warp's argument packing costs
+    several times a replayed launch. A recording keeps its array and packet alive until it is evicted (least recently
+    used first, beyond ``LAUNCHES``); an array packed once is launched plainly and kept by nothing. Replays bypass
+    ``wp.launch``'s diagnostics (``wp.config.print_launches``, ``verify_cuda``, tape recording).
     """
 
-    #: Recorded pack launches kept (least recently used dropped first).
+    #: Recorded pack launches kept, and keys remembered as seen once (least recently used dropped first).
     LAUNCHES = 512
 
     def __init__(self, device):
         self.device = wp.get_device(device)
         self._packet = self._host = None
         self._pending, self._size, self._depth = [], 0, 0
-        self._launches = OrderedDict()
+        self._launches, self._seen = OrderedDict(), OrderedDict()
 
     def add(self, arrays, judge):
         """Pack ``arrays`` (one array or a sequence; empty for a host judge) for ``judge(*values)``."""
@@ -177,19 +179,26 @@ class Checks:
             self.run()
 
     def _pack(self, array, width):
-        """Copy ``array`` into the packet at the current place (a replayed launch when recorded before)."""
+        """Copy ``array`` into the packet at the current place (a replayed launch once recorded)."""
         key = (array.ptr, array.shape, array.strides, array.dtype, self._size, self._packet.ptr)
         command = self._launches.get(key)
-        if command is None:
-            kernel = pack_int64 if width == 2 else pack
-            command = wp.launch(
-                kernel, array.size, [array, self._packet, self._size], device=self.device, record_cmd=True
-            )
-            self._launches[key] = command
-            if len(self._launches) > self.LAUNCHES:
-                self._launches.popitem(last=False)
-        else:
+        if command is not None:
             self._launches.move_to_end(key)
+            command.launch()
+            return
+        kernel = pack_int64 if width == 2 else pack
+        inputs = [array, self._packet, self._size]
+        if self._seen.pop(key, None) is None:
+            # Seen once: launch plainly and remember the key only.
+            wp.launch(kernel, array.size, inputs, device=self.device)
+            self._seen[key] = True
+            if len(self._seen) > self.LAUNCHES:
+                self._seen.popitem(last=False)
+            return
+        command = wp.launch(kernel, array.size, inputs, device=self.device, record_cmd=True)
+        self._launches[key] = command
+        if len(self._launches) > self.LAUNCHES:
+            self._launches.popitem(last=False)
         command.launch()
 
     def _reserve(self, size):
