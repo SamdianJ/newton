@@ -785,8 +785,9 @@ class _MonolithicProblem:
         reference = solver._contact_spatial and solver._contact._reference_mode
         parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
         solver._graphs.run("problem_owners", parameters, buffers, owners)
-        # One read after the contact pool counts: each contact producer's status, the evaluation packet and the
-        # cable gauge summary, judged in that order (as when each was read and judged in turn).
+        # One read after the contact pool counts: each contact producer's status, the evaluation packet, the cable
+        # gauge summary and (FP32 with cables) the physical bound judged after the gauges, judged in that order (as
+        # when each was read and judged in turn).
         checks = solver._checks
         with checks.batch():
             for producer in self.interactions:

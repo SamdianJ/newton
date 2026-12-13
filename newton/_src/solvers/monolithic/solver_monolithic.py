@@ -1465,8 +1465,8 @@ class SolverMonolithic(SolverBase):
                 self._variational["cable_used_shift_max"] = float(read["shift"][0])
             if self._cables:
                 # Net common-spin residual [N m] the gauge removed from each pinned cable at the last evaluation
-                # that reached the removal (NaN when not pinned), so a removed load stays visible. A step rejected
-                # before that point keeps an earlier evaluation's value.
+                # (NaN when not pinned), so a removed load stays visible. The removal comes before the evaluation's
+                # checks are judged: a failed step reports its last evaluation's net.
                 self._variational["cable_pinned_net_torque"] = {
                     f"cable_{cable.actor.source_index}": float(value)
                     for cable, value in zip(self._cables, read["removed"], strict=True)

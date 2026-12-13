@@ -352,6 +352,17 @@ def test_bound_judges_the_residual_without_the_pinned_mean(test, device, pcg_mod
                 test.assertIs(problem.meets_physical_bound, inside)
     finally:
         criterion.noise.assign(noise)
+    # With the rounding allowance alone, the bound is the host's judgement of the residual without the mean against
+    # noise * m, where m includes the cable operator's |B| |u| when those terms join the bound.
+    if pcg_mode == "production" and wp.get_device(device).is_cuda:
+        test.assertTrue(problem._bound_work, "the CUDA graph cable scene adds its operator terms to the bound")
+    criterion.physical.zero_()
+    problem.evaluate_accepted(dt, check_physical_bound=True)
+    magnitude = (problem._bound_work[1] if problem._bound_work else solver._complete_a).numpy()
+    allowance = noise * magnitude
+    test.assertTrue(np.isfinite(allowance).all())
+    expected = bool((np.abs(solver._complete_r.numpy()) <= allowance).all())
+    test.assertIs(problem.meets_physical_bound, expected)
 
 
 def test_bound_judges_the_residual_without_the_pinned_mean_production(test, device):
