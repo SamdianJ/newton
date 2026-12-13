@@ -447,6 +447,7 @@ class SolverMonolithic(SolverBase):
         self._coupled_publish_policy = publish_policy
         self._stopped_failure = None
         self._converged_energy = self._converged_token = None
+        self._converged_assessed = False
         self._evaluation_count = 0
         material_model, mass_mode = options.material_model.value, options.mass_mode.value
         self._pcg_mode = options.pcg_mode
@@ -1302,6 +1303,7 @@ class SolverMonolithic(SolverBase):
         self._validate_components()
         self._stopped_failure = None
         self._converged_energy = self._converged_token = None
+        self._converged_assessed = False
         if contacts is not None or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Articulation step requires no contacts and finite positive dt")
         dt = self._kinematics.timestep(dt)
@@ -1908,19 +1910,27 @@ class SolverMonolithic(SolverBase):
     def _validate_final(self, dt, status):
         """Check the candidate before publication.
 
-        A converged step was evaluated, assembled and assessed at this iterate by the Newton loop's last round,
-        with the same contact candidates and nothing changed since; repeating that gives the same numbers, so the
-        loop's energy and verdict are reused. The verdict is reused only while ``_iterate_token`` still matches the
-        one taken with it: any later evaluation, assembly, trial, candidate refresh or accepted-state swap
-        re-evaluates. A direct write into the accepted state's arrays is not seen. Any other
-        publishable stop re-evaluates its iterate here.
+        A converged step was evaluated at this iterate by the Newton loop's last round, with the same contact
+        candidates and nothing changed since; repeating that evaluation gives the same numbers, so the loop's energy
+        and residual are reused. Where that round also assembled and assessed the iterate, its verdict is reused;
+        where it returned on the iterate's physical bounds before assembling (FP32), the iterate is assembled and
+        assessed here. The loop's evaluation is reused only while ``_iterate_token`` still matches the one taken
+        with it: any later evaluation, assembly, trial, candidate refresh or accepted-state swap re-evaluates. A
+        direct write into the accepted state's arrays is not seen. Any other publishable stop re-evaluates its
+        iterate here.
         """
         energy, self._converged_energy = self._converged_energy, None
         token, self._converged_token = self._converged_token, None
-        if status == self.Status.SUCCESS and energy is not None and token == self._iterate_token():
+        assessed, self._converged_assessed = self._converged_assessed, False
+        evaluated = status == self.Status.SUCCESS and energy is not None and token == self._iterate_token()
+        if evaluated and assessed:
             converged = True
         else:
-            energy, residual, _ = self._problem.evaluate_accepted(dt)
+            if evaluated:
+                # The loop's evaluation of this iterate copied its residual here.
+                residual = self._accepted_r
+            else:
+                energy, residual, _ = self._problem.evaluate_accepted(dt)
             with self._checks.batch():
                 scale = self._problem.linearize(self._metrics["nonlinear_iterations"])
                 assessment = measure(self, residual, self._reference_residual, scale)

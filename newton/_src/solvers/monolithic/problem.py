@@ -48,9 +48,11 @@ def _outside_physical_bound(
     slot: int,
 ):
     i = wp.tid()
-    # Assembly only adds nonnegative |K_ij| |x_j| terms to this rounding allowance.
-    bound = wp.max(physical[i], noise[i] * magnitude[i])
-    if not wp.isfinite(bound) or wp.abs(residual[i]) > bound:
+    # Assembly only adds nonnegative |K_ij| |x_j| terms to this rounding allowance. An allowance that is not finite
+    # (NaN included, which wp.max would drop) is outside: the criterion's tolerance is then infinite and never passes.
+    allowance = noise[i] * magnitude[i]
+    bound = wp.max(physical[i], allowance)
+    if not wp.isfinite(allowance) or not wp.isfinite(bound) or wp.abs(residual[i]) > bound:
         wp.atomic_max(flags, slot, 1)
 
 
@@ -888,11 +890,14 @@ class _MonolithicProblem:
             # The cable gauge summary is judged after the evaluation's own checks.
             solver._settle_cable_gauges(checks)
             checks.run()
-        energy, absolute = judged[0]
+        energy, absolute, inside = judged[0]
+        # Only once every check of the evaluation passed.
+        self.meets_physical_bound = inside
         return energy, solver._complete_r, absolute
 
     def _judge_evaluation(self, state, values, check_physical_bound):
-        """Judge the evaluation packet ``values``: the first failed check, the reduced energy and min det F."""
+        """Judge the evaluation packet ``values``: the first failed check, the reduced energy and min det F. Returns
+        the reduced and absolute energies and whether every row was inside its physical bound (when judged)."""
         solver = self.solver
         count, native = self.flags.size, solver._numpy_dtype
         flags = values[:count].astype(np.int64)
@@ -911,7 +916,7 @@ class _MonolithicProblem:
                     # The trailing physical-bound slot is not a check: a failed evaluation is outside its bound.
                     concurrent=bool(flags[0]) or int(np.count_nonzero(flags[1 : 1 + len(self.checks)])) > 1,
                 )
-        self.meets_physical_bound = check_physical_bound and not flags[-1]
+        inside = bool(check_physical_bound and not flags[-1])
         energy, absolute = native(values[count]), native(values[count + 1])
         if flags[0] or not np.isfinite(energy) or not np.isfinite(absolute):
             raise _StepFailure(solver.Status.NONFINITE, "Nonfinite coupled E/r")
@@ -924,7 +929,7 @@ class _MonolithicProblem:
             solver._metrics["min_det_f"] = float(minima.min())
             solver._variational["per_tet_min_det_f"] = tuple(float(value) for value in minima)
         solver._current_state = state
-        return energy, absolute
+        return energy, absolute, inside
 
 
 def _declare_overloads():

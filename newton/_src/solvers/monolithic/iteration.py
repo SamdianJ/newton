@@ -185,10 +185,12 @@ def iterate(solver, dt):
             problem.refresh()
             e, residual, absolute = problem.evaluate_accepted(dt, check_physical_bound=True)
         if iteration and problem.meets_physical_bound and problem.side_conditions():
-            # The predictor reference is frozen for the step. The full publication pass
-            # assembles this candidate and checks every physical row and finite tangent.
+            # The predictor reference is frozen for the step. The final validation assembles this evaluation and
+            # checks every physical row and finite tangent (see ``_validate_final``).
             # Row bounds do not see hard-constraint feasibility, which assess also requires.
             self._metrics["nonlinear_iterations"] = iteration
+            self._converged_energy, self._converged_token = e, self._iterate_token()
+            self._converged_assessed = False
             return self.Status.SUCCESS
         # The assembly's value checks are read with the assessment (one read).
         with self._checks.batch():
@@ -208,6 +210,7 @@ def iterate(solver, dt):
             # final validation assembles and assesses again.
             if not problem.search_projects_contact:
                 self._converged_energy, self._converged_token = e, self._iterate_token()
+                self._converged_assessed = True
             return self.Status.SUCCESS
         if small:
             raise _StepFailure(
