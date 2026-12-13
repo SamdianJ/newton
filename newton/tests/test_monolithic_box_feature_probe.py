@@ -139,3 +139,28 @@ class TestBoxFeatureProbe(unittest.TestCase):
                 sample(0.00049, begin=True, tilt=True)
                 self.assertEqual(batch._flags.numpy()[0], code)
                 self.assertEqual(faces.sharp_keys, {34})
+
+    def test_sharp_sample(self):
+        """Distinguish a face switch from an alignment change on the same side."""
+        batch, sample = self._sample_setup()
+        for mode in ("raw", "smooth", "strict"):
+            faces = BoxFaces(batch, mode)
+            with self.subTest(mode=mode), patch.object(batch, "_query", faces.query):
+                sample(0.001, begin=True)
+                sample(0.00051)
+                bottom = faces.sharp_edge
+                sample(0.00049)
+                side = faces.sharp_edge
+                sample(0.00049, tilt=True)
+                tilted = faces.sharp_edge
+                self.assertEqual(bottom["gradient"], [0, 0, -1])
+                self.assertEqual(side["gradient"], [0, -1, 0])
+                self.assertEqual(tilted["gradient"], side["gradient"])
+                self.assertAlmostEqual(bottom["gap"], -0.0005)
+                self.assertAlmostEqual(tilted["gap"], -0.00049)
+                self.assertLess(bottom["side_minus_bottom"], 0)
+                self.assertGreater(side["side_minus_bottom"], 0)
+                self.assertEqual(side["dot"], 0)
+                self.assertGreater(tilted["dot"], 0)
+                faces.finish(rollback=True)
+                self.assertIsNone(faces.sharp_edge)

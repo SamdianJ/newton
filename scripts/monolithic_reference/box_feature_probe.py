@@ -73,6 +73,9 @@ class BoxFaces:
             self.rejected = wp.zeros(batch.batch_capacity, dtype=int, device=batch.device)
         elif width is not None:
             raise ValueError("Width applies only to the smooth and strict controls")
+        # Lower box top triangle, directed at the upper box in the rigid-pile fixture.
+        self.edge_key = contact.actor_samples.keys.index((1, 2, 11, 1))
+        self.sharp_edge = None
         self.mode = mode
         self.batch = batch
         self.original = batch._query
@@ -87,18 +90,33 @@ class BoxFaces:
             self.history, self.pending = self.pending, self.history
         self.pending.fill(0)
         self.sharp_keys.clear()
+        self.sharp_edge = None
 
     def query(self, state, begin):
         self.original(state, begin)
         b = self.batch
         c = b.pool.candidates
         count = int(c.count.numpy()[0])
+        ids = c.identities.numpy()[:count]
+        # Read before any override. Other chunks may not contain this sample.
+        slots = np.flatnonzero(ids == self.edge_key)
+        if slots.size:
+            i = slots.item()
+            g = b.current
+            y = g.y.numpy()[i]
+            n = g.gradient.numpy()[i]
+            d = np.abs(y) - b.contact.scales.numpy()[b.samples.targets.numpy()[i]]
+            self.sharp_edge = {
+                "gradient": n.tolist(),
+                "gap": float(g.distance.numpy()[i]),
+                "dot": float(g.soft_normal.numpy()[i] @ n),
+                "side_minus_bottom": float(d[1] - d[2]),
+            }
         if self.mode == "raw" or not count:
             return
 
         # CPU numpy views edit the scratch geometry before validation and
         # assembly. Preserve all native flags and the current relative motion.
-        ids = c.identities.numpy()[:count]
         src = b.samples.sources.numpy()[:count]
         dst = b.samples.targets.numpy()[:count]
         types = b.contact.types.numpy()
@@ -174,10 +192,43 @@ def main():
     mass, inertia = model.body_mass.numpy().astype(float), model.body_inertia.numpy().astype(float)
     previous, initial = scene.measure(state._monolithic_coupled, mass, inertia)
     rows = []
-    with patch.object(faces.batch, "_query", faces.query):
+    gravity_z = float(model.gravity.numpy().reshape(-1, 3)[0, 2])
+    problem = solver._problem
+    evaluate_trial = problem.evaluate_trial
+
+    def trace_trial(dt):
+        # Domain rejections omit the direction and step length from the solver log.
+        direction = solver._variational["linear_direction_attempts"][-1]
+        log_start = len(solver._variational["trials"])
+        faces.sharp_edge = None
+        result = evaluate_trial(dt)
+        trace.append(
+            {
+                "log_start": log_start,
+                "iteration": direction["iteration"],
+                "retry": direction["retry"],
+                "alpha": float(problem.alpha.numpy()[0]),
+                "sharp_edge": faces.sharp_edge,
+            }
+        )
+        return result
+
+    with patch.object(faces.batch, "_query", faces.query), patch.object(problem, "evaluate_trial", trace_trial):
         for step in range(1, scene.STEPS + 1):
+            trace = []
+            vz = float(state._monolithic_coupled.rigid_v_com.numpy()[1, 2])
             solver.step(state, state, control, dt=scene.DT)
             stats = solver.last_stats
+            # A failed path check may have no decision. Never shift the next trial onto it.
+            decisions = stats.variational["trials"]
+            end = len(decisions)
+            for event in reversed(trace):
+                start = event.pop("log_start")
+                decision = decisions[start] if start < end else {"accepted": None}
+                end = start
+                for field in ("accepted", "domain_failure", "energy_predicate", "ResNorm"):
+                    if field in decision:
+                        event[field] = decision[field]
             keys = sorted(faces.sharp_keys) if faces.width is not None else None
             faces.finish(rollback=stats.rolled_back)
             k = solver._kinematics
@@ -188,8 +239,15 @@ def main():
             )
             pos, row = scene.measure(state._monolithic_coupled, mass, inertia)
             motion = float(np.max(np.linalg.norm(pos - previous, axis=1)))
+            # Upper box vertical momentum balance [N s]. A rollback retains old forces.
+            imbalance = None
+            if not stats.rolled_back and h.force_valid.numpy()[0]:
+                dv = float(h.rigid_v_com.numpy()[1, 2]) - vz
+                imbalance = mass[1] * (dv - scene.DT * gravity_z) - scene.DT * float(h.contact_body_force.numpy()[1, 2])
             row.update(
                 step=step,
+                trial_trace=trace,
+                upper_z_impulse_error=imbalance,
                 sharp_query_keys=keys,
                 sharp_state_flags=sharp.start_flags.numpy().tolist(),
                 status=stats.status.value,
@@ -207,6 +265,7 @@ def main():
             previous = pos
     result = {
         "scope": "diagnostic",
+        "edge_key": faces.edge_key,
         "mode": args.mode,
         "width": float(faces.width) if faces.width is not None else None,
         "invalid_states": [r["step"] for r in rows if r["sharp_state_flags"][0]],
