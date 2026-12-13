@@ -359,8 +359,14 @@ def test_failed_evaluation_publishes_no_diagnostics(test, device):
 
 
 def test_used_shift_is_reported_per_step(test, device, *, precision, graph):
-    """Stats report each step's own largest cable preconditioner shift: forced to 1e-3, then the normal ladder."""
+    """Stats report each step's own largest cable preconditioner shift: forced to 1e-3, then the normal ladder.
+
+    Each factorization's shift is observed from Python, so the observed solver factors eagerly: in the CUDA graph
+    mode the factorization otherwise runs in a linear segment graph, whose replays call no Python. A second solver
+    whose linear segments run as graphs reports the same shifts."""
     solver, state = _solver(*hairpin(), device, precision, graph, config={})
+    segments = _solver(*hairpin(), device, precision, graph, config={}) if graph else None
+    solver._linear._segment_graphs = None
     pre = solver._linear._cable_preconditioner
     original = CablePreconditioner.factor
     seen = []
@@ -370,21 +376,29 @@ def test_used_shift_is_reported_per_step(test, device, *, precision, graph):
         seen.append(float(self.used_shift.numpy().max()))
 
     control = solver.create_control()
-    with mock.patch.object(CablePreconditioner, "factor", factor):
-        for forced in (True, False):
-            seen.clear()
-            pre.shifts.assign(np.full(len(pre.SHIFTS), 1e-3) if forced else np.asarray(pre.SHIFTS))
+    for forced in (True, False):
+        seen.clear()
+        shifts = np.full(len(pre.SHIFTS), 1e-3) if forced else np.asarray(pre.SHIFTS)
+        pre.shifts.assign(shifts)
+        with mock.patch.object(CablePreconditioner, "factor", factor):
             solver.step(state, state, control, dt=DT)
-            test.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
-            reported = solver.last_stats.variational["cable_used_shift_max"]
-            with test.subTest(forced=forced):
-                test.assertGreater(len(seen), 0)
-                test.assertEqual(reported, max(seen))
-                if forced:
-                    test.assertEqual(reported, float(pre.shifts.numpy()[0]))
-                else:
-                    # Below the forced value: the previous step's maximum was cleared.
-                    test.assertLess(reported, float(np.asarray(1e-3, dtype=pre.shifts.numpy().dtype)))
+        test.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
+        reported = solver.last_stats.variational["cable_used_shift_max"]
+        with test.subTest(forced=forced):
+            test.assertGreater(len(seen), 0)
+            test.assertEqual(reported, max(seen))
+            if forced:
+                test.assertEqual(reported, float(pre.shifts.numpy()[0]))
+            else:
+                # Below the forced value: the previous step's maximum was cleared.
+                test.assertLess(reported, float(np.asarray(1e-3, dtype=pre.shifts.numpy().dtype)))
+            if segments is not None:
+                other, other_state = segments
+                other._linear._cable_preconditioner.shifts.assign(shifts)
+                other.step(other_state, other_state, other.create_control(), dt=DT)
+                test.assertFalse(other.last_stats.rolled_back, other.last_stats)
+                test.assertIn("factor", other._graphs.summary()["segments"])
+                test.assertEqual(other.last_stats.variational["cable_used_shift_max"], reported)
 
 
 def test_failed_publication_restores_the_diagnostics(test, device):
