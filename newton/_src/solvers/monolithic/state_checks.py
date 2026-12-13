@@ -3,6 +3,7 @@
 
 """Device checks for mutable state, history and published force arrays."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any
 
@@ -143,12 +144,20 @@ class Checks:
     added, with the arrays' values in their own dtypes. A judge raises its check's error, or continues work that
     waited for the check. An error raised inside a batch first runs the pending judges, so a check added earlier
     reports first, as when each read at once.
+
+    Each pack launch is recorded once per (array storage and layout, packet place, packet) and replayed after: the step
+    checks pack the same arrays at the same places every step, and Warp's argument packing costs several times a
+    replayed launch.
     """
+
+    #: Recorded pack launches kept (least recently used dropped first).
+    LAUNCHES = 512
 
     def __init__(self, device):
         self.device = wp.get_device(device)
         self._packet = self._host = None
         self._pending, self._size, self._depth = [], 0, 0
+        self._launches = OrderedDict()
 
     def add(self, arrays, judge):
         """Pack ``arrays`` (one array or a sequence; empty for a host judge) for ``judge(*values)``."""
@@ -160,13 +169,28 @@ class Checks:
             width = 2 if array.dtype == wp.int64 else 1
             self._reserve(self._size + width * array.size)
             if array.size:
-                kernel = pack_int64 if width == 2 else pack
-                wp.launch(kernel, array.size, [array, self._packet, self._size], device=self.device)
+                self._pack(array, width)
             slots.append((self._size, array.size, array.dtype))
             self._size += width * array.size
         self._pending.append((slots, judge))
         if not self._depth:
             self.run()
+
+    def _pack(self, array, width):
+        """Copy ``array`` into the packet at the current place (a replayed launch when recorded before)."""
+        key = (array.ptr, array.shape, array.strides, array.dtype, self._size, self._packet.ptr)
+        command = self._launches.get(key)
+        if command is None:
+            kernel = pack_int64 if width == 2 else pack
+            command = wp.launch(
+                kernel, array.size, [array, self._packet, self._size], device=self.device, record_cmd=True
+            )
+            self._launches[key] = command
+            if len(self._launches) > self.LAUNCHES:
+                self._launches.popitem(last=False)
+        else:
+            self._launches.move_to_end(key)
+        command.launch()
 
     def _reserve(self, size):
         if self._packet is not None and self._packet.size >= size:
