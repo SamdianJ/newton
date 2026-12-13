@@ -88,7 +88,11 @@ def test_final_residual_gate(test, device):
 
 
 def test_final_physical_gate(test, device):
-    """A physically resolved FP32 iterate needs only its publication matrix."""
+    """A physically resolved FP32 iterate needs only its publication matrix.
+
+    The Newton loop returns such an iterate on its physical bounds, before assembling it, and the final validation
+    assembles and assesses that evaluation (P10b PR-08a). Without the loop's evaluation of the published iterate,
+    the final validation evaluates again and rejects a finite final state that no longer converges."""
     model, solver = model_and_solver(device, precision="fp32")
     state = solver.create_state(dt=0.001)
     control = model.control()
@@ -108,6 +112,8 @@ def test_final_physical_gate(test, device):
     def move_after_iteration(dt):
         status = iterate(dt)
         test.assertEqual(status, solver.Status.SUCCESS)
+        test.assertIsNotNone(solver._converged_energy)
+        solver._converged_energy = None
         increment = solver._joint_step(solver._accepted)
         increment.fill_(0.001)
         solver._accepted.joint_q.assign(solver._objective.qn.numpy() + increment.numpy())
@@ -119,6 +125,50 @@ def test_final_physical_gate(test, device):
     test.assertFalse(solver.last_stats.converged)
     assert_snapshot(state, before)
     assert_snapshot(output, before_output)
+
+
+def test_bound_certified_step_is_still_assessed(test, device):
+    """An FP32 iterate that met its physical bounds in the Newton loop is assembled and assessed on the loop's
+    evaluation, without evaluating it again (P10b PR-08a); a residual there that the assessment does not converge
+    rolls the step back."""
+    model, solver = model_and_solver(device, precision="fp32")
+    state = solver.create_state(dt=0.001)
+    control = model.control()
+    control.joint_f.fill_(1.0)
+    solver.step(state, state, control, dt=0.001)
+    test.assertTrue(solver.last_stats.converged, solver.last_stats)
+    before = snapshot(state)
+    iterate, validate = solver._iterate_articulation, solver._validate_final
+    evaluations = []
+
+    def bound_returned(dt):
+        status = iterate(dt)
+        test.assertEqual(status, solver.Status.SUCCESS)
+        # The loop returned on the iterate's bounds and kept its evaluation, not assessed.
+        test.assertIsNotNone(solver._converged_energy)
+        test.assertIs(getattr(solver, "_converged_assessed", None), False)
+        # Where the final validation reads the reused residual: far outside every row tolerance.
+        solver._accepted_r.fill_(1.0e3)
+        evaluations.append(solver._evaluation_count)
+        return status
+
+    def validated(dt, status):
+        try:
+            return validate(dt, status)
+        finally:
+            evaluations.append(solver._evaluation_count)
+
+    with (
+        patch.object(solver, "_iterate_articulation", bound_returned),
+        patch.object(solver, "_validate_final", validated),
+    ):
+        solver.step(state, state, control, dt=0.001)
+    stats = solver.last_stats
+    test.assertTrue(stats.rolled_back, stats)
+    test.assertFalse(stats.converged, stats)
+    test.assertIn("strict physical gates", stats.failure_reason)
+    test.assertEqual(evaluations[0], evaluations[1], "the final validation evaluated again")
+    assert_snapshot(state, before)
 
 
 def test_muscle_scope(test, device):
@@ -494,6 +544,7 @@ class TestArticulationContracts(unittest.TestCase):
 for _name in (
     "final_residual_gate",
     "final_physical_gate",
+    "bound_certified_step_is_still_assessed",
     "muscle_scope",
     "zero_effective_inertia",
     "body_flags_scope",

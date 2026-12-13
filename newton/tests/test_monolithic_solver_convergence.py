@@ -6,6 +6,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -13,7 +14,14 @@ import warp as wp
 from newton._src.solvers.monolithic import convergence
 from newton._src.solvers.monolithic.convergence import ConvergencePolicy, Criterion, Unit
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearLayout
+from newton._src.solvers.monolithic.problem import _outside_physical_bound
 from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests import test_monolithic_solver_final_validation as final_validation
+from newton.tests.test_monolithic_contact_material_mu import solver_for, tet_scene
+from newton.tests.test_monolithic_contact_point_cloud import _scene as point_cloud_scene
+from newton.tests.test_monolithic_joint_floating_base import make_solver
+from newton.tests.test_monolithic_joint_mimic import _solver_and_control, _spinning_gripper
+from newton.tests.test_monolithic_joint_weld import articulated_weld
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_benchmarks import TetBenchmark
 
@@ -113,6 +121,150 @@ def test_nonfinite_tolerance_never_converges(test, device):
                 criterion.assess(wp.array(residual, dtype=dtype, device=device))
                 test.assertTrue(np.isposinf(criterion.tau.numpy()[1]))
                 test.assertTrue(np.isinf(criterion.worst.numpy()[0]))
+
+
+def test_nonfinite_allowance_is_outside_the_physical_bound(test, device):
+    """An FP32 iterate's row is outside its physical bound when its rounding allowance noise * |a| is not finite,
+    whatever its residual: the criterion gives such a row an infinite tolerance and never converges it, so the bound
+    may not pass it either (a NaN allowance would drop out of a maximum with the physical tolerance)."""
+    for dtype in (wp.float32, wp.float64):
+        for magnitude, residual, outside in (
+            (1.0, 0.5, False),
+            (1.0, 2.0, True),
+            (np.nan, 0.5, True),
+            (np.inf, 0.5, True),
+            (np.nan, 2.0, True),
+        ):
+            with test.subTest(dtype=dtype.__name__, magnitude=magnitude, residual=residual):
+                values = [wp.array([value], dtype=dtype, device=device) for value in (residual, magnitude, 1.0, 1e-3)]
+                flags = wp.zeros(3, dtype=int, device=device)
+                wp.launch(_outside_physical_bound, 1, [*values, flags, 2], device=device)
+                test.assertEqual(flags.numpy().tolist(), [0, 0, int(outside)])
+
+
+def _mimic_scene(device, precision):
+    """A leader-driven symmetric gripper on a spinning arm (mimic leader rows)."""
+    solver, control = _solver_and_control(_spinning_gripper(device), SolverMonolithic.Precision(precision))
+    return solver, solver.create_state(dt=1e-3), control, 1e-3, 3
+
+
+def _weld_scene(device, precision):
+    """A driven hinge chain welded to a free body (hard constraint rows)."""
+    model = articulated_weld(device)[0]
+    solver = make_solver(model, precision)
+    control = model.control()
+    drive = np.zeros(model.joint_dof_count, dtype=np.float32)
+    drive[:2] = [0.8, -0.5]
+    control.joint_f.assign(drive)
+    return solver, solver.create_state(dt=1e-3), control, 1e-3, 3
+
+
+def _point_cloud_scene(device, precision):
+    """Two cloth sheets inside their contact radius (cloth point-cloud contact)."""
+    graph = wp.get_device(device).is_cuda
+    _, solver = point_cloud_scene(precision=SolverMonolithic.Precision(precision), device=device, graph=graph)
+    return solver, solver.create_state(dt=1e-3), solver.create_control(), 1e-3, 3
+
+
+def _tet_contact_scene(device, precision):
+    """Two tet blocks with tet contact on a static box."""
+    model, _ = tet_scene(device, bodies=2)
+    graph = wp.get_device(device).is_cuda
+    solver = solver_for(
+        model,
+        device,
+        tet_contact={"normal_stiffness": 1e6, "thickness": 1e-3},
+        precision=SolverMonolithic.Precision(precision),
+        use_cuda_graph=graph,
+    )
+    return solver, solver.create_state(dt=1e-3), solver.create_control(), 1e-3, 3
+
+
+#: FP32 scenes whose evaluations judge the physical bound: articulation, rigid shape contact with angular friction,
+#: cable contact (on CUDA the cable operator's terms join the bound), tet shape contact, cloth, cloth point-cloud
+#: contact, tet contact, mimic leaders and a hard weld.
+BOUND_SCENES = {
+    "coupled": final_validation.coupled,
+    "rigid": final_validation.rigid,
+    "cable": final_validation.cable,
+    "tet impact": final_validation.restart,
+    "cloth": final_validation.cloth,
+    "point cloud": _point_cloud_scene,
+    "tet contact": _tet_contact_scene,
+    "mimic": _mimic_scene,
+    "weld": _weld_scene,
+}
+
+
+def _bound_within_tolerance(test, name, build, device):
+    """Step one scene and compare each bound judged in its evaluations with the tolerances then assessed; returns
+    the number of comparisons and whether the cable operator's terms joined a bound."""
+    run, state, control, dt, steps = build(device, "fp32")[:5]
+    problem, criterion = run._problem, run._criterion
+    evaluate, update, freeze = problem.evaluate, criterion.update, criterion.freeze_reference
+    pending, compared, operator = {}, [0], [False]
+
+    def judged_evaluate(state_, dt_, *, build_tangent, check_physical_bound=False):
+        result = evaluate(state_, dt_, build_tangent=build_tangent, check_physical_bound=check_physical_bound)
+        pending.clear()
+        work = problem._bound_work
+        if problem._physical_bound and build_tangent and (check_physical_bound or not work):
+            operator[0] |= bool(work)
+            magnitude = work[1] if work else run._complete_a
+            pending.update(
+                count=run._evaluation_count,
+                magnitude=magnitude.numpy().copy(),
+                physical=criterion.physical.numpy().copy(),
+            )
+        return result
+
+    def frozen(reference):
+        pending["frozen"] = True
+        return freeze(reference)
+
+    def judged_update(magnitude):
+        update(magnitude)
+        if pending.get("count") != run._evaluation_count:
+            return
+        tau, physical = criterion.tau.numpy(), criterion.physical.numpy()
+        allowance = criterion.noise.numpy() * pending["magnitude"]
+        test.assertTrue(np.isfinite(tau).all(), name)
+        test.assertTrue(np.isfinite(allowance).all(), name)
+        larger = np.flatnonzero(pending["magnitude"] > magnitude.numpy())
+        test.assertEqual(larger.size, 0, (name, "bound magnitude above the assembled one", larger[:8]))
+        if not pending.get("frozen"):
+            # A later round of the step: the bound used this step's physical tolerances.
+            np.testing.assert_array_equal(pending["physical"], physical, err_msg=name)
+        bound = np.maximum(physical, allowance)
+        rows = np.flatnonzero(bound > tau)
+        test.assertEqual(rows.size, 0, (name, rows[:8], bound[rows[:8]], tau[rows[:8]]))
+        compared[0] += 1
+
+    with (
+        patch.object(problem, "evaluate", judged_evaluate),
+        patch.object(criterion, "update", judged_update),
+        patch.object(criterion, "freeze_reference", frozen),
+    ):
+        for _ in range(steps):
+            run.step(state, state, control, dt=dt)
+            test.assertTrue(run.last_stats.converged, (name, run.last_stats.failure_reason))
+    # At least one comparison per step (on CUDA the cable scene judges its operator bound only in the loop).
+    test.assertGreaterEqual(compared[0], steps, name)
+    return operator[0]
+
+
+def test_physical_bound_is_within_the_row_tolerance(test, device):
+    """The physical bound of an FP32 evaluation is never looser than the tolerance the criterion then gives the
+    same iterate (architecture invariant 22, for the tolerances): the magnitude m the bound used (the summed absolute
+    contributions, plus the cable operator's |B| |u| where those terms join it) is at most the assembled rounding
+    magnitude a, row by row, so max(physical, noise * m) <= tau; both are finite, and the physical tolerance does not
+    change within a step. The residuals are not compared: the bound judges a pinned cable's residual before its
+    common-spin mean is removed, the assessment after (P10b PR-08c)."""
+    for name, build in BOUND_SCENES.items():
+        with test.subTest(scene=name):
+            operator = _bound_within_tolerance(test, name, build, device)
+            if name == "cable" and wp.get_device(device).is_cuda:
+                test.assertTrue(operator, "the CUDA cable scene adds its operator terms to the bound")
 
 
 def test_nonfinite_magnitude_fails_the_step(test, device):
@@ -263,6 +415,18 @@ add_function_test(
     TestMonolithicConvergence,
     "test_nonfinite_tolerance_never_converges",
     test_nonfinite_tolerance_never_converges,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestMonolithicConvergence,
+    "test_nonfinite_allowance_is_outside_the_physical_bound",
+    test_nonfinite_allowance_is_outside_the_physical_bound,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestMonolithicConvergence,
+    "test_physical_bound_is_within_the_row_tolerance",
+    test_physical_bound_is_within_the_row_tolerance,
     devices=get_test_devices(),
 )
 add_function_test(

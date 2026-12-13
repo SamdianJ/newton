@@ -15,6 +15,7 @@ from newton._src.solvers.monolithic.problem import _MonolithicProblem
 from newton._src.solvers.monolithic.producers import _Producer
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests import test_monolithic_solver_final_validation as final_validation
 from newton.tests.test_monolithic_contact_multitree import contact_trees, trees_solver
 from newton.tests.test_monolithic_material_state import scene, snapshot
 from newton.tests.test_monolithic_solver_producers import free_box_scene
@@ -404,6 +405,39 @@ def test_early_convergence_requires_feasibility(test, device):
     test.assertTrue(run.last_stats.rolled_back, run.last_stats)
 
 
+def test_failed_evaluation_leaves_the_bound_unmet(test, device):
+    """An FP32 evaluation that fails leaves ``meets_physical_bound`` False although every row is inside its bound:
+    a nonfinite value, and a cable common spin with incompatible net torque, judged after the evaluation's own
+    checks. Only an evaluation whose checks all passed may end the Newton loop on its bounds."""
+    run, state, control, dt, _ = final_validation.cable(device, "fp32")
+    run.step(state, state, control, dt=dt)
+    test.assertTrue(run.last_stats.converged, run.last_stats)
+    problem = run._problem
+    run._criterion.physical.fill_(1e6)
+    judge, settle = problem._judge_evaluation, run._gauges._settle
+
+    def nonfinite(state_, values, check_physical_bound):
+        values = np.array(values, copy=True)
+        values[0] = 1
+        return judge(state_, values, check_physical_bound)
+
+    def incompatible(solver, summary):
+        settle(solver, summary)
+        raise _StepFailure(solver.Status.CABLE_SPIN_INCOMPATIBLE, "injected common spin load")
+
+    for name, owner, attribute, failure, status in (
+        ("nonfinite", problem, "_judge_evaluation", nonfinite, run.Status.NONFINITE),
+        ("common spin", run._gauges, "_settle", incompatible, run.Status.CABLE_SPIN_INCOMPATIBLE),
+    ):
+        with test.subTest(failure=name):
+            problem.evaluate_accepted(dt, check_physical_bound=True)
+            test.assertTrue(problem.meets_physical_bound)
+            with patch.object(owner, attribute, failure), test.assertRaises(_StepFailure) as raised:
+                problem.evaluate_accepted(dt, check_physical_bound=True)
+            test.assertEqual(raised.exception.status, status)
+            test.assertFalse(problem.meets_physical_bound)
+
+
 def test_step_group_units(test, device):
     """The trial statistics keep global scaled RMS and rigid physical RMS distinct, from the same packet as the
     trial's merit and representability."""
@@ -584,6 +618,7 @@ for name, function in (
     ("test_composed_continuation_long", test_composed_continuation_long),
     ("test_trial_metrics_packet", test_trial_metrics_packet),
     ("test_early_convergence_requires_feasibility", test_early_convergence_requires_feasibility),
+    ("test_failed_evaluation_leaves_the_bound_unmet", test_failed_evaluation_leaves_the_bound_unmet),
 ):
     add_function_test(TestProblem, name, function, devices=get_test_devices())
 for kind in COMPOSED_KINDS:
