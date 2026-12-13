@@ -148,8 +148,9 @@ class Checks:
     A pack launch is recorded the second time its (array storage and layout, packet place, packet) is seen and replayed
     after: the step checks pack the same arrays at the same places every step, and Warp's argument packing costs
     several times a replayed launch. A recording keeps its array and packet alive until it is evicted (least recently
-    used first, beyond ``LAUNCHES``); an array packed once is launched plainly and kept by nothing. Replays bypass
-    ``wp.launch``'s diagnostics (``wp.config.print_launches``, ``verify_cuda``, tape recording).
+    used first, beyond ``LAUNCHES``); an array packed once is launched plainly and kept by nothing. A fresh array that
+    lands on a freed address with the same layout counts as seen again, so at most ``LAUNCHES`` such arrays are kept.
+    Replays bypass ``wp.launch``'s diagnostics (``wp.config.print_launches``, ``verify_cuda``, tape recording).
     """
 
     #: Recorded pack launches kept, and keys remembered as seen once (least recently used dropped first).

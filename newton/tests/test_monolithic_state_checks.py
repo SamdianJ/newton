@@ -145,6 +145,16 @@ def test_recorded_packs_stay_bounded(test, device):
         fresh.add(array, got.append)
         np.testing.assert_array_equal(got[-1], np.arange(value + 1))
     test.assertEqual(len(fresh._launches), 0)
+    # Fresh arrays of one size often land on a just freed address: that counts as the same key, and its recording
+    # keeps the array alive, but the recordings stay bounded and every packed value is the current array's.
+    same = Checks(device)
+    same.LAUNCHES = 4
+    for value in range(50):
+        array = wp.array(np.full(8, value, dtype=np.float32), dtype=wp.float32, device=device)
+        same.add(array, got.append)
+        np.testing.assert_array_equal(got[-1], np.full(8, value))
+        del array
+    test.assertLessEqual(len(same._launches), 4)
 
 
 def test_first_failing_judgement_reports(test, device):
