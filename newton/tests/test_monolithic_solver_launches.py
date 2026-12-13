@@ -16,6 +16,8 @@ from unittest.mock import patch
 import warp as wp
 
 from newton._src.solvers.monolithic import segment_graph
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.test_monolithic_cable_gauge import _clamped_cable
 from newton.tests.test_monolithic_solver_coupled import snapshot
 from newton.tests.test_monolithic_solver_final_validation import (
     assert_same,
@@ -114,35 +116,53 @@ def step_record(run, state):
     return record
 
 
+def pinned_cable(device, precision):
+    """A clamped cable without a permanent gauge in production PCG with CUDA graphs: its common spin is pinned every
+    step (``test_monolithic_cable_gauge``); the end force is applied before each step."""
+    run, force = _clamped_cable(
+        device, SolverMonolithic.Precision(precision), (1.0, 2.0, 3.0), far_shape=True, pcg_mode="production"
+    )
+    state = run.create_state(dt=0.01)
+    return run, state, run.create_control(), 0.01, 4, lambda s: s.particle_f.assign(force)
+
+
 def test_linear_segments_match_eager_linear_work(test, device):
     """The linear segments reproduce the eager linear work bit for bit: states, histories, contact forces and Stats
     (apart from wall-clock entries, work counters and graph counts) over several steps, in scenes with articulation,
     cable (pinned gauges, cable contact, coordinate rows), cloth (coordinate rows), tet and rigid contact with
-    friction, in both precisions. The segments run: assembly initialization, scaling and factorization (and in FP32
-    the built-value checks) replay in every scene, and a cable gauge is pinned in the cable scene."""
-    scenes = {"coupled": coupled, "cable": cable, "cloth": cloth, "tet": tet, "rigid": rigid}
+    friction, and a cable whose common spin is pinned, in both precisions. The segments run: assembly
+    initialization, scaling and factorization (and in FP32 the built-value checks) replay in every scene, and the
+    gauge is pinned at every step of the pinned cable."""
+    scenes = {
+        "coupled": coupled,
+        "cable": cable,
+        "cloth": cloth,
+        "tet": tet,
+        "rigid": rigid,
+        "pinned cable": pinned_cable,
+    }
     for name, build in scenes.items():
         for precision in ("fp64", "fp32"):
             with test.subTest(scene=name, precision=precision):
-                runs = [build(device, precision) for _ in range(2)]
+                runs = [(*build(device, precision), None)[:6] for _ in range(2)]
                 runs[1][0]._linear._segment_graphs = None
                 test.assertIs(runs[0][0]._linear._segment_graphs, runs[0][0]._graphs)
-                pinned = False
                 for step in range(2 * runs[0][4]):
                     records = []
-                    for run, state, control, dt, _ in runs:
+                    for run, state, control, dt, _, before in runs:
+                        if before is not None:
+                            before(state)
                         run.step(state, state, control, dt=dt)
                         records.append(step_record(run, state))
                     assert_same(test, records[0], records[1], f"{name} {precision} step {step + 1}")
-                    if name == "cable":
-                        pinned |= bool((runs[0][0]._gauges.accepted_pins.numpy() >= 0).any())
+                    if name == "pinned cable":
+                        test.assertTrue((runs[0][0]._gauges.accepted_pins.numpy() >= 0).all(), f"step {step + 1}")
                 graphs = runs[0][0]._graphs
-                scaling = "mixed_scaling" if name in ("cable", "cloth") else "scaling"
+                scaling = "mixed_scaling" if name in ("cable", "cloth", "pinned cable") else "scaling"
                 for segment in ("assembly_initialize", scaling, "factor") + (
                     ("assembly_validate",) if precision == "fp32" else ()
                 ):
                     test.assertGreater(graphs.replays[segment], graphs.captures[segment], segment)
-                test.assertEqual(pinned, name == "cable")
 
 
 #: Eager launches per steady round: the assembly flags, each contact interaction's triplet reservation and copy, the
