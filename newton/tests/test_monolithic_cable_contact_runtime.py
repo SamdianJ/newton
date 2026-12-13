@@ -395,10 +395,18 @@ def test_used_shift_is_reported_per_step(test, device, *, precision, graph):
             if segments is not None:
                 other, other_state = segments
                 other._linear._cable_preconditioner.shifts.assign(shifts)
+                before = factor_graph_runs(other)
                 other.step(other_state, other_state, other.create_control(), dt=DT)
                 test.assertFalse(other.last_stats.rolled_back, other.last_stats)
-                test.assertIn("factor", other._graphs.summary()["segments"])
+                # This step's unregularized factorizations ran as the factor graph.
+                test.assertGreater(factor_graph_runs(other), before)
                 test.assertEqual(other.last_stats.variational["cable_used_shift_max"], reported)
+
+
+def factor_graph_runs(solver):
+    """Captures plus replays of the solver's factor segment graph."""
+    counts = solver._graphs.summary()["segments"].get("factor", {})
+    return counts.get("captures", 0) + counts.get("replays", 0)
 
 
 def test_failed_publication_restores_the_diagnostics(test, device):
