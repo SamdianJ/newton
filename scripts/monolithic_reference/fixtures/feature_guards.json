@@ -3572,6 +3572,7 @@
    "stage": "P10b",
    "unit": {
     "cpu": [
+     "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cpu",
      "TestContactPool.test_native_ordered_stream_cpu",
      "TestContactSpatial.test_spatial_order_failure_cpu",
      "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cpu",
@@ -3602,13 +3603,17 @@
      "TestHardStepAudit.test_summary_carries_what_e4_binds",
      "TestHardStepAudit.test_tie_goes_to_the_earlier_cause",
      "TestHardStepAudit.test_trailing_retries_are_unseen",
+     "TestMonolithicConvergence.test_nonfinite_allowance_is_outside_the_physical_bound_cpu",
+     "TestMonolithicConvergence.test_physical_bound_is_within_the_row_tolerance_cpu",
      "TestMonolithicJointInertiaCheck.test_device_check_matches_host_eigenvalues_cpu",
      "TestMonolithicJointInertiaCheck.test_every_tree_is_checked_cpu",
      "TestMonolithicJointInertiaCheck.test_validate_inertia_reads_once_and_keeps_its_message_cpu",
      "TestMonolithicJointMimic.test_inertia_check_with_a_mimic_tree_cpu",
      "TestMonolithicSolverFinalValidation.test_comparison_sees_one_ulp_cpu",
      "TestMonolithicSolverFinalValidation.test_converged_step_assembles_once_per_round_cpu",
+     "TestMonolithicSolverFinalValidation.test_converged_step_evaluates_once_per_round_cpu",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_assessed_fp32_cpu",
+     "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_cached_fp32_cpu",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_cpu",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_fp32_cpu",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_cpu",
@@ -3814,19 +3819,25 @@
      "TestPerfTrace.test_unnamed_commits_are_refused",
      "TestPerfTrace.test_unrecorded_tool_is_refused",
      "TestPerfTrace.test_unrelated_perturbed_trace_is_refused",
-     "TestPerfTrace.test_wrapped_with_removed_segments_is_refused"
+     "TestPerfTrace.test_wrapped_with_removed_segments_is_refused",
+     "TestProblem.test_failed_evaluation_leaves_the_bound_unmet_cpu"
     ],
     "cuda": [
+     "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cuda_0",
      "TestContactPool.test_native_ordered_stream_cuda_0",
      "TestContactSpatial.test_spatial_order_failure_cuda_0",
      "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cuda_0",
+     "TestMonolithicConvergence.test_nonfinite_allowance_is_outside_the_physical_bound_cuda_0",
+     "TestMonolithicConvergence.test_physical_bound_is_within_the_row_tolerance_cuda_0",
      "TestMonolithicJointInertiaCheck.test_device_check_matches_host_eigenvalues_cuda_0",
      "TestMonolithicJointInertiaCheck.test_every_tree_is_checked_cuda_0",
      "TestMonolithicJointInertiaCheck.test_validate_inertia_reads_once_and_keeps_its_message_cuda_0",
      "TestMonolithicJointMimic.test_inertia_check_with_a_mimic_tree_cuda_0",
      "TestMonolithicSolverFinalValidation.test_comparison_sees_one_ulp_cuda_0",
      "TestMonolithicSolverFinalValidation.test_converged_step_assembles_once_per_round_cuda_0",
+     "TestMonolithicSolverFinalValidation.test_converged_step_evaluates_once_per_round_cuda_0",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_assessed_fp32_cuda_0",
+     "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_cached_fp32_cuda_0",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_cuda_0",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_fp32_cuda_0",
      "TestMonolithicSolverFinalValidation.test_reuse_publishes_what_the_repeated_validation_published_volumes_cuda_0",
@@ -3859,7 +3870,8 @@
      "TestMonolithicStateChecks.test_recorded_packs_stay_bounded_cuda_0",
      "TestMonolithicStateChecks.test_repeated_packs_replay_their_launch_cuda_0",
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cuda_0",
-     "TestMonolithicStateChecks.test_values_come_back_exactly_cuda_0"
+     "TestMonolithicStateChecks.test_values_come_back_exactly_cuda_0",
+     "TestProblem.test_failed_evaluation_leaves_the_bound_unmet_cuda_0"
     ]
    },
    "pr": [],
