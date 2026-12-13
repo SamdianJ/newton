@@ -3573,6 +3573,8 @@
    "unit": {
     "cpu": [
      "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cpu",
+     "TestCableGauge.test_bound_judges_the_residual_without_the_pinned_mean_cpu",
+     "TestCableGauge.test_bound_judges_the_residual_without_the_pinned_mean_production_cpu",
      "TestContactPool.test_native_ordered_stream_cpu",
      "TestContactSpatial.test_spatial_order_failure_cpu",
      "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cpu",
@@ -3824,6 +3826,8 @@
     ],
     "cuda": [
      "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cuda_0",
+     "TestCableGauge.test_bound_judges_the_residual_without_the_pinned_mean_cuda_0",
+     "TestCableGauge.test_bound_judges_the_residual_without_the_pinned_mean_production_cuda_0",
      "TestContactPool.test_native_ordered_stream_cuda_0",
      "TestContactSpatial.test_spatial_order_failure_cuda_0",
      "TestCoupledProduction.test_inplace_publication_rollback_restores_every_owner_cuda_0",
