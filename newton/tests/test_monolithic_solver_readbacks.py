@@ -25,7 +25,7 @@ import warp as wp
 from newton._src.solvers.monolithic import contact_pipeline, iteration, segment_graph, solver_monolithic
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
-from newton.tests.test_monolithic_solver_final_validation import cable, coupled, rigid
+from newton.tests.test_monolithic_solver_final_validation import CACHED_SCENES, cable, coupled, rigid
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 PROBLEM_LAYER = {"problem.py", "iteration.py", "iteration_device.py", "state_checks.py"}
@@ -392,7 +392,7 @@ def bounded_reads(test, device, name, limits):
     for scene, limit in limits.items():
         for precision in ("fp64", "fp32"):
             with test.subTest(scene=scene, precision=precision):
-                run, state, control, dt, steps = ROUND_SCENES[scene](device, precision)
+                run, state, control, dt, steps = {**ROUND_SCENES, **CACHED_SCENES}[scene](device, precision)
                 # Twice the scene's steps: on CUDA the first ones capture their graph variants.
                 calls, misses, total = reads_per_call(run, 2 * steps, state, control, dt, name)
                 test.assertGreaterEqual(2 * len(calls), total, f"{len(calls)} of {total} calls without a capture")
@@ -410,10 +410,11 @@ def test_one_read_per_candidate_refresh(test, device):
 def test_two_reads_per_evaluation(test, device):
     """An evaluation reads twice: the contact pool counts (they choose its finishing sorts), then the evaluation
     packet with the contact diagnostics, the status of every contact producer and the cable gauge summary. Where
-    spatial contact keeps its trial's results (CUDA FP32 rigid scenes), the evaluation of the accepted trial first
-    compares its inputs with that trial's (structural): equal inputs skip the contact evaluation and its pool counts
-    (two reads), different ones read three times; the bound allows the comparison of each miss."""
-    bounded_reads(test, device, "evaluate", {"coupled": 2, "rigid": 2, "cable": 2})
+    spatial contact keeps its trial's results (CUDA FP32 rigid-only scenes beyond 8192 contact samples; here a box
+    built with small contact batches), the evaluation of the accepted trial first compares its inputs with that
+    trial's (structural): equal inputs skip the contact evaluation and its pool counts (two reads), different ones
+    read three times; the bound allows the comparison of each miss."""
+    bounded_reads(test, device, "evaluate", {"coupled": 2, "rigid": 2, "cable": 2, "cached box": 2})
 
 
 def test_contact_failures_keep_their_order(test, device):
