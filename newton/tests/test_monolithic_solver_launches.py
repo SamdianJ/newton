@@ -9,15 +9,24 @@ A launch counts when ``wp.launch`` is called outside every ``_SegmentGraphCache.
 ``record_cmd=True`` and replayed, do not count), in a round of assembly and assessment (from ``problem.linearize`` to
 the end of ``problem.assess``) that captures no new graph."""
 
+import dataclasses
 import unittest
 from unittest.mock import patch
 
-import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import segment_graph
 from newton.tests.test_monolithic_solver_coupled import snapshot
-from newton.tests.test_monolithic_solver_final_validation import WORK_FIELDS, cable, cloth, coupled, rigid, tet
+from newton.tests.test_monolithic_solver_final_validation import (
+    assert_same,
+    cable,
+    cloth,
+    contact_forces,
+    coupled,
+    rigid,
+    tet,
+    without_work_counters,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 SCENES = {"coupled": coupled, "rigid": rigid}
@@ -90,10 +99,27 @@ def test_linear_segments_run_as_graphs(test, device):
                 test.assertLessEqual(expected, segments, sorted(segments))
 
 
+def step_record(run, state):
+    """State, contact forces and Stats of the last step, without wall-clock entries, work counters and graph counts
+    (the run with linear segments has more segments)."""
+    stats = run.last_stats
+    record = {"state": snapshot(state), "forces": contact_forces(run, state), "stats": {}}
+    for field in dataclasses.fields(stats):
+        if "time" in field.name or "seconds" in field.name:
+            continue
+        value = getattr(stats, field.name)
+        if field.name == "variational":
+            value = {k: v for k, v in without_work_counters(value).items() if k != "graphs"}
+        record["stats"][field.name] = value
+    return record
+
+
 def test_linear_segments_match_eager_linear_work(test, device):
-    """The linear segments reproduce the eager linear work bit for bit: states, histories and Stats (apart from the
-    graph counts) over several steps, in scenes with articulation, cable (pinned gauges and cable contact), cloth, tet
-    and rigid contact with friction, in both precisions."""
+    """The linear segments reproduce the eager linear work bit for bit: states, histories, contact forces and Stats
+    (apart from wall-clock entries, work counters and graph counts) over several steps, in scenes with articulation,
+    cable (pinned gauges, cable contact, coordinate rows), cloth (coordinate rows), tet and rigid contact with
+    friction, in both precisions. The segments run: assembly initialization, scaling and factorization (and in FP32
+    the built-value checks) replay in every scene, and a cable gauge is pinned in the cable scene."""
     scenes = {"coupled": coupled, "cable": cable, "cloth": cloth, "tet": tet, "rigid": rigid}
     for name, build in scenes.items():
         for precision in ("fp64", "fp32"):
@@ -101,26 +127,22 @@ def test_linear_segments_match_eager_linear_work(test, device):
                 runs = [build(device, precision) for _ in range(2)]
                 runs[1][0]._linear._segment_graphs = None
                 test.assertIs(runs[0][0]._linear._segment_graphs, runs[0][0]._graphs)
-                for _ in range(2 * runs[0][4]):
-                    stats = []
+                pinned = False
+                for step in range(2 * runs[0][4]):
+                    records = []
                     for run, state, control, dt, _ in runs:
                         run.step(state, state, control, dt=dt)
-                        stats.append(run.last_stats)
-                    first, second = (snapshot(state) for _, state, _, _, _ in runs)
-                    test.assertEqual(first.keys(), second.keys())
-                    for key in first:
-                        np.testing.assert_array_equal(first[key], second[key], err_msg=key)
-                    for field in (
-                        "status",
-                        "converged",
-                        "rolled_back",
-                        "nonlinear_iterations",
-                        "linear_iterations",
-                        "line_search_iterations",
-                        "regularization_retries",
-                        *WORK_FIELDS,
-                    ):
-                        test.assertEqual(getattr(stats[0], field), getattr(stats[1], field), field)
+                        records.append(step_record(run, state))
+                    assert_same(test, records[0], records[1], f"{name} {precision} step {step + 1}")
+                    if name == "cable":
+                        pinned |= bool((runs[0][0]._gauges.accepted_pins.numpy() >= 0).any())
+                graphs = runs[0][0]._graphs
+                scaling = "mixed_scaling" if name in ("cable", "cloth") else "scaling"
+                for segment in ("assembly_initialize", scaling, "factor") + (
+                    ("assembly_validate",) if precision == "fp32" else ()
+                ):
+                    test.assertGreater(graphs.replays[segment], graphs.captures[segment], segment)
+                test.assertEqual(pinned, name == "cable")
 
 
 #: Eager launches per steady round: the assembly flags, each contact interaction's triplet reservation and copy, the
