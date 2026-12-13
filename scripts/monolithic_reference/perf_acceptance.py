@@ -876,6 +876,11 @@ def compare_traces(a, b, rules, required):
             if fields:
                 verdict = {"verdict": "DIFFERENT", "first_step": step, "fields": fields}
                 break
+        wrapped = {k for r in rules if r["field"] == "graph_captures" for k in r.get("wrapped", ())}
+        if wrapped:
+            # Information only: the wrapped segments' counts at the child's last step.
+            last = _value(y["records"][-1]["stats"].get("graph_captures"))
+            verdict["wrapped"] = {k: list(v) for k, v in (last or {}).items() if k in wrapped}
         verdicts[key] = verdict
     return verdicts, problems
 
@@ -923,6 +928,10 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
             if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
                 findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")
                 rules = []
+    if any(r.get("removed") for r in rules) and any(r.get("wrapped") for r in rules):
+        # A removed segment renamed and declared wrapped would escape the totals of the restructuring.
+        findings.add("REFUSED", f"{pr} declares both removed and wrapped graph segments")
+        rules = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")
