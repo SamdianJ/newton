@@ -1107,8 +1107,40 @@ class TestPerfTrace(unittest.TestCase):
         ):
             self.assertEqual(self.judge(child(graphs))["verdict"], "DIFFERENT", graphs)
 
+    def test_declared_wrapped_segments(self):
+        # Work the parent launched outside graphs now runs as new segments: they are not compared (the parent's
+        # counts never included that work), every other segment stays as it was.
+        self.graph_rule(wrapped=["scaling", "factor"])
+        before = {"owners": (2, 9)}
+        self.parent = self.write("parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), before))
+        perturbed = self.with_graphs(trace(["s1", "sX"], [3, 4]), before)
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+
+        def child(graphs):
+            return self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), graphs)
+
+        for graphs in ({"owners": (2, 9), "scaling": (1, 4), "factor": (2, 6)}, {"owners": (2, 9), "scaling": (1, 4)}):
+            self.assertEqual(self.judge(child(graphs))["verdict"], "IDENTICAL", graphs)
+        # Another segment capturing or replaying more, an undeclared new segment, or a declared one the parent had.
+        for graphs in (
+            {"owners": (3, 9), "scaling": (1, 4)},
+            {"owners": (2, 10), "scaling": (1, 4)},
+            {"owners": (2, 9), "scaling": (1, 4), "other": (1, 1)},
+        ):
+            self.assertEqual(self.judge(child(graphs))["verdict"], "DIFFERENT", graphs)
+        self.parent = self.write(
+            "parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (2, 9), "scaling": (1, 4)})
+        )
+        self.assertEqual(self.judge(child({"owners": (2, 9), "scaling": (1, 4)}))["verdict"], "DIFFERENT")
+
     def test_segment_names_must_be_a_list(self):
         self.graph_rule(removed="trial", added=["metrics"])
+        result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("not a list of names", json.dumps(result["findings"]))
+        self.setUp()
+        self.graph_rule(wrapped="scaling")
         result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
         self.assertEqual(result["verdict"], "REFUSED")
         self.assertIn("not a list of names", json.dumps(result["findings"]))
