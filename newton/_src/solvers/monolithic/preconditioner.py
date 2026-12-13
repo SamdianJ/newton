@@ -334,7 +334,9 @@ def factor_actor_preconditioner(
     if not np.isfinite(pivot_tolerance) or pivot_tolerance < 0:
         return MonolithicLinearStatus.INVALID_ARGUMENT
     self.factor_setup_count += 1
-    if self._segment_graphs is None:
+    # Only the unregularized factorization replays a graph: each regularization value keys its own, and rounds that
+    # climb the regularization ladder would recapture them in turn.
+    if self._segment_graphs is None or self._lambda != 0.0:
         self._factor_actor_device(pivot_tolerance)
     else:
         matrix = self.k_global_scalar_bsr
