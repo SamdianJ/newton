@@ -807,15 +807,21 @@ def _applies(rule, stats):
     return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
 
 
-def _fewer_replays(a, b, removed=(), added=()):
+def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
     """``graph_captures`` ({segment: (captures, replays)}): the same segments with equal captures and replays not
     more. A PR that restructures segments declares ``removed`` ones (absent from the child) and ``added`` ones
     (absent from the parent); then the remaining segments keep captures and replays not more each (a segment that
     loses some of its uses also loses bindings), and the child's captures and replays over all segments are not
-    more (an added segment cannot recapture more than the work it replaces)."""
+    more (an added segment cannot recapture more than the work it replaces). A PR that runs work the parent launched
+    outside graphs as new segments declares them ``wrapped`` (absent from the parent): they are left out, since the
+    parent's counts never included that work, and every other segment is compared as above."""
     x, y = _value(a), _value(b)
     if not isinstance(x, dict) or not isinstance(y, dict):
         return False
+    wrapped = set(wrapped)
+    if wrapped & set(x):
+        return False
+    y = {k: v for k, v in y.items() if k not in wrapped}
     counts = [*x.values(), *y.values()]
     if not all(isinstance(v, tuple) and len(v) == 2 and all(isinstance(n, int) for n in v) for v in counts):
         return False
@@ -860,7 +866,8 @@ def compare_traces(a, b, rules, required):
                 if replay_rules:
                     removed = [k for r in replay_rules for k in r.get("removed", ())]
                     added = [k for r in replay_rules for k in r.get("added", ())]
-                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added):
+                    wrapped = [k for r in replay_rules for k in r.get("wrapped", ())]
+                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added, wrapped):
                         fields.append(f"stats.{name}: graph captures differ or replays grew")
                     continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
@@ -911,7 +918,7 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         findings.add("REFUSED", f"{pr} declares a Stats rule without an exact relation")
         rules = []
     for rule in rules:
-        for key in ("removed", "added"):
+        for key in ("removed", "added", "wrapped"):
             names = rule.get(key, [])
             if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
                 findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")

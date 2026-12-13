@@ -1129,10 +1129,13 @@ class TestPerfTrace(unittest.TestCase):
             {"owners": (2, 9), "scaling": (1, 4), "other": (1, 1)},
         ):
             self.assertEqual(self.judge(child(graphs))["verdict"], "DIFFERENT", graphs)
-        self.parent = self.write(
-            "parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (2, 9), "scaling": (1, 4)})
-        )
-        self.assertEqual(self.judge(child({"owners": (2, 9), "scaling": (1, 4)}))["verdict"], "DIFFERENT")
+        # A declared segment the parent already had.
+        had = {"owners": (2, 9), "scaling": (1, 4)}
+        self.parent = self.write("parent.json", self.with_graphs(trace(["s1", "s2"], [3, 4]), had))
+        perturbed = self.with_graphs(trace(["s1", "sX"], [3, 4]), had)
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+        self.assertEqual(self.judge(child(had))["verdict"], "DIFFERENT")
 
     def test_segment_names_must_be_a_list(self):
         self.graph_rule(removed="trial", added=["metrics"])
