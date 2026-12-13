@@ -1121,7 +1121,11 @@ class TestPerfTrace(unittest.TestCase):
             return self.with_graphs(trace(["s1", "s2"], [2, 3], head=CHILD), graphs)
 
         for graphs in ({"owners": (2, 9), "scaling": (1, 4), "factor": (2, 6)}, {"owners": (2, 9), "scaling": (1, 4)}):
-            self.assertEqual(self.judge(child(graphs))["verdict"], "IDENTICAL", graphs)
+            result = self.judge(child(graphs))
+            self.assertEqual(result["verdict"], "IDENTICAL", graphs)
+            # The wrapped segments' counts at the last step are reported, as information.
+            reported = result["configurations"][CONFIG]["wrapped"]
+            self.assertEqual(reported, {k: list(v) for k, v in graphs.items() if k != "owners"})
         # Another segment capturing or replaying more, an undeclared new segment, or a declared one the parent had.
         for graphs in (
             {"owners": (3, 9), "scaling": (1, 4)},
@@ -1136,6 +1140,13 @@ class TestPerfTrace(unittest.TestCase):
         perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
         self.perturbed = self.write("perturbed.json", perturbed)
         self.assertEqual(self.judge(child(had))["verdict"], "DIFFERENT")
+
+    def test_wrapped_with_removed_segments_is_refused(self):
+        # A renamed segment declared removed and wrapped would escape the totals of a restructuring.
+        self.graph_rule(removed=["owners"], wrapped=["owners_x"])
+        result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("both removed and wrapped", json.dumps(result["findings"]))
 
     def test_segment_names_must_be_a_list(self):
         self.graph_rule(removed="trial", added=["metrics"])
