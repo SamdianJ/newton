@@ -84,6 +84,49 @@ def test_growth_keeps_earlier_values(test, device):
     np.testing.assert_array_equal(got[2], [-1, -1, -1])
 
 
+def test_repeated_packs_replay_their_launch(test, device):
+    """Adding the same array at the same place of the same packet again replays the recorded launch (no ``wp.launch``
+    and its argument packing); the values packed are the array's current ones. Another array, place or packet (after
+    growth) records its launch anew."""
+    checks, got, launches = Checks(device), [], [0]
+    a = wp.array([1, 2, 3], dtype=wp.int32, device=device)
+    b = wp.array([1.5, 2.5], dtype=wp.float64, device=device)
+    launch = wp.launch
+
+    def counted(*args, **kwargs):
+        launches[0] += 1
+        return launch(*args, **kwargs)
+
+    counts = []
+    with patch.object(wp, "launch", counted):
+        for value in range(3):
+            a.fill_(value)
+            before = launches[0]
+            with checks.batch():
+                checks.add(a, got.append)
+                checks.add(b, got.append)
+            counts.append(launches[0] - before)
+        # The packet grows: its new storage records the launches anew.
+        large = wp.array(np.arange(100, dtype=np.int64), dtype=wp.int64, device=device)
+        before = launches[0]
+        with checks.batch():
+            checks.add(large, got.append)
+            checks.add(a, got.append)
+            checks.add(b, got.append)
+        counts.append(launches[0] - before)
+        before = launches[0]
+        with checks.batch():
+            checks.add(b, got.append)
+        counts.append(launches[0] - before)
+    test.assertEqual(counts, [2, 0, 0, 3, 1])
+    for value in range(3):
+        np.testing.assert_array_equal(got[2 * value], [value] * 3)
+        np.testing.assert_array_equal(got[2 * value + 1], [1.5, 2.5])
+    np.testing.assert_array_equal(got[6], np.arange(100))
+    np.testing.assert_array_equal(got[7], [2, 2, 2])
+    np.testing.assert_array_equal(got[9], [1.5, 2.5])
+
+
 def test_first_failing_judgement_reports(test, device):
     """Judges run in the order added; the first that raises stops the rest, and nothing stays pending."""
     checks, calls = Checks(device), []
@@ -169,6 +212,7 @@ class TestMonolithicStateChecks(unittest.TestCase):
 devices = get_test_devices()
 for function in (
     test_values_come_back_exactly,
+    test_repeated_packs_replay_their_launch,
     test_growth_keeps_earlier_values,
     test_first_failing_judgement_reports,
     test_an_error_inside_a_batch_reports_after_earlier_checks,
