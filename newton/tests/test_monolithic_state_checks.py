@@ -85,9 +85,9 @@ def test_growth_keeps_earlier_values(test, device):
 
 
 def test_repeated_packs_replay_their_launch(test, device):
-    """Adding the same array at the same place of the same packet again replays the recorded launch (no ``wp.launch``
-    and its argument packing); the values packed are the array's current ones. Another array, place or packet (after
-    growth) records its launch anew."""
+    """The second time the same array is added at the same place of the same packet its launch is recorded, and after
+    that replayed (no ``wp.launch`` and its argument packing); the values packed are the array's current ones. Another
+    array, place or packet (after growth) is launched plainly the first time."""
     checks, got, launches = Checks(device), [], [0]
     a = wp.array([1, 2, 3], dtype=wp.int32, device=device)
     b = wp.array([1.5, 2.5], dtype=wp.float64, device=device)
@@ -118,13 +118,33 @@ def test_repeated_packs_replay_their_launch(test, device):
         with checks.batch():
             checks.add(b, got.append)
         counts.append(launches[0] - before)
-    test.assertEqual(counts, [2, 0, 0, 3, 1])
+    test.assertEqual(counts, [2, 2, 0, 3, 1])
     for value in range(3):
         np.testing.assert_array_equal(got[2 * value], [value] * 3)
         np.testing.assert_array_equal(got[2 * value + 1], [1.5, 2.5])
     np.testing.assert_array_equal(got[6], np.arange(100))
     np.testing.assert_array_equal(got[7], [2, 2, 2])
     np.testing.assert_array_equal(got[9], [1.5, 2.5])
+
+
+def test_recorded_packs_stay_bounded(test, device):
+    """A recorded launch keeps its array alive until evicted (least recently used first), so the recordings are
+    bounded; an array added once (a fresh one every step) is never recorded and nothing keeps it."""
+    checks = Checks(device)
+    checks.LAUNCHES = 2
+    arrays = [wp.array([value], dtype=wp.int32, device=device) for value in range(4)]
+    got = []
+    for _ in range(2):
+        for array in arrays:
+            checks.add(array, got.append)
+    test.assertEqual(len(checks._launches), 2)
+    test.assertEqual([int(v[0]) for v in got], [0, 1, 2, 3] * 2)
+    fresh = Checks(device)
+    for value in range(20):
+        array = wp.array(np.arange(value + 1, dtype=np.float64), dtype=wp.float64, device=device)
+        fresh.add(array, got.append)
+        np.testing.assert_array_equal(got[-1], np.arange(value + 1))
+    test.assertEqual(len(fresh._launches), 0)
 
 
 def test_first_failing_judgement_reports(test, device):
@@ -213,6 +233,7 @@ devices = get_test_devices()
 for function in (
     test_values_come_back_exactly,
     test_repeated_packs_replay_their_launch,
+    test_recorded_packs_stay_bounded,
     test_growth_keeps_earlier_values,
     test_first_failing_judgement_reports,
     test_an_error_inside_a_batch_reports_after_earlier_checks,

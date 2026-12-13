@@ -26,8 +26,8 @@ LINEAR_SEGMENTS = {"assembly_initialize", "scaling", "factor"}
 
 
 def launches_per_round(run, steps, state, control, dt):
-    """Eager launches by kernel in each round of assembly and assessment that captures no new graph, and the number
-    of rounds, captured or not."""
+    """Eager launches by kernel in each round of assembly and assessment that captures no new graph (recordings of a
+    launch marked ``recorded``), and the number of rounds, captured or not."""
     problem = run._problem
     rounds, depth, active, captured, total = [], [0], [False], [False], [0]
     launch_original = wp.launch
@@ -35,8 +35,10 @@ def launches_per_round(run, steps, state, control, dt):
     linearize, assess = problem.linearize, problem.assess
 
     def launch(kernel, *args, **kwargs):
-        if active[0] and not depth[0] and not kwargs.get("record_cmd"):
-            rounds[-1].append(getattr(kernel, "key", str(kernel)))
+        if active[0] and not depth[0]:
+            # A recording is marked: a steady round replays its recorded launches and records none.
+            name = getattr(kernel, "key", str(kernel))
+            rounds[-1].append(f"recorded {name}" if kwargs.get("record_cmd") else name)
         return launch_original(kernel, *args, **kwargs)
 
     def segment(cache, name, *args, **kwargs):
@@ -139,6 +141,8 @@ def test_few_launches_per_round(test, device):
                 test.assertGreaterEqual(2 * len(rounds), total, f"{len(rounds)} of {total} rounds without a capture")
                 worst = max(rounds, key=len)
                 test.assertLessEqual(len(worst), ROUND_LIMITS[name, precision], sorted(worst))
+                recorded = [k for r in rounds for k in r if k.startswith("recorded")]
+                test.assertFalse(recorded, recorded)
 
 
 class TestMonolithicSolverLaunches(unittest.TestCase):
