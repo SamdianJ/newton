@@ -184,6 +184,8 @@ class _MonolithicProblem:
         ):
             self._bound_work = (wp.empty_like(solver._complete_a), wp.empty_like(solver._complete_a))
         self.domain_flags = wp.zeros(1, dtype=int, device=solver.model.device)
+        # The physical bound judged after the cable gauges (see ``evaluate``).
+        self._gauged_bound = wp.zeros(1, dtype=int, device=solver.model.device)
         # One host read per evaluation and one per trial: the values travel in FP64 packets, through pinned host
         # buffers on CUDA.
         self._evaluation_packet = wp.zeros(
@@ -796,6 +798,26 @@ class _MonolithicProblem:
                 self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
             )
             operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
+            # The cable gauges remove a pinned common spin's mean from the residual after the summary: the bound then
+            # judges the residual the criterion assesses, after the gauges.
+            gauged = check_physical_bound and bool(solver._gauges.cables)
+
+            def judge_bound(flags, slot):
+                criterion = solver._criterion
+                magnitude = solver._complete_a
+                if operator is not None:
+                    # The full check also adds the nonnegative assembled CSR terms.
+                    coordinates, magnitude = self._bound_work
+                    for producer in self.producers:
+                        producer.coordinates(solver, state, coordinates)
+                    wp.copy(magnitude, solver._complete_a)
+                    operator.add_abs_coordinates(coordinates, magnitude)
+                wp.launch(
+                    _outside_physical_bound,
+                    solver._complete_r.size,
+                    [solver._complete_r, magnitude, criterion.physical, criterion.noise, flags, slot],
+                    device=solver.model.device,
+                )
 
             def summarize():
                 solver._complete_a.zero_()
@@ -830,29 +852,8 @@ class _MonolithicProblem:
                 for index, (flags, _, _) in enumerate(self.checks, 1):
                     wp.launch(_copy_flag, 1, [flags, index, self.flags], device=solver.model.device)
 
-                if check_physical_bound:
-                    criterion = solver._criterion
-                    magnitude = solver._complete_a
-                    if operator is not None:
-                        # The full check also adds the nonnegative assembled CSR terms.
-                        coordinates, magnitude = self._bound_work
-                        for producer in self.producers:
-                            producer.coordinates(solver, state, coordinates)
-                        wp.copy(magnitude, solver._complete_a)
-                        operator.add_abs_coordinates(coordinates, magnitude)
-                    wp.launch(
-                        _outside_physical_bound,
-                        solver._complete_r.size,
-                        [
-                            solver._complete_r,
-                            magnitude,
-                            criterion.physical,
-                            criterion.noise,
-                            self.flags,
-                            len(self.checks) + 1,
-                        ],
-                        device=solver.model.device,
-                    )
+                if check_physical_bound and not gauged:
+                    judge_bound(self.flags, len(self.checks) + 1)
 
                 wp.launch(
                     _pack_evaluation,
@@ -870,27 +871,53 @@ class _MonolithicProblem:
             result_buffers += [minimum, packet]
             if solver._connections is not None:
                 result_buffers.extend((solver._connections.full_force, solver._connections.full_magnitude))
+            bound_buffers = [solver._criterion.physical, solver._criterion.noise]
             if operator is not None:
-                result_buffers.extend((*self._bound_work, *operator.buffers()))
-            if check_physical_bound:
-                result_buffers.extend((solver._criterion.physical, solver._criterion.noise))
+                bound_buffers.extend((*self._bound_work, *operator.buffers()))
+            if check_physical_bound and not gauged:
+                result_buffers.extend(bound_buffers)
             result_buffers.extend(array for pair in self._evaluation_copies.values() for array in pair)
             result_buffers.extend(values for pair in self.energies for values in pair if values is not None)
             result_buffers.extend(flags for flags, _, _ in self.checks)
             solver._graphs.run(
                 "problem_summary",
-                (*parameters, check_physical_bound),
+                (*parameters, check_physical_bound and not gauged),
                 [*buffers, *result_buffers, *self._interaction_buffers()],
                 summarize,
             )
-            judged = []
+            judged, inside_after_gauges = [], []
             checks.add(
-                packet, lambda values: judged.append(self._judge_evaluation(state, values, check_physical_bound))
+                packet,
+                lambda values: judged.append(
+                    self._judge_evaluation(state, values, check_physical_bound and not gauged)
+                ),
             )
             # The cable gauge summary is judged after the evaluation's own checks.
             solver._settle_cable_gauges(checks)
+            if gauged:
+
+                def gauged_bound():
+                    self._gauged_bound.zero_()
+                    judge_bound(self._gauged_bound, 0)
+
+                solver._graphs.run(
+                    "problem_gauged_bound",
+                    (*parameters, operator is not None),
+                    [
+                        *buffers,
+                        solver._complete_r,
+                        solver._complete_a,
+                        self._gauged_bound,
+                        *bound_buffers,
+                        *self._interaction_buffers(),
+                    ],
+                    gauged_bound,
+                )
+                checks.add(self._gauged_bound, lambda values: inside_after_gauges.append(not values[0]))
             checks.run()
         energy, absolute, inside = judged[0]
+        if gauged:
+            inside = inside_after_gauges[0]
         # Only once every check of the evaluation passed.
         self.meets_physical_bound = inside
         return energy, solver._complete_r, absolute

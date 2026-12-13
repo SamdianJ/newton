@@ -205,8 +205,8 @@ class CableGauges:
         ]
 
     def qualify(self, solver, checks=None):
-        """Qualify each cable's common spin for the evaluation just made, then remove a pinned spin's net residual.
-        With ``checks`` (``state_checks.Checks``) the summary is judged, and the residual removed, when they are."""
+        """Qualify each cable's common spin for the evaluation just made and remove a pinned spin's net residual.
+        With ``checks`` (``state_checks.Checks``) the summary is judged when they are, otherwise at once."""
         if not self.cables:
             solver._cable_raw_theta_norms = {}
             return
@@ -251,6 +251,23 @@ class CableGauges:
             )
 
         solver._graphs.run("cable_gauge_qualify", (reference,), buffers, execute)
+        # A pinned common spin is an exact null mode of the operator. Its net residual is the rounding of internal
+        # torques that cancel on it (or the bending of a straight rest shape's rounding-level curvature) plus the
+        # applied and contact load checked against the torque target in the summary. Removing it keeps the Newton
+        # system consistent, and every row then measures the remaining equilibrium. Like the permanent gauge it
+        # leaves that net to a reaction, but spread evenly over the free angles (the multiplier of a fixed angle sum)
+        # rather than at one edge; the two differ only by the size of that net. It is removed on the device before
+        # the summary is judged, so the evaluation's physical bound judges the residual the criterion assesses; an
+        # evaluation the summary rejects fails whatever its residual.
+        self._remove_mean(
+            solver,
+            solver._complete_r,
+            self.pins,
+            self.residual_terms,
+            self.residual_reduction,
+            "cable_gauge_residual",
+            removed=self.removed_net,
+        )
         if checks is None:
             self._settle(solver, self.summary.numpy())
         else:
@@ -266,21 +283,6 @@ class CableGauges:
             raise _StepFailure(
                 solver.Status.CABLE_SPIN_INCOMPATIBLE, "Cable common-angle mode has incompatible net torque"
             )
-        # A pinned common spin is an exact null mode of the operator. Its net residual is the rounding of internal
-        # torques that cancel on it (or the bending of a straight rest shape's rounding-level curvature) plus the
-        # applied and contact load just checked against the torque target. Removing it keeps the Newton system
-        # consistent, and every row then measures the remaining equilibrium. Like the permanent gauge it leaves
-        # that net to a reaction, but spread evenly over the free angles (the multiplier of a fixed angle sum)
-        # rather than at one edge; the two differ only by the size of that net.
-        self._remove_mean(
-            solver,
-            solver._complete_r,
-            self.pins,
-            self.residual_terms,
-            self.residual_reduction,
-            "cable_gauge_residual",
-            removed=self.removed_net,
-        )
 
     def commit(self, preconditioner):
         """Freeze pins for the operator that PCG is about to solve."""
