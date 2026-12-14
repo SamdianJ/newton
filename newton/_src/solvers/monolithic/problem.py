@@ -524,7 +524,11 @@ class _MonolithicProblem:
     def evaluate_trial(self, dt):
         solver = self.solver
         try:
-            return self.evaluate(solver._trial, dt, build_tangent=False)
+            result = self.evaluate(solver._trial, dt, build_tangent=False)
+            box = getattr(solver, "_box_activation", None)
+            if box is not None and box.count and box.groups.modes is not None and box.groups.modes.changed():
+                raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, "Changed box area mode membership")
+            return result
         except _StepFailure as error:
             if error.status == solver.Status.CONTACT_OVERFLOW:
                 raise

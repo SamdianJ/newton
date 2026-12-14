@@ -280,6 +280,11 @@ class SolverMonolithic(SolverBase):
     orientations at a sharp box edge. For unconstrained FREE rigid systems
     without angular friction, loaded samples sharing an ordered shape pair,
     source normal and target face can share a solved area fraction in (0, 1].
+    When different targets turn the same source and the projected predictor
+    has repeated, partially supported rows, the solver can use one log-odds
+    coordinate per row to vary point areas with their moment arms. In that
+    case, each entry reports the mean as ``weight`` and the individual
+    fractions as ``sample_weights`` pairs of sample ID and fraction.
     Partial support requires exact orthogonality or the feasible endpoint
     of a sign change one stored quaternion component ulp away. Every query
     still uses the current closest face and the original guard. Unresolved

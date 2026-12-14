@@ -10,8 +10,10 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic import box_activation_kernels as kernels
 from newton._src.solvers.monolithic import contact_pipeline, contact_sampling, rigid_pose
+from newton._src.solvers.monolithic.box_activation_modes import AreaModes
 from newton.tests.test_monolithic_contact_actor_pairs import native_batch, native_inputs
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import run_rigid_contact as scene
@@ -270,6 +272,130 @@ def test_released_face(test, device):
         check_activation(test, run, state, groups, full=1)
 
 
+def shared_impact(device, precision):
+    # Two separate shapes of the same moving support. Each upper box reaches two sides.
+    cfg = scene.setup("box-pair", str(device), precision)
+    lo, hi = cfg["objects"]
+    lo.update(pos=[0, 0, 0.049921792], lin_vel=[0, 0, -0.0218844], rot=[0, 0, 45])
+    hi.update(lin_vel=[0, 0, -1.05948], rot=[-0.5, 0, 45.3])
+    cfg["objects"].append(deepcopy(hi))
+    offsets = (-0.125, 0.125)
+    for upper, y in zip(cfg["objects"][1:], offsets, strict=True):
+        u = y / np.sqrt(2)
+        upper.update(id=upper["id"] + str(y), pos=[-u, u + 0.0058 * np.sqrt(2), 0.1417286])
+    add = newton.ModelBuilder.add_shape_box
+
+    def add_boxes(builder, body, *, label, **kwargs):
+        if body:
+            return add(builder, body, label=label, **kwargs)
+        for y in offsets:
+            tf = wp.transform(wp.vec3(0, y, 0), wp.quat_identity())
+            index = add(builder, body, xform=tf, label=label + str(y), **kwargs)
+        return index
+
+    with patch.object(scene, "setup", return_value=cfg), patch.object(newton.ModelBuilder, "add_shape_box", add_boxes):
+        _, run = scene.build("box-pair", str(device), precision)
+    return run
+
+
+def check_shared_support(test, run):
+    state = run.create_state(dt=scene.DT)
+    control = run.create_control()
+    nominal = run._contact._batch.all_samples.area.numpy().copy()
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged)
+    test.assertNotIn("box_activation", run.last_stats.variational)
+    # Replay the accepted step at the nominal areas to verify every published wrench.
+    batch = native_batch(run)
+    args, options = native_inputs(run, state)
+    batch.begin_step(*args, **options)
+    test.assertEqual(batch.start_flags.numpy()[0], 0)
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    test.assertFalse(run.last_stats.rolled_back)
+    groups = run.last_stats.variational["box_activation"]
+    test.assertEqual([g["samples"] for g in groups], [2, 2, 2, 2])
+    test.assertEqual(len({g["target"] for g in groups}), 2)
+    check_activation(test, run, state, groups)
+    args, options = native_inputs(run, state)
+    steps = (*(wp.zeros_like(a) for a in batch._derived_steps[:3]), *run._rigid_steps(run._accepted))
+    batch.evaluate(*args, **options, steps=steps, dt=scene.DT)
+    test.assertEqual(batch.flags.numpy()[0], 0)
+    records = run._contact.pool.records
+    keys = records.identities.numpy()[: int(records.count.numpy()[0])]
+    wrench = records.pairs.numpy()[: len(keys)]
+    reference = batch.pool.candidates.pairs.numpy()
+    eps = np.finfo(nominal.dtype).eps
+    mode = run._box_activation.groups.modes
+    # The projected coordinates retain four independent means of log-odds.
+    P = mode.mode.numpy()
+    tag = mode.tags.numpy()
+    test.assertEqual(P.shape, (8, 4))
+    np.testing.assert_allclose([P[tag == i].mean(axis=0) for i in range(4)], np.eye(4), rtol=0, atol=32 * eps)
+    logits = P @ np.array([g["mean_logit"] for g in groups])
+    np.testing.assert_allclose(mode.values.numpy(), 1 / (1 + np.exp(-logits)), rtol=32 * eps, atol=0)
+    seen = set()
+    for group in groups:
+        weights = group["sample_weights"]
+        test.assertEqual(len(weights), 2)
+        test.assertGreater(abs(weights[0][1] - weights[1][1]), 0.01)
+        test.assertAlmostEqual(group["weight"], np.mean([w for _, w in weights]), delta=8 * eps)
+        for key, w in weights:
+            test.assertTrue(0 < w <= 1)
+            seen.add(key)
+            test.assertEqual(np.count_nonzero(keys == key), 1)
+            expected = reference[key] * w
+            scale = np.max(abs(expected))
+            test.assertGreater(scale, 0)
+            np.testing.assert_allclose(wrench[keys == key][0], expected, rtol=0, atol=16 * eps * scale)
+    test.assertEqual(len(seen), 8)
+    np.testing.assert_array_equal(run._contact._batch.all_samples.area.numpy(), nominal)
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    test.assertNotIn("box_activation", run.last_stats.variational)
+
+
+def test_shared_support(test, device):
+    """Eight contacts on four directed faces of a moving base span multiple batches."""
+    with patch.object(contact_pipeline, "CONTACT_BATCH_CAPACITY", 12):
+        run = shared_impact(device, "fp32")
+    check_shared_support(test, run)
+
+
+def test_shared_support_fp64(test, device):
+    """Resolve and release the coupled impact with double precision geometry."""
+    check_shared_support(test, shared_impact(device, "fp64"))
+
+
+def test_changed_support(test, device):
+    """Do not transfer a point weight to another face, even with the same group counts."""
+
+    run = shared_impact(device, "fp32")
+    state = run.create_state(dt=scene.DT)
+    control = run.create_control()
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged)
+    before = state._monolithic_coupled.rigid_com.numpy().copy()
+    original = AreaModes.create
+
+    def mismatched(solver, g):
+        mode = original(solver, g)
+        tags = mode.tags.numpy().copy()
+        j = np.flatnonzero(tags != tags[0])[0]
+        tags[[0, j]] = tags[[j, 0]]
+        mode.tags.assign(tags)
+        return mode
+
+    with patch.object(AreaModes, "create", mismatched):
+        run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.rolled_back)
+    test.assertIn("Changed box area mode membership", run.last_stats.failure_reason)
+    test.assertNotIn("box_activation", run.last_stats.variational)
+    np.testing.assert_array_equal(state._monolithic_coupled.rigid_com.numpy(), before)
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+
+
 def test_unresolved_rolls_back(test, device):
     """Withhold a partially solved contact even under current-iterate publication."""
     run = impact(device, "fp32")
@@ -320,6 +446,7 @@ def test_singular_faces(test, device):
             2,
             dtype(np.finfo(np.float32 if dtype == wp.float32 else np.float64).eps),
             failure,
+            False,
         ]
         wp.launch(kernels.reduce_system, 1, args, device=device)
         test.assertEqual(failure.numpy()[0], 1)
@@ -372,6 +499,9 @@ for _device in get_test_devices():
         test_independent_pairs,
         test_growing_faces,
         test_released_face,
+        test_shared_support,
+        test_shared_support_fp64,
+        test_changed_support,
         test_unresolved_rolls_back,
         test_singular_faces,
         test_boundary_certificate,

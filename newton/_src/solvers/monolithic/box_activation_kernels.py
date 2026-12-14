@@ -131,16 +131,20 @@ def detect(
 def apply(
     samples: Any,
     geo: Any,
-    count: wp.array[int],
+    candidates: Any,
     pairs: wp.array[Pair],
     weights: wp.array[Any],
     n: int,
     member: wp.array[int],
+    keys: wp.array[int],
+    tags: wp.array[int],
+    status: wp.array[int],
 ):
     k = wp.tid()
-    if k >= count[0]:
+    if k >= candidates.count[0]:
         return
-    member[k] = -1
+    key = int(candidates.identities[k])
+    member[key] = -1
     if geo.distance[k] >= samples.gaps[k] or geo.uncertified[k] != 0:
         return
     normal = _axis(samples.normals[k])
@@ -148,8 +152,20 @@ def apply(
     for g in range(n):
         if _matches(pairs[g], samples.sources[k], samples.targets[k], normal, face):
             # _load_contact_chunk restores the nominal area on every evaluation.
-            samples.area[k] = samples.area[k] * weights[g]
-            member[k] = g
+            index = g + 0
+            if keys.shape[0] > 0:
+                # A point mode must match the same sample and directed face on every re-query.
+                # IDs are sorted and unique across the contact chunks.
+                index = wp.lower_bound(keys, key)
+                if index == keys.shape[0]:
+                    wp.atomic_or(status, 1, 1)
+                    return
+                if keys[index] != key or tags[index] != g:
+                    wp.atomic_or(status, 1, 1)
+                    return
+                wp.atomic_add(status, 0, 1)
+            samples.area[k] = samples.area[k] * weights[index]
+            member[key] = g
             return
 
 
@@ -165,11 +181,12 @@ def gather(
     dots: wp.array[Any],
     columns: wp.array2d[Any],
     flags: wp.array[int],
+    group_columns: bool,
 ):
     # Each group owns a disjoint column. Sum the distinct arms, not just the forces.
     g = wp.tid()
     for k in range(out.count[0]):
-        if member[k] != g:
+        if member[int(out.identities[k])] != g:
             continue
         pair = pairs[g]
         pair.key = int(out.identities[k])
@@ -179,7 +196,7 @@ def gather(
         gradient = geo.gradient[k]
         dots[g] = wp.dot(normal, gradient)
         axes[g] = geo.rotation[k] * wp.cross(normal, gradient)
-        if flags[0] == 0:
+        if group_columns and flags[0] == 0:
             for j in range(out.support_counts[k]):
                 columns[g, out.columns[k, j]] = columns[g, out.columns[k, j]] + (out.residual[k, j] / weights[g])
 
@@ -260,6 +277,7 @@ def neighbors(
     steps: wp.array[Any],
     d: wp.array[Any],
     proposals: wp.array[Any],
+    choices: wp.array2d[Any],
 ):
     k = wp.tid()
     pair = pairs[k / width]
@@ -287,7 +305,18 @@ def neighbors(
                     code = code / 3
                 _new, q = _advance_rotation(steps[body], start[body], dr)
             proposals[idx] = dr
-        elif probe >= 0 and probe / 6 == part:
+        elif width != PROBES:
+            # One proposal for the supporting body and one for each distinct target.
+            row = choices.shape[0] - 1
+            if part == 1:
+                row = k / width
+                for j in range(row):
+                    if pairs[j].j == body:
+                        row = j
+                        break
+            _tmp, q = _advance_rotation(steps[body], start[body], choices[row, (k % width) / PROBES])
+        if width != VARIANTS and k % PROBES > 0 and ((k % PROBES) - 1) / 6 == part:
+            probe = k % PROBES - 1
             axis = (probe / 2) % 3
             q[axis] = _adjacent(q[axis], type(q[0])(2 - 4 * (probe % 2)))
         orientations[idx] = q
@@ -468,9 +497,10 @@ def reduce_system(
     n: int,
     eps: Any,
     failure: wp.array[int],
+    logits: bool,
 ):
     # H d = -r, H Y = -C. Only the small angular system (A Y) dw = -s - A d is dense.
-    constrain = bool(False)
+    constrain = logits
     largest = mat.dtype(0)
     for i in range(n):
         if members[i] == 0:
@@ -495,7 +525,8 @@ def reduce_system(
         failure[0] = 1
         return
     for i in range(n):
-        target[i] = wp.min(weights.dtype(1), weights[i] + target[i])
+        proposed = weights[i] + target[i]
+        target[i] = proposed if logits else wp.min(weights.dtype(1), proposed)
     failure[0] = 0
 
 
@@ -559,6 +590,7 @@ def retract(
     failure: wp.array[int],
     axes: wp.array[Any],
     best: wp.array[Any],
+    logits: bool,
 ):
     # The nonlinear correction follows the solved responses first, preserving H dx + C dw.
     # Only the last angular rounding corrections can leave that subspace. The actual query,
@@ -572,6 +604,10 @@ def retract(
             s, _axis_i = _orientation(pairs[i], rows, d, start, steps, transforms)
             if s > d.dtype(0):
                 trial[i] = d.dtype(0.5)
+        if logits:
+            if not wp.isfinite(trial[i]):
+                return
+            continue
         if not wp.isfinite(trial[i]) or trial[i] > d.dtype(1):
             return
         if not seed and (members[i] == 0 or trial[i] <= d.dtype(0)):
@@ -589,7 +625,7 @@ def retract(
         error = d.dtype(0)
         feasible = bool(True)
         for i in range(n):
-            if trial[i] == d.dtype(1):
+            if not logits and trial[i] == d.dtype(1):
                 for j in range(n):
                     mat[i, j] = d.dtype(int(i == j))
                 mat[i, n] = d.dtype(0)
@@ -613,9 +649,9 @@ def retract(
             for j in range(n):
                 w = trial[j] + correction[j]
                 if w == trial[j] and correction[j] != d.dtype(0):
-                    w = _adjacent(w, d.dtype(2) if correction[j] > d.dtype(0) else d.dtype(0))
+                    w = _adjacent(w, w + d.dtype(1) if correction[j] > d.dtype(0) else w - d.dtype(1))
                 correction[j] = w
-                if w <= d.dtype(0) or w > d.dtype(1):
+                if not logits and (w <= d.dtype(0) or w > d.dtype(1)):
                     inside = False
             if it == 7 and feasible:
                 failure[0] = 0
@@ -629,7 +665,7 @@ def retract(
             for k in range(d.shape[0]):
                 best[k] = d[k]
         for i in range(n):
-            if trial[i] == d.dtype(1):
+            if not logits and trial[i] == d.dtype(1):
                 continue
             pair = pairs[i]
             v = axes[i]
@@ -681,7 +717,7 @@ def _declare_overloads():
         candidates, _ = _pool_types(dtype)
         geo = _geometry_type(dtype)
         wp.overload(detect, {"samples": samples, "geo": geo, "candidates": candidates, "support": support})
-        wp.overload(apply, {"samples": samples, "geo": geo, "weights": a})
+        wp.overload(apply, {"samples": samples, "geo": geo, "weights": a, "candidates": candidates})
         wp.overload(gather, {"geo": geo, "out": candidates, "weights": a, "axes": v, "dots": a, "columns": m})
         wp.overload(
             neighbors,
@@ -703,6 +739,7 @@ def _declare_overloads():
                 "steps": wp.array[quat],
                 "d": a,
                 "proposals": v,
+                "choices": wp.array2d[vector],
             },
         )
         wp.overload(closest, {"trial": a, "geo": geo, "proposals": v, "d": a})

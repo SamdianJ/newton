@@ -11,6 +11,7 @@ import warp as wp
 from ...geometry import GeoType
 from . import box_activation_kernels as kernels
 from . import iteration
+from .box_activation_modes import SWEEP, AreaModes
 from .contact_actor import _actor_geometry
 from .solver_types import _StepFailure
 
@@ -44,6 +45,8 @@ class BoxActivation:
             self.groups.members.zero_()
             self.groups.axes.zero_()
             self.groups.dots.zero_()
+            if self.groups.modes is not None:
+                self.groups.modes.status.zero_()
         self.found.zero_()
 
     def apply(self, batch):
@@ -51,7 +54,18 @@ class BoxActivation:
         wp.launch(
             kernels.apply,
             batch.batch_capacity,
-            [batch.samples, batch.current, batch.pool.candidates.count, self.pairs, g.trial, self.count, g.member],
+            [
+                batch.samples,
+                batch.current,
+                batch.pool.candidates,
+                self.pairs,
+                g.trial if g.modes is None else g.modes.values,
+                self.count,
+                g.member,
+                g.modes.keys if g.modes is not None else batch._empty_int,
+                g.modes.tags if g.modes is not None else batch._empty_int,
+                g.modes.status if g.modes is not None else batch._empty_int,
+            ],
             device=self.device,
         )
 
@@ -63,7 +77,19 @@ class BoxActivation:
             wp.launch(
                 kernels.gather,
                 self.count,
-                [self.pairs, batch.current, out, g.trial, g.member, g.members, g.axes, g.dots, g.load, batch._flags],
+                [
+                    self.pairs,
+                    batch.current,
+                    out,
+                    g.trial,
+                    g.member,
+                    g.members,
+                    g.axes,
+                    g.dots,
+                    g.load,
+                    batch._flags,
+                    g.modes is None,
+                ],
                 device=self.device,
             )
         wp.launch(
@@ -95,7 +121,8 @@ class BoxActivation:
 
     def begin(self, solver, identity):
         added = self._detected(identity)
-        if not added:
+        # A point basis is valid only for the original set of loaded faces.
+        if not added or (self.count and self.groups.modes is not None):
             return
         previous = self.count
         self.count += added
@@ -111,6 +138,7 @@ class BoxActivation:
             if previous:
                 wp.copy(self.groups.weights, old.weights, count=previous)
         self.groups.count = self.count
+        self.groups.modes = None
         # Keep accepted weights only. The rejected trial may have proposed other values.
         self.groups.weights[previous : self.count].fill_(1)
         wp.copy(self.groups.trial, self.groups.weights, count=self.count)
@@ -128,8 +156,8 @@ class BoxActivation:
 class _Probes:
     """One real, loaded representative per group. All group members share its angular equation."""
 
-    def __init__(self, batch, n):
-        size = kernels.VARIANTS * n
+    def __init__(self, batch, n, width=kernels.VARIANTS):
+        size = width * n
         device = batch.device
         self.geometry = batch._geometry(size, rotation=True)
         self.count = wp.zeros(1, dtype=int, device=device)
@@ -159,7 +187,10 @@ class _Probes:
         state = solver._accepted
         h = state._monolithic_coupled
         k = solver._kinematics
+        joint = None if verify else groups.modes
         width = kernels.PROBES if verify else kernels.VARIANTS
+        if joint is not None:
+            width = SWEEP * kernels.PROBES
         size = groups.count * width
         self.count.fill_(size)
         self.flags.zero_()
@@ -188,6 +219,7 @@ class _Probes:
                 solver._rigid_steps(state)[1],
                 solver._delta,
                 self.proposals,
+                joint.proposals if joint is not None else self.proposals.reshape((-1, 1)),
             ],
             device=b.device,
         )
@@ -241,6 +273,9 @@ class _Probes:
             ],
             device=b.device,
         )
+        if joint is not None:
+            joint.assign(solver, groups, self.geometry.soft_normal)
+            return
         if not verify:
             wp.launch(
                 kernels.closest,
@@ -271,12 +306,14 @@ class _Groups:
     def __init__(self, solver, n, pairs, forecast):
         batch = solver._contact._batch
         self.capacity = n
+        self.modes = None
         self.pairs = pairs
         self.forecast = forecast
         self.device = batch.device
         self.dtype = batch.dtype
         self.dofs = solver._delta.shape[0]
-        self.member = wp.empty(batch.batch_capacity, dtype=int, device=self.device)
+        # The projected predictor can span multiple contact batches.
+        self.member = wp.full(solver._contact.count, -1, dtype=int, device=self.device)
         self.members = wp.empty(n, dtype=int, device=self.device)
         self.axes = wp.empty(n, dtype=batch.vector, device=self.device)
 
@@ -305,9 +342,13 @@ class _Groups:
         self.failure = wp.empty(1, dtype=int, device=self.device)
 
     def buffers(self):
-        return (self.member, self.members, self.axes, self.dots, self.trial, self.load)
+        yield from (self.member, self.members, self.axes, self.dots, self.trial, self.load)
+        if self.modes is not None:
+            yield from self.modes.buffers()
 
     def assess(self, solver, residual, scale, *, converged=True):
+        if self.modes is not None and self.modes.changed():
+            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, "Changed box area mode membership")
         if converged:
             self.probes.query(solver, self, verify=True)
         wp.launch(
@@ -319,7 +360,7 @@ class _Groups:
                 scale,
                 self.members,
                 self.dots,
-                self.weights,
+                self.weights if self.modes is None else self.modes.minimum,
                 self.count,
                 self.packet,
                 self.witness,
@@ -335,7 +376,10 @@ class _Groups:
         wp.copy(self.fixed_axes, self.axes)
         wp.copy(self.fixed_members, self.members)
         wp.copy(self.fixed_dots, self.dots)
-        wp.copy(self.columns, self.load)
+        if self.modes is not None:
+            self.modes.freeze(self.columns)
+        else:
+            wp.copy(self.columns, self.load)
 
     def accept(self):
         wp.copy(self.weights, self.trial)
@@ -360,6 +404,9 @@ class _Groups:
             }
             for i in range(n)
         ]
+
+        if self.modes is not None:
+            self.modes.report(solver._variational["box_activation"])
 
     def propose(self, solver, alpha, *, seed=False):
         wp.launch(
@@ -386,10 +433,14 @@ class _Groups:
                 self.failure,
                 self.axes,
                 self.best,
+                self.modes is not None,
             ],
             device=self.device,
         )
-        if self.failure.numpy()[0]:
+        if self.modes is not None:
+            if not self.modes.propose(self, solver):
+                return False
+        elif self.failure.numpy()[0]:
             return False
         self.probes.query(solver, self, verify=False)
         return True
@@ -404,6 +455,13 @@ class _Groups:
             if problem.evaluate_trial(dt) is not None and problem.domain(solver._accepted, solver._trial):
                 problem.accept()
                 self.accept()
+                self.modes = AreaModes.create(solver, self)
+                if self.modes is not None:
+                    # With point modes these two arrays hold a quarter of the mean log-odds.
+                    self.weights.zero_()
+                    self.trial.zero_()
+                    if self.probes.points.shape[0] < self.count * SWEEP * kernels.PROBES:
+                        self.probes = _Probes(solver._contact._batch, self.count, SWEEP * kernels.PROBES)
                 solver._variational["box_activation_attempt"]["predictor"] = True
                 return
         wp.copy(self.trial, self.weights)
@@ -411,6 +469,8 @@ class _Groups:
     def direction_solve(self, solver, residual, scale, limits, caps, k, retry, regularization):
         problem = solver._problem
         native = solver._numpy_dtype
+        if self.modes is not None and self.modes.changed():
+            raise _StepFailure(solver.Status.NONLINEAR_STAGNATION, "Missing point area contact record")
 
         def solve(value, bounds, goal):
             config = problem.pcg_config({name: x / 8 for name, x in goal.items()})
@@ -463,6 +523,7 @@ class _Groups:
                 n,
                 self.dtype(np.finfo(native).eps),
                 self.failure,
+                self.modes is not None,
             ],
             device=self.device,
         )
