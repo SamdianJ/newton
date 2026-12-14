@@ -230,8 +230,9 @@ def _adjacent(x: wp.float64, toward: wp.float64) -> wp.float64: ...
 
 # Verification checks the center and both neighbors of six stored vector components.
 PROBES = wp.constant(1 + 2 * 6)
-# Trial search also tries combinations of the three component changes on either body.
-VARIANTS = wp.constant(1 + 2 * (3**3 - 1))
+# On each body sweep component changes in {-1, 0, 1} at successive binary scales.
+CHANGES = wp.constant(3**3 - 1)
+VARIANTS = wp.constant(1 + 4 * 2 * CHANGES)
 
 
 @wp.kernel
@@ -269,16 +270,18 @@ def neighbors(
         body = pair.i if part == 0 else pair.j
         q = rotations[body]
         if width == VARIANTS:
-            # Try a one-ulp change to a component of the rotation step. Store the
+            # Offset the rotation step by 1, 2, 4 or 8 ulps. Store the
             # actual direction, so the posterior and the candidate use the same move.
             dr = _angular(rows, body, d)
             step, q = _advance_rotation(steps[body], start[body], dr)
             if probe >= 0 and probe % 2 == part:
-                code = probe / 2 + 1
+                code = (probe / 2) % CHANGES + 1
+                # The vector part of the incremental quaternion uses the half angle.
+                radius = d.dtype(2 << (probe / (2 * CHANGES)))
                 for j in range(3):
                     if code % 3 != 0:
                         to = d.dtype(6 - 4 * (code % 3))
-                        dr[j] += d.dtype(2) * (_adjacent(step[j], to) - step[j])
+                        dr[j] += radius * (_adjacent(step[j], to) - step[j])
                     code = code / 3
                 _new, q = _advance_rotation(steps[body], start[body], dr)
             proposals[idx] = dr

@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import box_activation_kernels as kernels
-from newton._src.solvers.monolithic import contact_pipeline, rigid_pose
+from newton._src.solvers.monolithic import contact_pipeline, contact_sampling, rigid_pose
 from newton.tests.test_monolithic_contact_actor_pairs import native_batch, native_inputs
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import run_rigid_contact as scene
@@ -154,6 +154,52 @@ def test_crossing_faces(test, device):
                 check_activation(test, run, state, groups)
 
 
+def test_permuted_faces(test, device):
+    """Resolve a two-face guard after cyclically renumbering every P1Q3 triangle."""
+    original = contact_sampling._surface_samples
+
+    def cyclic(*args, **kwargs):
+        points, normals, area = original(*args, **kwargs)
+        order = np.arange(len(area)).reshape(-1, 3)[:, [2, 0, 1]].ravel()
+        return points[order], normals[order], area[order]
+
+    with patch.object(contact_sampling, "_surface_samples", cyclic):
+        run = impact(device, "fp32")
+    state = run.create_state(dt=scene.DT)
+    # Native FP32 poses and world rates after 54 steps from rest. Rounding the
+    # small ground response away loses the simultaneous guard regression.
+    h = state._monolithic_coupled
+    h.rigid_com.assign(
+        np.array(
+            [[7.52846678e-14, -2.85900503e-20, 0.0499217957], [-3.92060915e-19, 0.00820243824, 0.141728595]],
+            dtype=np.float32,
+        )
+    )
+    h.rigid_rotation.assign(
+        np.array(
+            [
+                [3.02625031e-13, 7.30600747e-13, 0.382683456, 0.923879564],
+                [-0.00402678689, 0.00168031408, 0.385097176, 0.922865748],
+            ],
+            dtype=np.float32,
+        )
+    )
+    h.rigid_v_com.assign(
+        np.array([[4.1636191e-12, -1.46283634e-18, -0.0218842216], [0, 0, -1.05948019]], dtype=np.float32)
+    )
+    h.rigid_omega.assign(np.array([[2.9259112e-17, 8.33610125e-11, -7.07591622e-20], [0, 0, 0]], dtype=np.float32))
+    run._rigid.publish(state)
+    run._states.bind(state, dt=scene.DT)
+    control = run.create_control()
+    for _ in range(2):
+        run.step(state, state, control, dt=scene.DT)
+        test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+    groups = run.last_stats.variational["box_activation"]
+    test.assertEqual([g["samples"] for g in groups], [2, 2])
+    test.assertEqual({g["face"] for g in groups}, {-1, -2})
+    check_activation(test, run, state, groups)
+
+
 def test_independent_pairs(test, device):
     """The same local face on two pairs cannot share a single weight."""
     # Make the first failed chunk and the second pair land in different batches.
@@ -267,6 +313,7 @@ for _device in get_test_devices():
     for _test in (
         test_zero_rotation_increment,
         test_crossing_faces,
+        test_permuted_faces,
         test_independent_pairs,
         test_unresolved_rolls_back,
         test_singular_faces,
