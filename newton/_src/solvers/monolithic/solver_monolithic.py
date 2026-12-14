@@ -1915,8 +1915,9 @@ class SolverMonolithic(SolverBase):
         and residual are reused. Where that round also assembled and assessed the iterate, its verdict is reused;
         where it returned on the iterate's physical bounds before assembling (FP32), the iterate is assembled and
         assessed here. The loop's evaluation is reused only while ``_iterate_token`` still matches the one taken
-        with it: any later evaluation, assembly, trial, candidate refresh or accepted-state swap re-evaluates. A
-        direct write into the accepted state's arrays is not seen. Any other publishable stop re-evaluates its
+        with it: any later evaluation, assembly, trial, shape-contact candidate refresh or accepted-state swap
+        re-evaluates. A candidate refresh of the cable, cloth or tet contact alone, without an evaluation, and a
+        direct write into the accepted state's arrays are not seen. Any other publishable stop re-evaluates its
         iterate here.
         """
         energy, self._converged_energy = self._converged_energy, None
