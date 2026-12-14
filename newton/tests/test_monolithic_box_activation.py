@@ -47,18 +47,23 @@ def test_zero_rotation_increment(test, device):
     np.testing.assert_array_equal(result.numpy(), q)
 
 
-def impact(device, precision, *, independent=False):
+def impact(device, precision, *, second_pair=None):
     # Start one step before contact with the approach rates from the 2 ms drop.
     cfg = scene.setup("box-pair", str(device), precision)
     lower, upper = cfg["objects"]
     lower.update(pos=[0, 0, 0.049921792], lin_vel=[0, 0, -0.0218844])
     upper.update(pos=[0.01, 0, 0.1417286], lin_vel=[0, 0, -1.05948])
-    if independent:
+    if second_pair:
         second = deepcopy(cfg["objects"])
         for obj in second:
             obj["pos"][1] += 0.25
             obj["id"] += "_second"
-        second[1]["pos"][0] = 0.00995
+        if second_pair == "side":
+            second[0]["rot"][2] = 90
+            second[1]["rot"] = [-0.5, 0, 90]
+            second[1]["pos"][:2] = [-0.001, 0.2558]
+        else:
+            second[1]["pos"][0] = 0.00995
         cfg["objects"].extend(second)
     else:
         lower["rot"] = [0, 0, 45]
@@ -69,7 +74,7 @@ def impact(device, precision, *, independent=False):
     return solver
 
 
-def check_activation(test, run, state, groups):
+def check_activation(test, run, state, groups, *, full=0):
     """Re-query the published pose and neighbors outside the reduced solve."""
     stats = run.last_stats
     test.assertLessEqual(max(g["ratio"] for g in stats.variational["convergence_groups"].values()), 1)
@@ -95,8 +100,9 @@ def check_activation(test, run, state, groups):
     gaps = batch.start.distance.numpy() - batch.all_samples.gaps.numpy()
     dots = np.sum(batch.start.soft_normal.numpy() * faces, axis=1)
     samples = batch.all_samples
+    test.assertEqual(sum(group["weight"] == 1 for group in groups), full)
     for group in groups:
-        test.assertTrue(0 < group["weight"] < 1)
+        test.assertTrue(0 < group["weight"] <= 1)
         test.assertLessEqual(group["dot"], 0)
         mask = (samples.sources.numpy() == group["source"]) & (samples.targets.numpy() == group["target"]) & (gaps < 0)
         for values, key in ((samples.normals.numpy(), "normal"), (faces, "face")):
@@ -104,7 +110,7 @@ def check_activation(test, run, state, groups):
             mask &= np.all(values == np.sign(code) * np.eye(3)[abs(code) - 1], axis=1)
         test.assertEqual(mask.sum(), group["samples"])
         np.testing.assert_array_equal(dots[mask], group["dot"])
-        if group["dot"] == 0:
+        if group["dot"] == 0 or group["weight"] == 1:
             continue
         # A nonzero endpoint needs a positive witness on the same loaded face, one ulp away.
         test.assertGreater(group["neighbor_dot"], 0)
@@ -204,7 +210,7 @@ def test_independent_pairs(test, device):
     """The same local face on two pairs cannot share a single weight."""
     # Make the first failed chunk and the second pair land in different batches.
     with patch.object(contact_pipeline, "CONTACT_BATCH_CAPACITY", 12):
-        run = impact(device, "fp32", independent=True)
+        run = impact(device, "fp32", second_pair="single")
     state = run.create_state(dt=scene.DT)
     control = run.create_control()
     for step in range(4):
@@ -220,6 +226,48 @@ def test_independent_pairs(test, device):
             check_activation(test, run, state, groups)
         else:
             test.assertFalse(groups)
+
+
+def test_growing_faces(test, device):
+    """An additional loaded face first encountered during the reduced solve must participate too."""
+    run = impact(device, "fp32", second_pair="side")
+    state = run.create_state(dt=scene.DT)
+    control = run.create_control()
+    for step, sizes in enumerate(([], [1, 2], [1], [])):
+        run.step(state, state, control, dt=scene.DT)
+        stats = run.last_stats
+        test.assertTrue(stats.converged, (step, stats.failure_reason))
+        groups = stats.variational.get("box_activation", [])
+        test.assertEqual(sorted(g["samples"] for g in groups), sizes)
+        if step == 1:
+            test.assertEqual(stats.variational["box_activation_attempt"]["extensions"], [(0, 1, 2)])
+        if groups:
+            test.assertTrue(all(0 < g["weight"] < 1 for g in groups))
+            check_activation(test, run, state, groups)
+
+
+def test_released_face(test, device):
+    """An unloaded side must not remove the other pair's active equation."""
+    run = impact(device, "fp32", second_pair="side")
+    state = run.create_state(dt=scene.DT)
+    control = run.create_control()
+    run.step(state, state, control, dt=scene.DT)
+    test.assertTrue(run.last_stats.converged)
+    # Separate the two impacts at the start of this step. Keep all native rates.
+    com = state._monolithic_coupled.rigid_com
+    pose = com.numpy().copy()
+    pose[-1, 2] += 0.00075
+    com.assign(pose)
+    run._rigid.publish(state)
+    run._states.bind(state, dt=scene.DT)
+    for count in (0, 2):
+        run.step(state, state, control, dt=scene.DT)
+        test.assertTrue(run.last_stats.converged, run.last_stats.failure_reason)
+        groups = run.last_stats.variational["box_activation"]
+        test.assertEqual([g["samples"] for g in groups], [1, count])
+        test.assertLess(groups[0]["weight"], 1)
+        test.assertEqual(groups[1]["weight"], 1)
+        check_activation(test, run, state, groups, full=1)
 
 
 def test_unresolved_rolls_back(test, device):
@@ -257,11 +305,13 @@ def test_singular_faces(test, device):
         failure = wp.empty(1, dtype=int, device=device)
         target = wp.empty(2, dtype=dtype, device=device)
         axes = wp.array([[1, 0, 0], [1, 0, 0]], dtype=vector, device=device)
+        members = wp.ones(2, dtype=int, device=device)
         args = [
             wp.array(np.arange(12).reshape(2, 6), dtype=int, device=device),
             wp.array([pair, pair], dtype=kernels.Pair, device=device),
             axes,
             wp.zeros(2, dtype=dtype, device=device),
+            members,
             wp.ones(2, dtype=dtype, device=device),
             wp.array(direction, dtype=dtype, device=device),
             wp.array(np.eye(12)[3:5], dtype=dtype, device=device),
@@ -273,6 +323,11 @@ def test_singular_faces(test, device):
         ]
         wp.launch(kernels.reduce_system, 1, args, device=device)
         test.assertEqual(failure.numpy()[0], 1)
+        members.assign(np.asarray([1, 0], dtype=np.int32))
+        wp.launch(kernels.reduce_system, 1, args, device=device)
+        test.assertEqual(failure.numpy()[0], 0)
+        np.testing.assert_array_equal(target.numpy(), [0.5, 1.0])
+        members.fill_(1)
         axes.assign(np.asarray([[0, 1, 0], [1, 0, 0]]))
         wp.launch(kernels.reduce_system, 1, args, device=device)
         test.assertEqual(failure.numpy()[0], 0)
@@ -315,6 +370,8 @@ for _device in get_test_devices():
         test_crossing_faces,
         test_permuted_faces,
         test_independent_pairs,
+        test_growing_faces,
+        test_released_face,
         test_unresolved_rolls_back,
         test_singular_faces,
         test_boundary_certificate,

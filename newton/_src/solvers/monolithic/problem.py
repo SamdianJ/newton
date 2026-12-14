@@ -531,7 +531,6 @@ class _MonolithicProblem:
             box = getattr(solver, "_box_activation", None)
             if (
                 box is not None
-                and not box.count
                 and error.code == ContactStatus.INVALID_GEOMETRY
                 and self.contact_geometry_failure(error)
                 and error.values[2] == 1 << ContactStatus.INVALID_GEOMETRY

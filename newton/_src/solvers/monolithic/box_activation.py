@@ -44,8 +44,7 @@ class BoxActivation:
             self.groups.members.zero_()
             self.groups.axes.zero_()
             self.groups.dots.zero_()
-        else:
-            self.found.zero_()
+        self.found.zero_()
 
     def apply(self, batch):
         g = self.groups
@@ -67,27 +66,27 @@ class BoxActivation:
                 [self.pairs, batch.current, out, g.trial, g.member, g.members, g.axes, g.dots, g.load, batch._flags],
                 device=self.device,
             )
-        else:
-            wp.launch(
-                kernels.detect,
-                1,
-                [
-                    batch._flags,
-                    batch.samples,
-                    batch.current,
-                    out,
-                    contact.types,
-                    contact.bodies,
-                    batch.support,
-                    self.pairs,
-                    self.found,
-                ],
-                device=self.device,
-            )
+        wp.launch(
+            kernels.detect,
+            1,
+            [
+                batch._flags,
+                batch.samples,
+                batch.current,
+                out,
+                contact.types,
+                contact.bodies,
+                batch.support,
+                self.pairs,
+                self.found,
+                self.count,
+            ],
+            device=self.device,
+        )
 
     def _detected(self, identity):
         n, unsupported, first = self.found.numpy()
-        return int(n) if not unsupported and first == identity else 0
+        return int(n) if not unsupported and first == identity + 1 else 0
 
     def save_forecast(self, solver, identity):
         if self._detected(identity):
@@ -95,19 +94,35 @@ class BoxActivation:
             self.forecast_seen = True
 
     def begin(self, solver, identity):
-        n = self._detected(identity)
-        if not n:
+        added = self._detected(identity)
+        if not added:
             return
-        self.count = n
-        solver._variational["box_activation_attempt"] = {
-            "groups": n,
-            "iteration": solver._metrics["nonlinear_iterations"],
-        }
-        if self.groups is None or self.groups.capacity < n:
+        previous = self.count
+        self.count += added
+        if not previous:
+            solver._variational["box_activation_attempt"] = {"iteration": solver._metrics["nonlinear_iterations"]}
+        attempt = solver._variational["box_activation_attempt"]
+        attempt["groups"] = self.count
+        if previous:
+            attempt.setdefault("extensions", []).append((solver._metrics["nonlinear_iterations"], previous, self.count))
+        old = self.groups
+        if old is None or old.capacity < self.count:
             self.groups = _Groups(solver, self.count, self.pairs, self.forecast)
+            if previous:
+                wp.copy(self.groups.weights, old.weights, count=previous)
         self.groups.count = self.count
-        self.groups.weights.fill_(1)
-        self.groups.trial.fill_(1)
+        # Keep accepted weights only. The rejected trial may have proposed other values.
+        self.groups.weights[previous : self.count].fill_(1)
+        wp.copy(self.groups.trial, self.groups.weights, count=self.count)
+
+    def initialize(self, solver, dt):
+        # The projected predictor can expose another face. Each retry adds at least
+        # one distinct group, up to the dimension of the relative rotations.
+        while True:
+            before = self.count
+            self.groups.initialize(solver, dt)
+            if self.count == before:
+                return
 
 
 class _Probes:
@@ -274,6 +289,7 @@ class _Groups:
         self.best = array(self.dofs)
         self.fixed_axes = wp.empty_like(self.axes)
         self.fixed_dots = array(n)
+        self.fixed_members = wp.empty_like(self.members)
         self.weights = array(n)
         self.trial = array(n)
         self.target = array(n)
@@ -317,6 +333,7 @@ class _Groups:
 
     def freeze(self):
         wp.copy(self.fixed_axes, self.axes)
+        wp.copy(self.fixed_members, self.members)
         wp.copy(self.fixed_dots, self.dots)
         wp.copy(self.columns, self.load)
 
@@ -365,6 +382,7 @@ class _Groups:
                 self.count,
                 self.dtype(alpha),
                 seed,
+                self.fixed_members,
                 self.failure,
                 self.axes,
                 self.best,
@@ -420,6 +438,9 @@ class _Groups:
             return True
         wp.launch(kernels.norms, n, [self.columns, scale, self.norms], device=self.device)
         for i, norm in enumerate(self.norms[:n].numpy()):
+            if norm == 0:
+                self.response[i].zero_()
+                continue
             bounds = {name: max(caps[name], native(solver.linear_tolerance) * norm) for name in limits}
             wp.launch(kernels.set_rhs, self.dofs, [solver._rhs, self.columns[i], scale], device=self.device)
             if not solve(self.columns[i], bounds, bounds):
@@ -433,6 +454,7 @@ class _Groups:
                 self.pairs,
                 self.fixed_axes,
                 self.fixed_dots,
+                self.fixed_members,
                 self.weights,
                 self.base,
                 self.response,

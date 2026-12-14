@@ -1010,7 +1010,7 @@ class _ContactBatch:
                             upper,
                             offset,
                             self.batch_capacity,
-                            mode == 3 and self.activation is not None and self.activation.count == 0,
+                            mode == 3 and self.activation is not None,
                             self.first,
                             self.pool.candidates.count,
                         ],

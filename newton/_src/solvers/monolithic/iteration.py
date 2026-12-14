@@ -164,7 +164,7 @@ def evaluate_first(solver, dt):
     return problem.evaluate_accepted(dt)
 
 
-def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_merit=math.inf):
+def iterate(solver, dt):
     """Keep one direction, one line search, and every row's physical tolerance per iterate."""
     self = solver
     native = getattr(self, "_numpy_dtype", np.float64)
@@ -172,9 +172,13 @@ def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_meri
     tiny = native(1e-30)
     config = self._config
     problem = self._problem
-    reference = None if groups is None else solver._reference_residual
+    reference = None
     small = False
-    for iteration in range(first, self.newton_max_iterations + 1):
+    groups = None
+    box = getattr(solver, "_box_activation", None)
+    best_energy = best_merit = math.inf
+    iteration = 0
+    while iteration <= self.newton_max_iterations:
         if groups is not None:
             problem.refresh()
             e, residual, absolute = problem.evaluate_accepted(dt)
@@ -226,6 +230,7 @@ def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_meri
         limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
         pcg = problem.pcg_config(limits)
         accepted = False
+        regroup = False
         for retry, regularization in enumerate(config.regularization_values):
             self._metrics["regularization_retries"] += int(retry > 0)
             self._metrics["lambda_value"] = regularization
@@ -249,16 +254,16 @@ def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_meri
                 if groups is not None and not groups.propose(self, alpha):
                     continue
                 problem.candidate(alpha if groups is None else native(1), dt)
+                count = groups.count if groups is not None else 0
                 trial = problem.evaluate_trial(dt)
-                if trial is None and groups is None:
-                    box = getattr(self, "_box_activation", None)
-                    if box is not None and box.count:
-                        # Enter once, preserving the frozen physical reference and the Newton budget.
-                        if iteration == 0 and box.forecast_seen:
-                            box.groups.initialize(self, dt)
-                        return iterate(
-                            self, dt, groups=box.groups, first=iteration, best_energy=best_energy, best_merit=best_merit
-                        )
+                if trial is None and box is not None and box.count > count:
+                    # Reassemble from the accepted point. A new contact row is not
+                    # a Newton update and cannot reset the physical reference or budget.
+                    if not count and iteration == 0 and box.forecast_seen:
+                        box.initialize(self, dt)
+                    groups = box.groups
+                    regroup = True
+                    break
                 if trial is None or not problem.domain(self._accepted, self._trial):
                     continue
                 te, _, ta = trial
@@ -328,8 +333,10 @@ def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_meri
                     self._metrics["accepted_alpha"] = alpha
                     accepted = True
                     break
-            if accepted:
+            if accepted or regroup:
                 break
+        if regroup:
+            continue
         if not accepted:
             message = "No direction/trial passed unchanged physical gates"
             reasons = [
@@ -340,4 +347,5 @@ def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_meri
             if reasons:
                 message += f"; last hard-constraint direction failure: {reasons[-1]}"
             raise _StepFailure(self.Status.REGULARIZATION_EXHAUSTED, message)
+        iteration += 1
     raise AssertionError("Unreachable")

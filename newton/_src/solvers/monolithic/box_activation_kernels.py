@@ -56,6 +56,7 @@ def detect(
     support: Any,
     pairs: wp.array[Pair],
     found: wp.array[int],
+    active: int,
 ):
     # Only failed chunks enter the scan. Spatial chunks and their rows are in stable key order.
     if flags[0] != ContactStatus.INVALID_GEOMETRY or flags[2] != 1 << ContactStatus.INVALID_GEOMETRY:
@@ -65,6 +66,9 @@ def detect(
     if flags[1] < 0 or flags[1] >= candidates.count[0]:
         found[1] = 1
         return
+    if found[2] == 0:
+        # Zero is the unreported sentinel. The first hit can be an existing group.
+        found[2] = 1 + int(candidates.identities[flags[1]])
     reported = bool(False)
     for k in range(candidates.count[0]):
         gradient = geo.gradient[k]
@@ -99,7 +103,7 @@ def detect(
         ):
             found[1] = 1
             return
-        n = found[0]
+        n = active + found[0]
         duplicate = bool(False)
         for j in range(n):
             if _matches(pairs[j], src, tgt, normal, face):
@@ -118,9 +122,7 @@ def detect(
             pair.i = support.indices[a]
             pair.j = support.indices[b]
             pairs[n] = pair
-            found[0] = n + 1
-            if n == 0:
-                found[2] = int(candidates.identities[flags[1]])
+            found[0] = found[0] + 1
     if not reported:
         found[1] = 1
 
@@ -389,11 +391,11 @@ def assess(
     for k in range(residual.shape[0]):
         peak = wp.max(peak, wp.abs(residual[k]) / physical[k])
         bound = wp.min(bound, physical[k] * scale[k])
-    ready = int(1)
+    ready = int(0)
     legal = int(1)
     for g in range(n):
-        if members[g] == 0:
-            ready = 0
+        if members[g] != 0:
+            ready = 1
         if not (weights[g] > weights.dtype(0) and weights[g] <= weights.dtype(1)) or dots[g] > dots.dtype(0):
             legal = 0
         if weights[g] < weights.dtype(1) and (
@@ -457,6 +459,7 @@ def reduce_system(
     pairs: wp.array[Pair],
     axes: wp.array[Any],
     dots: wp.array[Any],
+    members: wp.array[int],
     weights: wp.array[Any],
     base: wp.array[Any],
     response: wp.array2d[Any],
@@ -470,6 +473,12 @@ def reduce_system(
     constrain = bool(False)
     largest = mat.dtype(0)
     for i in range(n):
+        if members[i] == 0:
+            # The face is no longer loaded. Its area has no effect on this linearization.
+            for j in range(n):
+                mat[i, j] = mat.dtype(int(i == j))
+            mat[i, n] = mat.dtype(1) - weights[i]
+            continue
         for j in range(n):
             entry = _product(pairs[i], rows, axes[i], response[j])
             mat[i, j] = entry
@@ -546,6 +555,7 @@ def retract(
     n: int,
     alpha: Any,
     seed: bool,
+    members: wp.array[int],
     failure: wp.array[int],
     axes: wp.array[Any],
     best: wp.array[Any],
@@ -562,8 +572,11 @@ def retract(
             s, _axis_i = _orientation(pairs[i], rows, d, start, steps, transforms)
             if s > d.dtype(0):
                 trial[i] = d.dtype(0.5)
-        if not wp.isfinite(trial[i]) or trial[i] <= d.dtype(0) or trial[i] > d.dtype(1):
+        if not wp.isfinite(trial[i]) or trial[i] > d.dtype(1):
             return
+        if not seed and (members[i] == 0 or trial[i] <= d.dtype(0)):
+            # A nonpositive area cannot be used. Test the full-load branch against the real SDF.
+            trial[i] = d.dtype(1)
     best_error = d.dtype(2)
     for it in range(32):
         coupled = not seed and it < 8
