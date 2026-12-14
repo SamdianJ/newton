@@ -59,7 +59,8 @@ def test_prefix_views_and_parity(test, device):
             return _numpy(array)
 
         def build(matrix, rows, columns, values=None, _expected=expected, _calls=calls, **kwargs):
-            reads_at_build.append(len(reads))
+            # Only called inside this pass's patch, so the lists are this pass's.
+            reads_at_build.append(len(reads))  # noqa: B023
             _, buffer, count = _expected[len(_calls)]
             test.assertEqual(rows.size, count, "Builder still sorts unused capacity")
             if matrix is ws.k_global_scalar_bsr:
