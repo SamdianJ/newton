@@ -528,6 +528,15 @@ class _MonolithicProblem:
         except _StepFailure as error:
             if error.status == solver.Status.CONTACT_OVERFLOW:
                 raise
+            box = getattr(solver, "_box_activation", None)
+            if (
+                box is not None
+                and not box.count
+                and error.code == ContactStatus.INVALID_GEOMETRY
+                and self.contact_geometry_failure(error)
+                and error.values[2] == 1 << ContactStatus.INVALID_GEOMETRY
+            ):
+                box.begin(solver, error.values[1])
             solver._variational["trials"].append({"accepted": False, "domain_failure": str(error)})
             return None
 
@@ -539,7 +548,7 @@ class _MonolithicProblem:
         failed check and a finite evaluation, including its reduced energy, whose finite terms can still
         overflow in their sum. Failures without a check source never qualify. Call it right after the
         failed evaluation: only then does the reduction hold that evaluation's result. It reads the
-        reduction back only when every other condition holds; failed trials never call it.
+        reduction back only when every other condition holds.
         """
         geometry = (1 << ContactStatus.INVALID_GEOMETRY) | (1 << ContactStatus.UNCERTIFIED_BOUNDARY)
         values = error.values

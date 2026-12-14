@@ -507,6 +507,9 @@ class _SpatialContactObjective(_PooledContactObjective):
         selection = self._spatial
         counts = selection.mode_counts
         options = {"dt": dt, "rigid_com": rigid_com, "rigid_rotation": rigid_rotation, "steps": steps}
+        if self._batch.activation is not None and self._batch.activation.count:
+            # The same pose can have different area weights during the reduced solve.
+            return self.evaluate(*state, **options)
         if not self._selection_ready or self._reference_mode or not counts or not sum(counts) or self._query_dropped:
             return self.evaluate(*state, **options)
 

@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 
+from .contact import ContactStatus
 from .linear_types import MonolithicPcgWarmStart
 from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
 from .solver_types import _StepFailure
@@ -155,12 +156,15 @@ def evaluate_first(solver, dt):
     except _StepFailure as error:
         if solver._metrics["predictor_fallbacks"] or not problem.contact_geometry_failure(error):
             raise
+        box = getattr(solver, "_box_activation", None)
+        if box is not None and error.code == ContactStatus.INVALID_GEOMETRY:
+            box.save_forecast(solver, error.values[1])
         solver._restart_from_step_start("contact_geometry", str(error))
     problem.refresh()
     return problem.evaluate_accepted(dt)
 
 
-def iterate(solver, dt):
+def iterate(solver, dt, *, groups=None, first=0, best_energy=math.inf, best_merit=math.inf):
     """Keep one direction, one line search, and every row's physical tolerance per iterate."""
     self = solver
     native = getattr(self, "_numpy_dtype", np.float64)
@@ -168,11 +172,13 @@ def iterate(solver, dt):
     tiny = native(1e-30)
     config = self._config
     problem = self._problem
-    reference = None
+    reference = None if groups is None else solver._reference_residual
     small = False
-    best_energy = best_merit = math.inf
-    for iteration in range(self.newton_max_iterations + 1):
-        if iteration == 0:
+    for iteration in range(first, self.newton_max_iterations + 1):
+        if groups is not None:
+            problem.refresh()
+            e, residual, absolute = problem.evaluate_accepted(dt)
+        elif iteration == 0:
             e, residual, absolute = evaluate_first(self, dt)
             # Relative tolerances follow the predictor's residual. The step-start
             # residual r(x_n) carries the inertia M v / h that the predictor
@@ -184,7 +190,7 @@ def iterate(solver, dt):
         else:
             problem.refresh()
             e, residual, absolute = problem.evaluate_accepted(dt, check_physical_bound=True)
-        if iteration and problem.meets_physical_bound and problem.side_conditions():
+        if groups is None and iteration and problem.meets_physical_bound and problem.side_conditions():
             # The predictor reference is frozen for the step. The full publication pass
             # assembles this candidate and checks every physical row and finite tangent.
             # Row bounds do not see hard-constraint feasibility, which assess also requires.
@@ -196,11 +202,14 @@ def iterate(solver, dt):
         merit = assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration
-        if iteration == 0:
+        if groups is None and iteration == 0:
             problem.record_initial_merit()
         problem.record_residual(e, residual)
-        if assessment.converged:
+        balanced = groups is None or groups.assess(self, residual, scale, converged=assessment.converged)
+        if assessment.converged and balanced:
             return self.Status.SUCCESS
+        if groups is not None:
+            groups.freeze()
         if small:
             raise _StepFailure(
                 self.Status.NONLINEAR_STAGNATION, "Unrepresentable step with unresolved physical residual"
@@ -227,15 +236,29 @@ def iterate(solver, dt):
                 )
             except _StepFailure:
                 continue
-            if not solve_direction(
+            if groups is not None:
+                if not groups.direction_solve(self, residual, scale, limits, caps, iteration, retry, regularization):
+                    continue
+            elif not solve_direction(
                 self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
             ):
                 continue
             for search in range(self.line_search_max_iterations):
                 alpha = native(0.5**search)
                 self._metrics["line_search_iterations"] += 1
-                problem.candidate(alpha, dt)
+                if groups is not None and not groups.propose(self, alpha):
+                    continue
+                problem.candidate(alpha if groups is None else native(1), dt)
                 trial = problem.evaluate_trial(dt)
+                if trial is None and groups is None:
+                    box = getattr(self, "_box_activation", None)
+                    if box is not None and box.count:
+                        # Enter once, preserving the frozen physical reference and the Newton budget.
+                        if iteration == 0 and box.forecast_seen:
+                            box.groups.initialize(self, dt)
+                        return iterate(
+                            self, dt, groups=box.groups, first=iteration, best_energy=best_energy, best_merit=best_merit
+                        )
                 if trial is None or not problem.domain(self._accepted, self._trial):
                     continue
                 te, _, ta = trial
@@ -263,6 +286,10 @@ def iterate(solver, dt):
                 connections = getattr(self, "_connections", None)
                 if connections is not None and connections.feasibility(self._trial) > 1:
                     passes = r and passes
+                direction_ratio = None
+                if passes and groups is not None:
+                    direction_ratio = groups.posterior_ratio(self, residual, scale, limits, alpha)
+                    passes = math.isfinite(direction_ratio) and direction_ratio <= 1
                 conservative = problem.conservative_energy()
                 self._variational["trials"].append(
                     {
@@ -286,11 +313,16 @@ def iterate(solver, dt):
                         "best_merit": best_merit,
                     }
                 )
+                if direction_ratio is not None:
+                    self._variational["trials"][-1]["box_direction_ratio"] = direction_ratio
                 if passes:
                     problem.record_step(moved)
                     # No coordinate changed by more than its rounding: further iterations cannot move.
                     small = problem.unrepresentable(effective, eps)
                     if connections is not None and np.any(connections.dlambda):
+                        small = False
+                    if groups is not None:
+                        groups.accept()
                         small = False
                     problem.accept()
                     self._metrics["accepted_alpha"] = alpha

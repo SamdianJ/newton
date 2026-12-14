@@ -45,6 +45,24 @@ def _predict_pose(
     rotation[i] = wp.normalize(increment * quat_n[i])
 
 
+@wp.func
+def _advance_rotation(rotation_step: Any, quat_n: Any, dr: Any):
+    angle = wp.length(dr)
+    increment = type(quat_n)(0.0, 0.0, 0.0, 1.0)
+    if angle != type(angle)(0):
+        increment = wp.quat_from_axis_angle(dr / angle, angle)
+    step = wp.normalize(increment * rotation_step)
+    # An identity increment must preserve the published bits, including at a guard boundary.
+    if (
+        step[0] == type(angle)(0)
+        and step[1] == type(angle)(0)
+        and step[2] == type(angle)(0)
+        and step[3] == type(angle)(1)
+    ):
+        return step, quat_n
+    return step, wp.normalize(step * quat_n)
+
+
 @wp.kernel
 def _trial(
     step: wp.array[Any],
@@ -67,16 +85,11 @@ def _trial(
     dr = alpha * type(tn[0])(
         type(alpha)(direction[rows[i, 3]]), type(alpha)(direction[rows[i, 4]]), type(alpha)(direction[rows[i, 5]])
     )
-    angle = wp.length(dr)
-    increment = type(quat_n[0])(type(alpha)(0.0), type(alpha)(0.0), type(alpha)(0.0), type(alpha)(1.0))
-    if angle != type(alpha)(0.0):
-        increment = wp.quat_from_axis_angle(dr / angle, angle)
-    # Advance the exact step and the rotation from the step start, then form
-    # the pose from them once.
     out_step[i] = step[i] + alpha * dc
-    out_rotation_step[i] = wp.normalize(increment * rotation_step[i])
     out_com[i] = tn[i] + out_step[i]
-    out_rotation[i] = wp.normalize(out_rotation_step[i] * quat_n[i])
+    q_step, q = _advance_rotation(rotation_step[i], quat_n[i], dr)
+    out_rotation_step[i] = q_step
+    out_rotation[i] = q
 
 
 @wp.kernel

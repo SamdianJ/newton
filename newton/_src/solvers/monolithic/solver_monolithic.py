@@ -20,6 +20,7 @@ from . import constraints, convergence, iteration_device, state_checks
 from . import coupled_kernels as kernels
 from .actors import ActorTable, articulation_view, tet_view
 from .articulation import ArticulationObjective, _TreeKinematics
+from .box_activation import BoxActivation
 from .cable_contact import _CableContact
 from .cable_gauge import CableGauges
 from .cable_operator import CableOperator
@@ -274,6 +275,16 @@ class SolverMonolithic(SolverBase):
     With ``contact_search_tangent="positive_semidefinite"``, Newton directions discard
     negative local contact curvature. Physical forces, trial evaluations and the
     final signed tangent check use the scene's contact law.
+
+    With the default guard, a Newton trial can encounter conflicting face
+    orientations at a sharp box edge. For unconstrained FREE rigid systems
+    without angular friction, loaded samples sharing an ordered shape pair,
+    source normal and target face can share a solved area fraction in (0, 1].
+    Partial support requires exact orthogonality or the feasible endpoint
+    of a sign change one stored quaternion component ulp away. Every query
+    still uses the current closest face and the original guard. Unresolved
+    partial support rolls back. Fractions appear in
+    ``last_stats.variational["box_activation"]`` and reset each substep.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
@@ -910,6 +921,17 @@ class SolverMonolithic(SolverBase):
         iteration_device.initialize(self)
         self._gauges = CableGauges(self)
         self._problem = _MonolithicProblem(self)
+        self._box_activation = None
+        if (
+            self._contact_spatial
+            and self._contact._alignment_policy == "guard"
+            and self._rigid.count >= 2
+            and layout.scalar_dof_count == 6 * self._rigid.count
+            and self._angular is None
+            and self._connections is None
+        ):
+            self._box_activation = BoxActivation(self)
+            self._contact._batch.activation = self._box_activation
 
     def create_control(self):
         """Create experimental cable position [m], angle [rad] and torque [N m] controls.
@@ -1556,7 +1578,9 @@ class SolverMonolithic(SolverBase):
         # A restarted step that stops without moving from its restart point would publish x_n with the
         # step-start momentum discarded and no force to account for it. A restart point that satisfies every
         # row is a converged step and publishes.
-        if status != self.Status.SUCCESS and self._restart_unmoved():
+        if status != self.Status.SUCCESS and (
+            self._restart_unmoved() or (self._box_activation is not None and self._box_activation.count)
+        ):
             return False
         return self._policy_publishes(status)
 
@@ -1579,12 +1603,16 @@ class SolverMonolithic(SolverBase):
                 # Only the restart withholds this stop's publication.
                 raise self._unmoved_restart_failure(error.status, str(error)) from error
             raise
-        if not self._can_publish(status) and self._policy_publishes(status):
+        if status != self.Status.SUCCESS and self._box_activation is not None and self._box_activation.count:
+            raise _StepFailure(status, "Box activation stopped before angular and force balance")
+        if self._restart_unmoved() and status != self.Status.SUCCESS and self._policy_publishes(status):
             # A stop returned at the iteration budget without an accepted trial since the restart.
             raise self._unmoved_restart_failure(status, f"stopped with {status.value}")
         return status
 
     def _prepare_step(self, state_in, state_out, dt):
+        if self._box_activation is not None:
+            self._box_activation.reset()
         self._dt = dt
         generation = int(state_in._monolithic_coupled.force_generation.numpy()[0])
         if state_out is not state_in:
@@ -1856,6 +1884,13 @@ class SolverMonolithic(SolverBase):
             raise _StepFailure(
                 self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed hard constraint geometry"
             )
+        if self._box_activation is not None and self._box_activation.count:
+            groups = self._box_activation.groups
+            if not groups.assess(self, residual, scale):
+                raise _StepFailure(
+                    self.Status.NONLINEAR_STAGNATION, "Final box activation failed physical or angular balance"
+                )
+            groups.report(self)
         if not self._can_publish(status) or (status == self.Status.SUCCESS and not assessment.converged):
             raise _StepFailure(self.Status.NONLINEAR_STAGNATION, "Final coupled candidate failed strict physical gates")
 

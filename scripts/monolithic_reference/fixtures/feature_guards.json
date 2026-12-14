@@ -1753,6 +1753,9 @@
    "stage": "S-003",
    "unit": {
     "cpu": [
+     "TestBoxActivation.test_crossing_faces_cpu",
+     "TestBoxActivation.test_unresolved_rolls_back_cpu",
+     "TestBoxActivation.test_zero_rotation_increment_cpu",
      "TestContactBatch.test_box_restart_face_cpu",
      "TestMonolithicSolverPredictorFallback.test_contact_geometry_and_domain_restarts_publish_the_same_step_cpu",
      "TestMonolithicSolverPredictorFallback.test_domain_restart_resets_every_owner_cpu",
@@ -1767,6 +1770,9 @@
      "TestMonolithicSolverPredictorFallback.test_rigid_domain_restart_keeps_its_step_cpu"
     ],
     "cuda": [
+     "TestBoxActivation.test_crossing_faces_cuda_0",
+     "TestBoxActivation.test_unresolved_rolls_back_cuda_0",
+     "TestBoxActivation.test_zero_rotation_increment_cuda_0",
      "TestContactBatch.test_box_restart_face_cuda_0",
      "TestMonolithicSolverPredictorFallback.test_contact_geometry_and_domain_restarts_publish_the_same_step_cuda_0",
      "TestMonolithicSolverPredictorFallback.test_domain_restart_resets_every_owner_cuda_0",
@@ -2183,6 +2189,10 @@
    "stage": "P6b",
    "unit": {
     "cpu": [
+     "TestBoxActivation.test_boundary_certificate_cpu",
+     "TestBoxActivation.test_crossing_faces_cpu",
+     "TestBoxActivation.test_independent_pairs_cpu",
+     "TestBoxActivation.test_singular_faces_cpu",
      "TestContactBatch.test_box_restart_face_cpu",
      "TestFeatureSwitches.test_stack_measure_counts_a_missing_pair_reaction_as_no_load",
      "TestFeatureSwitches.test_stack_without_box_pairs_keeps_only_ground_pairs",
@@ -2194,6 +2204,10 @@
      "TestRigidStackMonitoring.test_quality_failures"
     ],
     "cuda": [
+     "TestBoxActivation.test_boundary_certificate_cuda_0",
+     "TestBoxActivation.test_crossing_faces_cuda_0",
+     "TestBoxActivation.test_independent_pairs_cuda_0",
+     "TestBoxActivation.test_singular_faces_cuda_0",
      "TestContactBatch.test_box_restart_face_cuda_0",
      "TestMonolithicRigidStack.test_rigid_stack_e2e_cuda_0",
      "TestMonolithicRigidStack.test_rigid_stack_query_capture_cuda_0"

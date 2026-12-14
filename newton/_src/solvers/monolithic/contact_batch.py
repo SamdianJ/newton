@@ -91,6 +91,7 @@ def _select_sparse_chunk(
     upper: int,
     offset: int,
     capacity: int,
+    scan_conflicts: bool,
     begin: wp.array[int],
     count: wp.array[int],
 ):
@@ -113,7 +114,9 @@ def _select_sparse_chunk(
     end = lo + 0
     begin[0] = start + offset
     count[0] = wp.max(0, wp.min(capacity, end - start - offset))
-    if records.flags[0] != 0:
+    # A failed sample invalidates the whole pool. When collecting a guard conflict,
+    # still query the remaining valid IDs so different batches see the same face set.
+    if records.flags[0] != 0 and not (scan_conflicts and records.flags[0] == 16):
         count[0] = 0
 
 
@@ -456,13 +459,15 @@ def _project_contact_chunk(
                     k += 1
     candidates.support_counts[i] = k
     world = rotation * r
+    # Compute the moment once so the two recorded reactions remain exact
+    # opposites even when the device contracts the cross products differently.
+    moment = wp.cross(point, -world)
     f = int(0)
     for end in range(2):
         shape = source
-        force = -world
+        force, torque = -world, moment
         if end == 1:
-            shape, force = target, world
-        torque = wp.cross(point, force)
+            shape, force, torque = target, world, -moment
         for coordinate in range(3):
             candidates.pairs[i, end, coordinate] = force[coordinate]
             candidates.pairs[i, end, coordinate + 3] = torque[coordinate]
@@ -545,6 +550,7 @@ class _ContactBatch:
         self._falloff_value = None
         self._falloff_binding = None
         self._buffer_fields = None
+        self.activation = None
         self.batch_capacity = batch_capacity
         model, m = contact.model, contact.count
         if (
@@ -783,6 +789,8 @@ class _ContactBatch:
         if hasattr(self, "reference_rows"):
             arrays.extend(self.reference_rows.buffers())
             arrays.extend(self.reference_inputs)
+        if self.activation is not None:
+            arrays.extend(self.activation.buffers())
         return tuple(arrays) + self.pool.buffers() + metadata
 
     def initialize_reference(self):
@@ -1002,6 +1010,7 @@ class _ContactBatch:
                             upper,
                             offset,
                             self.batch_capacity,
+                            mode == 3 and self.activation is not None and self.activation.count == 0,
                             self.first,
                             self.pool.candidates.count,
                         ],
@@ -1140,6 +1149,8 @@ class _ContactBatch:
                 device=self.device,
             )
             return
+        if mode == 3 and self.activation is not None and self.activation.count:
+            self.activation.apply(self)
         self.weights.zero_()
         self.local_r.zero_()
         self.omitted.zero_()
@@ -1209,6 +1220,8 @@ class _ContactBatch:
             device=self.device,
         )
 
+        if mode == 3 and self.activation is not None:
+            self.activation.collect(self)
         if self.material_surface is not None:
             self.material_surface.project(state)
 
@@ -1258,7 +1271,7 @@ class _ContactBatch:
         self.pool._validate_storage()
         self.graphs.run(
             "contact_batch_eval",
-            (chunks,),
+            (chunks, self.activation.count if self.activation is not None else 0),
             (*self.buffers(), *state, *bindings),
             partial(self._evaluate_batches, state, dt, selection),
         )
@@ -1267,6 +1280,8 @@ class _ContactBatch:
         wp.launch(_contact_pool_failure, 1, [self.flags, self.pool.records], device=self.device)
 
     def _evaluate_batches(self, state, dt, selection):
+        if self.activation is not None:
+            self.activation.prepare()
         self.response.max_condition.zero_()
         # Reset the entire stream inside the graph before any additive append.
         self.pool._begin_stream()
