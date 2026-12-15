@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 import warp.sparse as sparse
 
+from newton._src.solvers.monolithic.contact import GUARD_ALIGNMENT
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_contact_actor_pairs import native_inputs, physical
@@ -19,6 +20,7 @@ from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, co
 from newton.tests.test_monolithic_tooling_contact_stream import grid_scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import contact_audit as comparison
+from scripts.monolithic_reference import contact_full_oracle
 from scripts.monolithic_reference.contact_full_oracle import evaluate_full, evaluate_stream
 from scripts.monolithic_reference.contact_routes import pooled_audit_route
 from scripts.monolithic_reference.workload_scene import build_scene
@@ -186,6 +188,8 @@ def test_guard_oracle_accepts_lateral_samples(test, device):
     """
     run = contact_solver(contact_scene(device, "R-R"), mode="production", graph=device.is_cuda)
     test.assertEqual(run._contact.alignment_policy, "guard")
+    # The oracle states the threshold itself; the frames below are far from it and would not show a drift.
+    test.assertEqual(contact_full_oracle.GUARD_ALIGNMENT, GUARD_ALIGNMENT)
     state = contact_state(run, "R-R")
     start = physical(state)
     c = run._contact

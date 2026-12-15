@@ -8,8 +8,10 @@ from unittest.mock import patch
 
 import numpy as np
 
+from newton._src.solvers.monolithic.contact import GUARD_ALIGNMENT
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference import coupled_oracle
 from scripts.monolithic_reference.contact_oracle import geometry
 from scripts.monolithic_reference.contact_routes import pooled_audit_route
 from scripts.monolithic_reference.coupled_fixtures import make_solver, make_tiny, set_control
@@ -81,6 +83,8 @@ def test_reference_accepts_lateral_samples(test, device):
     above 0.55. The solver also takes the frame as a step start. Further in, the curved case has samples
     that face the sphere's gradient at 0.73 and both refuse.
     """
+    # The reference states the threshold itself; the frames below are far from it and would not show a drift.
+    test.assertEqual(coupled_oracle.GUARD_ALIGNMENT, GUARD_ALIGNMENT)
     for case in ("normal_loading", "tangent_reversal"):
         with test.subTest(case=case):
             model = make_tiny(case, device)
