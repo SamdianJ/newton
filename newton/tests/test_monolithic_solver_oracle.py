@@ -67,7 +67,7 @@ def test_reference_accepts_lateral_samples(test, device):
     The tiny tet pressed 10.5 mm onto its plane collider: beside the three samples of the bottom face, six
     samples of the side faces lie under the plane, their outward normals tilted up by 22 and 27 degrees
     (unit dot products with the plane's gradient 0.376 and 0.447). The guard rejects a penetrating sample
-    above 0.5. Further in, the curved case has samples that face the sphere's gradient at 0.73 and both
+    above 0.6. Further in, the curved case has samples that face the sphere's gradient at 0.73 and both
     refuse.
     """
     for case in ("normal_loading", "tangent_reversal"):

@@ -29,9 +29,11 @@ wp.set_module_options({"enable_backward": False})
 
 #: ``alignment_policy="guard"`` rejects a penetrating sample as a crossing when the unit dot product of its
 #: own surface normal and the target's distance gradient exceeds this value, that is when the nearest
-#: target surface faces within 60 degrees of the sample's own direction. Samples at or below it, such as
+#: target surface faces within 53 degrees of the sample's own direction. Samples at or below it, such as
 #: one beside a target edge or on the wall next to an indenting edge, keep the contact law unchanged.
-GUARD_ALIGNMENT = 0.5
+#: The value stays clear of the products that common geometry gives exactly, 0.5 (faces at 60 degrees, as
+#: between a capsule's facets and a box face) and 0.707 (45 degrees), where rounding would decide.
+GUARD_ALIGNMENT = 0.6
 
 
 @wp.func

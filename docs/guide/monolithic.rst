@@ -99,8 +99,8 @@ The other measure may still increase; C-IE energy acceptance remains heuristic.
 
 ``alignment_policy="guard"`` rejects a penetrating sample as a crossing when
 the nearest target surface faces the sample's own way: the unit dot product of
-the sample's surface normal and the target's distance gradient exceeds 0.5
-(60 degrees). A trial with such a sample is refused and a step start with one
+the sample's surface normal and the target's distance gradient exceeds 0.6
+(53 degrees). A trial with such a sample is refused and a step start with one
 rolls back. Robot surface contact can instead explicitly use ``"mask"`` to
 exclude each complete contact term whose product is positive, including both
 endpoint forces. This existing one-sided sampling model retains

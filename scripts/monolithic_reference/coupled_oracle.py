@@ -10,7 +10,7 @@ from scripts.monolithic_reference.contact_oracle import geometry, local, penalty
 from scripts.monolithic_reference.tet_oracle import TetOracle
 
 #: The guard's crossing threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.5
+GUARD_ALIGNMENT = 0.6
 
 
 class CoupledOracle:
@@ -179,7 +179,7 @@ class CoupledOracle:
             phi, g, _ = geometry(y, self.kinds[shape], self.scales[shape])
             gap = phi - self.offset[shape]
             en, nload, _ = penalty(gap, 1e7 * area, self.width)
-            # The guard: a penetrating sample whose unit normal faces within 60 degrees of the collider's
+            # The guard: a penetrating sample whose unit normal faces within 53 degrees of the collider's
             # outward gradient has crossed it. A smaller positive alignment is a lateral contact.
             if (en > 0 or nload > 0) and (
                 np.linalg.norm(g) == 0 or (gap < 0 and soft @ g > GUARD_ALIGNMENT * np.linalg.norm(g))

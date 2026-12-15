@@ -20,7 +20,7 @@ from .contact_oracle import frozen_local, geometry, local
 from .smooth_sdf_oracle import NaturalSpline
 
 #: The guard's crossing threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.5
+GUARD_ALIGNMENT = 0.6
 
 
 def _check_native(state, start):

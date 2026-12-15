@@ -11,7 +11,7 @@ rigid scenes for good (S003-F5, RIGID-FREEZE-01): every trial across the medial 
 step restarted from its start, accepted no trial and rolled back, and the next step did the same.
 
 The guard now rejects a penetrating sample only when the unit dot product exceeds ``GUARD_ALIGNMENT``
-(0.5): the nearest target surface faces within 60 degrees of the sample's own direction. The contact law
+(0.6): the nearest target surface faces within 53 degrees of the sample's own direction. The contact law
 of every accepted sample is unchanged.
 
 Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_iterate``, zero margins):
@@ -42,7 +42,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 PRECISIONS = ("fp64", "fp32")
 UNSET = 2147483647
 #: The guard's threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.5
+GUARD_ALIGNMENT = 0.6
 #: Particle radius [m] of the soft cube, the offset of its surface samples' gap.
 CUBE_RADIUS = 2e-4
 
@@ -187,16 +187,9 @@ def box_on_round(device, precision, target, fraction):
             lambda b: builder.add_shape_sphere(b, radius=radius, cfg=_cfg(builder)),
         )
     else:
-        # Lying along y, then turned 7 degrees about that axis: untwisted, the capsule's own surface samples
-        # have facets at exactly 60 degrees to the box's wall, a unit dot product of 0.5 +- one rounding.
-        x1, y1, z1, w1 = _axis((0, 1, 0), 7.0)
-        x2, y2, z2, w2 = _axis((1, 0, 0), 90.0)
-        lying = (
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        )
+        # Lying along y. Its own surface samples have facets at exactly 60 degrees to the box's wall, a unit
+        # dot product of 0.5 +- one rounding: lateral samples under this threshold.
+        lying = _axis((1, 0, 0), 90.0)
         _free(
             builder,
             (0.0, 0.0, radius),
@@ -331,15 +324,15 @@ def test_crossing_threshold_on_round_targets(test, device):
         for target in ("sphere", "capsule"):
             with test.subTest(precision=precision, target=target):
                 outcomes = set()
-                for fraction in (0.2, 0.35, 0.44, 0.58, 0.7):
+                for fraction in (0.2, 0.35, 0.5, 0.66, 0.75):
                     solver = box_on_round(device, precision, target, fraction)
                     flags, dot, _ = start_geometry(solver, solver.create_state(dt=2e-3))
                     largest = float(dot.max())
                     test.assertGreater(largest, 0.5 * fraction, f"offset fraction {fraction}: no wall sample")
                     # Keep every penetrating sample clear of the threshold: the kernel compares in the
-                    # solver's precision, this test in double.
+                    # solver's precision, this test in double. FP32 rounds these products at about 1e-7.
                     clearance = np.abs(dot[np.isfinite(dot)] - GUARD_ALIGNMENT).min()
-                    test.assertGreater(float(clearance), 1e-3, f"offset fraction {fraction}")
+                    test.assertGreater(float(clearance), 1e-4, f"offset fraction {fraction}")
                     crossing = np.flatnonzero(dot > GUARD_ALIGNMENT)
                     if crossing.size:
                         test.assertEqual(flags, [2, int(crossing[0]), 1 << 2], f"offset fraction {fraction}")
@@ -691,22 +684,27 @@ def test_original_edge_poses_are_accepted(test, device):
 
 def test_guard_compares_the_unit_dot_product(test, device):
     """The threshold applies to the dot product divided by the gradient's length, which is not 1 on a
-    mesh target: 0.4 and 0.5 are accepted and 0.6 is rejected whatever that length, at the step start
+    mesh target: 0.5 and 0.6 are accepted and 0.7 is rejected whatever that length, at the step start
     and in the contact law alike."""
     for precision in PRECISIONS:
         for length in (0.5, 1.0, 2.0):
             for name, flags in (("step start", start_flags), ("contact law", law_flags)):
                 with test.subTest(precision=precision, length=length, kernel=name):
-                    test.assertEqual(flags(device, precision, length, 0.4), [0, UNSET, 0])
-                    # Exactly at the threshold: not a crossing. 0.5 * length is exact in both precisions.
                     test.assertEqual(flags(device, precision, length, 0.5), [0, UNSET, 0])
-                    test.assertEqual(flags(device, precision, length, 0.6), [2, 0, 1 << 2])
+                    # At the threshold as the solver's precision rounds it: not a crossing. The normal's
+                    # component and the constant round alike and scale by the same exact length.
+                    test.assertEqual(flags(device, precision, length, GUARD_ALIGNMENT), [0, UNSET, 0])
+                    test.assertEqual(flags(device, precision, length, 0.7), [2, 0, 1 << 2])
+                    if precision == "fp64":
+                        # The constant is a double in the FP64 kernels: rounded to single it would be
+                        # 0.6 + 2.4e-8 and accept this sample.
+                        test.assertEqual(flags(device, precision, length, GUARD_ALIGNMENT + 1e-9), [2, 0, 1 << 2])
                     # Only the guard policy rejects, and only a penetrating sample: one inside the
                     # smoothing width but not yet under the surface carries load and is no crossing.
-                    test.assertEqual(flags(device, precision, length, 0.6, policy=1), [0, UNSET, 0])
+                    test.assertEqual(flags(device, precision, length, 0.7, policy=1), [0, UNSET, 0])
                     loaded = {"distance": 5.0e-4, "smoothing": 1.0e-3}
-                    test.assertEqual(flags(device, precision, length, 0.6, **loaded), [0, UNSET, 0])
-                    test.assertEqual(flags(device, precision, length, 0.6, smoothing=1.0e-3), [2, 0, 1 << 2])
+                    test.assertEqual(flags(device, precision, length, 0.7, **loaded), [0, UNSET, 0])
+                    test.assertEqual(flags(device, precision, length, 0.7, smoothing=1.0e-3), [2, 0, 1 << 2])
 
 
 class TestMonolithicContactGuardCrossing(unittest.TestCase):
