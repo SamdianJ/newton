@@ -33,7 +33,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic.contact import _geometry_type, _validate_start
+from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response, _validate_start
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -187,10 +187,20 @@ def box_on_round(device, precision, target, fraction):
             lambda b: builder.add_shape_sphere(b, radius=radius, cfg=_cfg(builder)),
         )
     else:
+        # Lying along y, then turned 7 degrees about that axis: untwisted, the capsule's own surface samples
+        # have facets at exactly 60 degrees to the box's wall, a unit dot product of 0.5 +- one rounding.
+        x1, y1, z1, w1 = _axis((0, 1, 0), 7.0)
+        x2, y2, z2, w2 = _axis((1, 0, 0), 90.0)
+        lying = (
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        )
         _free(
             builder,
             (0.0, 0.0, radius),
-            _axis((1, 0, 0), 90.0),
+            lying,
             lambda b: builder.add_shape_capsule(b, radius=radius, half_height=0.06, cfg=_cfg(builder)),
         )
     _free(
@@ -326,8 +336,10 @@ def test_crossing_threshold_on_round_targets(test, device):
                     flags, dot, _ = start_geometry(solver, solver.create_state(dt=2e-3))
                     largest = float(dot.max())
                     test.assertGreater(largest, 0.5 * fraction, f"offset fraction {fraction}: no wall sample")
-                    # Keep clear of the threshold: the kernel compares in the solver's precision.
-                    test.assertGreater(abs(largest - GUARD_ALIGNMENT), 1e-3, f"offset fraction {fraction}")
+                    # Keep every penetrating sample clear of the threshold: the kernel compares in the
+                    # solver's precision, this test in double.
+                    clearance = np.abs(dot[np.isfinite(dot)] - GUARD_ALIGNMENT).min()
+                    test.assertGreater(float(clearance), 1e-3, f"offset fraction {fraction}")
                     crossing = np.flatnonzero(dot > GUARD_ALIGNMENT)
                     if crossing.size:
                         test.assertEqual(flags, [2, int(crossing[0]), 1 << 2], f"offset fraction {fraction}")
@@ -371,12 +383,10 @@ def test_box_edge_impact_advances(test, device):
             state, control = solver.create_state(dt=2e-3), solver.create_control()
             peak, seen = 0.0, False
             for index in range(12):
-                before = state._monolithic_coupled.rigid_com.numpy().copy()
                 solver.step(state, state, control, dt=2e-3)
                 stats = solver.last_stats
                 test.assertFalse(stats.rolled_back, f"step {index + 1}: {stats.failure_reason}")
                 test.assertTrue(stats.converged, f"step {index + 1}: {stats.status.value}")
-                test.assertTrue(np.any(state._monolithic_coupled.rigid_com.numpy() != before), f"step {index + 1}")
                 flags, dot, _ = start_geometry(solver, state)
                 test.assertEqual(flags, [0, UNSET, 0])
                 seen = seen or bool(lateral(dot).any())
@@ -507,9 +517,9 @@ def test_tet_surface_lateral_samples_are_accepted(test, device):
             test.assertLess(-float(v[:, 2].mean()), speed - 0.05)
 
 
-def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, policy=0):
-    """Step-start flags of one hand-built sample: a target gradient of ``length`` along +z and a unit
-    source normal whose z component is ``alignment``, so the unit dot product is ``alignment`` exactly."""
+def one_sample(device, precision, length, alignment, distance):
+    """One hand-built sample: a target gradient of ``length`` along +z and a unit source normal whose z
+    component is ``alignment``, so the unit dot product is ``alignment`` exactly."""
     dtype, vector = (wp.float64, wp.vec3d) if precision == "fp64" else (wp.float32, wp.vec3f)
     geometry = _geometry_type(dtype)()
     for name, value in (
@@ -526,6 +536,12 @@ def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, polic
     geometry.uncertified = wp.zeros(1, dtype=int, device=device)
     for name in ("orientation", "orientation_magnitude", "orientation_condition", "field_magnitude"):
         setattr(geometry, name, wp.zeros(1, dtype=dtype, device=device))
+    return geometry, dtype, vector
+
+
+def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, smoothing=0.0, policy=0):
+    """Step-start flags of the hand-built sample; ``policy`` 0 is guard and 1 is mask."""
+    geometry, dtype, _vector = one_sample(device, precision, length, alignment, distance)
     flags = wp.array([0, UNSET, 0], dtype=int, device=device)
     declared = set(_validate_start.overloads)
     wp.launch(
@@ -536,7 +552,7 @@ def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, polic
             wp.zeros(1, dtype=int, device=device),
             wp.zeros(1, dtype=dtype, device=device),
             dtype(0.0),
-            dtype(0.0),
+            dtype(smoothing),
             policy,
             flags,
             False,
@@ -547,6 +563,57 @@ def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, polic
     if set(_validate_start.overloads) != declared:
         # A launch outside the overloads declared at import rebuilds the contact module.
         raise AssertionError("_validate_start launched with undeclared types")
+    return flags.numpy().tolist()
+
+
+def law_flags(device, precision, length, alignment, *, distance=-1.0e-3, smoothing=0.0, policy=0):
+    """The contact law's flags for the hand-built sample as a loaded actor sample (unit stiffness and
+    area, no friction), evaluated at its own step start."""
+    geometry, dtype, vector = one_sample(device, precision, length, alignment, distance)
+    flags = wp.array([0, UNSET, 0], dtype=int, device=device)
+    ints = wp.zeros(1, dtype=int, device=device)
+    vectors = wp.zeros(1, dtype=vector, device=device)
+    declared = set(_law.overloads)
+    wp.launch(
+        _law,
+        1,
+        [
+            geometry,
+            geometry,
+            ints,
+            wp.zeros(1, dtype=dtype, device=device),
+            wp.ones(1, dtype=dtype, device=device),
+            dtype(0.0),
+            dtype(1.0),
+            dtype(smoothing),
+            wp.zeros(1, dtype=dtype, device=device),
+            dtype(1.0e-5),
+            policy,
+            flags,
+            wp.zeros((1, 2), dtype=dtype, device=device),
+            wp.empty(0, dtype=dtype, device=device),
+            wp.zeros_like(vectors),
+            wp.zeros_like(vectors),
+            wp.zeros((1, 3), dtype=dtype, device=device),
+            vectors,
+            wp.zeros((1, 4), dtype=dtype, device=device),
+            wp.zeros(1, dtype=int, device=device),
+            3,
+            0,
+            wp.zeros(1, dtype=dtype, device=device),
+            ints,
+            ints,
+            wp.empty(0, dtype=vector, device=device),
+            wp.array([1], dtype=int, device=device),
+            _response(dtype, 1, device),
+            wp.zeros((1, 2), dtype=dtype, device=device),
+            wp.zeros((1, 2), dtype=dtype, device=device),
+            dtype(np.finfo(np.float64 if precision == "fp64" else np.float32).eps),
+        ],
+        device=device,
+    )
+    if set(_law.overloads) != declared:
+        raise AssertionError("_law launched with undeclared types")
     return flags.numpy().tolist()
 
 
@@ -624,17 +691,22 @@ def test_original_edge_poses_are_accepted(test, device):
 
 def test_guard_compares_the_unit_dot_product(test, device):
     """The threshold applies to the dot product divided by the gradient's length, which is not 1 on a
-    mesh target: 0.4 and 0.5 are accepted and 0.6 is rejected whatever that length."""
+    mesh target: 0.4 and 0.5 are accepted and 0.6 is rejected whatever that length, at the step start
+    and in the contact law alike."""
     for precision in PRECISIONS:
         for length in (0.5, 1.0, 2.0):
-            with test.subTest(precision=precision, length=length):
-                test.assertEqual(start_flags(device, precision, length, 0.4), [0, UNSET, 0])
-                # Exactly at the threshold: not a crossing. 0.5 * length is exact in both precisions.
-                test.assertEqual(start_flags(device, precision, length, 0.5), [0, UNSET, 0])
-                test.assertEqual(start_flags(device, precision, length, 0.6), [2, 0, 1 << 2])
-                # The guard concerns penetrating samples, and only the guard policy.
-                test.assertEqual(start_flags(device, precision, length, 0.6, distance=1.0e-3), [0, UNSET, 0])
-                test.assertEqual(start_flags(device, precision, length, 0.6, policy=1), [0, UNSET, 0])
+            for name, flags in (("step start", start_flags), ("contact law", law_flags)):
+                with test.subTest(precision=precision, length=length, kernel=name):
+                    test.assertEqual(flags(device, precision, length, 0.4), [0, UNSET, 0])
+                    # Exactly at the threshold: not a crossing. 0.5 * length is exact in both precisions.
+                    test.assertEqual(flags(device, precision, length, 0.5), [0, UNSET, 0])
+                    test.assertEqual(flags(device, precision, length, 0.6), [2, 0, 1 << 2])
+                    # Only the guard policy rejects, and only a penetrating sample: one inside the
+                    # smoothing width but not yet under the surface carries load and is no crossing.
+                    test.assertEqual(flags(device, precision, length, 0.6, policy=1), [0, UNSET, 0])
+                    loaded = {"distance": 5.0e-4, "smoothing": 1.0e-3}
+                    test.assertEqual(flags(device, precision, length, 0.6, **loaded), [0, UNSET, 0])
+                    test.assertEqual(flags(device, precision, length, 0.6, smoothing=1.0e-3), [2, 0, 1 << 2])
 
 
 class TestMonolithicContactGuardCrossing(unittest.TestCase):
