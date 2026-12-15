@@ -1,0 +1,431 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ``guard`` alignment policy rejects a crossing, not a lateral contact.
+
+A penetrating sample whose own normal and the target's distance gradient have a positive dot product
+used to be invalid geometry whatever the size of that product. Such samples are ordinary next to an edge:
+beside an interior medial plane of a box target the nearest face turns to the side face, and on the wall
+next to an indenting edge the target's gradient leans toward the wall's normal. Rejecting them stopped
+rigid scenes for good (S003-F5, RIGID-FREEZE-01): every trial across the medial plane was refused, the
+step restarted from its start, accepted no trial and rolled back, and the next step did the same.
+
+The guard now rejects a penetrating sample only when the unit dot product exceeds ``GUARD_ALIGNMENT``
+(0.5): the nearest target surface faces within 60 degrees of the sample's own direction. The contact law
+of every accepted sample is unchanged.
+
+Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_iterate``, zero margins):
+
+- box pair: a 40 mm half-extent box, yawed 20 degrees and offset 10 mm, reaches a 50 mm half-extent box
+  at 1 m/s; one top-face sample of the lower box lies 0.7 mm inside the upper box's side face;
+- ball: a 40 mm ball at its resting depth on a static box, 4 mm from the box's end edge, sliding off it;
+- capsule: a box edge dropped across a lying capsule;
+- round targets: a finely sampled box pressed flat onto a ball or a lying capsule, one side face a
+  chosen distance beyond the round body's centre line.
+"""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.monolithic.contact_batch import _ContactBatch
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+PRECISIONS = ("fp64", "fp32")
+UNSET = 2147483647
+#: The guard's threshold on the unit dot product, stated here independently of the solver.
+GUARD_ALIGNMENT = 0.5
+
+
+def _builder():
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=_cfg(builder, 0.0))
+    return builder
+
+
+def _cfg(builder, density=1000.0):
+    return builder.ShapeConfig(density=density, margin=0.0, has_particle_collision=False)
+
+
+def _free(builder, pos, quat, add, velocity=(0.0, 0.0, 0.0)):
+    pose = wp.transform(wp.vec3(*pos), wp.quat(*quat))
+    body = builder.add_link(xform=pose)
+    joint = builder.add_joint_free(body, parent_xform=pose)
+    builder.add_articulation([joint])
+    add(body)
+    start = builder.joint_qd_start[joint]
+    builder.joint_qd[start : start + 3] = velocity
+    return body
+
+
+def _axis(axis, degrees):
+    half = np.deg2rad(degrees) / 2
+    return (*(np.asarray(axis, float) * np.sin(half)), np.cos(half))
+
+
+def _solver(builder, device, precision, **options):
+    model = builder.finalize(device=device)
+    solver = SolverMonolithic(
+        model,
+        precision=precision,
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        friction_velocity_scale=0.01,
+        publish_policy="current_iterate",
+        newton_max_iterations=20,
+        pcg_mode="production",
+        use_cuda_graph=wp.get_device(device).is_cuda,
+        **options,
+    )
+    test_options = {"alignment_policy": solver._contact.alignment_policy}
+    assert test_options == {"alignment_policy": "guard"}
+    return solver
+
+
+def box_pair(device, precision, *, upper_z=0.142, speed=1.0, prismatic=False):
+    """The offset pair; by default the upper box is 2 mm above the lower one and moving down."""
+    builder = _builder()
+    _free(
+        builder,
+        (0.0, 0.0, 0.05),
+        (0, 0, 0, 1),
+        lambda b: builder.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05, cfg=_cfg(builder)),
+    )
+    pose = (0.01, 0.0, upper_z)
+    if prismatic:
+        xform = wp.transform(wp.vec3(*pose), wp.quat(*_axis((0, 0, 1), 20.0)))
+        link = builder.add_link(xform=xform)
+        joint = builder.add_joint_prismatic(
+            -1, link, axis=(0.0, 0.0, 1.0), parent_xform=xform, limit_ke=0.0, limit_kd=0.0
+        )
+        builder.add_articulation([joint])
+        builder.add_shape_box(link, hx=0.04, hy=0.04, hz=0.04, cfg=_cfg(builder))
+        builder.joint_qd[builder.joint_qd_start[joint]] = -speed
+    else:
+        _free(
+            builder,
+            pose,
+            _axis((0, 0, 1), 20.0),
+            lambda b: builder.add_shape_box(b, hx=0.04, hy=0.04, hz=0.04, cfg=_cfg(builder)),
+            (0.0, 0.0, -speed),
+        )
+    return _solver(builder, device, precision)
+
+
+def ball_on_table(device, precision):
+    builder = _builder()
+    builder.add_shape_box(
+        body=-1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()),
+        hx=0.1,
+        hy=0.1,
+        hz=0.02,
+        cfg=_cfg(builder, 0.0),
+    )
+    # Resting depth of this ball under its weight: sqrt(m g / (pi R k)) = 1.4467 mm.
+    _free(
+        builder,
+        (0.096, 0.0, 0.22 + 0.04 - 1.4467e-3),
+        (0, 0, 0, 1),
+        lambda b: builder.add_shape_sphere(b, radius=0.04, cfg=_cfg(builder)),
+        (0.5, 0.0, 0.0),
+    )
+    return _solver(builder, device, precision)
+
+
+def edge_on_capsule(device, precision):
+    builder = _builder()
+    lying = (0.0, np.sqrt(0.5), 0.0, np.sqrt(0.5))
+    _free(
+        builder,
+        (0.0, 0.0, 0.025),
+        lying,
+        lambda b: builder.add_shape_capsule(b, radius=0.025, half_height=0.06, cfg=_cfg(builder)),
+    )
+    # One edge down (45 degrees about x), yawed 12 degrees, 1 mm above the capsule and 6 mm off its axis.
+    x1, y1, z1, w1 = _axis((0, 0, 1), 12.0)
+    x2, y2, z2, w2 = _axis((1, 0, 0), 45.0)
+    quat = (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+    _free(
+        builder,
+        (0.0, 0.006, 0.05 + 0.03 * np.sqrt(2.0) + 0.001),
+        quat,
+        lambda b: builder.add_shape_box(b, hx=0.03, hy=0.03, hz=0.03, cfg=_cfg(builder)),
+    )
+    return _solver(builder, device, precision)
+
+
+def box_on_round(device, precision, target, fraction):
+    """A box with a 4 mm face grid pressed flat into a ball or a capsule lying along y. The box's +x face
+    is ``fraction`` of the radius beyond the round body's centre line and its bottom edge 3 mm inside the
+    round surface there, so wall samples above that edge are inside the round target, whose radial
+    gradient at them leans toward the wall's normal by about ``fraction``."""
+    builder = _builder()
+    radius = 0.04 if target == "sphere" else 0.025
+    offset = fraction * radius
+    depth = radius * (1.0 - np.sqrt(1.0 - fraction * fraction)) + 0.003
+    if target == "sphere":
+        _free(
+            builder,
+            (0.0, 0.0, radius),
+            (0, 0, 0, 1),
+            lambda b: builder.add_shape_sphere(b, radius=radius, cfg=_cfg(builder)),
+        )
+    else:
+        _free(
+            builder,
+            (0.0, 0.0, radius),
+            _axis((1, 0, 0), 90.0),
+            lambda b: builder.add_shape_capsule(b, radius=radius, half_height=0.06, cfg=_cfg(builder)),
+        )
+    _free(
+        builder,
+        (offset - 0.03, 0.0, 2 * radius - depth + 0.03),
+        (0, 0, 0, 1),
+        lambda b: builder.add_shape_box(b, hx=0.03, hy=0.03, hz=0.03, cfg=_cfg(builder)),
+    )
+    return _solver(builder, device, precision, box_sample_spacing=0.004)
+
+
+def sunk_boxes(device, precision):
+    """The upper box sunk through the lower box's top face until its own top face is 5 mm above it."""
+    builder = _builder()
+    for half, z in ((0.05, 0.05), (0.04, 0.065)):
+        _free(
+            builder,
+            (0.0, 0.0, z),
+            (0, 0, 0, 1),
+            lambda b, h=half: builder.add_shape_box(b, hx=h, hy=h, hz=h, cfg=_cfg(builder)),
+        )
+    return _solver(builder, device, precision)
+
+
+def start_geometry(solver, state):
+    """Step-start flags of a batch holding every sample, each penetrating sample's unit dot product
+    (``-inf`` for the others) and the target-local gradients."""
+    batch = getattr(solver, "_test_batch", None)
+    if batch is None:
+        batch = solver._test_batch = _ContactBatch(solver._contact, batch_capacity=solver._contact.count, capacity=None)
+    k, h = solver._kinematics, state._monolithic_coupled
+    k.evaluate(k.gather_q(state))
+    batch.begin_step(
+        state.particle_q, k.poses, k.com, k.jt, k.jw, rigid_com=h.rigid_com, rigid_rotation=h.rigid_rotation
+    )
+    count = solver._contact.count
+    gradient = batch.start.gradient.numpy()[:count].astype(float)
+    normal = batch.start.soft_normal.numpy()[:count].astype(float)
+    gap = batch.start.distance.numpy()[:count].astype(float) - batch.samples.gaps.numpy()[:count].astype(float)
+    length = np.linalg.norm(gradient, axis=1)
+    dot = np.sum(normal * gradient, axis=1) / np.where(length > 0, length, 1.0)
+    return batch.start_flags.numpy().tolist(), np.where(gap < 0, dot, -np.inf), gradient
+
+
+def lateral(dot):
+    """Penetrating samples the old sign test rejected and the guard accepts."""
+    return (dot > 0) & (dot <= GUARD_ALIGNMENT)
+
+
+def run(test, solver, steps, dt):
+    """Step in place; every step must publish. Returns the per-step Stats and whether a published
+    state held a lateral sample."""
+    state, control = solver.create_state(dt=dt), solver.create_control()
+    stats, seen = [], False
+    for index in range(steps):
+        solver.step(state, state, control, dt=dt)
+        stats.append(solver.last_stats)
+        test.assertFalse(stats[-1].rolled_back, f"step {index + 1}: {stats[-1].failure_reason}")
+        flags, dot, _ = start_geometry(solver, state)
+        test.assertEqual(flags, [0, UNSET, 0], f"step {index + 1}")
+        seen = seen or bool(lateral(dot).any())
+    return state, stats, seen
+
+
+def rotations(q):
+    x, y, z, w = (q[:, i] for i in range(4))
+    return np.stack(
+        [
+            np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
+            np.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
+            np.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1),
+        ],
+        -2,
+    )
+
+
+def box_overlap(state):
+    """Overlap depth [m] of the 50 mm and 40 mm boxes by separating axes, independent of the sampler."""
+    h = state._monolithic_coupled
+    p, r = h.rigid_com.numpy().astype(float), rotations(h.rigid_rotation.numpy().astype(float))
+    a, b = r[0], r[1]
+    axes = np.vstack((a.T, b.T, np.cross(a.T[:, None], b.T[None]).reshape(9, 3)))
+    axes = axes[np.linalg.norm(axes, axis=1) > 1e-12]
+    axes /= np.linalg.norm(axes, axis=1)[:, None]
+    extent = 0.05 * np.abs(axes @ a).sum(axis=1) + 0.04 * np.abs(axes @ b).sum(axis=1)
+    return float(np.min(extent - np.abs(axes @ (p[0] - p[1]))))
+
+
+def test_lateral_sample_beside_a_box_edge_is_accepted(test, device):
+    """A top-face sample of the lower box 0.7 mm inside the upper box's side face: once the upper box's
+    bottom face is deeper than that, the nearest face is the side face and the dot product is a few
+    thousandths, of either sign. Both signs are valid step starts."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = box_pair(device, precision)
+            state = solver.create_state(dt=2e-3)
+            h = state._monolithic_coupled
+            com, rotation = h.rigid_com.numpy().copy(), h.rigid_rotation.numpy().copy()
+            yaw = np.array(_axis((0, 0, 1), 20.0))
+            seen = set()
+            for tilt in (-1e-3, 1e-3):
+                # The upper box 1 mm into the lower one, tilted about its own x axis by 1 mrad.
+                x1, y1, z1, w1 = yaw
+                x2, y2, z2, w2 = _axis((1, 0, 0), np.rad2deg(tilt))
+                rotation[1] = (
+                    w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                    w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                    w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+                    w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                )
+                com[1] = (0.01, 0.0, 0.1 - 0.001 + 0.04)
+                h.rigid_com.assign(com)
+                h.rigid_rotation.assign(rotation)
+                flags, dot, gradient = start_geometry(solver, state)
+                side = np.flatnonzero(np.isfinite(dot) & (np.abs(dot) < 0.01))
+                test.assertGreater(side.size, 0, "no sample beside the side face")
+                # The premise: those samples see a side face of the upper box, not its bottom face.
+                test.assertTrue(np.all(np.abs(gradient[side, 2]) < 0.01), gradient[side])
+                seen.add(bool((dot[side] > 0).any()))
+                test.assertEqual(flags, [0, UNSET, 0], f"tilt {tilt}: dot {dot[side]}")
+            test.assertEqual(seen, {False, True}, "both signs of the dot product must occur")
+
+
+def test_crossing_threshold_on_round_targets(test, device):
+    """A wall sample inside a ball or a capsule has a unit dot product of about offset / radius: the
+    guard accepts it up to ``GUARD_ALIGNMENT`` and rejects it above."""
+    for precision in PRECISIONS:
+        for target in ("sphere", "capsule"):
+            with test.subTest(precision=precision, target=target):
+                outcomes = set()
+                for fraction in (0.2, 0.35, 0.44, 0.58, 0.7):
+                    solver = box_on_round(device, precision, target, fraction)
+                    flags, dot, _ = start_geometry(solver, solver.create_state(dt=2e-3))
+                    largest = float(dot.max())
+                    test.assertGreater(largest, 0.5 * fraction, f"offset fraction {fraction}: no wall sample")
+                    # Keep clear of the threshold: the kernel compares in the solver's precision.
+                    test.assertGreater(abs(largest - GUARD_ALIGNMENT), 1e-3, f"offset fraction {fraction}")
+                    crossing = np.flatnonzero(dot > GUARD_ALIGNMENT)
+                    if crossing.size:
+                        test.assertEqual(flags, [2, int(crossing[0]), 1 << 2], f"offset fraction {fraction}")
+                    else:
+                        test.assertEqual(flags, [0, UNSET, 0], f"offset fraction {fraction}: dot {largest}")
+                    outcomes.add((bool(crossing.size), bool(lateral(dot).any())))
+                # Accepted states with lateral samples and rejected ones both occur.
+                test.assertIn((False, True), outcomes)
+                test.assertTrue(any(rejected for rejected, _ in outcomes), outcomes)
+
+
+def test_clear_crossing_is_rejected_and_rolled_back(test, device):
+    """Samples nearest a face that looks their own way (unit dot 1) are still invalid: the step rolls
+    back without a trial and leaves the state untouched."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = sunk_boxes(device, precision)
+            state, control = solver.create_state(dt=2e-3), solver.create_control()
+            flags, dot, _ = start_geometry(solver, state)
+            test.assertEqual(flags[0], 2)
+            test.assertGreater(float(dot.max()), 0.99)
+            h = state._monolithic_coupled
+            names = ("rigid_com", "rigid_rotation", "rigid_v_com", "rigid_omega")
+            before = [getattr(h, name).numpy().copy() for name in names] + [state.joint_q.numpy().copy()]
+            solver.step(state, state, control, dt=2e-3)
+            stats = solver.last_stats
+            test.assertTrue(stats.rolled_back)
+            test.assertIn("Invalid contact geometry", stats.failure_reason)
+            test.assertEqual(stats.line_search_iterations, 0)
+            after = [getattr(h, name).numpy() for name in names] + [state.joint_q.numpy()]
+            for old, new in zip(before, after, strict=True):
+                np.testing.assert_array_equal(old, new)
+
+
+def test_box_edge_impact_advances(test, device):
+    """The offset pair passes its impact: no rollback, the overlap stays under 2 mm, and published
+    states hold the lateral sample the old test rejected."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = box_pair(device, precision)
+            state, control = solver.create_state(dt=2e-3), solver.create_control()
+            peak, seen = 0.0, False
+            for index in range(12):
+                before = state._monolithic_coupled.rigid_com.numpy().copy()
+                solver.step(state, state, control, dt=2e-3)
+                stats = solver.last_stats
+                test.assertFalse(stats.rolled_back, f"step {index + 1}: {stats.failure_reason}")
+                test.assertTrue(stats.converged, f"step {index + 1}: {stats.status.value}")
+                test.assertTrue(np.any(state._monolithic_coupled.rigid_com.numpy() != before), f"step {index + 1}")
+                flags, dot, _ = start_geometry(solver, state)
+                test.assertEqual(flags, [0, UNSET, 0])
+                seen = seen or bool(lateral(dot).any())
+                peak = max(peak, box_overlap(state))
+            test.assertTrue(seen, "the impact never reached the side face")
+            test.assertGreater(peak, 1.0e-3)
+            test.assertLess(peak, 2.0e-3)
+
+
+def test_jointed_box_edge_impact_advances(test, device):
+    """The same impact with the upper box on a prismatic joint converges every step."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = box_pair(device, precision, prismatic=True)
+            state, control = solver.create_state(dt=2e-3), solver.create_control()
+            for index in range(12):
+                solver.step(state, state, control, dt=2e-3)
+                stats = solver.last_stats
+                test.assertFalse(stats.rolled_back, f"step {index + 1}: {stats.failure_reason}")
+                test.assertTrue(stats.converged, f"step {index + 1}: {stats.status.value}")
+
+
+def test_ball_beside_a_table_edge_advances(test, device):
+    """A ball resting 4 mm from the end edge of a static box is a valid state, and it slides off."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = ball_on_table(device, precision)
+            state, stats, seen = run(test, solver, 10, 2e-3)
+            test.assertTrue(all(s.converged for s in stats), [s.status.value for s in stats])
+            test.assertTrue(seen, "no ball sample beside the end face")
+            test.assertGreater(float(state._monolithic_coupled.rigid_com.numpy()[0, 0]), 0.1)
+
+
+def test_box_edge_on_a_capsule_advances(test, device):
+    """A box edge pressing a capsule beside the box's end faces keeps publishing."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            _state, _stats, seen = run(test, edge_on_capsule(device, precision), 6, 1.0 / 120.0)
+            test.assertTrue(seen, "no capsule sample beside an end face")
+
+
+class TestMonolithicContactGuardCrossing(unittest.TestCase):
+    pass
+
+
+for _test in (
+    test_lateral_sample_beside_a_box_edge_is_accepted,
+    test_crossing_threshold_on_round_targets,
+    test_clear_crossing_is_rejected_and_rolled_back,
+    test_box_edge_impact_advances,
+    test_jointed_box_edge_impact_advances,
+    test_ball_beside_a_table_edge_advances,
+    test_box_edge_on_a_capsule_advances,
+):
+    add_function_test(TestMonolithicContactGuardCrossing, _test.__name__, _test, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
