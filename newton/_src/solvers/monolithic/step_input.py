@@ -5,7 +5,7 @@
 
 A rollback returns the step's input, so stepping again with the same state, control and time step
 repeats the failure. The solver keeps one copy, taken when a step rolls back, and compares the next
-step's input with it. Published steps take no copy and read nothing.
+step's input with it. A step that does not follow a rollback takes no copy and reads nothing.
 """
 
 import copy
@@ -13,19 +13,33 @@ import copy
 import numpy as np
 import warp as wp
 
-_PLAIN = (type(None), bool, int, float, str, tuple, list, dict, frozenset)
+from ...sim import Model
+
+_SCALARS = (type(None), bool, int, float, str)
 
 
 class _Unknown:
     """An attribute this comparison cannot read: inputs holding one never compare equal."""
 
 
+def _plain(value):
+    """Whether ``value`` is a scalar or a container of such values, which ``==`` compares safely."""
+    if isinstance(value, _SCALARS):
+        return True
+    if isinstance(value, (tuple, list, frozenset)):
+        return all(_plain(item) for item in value)
+    if isinstance(value, dict):
+        return all(_plain(key) and _plain(item) for key, item in value.items())
+    return False
+
+
 def _entries(owner, prefix=""):
-    """Every attribute of a State or Control by name, descending one level into its namespaces."""
+    """Every attribute of a State or Control by name, descending into its attribute namespaces as
+    ``State.assign`` does."""
     for name, value in sorted(vars(owner).items()):
-        if isinstance(value, (wp.array, *_PLAIN)):
+        if isinstance(value, wp.array) or _plain(value):
             yield prefix + name, value
-        elif not prefix and hasattr(value, "__dict__"):
+        elif not prefix and isinstance(value, Model.AttributeNamespace):
             yield from _entries(value, name + ".")
         else:
             yield prefix + name, _Unknown

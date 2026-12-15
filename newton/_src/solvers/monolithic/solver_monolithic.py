@@ -1390,7 +1390,8 @@ class SolverMonolithic(SolverBase):
             )
         # A rollback returns its input, so the same state, control and time step roll back again. Only the
         # step after a rollback compares its input with that one (host reads of every input array).
-        previous = self._rolled_back_input
+        # The copy is put back only when this step turns out to repeat that rollback.
+        previous, self._rolled_back_input = self._rolled_back_input, None
         repeats = previous is not None and previous.matches(
             state_in, control, dt, root_drive_limits, self.model.gravity
         )
@@ -1458,7 +1459,6 @@ class SolverMonolithic(SolverBase):
             status, failure = error.status, str(error)
         except Exception as error:
             status, failure = self.Status.NONFINITE, str(error)
-            self._rolled_back_input = None
             raise
         finally:
             if not published:
@@ -1537,9 +1537,8 @@ class SolverMonolithic(SolverBase):
                 }
             )
         failure = (self._stopped_failure or stats.status.value) if stopped else stats.failure_reason
-        if not stats.rolled_back:
-            self._rolled_back_input = None
-        elif repeats:
+        if stats.rolled_back and repeats:
+            self._rolled_back_input = previous
             previous.count += 1
             detail["repeated_rollback"] = {"count": previous.count, "first_generation": previous.generation}
             note = (
@@ -1547,7 +1546,7 @@ class SolverMonolithic(SolverBase):
                 f"since step {previous.generation}"
             )
             failure = note if failure is None else f"{failure}; {note}"
-        else:
+        elif stats.rolled_back:
             self._rolled_back_input = RolledBackInput(
                 state_in, control, dt, root_drive_limits, self.model.gravity, self._step_generation
             )

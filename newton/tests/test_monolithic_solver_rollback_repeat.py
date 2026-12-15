@@ -17,11 +17,13 @@ apart publish.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -111,6 +113,12 @@ def test_repeat_follows_the_input_not_the_object(test, device):
             assert_repeat(test, step(solver, state, control, out=out), 2, first.step_generation)
             assert_repeat(test, step(solver, state, control), 3, first.step_generation)
 
+            # The first rollback of a run may itself write to a separate output state.
+            solver, state, control = boxes(device, precision, -0.005)
+            first = step(solver, state, control, out=solver.create_state(dt=DT))
+            assert_first(test, first)
+            assert_repeat(test, step(solver, state, control), 1, first.step_generation)
+
 
 def test_changed_input_is_not_a_repeat(test, device):
     """A different time step, control, state or gravity starts over, also when that step rolls back."""
@@ -198,6 +206,52 @@ def test_repeat_without_a_reason(test, device):
             test.assertTrue(stats.failure_reason.startswith("rollback 2 from"), stats.failure_reason)
 
 
+def test_stopped_publication_and_late_failures(test, device):
+    """A stopped publication starts over like a converged one; a rollback after the output was assigned
+    restores the input and repeats; an exception that is not a step failure forgets the input."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            options = {"publish_policy": "current_iterate", "newton_max_iterations": 1}
+            solver, sunk, control = boxes(device, precision, -0.005, **options)
+            source = solver.model.state()
+            q = source.joint_q.numpy().copy()
+            q[9] = 0.085
+            source.joint_q.assign(q)
+            newton.eval_fk(solver.model, source.joint_q, source.joint_qd, source)
+            separate, out = solver.create_state(dt=DT, source=source), solver.create_state(dt=DT)
+            first = step(solver, sunk, control)
+            assert_repeat(test, step(solver, sunk, control), 1, first.step_generation)
+            stopped = step(solver, separate, control, out=out)
+            test.assertFalse(stopped.rolled_back, stopped.failure_reason)
+            test.assertFalse(stopped.converged)
+            test.assertEqual(stopped.variational["publication_status"], "STOPPED_ACCEPTED")
+            test.assertNotIn("repeated_rollback", stopped.variational)
+            again = step(solver, sunk, control)
+            assert_first(test, again)
+
+            # A failure after the output was assigned: the input is restored, and it repeats.
+            apart, state, control = boxes(device, precision, 0.01)
+            test.assertFalse(step(apart, state, control).rolled_back)
+
+            def late(run=apart):
+                raise _StepFailure(run.Status.NONFINITE, "failure after output assignment")
+
+            with patch.object(apart, "_publish_diagnostics", side_effect=late):
+                first = step(apart, state, control)
+                assert_first(test, first)
+                test.assertEqual(first.failure_reason, "failure after output assignment")
+                assert_repeat(test, step(apart, state, control), 1, first.step_generation)
+
+                # Not a step failure: the exception leaves, and the next rollback repeats nothing.
+                with patch.object(apart, "_validate_final", side_effect=RuntimeError("not a step failure")):
+                    with test.assertRaisesRegex(RuntimeError, "not a step failure"):
+                        apart.step(state, state, control, dt=DT)
+                test.assertIsNone(getattr(apart, "_rolled_back_input", "no such attribute"))
+                again = step(apart, state, control)
+                assert_first(test, again)
+                assert_repeat(test, step(apart, state, control), 1, again.step_generation)
+
+
 def test_compared_input(test, device):
     """What counts as the same input: every state and control array bit for bit, the time step, the
     floating-root limits and gravity; an attribute that cannot be read never compares equal."""
@@ -207,7 +261,9 @@ def test_compared_input(test, device):
         def array(values, dtype=wp.float32):
             return wp.array(np.asarray(values), dtype=dtype, device=device)
 
-        state = SimpleNamespace(q=array([0.0, 1.0]), unused=None, history=SimpleNamespace(v=array([2.0]), label="a"))
+        history = newton.Model.AttributeNamespace("history")
+        history.v, history.label = array([2.0]), "a"
+        state = SimpleNamespace(q=array([0.0, 1.0]), unused=None, history=history)
         control = SimpleNamespace(f=array([3.0]), activations=None, names={"a": (1, 2)})
         return [state, control, 0.5, {3: (1.0, 2.0)}, array([[0.0, 0.0, -9.81]], dtype=wp.vec3)]
 
@@ -253,6 +309,12 @@ def test_compared_input(test, device):
     limits = inputs()
     limits[3] = [(3, (1.0, 2.0))]
     test.assertFalse(RolledBackInput(*limits, 1).matches(*limits))
+    # Neither is a container holding an array, nor an object that is not an attribute namespace;
+    # taking the copy and comparing must not raise on them.
+    for attribute in ([np.zeros(2)], {"a": np.zeros(2)}, SimpleNamespace(v=1)):
+        held = inputs()
+        held[0].attached = attribute
+        test.assertFalse(RolledBackInput(*held, 1).matches(*held))
 
 
 class TestMonolithicSolverRollbackRepeat(unittest.TestCase):
@@ -265,6 +327,7 @@ for _test in (
     test_changed_input_is_not_a_repeat,
     test_published_steps_do_not_report,
     test_repeat_without_a_reason,
+    test_stopped_publication_and_late_failures,
     test_compared_input,
 ):
     add_function_test(TestMonolithicSolverRollbackRepeat, _test.__name__, _test, devices=get_test_devices())

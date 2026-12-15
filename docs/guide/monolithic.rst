@@ -108,8 +108,8 @@ Even nearly perpendicular normals can trigger the guard there. The frozen
 orientation option below is an alternative physical model.
 
 A rollback returns the step's input, so a step taken again from the same
-state, control and time step rolls back again. The solver still solves such a
-step in full and then reports the repeat: ``Stats.variational["repeated_rollback"]``
+state, control and time step repeats the failure, bit for bit on the CPU. The
+solver still solves such a step in full and then reports the repeat: ``Stats.variational["repeated_rollback"]``
 holds ``count``, 1 for the second rollback from that input and one more for
 each further one, and ``first_generation``, the step generation of the first;
 the failure reason ends with the same information after the original reason.
@@ -118,9 +118,9 @@ step starts the count over, and an input rejected before the iteration is not
 a step. The inputs compared, bit for bit and only on the step after a
 rollback, are every array of the state and of the control including their
 namespaces, the time step, ``root_drive_limits`` and the Model's gravity; the
-rest of the Model, the solver options and the output state are not compared.
-This is a report, not a recovery: change the state, the controls or the time
-step, or stop.
+rest of the Model, the solver's options and own history and the output state
+are not compared. This is a report, not a recovery: change the state, the
+controls, the time step or the solver's options, or stop.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of
