@@ -113,9 +113,8 @@ face changes at an interior medial plane, so a sample pressed deeper than its
 distance to a side face sees that side face; on a wall next to an indenting
 edge the target's gradient leans toward the wall's normal. The force of such a
 sample follows the target's gradient like any other and changes direction at
-the medial plane. If a restart accepts no trial, retrying the same state,
-controls and time step repeats the rollback. The frozen orientation option
-below is an alternative physical model.
+the medial plane. The frozen orientation option below is an alternative
+physical model.
 
 The guard checks sampled states, not the path between them. It sees a crossing
 only at a sample that lies between the target's medial plane and its far side
@@ -134,6 +133,21 @@ corner with a surface the corner points at, so a box corner past the medial
 plane is rejected. The faces of a wedge or cone with a half angle below 33
 degrees are not. Scenes of these kinds that used to stop inside the target,
 because any positive product was rejected, can now pass through it.
+
+A rollback returns the step's input, so a step taken again from the same
+state, control and time step repeats the failure, bit for bit on the CPU. The
+solver still solves such a step in full and then reports the repeat: ``Stats.variational["repeated_rollback"]``
+holds ``count``, 1 for the second rollback from that input and one more for
+each further one, and ``first_generation``, the step generation of the first;
+the failure reason ends with the same information after the original reason.
+The status is unchanged. The entry is absent on every other step. A published
+step starts the count over, and an input rejected before the iteration is not
+a step. The inputs compared, bit for bit and only on the step after a
+rollback, are every array of the state and of the control including their
+namespaces, the time step, ``root_drive_limits`` and the Model's gravity; the
+rest of the Model, the solver's options and own history and the output state
+are not compared. This is a report, not a recovery: change the state, the
+controls or the time step, rebuild the solver with other options, or stop.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of
