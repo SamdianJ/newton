@@ -12,8 +12,9 @@ import numpy as np
 import warp as wp
 import warp.sparse as sparse
 
+from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.solvers.experimental.monolithic import SolverMonolithic
-from newton.tests.test_monolithic_contact_actor_pairs import physical
+from newton.tests.test_monolithic_contact_actor_pairs import native_inputs, physical
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
 from newton.tests.test_monolithic_tooling_contact_stream import grid_scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -173,6 +174,65 @@ def test_independent_alignment_policy(test, device):
         evaluate_stream(run.model, run._actors, frame, start, **options, alignment_policy="guard")
 
 
+def test_guard_oracle_accepts_lateral_samples(test, device):
+    """The full oracle's guard is the solver's: a penetrating sample is refused when the unit dot product of
+    its normal and the target's gradient exceeds 0.5, not for any positive product.
+
+    R-R boxes, the second one moved 3 mm into the first and turned 2 degrees about z: one or two of the
+    penetrating samples see a side face at a tiny positive dot product. The solver's own step start accepts
+    that state under ``guard`` and so must the oracle; 30 mm deep, samples see the far face at a dot product
+    of 1 and both refuse.
+    """
+    run = contact_solver(contact_scene(device, "R-R"), mode="production", graph=device.is_cuda)
+    test.assertEqual(run._contact.alignment_policy, "guard")
+    state = contact_state(run, "R-R")
+    start = physical(state)
+    c = run._contact
+    stiffness, mu, velocity, width, radius = c.parameters
+    options = {"radius": radius, "stiffness": stiffness, "mu": mu, "width": width, "falloff": velocity * 0.001}
+    batch = _ContactBatch(c, batch_capacity=c.count, capacity=None)
+    h = state._monolithic_coupled
+
+    def solver_start(frame):
+        """The solver's step-start flags at the frame and its penetrating samples' unit dot products."""
+        h.rigid_com.assign(frame["com"].astype(h.rigid_com.numpy().dtype))
+        h.rigid_rotation.assign(frame["rotation"].astype(h.rigid_rotation.numpy().dtype))
+        inputs, keywords = native_inputs(run, state)
+        batch.begin_step(*inputs, **keywords)
+        gradient = batch.start.gradient.numpy()[: c.count].astype(float)
+        normal = batch.start.soft_normal.numpy()[: c.count].astype(float)
+        gap = batch.start.distance.numpy()[: c.count].astype(float) - batch.samples.gaps.numpy()[: c.count]
+        dot = np.sum(normal * gradient, axis=1) / np.linalg.norm(gradient, axis=1)
+        return batch.start_flags.numpy().tolist(), dot[gap < 0]
+
+    for degrees in (2.0, -2.0):
+        with test.subTest(degrees=degrees):
+            frame = {name: value.copy() for name, value in start.items()}
+            frame["com"][1] -= [0.003, 0.001, 0]
+            half = np.deg2rad(degrees) / 2
+            frame["rotation"][1] = [0.0, 0.0, np.sin(half), np.cos(half)]
+            flags, dot = solver_start(frame)
+            # The premise: lateral samples are present and nothing crosses.
+            test.assertGreater(int(np.sum(dot > 0)), 0, "no lateral sample in this frame")
+            test.assertLess(float(dot.max()), 0.01)
+            test.assertEqual(flags[0], 0)
+            guarded = evaluate_stream(run.model, run._actors, frame, start, **options, alignment_policy="guard")
+            free = evaluate_stream(run.model, run._actors, frame, start, **options)
+            # Accepted samples keep the contact law: the guard changes no total.
+            test.assertGreater(guarded["full_contributing_count"], 0)
+            test.assertEqual(guarded["full_contributing_count"], free["full_contributing_count"])
+            for name in ("energy", "residual", "body_wrench"):
+                np.testing.assert_array_equal(guarded["full"][name], free["full"][name])
+
+    frame = {name: value.copy() for name, value in start.items()}
+    frame["com"][1] -= [0.03, 0.001, 0]
+    flags, dot = solver_start(frame)
+    test.assertGreater(float(dot.max()), 0.99)
+    test.assertEqual(flags[0], 2)
+    with test.assertRaisesRegex(ValueError, "contact alignment"):
+        evaluate_stream(run.model, run._actors, frame, start, **options, alignment_policy="guard")
+
+
 class TestAuditRefusesPerPairFriction(unittest.TestCase):
     def test_audits_refuse_a_friction_table(self):
         """The full oracle evaluates one friction coefficient, so per-pair coefficients are refused (P9f PR2)."""
@@ -222,6 +282,7 @@ for function in (
     test_sparse_bsr_validation,
     test_connected_native_sparse,
     test_independent_alignment_policy,
+    test_guard_oracle_accepts_lateral_samples,
 ):
     add_function_test(TestNativeContactAudit, function.__name__, function, devices=get_test_devices())
 
