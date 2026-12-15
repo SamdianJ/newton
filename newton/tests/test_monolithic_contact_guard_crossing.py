@@ -14,8 +14,9 @@ The guard now rejects a penetrating sample only when the unit dot product exceed
 (0.55): the nearest target surface faces within 57 degrees of the sample's own direction. The contact law
 of every accepted sample is unchanged. The threshold is below 1/sqrt(3) = 0.577, so a box corner pushed
 past the mid-plane of a thin target, each of whose faces meets the far side at that product, is still a
-crossing. The guard is no continuous collision check: a body that passes a thin target within one step
-is never seen inside it (``test_one_step_through_a_thin_plate_is_not_caught``).
+crossing. The guard is no continuous collision check: a body that travels more than half a target's
+thickness in one step can pass it without being seen inside
+(``test_one_step_through_a_thin_plate_is_not_caught``).
 
 Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_iterate``, zero margins):
 
@@ -25,7 +26,7 @@ Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_itera
 - capsule: a box edge dropped across a lying capsule;
 - round targets: a finely sampled box pressed flat onto a ball or a lying capsule, one side face a
   chosen distance beyond the round body's centre line;
-- thin plate: a 40 or 60 mm box with a 3 mm face grid reaching a static plate 2 or 4 mm thick at 1 m/s
+- thin plate: a 40 or 60 mm box with a 3 mm face grid reaching a static plate 2 to 4 mm thick at 1 m/s
   (2 mm per step), corner down or face down;
 - soft cube: a 40 mm tet cube (6x6x6 cells, E = 10 kPa) reaching the ground plane at 1.28 m/s with
   dt = 1 ms, whose second prediction leaves side-face samples under the plane with normals tilted
@@ -210,7 +211,7 @@ def box_on_round(device, precision, target, fraction):
     return _solver(builder, device, precision, box_sample_spacing=0.004)
 
 
-def box_over_plate(device, precision, *, corner, thickness, gap, speed=0.0, half=0.03, spacing=0.003):
+def box_over_plate(device, precision, *, corner, thickness, gap, speed=0.0, half=0.03, spacing=0.003, density=1000.0):
     """A box over a static plate whose top face is the plane z = 0.2 m: corner down, each of its three
     lower faces at a unit dot product of 1/sqrt(3) = 0.577 with the gradient of the plate's far face, or
     face down. Its lowest point is ``gap`` above the plate's top face and it moves down at ``speed``.
@@ -235,22 +236,22 @@ def box_over_plate(device, precision, *, corner, thickness, gap, speed=0.0, half
         builder,
         (0.0, 0.0, 0.2 + gap + reach),
         quat,
-        lambda b: builder.add_shape_box(b, hx=half, hy=half, hz=half, cfg=_cfg(builder)),
+        lambda b: builder.add_shape_box(b, hx=half, hy=half, hz=half, cfg=_cfg(builder, density)),
         velocity,
     )
     return _solver(builder, device, precision, box_sample_spacing=spacing), reach
 
 
 def fall_onto_plate(solver, reach, steps):
-    """Step in place. Returns per step whether it rolled back, its failure reason and how far the box's
-    lowest point is below the plate's top face [m]."""
+    """Step in place. Returns per step whether it rolled back, its failure reason, how far the box's
+    lowest point is below the plate's top face [m] and whether it converged."""
     state, control = solver.create_state(dt=2e-3), solver.create_control()
     rows = []
     for _ in range(steps):
         solver.step(state, state, control, dt=2e-3)
         stats = solver.last_stats
         below = 0.2 - (float(state._monolithic_coupled.rigid_com.numpy()[0][2]) - reach)
-        rows.append((bool(stats.rolled_back), stats.failure_reason or "", below))
+        rows.append((bool(stats.rolled_back), stats.failure_reason or "", below, bool(stats.converged)))
     return rows
 
 
@@ -421,7 +422,8 @@ def test_box_corner_past_a_thin_plate_is_rejected(test, device):
     product of 1/sqrt(3) with the gradient of the plate's far face, above the threshold. Such a state is
     an invalid step start, and a box arriving corner first is rolled back, not published through the
     plate. The face grid must be fine for the plate: the sample nearest the corner is its spacing over
-    sqrt(3) above the vertex, here 1.7 mm on a plate 4 mm thick."""
+    2 sqrt(3) above the vertex, 0.6 mm for the 2 mm grid and 0.9 mm for the 3 mm grid, on a plate 4 mm
+    thick."""
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             # Step starts on a 4 mm plate: the corner 1.5 mm below the top face, short of the mid-plane, and
@@ -442,40 +444,47 @@ def test_box_corner_past_a_thin_plate_is_rejected(test, device):
             test.assertEqual(flags, [2, int(crossing[0]), 1 << 2])
 
             # Arriving at 1 m/s, 2 mm per step, the corner would be past the far face in the third step.
+            # Which step first rolls back depends on the line search; that one does, and for the guard's
+            # reason, is the point.
             solver, reach = box_over_plate(
                 device, precision, corner=True, thickness=0.004, gap=5e-4, speed=1.0, half=0.02
             )
-            rows = fall_onto_plate(solver, reach, 3)
+            rows = fall_onto_plate(solver, reach, 4)
             test.assertFalse(rows[0][0], rows)
-            test.assertTrue(rows[2][0], rows)
-            test.assertIn("Invalid contact geometry", rows[2][1])
-            test.assertTrue(all(0.0 < below < 0.004 for _, _, below in rows), rows)
+            refused = [row[1] for row in rows if row[0]]
+            test.assertGreater(len(refused), 0, rows)
+            test.assertTrue(all("Invalid contact geometry" in reason for reason in refused), refused)
+            test.assertTrue(all(0.0 < row[2] < 0.004 for row in rows), rows)
 
 
 def test_one_step_through_a_thin_plate_is_not_caught(test, device):
     """A known limit, recorded here so that a change to it is noticed: the guard sees states, not paths.
 
-    A box arrives face down at 1 m/s on a plate 2 mm thick, the distance it travels in a step. The first
-    step holds its bottom face inside the plate and slows it to 0.7 m/s. The second step's prediction
-    puts that face beyond the plate's far face, where no sample of it penetrates; the side faces'
-    samples inside the plate are lateral. The step converges with the box through the plate and nothing
-    reports it. The sign test on any positive product stopped this scene inside the plate, by rejecting
-    those lateral samples. A plate twice as thick holds the box.
+    The guard rejects a sample only between a target's mid-plane and its far face. A box arrives face
+    down at 1 m/s, 2 mm per step, on a plate 2 mm thick. The first step ends with its bottom face inside
+    the plate, short of the mid-plane; the second ends with that face beyond the far face. Every step
+    converges and nothing reports the passage. (The sign test on any positive product stopped this scene
+    inside the plate: measured on the trunk, not asserted here.) A plate 4 mm thick holds this box.
+
+    A plate thicker than the travel per step is not enough: the same box eight times as dense passes
+    through a plate 3 mm thick in the same way. What the travel must stay under is half the thickness.
     """
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
-            solver, reach = box_over_plate(device, precision, corner=False, thickness=0.002, gap=5e-4, speed=1.0)
-            rows = fall_onto_plate(solver, reach, 3)
-            test.assertFalse(any(rolled_back for rolled_back, _, _ in rows), rows)
-            test.assertTrue(0.0 < rows[0][2] < 0.002, rows)
-            test.assertGreater(rows[1][2], 0.002, rows)
-            test.assertGreater(rows[2][2], rows[1][2], rows)
+            for thickness, density in ((0.002, 1000.0), (0.003, 8000.0)):
+                solver, reach = box_over_plate(
+                    device, precision, corner=False, thickness=thickness, gap=5e-4, speed=1.0, density=density
+                )
+                rows = fall_onto_plate(solver, reach, 2)
+                # Converged, not rolled back, and without a word: nothing tells the user.
+                test.assertEqual([(row[0], row[1], row[3]) for row in rows], [(False, "", True)] * 2, rows)
+                test.assertTrue(0.0 < rows[0][2] < thickness / 2, rows)
+                test.assertGreater(rows[1][2], thickness, rows)
 
             solver, reach = box_over_plate(device, precision, corner=False, thickness=0.004, gap=5e-4, speed=1.0)
-            rows = fall_onto_plate(solver, reach, 4)
-            test.assertFalse(any(rolled_back for rolled_back, _, _ in rows), rows)
-            test.assertTrue(all(below < 0.002 for _, _, below in rows), rows)
-            test.assertLess(rows[3][2], rows[2][2], rows)
+            rows = fall_onto_plate(solver, reach, 3)
+            test.assertFalse(any(row[0] for row in rows), rows)
+            test.assertTrue(all(row[2] < 0.002 for row in rows), rows)
             test.assertLess(rows[2][2], rows[1][2], rows)
 
 

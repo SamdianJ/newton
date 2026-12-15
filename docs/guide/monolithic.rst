@@ -118,17 +118,22 @@ controls and time step repeats the rollback. The frozen orientation option
 below is an alternative physical model.
 
 The guard checks sampled states, not the path between them. It sees a crossing
-only where a sample lies past the target's medial plane and faces the far
-side, which takes a target thicker than the distance the body travels in a
-step and a face grid finer than the target. A body that passes a thin target
-within one step is never seen inside it, and the step converges without a
-report: with a 2 ms step, a box arriving face down at 1 m/s passes through a
-plate 2 mm thick and is held by one 4 mm thick. The threshold is below
-1/sqrt(3) = 0.577, the product of each face at a box corner with a surface the
-corner points at, so a box corner past the medial plane is rejected; the faces
-of a wedge or cone with a half angle below 33 degrees are not. Scenes of these
-kinds that used to stop inside the target, because any positive product was
-rejected, can now pass through it.
+only at a sample that lies between the target's medial plane and its far side
+and faces that side. A body that travels more than half the target's thickness
+in one step can move from the near half to beyond the far side without being
+evaluated in between; the step then converges without a report. A face grid
+coarser than the target can miss the crossing in the same way. For example,
+with a 2 ms step, the default stiffness of 1e7 N/m^3 and a 3 mm face grid, a
+60 mm box of density 1000 kg/m^3 that arrives face down at 1 m/s, 2 mm per
+step, passes through a static plate 2 mm thick and is held by one 4 mm thick;
+the same box at 8000 kg/m^3 also passes through a plate 3 mm thick. Keep the
+travel per step below half the thickness of the thinnest target.
+
+The threshold is below 1/sqrt(3) = 0.577, the product of each face at a box
+corner with a surface the corner points at, so a box corner past the medial
+plane is rejected. The faces of a wedge or cone with a half angle below 33
+degrees are not. Scenes of these kinds that used to stop inside the target,
+because any positive product was rejected, can now pass through it.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of

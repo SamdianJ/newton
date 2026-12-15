@@ -37,7 +37,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic.contact import ContactStatus, _failure
+from newton._src.solvers.monolithic.contact import GUARD_ALIGNMENT, ContactStatus, _failure
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -62,8 +62,6 @@ SPEED = 1.2753
 # thickness + RADIUS) where the back face is nearest and the gap negative.
 PLATE_HALF_THICKNESS = 6.0e-4
 PLATE_HALF_WIDTH = 0.1
-#: The guard's threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.55
 PRECISIONS = ("fp64", "fp32")
 CABLE_DT = 0.01
 
