@@ -455,6 +455,78 @@ def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, polic
     return flags.numpy().tolist()
 
 
+# Published FP32 poses (COM, xyzw) of the rigid-pile preset's two boxes after its impact step, from the P10c
+# test of the step-start face: the lower box, the upper box, and the lower box again nearly half turned.
+# Lifting the lower box by 10 um carries one of its top-face samples across the medial plane between the
+# upper box's bottom and side faces. The old guard rejected the lifted states.
+EDGE_LOWER = (2.54110855e-5, -6.30602472e-6, 0.0497067869, 7.84244839e-5, 0.000360575388, -1.68575627e-6, 1.0)
+EDGE_UPPER = (0.0100054527, 4.5138504e-6, 0.138930276, -0.000400314282, -0.000562654575, 0.173648417, 0.984807491)
+EDGE_LOWER_TURNED = (2.54110855e-5, -6.30602472e-6, 0.049703877, 2.5240277e-4, -5.4897137e-5, 1.0, 1.6857563e-6)
+
+
+def edge_state(solver, state, lower, lift):
+    """Put the two boxes at the published poses, the lower one lifted by ``lift`` [m]."""
+    h = state._monolithic_coupled
+    com, rotation = h.rigid_com.numpy().copy(), h.rigid_rotation.numpy().copy()
+    com[0], rotation[0] = lower[:3], lower[3:]
+    com[1], rotation[1] = EDGE_UPPER[:3], EDGE_UPPER[3:]
+    com[0, 2] = lower[2] + lift
+    h.rigid_com.assign(com)
+    h.rigid_rotation.assign(rotation)
+
+
+def normal_energy(solver, state):
+    """The batch's normal contact energy [J] at the state, evaluated at zero slip from its own step start."""
+    flags, _dot, gradient = start_geometry(solver, state)
+    batch = solver._test_batch
+    k, h = solver._kinematics, state._monolithic_coupled
+    batch.evaluate(
+        state.particle_q, k.poses, k.com, k.jt, k.jw, dt=2e-3, rigid_com=h.rigid_com, rigid_rotation=h.rigid_rotation
+    )
+    return flags, batch.flags.numpy().tolist(), gradient, float(batch.pool.energy.result.numpy()[0])
+
+
+def test_original_edge_poses_are_accepted(test, device):
+    """The two published poses whose 10 um lift the old guard rejected are valid step starts, and the
+    contact energy is continuous where the nearest face switches.
+
+    FP32 only: the poses are FP32 numbers. Their quaternions are unit to 7e-8, inside the FP32 tolerance
+    (1e-6) and outside the FP64 one (1e-10), and normalizing them in FP64 would move the sample by more
+    than its few nanometres of margin to the medial plane. Both precisions accept lateral samples beside
+    a box edge in ``test_lateral_sample_beside_a_box_edge_is_accepted``.
+    """
+    solver = box_pair(device, "fp32")
+    state = solver.create_state(dt=2e-3)
+    keys = solver._contact.actor_samples.keys
+    for lower, sample in ((EDGE_LOWER, (1, 2, 11, 1)), (EDGE_LOWER_TURNED, (1, 2, 10, 2))):
+        key = keys.index(sample)
+        with test.subTest(sample=sample):
+            for lift in (0.0, 1.0e-5):
+                edge_state(solver, state, lower, lift)
+                flags, dot, gradient = start_geometry(solver, state)
+                test.assertEqual(flags, [0, UNSET, 0], f"lift {lift}")
+            # Lifted, the sample sees a side face of the upper box at a dot product of about a thousandth.
+            test.assertEqual(abs(float(gradient[key, 1])), 1.0)
+            test.assertGreater(float(dot[key]), 0.0)
+            test.assertLess(float(dot[key]), 0.01)
+
+    # The half-turned pose is on the bottom face and one micrometre higher on the side face.
+    key = keys.index((1, 2, 10, 2))
+    energies, axes = [], []
+    for lift in (0.0, 1.0e-6, 2.0e-6):
+        edge_state(solver, state, EDGE_LOWER_TURNED, lift)
+        start, evaluated, gradient, energy = normal_energy(solver, state)
+        test.assertEqual((start, evaluated), ([0, UNSET, 0], [0, UNSET, 0]), f"lift {lift}")
+        energies.append(energy)
+        axes.append(int(np.argmax(np.abs(gradient[key]))))
+    test.assertEqual(axes, [2, 1, 1], "the nearest face must switch within the first micrometre")
+    across, beside = energies[1] - energies[0], energies[2] - energies[1]
+    test.assertGreater(beside, 0.0)
+    # Pressing 1 um deeper costs the same energy with the face switch as without it (measured ratio 0.99;
+    # the slope grows with depth by about 1 % per micrometre).
+    test.assertLess(abs(across / beside - 1.0), 0.05, (across, beside))
+
+
 def test_guard_compares_the_unit_dot_product(test, device):
     """The threshold applies to the dot product divided by the gradient's length, which is not 1 on a
     mesh target: 0.4 and 0.5 are accepted and 0.6 is rejected whatever that length."""
@@ -479,6 +551,7 @@ for _test in (
     test_crossing_threshold_on_round_targets,
     test_clear_crossing_is_rejected_and_rolled_back,
     test_guard_compares_the_unit_dot_product,
+    test_original_edge_poses_are_accepted,
     test_box_edge_impact_advances,
     test_jointed_box_edge_impact_advances,
     test_ball_beside_a_table_edge_advances,
