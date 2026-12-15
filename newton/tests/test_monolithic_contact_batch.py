@@ -29,9 +29,11 @@ from newton.tests.test_monolithic_contact_precision import native_inputs as prec
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
 from newton.tests.test_monolithic_solver_predictor_fallback import (
     DT,
+    GUARD_ALIGNMENT,
     first_contact_step,
     impact_configurations,
     impact_solver,
+    plate_distance,
 )
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.actor_contact_oracle import fixture_terms
@@ -364,7 +366,8 @@ def test_batch_failure_identity(test, device):
     """A rejected sample keeps its identity in the batch flags; -1 marks only a failure without one.
 
     The fast tet impact of the predictor-fallback tests evaluates its inertial prediction, where the
-    ``guard`` policy rejects penetrating side-face samples whose outward normal points up (P9e-GND-01).
+    ``guard`` policy rejects the bottom-face samples that have passed the mid-plane of the plate under the
+    cube: the plate's nearest face there is its back face, which faces the way the samples do.
     """
     for precision, graph in impact_configurations(device):
         with test.subTest(precision=precision, graph=graph):
@@ -387,20 +390,18 @@ def test_batch_failure_identity(test, device):
             test.assertEqual(flags[2], 1 << int(ContactStatus.INVALID_GEOMETRY), f"reported codes: {flags}")
             samples, c = batch.all_samples, batch.contact
             test.assertLess(key, samples.faces.shape[0])
-            # The named sample fails the guard: below the plane, with an outward normal pointing up.
+            # The named sample fails the guard: it penetrates the plate, and its unit outward normal and the
+            # plate's unit distance gradient have a dot product above the guard's threshold (a crossing).
             vertices = x[c.triangles.numpy()[int(samples.faces.numpy()[key])]]
             weights = np.full(3, 1.0 / 6.0)
             weights[int(samples.slots.numpy()[key]) % 3] = 2.0 / 3.0
             normal = np.cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
             if np.dot(normal, vertices.mean(axis=0) - x.mean(axis=0)) < 0.0:
                 normal = -normal
-            gap = (
-                (weights @ vertices)[2]
-                - float(c.parameters[4])
-                - float(c.margins.numpy()[samples.targets.numpy()[key]])
-            )
+            distance, gradient = plate_distance(weights @ vertices)
+            gap = distance - float(c.parameters[4]) - float(c.margins.numpy()[samples.targets.numpy()[key]])
             test.assertLess(gap, 0.0)
-            test.assertGreater(normal[2], 0.0)
+            test.assertGreater(np.dot(normal, gradient) / np.linalg.norm(normal), GUARD_ALIGNMENT)
 
 
 UNSET = 2147483647

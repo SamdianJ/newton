@@ -9,13 +9,22 @@ their targets): the prediction leaving the local domain of a joint, rotation or 
 (``"domain"``), and the shape-contact geometry guard (codes 2 and 5) rejecting the prediction's first
 evaluation (``"contact_geometry"``). Every other failure keeps its status.
 
-The impact scene: a soft 40 mm cube (6x6x6 cells, E = 10 kPa, nu = 0.3) reaches a ground plane at
-1.28 m/s with dt = 1 ms. The first contact step converges and its published state passes the
-step-start alignment check. In the next step the prediction pushes the bottom layer about 0.76 mm
-into the plane while the bottom edge keeps its outward Poisson velocity, so quadrature samples on
-the lowest side-face triangles lie below the plane with an outward normal that points slightly up:
-the ``guard`` policy rejects them (P9e-GND-01). A Newton solve started from the step start converges
-to a state without such samples.
+The impact scene: a soft 40 mm cube (6x6x6 cells, E = 10 kPa, nu = 0.3) reaches a static plate at
+1.28 m/s with dt = 1 ms. The plate is a 200 mm square box, 1.2 mm thick, whose top face is the plane
+z = 0; the cube starts 0.8 mm above it. The first step's prediction puts the cube's bottom face 0.48 mm
+below the top face, short of the plate's mid-plane at 0.6 mm; the step converges with the bottom face
+within 0.05 mm of the top face and its published state passes the step-start alignment check. In the
+next step the prediction pushes the bottom face 0.71 to 0.85 mm below the top face, past the mid-plane.
+There the plate's nearest face is its back face, which faces the way the cube's bottom face does (unit
+dot product of the sample normal and the plate's distance gradient: 0.9999 to 1), so the ``guard``
+policy rejects all 216 bottom-face samples as a crossing. A Newton solve started from the step start
+converges with the bottom face 0.15 to 0.25 mm below the top face, and the step after it needs no
+restart.
+
+The crossing is clear: the guard rejected it when any positive dot product counted, and it rejects it
+now that the unit dot product must exceed ``GUARD_ALIGNMENT`` = 0.5 (S-006). The prediction also holds
+samples on the lowest side-face triangles, just below the top face, whose outward normals point slightly
+up (unit dot product below 0.03, P9e-GND-01); the scene does not rely on them.
 """
 
 import itertools
@@ -42,9 +51,19 @@ DT = 1e-3
 EDGE = 0.04
 RADIUS = 2e-4
 DENSITY = 1000.0  # monolithic_soft_ball.DENSITY, the cube's consistent-mass rest density [kg/m^3]
-# The published state one step before first contact in the P9e B1-E1 probe (rigid shape, uniform velocity).
-BOTTOM_Z = 4.678517e-4
+# The cube's rigid, uniform state one step before first contact: the impact speed of the P9e B1-E1 probe,
+# from a height whose first prediction stops short of the plate's mid-plane.
+BOTTOM_Z = 8.0e-4
 SPEED = 1.2753
+# The plate: a static box whose top face is the plane z = 0. Its half thickness lies above the depth of the
+# bottom-face samples in the first step's prediction (0.48 mm) and in the published states (0.28 mm at most
+# in the three steps the tests take, 0.58 mm at most over the whole impact) and below their depth in the
+# second step's prediction (0.71 to 0.85 mm). That prediction stays inside the band (half thickness,
+# thickness + RADIUS) where the back face is nearest and the gap negative.
+PLATE_HALF_THICKNESS = 6.0e-4
+PLATE_HALF_WIDTH = 0.1
+#: The guard's threshold on the unit dot product, stated here independently of the solver.
+GUARD_ALIGNMENT = 0.5
 PRECISIONS = ("fp64", "fp32")
 CABLE_DT = 0.01
 
@@ -55,9 +74,35 @@ def _report_sample(flags: wp.array[int], key: int, status: int):
     _failure(flags, key, status)
 
 
+def add_plate(builder):
+    """Add the static plate under the impact cube; its top face is the plane z = 0."""
+    return builder.add_shape_box(
+        body=-1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, -PLATE_HALF_THICKNESS), wp.quat_identity()),
+        hx=PLATE_HALF_WIDTH,
+        hy=PLATE_HALF_WIDTH,
+        hz=PLATE_HALF_THICKNESS,
+        cfg=builder.ShapeConfig(density=0.0, margin=0.0),
+    )
+
+
+def plate_distance(point):
+    """Return the plate's signed distance [m] and unit distance gradient at a point over or under its interior.
+
+    Away from the rim the nearest face is the top face above the mid-plane z = -h and the back face below
+    it: d = |z + h| - h with gradient (0, 0, sign(z + h)), h the half thickness. A point closer to the rim
+    than h, where a side face could be nearest, is refused.
+    """
+    point = np.asarray(point, dtype=np.float64)
+    if np.abs(point[:2]).max() > PLATE_HALF_WIDTH - PLATE_HALF_THICKNESS:
+        raise AssertionError(f"Expected a point over the plate's interior, got {point}")
+    offset = point[2] + PLATE_HALF_THICKNESS
+    return abs(offset) - PLATE_HALF_THICKNESS, np.asarray([0.0, 0.0, 1.0 if offset >= 0.0 else -1.0])
+
+
 def impact_solver(device, precision, *, graph=False, **options):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    builder.add_shape_plane(width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    add_plate(builder)
     # cube_r2: 6x6x6 cells, 6 tets per cell, centered at the origin (density and Lame constants on the mesh).
     builder.add_soft_mesh(
         pos=wp.vec3(0.0, 0.0, BOTTOM_Z + 0.5 * EDGE),
@@ -98,7 +143,7 @@ def stacked_impact_solver(device, precision, *, graph=False):
     """The impact cube with a second cube_r2 0.3 mm above it (inside the 0.5 mm tet contact thickness, so the
     tet-tet contact carries load from the start), both falling at the impact speed, with tet contact on (P9e)."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    builder.add_shape_plane(width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    add_plate(builder)
     for z in (BOTTOM_Z + 0.5 * EDGE, BOTTOM_Z + 1.5 * EDGE + 3.0e-4):
         builder.add_soft_mesh(
             pos=wp.vec3(0.0, 0.0, z),
@@ -142,11 +187,14 @@ def impact_configurations(device):
 
 
 def back_facing_samples(model, x):
-    """Return the (face, slot) surface quadrature samples (2/3, 1/6, 1/6) below the plane whose outward
-    normal has n_z > 0.
+    """Return the (face, slot) surface quadrature samples (2/3, 1/6, 1/6) that cross the plate: penetrating
+    samples whose unit outward normal and the plate's unit distance gradient have a dot product above
+    ``GUARD_ALIGNMENT``.
 
-    This is the ``guard`` alignment predicate for a plane at z = 0 with zero margin: gap < 0 and
-    soft_normal . grad(d) > 0, grad(d) = (0, 0, 1). Normals are oriented outward from the body centroid.
+    This is the ``guard`` alignment predicate for the plate with zero margin: gap < 0 and
+    soft_normal . grad(d) > GUARD_ALIGNMENT |grad(d)|, with d and grad(d) from ``plate_distance``. A sample of
+    the cube's bottom face meets it once it has passed the plate's mid-plane. Normals are oriented outward
+    from the body centroid.
     """
     tri = model.tri_indices.numpy()
     if len(tri) != 432:
@@ -159,12 +207,12 @@ def back_facing_samples(model, x):
         n = np.cross(v[1] - v[0], v[2] - v[0])
         if np.dot(n, v.mean(axis=0) - center) < 0.0:
             n = -n
-        if n[2] <= 0.0:
-            continue
+        n /= np.linalg.norm(n)
         for slot in range(3):
             w = np.full(3, 1.0 / 6.0)
             w[slot] = 2.0 / 3.0
-            if (w @ v)[2] - RADIUS < 0.0:
+            distance, gradient = plate_distance(w @ v)
+            if distance - RADIUS < 0.0 and np.dot(n, gradient) > GUARD_ALIGNMENT:
                 samples.add((face, slot))
     return samples
 
@@ -174,7 +222,7 @@ def back_facing_penetrations(model, x):
 
 
 def first_contact_step(test, model, run):
-    """Take the first contact step and check that the next prediction holds back-facing penetrations."""
+    """Take the first contact step and check that the next prediction holds samples that cross the plate."""
     state, control = run.create_state(dt=DT), run.create_control()
     run.step(state, state, control, dt=DT)
     stats = run.last_stats
@@ -183,7 +231,7 @@ def first_contact_step(test, model, run):
     v = state.particle_qd.numpy().astype(np.float64)
     test.assertLess(x[:, 2].min(), 0.0, "the first step must already be in contact")
     test.assertEqual(back_facing_penetrations(model, x), 0, "step-start state must pass the alignment check")
-    # Precondition: the inertial prediction of the next step holds back-facing penetrating samples.
+    # Precondition: the inertial prediction of the next step holds penetrating samples past the mid-plane.
     test.assertGreater(back_facing_penetrations(model, x + DT * v), 0, "the case no longer reaches the guard")
     return state, control, stats
 

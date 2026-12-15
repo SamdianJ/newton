@@ -503,7 +503,8 @@ def test_follower_contact(test, device):
             )
         )
         links.append(link)
-    # A sphere is a smooth source: a box face here hits the guard's face-switching rejections (S003-F5).
+    # A sphere is a smooth source. It was chosen while the guard rejected any positive alignment, which a box
+    # met where its nearest face switches (S003-F5); the guard now rejects only a clear crossing (S-006).
     builder.add_shape_sphere(links[1], radius=0.01)
     builder.add_articulation(joints)
     leader, follower = joints[1:]
