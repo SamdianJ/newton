@@ -30,6 +30,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.contact import _geometry_type, _validate_start
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -411,6 +412,64 @@ def test_box_edge_on_a_capsule_advances(test, device):
             test.assertTrue(seen, "no capsule sample beside an end face")
 
 
+def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, policy=0):
+    """Step-start flags of one hand-built sample: a target gradient of ``length`` along +z and a unit
+    source normal whose z component is ``alignment``, so the unit dot product is ``alignment`` exactly."""
+    dtype, vector = (wp.float64, wp.vec3d) if precision == "fp64" else (wp.float32, wp.vec3f)
+    geometry = _geometry_type(dtype)()
+    for name, value in (
+        ("y", [0.0, 0.0, distance]),
+        ("slip", [0.0, 0.0, 0.0]),
+        ("gradient", [0.0, 0.0, length]),
+        ("soft_normal", [np.sqrt(1.0 - alignment**2), 0.0, alignment]),
+        ("gradient_magnitude", [0.0, 0.0, 0.0]),
+        ("normal_magnitude", [0.0, 0.0, 0.0]),
+        ("slip_magnitude", [0.0, 0.0, 0.0]),
+    ):
+        setattr(geometry, name, wp.array([value], dtype=vector, device=device))
+    geometry.distance = wp.array([distance], dtype=dtype, device=device)
+    geometry.uncertified = wp.zeros(1, dtype=int, device=device)
+    for name in ("orientation", "orientation_magnitude", "orientation_condition", "field_magnitude"):
+        setattr(geometry, name, wp.zeros(1, dtype=dtype, device=device))
+    flags = wp.array([0, UNSET, 0], dtype=int, device=device)
+    declared = set(_validate_start.overloads)
+    wp.launch(
+        _validate_start,
+        1,
+        [
+            geometry,
+            wp.zeros(1, dtype=int, device=device),
+            wp.zeros(1, dtype=dtype, device=device),
+            dtype(0.0),
+            dtype(0.0),
+            policy,
+            flags,
+            False,
+            wp.array([1], dtype=int, device=device),
+        ],
+        device=device,
+    )
+    if set(_validate_start.overloads) != declared:
+        # A launch outside the overloads declared at import rebuilds the contact module.
+        raise AssertionError("_validate_start launched with undeclared types")
+    return flags.numpy().tolist()
+
+
+def test_guard_compares_the_unit_dot_product(test, device):
+    """The threshold applies to the dot product divided by the gradient's length, which is not 1 on a
+    mesh target: 0.4 and 0.5 are accepted and 0.6 is rejected whatever that length."""
+    for precision in PRECISIONS:
+        for length in (0.5, 1.0, 2.0):
+            with test.subTest(precision=precision, length=length):
+                test.assertEqual(start_flags(device, precision, length, 0.4), [0, UNSET, 0])
+                # Exactly at the threshold: not a crossing. 0.5 * length is exact in both precisions.
+                test.assertEqual(start_flags(device, precision, length, 0.5), [0, UNSET, 0])
+                test.assertEqual(start_flags(device, precision, length, 0.6), [2, 0, 1 << 2])
+                # The guard concerns penetrating samples, and only the guard policy.
+                test.assertEqual(start_flags(device, precision, length, 0.6, distance=1.0e-3), [0, UNSET, 0])
+                test.assertEqual(start_flags(device, precision, length, 0.6, policy=1), [0, UNSET, 0])
+
+
 class TestMonolithicContactGuardCrossing(unittest.TestCase):
     pass
 
@@ -419,6 +478,7 @@ for _test in (
     test_lateral_sample_beside_a_box_edge_is_accepted,
     test_crossing_threshold_on_round_targets,
     test_clear_crossing_is_rejected_and_rolled_back,
+    test_guard_compares_the_unit_dot_product,
     test_box_edge_impact_advances,
     test_jointed_box_edge_impact_advances,
     test_ball_beside_a_table_edge_advances,
