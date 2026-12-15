@@ -11,8 +11,11 @@ rigid scenes for good (S003-F5, RIGID-FREEZE-01): every trial across the medial 
 step restarted from its start, accepted no trial and rolled back, and the next step did the same.
 
 The guard now rejects a penetrating sample only when the unit dot product exceeds ``GUARD_ALIGNMENT``
-(0.6): the nearest target surface faces within 53 degrees of the sample's own direction. The contact law
-of every accepted sample is unchanged.
+(0.55): the nearest target surface faces within 57 degrees of the sample's own direction. The contact law
+of every accepted sample is unchanged. The threshold is below 1/sqrt(3) = 0.577, so a box corner pushed
+past the mid-plane of a thin target, each of whose faces meets the far side at that product, is still a
+crossing. The guard is no continuous collision check: a body that passes a thin target within one step
+is never seen inside it (``test_one_step_through_a_thin_plate_is_not_caught``).
 
 Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_iterate``, zero margins):
 
@@ -22,6 +25,8 @@ Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_itera
 - capsule: a box edge dropped across a lying capsule;
 - round targets: a finely sampled box pressed flat onto a ball or a lying capsule, one side face a
   chosen distance beyond the round body's centre line;
+- thin plate: a 40 or 60 mm box with a 3 mm face grid reaching a static plate 2 or 4 mm thick at 1 m/s
+  (2 mm per step), corner down or face down;
 - soft cube: a 40 mm tet cube (6x6x6 cells, E = 10 kPa) reaching the ground plane at 1.28 m/s with
   dt = 1 ms, whose second prediction leaves side-face samples under the plane with normals tilted
   slightly up (the tet surface samples' own guard path, P9e-GND-01).
@@ -42,7 +47,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 PRECISIONS = ("fp64", "fp32")
 UNSET = 2147483647
 #: The guard's threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.6
+GUARD_ALIGNMENT = 0.55
 #: Particle radius [m] of the soft cube, the offset of its surface samples' gap.
 CUBE_RADIUS = 2e-4
 
@@ -205,6 +210,50 @@ def box_on_round(device, precision, target, fraction):
     return _solver(builder, device, precision, box_sample_spacing=0.004)
 
 
+def box_over_plate(device, precision, *, corner, thickness, gap, speed=0.0, half=0.03, spacing=0.003):
+    """A box over a static plate whose top face is the plane z = 0.2 m: corner down, each of its three
+    lower faces at a unit dot product of 1/sqrt(3) = 0.577 with the gradient of the plate's far face, or
+    face down. Its lowest point is ``gap`` above the plate's top face and it moves down at ``speed``.
+    Returns the solver and the height of the box's centre over its lowest point."""
+    builder = _builder()
+    builder.add_shape_box(
+        body=-1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, 0.2 - thickness / 2), wp.quat_identity()),
+        hx=0.05,
+        hy=0.05,
+        hz=thickness / 2,
+        cfg=_cfg(builder, 0.0),
+    )
+    if corner:
+        # The body diagonal (1, 1, 1) turned onto -z. A free joint's linear rate is in its own frame.
+        axis = np.cross([1.0, 1.0, 1.0], [0.0, 0.0, -1.0])
+        quat = _axis(axis / np.linalg.norm(axis), np.degrees(np.arccos(-1.0 / np.sqrt(3.0))))
+        reach, velocity = half * np.sqrt(3.0), (speed / np.sqrt(3.0),) * 3
+    else:
+        quat, reach, velocity = (0, 0, 0, 1), half, (0.0, 0.0, -speed)
+    _free(
+        builder,
+        (0.0, 0.0, 0.2 + gap + reach),
+        quat,
+        lambda b: builder.add_shape_box(b, hx=half, hy=half, hz=half, cfg=_cfg(builder)),
+        velocity,
+    )
+    return _solver(builder, device, precision, box_sample_spacing=spacing), reach
+
+
+def fall_onto_plate(solver, reach, steps):
+    """Step in place. Returns per step whether it rolled back, its failure reason and how far the box's
+    lowest point is below the plate's top face [m]."""
+    state, control = solver.create_state(dt=2e-3), solver.create_control()
+    rows = []
+    for _ in range(steps):
+        solver.step(state, state, control, dt=2e-3)
+        stats = solver.last_stats
+        below = 0.2 - (float(state._monolithic_coupled.rigid_com.numpy()[0][2]) - reach)
+        rows.append((bool(stats.rolled_back), stats.failure_reason or "", below))
+    return rows
+
+
 def sunk_boxes(device, precision):
     """The upper box sunk through the lower box's top face until its own top face is 5 mm above it."""
     builder = _builder()
@@ -324,7 +373,7 @@ def test_crossing_threshold_on_round_targets(test, device):
         for target in ("sphere", "capsule"):
             with test.subTest(precision=precision, target=target):
                 outcomes = set()
-                for fraction in (0.2, 0.35, 0.5, 0.66, 0.75):
+                for fraction in (0.2, 0.35, 0.5, 0.6, 0.75):
                     solver = box_on_round(device, precision, target, fraction)
                     flags, dot, _ = start_geometry(solver, solver.create_state(dt=2e-3))
                     largest = float(dot.max())
@@ -365,6 +414,69 @@ def test_clear_crossing_is_rejected_and_rolled_back(test, device):
             after = [getattr(h, name).numpy() for name in names] + [state.joint_q.numpy()]
             for old, new in zip(before, after, strict=True):
                 np.testing.assert_array_equal(old, new)
+
+
+def test_box_corner_past_a_thin_plate_is_rejected(test, device):
+    """A box corner past the mid-plane of a thin plate is a crossing: its three lower faces make a unit dot
+    product of 1/sqrt(3) with the gradient of the plate's far face, above the threshold. Such a state is
+    an invalid step start, and a box arriving corner first is rolled back, not published through the
+    plate. The face grid must be fine for the plate: the sample nearest the corner is its spacing over
+    sqrt(3) above the vertex, here 1.7 mm on a plate 4 mm thick."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            # Step starts on a 4 mm plate: the corner 1.5 mm below the top face, short of the mid-plane, and
+            # 3.5 mm below it, where samples of the three faces are nearest the far face.
+            deep = {"corner": True, "thickness": 0.004, "half": 0.02, "spacing": 0.002}
+            solver, _ = box_over_plate(device, precision, gap=-0.0015, **deep)
+            flags, dot, gradient = start_geometry(solver, solver.create_state(dt=2e-3))
+            inside = np.isfinite(dot)
+            test.assertGreater(int(inside.sum()), 0)
+            test.assertLess(float(dot[inside].max()), 0.0)
+            test.assertEqual(flags, [0, UNSET, 0])
+            solver, _ = box_over_plate(device, precision, gap=-0.0035, **deep)
+            flags, dot, gradient = start_geometry(solver, solver.create_state(dt=2e-3))
+            crossing = np.flatnonzero(dot > 0.0)
+            test.assertGreater(crossing.size, 0)
+            test.assertTrue(np.all(gradient[crossing, 2] < -0.99), gradient[crossing])
+            np.testing.assert_allclose(dot[crossing], 1.0 / np.sqrt(3.0), atol=1e-6)
+            test.assertEqual(flags, [2, int(crossing[0]), 1 << 2])
+
+            # Arriving at 1 m/s, 2 mm per step, the corner would be past the far face in the third step.
+            solver, reach = box_over_plate(
+                device, precision, corner=True, thickness=0.004, gap=5e-4, speed=1.0, half=0.02
+            )
+            rows = fall_onto_plate(solver, reach, 3)
+            test.assertFalse(rows[0][0], rows)
+            test.assertTrue(rows[2][0], rows)
+            test.assertIn("Invalid contact geometry", rows[2][1])
+            test.assertTrue(all(0.0 < below < 0.004 for _, _, below in rows), rows)
+
+
+def test_one_step_through_a_thin_plate_is_not_caught(test, device):
+    """A known limit, recorded here so that a change to it is noticed: the guard sees states, not paths.
+
+    A box arrives face down at 1 m/s on a plate 2 mm thick, the distance it travels in a step. The first
+    step holds its bottom face inside the plate and slows it to 0.7 m/s. The second step's prediction
+    puts that face beyond the plate's far face, where no sample of it penetrates; the side faces'
+    samples inside the plate are lateral. The step converges with the box through the plate and nothing
+    reports it. The sign test on any positive product stopped this scene inside the plate, by rejecting
+    those lateral samples. A plate twice as thick holds the box.
+    """
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver, reach = box_over_plate(device, precision, corner=False, thickness=0.002, gap=5e-4, speed=1.0)
+            rows = fall_onto_plate(solver, reach, 3)
+            test.assertFalse(any(rolled_back for rolled_back, _, _ in rows), rows)
+            test.assertTrue(0.0 < rows[0][2] < 0.002, rows)
+            test.assertGreater(rows[1][2], 0.002, rows)
+            test.assertGreater(rows[2][2], rows[1][2], rows)
+
+            solver, reach = box_over_plate(device, precision, corner=False, thickness=0.004, gap=5e-4, speed=1.0)
+            rows = fall_onto_plate(solver, reach, 4)
+            test.assertFalse(any(rolled_back for rolled_back, _, _ in rows), rows)
+            test.assertTrue(all(below < 0.002 for _, _, below in rows), rows)
+            test.assertLess(rows[3][2], rows[2][2], rows)
+            test.assertLess(rows[2][2], rows[1][2], rows)
 
 
 def test_box_edge_impact_advances(test, device):
@@ -684,8 +796,8 @@ def test_original_edge_poses_are_accepted(test, device):
 
 def test_guard_compares_the_unit_dot_product(test, device):
     """The threshold applies to the dot product divided by the gradient's length, which is not 1 on a
-    mesh target: 0.5 and 0.6 are accepted and 0.7 is rejected whatever that length, at the step start
-    and in the contact law alike."""
+    mesh target: 0.5 and 0.55 are accepted and 0.577 and 0.7 are rejected whatever that length, at the
+    step start and in the contact law alike."""
     for precision in PRECISIONS:
         for length in (0.5, 1.0, 2.0):
             for name, flags in (("step start", start_flags), ("contact law", law_flags)):
@@ -694,10 +806,12 @@ def test_guard_compares_the_unit_dot_product(test, device):
                     # At the threshold as the solver's precision rounds it: not a crossing. The normal's
                     # component and the constant round alike and scale by the same exact length.
                     test.assertEqual(flags(device, precision, length, GUARD_ALIGNMENT), [0, UNSET, 0])
+                    # The faces at a box corner, 1/sqrt(3), are a crossing.
+                    test.assertEqual(flags(device, precision, length, 0.577), [2, 0, 1 << 2])
                     test.assertEqual(flags(device, precision, length, 0.7), [2, 0, 1 << 2])
                     if precision == "fp64":
                         # The constant is a double in the FP64 kernels: rounded to single it would be
-                        # 0.6 + 2.4e-8 and accept this sample.
+                        # 0.55 + 1.2e-8 and accept this sample.
                         test.assertEqual(flags(device, precision, length, GUARD_ALIGNMENT + 1e-9), [2, 0, 1 << 2])
                     # Only the guard policy rejects, and only a penetrating sample: one inside the
                     # smoothing width but not yet under the surface carries load and is no crossing.
@@ -715,6 +829,8 @@ for _test in (
     test_lateral_sample_beside_a_box_edge_is_accepted,
     test_crossing_threshold_on_round_targets,
     test_clear_crossing_is_rejected_and_rolled_back,
+    test_box_corner_past_a_thin_plate_is_rejected,
+    test_one_step_through_a_thin_plate_is_not_caught,
     test_tet_surface_lateral_samples_are_accepted,
     test_guard_compares_the_unit_dot_product,
     test_original_edge_poses_are_accepted,

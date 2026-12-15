@@ -176,7 +176,7 @@ def test_independent_alignment_policy(test, device):
 
 def test_guard_oracle_accepts_lateral_samples(test, device):
     """The full oracle's guard is the solver's: a penetrating sample is refused when the unit dot product of
-    its normal and the target's gradient exceeds 0.6, not for any positive product.
+    its normal and the target's gradient exceeds 0.55, not for any positive product.
 
     R-R boxes, the second one moved and turned until a few of its samples lie inside the first box beside a
     face they do not face: turned 8 degrees about z their dot product is sin(8 deg) = 0.139, turned 10

@@ -22,7 +22,7 @@ converges with the bottom face 0.15 to 0.25 mm below the top face, and the step 
 restart.
 
 The crossing is clear: the guard rejected it when any positive dot product counted, and it rejects it
-now that the unit dot product must exceed ``GUARD_ALIGNMENT`` = 0.6 (S-006). The prediction also holds
+now that the unit dot product must exceed ``GUARD_ALIGNMENT`` = 0.55 (S-006). The prediction also holds
 samples on the lowest side-face triangles, just below the top face, whose outward normals point slightly
 up (unit dot product below 0.03, P9e-GND-01); the scene does not rely on them.
 """
@@ -63,7 +63,7 @@ SPEED = 1.2753
 PLATE_HALF_THICKNESS = 6.0e-4
 PLATE_HALF_WIDTH = 0.1
 #: The guard's threshold on the unit dot product, stated here independently of the solver.
-GUARD_ALIGNMENT = 0.6
+GUARD_ALIGNMENT = 0.55
 PRECISIONS = ("fp64", "fp32")
 CABLE_DT = 0.01
 

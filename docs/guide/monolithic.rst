@@ -99,8 +99,8 @@ The other measure may still increase; C-IE energy acceptance remains heuristic.
 
 ``alignment_policy="guard"`` rejects a penetrating sample as a crossing when
 the nearest target surface faces the sample's own way: the unit dot product of
-the sample's surface normal and the target's distance gradient exceeds 0.6
-(53 degrees). A trial with such a sample is refused and a step start with one
+the sample's surface normal and the target's distance gradient exceeds 0.55
+(57 degrees). A trial with such a sample is refused and a step start with one
 rolls back. Robot surface contact can instead explicitly use ``"mask"`` to
 exclude each complete contact term whose product is positive, including both
 endpoint forces. This existing one-sided sampling model retains
@@ -116,6 +116,19 @@ sample follows the target's gradient like any other and changes direction at
 the medial plane. If a restart accepts no trial, retrying the same state,
 controls and time step repeats the rollback. The frozen orientation option
 below is an alternative physical model.
+
+The guard checks sampled states, not the path between them. It sees a crossing
+only where a sample lies past the target's medial plane and faces the far
+side, which takes a target thicker than the distance the body travels in a
+step and a face grid finer than the target. A body that passes a thin target
+within one step is never seen inside it, and the step converges without a
+report: with a 2 ms step, a box arriving face down at 1 m/s passes through a
+plate 2 mm thick and is held by one 4 mm thick. The threshold is below
+1/sqrt(3) = 0.577, the product of each face at a box corner with a surface the
+corner points at, so a box corner past the medial plane is rejected; the faces
+of a wedge or cone with a half angle below 33 degrees are not. Scenes of these
+kinds that used to stop inside the target, because any positive product was
+rejected, can now pass through it.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of
