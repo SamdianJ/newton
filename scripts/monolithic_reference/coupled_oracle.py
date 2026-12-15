@@ -9,6 +9,9 @@ from scripts.monolithic_reference.articulation_oracle import Kinematics, joint_t
 from scripts.monolithic_reference.contact_oracle import geometry, local, penalty
 from scripts.monolithic_reference.tet_oracle import TetOracle
 
+#: The guard's crossing threshold on the unit dot product, stated here independently of the solver.
+GUARD_ALIGNMENT = 0.5
+
 
 class CoupledOracle:
     """Combine NumPy references; no production residual, tangent, FK or solve calls."""
@@ -176,7 +179,11 @@ class CoupledOracle:
             phi, g, _ = geometry(y, self.kinds[shape], self.scales[shape])
             gap = phi - self.offset[shape]
             en, nload, _ = penalty(gap, 1e7 * area, self.width)
-            if (en > 0 or nload > 0) and (np.linalg.norm(g) == 0 or (gap < 0 and soft @ g > 0)):
+            # The guard: a penetrating sample whose unit normal faces within 60 degrees of the collider's
+            # outward gradient has crossed it. A smaller positive alignment is a lateral contact.
+            if (en > 0 or nload > 0) and (
+                np.linalg.norm(g) == 0 or (gap < 0 and soft @ g > GUARD_ALIGNMENT * np.linalg.norm(g))
+            ):
                 raise ValueError("Contact outside alignment/normal domain")
             ce, cr, dr, fit = local(
                 y,
