@@ -178,10 +178,11 @@ def test_guard_oracle_accepts_lateral_samples(test, device):
     """The full oracle's guard is the solver's: a penetrating sample is refused when the unit dot product of
     its normal and the target's gradient exceeds 0.5, not for any positive product.
 
-    R-R boxes, the second one moved 3 mm into the first and turned 2 degrees about z: one or two of the
-    penetrating samples see a side face at a tiny positive dot product. The solver's own step start accepts
-    that state under ``guard`` and so must the oracle; 30 mm deep, samples see the far face at a dot product
-    of 1 and both refuse.
+    R-R boxes, the second one moved and turned until a few of its samples lie inside the first box beside a
+    face they do not face: turned 8 degrees about z their dot product is sin(8 deg) = 0.139, turned 10
+    degrees about each of y and z it is 0.173. The solver's own step start accepts those states under
+    ``guard`` and so must the oracle, as the current state and as the step start; 30 mm deep, samples see the
+    far face at a dot product of 1 and both refuse.
     """
     run = contact_solver(contact_scene(device, "R-R"), mode="production", graph=device.is_cuda)
     test.assertEqual(run._contact.alignment_policy, "guard")
@@ -192,6 +193,15 @@ def test_guard_oracle_accepts_lateral_samples(test, device):
     options = {"radius": radius, "stiffness": stiffness, "mu": mu, "width": width, "falloff": velocity * 0.001}
     batch = _ContactBatch(c, batch_capacity=c.count, capacity=None)
     h = state._monolithic_coupled
+
+    def moved(shift, turn):
+        """The start frame with the second box shifted [m] and turned by a rotation vector [deg]."""
+        frame = {name: value.copy() for name, value in start.items()}
+        frame["com"][1] -= shift
+        vector = np.deg2rad(turn)
+        angle = np.linalg.norm(vector)
+        frame["rotation"][1] = np.r_[vector / angle * np.sin(angle / 2), np.cos(angle / 2)] if angle else [0, 0, 0, 1]
+        return frame
 
     def solver_start(frame):
         """The solver's step-start flags at the frame and its penetrating samples' unit dot products."""
@@ -205,27 +215,27 @@ def test_guard_oracle_accepts_lateral_samples(test, device):
         dot = np.sum(normal * gradient, axis=1) / np.linalg.norm(gradient, axis=1)
         return batch.start_flags.numpy().tolist(), dot[gap < 0]
 
-    for degrees in (2.0, -2.0):
-        with test.subTest(degrees=degrees):
-            frame = {name: value.copy() for name, value in start.items()}
-            frame["com"][1] -= [0.003, 0.001, 0]
-            half = np.deg2rad(degrees) / 2
-            frame["rotation"][1] = [0.0, 0.0, np.sin(half), np.cos(half)]
+    for shift, turn, expected in (([0.002, 0.035, 0.0], [0, 0, 8], 0.139), ([0.004, 0.02, 0.02], [0, -10, 10], 0.173)):
+        with test.subTest(shift=shift, turn=turn):
+            frame = moved(shift, turn)
             flags, dot = solver_start(frame)
-            # The premise: lateral samples are present and nothing crosses.
-            test.assertGreater(int(np.sum(dot > 0)), 0, "no lateral sample in this frame")
-            test.assertLess(float(dot.max()), 0.01)
+            # The premise: lateral samples at a dot product that no rounding decides, and nothing crosses.
+            positive = dot[dot > 0]
+            test.assertGreater(len(positive), 0, "no lateral sample in this frame")
+            np.testing.assert_allclose(positive, expected, atol=2e-3)
             test.assertEqual(flags[0], 0)
-            guarded = evaluate_stream(run.model, run._actors, frame, start, **options, alignment_policy="guard")
             free = evaluate_stream(run.model, run._actors, frame, start, **options)
-            # Accepted samples keep the contact law: the guard changes no total.
-            test.assertGreater(guarded["full_contributing_count"], 0)
-            test.assertEqual(guarded["full_contributing_count"], free["full_contributing_count"])
-            for name in ("energy", "residual", "body_wrench"):
-                np.testing.assert_array_equal(guarded["full"][name], free["full"][name])
+            test.assertGreater(free["full_contributing_count"], 0)
+            # As the current state, and as the step start as well: the oracle checks both.
+            for begin in (start, frame):
+                guarded = evaluate_stream(run.model, run._actors, frame, begin, **options, alignment_policy="guard")
+                if begin is start:
+                    # Accepted samples keep the contact law: the guard changes no total.
+                    test.assertEqual(guarded["full_contributing_count"], free["full_contributing_count"])
+                    for name in ("energy", "residual", "body_wrench"):
+                        np.testing.assert_array_equal(guarded["full"][name], free["full"][name])
 
-    frame = {name: value.copy() for name, value in start.items()}
-    frame["com"][1] -= [0.03, 0.001, 0]
+    frame = moved([0.03, 0.001, 0.0], [0, 0, 0])
     flags, dot = solver_start(frame)
     test.assertGreater(float(dot.max()), 0.99)
     test.assertEqual(flags[0], 2)
