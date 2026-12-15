@@ -60,6 +60,17 @@ def test_reference_jacobian(test, device):
             oracle.step(0.001, np.full(oracle.nq, 0.001))
 
 
+def alignments(oracle, q, x):
+    """Unit dot products of the penetrating samples' normals and the collider's gradient, from the
+    reference's own frames."""
+    found = []
+    for y, _j, _hy, soft, _area, shape in oracle.frame(q, x):
+        phi, g, _ = geometry(y, oracle.kinds[shape], oracle.scales[shape])
+        if phi - oracle.offset[shape] < 0:
+            found.append(float(soft @ g) / np.linalg.norm(g))
+    return np.asarray(found)
+
+
 def test_reference_accepts_lateral_samples(test, device):
     """Tet surface samples in lateral contact are inside the guard for the solver and for the reference, and
     there the two agree like anywhere else.
@@ -67,8 +78,8 @@ def test_reference_accepts_lateral_samples(test, device):
     The tiny tet pressed 10.5 mm onto its plane collider: beside the three samples of the bottom face, six
     samples of the side faces lie under the plane, their outward normals tilted up by 22 and 27 degrees
     (unit dot products with the plane's gradient 0.376 and 0.447). The guard rejects a penetrating sample
-    above 0.6. Further in, the curved case has samples that face the sphere's gradient at 0.73 and both
-    refuse.
+    above 0.55. The solver also takes the frame as a step start. Further in, the curved case has samples
+    that face the sphere's gradient at 0.73 and both refuse.
     """
     for case in ("normal_loading", "tangent_reversal"):
         with test.subTest(case=case):
@@ -94,13 +105,8 @@ def test_reference_accepts_lateral_samples(test, device):
             z[oracle.nq :] += np.tile([1e-6, -2e-6, 0.0], len(oracle.tet.free))
             x = oracle.x.copy()
             x[oracle.tet.free] = z[oracle.nq :].reshape(-1, 3)
-            # The premise, from the reference's own frames: penetrating samples and their alignment.
-            alignment = []
-            for y, _j, _hy, soft, _area, shape in oracle.frame(z[: oracle.nq], x):
-                phi, g, _ = geometry(y, oracle.kinds[shape], oracle.scales[shape])
-                if phi - oracle.offset[shape] < 0:
-                    alignment.append(float(soft @ g) / np.linalg.norm(g))
-            alignment = np.asarray(alignment)
+            # The premise: penetrating samples and their alignment.
+            alignment = alignments(oracle, z[: oracle.nq], x)
             lateral = alignment[alignment > 0]
             test.assertEqual((len(alignment), len(lateral)), (9, 6))
             test.assertGreater(float(lateral.min()), 0.37)
@@ -118,6 +124,10 @@ def test_reference_accepts_lateral_samples(test, device):
                 plus = oracle.evaluate(z + delta * p)
                 minus = oracle.evaluate(z - delta * p)
                 np.testing.assert_allclose((plus[1] - minus[1]) / (2 * delta), h @ p, atol=2e-5, rtol=3e-6)
+            # The same samples at a step start: the step is not refused there either.
+            run.reset_state(candidate, dt=0.001)
+            run.step(candidate, candidate, model.control(), dt=0.001)
+            test.assertFalse(run.last_stats.rolled_back, run.last_stats.failure_reason)
 
     model = make_tiny("curved_release", device)
     with pooled_audit_route():
@@ -128,6 +138,7 @@ def test_reference_accepts_lateral_samples(test, device):
     oracle.freeze(0.001, np.zeros(model.joint_dof_count))
     z = np.r_[oracle.q, oracle.x[oracle.tet.free].ravel()]
     z[0] = 0.015
+    test.assertGreater(float(alignments(oracle, z[: oracle.nq], oracle.x).max()), 0.7)
     with test.assertRaisesRegex(ValueError, "alignment"):
         oracle.evaluate(z)
     candidate = run._states.copy(state)
