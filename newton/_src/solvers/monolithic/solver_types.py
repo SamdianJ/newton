@@ -150,6 +150,10 @@ class Stats:
     (absent if publication was not reached). On rollback either can describe a
     discarded candidate, not the returned state. Published and stopped steps
     report the final candidate. Input rejection before iteration keeps prior Stats.
+
+    ``variational["repeated_rollback"]`` is present only on a step that rolled back from the input of
+    the previous rolled-back step (state, control, time step, floating-root drive limits and gravity,
+    bit for bit): ``count`` such repeats so far and ``first_generation``, the first rollback's step.
     """
 
     status: Status

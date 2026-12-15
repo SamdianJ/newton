@@ -64,6 +64,7 @@ from .solver_types import (
     _SolverMonolithicInternalConfig,
     _StepFailure,
 )
+from .step_input import RolledBackInput
 from .tet_assembly import (
     build_tet_triplet_pattern,
     create_tet_assembly_workspace,
@@ -811,6 +812,8 @@ class SolverMonolithic(SolverBase):
         self._original = self._accepted = self._trial = None
         self._step_generation = self._assembly_sequence = 0
         self._last_stats = self.Stats(self.Status.NOT_RUN)
+        # The input of the last step when it rolled back, else None (see ``step``).
+        self._rolled_back_input = None
 
         self._linear = MonolithicLinearWorkspace(
             layout,
@@ -1385,6 +1388,12 @@ class SolverMonolithic(SolverBase):
                 (state_in._monolithic_coupled.force_generation, state_out._monolithic_coupled.force_generation),
                 generations,
             )
+        # A rollback returns its input, so the same state, control and time step roll back again. Only the
+        # step after a rollback compares its input with that one (host reads of every input array).
+        previous = self._rolled_back_input
+        repeats = previous is not None and previous.matches(
+            state_in, control, dt, root_drive_limits, self.model.gravity
+        )
         self._rigid.prepare(state_in, control, dt)
         if self._original is None:
             self._original = self._states.copy(state_in)
@@ -1449,6 +1458,7 @@ class SolverMonolithic(SolverBase):
             status, failure = error.status, str(error)
         except Exception as error:
             status, failure = self.Status.NONFINITE, str(error)
+            self._rolled_back_input = None
             raise
         finally:
             if not published:
@@ -1526,11 +1536,22 @@ class SolverMonolithic(SolverBase):
                     for name, values in detail.get(category, {}).items()
                 }
             )
-        self._last_stats = replace(
-            stats,
-            variational=MappingProxyType(detail),
-            failure_reason=(self._stopped_failure or stats.status.value) if stopped else stats.failure_reason,
-        )
+        failure = (self._stopped_failure or stats.status.value) if stopped else stats.failure_reason
+        if not stats.rolled_back:
+            self._rolled_back_input = None
+        elif repeats:
+            previous.count += 1
+            detail["repeated_rollback"] = {"count": previous.count, "first_generation": previous.generation}
+            note = (
+                f"rollback {previous.count + 1} from the same state, control and time step "
+                f"since step {previous.generation}"
+            )
+            failure = note if failure is None else f"{failure}; {note}"
+        else:
+            self._rolled_back_input = RolledBackInput(
+                state_in, control, dt, root_drive_limits, self.model.gravity, self._step_generation
+            )
+        self._last_stats = replace(stats, variational=MappingProxyType(detail), failure_reason=failure)
         return state_out
 
     def _restart_from_step_start(self, trigger, reason):

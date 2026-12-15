@@ -1,0 +1,1 @@
+Report when a `SolverMonolithic` step rolls back again from the same state, control and time step as the previous rolled-back step: `Stats.variational["repeated_rollback"]` holds the count and the first rollback's step generation, and the failure reason ends with the same information.
