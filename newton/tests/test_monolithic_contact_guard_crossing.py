@@ -21,7 +21,10 @@ Scenes (stiffness 1e7 N/m^3, friction 0.5, 20 Newton iterations, ``current_itera
 - ball: a 40 mm ball at its resting depth on a static box, 4 mm from the box's end edge, sliding off it;
 - capsule: a box edge dropped across a lying capsule;
 - round targets: a finely sampled box pressed flat onto a ball or a lying capsule, one side face a
-  chosen distance beyond the round body's centre line.
+  chosen distance beyond the round body's centre line;
+- soft cube: a 40 mm tet cube (6x6x6 cells, E = 10 kPa) reaching the ground plane at 1.28 m/s with
+  dt = 1 ms, whose second prediction leaves side-face samples under the plane with normals tilted
+  slightly up (the tet surface samples' own guard path, P9e-GND-01).
 """
 
 import unittest
@@ -32,6 +35,7 @@ import warp as wp
 import newton
 from newton._src.solvers.monolithic.contact import _geometry_type, _validate_start
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
+from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -39,6 +43,8 @@ PRECISIONS = ("fp64", "fp32")
 UNSET = 2147483647
 #: The guard's threshold on the unit dot product, stated here independently of the solver.
 GUARD_ALIGNMENT = 0.5
+#: Particle radius [m] of the soft cube, the offset of its surface samples' gap.
+CUBE_RADIUS = 2e-4
 
 
 def _builder():
@@ -412,6 +418,95 @@ def test_box_edge_on_a_capsule_advances(test, device):
             test.assertTrue(seen, "no capsule sample beside an end face")
 
 
+def soft_cube_on_plane(device, precision):
+    """The soft cube one step before first contact with the ground plane, falling at 1.2753 m/s."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_plane(width=0.0, length=0.0, cfg=builder.ShapeConfig(density=0.0, margin=0.0))
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, 4.678517e-4 + 0.02),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0, 0.0, -1.2753),
+        mesh=generate_cube(2),
+        particle_radius=CUBE_RADIUS,
+        add_surface_mesh_edges=False,
+    )
+    model = builder.finalize(device=device)
+    solver = SolverMonolithic(
+        model,
+        precision=precision,
+        pcg_mode="production",
+        use_cuda_graph=wp.get_device(device).is_cuda,
+        tet_rest_density=wp.full(model.tet_count, 1000.0, dtype=float, device=model.device),
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        friction_velocity_scale=0.01,
+        normal_smoothing=1e-4,
+        material_model="smith_log_stabilized",
+        mass_mode="consistent",
+        min_det_f_guard=0.2,
+        newton_max_iterations=20,
+        line_search_max_iterations=8,
+        linear_max_iterations=300,
+        publish_policy="current_iterate",
+    )
+    return model, solver
+
+
+def plane_alignment(model, x):
+    """Unit dot products with the plane's gradient (0, 0, 1) of the cube's surface quadrature samples
+    (2/3, 1/6, 1/6) that are under the plane z = 0 by more than the particle radius."""
+    x = np.asarray(x, dtype=np.float64)
+    centre = x.mean(axis=0)
+    found = []
+    for ids in model.tri_indices.numpy():
+        v = x[ids]
+        n = np.cross(v[1] - v[0], v[2] - v[0])
+        n /= np.linalg.norm(n) * (1.0 if np.dot(n, v.mean(axis=0) - centre) > 0 else -1.0)
+        for slot in range(3):
+            weights = np.full(3, 1.0 / 6.0)
+            weights[slot] = 2.0 / 3.0
+            if (weights @ v)[2] - CUBE_RADIUS < 0.0:
+                found.append(n[2])
+    return np.asarray(found)
+
+
+def test_tet_surface_lateral_samples_are_accepted(test, device):
+    """A soft cube's impact needs no restart for its lateral samples: the second step's prediction leaves
+    side-face samples under the plane with normals tilted up by about a degree, the step starts from that
+    prediction, converges, and the contact keeps decelerating the cube."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            model, solver = soft_cube_on_plane(device, precision)
+            state, control = solver.create_state(dt=1e-3), solver.create_control()
+            solver.step(state, state, control, dt=1e-3)
+            first = solver.last_stats
+            test.assertTrue(first.converged, first.failure_reason)
+            x = state.particle_q.numpy().astype(np.float64)
+            v = state.particle_qd.numpy().astype(np.float64)
+            test.assertEqual(int(np.sum(plane_alignment(model, x) > 0)), 0, "the step start holds no lateral sample")
+            # The premise: the prediction holds lateral samples, far below the threshold, and no crossing.
+            predicted = plane_alignment(model, x + 1e-3 * v)
+            lateral = predicted[predicted > 0]
+            test.assertGreater(len(lateral), 0, "the prediction no longer reaches the side faces")
+            test.assertLess(float(lateral.max()), 0.05)
+            speed, predicted_depth = -float(v[:, 2].mean()), CUBE_RADIUS - float((x + 1e-3 * v)[:, 2].min())
+
+            solver.step(state, state, control, dt=1e-3)
+            stats = solver.last_stats
+            test.assertFalse(stats.rolled_back, stats.failure_reason)
+            test.assertTrue(stats.converged, stats.status.value)
+            test.assertEqual(stats.predictor_fallbacks, 0)
+            x = state.particle_q.numpy().astype(np.float64)
+            v = state.particle_qd.numpy().astype(np.float64)
+            test.assertEqual(int(np.sum(plane_alignment(model, x) > 0)), 0, "the published state is face-on")
+            # The plane held the cube: it is shallower than the free prediction and slower than before.
+            depth = CUBE_RADIUS - float(x[:, 2].min())
+            test.assertGreater(depth, 0.0)
+            test.assertLess(depth, 0.75 * predicted_depth)
+            test.assertLess(-float(v[:, 2].mean()), speed - 0.05)
+
+
 def start_flags(device, precision, length, alignment, *, distance=-1.0e-3, policy=0):
     """Step-start flags of one hand-built sample: a target gradient of ``length`` along +z and a unit
     source normal whose z component is ``alignment``, so the unit dot product is ``alignment`` exactly."""
@@ -550,6 +645,7 @@ for _test in (
     test_lateral_sample_beside_a_box_edge_is_accepted,
     test_crossing_threshold_on_round_targets,
     test_clear_crossing_is_rejected_and_rolled_back,
+    test_tet_surface_lateral_samples_are_accepted,
     test_guard_compares_the_unit_dot_product,
     test_original_edge_poses_are_accepted,
     test_box_edge_impact_advances,
