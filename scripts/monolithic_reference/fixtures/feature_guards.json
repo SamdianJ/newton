@@ -3899,6 +3899,48 @@
      "approved": "Claude 决定，待用户复核 2026-12-10 (P10b plan decision 6)"
     }
    }
+  },
+  {
+   "id": "contact-guard-crossing",
+   "stage": "S-006",
+   "unit": {
+    "cpu": [
+     "TestMonolithicContactGuardCrossing.test_ball_beside_a_table_edge_advances_cpu",
+     "TestMonolithicContactGuardCrossing.test_box_edge_impact_advances_cpu",
+     "TestMonolithicContactGuardCrossing.test_box_edge_on_a_capsule_advances_cpu",
+     "TestMonolithicContactGuardCrossing.test_clear_crossing_is_rejected_and_rolled_back_cpu",
+     "TestMonolithicContactGuardCrossing.test_crossing_threshold_on_round_targets_cpu",
+     "TestMonolithicContactGuardCrossing.test_guard_compares_the_unit_dot_product_cpu",
+     "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cpu",
+     "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cpu",
+     "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cpu",
+     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicContactGuardCrossing.test_ball_beside_a_table_edge_advances_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_box_edge_impact_advances_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_box_edge_on_a_capsule_advances_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_clear_crossing_is_rejected_and_rolled_back_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_crossing_threshold_on_round_targets_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_guard_compares_the_unit_dot_product_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cuda_0",
+     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the criterion of every shape contact under the default policy; the pr cases rigid-stack-short and tet-stack run on it",
+     "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
+    },
+    "daily": {
+     "reason": "no job of its own (S-006 added none): the 64-box stage job and the friction, spin-roll and tet-contact daily jobs run on the default policy",
+     "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
+    }
+   }
   }
  ]
 }
