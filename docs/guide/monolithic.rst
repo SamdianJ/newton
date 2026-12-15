@@ -97,16 +97,25 @@ step, each accepting branch must also preserve its best value reached so far,
 up to the existing rounding allowance, to prevent alternating regressions.
 The other measure may still increase; C-IE energy acceptance remains heuristic.
 
-``alignment_policy="guard"`` rejects penetrating samples whose surface normals
-point in the same direction. Robot surface contact can instead explicitly use
-``"mask"`` to exclude each such complete contact term, including both endpoint
-forces. This existing one-sided sampling model retains invalid-geometry checks
-and does not provide continuous collision or continuous normals at sharp edges.
+``alignment_policy="guard"`` rejects a penetrating sample as a crossing when
+the nearest target surface faces the sample's own way: the unit dot product of
+the sample's surface normal and the target's distance gradient exceeds 0.5
+(60 degrees). A trial with such a sample is refused and a step start with one
+rolls back. Robot surface contact can instead explicitly use ``"mask"`` to
+exclude each complete contact term whose product is positive, including both
+endpoint forces. This existing one-sided sampling model retains
+invalid-geometry checks and does not provide continuous collision or
+continuous normals at sharp edges.
 
-On a box target the nearest face can change at an interior medial plane.
-Even nearly perpendicular normals can trigger the guard there. If a restart
-accepts no trial, retrying the same state, controls and time step repeats the
-rollback. The frozen orientation option below is an alternative physical model.
+A penetrating sample with a smaller positive product is a lateral contact, not
+a crossing, and keeps the contact law unchanged. On a box target the nearest
+face changes at an interior medial plane, so a sample pressed deeper than its
+distance to a side face sees that side face; on a wall next to an indenting
+edge the target's gradient leans toward the wall's normal. The force of such a
+sample follows the target's gradient like any other and changes direction at
+the medial plane. If a restart accepts no trial, retrying the same state,
+controls and time step repeats the rollback. The frozen orientation option
+below is an alternative physical model.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of

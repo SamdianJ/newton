@@ -19,6 +19,9 @@ from .check_recording import require_single_tet
 from .contact_oracle import frozen_local, geometry, local
 from .smooth_sdf_oracle import NaturalSpline
 
+#: The guard's crossing threshold on the unit dot product, stated here independently of the solver.
+GUARD_ALIGNMENT = 0.5
+
 
 def _check_native(state, start):
     if any(not np.isfinite(value).all() for physical in (state, start) for value in physical.values()):
@@ -246,9 +249,12 @@ def iter_full(
             gradient = geometry(y, kind, scales[target], box_smoothing=box_smoothing)[1]
             masked = np.dot(rt.T @ normal, gradient) > 0
             if alignment_policy == "guard":
-                if (old_geometry[0] - offset < 0 and np.dot(old_rt.T @ old_normal, old_geometry[1]) > 0) or (
-                    gap < 0 and np.dot(rt.T @ normal, gradient) > 0
-                ):
+                # The solver's crossing test: unit dot product above GUARD_ALIGNMENT.
+                old_gradient = old_geometry[1]
+                if (
+                    old_geometry[0] - offset < 0
+                    and np.dot(old_rt.T @ old_normal, old_gradient) > GUARD_ALIGNMENT * np.linalg.norm(old_gradient)
+                ) or (gap < 0 and np.dot(rt.T @ normal, gradient) > GUARD_ALIGNMENT * np.linalg.norm(gradient)):
                     raise ValueError("Invalid full-oracle contact alignment")
                 masked = False
             if masked:

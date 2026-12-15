@@ -27,6 +27,18 @@ from .smooth_sdf import _sdf_type
 
 wp.set_module_options({"enable_backward": False})
 
+#: ``alignment_policy="guard"`` rejects a penetrating sample as a crossing when the unit dot product of its
+#: own surface normal and the target's distance gradient exceeds this value, that is when the nearest
+#: target surface faces within 60 degrees of the sample's own direction. Samples at or below it, such as
+#: one beside a target edge or on the wall next to an indenting edge, keep the contact law unchanged.
+GUARD_ALIGNMENT = 0.5
+
+
+@wp.func
+def _crossing(soft_normal: Any, gradient: Any):
+    """Whether a penetrating sample's nearest target surface faces the sample's own way (see ``GUARD_ALIGNMENT``)."""
+    return wp.dot(soft_normal, gradient) > type(gradient[0])(GUARD_ALIGNMENT) * wp.length(gradient)
+
 
 class ContactStatus(enum.IntEnum):
     SUCCESS = 0
@@ -171,7 +183,7 @@ def _validate_start(
         if geometry.uncertified[key] != 0:
             _failure(flags, key, 5)
         if wp.length(g) == type(radius)(0.0) or (
-            alignment_mask == 0 and gap < type(radius)(0.0) and wp.dot(geometry.soft_normal[key], g) > type(radius)(0.0)
+            alignment_mask == 0 and gap < type(radius)(0.0) and _crossing(geometry.soft_normal[key], g)
         ):
             _failure(flags, key, 2)
 
@@ -255,7 +267,7 @@ def _law(
         ):
             _failure(flags, output_key, 2)
             return
-        if alignment_mask == 0 and gap < type(radius)(0.0) and wp.dot(current.soft_normal[key], g) > type(radius)(0.0):
+        if alignment_mask == 0 and gap < type(radius)(0.0) and _crossing(current.soft_normal[key], g):
             _failure(flags, output_key, 2)
             return
     n = type(current.y[0])(0.0)
