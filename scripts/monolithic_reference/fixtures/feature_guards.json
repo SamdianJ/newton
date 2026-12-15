@@ -3914,7 +3914,9 @@
      "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cpu",
      "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cpu",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cpu",
-     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cpu"
+     "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cpu",
+     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cpu",
+     "TestSolverOracle.test_reference_accepts_lateral_samples_cpu"
     ],
     "cuda": [
      "TestMonolithicContactGuardCrossing.test_ball_beside_a_table_edge_advances_cuda_0",
@@ -3926,18 +3928,20 @@
      "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cuda_0",
      "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cuda_0",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cuda_0",
-     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cuda_0"
+     "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cuda_0",
+     "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cuda_0",
+     "TestSolverOracle.test_reference_accepts_lateral_samples_cuda_0"
     ]
    },
    "pr": [],
    "daily": null,
    "exempt": {
     "pr": {
-     "reason": "no case of its own: the criterion of every shape contact under the default policy; the pr cases rigid-stack-short and tet-stack run on it",
+     "reason": "no case of its own: the unit tests are the only guard of the accepted lateral samples; the pr cases on the default policy (rigid-stack-short, tet-stack) check that scenes without such samples keep their gates",
      "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
     },
     "daily": {
-     "reason": "no job of its own (S-006 added none): the 64-box stage job and the friction, spin-roll and tet-contact daily jobs run on the default policy",
+     "reason": "no job of its own (S-006 added none): the 64-box stage job and the friction, spin-roll and tet-contact daily jobs run on the default policy and re-qualify it; a 100-step probe of the 64-box and incline scenes found no lateral sample in them",
      "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
     }
    }
