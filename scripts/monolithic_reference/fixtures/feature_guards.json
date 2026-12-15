@@ -3906,6 +3906,7 @@
    "unit": {
     "cpu": [
      "TestMonolithicContactGuardCrossing.test_ball_beside_a_table_edge_advances_cpu",
+     "TestMonolithicContactGuardCrossing.test_box_corner_past_a_thin_plate_is_rejected_cpu",
      "TestMonolithicContactGuardCrossing.test_box_edge_impact_advances_cpu",
      "TestMonolithicContactGuardCrossing.test_box_edge_on_a_capsule_advances_cpu",
      "TestMonolithicContactGuardCrossing.test_clear_crossing_is_rejected_and_rolled_back_cpu",
@@ -3913,6 +3914,7 @@
      "TestMonolithicContactGuardCrossing.test_guard_compares_the_unit_dot_product_cpu",
      "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cpu",
      "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cpu",
+     "TestMonolithicContactGuardCrossing.test_one_step_through_a_thin_plate_is_not_caught_cpu",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cpu",
      "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cpu",
      "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cpu",
@@ -3920,6 +3922,7 @@
     ],
     "cuda": [
      "TestMonolithicContactGuardCrossing.test_ball_beside_a_table_edge_advances_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_box_corner_past_a_thin_plate_is_rejected_cuda_0",
      "TestMonolithicContactGuardCrossing.test_box_edge_impact_advances_cuda_0",
      "TestMonolithicContactGuardCrossing.test_box_edge_on_a_capsule_advances_cuda_0",
      "TestMonolithicContactGuardCrossing.test_clear_crossing_is_rejected_and_rolled_back_cuda_0",
@@ -3927,6 +3930,7 @@
      "TestMonolithicContactGuardCrossing.test_guard_compares_the_unit_dot_product_cuda_0",
      "TestMonolithicContactGuardCrossing.test_jointed_box_edge_impact_advances_cuda_0",
      "TestMonolithicContactGuardCrossing.test_lateral_sample_beside_a_box_edge_is_accepted_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_one_step_through_a_thin_plate_is_not_caught_cuda_0",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cuda_0",
      "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cuda_0",
      "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cuda_0",
