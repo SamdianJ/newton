@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 import numpy as np
 
+from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference.contact_oracle import geometry
 from scripts.monolithic_reference.contact_routes import pooled_audit_route
 from scripts.monolithic_reference.coupled_fixtures import make_solver, make_tiny, set_control
 from scripts.monolithic_reference.coupled_oracle import CoupledOracle
@@ -58,6 +60,82 @@ def test_reference_jacobian(test, device):
             oracle.step(0.001, np.full(oracle.nq, 0.001))
 
 
+def test_reference_accepts_lateral_samples(test, device):
+    """Tet surface samples in lateral contact are inside the guard for the solver and for the reference, and
+    there the two agree like anywhere else.
+
+    The tiny tet pressed 10.5 mm onto its plane collider: beside the three samples of the bottom face, six
+    samples of the side faces lie under the plane, their outward normals tilted up by 22 and 27 degrees
+    (unit dot products with the plane's gradient 0.376 and 0.447). The guard rejects a penetrating sample
+    above 0.5. Further in, the curved case has samples that face the sphere's gradient at 0.73 and both
+    refuse.
+    """
+    for case in ("normal_loading", "tangent_reversal"):
+        with test.subTest(case=case):
+            model = make_tiny(case, device)
+            with pooled_audit_route():
+                run = make_solver(model, case)
+            state = run.create_state(dt=0.001)
+            run.step(state, state, model.control(), dt=0.001)
+            test.assertTrue(run.last_stats.converged)
+            oracle = CoupledOracle(
+                model,
+                run._tet.physics,
+                run._objective.params.numpy(),
+                mu=0.0 if case == "normal_loading" else 0.5,
+                width=0.0,
+                goal_scale=0.1,
+            )
+            oracle.freeze(0.001, np.zeros(model.joint_dof_count))
+            z = np.r_[oracle.q, oracle.x[oracle.tet.free].ravel()]
+            z[0] = 0.0105
+            if len(oracle.q) > 1:
+                z[1] = 2e-6
+            z[oracle.nq :] += np.tile([1e-6, -2e-6, 0.0], len(oracle.tet.free))
+            x = oracle.x.copy()
+            x[oracle.tet.free] = z[oracle.nq :].reshape(-1, 3)
+            # The premise, from the reference's own frames: penetrating samples and their alignment.
+            alignment = []
+            for y, _j, _hy, soft, _area, shape in oracle.frame(z[: oracle.nq], x):
+                phi, g, _ = geometry(y, oracle.kinds[shape], oracle.scales[shape])
+                if phi - oracle.offset[shape] < 0:
+                    alignment.append(float(soft @ g) / np.linalg.norm(g))
+            alignment = np.asarray(alignment)
+            lateral = alignment[alignment > 0]
+            test.assertEqual((len(alignment), len(lateral)), (9, 6))
+            test.assertGreater(float(lateral.min()), 0.37)
+            test.assertLess(float(lateral.max()), 0.45)
+            e, r, h, _, _ = oracle.evaluate(z)
+            candidate = run._states.copy(state)
+            candidate.joint_q.assign(z[: oracle.nq])
+            candidate.particle_q.assign(x)
+            pe, pr, _ = run._evaluate(candidate, 0.001)
+            np.testing.assert_allclose(pr, r, atol=2e-10, rtol=3e-11)
+            test.assertAlmostEqual(pe, e, delta=2e-11)
+            p = np.random.default_rng(916).normal(size=len(z))
+            p /= np.linalg.norm(p)
+            for delta in (1e-8, 3e-9):
+                plus = oracle.evaluate(z + delta * p)
+                minus = oracle.evaluate(z - delta * p)
+                np.testing.assert_allclose((plus[1] - minus[1]) / (2 * delta), h @ p, atol=2e-5, rtol=3e-6)
+
+    model = make_tiny("curved_release", device)
+    with pooled_audit_route():
+        run = make_solver(model, "curved_release")
+    state = run.create_state(dt=0.001)
+    run.step(state, state, model.control(), dt=0.001)
+    oracle = CoupledOracle(model, run._tet.physics, run._objective.params.numpy(), mu=0.5, width=0.0, goal_scale=0.1)
+    oracle.freeze(0.001, np.zeros(model.joint_dof_count))
+    z = np.r_[oracle.q, oracle.x[oracle.tet.free].ravel()]
+    z[0] = 0.015
+    with test.assertRaisesRegex(ValueError, "alignment"):
+        oracle.evaluate(z)
+    candidate = run._states.copy(state)
+    candidate.joint_q.assign(z[: oracle.nq])
+    with test.assertRaisesRegex(_StepFailure, "Invalid contact geometry"):
+        run._evaluate(candidate, 0.001)
+
+
 def test_graph_after_early_convergence(test, device):
     """Replay a new step after an initial converged candidate with no trial capture."""
     results = []
@@ -97,7 +175,7 @@ class TestSolverOracle(unittest.TestCase):
     pass
 
 
-for function in (test_reference_jacobian, test_invalid_geometry_rollback):
+for function in (test_reference_jacobian, test_reference_accepts_lateral_samples, test_invalid_geometry_rollback):
     add_function_test(TestSolverOracle, function.__name__, function, devices=get_test_devices())
 add_function_test(
     TestSolverOracle,
