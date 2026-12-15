@@ -208,7 +208,8 @@ def test_repeat_without_a_reason(test, device):
 
 def test_stopped_publication_and_late_failures(test, device):
     """A stopped publication starts over like a converged one; a rollback after the output was assigned
-    restores the input and repeats; an exception that is not a step failure forgets the input."""
+    is reported when it repeats; an exception that is not a step failure forgets the input, whether it
+    leaves the iteration or the step's preparation before it."""
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             options = {"publish_policy": "current_iterate", "newton_max_iterations": 1}
@@ -250,6 +251,14 @@ def test_stopped_publication_and_late_failures(test, device):
                 again = step(apart, state, control)
                 assert_first(test, again)
                 assert_repeat(test, step(apart, state, control), 1, again.step_generation)
+
+                # The same when the step never reaches its iteration: nothing was restored or reported
+                # for that call, so the copy must not outlive it.
+                with patch.object(apart, "_prepare_step", side_effect=RuntimeError("no preparation")):
+                    with test.assertRaisesRegex(RuntimeError, "no preparation"):
+                        apart.step(state, state, control, dt=DT)
+                test.assertIsNone(getattr(apart, "_rolled_back_input", "no such attribute"))
+                assert_first(test, step(apart, state, control))
 
 
 def test_compared_input(test, device):

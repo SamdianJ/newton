@@ -120,7 +120,7 @@ rollback, are every array of the state and of the control including their
 namespaces, the time step, ``root_drive_limits`` and the Model's gravity; the
 rest of the Model, the solver's options and own history and the output state
 are not compared. This is a report, not a recovery: change the state, the
-controls, the time step or the solver's options, or stop.
+controls or the time step, rebuild the solver with other options, or stop.
 
 For ordinary box sources, ``box_sample_spacing`` [m] specifies the maximum
 face-grid cell edge length. The default uses three interior points on each of
