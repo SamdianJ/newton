@@ -3955,6 +3955,7 @@
      "TestMonolithicContactGuardCrossing.test_one_step_through_a_thin_plate_is_not_caught_cpu",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cpu",
      "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cpu",
+     "TestMonolithicContactGuardCrossing.test_tilted_face_beside_an_edge_cpu",
      "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cpu",
      "TestSolverOracle.test_reference_accepts_lateral_samples_cpu"
     ],
@@ -3971,6 +3972,7 @@
      "TestMonolithicContactGuardCrossing.test_one_step_through_a_thin_plate_is_not_caught_cuda_0",
      "TestMonolithicContactGuardCrossing.test_original_edge_poses_are_accepted_cuda_0",
      "TestMonolithicContactGuardCrossing.test_tet_surface_lateral_samples_are_accepted_cuda_0",
+     "TestMonolithicContactGuardCrossing.test_tilted_face_beside_an_edge_cuda_0",
      "TestNativeContactAudit.test_guard_oracle_accepts_lateral_samples_cuda_0",
      "TestSolverOracle.test_reference_accepts_lateral_samples_cuda_0"
     ]

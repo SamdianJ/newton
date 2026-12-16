@@ -242,6 +242,31 @@ def box_over_plate(device, precision, *, corner, thickness, gap, speed=0.0, half
     return _solver(builder, device, precision, box_sample_spacing=spacing), reach
 
 
+def tilted_box_on_edge(device, precision, degrees, *, gap=-0.002, inset=0.001, spacing=0.004):
+    """A 60 mm box turned ``degrees`` about x over a 100 mm box resting on the ground: the upper box's lowest
+    edge is ``inset`` inside the lower box's +y top edge and ``-gap`` below its top face. The upper box's
+    bottom face, outward normal (0, sin a, -cos a), reaches over that edge; its samples inside the lower box
+    next to the +y side face see that side face nearest, at a unit dot product of sin a."""
+    builder = _builder()
+    _free(
+        builder,
+        (0.0, 0.0, 0.05),
+        (0, 0, 0, 1),
+        lambda b: builder.add_shape_box(b, hx=0.05, hy=0.05, hz=0.05, cfg=_cfg(builder)),
+    )
+    quat = _axis((1, 0, 0), degrees)
+    corners = np.array(np.meshgrid(*[[-0.03, 0.03]] * 3)).reshape(3, -1).T @ rotations(np.array([quat]))[0].T
+    lowest = corners[np.argmin(corners[:, 2])]
+    center = np.array([0.0, 0.05 - inset, 0.1 + gap]) - [0.0, lowest[1], lowest[2]]
+    _free(
+        builder,
+        tuple(center),
+        quat,
+        lambda b: builder.add_shape_box(b, hx=0.03, hy=0.03, hz=0.03, cfg=_cfg(builder)),
+    )
+    return _solver(builder, device, precision, box_sample_spacing=spacing)
+
+
 def fall_onto_plate(solver, reach, steps):
     """Step in place. Returns per step whether it rolled back, its failure reason, how far the box's
     lowest point is below the plate's top face [m] and whether it converged."""
@@ -486,6 +511,41 @@ def test_one_step_through_a_thin_plate_is_not_caught(test, device):
             test.assertFalse(any(row[0] for row in rows), rows)
             test.assertTrue(all(row[2] < 0.002 for row in rows), rows)
             test.assertLess(rows[2][2], rows[1][2], rows)
+
+
+def test_tilted_face_beside_an_edge(test, device):
+    """A source face tilted beside a target edge (known limit S006-F2): at 30 degrees its samples next to the
+    target's side face are lateral (unit dot product sin 30 = 0.5) and the step start is valid; at 45 degrees
+    the same samples make 0.707, above the threshold, so the step start is invalid, the step rolls back and
+    the next step from the same input reports the repeat. A change that accepts the 45-degree face must
+    update this test."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            solver = tilted_box_on_edge(device, precision, 30.0)
+            flags, dot, gradient = start_geometry(solver, solver.create_state(dt=2e-3))
+            test.assertEqual(flags, [0, UNSET, 0])
+            side = np.flatnonzero(lateral(dot))
+            test.assertGreater(side.size, 0)
+            np.testing.assert_allclose(dot[side], 0.5, atol=1e-6)
+            # Samples of the upper box see the lower box's +y side face (and samples of the lower box's top
+            # face see the upper box's faces at the same product).
+            test.assertTrue(np.any(np.all(np.abs(gradient[side] - [0.0, 1.0, 0.0]) < 1e-6, axis=1)))
+
+            solver = tilted_box_on_edge(device, precision, 45.0)
+            state, control = solver.create_state(dt=2e-3), solver.create_control()
+            flags, dot, gradient = start_geometry(solver, state)
+            crossing = np.flatnonzero(dot > GUARD_ALIGNMENT)
+            test.assertGreater(crossing.size, 0)
+            np.testing.assert_allclose(dot[crossing], np.sqrt(0.5), atol=1e-6)
+            test.assertTrue(np.any(np.all(np.abs(gradient[crossing] - [0.0, 1.0, 0.0]) < 1e-6, axis=1)))
+            test.assertEqual(flags[0], 2)
+            test.assertIn(flags[1], crossing.tolist())
+            for repeat in (None, 1):
+                solver.step(state, state, control, dt=2e-3)
+                stats = solver.last_stats
+                test.assertTrue(stats.rolled_back)
+                test.assertIn("Invalid contact geometry", stats.failure_reason)
+                test.assertEqual((stats.variational.get("repeated_rollback") or {}).get("count"), repeat)
 
 
 def test_box_edge_impact_advances(test, device):
@@ -840,6 +900,7 @@ for _test in (
     test_clear_crossing_is_rejected_and_rolled_back,
     test_box_corner_past_a_thin_plate_is_rejected,
     test_one_step_through_a_thin_plate_is_not_caught,
+    test_tilted_face_beside_an_edge,
     test_tet_surface_lateral_samples_are_accepted,
     test_guard_compares_the_unit_dot_product,
     test_original_edge_poses_are_accepted,
