@@ -3928,11 +3928,11 @@
    "exempt": {
     "pr": {
      "reason": "no scene of its own: a report every pr case that rolls back twice from one input takes",
-     "approved": "Claude 2026-12-15, pending user review (S-005 PR-01)"
+     "approved": "user 2026-12-16"
     },
     "daily": {
      "reason": "no E2E of its own (S-005 added none); every daily job that rolls back takes the path",
-     "approved": "Claude 2026-12-15, pending user review (S-005 PR-01)"
+     "approved": "user 2026-12-16"
     }
    }
   },
@@ -3978,11 +3978,11 @@
    "exempt": {
     "pr": {
      "reason": "no case of its own: the unit tests are the only guard of the accepted lateral samples; the pr cases on the default policy (rigid-stack-short, tet-stack) check that scenes without such samples keep their gates",
-     "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
+     "approved": "user 2026-12-16"
     },
     "daily": {
      "reason": "no job of its own (S-006 added none): the 64-box stage job and the friction, spin-roll and tet-contact daily jobs run on the default policy and re-qualify it; a 100-step probe of the 64-box and incline scenes found no lateral sample in them",
-     "approved": "Claude 2026-12-15, pending user review (S-006 PR-01)"
+     "approved": "user 2026-12-16"
     }
    }
   }
