@@ -6,6 +6,7 @@
 import argparse
 import hashlib
 import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from .run_rigid_contact import (
     STEPS,
     bounding_radii,
     depths,
+    initial_rotations,
     judge,
     penetration_peaks,
     rotations,
@@ -35,10 +37,29 @@ CLOTH = {"sphere": 750, "sphere_mesh": 750, "table": 750, "pair": 1500, "self-fo
 RIGID = ("rigid-pile", "box-pair", "centered")
 #: Agreement of motions and depths recomputed from the recorded poses with the recorded values [m].
 REPLAY_TOLERANCE = 1e-12
+#: Unit-length tolerance of recorded quaternions, and their agreement with the preset at the start.
+QUATERNION_TOLERANCE = 1e-6
+#: Exit status of an invalid invocation, distinct from 2 (a missing run).
+USAGE_ERROR = 3
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(USAGE_ERROR, f"{self.prog}: error: {message}\n")
+
+
+def artifacts(folder):
+    """SHA256 of every file in a run directory, by relative path: the bytes a verdict judged."""
+    return {str(path.relative_to(folder)): digest(path) for path in sorted(folder.rglob("*")) if path.is_file()}
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest_bytes(path.read_bytes())
+
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def lines(path):
@@ -252,15 +273,24 @@ def check_rigid_setup(rows, energy, case, precision, device):
     previous = np.asarray(rows[0]["initial_position"], dtype=float)
     previous_q = np.asarray(rows[0]["initial_rotation"], dtype=float)
     positions = np.array([obj["pos"] for obj in objects], dtype=np.float32)
-    if not np.array_equal(previous, positions) or previous_q.shape != (len(objects), 4):
+    rotations0 = np.array(initial_rotations(objects), dtype=np.float32)
+    if (
+        not np.array_equal(previous, positions)
+        or previous_q.shape != rotations0.shape
+        or not np.allclose(previous_q, rotations0, rtol=0.0, atol=QUATERNION_TOLERANCE)
+    ):
         raise ValueError("Incorrect rigid initial positions or rotations")
     for row in rows:
         pos = np.asarray(row["position"], dtype=float)
         quat = np.asarray(row["rotation"], dtype=float)
         if pos.shape != previous.shape or not np.array_equal(pos[:, 2], row["z"]) or not np.isfinite(pos).all():
             raise ValueError("Missing or invalid rigid positions")
-        if quat.shape != previous_q.shape or not np.isfinite(quat).all():
-            raise ValueError("Missing or invalid rigid rotations")
+        if (
+            quat.shape != previous_q.shape
+            or not np.isfinite(quat).all()
+            or np.abs(np.linalg.norm(quat, axis=1) - 1.0).max() > QUATERNION_TOLERANCE
+        ):
+            raise ValueError("Missing, non-unit or invalid rigid rotations")
         if float(np.linalg.norm(pos - previous, axis=1).max()) != row["step_motion"]:
             raise ValueError("Inconsistent rigid motion")
         # Recomputed on another machine, matrix products may differ in the last bits.
@@ -315,7 +345,7 @@ def check_rigid(folder, case, precision, device):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__)
     parser.add_argument("case", choices=(*RIGID, *CLOTH, "localized_helix", "E2", "E3"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--precision", choices=("fp32", "fp64"))
@@ -340,10 +370,11 @@ def main(argv=None):
     if args.case in ("E2", "E3"):
         print(f"{args.case} " + " ".join(f"{key}={value}" for key, value in counts.items()))
     if args.output is not None:
+        rigid = [PRESET] if any(case in RIGID for case, *_ in runs) else []
         record = {
             "tool": "verify_contact_run",
             "case": args.case,
-            "identity": run_identity(newton.__file__, PRESET),
+            "identity": run_identity(newton.__file__, *rigid),
             "runs": [record for _, record in checked],
             "counts": counts,
             "exit": code,
@@ -360,6 +391,7 @@ def check_run(case, folder, precision, device):
         print(f"NOT_RUN {label}: missing run directory")
         record.update(result="NOT_RUN", reason="missing run directory")
         return 2, record
+    record["files"] = artifacts(folder)
     detail = None
     try:
         if case in RIGID:

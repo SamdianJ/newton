@@ -3,6 +3,8 @@
 
 """Regression checks for the contact and cable acceptance evidence."""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -17,11 +19,15 @@ from scripts.monolithic_reference.cable_benchmarks import CableBenchmark
 from scripts.monolithic_reference.cloth_contact_run import contact_totals
 from scripts.monolithic_reference.run_cable_benchmark import balance_peaks
 from scripts.monolithic_reference.run_rigid_contact import (
+    DT,
     PRESET,
+    STEPS,
     SURFACE_MOTION_LIMIT,
+    bounding_radii,
     depths,
     initial_rotations,
     judge,
+    penetration_peaks,
     rotations,
     setup,
     surface_motion,
@@ -83,10 +89,25 @@ class TestContactVerdict(unittest.TestCase):
             for case in verify_contact_run.RIGID:
                 for name in ("fp32", "fp64", "cuda-fp32"):
                     (root / f"{case}-{name}").mkdir()
+            (root / "rigid-pile-fp32" / "summary.json").write_text("{}")
             out = root / "verdict.json"
             with patch.object(verify_contact_run, "check_rigid", side_effect=[failed] + [detail] * 8):
                 self.assertEqual(verify_contact_run.main(["E3", folder, "--output", str(out)]), 1)
             record = json.loads(out.read_text())
+            # A changed run directory gives a different record.
+            (root / "rigid-pile-fp32" / "summary.json").write_text("{ }")
+            with patch.object(verify_contact_run, "check_rigid", side_effect=[failed] + [detail] * 8):
+                verify_contact_run.main(["E3", folder, "--output", str(out)])
+            changed = json.loads(out.read_text())
+            # Invalid invocations exit with their own status, not with that of a missing run.
+            for argv in (["E3", folder, "--device", "cpu"], ["box-pair", folder]):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        verify_contact_run.main(argv)
+                self.assertEqual(raised.exception.code, verify_contact_run.USAGE_ERROR)
+        self.assertEqual(record["runs"][0]["files"], {"summary.json": verify_contact_run.digest_bytes(b"{}")})
+        self.assertNotEqual(changed["runs"][0]["files"], record["runs"][0]["files"])
+        self.assertEqual(record["runs"][1]["files"], {})
         self.assertEqual(
             record["identity"], feature_verdict.run_identity(feature_verdict.ROOT / "newton/__init__.py", PRESET)
         )
@@ -96,6 +117,123 @@ class TestContactVerdict(unittest.TestCase):
         self.assertEqual(record["runs"][0]["result"], "FAIL")
         self.assertEqual(record["runs"][0]["reason"], "penetration:ball1-ground")
         self.assertTrue(all(run["stopped"] == [57] for run in record["runs"]))
+
+    def test_check_rigid_judges_recorded_runs(self):
+        """Judge a recorded run from its steps, and refuse a summary that disagrees with them."""
+        identity = {
+            "source_sha": "sha",
+            "tree": "tree",
+            "clean": True,
+            "code_sha256": "code",
+            "newton": "newton/__init__.py",
+            "inputs": {},
+        }
+        config = setup("box-pair", "cpu", "fp32")
+        objects = config["objects"]
+        radii = bounding_radii(objects)
+        p0 = np.asarray([o["pos"] for o in objects], dtype=np.float32).astype(float)
+        q0 = np.asarray(initial_rotations(objects), dtype=np.float32).astype(float)
+
+        def run(folder, *, sink=0.001, rows_edit=None, summary_edit=None):
+            """box2 falls onto box1 and comes to rest ``sink`` deep; box1 drifts so that every step advances."""
+            folder.mkdir()
+            rows, previous = [], p0
+            for k in range(1, STEPS + 1):
+                pos = p0.copy()
+                pos[0, 0] += 1e-6 * k
+                pos[1, 2] = max(0.2 - 0.002 * k, 0.11 + 0.04 - sink)
+                overlap, pairs = depths(pos, rotations(q0), objects)
+                rows.append(
+                    {
+                        "step": k,
+                        "energy": 1.0 - 0.001 * k,
+                        "penetration": max(pairs.values()),
+                        "penetration_pairs": pairs,
+                        "impact": bool(overlap >= 0),
+                        "position": pos.tolist(),
+                        "rotation": q0.tolist(),
+                        "z": pos[:, 2].tolist(),
+                        "step_motion": float(np.linalg.norm(pos - previous, axis=1).max()),
+                        "surface_motion": surface_motion(previous, q0, pos, q0, radii),
+                        "advanced": True,
+                        "converged": True,
+                        "rollback": False,
+                        "status": "success",
+                        "state_hash": f"{k:064x}",
+                    }
+                )
+                previous = pos
+            rows[0] |= {
+                "setup": config,
+                "initial_energy": 1.0,
+                "initial_position": p0.tolist(),
+                "initial_rotation": q0.tolist(),
+            }
+            if rows_edit is not None:
+                rows_edit(rows)
+            path = folder / "steps.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            failures = judge(rows, 1.0)
+            summary = {
+                "case": "box-pair",
+                "steps": STEPS,
+                "precision": "fp32",
+                "device": "cpu",
+                "use_cuda_graph": False,
+                "dt": DT,
+                "initial_energy": 1.0,
+                "source_sha": identity["source_sha"],
+                "identity": identity,
+                "identity_end": identity,
+                "steps_sha256": verify_contact_run.digest(path),
+                "converged": STEPS,
+                "rollbacks": [],
+                "stopped": [],
+                "failures": failures,
+                "penetration_peaks": penetration_peaks(rows),
+                "status": "FAIL" if failures else "COMPLETE",
+            }
+            if summary_edit is not None:
+                summary |= summary_edit
+            (folder / "summary.json").write_text(json.dumps(summary))
+            return verify_contact_run.check_run("box-pair", folder, "fp32", "cpu")
+
+        def repeat(rows):
+            rows[40]["state_hash"] = rows[39]["state_hash"]
+
+        def tamper(rows):
+            rows[40]["penetration_pairs"]["box1-box2"] -= 1e-6
+            rows[40]["penetration"] = max(rows[40]["penetration_pairs"].values())
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(verify_contact_run, "run_identity", return_value=identity),
+        ):
+            root = Path(tmp)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code, record = run(root / "clean")
+                self.assertEqual((code, record["result"]), (0, "PASS"), record.get("reason"))
+                self.assertEqual(record["penetration_peaks"]["box1-box2"]["step"], 26)
+                self.assertAlmostEqual(record["penetration_peaks"]["box1-box2"]["depth"], 0.001, places=6)
+                self.assertEqual(sorted(record["files"]), ["steps.jsonl", "summary.json"])
+                code, record = run(root / "deep", sink=0.003)
+                self.assertEqual((code, record["reason"]), (1, "penetration:box1-box2"))
+                code, record = run(root / "repeat", rows_edit=repeat)
+                self.assertEqual((code, record["reason"]), (1, "repeated state"))
+                disagree = "Summary disagrees with the recorded steps"
+                for name, kwargs, reason in (
+                    ("hidden", {"sink": 0.003, "summary_edit": {"failures": [], "status": "COMPLETE"}}, disagree),
+                    ("status", {"summary_edit": {"status": "FAIL"}}, disagree),
+                    ("mislabeled", {"sink": 0.003, "summary_edit": {"failures": ["energy increase"]}}, disagree),
+                    ("peaks", {"summary_edit": {"penetration_peaks": {}}}, disagree),
+                    ("stopped", {"summary_edit": {"stopped": [5]}}, disagree),
+                    ("converged", {"summary_edit": {"converged": STEPS - 1}}, disagree),
+                    ("tampered", {"rows_edit": tamper}, "Recorded contact depths differ from the recorded poses"),
+                ):
+                    with self.subTest(name=name):
+                        code, record = run(root / name, **kwargs)
+                        self.assertEqual((code, record["result"]), (1, "FAIL"))
+                        self.assertTrue(record["reason"].startswith(reason), record["reason"])
 
     def test_independent_depths_of_known_overlaps(self):
         """Separating axes and analytic distances give known depths, pair by pair."""
@@ -162,6 +300,11 @@ class TestContactVerdict(unittest.TestCase):
             {3: (capsule, general), 2: (capsule + general @ [0.064, 0.0, 0.0], None)},
             {"ball1-capsule1": (0.001, 0.0011)},
         )
+        # A non-finite pose is an error, not a depth of zero.
+        broken = p.copy()
+        broken[1, 2] = np.nan
+        with self.assertRaises(ValueError):
+            depths(broken, r, objects)
         # The ball's center inside box2: the depth saturates at the radius.
         case({2: ([0.3, 0.0, 0.3], None)}, {"ball1-box2": (0.04, 0.04)})
         # The capsule's end 2 mm into the ground; the bound adds half the axis sampling pitch (0.1 mm).
@@ -467,7 +610,18 @@ class TestContactVerdict(unittest.TestCase):
         for change in (
             {"initial_position": pos[:1]},
             {"initial_rotation": quat[:1]},
+            {"initial_rotation": [quat[1], quat[0]]},
+            # Swapped orientations recorded consistently through the first step: only the preset catches them.
+            {
+                "initial_rotation": [quat[1], quat[0]],
+                "rotation": [quat[1], quat[0]],
+                "penetration_pairs": depths(
+                    np.asarray(pos, dtype=float), rotations([quat[1], quat[0]]), config["objects"]
+                )[1],
+            },
             {"rotation": quat[:1]},
+            {"rotation": [[0.0, 0.0, 0.0, 0.0]] * 2},
+            {"rotation": [[0.0, 0.0, 0.0, 1.001], quat[1]]},
             {"step_motion": 1.0},
             {"surface_motion": 1e-9},
             {"z": [1.0, 2.0]},

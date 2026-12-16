@@ -25,8 +25,8 @@ PRESET = Path(__file__).with_name("fixtures") / "rigid_pile_v1.json"
 PENETRATION_LIMIT = 0.002
 #: Bound on the motion of any surface point of a body in one step [m]: the capsule's radius, the
 #: smallest half thickness in the pile. Two bodies then move by at most 50 mm relative to each other
-#: between published frames, less than the 130 mm of the thinnest pair (capsule and box2), so no body
-#: passes through another unseen; the ground is a half-space.
+#: between published frames, less than the 130 mm of the thinnest pairs (the capsule with box2 or with
+#: the ball), so no body passes through another unseen; the ground is a half-space.
 SURFACE_MOTION_LIMIT = 0.025
 #: Samples along the capsule axis. The depth bound adds half their spacing, since the distance to a
 #: solid is 1-Lipschitz.
@@ -154,6 +154,8 @@ def depths(p, r, objects):
                 pairs[f"{name}-{box}"] = float(radius - np.linalg.norm(outside, axis=1).min())
         reach = ball["radius"] + capsule["radius"] + pitch / 2
         pairs[f"{ball['id']}-{capsule['id']}"] = float(reach - np.linalg.norm(axis - p[2], axis=1).min())
+    if not np.isfinite([overlap, *pairs.values()]).all():
+        raise ValueError(f"Non-finite contact depth: {pairs}")
     return overlap, {name: max(0.0, depth) for name, depth in pairs.items()}
 
 
