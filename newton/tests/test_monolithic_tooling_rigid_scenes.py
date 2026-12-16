@@ -235,6 +235,49 @@ class TestRigidScenes(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["motion"][1], 0.09, places=12)
         self.assertEqual(run_rigid_scene.judge(rows, 1.0, limits, 2, passage), ["passage:prism-bracket"])
 
+    def test_rates_of_a_spinning_body(self):
+        """A turn by angle theta about a world axis n in one step of h records omega = sin(theta) n / h, the
+        solver's recovery. Omega in the body frame, a reversed sign, swapped poses or theta n / h are refused,
+        and each precision has its own tolerance."""
+
+        def turned(axis, angle, q):
+            # Hamilton product (xyzw) of the world-frame turn with q.
+            x1, y1, z1 = np.sin(0.5 * angle) * np.asarray(axis) / np.linalg.norm(axis)
+            w1 = np.cos(0.5 * angle)
+            x2, y2, z2, w2 = q
+            return [
+                w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+                w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            ]
+
+        h, angle = 1.0 / 120.0, 0.15
+        start = [[0.0, 0.0, 0.2], [0.1, -0.05, 0.3]]
+        velocity = [[0.3, 0.0, -1.0], [0.0, 0.2, 0.0]]
+        position = (np.asarray(start) + h * np.asarray(velocity)).tolist()
+        q0 = [[0.0, 0.0, 0.0, 1.0], [0.6 * np.sin(0.4), 0.0, 0.8 * np.sin(0.4), np.cos(0.4)]]
+        axes = [np.array([0.0, 0.0, 1.0]), np.array([1.0, -2.0, 0.5]) / np.linalg.norm([1.0, -2.0, 0.5])]
+        q1 = [turned(n, angle, q) for n, q in zip(axes, q0, strict=True)]
+        omega = [(np.sin(angle) / h * n).tolist() for n in axes]
+        row = {"position": position, "velocity": velocity, "omega": omega}
+        check, tolerance = verify_contact_run.check_scene_rates, verify_contact_run.RATE_TOLERANCE
+        check((start, q0), row, q1, h, tolerance["fp64"])
+        body = [(rigid_scenes.rotation(q).T @ w).tolist() for q, w in zip(q1, omega, strict=True)]
+        for name, previous, edit in (
+            ("body frame", (start, q0), {"omega": body}),
+            ("reversed", (start, q0), {"omega": (-np.asarray(omega)).tolist()}),
+            ("angle", (start, q0), {"omega": [(angle / h * n).tolist() for n in axes]}),
+            ("swapped", (start, q1), {}),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Recorded angular velocities differ"):
+                check(previous, row | edit, q0 if name == "swapped" else q1, h, tolerance["fp64"])
+        # A deviation of 2e-7 rad is FP32 rounding, not FP64 rounding.
+        off = row | {"omega": [omega[0], (np.asarray(omega[1]) + np.array([2e-7 / h, 0.0, 0.0])).tolist()]}
+        check((start, q0), off, q1, h, tolerance["fp32"])
+        with self.assertRaisesRegex(ValueError, "Recorded angular velocities differ"):
+            check((start, q0), off, q1, h, tolerance["fp64"])
+
     def test_inertia_matches_newton(self):
         """The scenes' own inertias equal Newton's for every shape kind they use, at their densities."""
         import warp as wp  # noqa: PLC0415
@@ -507,6 +550,11 @@ class TestRigidScenes(unittest.TestCase):
                     (
                         "graph",
                         {"rest": 0.001, "summary_edit": {"graph_replays": 0}},
+                        "Incorrect scene run configuration, state precision",
+                    ),
+                    (
+                        "graph flag",
+                        {"rest": 0.001, "summary_edit": {"graph_replays": True}},
                         "Incorrect scene run configuration, state precision",
                     ),
                 ):
