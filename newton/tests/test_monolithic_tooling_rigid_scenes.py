@@ -153,8 +153,16 @@ class TestRigidScenes(unittest.TestCase):
         limits = {"box-ground": 0.05}
         passage = {"box-pair": (0, 1, 0.1)}
         good = {"rollback": False, "converged": True, "status": "success", "energy": 1.0, "motion": [0.01, 0.02]}
-        rows = [good | {"step": k, "depths": {"box-ground": 0.001}} for k in range(1, 6)]
+        rows = [
+            good | {"step": k, "depths": {"box-ground": 0.001}, "separation": {"box-pair": 0.0}} for k in range(1, 6)
+        ]
+        rows[0] = rows[0] | {"initial_separation": {"box-pair": 0.0}}
         self.assertEqual(run_rigid_scene.judge(rows, 1.0, limits, 5, passage), [])
+        # A fast pair that stays far apart cannot have passed through each other.
+        far = [r | {"separation": {"box-pair": 0.5}} for r in rows]
+        far[0] = far[0] | {"initial_separation": {"box-pair": 0.5}}
+        far[2] = far[2] | {"motion": [0.06, 0.04]}
+        self.assertEqual(run_rigid_scene.judge(far, 1.0, limits, 5, passage), [])
         for change, failure in (
             ({"rollback": True, "converged": False, "status": "regularization_exhausted"}, "rollback"),
             ({"status": "nonfinite", "converged": False}, "inconsistent publication"),
@@ -166,6 +174,7 @@ class TestRigidScenes(unittest.TestCase):
             ({"motion": [0.06, 0.04]}, "passage:box-pair"),
             ({"motion": [float("nan"), 0.0]}, "invalid measurement"),
             ({"motion": None}, "invalid measurement"),
+            ({"separation": None}, "invalid measurement"),
         ):
             with self.subTest(change=change):
                 bad = rows.copy()
@@ -188,7 +197,79 @@ class TestRigidScenes(unittest.TestCase):
         np.testing.assert_allclose(geometry.motions((p, q), (moved, q)), [0.0, 0.005, 0.0], atol=1e-12)
         ramp = rigid_scenes.Geometry(rigid_scenes.setup("ball-ramp", "guard", "fp64", "cpu"))
         self.assertEqual(ramp.motions(([[0, 0, 0]], [q[0]]), ([[0, 0, 0.01]], [q[0]])), [0.0, 0.01])
-        self.assertEqual(ramp.passage_limits(), {"ramp-ball": (0, 1, 2 * (0.05 + 0.06))})
+        self.assertEqual(ramp.passage_limits(), {"ramp-ball": (0, 1, 2 * 0.06 - 2 * rigid_scenes.PITCH)})
+
+    def test_passage_through_a_plate_is_caught(self):
+        """A prism 15 mm into the top of the bracket's 40 mm foot, then 15 mm into its underside a step later,
+        has passed through it: neither frame is a crossing, the motion between them is a passage."""
+        config = rigid_scenes.setup("mixed-drop", "guard", "fp64", "cpu")
+        geometry = rigid_scenes.Geometry(config)
+        limits, passage = geometry.limits(), geometry.passage_limits()
+        lying = self.fixture["scenes"]["mixed-drop"]["bodies"][0]["quat"]
+        quats = [lying, [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+        bracket = [0.06, 0.0, 0.54]  # center of mass of the bracket with its origin at (0, 0, 0.5)
+        frames = [
+            [[3.0, 0.0, 0.5], [0.1, 0.0, 0.54 + 0.04 - 0.015], bracket],
+            [[3.0, 0.0, 0.5], [0.1, 0.0, 0.5 - 0.04 + 0.015], bracket],
+        ]
+        rows, previous = [], (frames[0], quats)
+        for step, frame in enumerate(frames, start=1):
+            origins = run_rigid_scene.origins(config, self.fixture, frame, quats)
+            depths = geometry.depths(*origins)
+            self.assertAlmostEqual(depths["prism-bracket"], 0.015, places=9)
+            motion = geometry.motions(previous, (frame, quats)) if step > 1 else [0.0, 0.0, 0.0]
+            rows.append(
+                {
+                    "step": step,
+                    "rollback": False,
+                    "converged": True,
+                    "status": "success",
+                    "energy": 0.0,
+                    "depths": depths,
+                    "motion": motion,
+                    "separation": geometry.separations(*origins),
+                }
+            )
+            previous = (frame, quats)
+        rows[0]["initial_separation"] = rows[0]["separation"]
+        self.assertAlmostEqual(rows[1]["motion"][1], 0.09, places=12)
+        self.assertEqual(run_rigid_scene.judge(rows, 1.0, limits, 2, passage), ["passage:prism-bracket"])
+
+    def test_runner_records_energy_and_state(self):
+        """Two CPU steps of ball-ramp: the initial energy is m g z0, the recorded state binds to the scene, and
+        a partial run exits with 2."""
+        fixture = self.fixture
+        ball = fixture["scenes"]["ball-ramp"]["bodies"][1]
+        mass = 800.0 * 4.0 / 3.0 * np.pi * 0.06**3
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["--scene", "ball-ramp", "--policy", "guard", "--precision", "fp64", "--device", "cpu"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = run_rigid_scene.main([*argv, "--steps", "2", "--output", str(out)])
+            summary = json.loads((out / "summary.json").read_text())
+            rows = [json.loads(line) for line in (out / "steps.jsonl").read_text().splitlines()]
+            row = rows[0]
+        self.assertEqual((code, summary["status"]), (2, "PARTIAL"))
+        self.assertEqual(
+            (summary["state_dtype"], summary["state_device"], summary["solver_graph"]), ("float64", "cpu", False)
+        )
+        self.assertAlmostEqual(summary["initial_energy"] / (mass * 9.81 * ball["pos"][2]), 1.0, places=6)
+        self.assertAlmostEqual(row["mass"][0] / mass, 1.0, places=6)
+        config = rigid_scenes.setup("ball-ramp", "guard", "fp64", "cpu")
+        verify_contact_run.check_scene_start(row, config, fixture)
+        # Replay the recorded steps, then refuse each recorded measure moved away from its state.
+        geometry = rigid_scenes.Geometry(config)
+        verify_contact_run.check_scene_rows(rows, config, fixture, geometry)
+        for key, name, reason in (
+            ("separation", "ramp-ball", "Recorded separations differ"),
+            ("depths", "ball-ground", "Recorded contact depths differ"),
+            ("motion", 1, "Recorded surface motions differ"),
+        ):
+            with self.subTest(key=key):
+                bad = json.loads(json.dumps(rows))
+                bad[1][key][name] += 1e-6
+                with self.assertRaisesRegex(ValueError, reason):
+                    verify_contact_run.check_scene_rows(bad, config, fixture, geometry)
 
     def test_rolling_acceleration(self):
         """Recover a constant acceleration along the ramp from the ball's positions."""
@@ -220,6 +301,18 @@ class TestRigidScenes(unittest.TestCase):
         quat = np.asarray(body["quat"])
         lowest = (rigid_scenes.Body(body, {}).samples @ rigid_scenes.rotation(quat).T)[:, 2].min()
 
+        a, b, c = 0.24, 0.16, 0.10
+        mass = [600.0 * a * b * c]
+        inertia = [np.diag([b * b + c * c, a * a + c * c, a * a + b * b]) * mass[0] / 12.0]
+        gravity = [0.0, 0.0, -9.81]
+        start = {
+            "initial_position": [[0.0, 0.0, 0.35]],
+            "initial_rotation": [quat.tolist()],
+            "initial_velocity": [[0.3, 0.0, 0.0]],
+            "initial_omega": [[1.0, -2.0, 0.5]],
+        }
+        initial = run_rigid_scene.energy_of(mass, inertia, gravity, *start.values())
+
         def run(folder, *, rest, rows_edit=None, summary_edit=None):
             folder.mkdir()
             rows, previous = [], ([[0.0, 0.0, 0.35]], [quat.tolist()])
@@ -236,23 +329,25 @@ class TestRigidScenes(unittest.TestCase):
                         "position": position,
                         "rotation": [quat.tolist()],
                         "velocity": [[0.0, 0.0, 0.0]],
-                        "energy": 1.0 - 0.001 * k,
+                        "omega": [[0.0, 0.0, 0.0]],
+                        "energy": run_rigid_scene.energy_of(
+                            mass, inertia, gravity, position, [quat], [[0.0] * 3], [[0.0] * 3]
+                        ),
                         "depths": geometry.depths(*run_rigid_scene.origins(config, self.fixture, position, [quat])),
                         "motion": geometry.motions(previous, (position, [quat.tolist()])),
+                        "separation": {},
                     }
                 )
                 previous = (position, [quat.tolist()])
-            rows[0] |= {
-                "setup": config,
-                "initial_energy": 1.0,
-                "initial_position": [[0.0, 0.0, 0.35]],
-                "initial_rotation": [quat.tolist()],
-            }
+            rows[0] |= json.loads(
+                json.dumps({"setup": config, "initial_energy": initial, "mass": mass, "gravity": gravity})
+            )
+            rows[0] |= json.loads(json.dumps(start | {"inertia": [inertia[0].tolist()], "initial_separation": {}}))
             if rows_edit is not None:
                 rows_edit(rows)
             path = folder / "steps.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            failures = run_rigid_scene.judge(rows, 1.0, limits, steps, geometry.passage_limits())
+            failures = run_rigid_scene.judge(rows, rows[0]["initial_energy"], limits, steps, geometry.passage_limits())
             summary = {
                 "scene": "box-drop",
                 "policy": "guard",
@@ -260,8 +355,12 @@ class TestRigidScenes(unittest.TestCase):
                 "device": "cuda:0",
                 "refine": 0.01,
                 "use_cuda_graph": True,
+                "solver_graph": True,
+                "state_dtype": "float32",
+                "state_device": "cuda:0",
                 "steps": steps,
-                "initial_energy": 1.0,
+                "initial_energy": rows[0]["initial_energy"],
+                "energy_rise_max": run_rigid_scene.rise(rows, rows[0]["initial_energy"]),
                 "identity": identity,
                 "identity_end": identity,
                 "steps_sha256": verify_contact_run.digest(path),
@@ -278,6 +377,16 @@ class TestRigidScenes(unittest.TestCase):
                 summary |= summary_edit
             (folder / "summary.json").write_text(json.dumps(summary))
             return verify_contact_run.check_run(case, folder, "fp32", "cuda:0")
+
+        def edit(path, value):
+            def change(rows):
+                *keys, last = path
+                target = rows
+                for key in keys:
+                    target = target[key]
+                target[last] = value(target[last])
+
+            return change
 
         def shift(rows):
             rows[50]["motion"][0] += 1e-6
@@ -304,6 +413,41 @@ class TestRigidScenes(unittest.TestCase):
                     ("stopped", {"rest": 0.001, "summary_edit": {"stopped": [[5, "x"]]}}, disagree),
                     ("tampered", {"rest": 0.001, "rows_edit": tamper}, "Recorded contact depths differ"),
                     ("motion", {"rest": 0.001, "rows_edit": shift}, "Recorded surface motions differ"),
+                    (
+                        "pose",
+                        {"rest": 0.001, "rows_edit": edit((0, "initial_position", 0, 2), lambda z: z + 1e-3)},
+                        "Initial scene pose differs",
+                    ),
+                    (
+                        "velocity",
+                        {"rest": 0.001, "rows_edit": edit((0, "initial_velocity", 0, 0), lambda v: 0.0)},
+                        "Initial scene velocities differ",
+                    ),
+                    (
+                        "mass",
+                        {"rest": 0.001, "rows_edit": edit((0, "mass", 0), lambda m: m * 1.01)},
+                        "Recorded masses differ",
+                    ),
+                    (
+                        "initial energy",
+                        {"rest": 0.001, "rows_edit": edit((0, "initial_energy"), lambda e: e + 1e-3)},
+                        "Recorded initial energy differs",
+                    ),
+                    (
+                        "energy",
+                        {"rest": 0.001, "rows_edit": edit((100, "energy"), lambda e: e - 1e-3)},
+                        "Recorded energy differs",
+                    ),
+                    (
+                        "bodies",
+                        {"rest": 0.001, "rows_edit": edit((100, "position"), lambda p: [*p, [0.0, 0.0, 0.0]])},
+                        "Missing or extra bodies",
+                    ),
+                    (
+                        "precision",
+                        {"rest": 0.001, "summary_edit": {"state_dtype": "float64"}},
+                        "Incorrect scene run configuration, state precision",
+                    ),
                 ):
                     with self.subTest(name=name):
                         code, record = run(root / name, **kwargs)

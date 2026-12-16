@@ -18,7 +18,8 @@ from .cable_benchmarks import RECIPES, check_metrics
 from .cloth_contact_run import contact_totals
 from .feature_verdict import run_identity, valid_publication, verdict
 from .rigid_scenes import FIXTURE as SCENES
-from .rigid_scenes import Geometry
+from .rigid_scenes import Geometry, centroid, volume
+from .rigid_scenes import rotation as quat_rotation
 from .rigid_scenes import setup as scene_setup
 from .run_cable_benchmark import balance_peaks, checkpoint_state, state_digest
 from .run_rigid_contact import (
@@ -35,10 +36,10 @@ from .run_rigid_contact import (
     surface_motion,
 )
 from .run_rigid_scene import CASES as SCENE_CASES
+from .run_rigid_scene import energy_of, rise, steps_of
 from .run_rigid_scene import judge as scene_judge
 from .run_rigid_scene import origins as scene_origins
 from .run_rigid_scene import peaks as scene_peaks
-from .run_rigid_scene import steps_of
 
 HERE = Path(__file__).resolve().parent
 CLOTH = {"sphere": 750, "sphere_mesh": 750, "table": 750, "pair": 1500, "self-fold": 1300}
@@ -47,6 +48,14 @@ RIGID = ("rigid-pile", "box-pair", "centered")
 REPLAY_TOLERANCE = 1e-12
 #: Unit-length tolerance of recorded quaternions, and their agreement with the preset at the start.
 QUATERNION_TOLERANCE = 1e-6
+#: Agreement of a scene run's initial pose with the scene [m, quaternion components] (FP32 rounding).
+INITIAL_TOLERANCE = 1e-6
+#: Agreement of a scene run's initial velocities with the scene [m/s, rad/s].
+VELOCITY_TOLERANCE = 1e-5
+#: Agreement of recorded masses with the scene's density times volume (relative).
+MASS_TOLERANCE = 1e-5
+#: Agreement of recomputed energies with the recorded ones [J].
+ENERGY_TOLERANCE = 1e-9
 #: Exit status of an invalid invocation, distinct from 2 (a missing run).
 USAGE_ERROR = 3
 
@@ -352,37 +361,71 @@ def check_rigid(folder, case, precision, device):
     return {"failures": failures, **detail}
 
 
-def check_scene(folder, case, precision, device):
-    """Check an E4 rigid scene run: identity, configuration, the recorded steps, contact depths recomputed
-    from the recorded poses, the judgement and its summary."""
-    scene, policy, refine = SCENE_CASES[case]
-    summary = json.loads((folder / "summary.json").read_text())
-    check_identity(summary, run_identity(newton.__file__, SCENES))
-    config = scene_setup(scene, policy, precision, device, refine)
-    path = folder / "steps.jsonl"
-    steps = steps_of(config)
-    if (
-        summary["scene"] != scene
-        or summary["policy"] != policy
-        or summary["precision"] != precision
-        or summary["device"] != device
-        or summary["refine"] != refine
-        or summary["use_cuda_graph"] is not config["use_cuda_graph"]
-        or summary["steps"] != steps
-        or summary["steps_sha256"] != digest(path)
+def check_scene_start(row, config, fixture):
+    """Bind a scene run's first row to the scene: initial centers of mass, orientations and velocities,
+    masses from the scene's density and the shapes' own volumes, gravity, positive definite inertias and
+    the initial energy recomputed from them. Returns masses, inertias and gravity."""
+    bodies = [b for b in config["spec"]["bodies"] if not b["static"]]
+    keys = ("initial_position", "initial_rotation", "initial_velocity", "initial_omega", "mass", "inertia", "gravity")
+    if any(row.get(key) is None for key in keys):
+        raise ValueError("Missing initial scene state or mass properties")
+    com, quat, velocity, omega, mass, inertia, gravity = (np.asarray(row[key], dtype=float) for key in keys)
+    n = len(bodies)
+    shapes = (com.shape, quat.shape, velocity.shape, omega.shape, mass.shape, inertia.shape, gravity.shape)
+    if shapes != ((n, 3), (n, 4), (n, 3), (n, 3), (n,), (n, 3, 3), (3,)):
+        raise ValueError("Initial scene state does not match the scene's dynamic bodies")
+    expected_quat = np.array([np.asarray(b["quat"], dtype=float) / np.linalg.norm(b["quat"]) for b in bodies])
+    expected_com = np.array(
+        [
+            np.asarray(b["pos"], dtype=float) + quat_rotation(b["quat"]) @ centroid(b["shape"], fixture["meshes"])
+            for b in bodies
+        ]
+    )
+    sign = np.where(np.sum(quat * expected_quat, axis=1) < 0, -1.0, 1.0)[:, None]
+    if not np.allclose(com, expected_com, rtol=0.0, atol=INITIAL_TOLERANCE) or not np.allclose(
+        quat * sign, expected_quat, rtol=0.0, atol=INITIAL_TOLERANCE
     ):
-        raise ValueError("Incorrect scene run configuration or trajectory digest")
-    rows = lines(path)
-    if not rows or rows[0].get("setup") != config or rows[0].get("initial_energy") != summary["initial_energy"]:
-        raise ValueError("Mismatched scene configuration or initial energy")
-    geometry = Geometry(config)
-    limits = geometry.limits()
-    fixture = json.loads(SCENES.read_bytes())
-    passage = geometry.passage_limits()
-    previous = (rows[0].get("initial_position"), rows[0].get("initial_rotation"))
-    if previous[0] is None or previous[1] is None:
-        raise ValueError("Missing initial scene pose")
+        raise ValueError("Initial scene pose differs from the scene")
+    lin = [b["lin_vel"] for b in bodies]
+    ang = [b["ang_vel"] for b in bodies]
+    if not np.allclose(velocity, lin, rtol=0.0, atol=VELOCITY_TOLERANCE) or not np.allclose(
+        omega, ang, rtol=0.0, atol=VELOCITY_TOLERANCE
+    ):
+        raise ValueError("Initial scene velocities differ from the scene")
+    density_mass = np.array([b["density"] * volume(b["shape"], fixture["meshes"]) for b in bodies])
+    if not np.allclose(mass, density_mass, rtol=MASS_TOLERANCE, atol=0.0):
+        raise ValueError("Recorded masses differ from the scene's densities and volumes")
+    # The Model keeps gravity in FP32.
+    if not np.allclose(gravity, config["spec"]["gravity"], rtol=1e-6, atol=0.0):
+        raise ValueError("Recorded gravity differs from the scene")
+    symmetric = np.allclose(inertia, np.swapaxes(inertia, 1, 2), rtol=1e-9, atol=0.0)
+    if not symmetric or not (np.linalg.eigvalsh(inertia) > 0).all():
+        raise ValueError("Recorded inertias are not symmetric positive definite")
+    energy = energy_of(mass, inertia, gravity, com, quat, velocity, omega)
+    if abs(energy - row["initial_energy"]) > ENERGY_TOLERANCE:
+        raise ValueError("Recorded initial energy differs from the initial state")
+    return mass, inertia, gravity
+
+
+def check_scene_rows(rows, config, fixture, geometry):
+    """Replay the recorded steps of a scene run: the first row binds to the scene (``check_scene_start``),
+    and every row's contact depths, surface motions, separations and energy are recomputed from its
+    recorded state and compared with what was recorded."""
+    mass, inertia, gravity = check_scene_start(rows[0], config, fixture)
+    previous = (rows[0]["initial_position"], rows[0]["initial_rotation"])
+    initial = geometry.separations(*scene_origins(config, fixture, *previous))
+    recorded = rows[0].get("initial_separation")
+    if (
+        not isinstance(recorded, dict)
+        or recorded.keys() != initial.keys()
+        or any(abs(value - recorded[name]) > REPLAY_TOLERANCE for name, value in initial.items())
+    ):
+        raise ValueError("Recorded initial separations differ from the initial pose")
+    count = len(previous[0])
+    shapes = (("position", (count, 3)), ("rotation", (count, 4)), ("velocity", (count, 3)), ("omega", (count, 3)))
     for row in rows:
+        if any(np.shape(row.get(key)) != shape for key, shape in shapes):
+            raise ValueError("Missing or extra bodies in a recorded scene step")
         quat = np.asarray(row["rotation"], dtype=float)
         if not np.isfinite(quat).all() or np.abs(np.linalg.norm(quat, axis=1) - 1.0).max() > QUATERNION_TOLERANCE:
             raise ValueError("Missing, non-unit or invalid scene rotations")
@@ -400,7 +443,51 @@ def check_scene(folder, case, precision, device):
             or any(abs(a - b) > REPLAY_TOLERANCE for a, b in zip(motion, recorded, strict=True))
         ):
             raise ValueError("Recorded surface motions differ from the recorded poses")
+        separation = geometry.separations(*scene_origins(config, fixture, row["position"], quat))
+        recorded = row.get("separation")
+        if (
+            not isinstance(recorded, dict)
+            or recorded.keys() != separation.keys()
+            or any(abs(value - recorded[name]) > REPLAY_TOLERANCE for name, value in separation.items())
+        ):
+            raise ValueError("Recorded separations differ from the recorded poses")
+        energy = energy_of(mass, inertia, gravity, row["position"], quat, row["velocity"], row["omega"])
+        if abs(energy - row["energy"]) > ENERGY_TOLERANCE:
+            raise ValueError("Recorded energy differs from the recorded state")
         previous = (row["position"], quat)
+
+
+def check_scene(folder, case, precision, device):
+    """Check an E4 rigid scene run: identity, configuration, the recorded steps, contact depths recomputed
+    from the recorded poses, the judgement and its summary."""
+    scene, policy, refine = SCENE_CASES[case]
+    summary = json.loads((folder / "summary.json").read_text())
+    check_identity(summary, run_identity(newton.__file__, SCENES))
+    config = scene_setup(scene, policy, precision, device, refine)
+    path = folder / "steps.jsonl"
+    steps = steps_of(config)
+    if (
+        summary["scene"] != scene
+        or summary["policy"] != policy
+        or summary["precision"] != precision
+        or summary["device"] != device
+        or summary["refine"] != refine
+        or summary["use_cuda_graph"] is not config["use_cuda_graph"]
+        or summary.get("solver_graph") is not config["use_cuda_graph"]
+        or summary.get("state_dtype") != {"fp32": "float32", "fp64": "float64"}[precision]
+        or summary.get("state_device") != device
+        or summary["steps"] != steps
+        or summary["steps_sha256"] != digest(path)
+    ):
+        raise ValueError("Incorrect scene run configuration, state precision or trajectory digest")
+    rows = lines(path)
+    if not rows or rows[0].get("setup") != config or rows[0].get("initial_energy") != summary["initial_energy"]:
+        raise ValueError("Mismatched scene configuration or initial energy")
+    geometry = Geometry(config)
+    limits = geometry.limits()
+    fixture = json.loads(SCENES.read_bytes())
+    passage = geometry.passage_limits()
+    check_scene_rows(rows, config, fixture, geometry)
     failures = scene_judge(rows, summary["initial_energy"], limits, steps, passage)
     detail = {
         "converged": sum(r["converged"] for r in rows),
@@ -412,6 +499,7 @@ def check_scene(folder, case, precision, device):
         summary["failures"] != failures
         or summary["limits"] != limits
         or summary.get("passage_limits") != {name: limit for name, (_, _, limit) in passage.items()}
+        or summary.get("energy_rise_max") != rise(rows, summary["initial_energy"])
         or summary["status"] != ("FAIL" if failures else "COMPLETE")
         or any(summary[key] != value for key, value in detail.items())
     ):

@@ -7,7 +7,8 @@ The scenes live in ``fixtures/rigid_drop_scenes_v1.json``. The measures here use
 never the solver's contact queries: each body is a union of convex parts (planes of a polytope, or a point
 or segment core with a radius), its surface is sampled every ``PITCH``, and the depth of a contact pair is
 the deepest sample of either body inside the other. For a part union the depth is the largest over the
-parts, a lower bound of the depth in the union.
+parts, a lower bound of the depth in the union: in the inner corner of the L bracket it can read 16.6 mm
+where the depth in the bracket is 23.4 mm, a place where no body crosses a plate.
 """
 
 import json
@@ -101,6 +102,21 @@ def centroid(shape, meshes):
     a, b, c = (vertices[triangles[:, k]] for k in range(3))
     volume = np.einsum("ij,ij->i", a, np.cross(b, c)) / 6.0
     return (volume[:, None] * (a + b + c) / 4.0).sum(axis=0) / volume.sum()
+
+
+def volume(shape, meshes):
+    """Volume of a shape [m^3], from its own geometry: analytic for box, ball and capsule, from the signed
+    tetrahedra of the triangle mesh for prisms and meshes."""
+    if shape["kind"] == "box":
+        return float(np.prod(np.asarray(shape["half_extents"], dtype=float)) * 8.0)
+    if shape["kind"] == "ball":
+        return float(4.0 / 3.0 * np.pi * shape["radius"] ** 3)
+    if shape["kind"] == "capsule":
+        r, h = shape["radius"], shape["half_height"]
+        return float(np.pi * r * r * 2.0 * h + 4.0 / 3.0 * np.pi * r**3)
+    vertices, triangles = shape_mesh(shape, meshes)
+    a, b, c = (vertices[triangles[:, k]] for k in range(3))
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
 
 
 def setup(scene, policy, precision, device, refine=0.0, fixture=None):
@@ -286,8 +302,9 @@ class Body:
         else:
             raise ValueError(f"{self.id}: unsupported shape {s['kind']!r}")
         self.half_thickness = float(half)
-        #: Distance of the farthest surface sample from the center of mass [m].
-        self.radius = float(np.linalg.norm(self.samples - centroid(s, meshes), axis=1).max())
+        #: Center of mass in the body frame [m], and the distance of the farthest surface sample from it [m].
+        self.center = centroid(s, meshes)
+        self.radius = float(np.linalg.norm(self.samples - self.center, axis=1).max())
 
     def depth(self, points):
         """Depth of world-frame points expressed in this body's frame inside the body (0 outside)."""
@@ -356,10 +373,12 @@ class Geometry:
 
     def passage_limits(self):
         """Pairs of bodies with the scene body indices and the relative surface motion per step at which one
-        could pass through the other between two published frames unseen: their thicknesses summed [m]. The
-        ground is a half-space and cannot be passed through."""
+        could pass through the other between two published frames unseen [m]. A pair may overlap by up to
+        the thinner half thickness at both frames without failing the crossing check, on opposite faces of
+        the other body, so a passage needs only 2 (hA + hB) - 2 min(hA, hB) = 2 max(hA, hB); less two
+        sample pitches for the sampled depths. The ground is a half-space and cannot be passed through."""
         return {
-            name: (i, j, 2.0 * (self.bodies[i].half_thickness + self.bodies[j].half_thickness))
+            name: (i, j, 2.0 * max(self.bodies[i].half_thickness, self.bodies[j].half_thickness) - 2.0 * PITCH)
             for name, i, j, _ in self.pairs
             if j is not None
         }
@@ -383,6 +402,19 @@ class Geometry:
             out.append(float(move + theta * body.radius))
             k += 1
         return out
+
+    def separations(self, origins, quaternions):
+        """Bounding-sphere gap of every pair of bodies [m]: the distance between their centers of mass less
+        both radii. Bodies whose gaps at both ends of a step exceed their summed motion did not meet."""
+        centers = [
+            np.asarray(p, dtype=float) + rotation(q) @ body.center
+            for body, p, q in zip(self.bodies, origins, quaternions, strict=True)
+        ]
+        return {
+            name: float(np.linalg.norm(centers[i] - centers[j]) - self.bodies[i].radius - self.bodies[j].radius)
+            for name, i, j, _ in self.pairs
+            if j is not None
+        }
 
     def limits(self):
         """Depth at which a pair counts as a crossing: the thinner body's half thickness [m]."""
