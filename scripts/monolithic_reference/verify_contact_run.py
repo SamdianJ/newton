@@ -17,6 +17,9 @@ import newton
 from .cable_benchmarks import RECIPES, check_metrics
 from .cloth_contact_run import contact_totals
 from .feature_verdict import run_identity, valid_publication, verdict
+from .rigid_scenes import FIXTURE as SCENES
+from .rigid_scenes import Geometry
+from .rigid_scenes import setup as scene_setup
 from .run_cable_benchmark import balance_peaks, checkpoint_state, state_digest
 from .run_rigid_contact import (
     DT,
@@ -31,6 +34,11 @@ from .run_rigid_contact import (
     setup,
     surface_motion,
 )
+from .run_rigid_scene import CASES as SCENE_CASES
+from .run_rigid_scene import judge as scene_judge
+from .run_rigid_scene import origins as scene_origins
+from .run_rigid_scene import peaks as scene_peaks
+from .run_rigid_scene import steps_of
 
 HERE = Path(__file__).resolve().parent
 CLOTH = {"sphere": 750, "sphere_mesh": 750, "table": 750, "pair": 1500, "self-fold": 1300}
@@ -344,15 +352,68 @@ def check_rigid(folder, case, precision, device):
     return {"failures": failures, **detail}
 
 
+def check_scene(folder, case, precision, device):
+    """Check an E4 rigid scene run: identity, configuration, the recorded steps, contact depths recomputed
+    from the recorded poses, the judgement and its summary."""
+    scene, policy, refine = SCENE_CASES[case]
+    summary = json.loads((folder / "summary.json").read_text())
+    check_identity(summary, run_identity(newton.__file__, SCENES))
+    config = scene_setup(scene, policy, precision, device, refine)
+    path = folder / "steps.jsonl"
+    steps = steps_of(config)
+    if (
+        summary["scene"] != scene
+        or summary["policy"] != policy
+        or summary["precision"] != precision
+        or summary["device"] != device
+        or summary["refine"] != refine
+        or summary["use_cuda_graph"] is not config["use_cuda_graph"]
+        or summary["steps"] != steps
+        or summary["steps_sha256"] != digest(path)
+    ):
+        raise ValueError("Incorrect scene run configuration or trajectory digest")
+    rows = lines(path)
+    if not rows or rows[0].get("setup") != config or rows[0].get("initial_energy") != summary["initial_energy"]:
+        raise ValueError("Mismatched scene configuration or initial energy")
+    geometry = Geometry(config)
+    limits = geometry.limits()
+    fixture = json.loads(SCENES.read_bytes())
+    for row in rows:
+        quat = np.asarray(row["rotation"], dtype=float)
+        if not np.isfinite(quat).all() or np.abs(np.linalg.norm(quat, axis=1) - 1.0).max() > QUATERNION_TOLERANCE:
+            raise ValueError("Missing, non-unit or invalid scene rotations")
+        depths = geometry.depths(*scene_origins(config, fixture, row["position"], quat))
+        recorded = row["depths"]
+        if recorded.keys() != depths.keys() or any(
+            abs(depth - recorded[name]) > REPLAY_TOLERANCE for name, depth in depths.items()
+        ):
+            raise ValueError("Recorded contact depths differ from the recorded poses")
+    failures = scene_judge(rows, summary["initial_energy"], limits, steps)
+    detail = {
+        "converged": sum(r["converged"] for r in rows),
+        "stopped": [[r["step"], r["reason"]] for r in rows if not r["converged"] and not r["rollback"]],
+        "rollbacks": [r["step"] for r in rows if r["rollback"]],
+        "penetration_peaks": scene_peaks(rows),
+    }
+    if (
+        summary["failures"] != failures
+        or summary["limits"] != limits
+        or summary["status"] != ("FAIL" if failures else "COMPLETE")
+        or any(summary[key] != value for key, value in detail.items())
+    ):
+        raise ValueError(f"Summary disagrees with the recorded steps: {failures}")
+    return {"failures": failures, **detail}
+
+
 def main(argv=None):
     parser = _Parser(description=__doc__)
-    parser.add_argument("case", choices=(*RIGID, *CLOTH, "localized_helix", "E2", "E3"))
+    parser.add_argument("case", choices=(*RIGID, *CLOTH, *SCENE_CASES, "localized_helix", "E2", "E3", "E4"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--precision", choices=("fp32", "fp64"))
     parser.add_argument("--device", choices=("cpu", "cuda:0"))
     parser.add_argument("--output", type=Path, help="write the verdict, bound to this checkout, as JSON")
     args = parser.parse_args(argv)
-    if args.case not in ("E2", "E3"):
+    if args.case not in ("E2", "E3", "E4"):
         if not args.precision or not args.device:
             parser.error("Single runs require --precision and --device")
         runs = [(args.case, args.folder, args.precision, args.device)]
@@ -360,6 +421,8 @@ def main(argv=None):
         parser.error("Group checks have fixed precisions and devices")
     elif args.case == "E2":
         runs = [(case, args.folder / f"cloth-{case}", "fp32", "cuda:0") for case in CLOTH]
+    elif args.case == "E4":
+        runs = [(case, args.folder / f"{case}-{p}", p, "cuda:0") for case in SCENE_CASES for p in ("fp32", "fp64")]
     else:
         runs = [(case, args.folder / f"{case}-{p}", p, "cpu") for case in RIGID for p in ("fp32", "fp64")]
         runs.extend((case, args.folder / f"{case}-cuda-fp32", "fp32", "cuda:0") for case in RIGID)
@@ -367,10 +430,11 @@ def main(argv=None):
     results = [code for code, _ in checked]
     counts = {"PASS": results.count(0), "FAIL": results.count(1), "NOT_RUN": results.count(2)}
     code = 1 if 1 in results else max(results)
-    if args.case in ("E2", "E3"):
+    if args.case in ("E2", "E3", "E4"):
         print(f"{args.case} " + " ".join(f"{key}={value}" for key, value in counts.items()))
     if args.output is not None:
         rigid = [PRESET] if any(case in RIGID for case, *_ in runs) else []
+        rigid += [SCENES] if any(case in SCENE_CASES for case, *_ in runs) else []
         record = {
             "tool": "verify_contact_run",
             "case": args.case,
@@ -398,6 +462,8 @@ def check_run(case, folder, precision, device):
             if device != "cpu" and precision != "fp32":
                 raise ValueError("Rigid GPU checks require FP32")
             detail = check_rigid(folder, case, precision, device)
+        elif case in SCENE_CASES:
+            detail = check_scene(folder, case, precision, device)
         elif device != "cuda:0" or precision != ("fp64" if case == "localized_helix" else "fp32"):
             raise ValueError("Incorrect device or precision")
         elif case == "localized_helix":
@@ -425,7 +491,9 @@ def check_run(case, folder, precision, device):
         peaks = " ".join(
             f"{name}={peak['depth']:.6g}@{peak['step']}" for name, peak in detail["penetration_peaks"].items()
         )
-        label = f"{label}: stopped={detail['stopped']} peaks {peaks}"
+        stopped = [s[0] if isinstance(s, list) else s for s in detail["stopped"]]
+        rollbacks = f" rollbacks={len(detail['rollbacks'])}" if detail.get("rollbacks") else ""
+        label = f"{label}: stopped={stopped}{rollbacks} peaks {peaks}"
         if detail["failures"]:
             print(f"FAIL {label} failures={detail['failures']}")
             record.update(result="FAIL", reason=", ".join(detail["failures"]))

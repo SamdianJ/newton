@@ -1,0 +1,439 @@
+{
+ "version": 1,
+ "note": "Rigid drop scenes of the Monolithic E2E E4 (P10c, RIGID-FREEZE-01 and RIGID-DIAG-01), maintained in this repository. Shapes, sizes, densities, poses (xyzw quaternions), initial velocities, gravity, dt, duration and friction were copied once on 2026-12-16 from the public scenes of the S06 task of the solver agent benchmark (verifier rules 6b028a3); nothing reads that project at run time. Prisms are generated here: a regular polygon of the given circumradius in the local xy plane, vertex 0 on +x, extruded along local z. Change a scene by adding a new version of this file.",
+ "settings": {
+  "contact_stiffness": 10000000.0,
+  "friction_velocity_scale": 0.01,
+  "publish_policy": "current_iterate",
+  "newton_max_iterations": 20,
+  "sdf_max_resolution": 64
+ },
+ "meshes": {
+  "lbracket": {
+   "vertices": [
+    [
+     0.0,
+     -0.05,
+     0.0
+    ],
+    [
+     0.16,
+     -0.05,
+     0.0
+    ],
+    [
+     0.16,
+     -0.05,
+     0.04
+    ],
+    [
+     0.04,
+     -0.05,
+     0.04
+    ],
+    [
+     0.04,
+     -0.05,
+     0.12
+    ],
+    [
+     0.0,
+     -0.05,
+     0.12
+    ],
+    [
+     0.0,
+     0.05,
+     0.0
+    ],
+    [
+     0.16,
+     0.05,
+     0.0
+    ],
+    [
+     0.16,
+     0.05,
+     0.04
+    ],
+    [
+     0.04,
+     0.05,
+     0.04
+    ],
+    [
+     0.04,
+     0.05,
+     0.12
+    ],
+    [
+     0.0,
+     0.05,
+     0.12
+    ]
+   ],
+   "triangles": [
+    [
+     0,
+     1,
+     2
+    ],
+    [
+     6,
+     8,
+     7
+    ],
+    [
+     0,
+     2,
+     3
+    ],
+    [
+     6,
+     9,
+     8
+    ],
+    [
+     0,
+     3,
+     5
+    ],
+    [
+     6,
+     11,
+     9
+    ],
+    [
+     3,
+     4,
+     5
+    ],
+    [
+     9,
+     11,
+     10
+    ],
+    [
+     0,
+     6,
+     7
+    ],
+    [
+     0,
+     7,
+     1
+    ],
+    [
+     1,
+     7,
+     8
+    ],
+    [
+     1,
+     8,
+     2
+    ],
+    [
+     2,
+     8,
+     9
+    ],
+    [
+     2,
+     9,
+     3
+    ],
+    [
+     3,
+     9,
+     10
+    ],
+    [
+     3,
+     10,
+     4
+    ],
+    [
+     4,
+     10,
+     11
+    ],
+    [
+     4,
+     11,
+     5
+    ],
+    [
+     5,
+     11,
+     6
+    ],
+    [
+     5,
+     6,
+     0
+    ]
+   ],
+   "parts": [
+    {
+     "kind": "box",
+     "center": [
+      0.08,
+      0.0,
+      0.02
+     ],
+     "half_extents": [
+      0.08,
+      0.05,
+      0.02
+     ]
+    },
+    {
+     "kind": "box",
+     "center": [
+      0.02,
+      0.0,
+      0.06
+     ],
+     "half_extents": [
+      0.02,
+      0.05,
+      0.06
+     ]
+    }
+   ]
+  }
+ },
+ "scenes": {
+  "ball-ramp": {
+   "gravity": [
+    0,
+    0,
+    -9.81
+   ],
+   "dt": 0.008333333333333333,
+   "duration": 2.0,
+   "mu": 0.5,
+   "ground": true,
+   "bodies": [
+    {
+     "id": "ramp",
+     "shape": {
+      "kind": "box",
+      "half_extents": [
+       0.6,
+       0.2,
+       0.05
+      ]
+     },
+     "density": 1000,
+     "pos": [
+      0,
+      0,
+      0.2
+     ],
+     "quat": [
+      0.0,
+      0.13052619222005157,
+      0.0,
+      0.9914448613738104
+     ],
+     "static": true,
+     "lin_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "ang_vel": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    {
+     "id": "ball",
+     "shape": {
+      "kind": "ball",
+      "radius": 0.06
+     },
+     "density": 800,
+     "pos": [
+      -0.4061965268688035,
+      0,
+      0.42472041118793186
+     ],
+     "quat": [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ],
+     "lin_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "ang_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "static": false
+    }
+   ]
+  },
+  "box-drop": {
+   "gravity": [
+    0,
+    0,
+    -9.81
+   ],
+   "dt": 0.008333333333333333,
+   "duration": 2.0,
+   "mu": 0.5,
+   "ground": true,
+   "bodies": [
+    {
+     "id": "box",
+     "shape": {
+      "kind": "box",
+      "half_extents": [
+       0.12,
+       0.08,
+       0.05
+      ]
+     },
+     "density": 600,
+     "pos": [
+      0,
+      0,
+      0.35
+     ],
+     "quat": [
+      0.09229595564125724,
+      0.09229595564125724,
+      0.0,
+      0.9914448613738104
+     ],
+     "lin_vel": [
+      0.3,
+      0,
+      0
+     ],
+     "ang_vel": [
+      1.0,
+      -2.0,
+      0.5
+     ],
+     "static": false
+    }
+   ]
+  },
+  "mixed-drop": {
+   "gravity": [
+    0,
+    0,
+    -9.81
+   ],
+   "dt": 0.008333333333333333,
+   "duration": 2.5,
+   "mu": 0.5,
+   "ground": true,
+   "bodies": [
+    {
+     "id": "capsule",
+     "shape": {
+      "kind": "capsule",
+      "radius": 0.04,
+      "half_height": 0.1
+     },
+     "density": 900,
+     "pos": [
+      0,
+      0,
+      0.1
+     ],
+     "quat": [
+      0.7071067811865475,
+      0.0,
+      0.0,
+      0.7071067811865476
+     ],
+     "lin_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "ang_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "static": false
+    },
+    {
+     "id": "prism",
+     "shape": {
+      "kind": "prism",
+      "sides": 5,
+      "radius": 0.06,
+      "half_height": 0.04
+     },
+     "density": 700,
+     "pos": [
+      0.02,
+      0.01,
+      0.3
+     ],
+     "quat": [
+      0.2073115513930332,
+      0.06219346541790996,
+      0.0,
+      0.9762960071199334
+     ],
+     "lin_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "ang_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "static": false
+    },
+    {
+     "id": "bracket",
+     "shape": {
+      "kind": "mesh",
+      "mesh": "lbracket"
+     },
+     "density": 500,
+     "pos": [
+      -0.06,
+      -0.02,
+      0.58
+     ],
+     "quat": [
+      0.06675549656427757,
+      0.33377748282138786,
+      0.03337774828213878,
+      0.9396926207859084
+     ],
+     "ang_vel": [
+      0,
+      0,
+      1.5
+     ],
+     "lin_vel": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "static": false
+    }
+   ]
+  }
+ }
+}
