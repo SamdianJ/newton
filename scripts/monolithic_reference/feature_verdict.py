@@ -291,7 +291,8 @@ def verdict(family, result, expect=None):
     if family == "cloth-observation" and "method" in record["run"]:
         method = record["run"]["method"]
         if data.setdefault("method", method) != method:
-            record.update(status="FAIL", reason="Cloth method differs from the manifest")
+            # A configuration that differs from the manifest is not a physical result.
+            record["reason"] = "Cloth method differs from the manifest"
             return record
     try:
         status, reason, gates = FAMILIES[family](data)

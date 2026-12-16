@@ -119,9 +119,11 @@ class TestContactVerdict(unittest.TestCase):
                     self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "FAIL")
 
             data.pop("attempted_requests")
-            for change in ({}, {"method": "off"}, {"method": "point-cloud"}):
+            for change in ({}, {"method": "point-cloud"}):
                 path.write_text(json.dumps(data | change))
                 self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "FAIL")
+            path.write_text(json.dumps(data | {"method": "off"}))
+            self.assertEqual(feature_verdict.verdict("cloth-observation", path)["status"], "ERROR")
 
     def test_intermediate_balance_peak_and_floor(self):
         """Find intermediate excesses and distinguish the two block floors."""

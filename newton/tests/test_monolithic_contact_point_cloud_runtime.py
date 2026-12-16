@@ -11,6 +11,7 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic.cloth_contact_point_cloud import _finish_query, _query_points
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -272,6 +273,66 @@ def test_dropped_contacts_roll_back(test, device):
         np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 
 
+def _box_beside_cloth(device, capacity):
+    """A box resting on the ground and a cloth triangle away from it, so that the shape and point-cloud pools
+    are both evaluated; ``capacity`` bounds the shape pool."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=builder.ShapeConfig(margin=0.0))
+    pose = wp.transform(wp.vec3(0.0, 0.0, 0.049), wp.quat_identity())
+    body = builder.add_link(xform=pose)
+    builder.add_articulation([builder.add_joint_free(body, parent_xform=pose)])
+    cfg = builder.ShapeConfig(density=1000.0, margin=0.0, has_particle_collision=False)
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    first = builder.particle_count
+    for x, y in ((-0.02, -0.02), (0.02, -0.02), (0.0, 0.02)):
+        builder.add_particle(wp.vec3(x + 2.0, y, 1.0), wp.vec3(0.0), 0.1)
+    face = builder.tri_count
+    builder.add_triangle(first, first + 1, first + 2, tri_ke=2, tri_ka=3, tri_kd=0, tri_drag=0, tri_lift=0)
+    points = np.asarray(builder.particle_q[first:], dtype=float)
+    builder.particle_mass[first:] = [np.linalg.norm(np.cross(points[1] - points[0], points[2] - points[0])) / 6] * 3
+    model = builder.finalize(device=device)
+    return SolverMonolithic(
+        model,
+        cloth_inputs=[
+            SolverMonolithic.ClothInput(triangle_ids=(face,), bending=(1, 1), thickness=0.01, surface_density=1)
+        ],
+        cloth_contact={"inter": False, "radius": 1 / 64},
+        contact_factor_capacity=capacity,
+        mass_mode="lumped",
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e7,
+        use_cuda_graph=False,
+    )
+
+
+def test_shape_drops_are_counted(test, device):
+    """Count every shape pool evaluation of a step and its dropped contacts, also when they roll the step back."""
+    solver = _box_beside_cloth(device, None)
+    state = solver.create_state(dt=0.002)
+    solver.step(state, state, solver.create_control(), dt=0.002)
+    test.assertEqual(solver.last_stats.status, solver.Status.SUCCESS)
+    shape = solver.last_stats.variational["shape_contact_counts"]
+    cloth = solver.last_stats.variational["cloth_contact_counts"]
+    test.assertEqual(shape["dropped"], 0)
+    test.assertGreater(shape["peak_requested"], 1)
+    test.assertGreater(shape["evaluations"], 0)
+    # Both pools are evaluated at every evaluation of this scene, which has no reference evaluation.
+    test.assertEqual(shape["evaluations"], cloth["evaluations"])
+
+    solver = _box_beside_cloth(device, 1)
+    state = solver.create_state(dt=0.002)
+    before = snapshot(state)
+    with test.assertWarns(RuntimeWarning):
+        solver.step(state, state, solver.create_control(), dt=0.002)
+    test.assertEqual(solver.last_stats.status, solver.Status.CONTACT_OVERFLOW)
+    test.assertTrue(solver.last_stats.rolled_back)
+    shape = solver.last_stats.variational["shape_contact_counts"]
+    test.assertEqual(shape["evaluations"], 1)
+    test.assertGreater(shape["dropped"], 0)
+    for key, value in before.items():
+        np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
+
+
 class TestPointCloudRuntime(unittest.TestCase):
     pass
 
@@ -283,6 +344,7 @@ for _test in (
     test_point_cloud_evaluation_reads_back_once,
     test_point_cloud_status_selects_the_failure,
     test_dropped_contacts_roll_back,
+    test_shape_drops_are_counted,
 ):
     add_function_test(TestPointCloudRuntime, _test.__name__, _test, devices=devices)
 for _precision in SolverMonolithic.Precision:

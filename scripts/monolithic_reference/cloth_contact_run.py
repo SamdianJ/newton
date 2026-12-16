@@ -139,8 +139,11 @@ def contact_totals(rows):
     for counts in rows:
         if not isinstance(counts, dict):
             continue
-        # A shape overflow aborts before the point-cloud producer. Keep known
-        # losses even when the request cannot count towards full coverage.
+        # The solver judges the shape and point-cloud pools together after the
+        # evaluation; a failing shape judgement stops the judges after it, so the
+        # point-cloud counts of that request can be missing although the cloth
+        # was evaluated. Keep known losses even when the request cannot count
+        # towards full coverage.
         for name in totals:
             value = counts.get(name)
             if type(value) is int and value >= 0:

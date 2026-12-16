@@ -578,6 +578,7 @@
      "TestPointCloudRuntime.test_query_counter_limits_cpu",
      "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_eager_cpu",
      "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_eager_cpu",
+     "TestPointCloudRuntime.test_shape_drops_are_counted_cpu",
      "TestPointCloudSelfContact.test_recorded_reference_far_local_fold",
      "TestPointCloudSelfContact.test_reference_far_incident_node_candidate",
      "TestPointCloudSelfContact.test_repeated_support_force_residual_and_psd",
@@ -615,7 +616,8 @@
      "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_eager_cuda_0",
      "TestPointCloudRuntime.test_self_contact_lifecycle_fp32_graph_cuda_0",
      "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_eager_cuda_0",
-     "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_graph_cuda_0"
+     "TestPointCloudRuntime.test_self_contact_lifecycle_fp64_graph_cuda_0",
+     "TestPointCloudRuntime.test_shape_drops_are_counted_cuda_0"
     ]
    },
    "pr": [
