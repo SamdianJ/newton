@@ -378,6 +378,10 @@ def check_scene(folder, case, precision, device):
     geometry = Geometry(config)
     limits = geometry.limits()
     fixture = json.loads(SCENES.read_bytes())
+    passage = geometry.passage_limits()
+    previous = (rows[0].get("initial_position"), rows[0].get("initial_rotation"))
+    if previous[0] is None or previous[1] is None:
+        raise ValueError("Missing initial scene pose")
     for row in rows:
         quat = np.asarray(row["rotation"], dtype=float)
         if not np.isfinite(quat).all() or np.abs(np.linalg.norm(quat, axis=1) - 1.0).max() > QUATERNION_TOLERANCE:
@@ -388,7 +392,16 @@ def check_scene(folder, case, precision, device):
             abs(depth - recorded[name]) > REPLAY_TOLERANCE for name, depth in depths.items()
         ):
             raise ValueError("Recorded contact depths differ from the recorded poses")
-    failures = scene_judge(rows, summary["initial_energy"], limits, steps)
+        motion = geometry.motions(previous, (row["position"], quat))
+        recorded = row.get("motion")
+        if (
+            not isinstance(recorded, list)
+            or len(recorded) != len(motion)
+            or any(abs(a - b) > REPLAY_TOLERANCE for a, b in zip(motion, recorded, strict=True))
+        ):
+            raise ValueError("Recorded surface motions differ from the recorded poses")
+        previous = (row["position"], quat)
+    failures = scene_judge(rows, summary["initial_energy"], limits, steps, passage)
     detail = {
         "converged": sum(r["converged"] for r in rows),
         "stopped": [[r["step"], r["reason"]] for r in rows if not r["converged"] and not r["rollback"]],
@@ -398,6 +411,7 @@ def check_scene(folder, case, precision, device):
     if (
         summary["failures"] != failures
         or summary["limits"] != limits
+        or summary.get("passage_limits") != {name: limit for name, (_, _, limit) in passage.items()}
         or summary["status"] != ("FAIL" if failures else "COMPLETE")
         or any(summary[key] != value for key, value in detail.items())
     ):

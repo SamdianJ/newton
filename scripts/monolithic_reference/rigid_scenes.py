@@ -286,6 +286,8 @@ class Body:
         else:
             raise ValueError(f"{self.id}: unsupported shape {s['kind']!r}")
         self.half_thickness = float(half)
+        #: Distance of the farthest surface sample from the center of mass [m].
+        self.radius = float(np.linalg.norm(self.samples - centroid(s, meshes), axis=1).max())
 
     def depth(self, points):
         """Depth of world-frame points expressed in this body's frame inside the body (0 outside)."""
@@ -350,6 +352,36 @@ class Geometry:
             if not np.isfinite(depth):
                 raise ValueError(f"Non-finite depth of {name}")
             out[name] = depth
+        return out
+
+    def passage_limits(self):
+        """Pairs of bodies with the scene body indices and the relative surface motion per step at which one
+        could pass through the other between two published frames unseen: their thicknesses summed [m]. The
+        ground is a half-space and cannot be passed through."""
+        return {
+            name: (i, j, 2.0 * (self.bodies[i].half_thickness + self.bodies[j].half_thickness))
+            for name, i, j, _ in self.pairs
+            if j is not None
+        }
+
+    def motions(self, previous, current):
+        """Bound on each scene body's largest surface-point motion between two poses, ``|dc| + theta r`` [m]:
+        ``previous`` and ``current`` are (centers of mass, xyzw quaternions) of the dynamic bodies in order;
+        static bodies do not move."""
+        (p0, q0), (p1, q1) = previous, current
+        out, k = [], 0
+        for body in self.bodies:
+            if body.static:
+                out.append(0.0)
+                continue
+            a, b = np.asarray(q0[k], dtype=float), np.asarray(q1[k], dtype=float)
+            a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+            w = float(a @ b)
+            v = a[3] * b[:3] - b[3] * a[:3] - np.cross(a[:3], b[:3])
+            theta = 2.0 * np.arctan2(np.linalg.norm(v), abs(w))
+            move = np.linalg.norm(np.asarray(p1[k], dtype=float) - np.asarray(p0[k], dtype=float))
+            out.append(float(move + theta * body.radius))
+            k += 1
         return out
 
     def limits(self):

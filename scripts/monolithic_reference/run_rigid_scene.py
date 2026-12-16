@@ -52,8 +52,9 @@ def origins(config, fixture, positions, quaternions):
     return [p for p, _ in out], [q for _, q in out]
 
 
-def judge(rows, initial_energy, limits, steps):
-    """Physical or completeness failures of a recorded trajectory."""
+def judge(rows, initial_energy, limits, steps, passage):
+    """Physical or completeness failures of a recorded trajectory. ``limits`` are the crossing depths of the
+    pairs, ``passage`` the pairs' body indices and the relative motion per step that could hide a passage."""
     failures = []
     if [r["step"] for r in rows] != list(range(1, steps + 1)):
         failures.append("incomplete")
@@ -72,6 +73,11 @@ def judge(rows, initial_energy, limits, steps):
         if row["energy"] > initial_energy:
             failures.append("energy increase")
         failures.extend(f"crossing:{name}" for name, depth in depths.items() if depth >= limits[name])
+        motion = row.get("motion")
+        if not isinstance(motion, list) or not np.isfinite(motion).all() or min(motion, default=0.0) < 0:
+            failures.append("invalid measurement")
+            continue
+        failures.extend(f"passage:{name}" for name, (i, j, limit) in passage.items() if motion[i] + motion[j] >= limit)
     return sorted(set(failures))
 
 
@@ -151,12 +157,13 @@ def main(argv=None):
     limits = geometry.limits()
     state, control = solver.create_state(dt=config["spec"]["dt"]), solver.create_control()
     com, q, _, _, initial = measure(model, solver, state, slot_of, dynamic)
+    start = (com, q)
     rows = []
     with (args.output / "steps.jsonl").open("w") as stream:
         for step in range(1, steps + 1):
             solver.step(state, state, control, dt=config["spec"]["dt"])
             stats = solver.last_stats
-            previous = com
+            previous, previous_q = com, q
             com, q, v, w, energy = measure(model, solver, state, slot_of, dynamic)
             row = {
                 "step": step,
@@ -172,16 +179,20 @@ def main(argv=None):
                 "velocity": v.tolist(),
                 "omega": w.tolist(),
                 "moved": float(np.linalg.norm(com - previous, axis=1).max()),
+                "motion": geometry.motions((previous, previous_q), (com, q)),
                 "energy": energy,
                 "depths": geometry.depths(*origins(config, fixture, com, q)),
             }
             if step == 1:
                 row["setup"] = config
                 row["initial_energy"] = initial
+                row["initial_position"] = start[0].tolist()
+                row["initial_rotation"] = start[1].tolist()
             stream.write(json.dumps(row, allow_nan=False) + "\n")
             stream.flush()
             rows.append(row)
-    failures = judge(rows, initial, limits, total)
+    passage = geometry.passage_limits()
+    failures = judge(rows, initial, limits, total, passage)
     summary = {
         "scene": args.scene,
         "policy": args.policy,
@@ -201,6 +212,7 @@ def main(argv=None):
         "first_rollback": next((r["reason"] for r in rows if r["rollback"]), None),
         "failures": failures,
         "limits": limits,
+        "passage_limits": {name: limit for name, (_, _, limit) in passage.items()},
         "penetration_peaks": peaks(rows),
         "final_speed": float(np.linalg.norm(np.asarray(rows[-1]["velocity"]), axis=1).max()),
         "rolling": rolling(config, rows),
