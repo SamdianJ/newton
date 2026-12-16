@@ -17,11 +17,24 @@ from .cable_benchmarks import RECIPES, check_metrics
 from .cloth_contact_run import contact_totals
 from .feature_verdict import run_identity, valid_publication, verdict
 from .run_cable_benchmark import balance_peaks, checkpoint_state, state_digest
-from .run_rigid_contact import DT, PRESET, STEPS, judge, setup
+from .run_rigid_contact import (
+    DT,
+    PRESET,
+    STEPS,
+    bounding_radii,
+    depths,
+    judge,
+    penetration_peaks,
+    rotations,
+    setup,
+    surface_motion,
+)
 
 HERE = Path(__file__).resolve().parent
 CLOTH = {"sphere": 750, "sphere_mesh": 750, "table": 750, "pair": 1500, "self-fold": 1300}
 RIGID = ("rigid-pile", "box-pair", "centered")
+#: Agreement of motions and depths recomputed from the recorded poses with the recorded values [m].
+REPLAY_TOLERANCE = 1e-12
 
 
 def digest(path):
@@ -229,21 +242,40 @@ def check_helix(folder):
 
 
 def check_rigid_setup(rows, energy, case, precision, device):
-    """Reconstruct displacements and bind the control or impact case inside the hashed steps."""
+    """Reconstruct motions and contact depths from the recorded poses and bind the control or impact case
+    inside the hashed steps."""
     expected = setup(case, device, precision)
     if not rows or rows[0].get("setup") != expected or rows[0]["initial_energy"] != energy:
         raise ValueError("Mismatched initial state or rigid configuration")
+    objects = expected["objects"]
+    radii = bounding_radii(objects)
     previous = np.asarray(rows[0]["initial_position"], dtype=float)
-    positions = np.array([obj["pos"] for obj in expected["objects"]], dtype=np.float32)
-    if not np.array_equal(previous, positions):
-        raise ValueError("Incorrect rigid initial positions")
+    previous_q = np.asarray(rows[0]["initial_rotation"], dtype=float)
+    positions = np.array([obj["pos"] for obj in objects], dtype=np.float32)
+    if not np.array_equal(previous, positions) or previous_q.shape != (len(objects), 4):
+        raise ValueError("Incorrect rigid initial positions or rotations")
     for row in rows:
         pos = np.asarray(row["position"], dtype=float)
+        quat = np.asarray(row["rotation"], dtype=float)
         if pos.shape != previous.shape or not np.array_equal(pos[:, 2], row["z"]) or not np.isfinite(pos).all():
             raise ValueError("Missing or invalid rigid positions")
+        if quat.shape != previous_q.shape or not np.isfinite(quat).all():
+            raise ValueError("Missing or invalid rigid rotations")
         if float(np.linalg.norm(pos - previous, axis=1).max()) != row["step_motion"]:
             raise ValueError("Inconsistent rigid motion")
-        previous = pos
+        # Recomputed on another machine, matrix products may differ in the last bits.
+        if abs(surface_motion(previous, previous_q, pos, quat, radii) - row["surface_motion"]) > REPLAY_TOLERANCE:
+            raise ValueError("Inconsistent rigid surface motion")
+        overlap, pairs = depths(pos, rotations(quat), objects)
+        recorded = row["penetration_pairs"]
+        if (
+            not isinstance(recorded, dict)
+            or recorded.keys() != pairs.keys()
+            or any(abs(depth - recorded[name]) > REPLAY_TOLERANCE for name, depth in pairs.items())
+            or (overlap >= 0) is not row["impact"]
+        ):
+            raise ValueError("Recorded contact depths differ from the recorded poses")
+        previous, previous_q = pos, quat
 
 
 def check_rigid(folder, case, precision, device):
@@ -265,16 +297,21 @@ def check_rigid(folder, case, precision, device):
     rows = lines(path)
     check_rigid_setup(rows, summary["initial_energy"], case, precision, device)
     failures = judge(rows, summary["initial_energy"])
+    detail = {
+        "converged": sum(r["converged"] for r in rows),
+        "stopped": [r["step"] for r in rows if not r["converged"] and not r["rollback"]],
+        "rollbacks": [r["step"] for r in rows if r["rollback"]],
+        "penetration_peaks": penetration_peaks(rows),
+    }
     if (
-        failures
-        or summary["status"] != "COMPLETE"
-        or summary["failures"]
-        or summary["rollbacks"]
-        or summary["converged"] != sum(r["converged"] for r in rows)
-        or summary["stopped"] != [r["step"] for r in rows if not r["converged"]]
-        or len({r["state_hash"] for r in rows}) != STEPS
+        summary["failures"] != failures
+        or summary["status"] != ("FAIL" if failures else "COMPLETE")
+        or any(summary[key] != value for key, value in detail.items())
     ):
-        raise ValueError(f"Failed rigid trajectory or inconsistent summary: {failures}")
+        raise ValueError(f"Summary disagrees with the recorded steps: {failures}")
+    if len({r["state_hash"] for r in rows}) != STEPS:
+        failures = sorted({*failures, "repeated state"})
+    return {"failures": failures, **detail}
 
 
 def main(argv=None):
@@ -283,34 +320,52 @@ def main(argv=None):
     parser.add_argument("folder", type=Path)
     parser.add_argument("--precision", choices=("fp32", "fp64"))
     parser.add_argument("--device", choices=("cpu", "cuda:0"))
+    parser.add_argument("--output", type=Path, help="write the verdict, bound to this checkout, as JSON")
     args = parser.parse_args(argv)
     if args.case not in ("E2", "E3"):
         if not args.precision or not args.device:
             parser.error("Single runs require --precision and --device")
-        return check_run(args.case, args.folder, args.precision, args.device)
-
-    if args.precision or args.device:
+        runs = [(args.case, args.folder, args.precision, args.device)]
+    elif args.precision or args.device:
         parser.error("Group checks have fixed precisions and devices")
-    if args.case == "E2":
-        runs = [(case, f"cloth-{case}", "fp32", "cuda:0") for case in CLOTH]
+    elif args.case == "E2":
+        runs = [(case, args.folder / f"cloth-{case}", "fp32", "cuda:0") for case in CLOTH]
     else:
-        runs = [(case, f"{case}-{p}", p, "cpu") for case in RIGID for p in ("fp32", "fp64")]
-        runs.extend((case, f"{case}-cuda-fp32", "fp32", "cuda:0") for case in RIGID)
-    results = [check_run(case, args.folder / name, p, d) for case, name, p, d in runs]
-    print(f"{args.case} PASS={results.count(0)} FAIL={results.count(1)} NOT_RUN={results.count(2)}")
-    return 1 if 1 in results else max(results)
+        runs = [(case, args.folder / f"{case}-{p}", p, "cpu") for case in RIGID for p in ("fp32", "fp64")]
+        runs.extend((case, args.folder / f"{case}-cuda-fp32", "fp32", "cuda:0") for case in RIGID)
+    checked = [check_run(case, folder, p, d) for case, folder, p, d in runs]
+    results = [code for code, _ in checked]
+    counts = {"PASS": results.count(0), "FAIL": results.count(1), "NOT_RUN": results.count(2)}
+    code = 1 if 1 in results else max(results)
+    if args.case in ("E2", "E3"):
+        print(f"{args.case} " + " ".join(f"{key}={value}" for key, value in counts.items()))
+    if args.output is not None:
+        record = {
+            "tool": "verify_contact_run",
+            "case": args.case,
+            "identity": run_identity(newton.__file__, PRESET),
+            "runs": [record for _, record in checked],
+            "counts": counts,
+            "exit": code,
+        }
+        args.output.write_text(json.dumps(record, allow_nan=False, indent=2) + "\n")
+    return code
 
 
 def check_run(case, folder, precision, device):
+    """Check one replay: 0 PASS, 1 FAIL, 2 NOT_RUN, with a record of the result and its reasons."""
     label = f"{case} {precision} {device}"
+    record = {"case": case, "folder": str(folder), "precision": precision, "device": device}
     if not folder.is_dir():
         print(f"NOT_RUN {label}: missing run directory")
-        return 2
+        record.update(result="NOT_RUN", reason="missing run directory")
+        return 2, record
+    detail = None
     try:
         if case in RIGID:
             if device != "cpu" and precision != "fp32":
                 raise ValueError("Rigid GPU checks require FP32")
-            check_rigid(folder, case, precision, device)
+            detail = check_rigid(folder, case, precision, device)
         elif device != "cuda:0" or precision != ("fp64" if case == "localized_helix" else "fp32"):
             raise ValueError("Incorrect device or precision")
         elif case == "localized_helix":
@@ -331,9 +386,21 @@ def check_run(case, folder, precision, device):
         zipfile.BadZipFile,
     ) as error:
         print(f"FAIL {label}: {error}")
-        return 1
+        record.update(result="FAIL", reason=str(error))
+        return 1, record
+    if detail is not None:
+        record.update(detail)
+        peaks = " ".join(
+            f"{name}={peak['depth']:.6g}@{peak['step']}" for name, peak in detail["penetration_peaks"].items()
+        )
+        label = f"{label}: stopped={detail['stopped']} peaks {peaks}"
+        if detail["failures"]:
+            print(f"FAIL {label} failures={detail['failures']}")
+            record.update(result="FAIL", reason=", ".join(detail["failures"]))
+            return 1, record
     print(f"PASS {label}")
-    return 0
+    record["result"] = "PASS"
+    return 0, record
 
 
 if __name__ == "__main__":

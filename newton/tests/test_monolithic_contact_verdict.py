@@ -16,7 +16,17 @@ from scripts.monolithic_reference import feature_verdict, verify_contact_run
 from scripts.monolithic_reference.cable_benchmarks import CableBenchmark
 from scripts.monolithic_reference.cloth_contact_run import contact_totals
 from scripts.monolithic_reference.run_cable_benchmark import balance_peaks
-from scripts.monolithic_reference.run_rigid_contact import judge, setup
+from scripts.monolithic_reference.run_rigid_contact import (
+    PRESET,
+    SURFACE_MOTION_LIMIT,
+    depths,
+    initial_rotations,
+    judge,
+    rotations,
+    setup,
+    surface_motion,
+    thinnest,
+)
 from scripts.monolithic_reference.verify_contact_run import check_cloth_rows, check_identity, check_rigid_setup
 
 
@@ -49,13 +59,130 @@ class TestContactVerdict(unittest.TestCase):
             for case in verify_contact_run.RIGID:
                 for precision in ("fp32", "fp64"):
                     (root / f"{case}-{precision}").mkdir()
-            with patch.object(verify_contact_run, "check_rigid") as check:
+            detail = {"failures": [], "converged": 68, "stopped": [], "rollbacks": [], "penetration_peaks": {}}
+            with patch.object(verify_contact_run, "check_rigid", return_value=detail) as check:
                 self.assertEqual(verify_contact_run.main(["E3", folder]), 2)
                 for case in verify_contact_run.RIGID:
                     (root / f"{case}-cuda-fp32").mkdir()
                 self.assertEqual(verify_contact_run.main(["E3", folder]), 0)
                 self.assertEqual(check.call_count, 15)
                 check.assert_any_call(root / "rigid-pile-cuda-fp32", "rigid-pile", "fp32", "cuda:0")
+
+    def test_verdict_record_binds_identity(self):
+        """Write the group verdict with the checkout's identity, each run's result and its stopped steps."""
+        detail = {
+            "failures": [],
+            "converged": 67,
+            "stopped": [57],
+            "rollbacks": [],
+            "penetration_peaks": {"box1-box2": {"depth": 0.0019, "step": 57}},
+        }
+        failed = detail | {"failures": ["penetration:ball1-ground"]}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for case in verify_contact_run.RIGID:
+                for name in ("fp32", "fp64", "cuda-fp32"):
+                    (root / f"{case}-{name}").mkdir()
+            out = root / "verdict.json"
+            with patch.object(verify_contact_run, "check_rigid", side_effect=[failed] + [detail] * 8):
+                self.assertEqual(verify_contact_run.main(["E3", folder, "--output", str(out)]), 1)
+            record = json.loads(out.read_text())
+        self.assertEqual(
+            record["identity"], feature_verdict.run_identity(feature_verdict.ROOT / "newton/__init__.py", PRESET)
+        )
+        self.assertEqual(record["counts"], {"PASS": 8, "FAIL": 1, "NOT_RUN": 0})
+        self.assertEqual(record["exit"], 1)
+        self.assertEqual(len(record["runs"]), 9)
+        self.assertEqual(record["runs"][0]["result"], "FAIL")
+        self.assertEqual(record["runs"][0]["reason"], "penetration:ball1-ground")
+        self.assertTrue(all(run["stopped"] == [57] for run in record["runs"]))
+
+    def test_independent_depths_of_known_overlaps(self):
+        """Separating axes and analytic distances give known depths, pair by pair."""
+        objects = setup("rigid-pile", "cpu", "fp64")["objects"]
+        root2 = np.sqrt(0.5)
+
+        def turn(axis, degrees):
+            c, s = np.cos(np.deg2rad(degrees)), np.sin(np.deg2rad(degrees))
+            i, j = [k for k in range(3) if k != axis]
+            r = np.eye(3)
+            r[i, i], r[i, j], r[j, i], r[j, j] = c, -s, s, c
+            return r
+
+        # Apart: box1 and the ball resting on the ground, box2 and the upright capsule clear of everything.
+        p = np.array([[0.0, 0.0, 0.05], [0.3, 0.0, 0.3], [0.6, 0.0, 0.04], [0.9, 0.0, 0.1]])
+        r = np.stack([np.eye(3)] * 4)
+        overlap, pairs = depths(p, r, objects)
+        self.assertLess(overlap, 0)
+        self.assertEqual(set(pairs.values()), {0.0})
+        self.assertEqual(len(pairs), 10)
+
+        def case(changes, expected):
+            q, s = p.copy(), r.copy()
+            for body, (position, rotation) in changes.items():
+                q[body] = position
+                if rotation is not None:
+                    s[body] = rotation
+            _, found = depths(q, s, objects)
+            for name, depth in found.items():
+                low, high = expected.get(name, (0.0, 0.0))
+                with self.subTest(changes=list(changes), pair=name):
+                    self.assertGreaterEqual(depth, low - 1e-12)
+                    self.assertLessEqual(depth, high + 1e-12)
+
+        # Face on face, also with box2 turned 20 degrees about z: the 1 mm vertical overlap.
+        for yaw in (0.0, 20.0):
+            case({1: ([0.0, 0.0, 0.139], turn(2, yaw))}, {"box1-box2": (0.001, 0.001)})
+        # An edge of box2 1 mm into box1's top face: lifting it 1 mm is the shortest separation.
+        case({1: ([0.0, 0.0, 0.1 + 0.04 / root2 - 0.001], turn(0, 45.0))}, {"box1-box2": (0.001, 0.001)})
+        # box1 on an edge, 1.5 mm into the ground.
+        case({0: ([0.0, 0.0, 0.05 / root2 - 0.0015], turn(0, 45.0))}, {"box1-ground": (0.0015, 0.0015)})
+        # The ball 1 mm into a side face of box2 turned 30 degrees about z: distances in the box's own frame.
+        yawed = turn(2, 30.0)
+        ball = np.array([0.3, 0.0, 0.3]) + yawed @ [0.04 + 0.04 - 0.001, 0.0, 0.0]
+        case({1: ([0.3, 0.0, 0.3], yawed), 2: (ball, None)}, {"ball1-box2": (0.001, 0.001)})
+        # A general orientation, so that a transposed rotation or a row taken for a column changes the result.
+        general = turn(2, 25.0) @ turn(1, 35.0) @ turn(0, 10.0)
+        # Face on face with box1 turned that way, clear of the ground: still the 1 mm overlap.
+        center = np.array([0.0, 0.0, 0.3])
+        on_top = center + general @ [0.0, 0.0, 0.05 + 0.04 - 0.001]
+        case({0: (center, general), 1: (on_top, general @ turn(2, 20.0))}, {"box1-box2": (0.001, 0.001)})
+        # The lowest corner of box2 turned that way 1 mm into box1's top face, inside the face: lifting box2
+        # by 1 mm is the shortest separation, and only +z of the separating axes is that face's normal.
+        corners2 = np.array(np.meshgrid(*[[-0.04, 0.04]] * 3)).reshape(3, -1).T @ general.T
+        lowest = corners2[np.argmin(corners2[:, 2])]
+        case({1: ([0.01, 0.01, 0.1 - 0.001] - lowest, general)}, {"box1-box2": (0.001, 0.001)})
+        # box1 turned that way 1.5 mm into the ground, against its lowest corner found by enumeration.
+        corners = np.array(np.meshgrid(*[[-0.05, 0.05]] * 3)).reshape(3, -1).T @ general.T
+        low = [0.0, 0.0, -corners[:, 2].min() - 0.0015]
+        case({0: (low, general)}, {"box1-ground": (0.0015, 0.0015)})
+        # The ball 1 mm into the side of the capsule turned that way, at the middle of its axis.
+        capsule = np.array([0.9, 0.0, 0.3])
+        case(
+            {3: (capsule, general), 2: (capsule + general @ [0.064, 0.0, 0.0], None)},
+            {"ball1-capsule1": (0.001, 0.0011)},
+        )
+        # The ball's center inside box2: the depth saturates at the radius.
+        case({2: ([0.3, 0.0, 0.3], None)}, {"ball1-box2": (0.04, 0.04)})
+        # The capsule's end 2 mm into the ground; the bound adds half the axis sampling pitch (0.1 mm).
+        case({3: ([0.9, 0.0, 0.083], None)}, {"capsule1-ground": (0.002, 0.0021)})
+        # The ball against the capsule's side, 1 mm deep.
+        case({2: ([0.9 + 0.064, 0.0, 0.1], None)}, {"ball1-capsule1": (0.001, 0.0011)})
+
+    def test_surface_motion_counts_rotation(self):
+        """Bound the motion of the farthest surface point, not only the center's."""
+        objects = setup("box-pair", "cpu", "fp64")["objects"]
+        radii = np.array([np.linalg.norm(o["half_extents"]) for o in objects])
+        p = np.zeros((2, 3))
+        q = np.array([[0.0, 0.0, 0.0, 1.0]] * 2)
+        angle = 0.01
+        turned = q.copy()
+        turned[1] = (0.0, 0.0, np.sin(angle / 2), np.cos(angle / 2))
+        self.assertAlmostEqual(surface_motion(p, q, p, turned, radii), angle * radii[1], places=12)
+        moved = p + np.array([[0.003, 0.004, 0.0], [0.0, 0.0, 0.0]])
+        self.assertAlmostEqual(surface_motion(p, q, moved, q, radii), 0.005, places=12)
+        self.assertAlmostEqual(surface_motion(p, q, p, -q, radii), 0.0, places=12)
+        self.assertLessEqual(SURFACE_MOTION_LIMIT, thinnest(json.loads(PRESET.read_text())["objects"]))
 
     def test_missing_balance_gate(self):
         """Reject missing hard gates even when approximation checks are disabled."""
@@ -174,6 +301,8 @@ class TestContactVerdict(unittest.TestCase):
             "advanced": True,
             "status": "success",
             "step_motion": 0.002,
+            "surface_motion": 0.003,
+            "penetration_pairs": {"box1-box2": 0.0, "box1-ground": 0.0},
         }
         rows = [{**good, "step": i} for i in range(1, 69)]
         self.assertFalse(judge(rows, 1.0))
@@ -182,8 +311,13 @@ class TestContactVerdict(unittest.TestCase):
             {"impact": "False"},
             {"energy": float("nan")},
             {"penetration": 0.003},
+            {"penetration": 0.003, "penetration_pairs": {"box1-box2": 0.003, "box1-ground": 0.0}},
+            {"penetration_pairs": {}},
+            {"penetration_pairs": {"box1-box2": -0.001}},
             {"step_motion": 0.09},
             {"step_motion": 0.0},
+            {"surface_motion": 0.03},
+            {"surface_motion": 0.001},
             {"status": "regularization_exhausted"},
             {"status": "nonfinite", "converged": False},
             {"status": "contact_overflow", "converged": False},
@@ -198,6 +332,16 @@ class TestContactVerdict(unittest.TestCase):
                 self.assertTrue(judge(bad, 1.0))
         self.assertTrue(judge(rows[:-1], 1.0))
         self.assertTrue(judge([r | {"impact": False} for r in rows], 1.0))
+        # Each contact pair is judged on its own: a ball on the ground does not hide or fail the boxes.
+        pile = rows.copy()
+        pairs = {"box1-box2": 0.0019, "box1-ground": 0.0, "ball1-ground": 0.0038}
+        pile[27] = rows[27] | {"penetration": 0.0038, "penetration_pairs": pairs}
+        self.assertEqual(judge(pile, 1.0), ["penetration:ball1-ground"])
+        pile[56] = rows[56] | {
+            "penetration": 0.0021,
+            "penetration_pairs": pairs | {"box1-box2": 0.0021, "ball1-ground": 0.0},
+        }
+        self.assertEqual(judge(pile, 1.0), ["penetration:ball1-ground", "penetration:box1-box2"])
 
     def test_binds_both_source_snapshots(self):
         """Reject changed sources, inputs, imports or a dirty checkout."""
@@ -296,13 +440,20 @@ class TestContactVerdict(unittest.TestCase):
         """Bind case, precision, graph and positions independently of the summary."""
         config = setup("centered", "cpu", "fp32")
         pos = np.asarray([obj["pos"] for obj in config["objects"]], dtype=np.float32).tolist()
+        quat = np.asarray(initial_rotations(config["objects"]), dtype=float).tolist()
+        overlap, pairs = depths(np.asarray(pos, dtype=float), rotations(quat), config["objects"])
         first = {
             "setup": config,
             "initial_energy": 1.0,
             "initial_position": pos,
+            "initial_rotation": quat,
             "position": pos,
+            "rotation": quat,
             "z": [v[2] for v in pos],
             "step_motion": 0.0,
+            "surface_motion": 0.0,
+            "penetration_pairs": pairs,
+            "impact": bool(overlap >= 0),
         }
         check_rigid_setup([first], 1.0, "centered", "fp32", "cpu")
         for case, prec, dev in (
@@ -313,8 +464,18 @@ class TestContactVerdict(unittest.TestCase):
         ):
             with self.subTest(case=case, precision=prec, device=dev), self.assertRaises(ValueError):
                 check_rigid_setup([first], 1.0, case, prec, dev)
-        for change in ({"initial_position": pos[:1]}, {"step_motion": 1.0}, {"z": [1.0, 2.0]}):
-            with self.assertRaises(ValueError):
+        for change in (
+            {"initial_position": pos[:1]},
+            {"initial_rotation": quat[:1]},
+            {"rotation": quat[:1]},
+            {"step_motion": 1.0},
+            {"surface_motion": 1e-9},
+            {"z": [1.0, 2.0]},
+            {"penetration_pairs": pairs | {"box1-box2": 1e-9}},
+            {"penetration_pairs": {}},
+            {"impact": not first["impact"]},
+        ):
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
                 check_rigid_setup([first | change], 1.0, "centered", "fp32", "cpu")
 
     def test_missing_recipe_preserves_invalid_end_snapshot(self):
