@@ -119,6 +119,46 @@ def volume(shape, meshes):
     return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
 
 
+def inertia(shape, meshes, density):
+    """Inertia tensor about the center of mass in the body frame [kg m^2] of a uniform shape: analytic for
+    box, ball and capsule (cylinder and two hemispheres), integrated over signed tetrahedra for prisms and
+    meshes."""
+    kind = shape["kind"]
+    if kind == "box":
+        a, b, c = (2.0 * h for h in shape["half_extents"])
+        m = density * a * b * c
+        return m / 12.0 * np.diag([b * b + c * c, a * a + c * c, a * a + b * b])
+    if kind == "ball":
+        r = shape["radius"]
+        m = density * 4.0 / 3.0 * np.pi * r**3
+        return 0.4 * m * r * r * np.eye(3)
+    if kind == "capsule":
+        r, height = shape["radius"], 2.0 * shape["half_height"]
+        cylinder = density * np.pi * r * r * height
+        spheres = density * 4.0 / 3.0 * np.pi * r**3
+        # Each hemisphere about its own center plus its offset h/2 + 3 r / 8, summed over both.
+        side = cylinder * (r * r / 4.0 + height * height / 12.0) + spheres * (
+            83.0 / 320.0 * r * r + (height / 2.0 + 3.0 * r / 8.0) ** 2
+        )
+        return np.diag([side, side, (0.5 * cylinder + 0.4 * spheres) * r * r])
+    vertices, triangles = shape_mesh(shape, meshes)
+    a, b, c = (vertices[triangles[:, k]] for k in range(3))
+    volume6 = np.einsum("ij,ij->i", a, np.cross(b, c))
+    # Second moment of each tetrahedron (origin, a, b, c): V / 20 (sum x x^T + (sum x)(sum x)^T).
+    s = a + b + c
+    second = (volume6 / 120.0)[:, None, None] * (
+        np.einsum("ni,nj->nij", a, a)
+        + np.einsum("ni,nj->nij", b, b)
+        + np.einsum("ni,nj->nij", c, c)
+        + np.einsum("ni,nj->nij", s, s)
+    )
+    moment = density * second.sum(axis=0)
+    mass = density * volume6.sum() / 6.0
+    center = centroid(shape, meshes)
+    about_origin = np.trace(moment) * np.eye(3) - moment
+    return about_origin - mass * (center @ center * np.eye(3) - np.outer(center, center))
+
+
 def setup(scene, policy, precision, device, refine=0.0, fixture=None):
     """Everything that defines a run, bound to its trajectory."""
     fixture = load() if fixture is None else fixture
@@ -304,7 +344,13 @@ class Body:
         self.half_thickness = float(half)
         #: Center of mass in the body frame [m], and the distance of the farthest surface sample from it [m].
         self.center = centroid(s, meshes)
-        self.radius = float(np.linalg.norm(self.samples - self.center, axis=1).max())
+        # Round shapes analytically: their sampled caps miss the farthest point by up to a few micrometres.
+        if s["kind"] == "capsule":
+            self.radius = float(s["half_height"] + s["radius"])
+        elif s["kind"] == "ball":
+            self.radius = float(s["radius"])
+        else:
+            self.radius = float(np.linalg.norm(self.samples - self.center, axis=1).max())
 
     def depth(self, points):
         """Depth of world-frame points expressed in this body's frame inside the body (0 outside)."""

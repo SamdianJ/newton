@@ -540,12 +540,20 @@ def test_tilted_face_beside_an_edge(test, device):
             test.assertTrue(np.any(np.all(np.abs(gradient[crossing] - [0.0, 1.0, 0.0]) < 1e-6, axis=1)))
             test.assertEqual(flags[0], 2)
             test.assertIn(flags[1], crossing.tolist())
+            h = state._monolithic_coupled
+            names = ("rigid_com", "rigid_rotation", "rigid_v_com", "rigid_omega")
+            before = [getattr(h, name).numpy().copy() for name in names] + [state.joint_q.numpy().copy()]
             for repeat in (None, 1):
                 solver.step(state, state, control, dt=2e-3)
                 stats = solver.last_stats
+                # Refused at the step start: no trial, the state handed back bit for bit.
                 test.assertTrue(stats.rolled_back)
+                test.assertEqual(stats.line_search_iterations, 0)
                 test.assertIn("Invalid contact geometry", stats.failure_reason)
                 test.assertEqual((stats.variational.get("repeated_rollback") or {}).get("count"), repeat)
+                after = [getattr(h, name).numpy() for name in names] + [state.joint_q.numpy()]
+                for old, new in zip(before, after, strict=True):
+                    np.testing.assert_array_equal(old, new)
 
 
 def test_box_edge_impact_advances(test, device):

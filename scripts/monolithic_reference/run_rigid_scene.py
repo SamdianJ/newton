@@ -240,6 +240,8 @@ def main(argv=None):
             stream.write(json.dumps(row, allow_nan=False) + "\n")
             stream.flush()
             rows.append(row)
+    graphs = solver.last_stats.variational.get("graphs", {}).get("segments", {})
+    graph_replays = int(sum(entry["replays"] for entry in graphs.values()))
     passage = geometry.passage_limits()
     failures = judge(rows, initial, limits, total, passage)
     summary = {
@@ -249,7 +251,7 @@ def main(argv=None):
         "device": str(model.device),
         "refine": config["refine"],
         "use_cuda_graph": config["use_cuda_graph"],
-        "solver_graph": bool(solver.use_cuda_graph),
+        "graph_replays": graph_replays,
         "state_dtype": str(h.rigid_com.numpy().dtype),
         "state_device": str(h.rigid_com.device),
         "steps": len(rows),

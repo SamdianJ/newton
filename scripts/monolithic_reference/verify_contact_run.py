@@ -19,6 +19,7 @@ from .cloth_contact_run import contact_totals
 from .feature_verdict import run_identity, valid_publication, verdict
 from .rigid_scenes import FIXTURE as SCENES
 from .rigid_scenes import Geometry, centroid, volume
+from .rigid_scenes import inertia as inertia_of
 from .rigid_scenes import rotation as quat_rotation
 from .rigid_scenes import setup as scene_setup
 from .run_cable_benchmark import balance_peaks, checkpoint_state, state_digest
@@ -56,6 +57,9 @@ VELOCITY_TOLERANCE = 1e-5
 MASS_TOLERANCE = 1e-5
 #: Agreement of recomputed energies with the recorded ones [J].
 ENERGY_TOLERANCE = 1e-9
+#: Agreement of recorded rates with the recorded poses: |v h - dx| [m] and |omega h - rotation| [rad]. The
+#: solver recovers v = dx / h and omega from (R - R_n) R^T / h, so only rounding of the stored state remains.
+RATE_TOLERANCE = 2e-6
 #: Exit status of an invalid invocation, distinct from 2 (a missing run).
 USAGE_ERROR = 3
 
@@ -398,13 +402,29 @@ def check_scene_start(row, config, fixture):
     # The Model keeps gravity in FP32.
     if not np.allclose(gravity, config["spec"]["gravity"], rtol=1e-6, atol=0.0):
         raise ValueError("Recorded gravity differs from the scene")
-    symmetric = np.allclose(inertia, np.swapaxes(inertia, 1, 2), rtol=1e-9, atol=0.0)
-    if not symmetric or not (np.linalg.eigvalsh(inertia) > 0).all():
-        raise ValueError("Recorded inertias are not symmetric positive definite")
+    density_inertia = np.array([inertia_of(b["shape"], fixture["meshes"], b["density"]) for b in bodies])
+    scale = np.abs(density_inertia).max(axis=(1, 2))[:, None, None]
+    if not (np.abs(inertia - density_inertia) <= MASS_TOLERANCE * scale).all():
+        raise ValueError("Recorded inertias differ from the scene's densities and shapes")
     energy = energy_of(mass, inertia, gravity, com, quat, velocity, omega)
     if abs(energy - row["initial_energy"]) > ENERGY_TOLERANCE:
         raise ValueError("Recorded initial energy differs from the initial state")
     return mass, inertia, gravity
+
+
+def check_scene_rates(previous, row, quat, dt):
+    """The recorded velocities of a published step must be the solver's recovery from its poses:
+    v = (c - c_n) / h, and omega the axial part of (R - R_n) R^T / h."""
+    p0, q0 = np.asarray(previous[0], dtype=float), np.asarray(previous[1], dtype=float)
+    p1 = np.asarray(row["position"], dtype=float)
+    if (np.abs(np.asarray(row["velocity"], dtype=float) * dt - (p1 - p0)) > RATE_TOLERANCE).any():
+        raise ValueError("Recorded velocities differ from the recorded positions")
+    for k, (a, b) in enumerate(zip(q0, quat, strict=True)):
+        r0, r1 = quat_rotation(a), quat_rotation(b)
+        m = (r1 - r0) @ r1.T
+        turn = 0.5 * np.array([m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]])
+        if (np.abs(np.asarray(row["omega"][k], dtype=float) * dt - turn) > RATE_TOLERANCE).any():
+            raise ValueError("Recorded angular velocities differ from the recorded rotations")
 
 
 def check_scene_rows(rows, config, fixture, geometry):
@@ -451,6 +471,8 @@ def check_scene_rows(rows, config, fixture, geometry):
             or any(abs(value - recorded[name]) > REPLAY_TOLERANCE for name, value in separation.items())
         ):
             raise ValueError("Recorded separations differ from the recorded poses")
+        if not row["rollback"]:
+            check_scene_rates(previous, row, quat, config["spec"]["dt"])
         energy = energy_of(mass, inertia, gravity, row["position"], quat, row["velocity"], row["omega"])
         if abs(energy - row["energy"]) > ENERGY_TOLERANCE:
             raise ValueError("Recorded energy differs from the recorded state")
@@ -473,7 +495,8 @@ def check_scene(folder, case, precision, device):
         or summary["device"] != device
         or summary["refine"] != refine
         or summary["use_cuda_graph"] is not config["use_cuda_graph"]
-        or summary.get("solver_graph") is not config["use_cuda_graph"]
+        or not isinstance(summary.get("graph_replays"), int)
+        or (summary["graph_replays"] > 0) is not config["use_cuda_graph"]
         or summary.get("state_dtype") != {"fp32": "float32", "fp64": "float64"}[precision]
         or summary.get("state_device") != device
         or summary["steps"] != steps

@@ -235,27 +235,66 @@ class TestRigidScenes(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["motion"][1], 0.09, places=12)
         self.assertEqual(run_rigid_scene.judge(rows, 1.0, limits, 2, passage), ["passage:prism-bracket"])
 
+    def test_inertia_matches_newton(self):
+        """The scenes' own inertias equal Newton's for every shape kind they use, at their densities."""
+        import warp as wp  # noqa: PLC0415
+
+        import newton  # noqa: PLC0415
+
+        meshes = self.fixture["meshes"]
+        shapes = [
+            ({"kind": "box", "half_extents": [0.12, 0.08, 0.05]}, 600.0),
+            ({"kind": "ball", "radius": 0.06}, 800.0),
+            ({"kind": "capsule", "radius": 0.04, "half_height": 0.1}, 900.0),
+            ({"kind": "prism", "sides": 5, "radius": 0.06, "half_height": 0.04}, 700.0),
+            ({"kind": "mesh", "mesh": "lbracket"}, 500.0),
+        ]
+        for shape, density in shapes:
+            with self.subTest(kind=shape["kind"]), wp.ScopedDevice("cpu"):
+                builder = newton.ModelBuilder()
+                body = builder.add_body()
+                cfg = builder.ShapeConfig(density=density)
+                if shape["kind"] == "box":
+                    builder.add_shape_box(body, hx=0.12, hy=0.08, hz=0.05, cfg=cfg)
+                elif shape["kind"] == "ball":
+                    builder.add_shape_sphere(body, radius=0.06, cfg=cfg)
+                elif shape["kind"] == "capsule":
+                    builder.add_shape_capsule(body, radius=0.04, half_height=0.1, cfg=cfg)
+                else:
+                    vertices, triangles = rigid_scenes.shape_mesh(shape, meshes)
+                    mesh = newton.Mesh(np.asarray(vertices, dtype=np.float32), np.asarray(triangles).reshape(-1))
+                    builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
+                expected = np.asarray(builder.body_inertia[body], dtype=float).reshape(3, 3)
+                found = rigid_scenes.inertia(shape, meshes, density)
+                np.testing.assert_allclose(found, expected, rtol=0.0, atol=1e-5 * np.abs(expected).max())
+                self.assertAlmostEqual(
+                    builder.body_mass[body] / (density * rigid_scenes.volume(shape, meshes)), 1.0, places=5
+                )
+
     def test_runner_records_energy_and_state(self):
         """Two CPU steps of ball-ramp: the initial energy is m g z0, the recorded state binds to the scene, and
         a partial run exits with 2."""
         fixture = self.fixture
         ball = fixture["scenes"]["ball-ramp"]["bodies"][1]
         mass = 800.0 * 4.0 / 3.0 * np.pi * 0.06**3
+        for precision, dtype in (("fp64", "float64"), ("fp32", "float32")):
+            with self.subTest(precision=precision):
+                self._runner_records(fixture, ball, mass, precision, dtype)
+
+    def _runner_records(self, fixture, ball, mass, precision, dtype):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "run"
-            argv = ["--scene", "ball-ramp", "--policy", "guard", "--precision", "fp64", "--device", "cpu"]
+            argv = ["--scene", "ball-ramp", "--policy", "guard", "--precision", precision, "--device", "cpu"]
             with contextlib.redirect_stdout(io.StringIO()):
                 code = run_rigid_scene.main([*argv, "--steps", "2", "--output", str(out)])
             summary = json.loads((out / "summary.json").read_text())
             rows = [json.loads(line) for line in (out / "steps.jsonl").read_text().splitlines()]
             row = rows[0]
         self.assertEqual((code, summary["status"]), (2, "PARTIAL"))
-        self.assertEqual(
-            (summary["state_dtype"], summary["state_device"], summary["solver_graph"]), ("float64", "cpu", False)
-        )
+        self.assertEqual((summary["state_dtype"], summary["state_device"], summary["graph_replays"]), (dtype, "cpu", 0))
         self.assertAlmostEqual(summary["initial_energy"] / (mass * 9.81 * ball["pos"][2]), 1.0, places=6)
         self.assertAlmostEqual(row["mass"][0] / mass, 1.0, places=6)
-        config = rigid_scenes.setup("ball-ramp", "guard", "fp64", "cpu")
+        config = rigid_scenes.setup("ball-ramp", "guard", precision, "cpu")
         verify_contact_run.check_scene_start(row, config, fixture)
         # Replay the recorded steps, then refuse each recorded measure moved away from its state.
         geometry = rigid_scenes.Geometry(config)
@@ -316,9 +355,11 @@ class TestRigidScenes(unittest.TestCase):
         def run(folder, *, rest, rows_edit=None, summary_edit=None):
             folder.mkdir()
             rows, previous = [], ([[0.0, 0.0, 0.35]], [quat.tolist()])
+            dt = config["spec"]["dt"]
             for k in range(1, steps + 1):
                 z = max(0.35 - 0.003 * k, -lowest - rest)
                 position = [[0.0, 0.0, z]]
+                velocity = [[0.0, 0.0, (z - previous[0][0][2]) / dt]]
                 rows.append(
                     {
                         "step": k,
@@ -328,10 +369,10 @@ class TestRigidScenes(unittest.TestCase):
                         "reason": None,
                         "position": position,
                         "rotation": [quat.tolist()],
-                        "velocity": [[0.0, 0.0, 0.0]],
+                        "velocity": velocity,
                         "omega": [[0.0, 0.0, 0.0]],
                         "energy": run_rigid_scene.energy_of(
-                            mass, inertia, gravity, position, [quat], [[0.0] * 3], [[0.0] * 3]
+                            mass, inertia, gravity, position, [quat], velocity, [[0.0] * 3]
                         ),
                         "depths": geometry.depths(*run_rigid_scene.origins(config, self.fixture, position, [quat])),
                         "motion": geometry.motions(previous, (position, [quat.tolist()])),
@@ -355,7 +396,7 @@ class TestRigidScenes(unittest.TestCase):
                 "device": "cuda:0",
                 "refine": 0.01,
                 "use_cuda_graph": True,
-                "solver_graph": True,
+                "graph_replays": 1,
                 "state_dtype": "float32",
                 "state_device": "cuda:0",
                 "steps": steps,
@@ -439,6 +480,21 @@ class TestRigidScenes(unittest.TestCase):
                         "Recorded energy differs",
                     ),
                     (
+                        "velocity row",
+                        {"rest": 0.001, "rows_edit": edit((100, "velocity", 0, 2), lambda v: v + 0.01)},
+                        "Recorded velocities differ",
+                    ),
+                    (
+                        "omega row",
+                        {"rest": 0.001, "rows_edit": edit((100, "omega", 0, 0), lambda w: w + 0.01)},
+                        "Recorded angular velocities differ",
+                    ),
+                    (
+                        "inertia",
+                        {"rest": 0.001, "rows_edit": edit((0, "inertia", 0, 0, 0), lambda i: i * 1.1)},
+                        "Recorded inertias differ",
+                    ),
+                    (
                         "bodies",
                         {"rest": 0.001, "rows_edit": edit((100, "position"), lambda p: [*p, [0.0, 0.0, 0.0]])},
                         "Missing or extra bodies",
@@ -446,6 +502,11 @@ class TestRigidScenes(unittest.TestCase):
                     (
                         "precision",
                         {"rest": 0.001, "summary_edit": {"state_dtype": "float64"}},
+                        "Incorrect scene run configuration, state precision",
+                    ),
+                    (
+                        "graph",
+                        {"rest": 0.001, "summary_edit": {"graph_replays": 0}},
                         "Incorrect scene run configuration, state precision",
                     ),
                 ):
