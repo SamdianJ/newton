@@ -365,7 +365,24 @@ class TestRigidScenes(unittest.TestCase):
         self.assertIsNone(run_rigid_scene.rolling(rigid_scenes.setup("box-drop", "guard", "fp64", "cpu"), rows))
 
     def test_check_scene_of_a_recorded_run(self):
-        """Pass a consistent run; refuse a summary that disagrees with its steps and a tampered depth."""
+        """Pass a consistent run; refuse a summary that disagrees with its steps, a tampered depth or motion,
+        and a run configuration that differs from the case."""
+        self._check_scene(
+            {"hidden", "limits", "peaks", "stopped", "tampered", "motion", "precision", "graph", "graph flag"},
+            clean=True,
+        )
+
+    def test_check_scene_binds_the_recorded_state(self):
+        """Refuse a recorded state that differs from the scene: the initial pose, velocities, masses, inertias and
+        energies, the per-row rates and energies, and the number of bodies."""
+        self._check_scene(
+            {"pose", "velocity", "mass", "initial energy", "energy", "velocity row", "omega row", "inertia", "bodies"},
+            clean=False,
+        )
+
+    def _check_scene(self, names, clean):
+        """Write synthetic runs of the refined box-drop and check each named refusal (and, with ``clean``, a
+        consistent run and a deep one)."""
         identity = {
             "source_sha": "sha",
             "tree": "tree",
@@ -484,12 +501,14 @@ class TestRigidScenes(unittest.TestCase):
             patch.object(verify_contact_run, "run_identity", return_value=identity),
         ):
             root = Path(tmp)
+            seen = set()
             with contextlib.redirect_stdout(io.StringIO()):
-                code, record = run(root / "clean", rest=0.001)
-                self.assertEqual((code, record["result"]), (0, "PASS"), record.get("reason"))
-                self.assertAlmostEqual(record["penetration_peaks"]["box-ground"]["depth"], 0.001, places=9)
-                code, record = run(root / "deep", rest=0.06)
-                self.assertEqual((code, record["reason"]), (1, "crossing:box-ground"))
+                if clean:
+                    code, record = run(root / "clean", rest=0.001)
+                    self.assertEqual((code, record["result"]), (0, "PASS"), record.get("reason"))
+                    self.assertAlmostEqual(record["penetration_peaks"]["box-ground"]["depth"], 0.001, places=9)
+                    code, record = run(root / "deep", rest=0.06)
+                    self.assertEqual((code, record["reason"]), (1, "crossing:box-ground"))
                 for name, kwargs, reason in (
                     ("hidden", {"rest": 0.06, "summary_edit": {"failures": [], "status": "COMPLETE"}}, disagree),
                     ("limits", {"rest": 0.001, "summary_edit": {"limits": {"box-ground": 0.1}}}, disagree),
@@ -558,10 +577,14 @@ class TestRigidScenes(unittest.TestCase):
                         "Incorrect scene run configuration, state precision",
                     ),
                 ):
+                    if name not in names:
+                        continue
+                    seen.add(name)
                     with self.subTest(name=name):
                         code, record = run(root / name, **kwargs)
                         self.assertEqual((code, record["result"]), (1, "FAIL"))
                         self.assertTrue(record["reason"].startswith(reason), record["reason"])
+            self.assertEqual(seen, names)
 
     def test_cases(self):
         """Every E4 case names a scene of the fixture; the runs last the scenes' durations."""
