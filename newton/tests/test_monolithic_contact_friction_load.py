@@ -51,34 +51,58 @@ def penalty_load(gap, stiffness):
     return stiffness * (SMOOTHING * t**3 * (2.0 - t)) * (t * t * (3.0 - 2.0 * t))
 
 
-def one_sample(device, precision, distance, gradient, slip):
+def one_sample(device, precision, distance, gradient, slip, *, soft_normal=(0.0, 0.0, -1.0), start=False):
+    """One hand-built sample. A step-start record has no rounding magnitudes, as in the contact batch."""
     dtype, vector = (wp.float64, wp.vec3d) if precision == "fp64" else (wp.float32, wp.vec3f)
     geometry = _geometry_type(dtype)()
     for name, value in (
         ("y", [0.0, 0.0, distance]),
         ("slip", slip),
         ("gradient", gradient),
-        ("soft_normal", [0.0, 0.0, -1.0]),
-        ("gradient_magnitude", [0.0, 0.0, 0.0]),
-        ("normal_magnitude", [0.0, 0.0, 0.0]),
-        ("slip_magnitude", [0.0, 0.0, 0.0]),
+        ("soft_normal", soft_normal),
     ):
         setattr(geometry, name, wp.array([value], dtype=vector, device=device))
+    for name in ("gradient_magnitude", "normal_magnitude", "slip_magnitude"):
+        setattr(geometry, name, wp.zeros(0 if start else 1, dtype=vector, device=device))
     geometry.distance = wp.array([distance], dtype=dtype, device=device)
     geometry.uncertified = wp.zeros(1, dtype=int, device=device)
-    for name in ("orientation", "orientation_magnitude", "orientation_condition", "field_magnitude"):
+    for name in ("orientation", "orientation_magnitude", "orientation_condition"):
         setattr(geometry, name, wp.zeros(1, dtype=dtype, device=device))
+    geometry.field_magnitude = wp.zeros(0 if start else 1, dtype=dtype, device=device)
     return geometry, dtype, vector
 
 
-def law(device, precision, *, gap, gradient, slip, start_gap, mu=MU):
-    """Launch the contact law for one hand-built actor sample under the default policy.
+def law(
+    device,
+    precision,
+    *,
+    gap,
+    gradient,
+    slip,
+    start_gap,
+    mu=MU,
+    direct=3,
+    offset=0.0,
+    radius=0.0,
+    margin=0.0,
+    policy=0,
+    weight=1.0,
+    soft_normal=(0.0, 0.0, -1.0),
+    start_uncertified=False,
+):
+    """Launch the contact law for one hand-built sample.
 
     The sample is at ``gap`` with the target's ``gradient`` after a ``slip`` from a step start where its gap
-    was ``start_gap``. Returns the flags, the local residual [N] and the two energies [J].
+    was ``start_gap``. ``direct`` is the batch's mode: 3 and 4 take the gap as the field value minus the
+    sample's own ``offset``, 2 as the field value minus ``radius`` and the target's ``margin``. ``policy``
+    0 is guard, 1 mask and 2 frozen with the step-start orientation ``weight``. Returns the flags, the local
+    residual [N] and the two energies [J].
     """
-    current, dtype, vector = one_sample(device, precision, gap, gradient, slip)
-    start, _, _ = one_sample(device, precision, start_gap, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+    shift = radius + margin if direct == 2 else offset
+    current, dtype, vector = one_sample(device, precision, gap + shift, gradient, slip, soft_normal=soft_normal)
+    start, _, _ = one_sample(device, precision, start_gap + shift, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], start=True)
+    start.orientation = wp.array([weight], dtype=dtype, device=device)
+    start.uncertified = wp.array([int(start_uncertified)], dtype=int, device=device)
     flags = wp.array([0, UNSET, 0], dtype=int, device=device)
     ints = wp.zeros(1, dtype=int, device=device)
     energy = wp.zeros((1, 2), dtype=dtype, device=device)
@@ -91,14 +115,15 @@ def law(device, precision, *, gap, gradient, slip, start_gap, mu=MU):
             current,
             start,
             ints,
-            wp.zeros(1, dtype=dtype, device=device),
+            wp.array([margin], dtype=dtype, device=device),
             wp.ones(1, dtype=dtype, device=device),
-            dtype(0.0),
-            dtype(SAMPLE_STIFFNESS),
+            dtype(radius),
+            # Mode 2 divides the stiffness by three, one sample of a face.
+            dtype(SAMPLE_STIFFNESS * (3.0 if direct == 2 else 1.0)),
             dtype(SMOOTHING),
             wp.array([mu], dtype=dtype, device=device),
             dtype(FALLOFF),
-            0,
+            policy,
             flags,
             energy,
             wp.empty(0, dtype=dtype, device=device),
@@ -108,9 +133,10 @@ def law(device, precision, *, gap, gradient, slip, start_gap, mu=MU):
             local_r,
             wp.zeros((1, 4), dtype=dtype, device=device),
             wp.zeros(1, dtype=int, device=device),
-            3,
+            direct,
             0,
-            wp.zeros(1, dtype=dtype, device=device),
+            # Mode 2 does not read the sample's own offset: give it another value than its radius and margin.
+            wp.array([7.0e-5 if direct == 2 else offset], dtype=dtype, device=device),
             ints,
             ints,
             wp.empty(0, dtype=vector, device=device),
@@ -128,81 +154,127 @@ def law(device, precision, *, gap, gradient, slip, start_gap, mu=MU):
     return flags.numpy().tolist(), local_r.numpy()[0].astype(float), energy.numpy()[0].astype(float)
 
 
-def friction_force(residual, gap, gradient):
+def friction_force(residual, gap, gradient, weight=1.0):
     """The friction part [N] of a local residual: what remains beside the normal force along the gradient."""
-    return residual + penalty_load(gap, SAMPLE_STIFFNESS) * np.asarray(gradient, float)
+    return residual + weight * penalty_load(gap, SAMPLE_STIFFNESS) * np.asarray(gradient, float)
+
+
+# The measured step: a plate sample 7.6 um outside the trailing edge of the sliding box, where the box's
+# distance gradient tilts. The gap carried back along that gradient is 51.7 um; the sample started at 81.0 um.
+TILTED = np.array([-0.0887, 0.0, -0.9961]) / np.linalg.norm([-0.0887, 0.0, -0.9961])
+GAP, START_GAP = 85.2e-6, 81.0e-6
+SLIP = np.array([-334.0e-6, 0.0, -3.9e-6])
 
 
 def test_friction_load_is_the_step_start_load(test, device):
     """The friction force of a sliding sample is mu times its load at the step-start gap, whatever the
     current gap, the current gradient and the slip along that gradient are."""
-    tilted = np.array([-0.0887, 0.0, -0.9961])
-    tilted /= np.linalg.norm(tilted)
+    carried = GAP - TILTED @ SLIP
+    test.assertAlmostEqual(carried, 51.7e-6, delta=0.2e-6)
+    wanted = MU * penalty_load(START_GAP, SAMPLE_STIFFNESS)
+    test.assertGreater(MU * penalty_load(carried, SAMPLE_STIFFNESS), 80.0 * wanted)
+    tangential = SLIP - (TILTED @ SLIP) * TILTED
+    rho = np.linalg.norm(tangential)
+    measured = {"gap": GAP, "gradient": TILTED, "slip": SLIP, "start_gap": START_GAP}
     for precision in PRECISIONS:
         tolerance = 1e-10 if precision == "fp64" else 2e-4
-        with test.subTest(precision=precision):
-            # The measured step: a plate sample 7.6 um outside the trailing edge of the sliding box, where
-            # the box's distance gradient tilts. The gap carried back along it is 51.7 um, not 81.0 um.
-            gap, start_gap, slip = 85.2e-6, 81.0e-6, np.array([-334.0e-6, 0.0, -3.9e-6])
-            carried = gap - tilted @ slip
-            test.assertAlmostEqual(carried, 51.7e-6, delta=0.2e-6)
-            wrong = MU * penalty_load(carried, SAMPLE_STIFFNESS)
-            wanted = MU * penalty_load(start_gap, SAMPLE_STIFFNESS)
-            test.assertGreater(wrong, 80.0 * wanted)
-            flags, residual, energy = law(device, precision, gap=gap, gradient=tilted, slip=slip, start_gap=start_gap)
+
+        def case(name, precision=precision):
+            return test.subTest(precision=precision, case=name)
+
+        with case("measured step"):
+            flags, residual, energy = law(device, precision, **measured)
             test.assertEqual(flags, [0, UNSET, 0])
-            friction = friction_force(residual, gap, tilted)
-            tangential = slip - (tilted @ slip) * tilted
-            rho = np.linalg.norm(tangential)
+            friction = friction_force(residual, GAP, TILTED)
             np.testing.assert_allclose(friction, wanted * tangential / rho, rtol=tolerance, atol=tolerance * wanted)
             test.assertAlmostEqual(energy[1], wanted * (rho - FALLOFF / 3.0), delta=tolerance * wanted * rho)
 
-            # The same step start, other iterates: the load does not move with the gradient or the slip.
-            for gradient, moved in (
-                ([0.0, 0.0, -1.0], [-334.0e-6, 0.0, 0.0]),
-                ([0.6, 0.0, -0.8], [-100.0e-6, 50.0e-6, 40.0e-6]),
-                (tilted, [-50.0e-6, 0.0, -30.0e-6]),
-            ):
-                _, residual, _ = law(device, precision, gap=gap, gradient=gradient, slip=moved, start_gap=start_gap)
-                size = float(np.linalg.norm(friction_force(residual, gap, gradient)))
-                test.assertAlmostEqual(size, wanted, delta=tolerance * wanted, msg=f"gradient {gradient}")
+        # The same step start, other iterates: the load does not move with the gradient or the slip.
+        for gradient, moved in (
+            ([0.0, 0.0, -1.0], [-334.0e-6, 0.0, 0.0]),
+            ([0.6, 0.0, -0.8], [-100.0e-6, 50.0e-6, 40.0e-6]),
+            (TILTED, [-50.0e-6, 0.0, -30.0e-6]),
+        ):
+            with case(f"other iterate {np.round(gradient, 3).tolist()}"):
+                _, residual, _ = law(device, precision, gap=GAP, gradient=gradient, slip=moved, start_gap=START_GAP)
+                size = float(np.linalg.norm(friction_force(residual, GAP, gradient)))
+                test.assertAlmostEqual(size, wanted, delta=tolerance * wanted)
 
-            # A sample that comes under load within the step has no friction yet: it was outside the
-            # smoothing band at the step start.
-            flags, residual, energy = law(
-                device,
-                precision,
-                gap=65.3e-6,
-                gradient=[0.316, 0.0, -0.949],
-                slip=[270.0e-6, 0.0, 5.0e-6],
-                start_gap=1.5e-4,
-            )
+        with case("comes under load within the step"):
+            # Outside the smoothing band at the step start: no friction in this step.
+            entering = {"gap": 65.3e-6, "gradient": [0.316, 0.0, -0.949], "slip": [270.0e-6, 0.0, 5.0e-6]}
+            flags, residual, energy = law(device, precision, **entering, start_gap=1.5e-4)
             test.assertEqual(flags, [0, UNSET, 0])
-            np.testing.assert_allclose(friction_force(residual, 65.3e-6, [0.316, 0.0, -0.949]), 0.0, atol=tolerance)
+            np.testing.assert_allclose(friction_force(residual, 65.3e-6, entering["gradient"]), 0.0, atol=tolerance)
             test.assertEqual(energy[1], 0.0)
 
-            # One that leaves the band within the step keeps the friction of its step-start load.
+        with case("leaves the band within the step"):
+            # It keeps the friction of its step-start load.
             _, residual, _ = law(
                 device, precision, gap=1.2e-4, gradient=[-0.6, 0.0, -0.8], slip=[-300.0e-6, 0.0, 0.0], start_gap=60.0e-6
             )
             kept = MU * penalty_load(60.0e-6, SAMPLE_STIFFNESS)
             test.assertAlmostEqual(float(np.linalg.norm(residual)), kept, delta=tolerance * kept)
 
-            # On a flat target the gap carried back along the gradient is the step-start gap: this case
-            # reads the same under either definition.
+        with case("flat target"):
+            # The gap carried back along the gradient of a flat target is the step-start gap: this case reads
+            # the same under either definition.
             flat, moved = [0.0, 0.0, -1.0], np.array([-334.0e-6, 0.0, 12.0e-6])
             _, residual, _ = law(device, precision, gap=58.0e-6, gradient=flat, slip=moved, start_gap=70.0e-6)
             same = MU * penalty_load(70.0e-6, SAMPLE_STIFFNESS)
-            test.assertAlmostEqual(
-                float(np.linalg.norm(friction_force(residual, 58.0e-6, flat))), same, delta=tolerance * same
-            )
+            size = float(np.linalg.norm(friction_force(residual, 58.0e-6, flat)))
+            test.assertAlmostEqual(size, same, delta=tolerance * same)
 
-            # Without friction the start gap is not read.
-            _, residual, energy = law(
-                device, precision, gap=gap, gradient=tilted, slip=slip, start_gap=start_gap, mu=0.0
-            )
-            np.testing.assert_allclose(friction_force(residual, gap, tilted), 0.0, atol=tolerance * wanted)
+        with case("no friction"):
+            _, residual, energy = law(device, precision, **measured, mu=0.0)
+            np.testing.assert_allclose(friction_force(residual, GAP, TILTED), 0.0, atol=tolerance * wanted)
             test.assertEqual(energy[1], 0.0)
+
+        # The step-start gap takes the offsets the current gap takes, in each of the batch's three modes.
+        offsets = 5e-4 if precision == "fp32" else tolerance
+        for name, options in (
+            ("actor sample with an offset", {"direct": 3, "offset": 1.0e-3}),
+            (
+                "material sample with an offset",
+                {"direct": 4, "offset": 2.0e-4, "policy": 1, "soft_normal": (0.0, 0.0, 1.0)},
+            ),
+            ("tet surface sample", {"direct": 2, "radius": 2.0e-4, "margin": 1.0e-3}),
+        ):
+            with case(name):
+                flags, residual, _ = law(device, precision, **measured, **options)
+                test.assertEqual(flags, [0, UNSET, 0])
+                size = float(np.linalg.norm(friction_force(residual, GAP, TILTED)))
+                test.assertAlmostEqual(size, wanted, delta=offsets * wanted)
+
+        with case("mask"):
+            # A sample facing the target is kept whole; one facing away is left out whole.
+            _, residual, _ = law(device, precision, **measured, policy=1, soft_normal=(0.0, 0.0, 1.0))
+            size = float(np.linalg.norm(friction_force(residual, GAP, TILTED)))
+            test.assertAlmostEqual(size, wanted, delta=tolerance * wanted)
+            _, residual, energy = law(device, precision, **measured, policy=1)
+            np.testing.assert_array_equal(residual, 0.0)
+            np.testing.assert_array_equal(energy, 0.0)
+
+        with case("frozen"):
+            # The stored orientation weight scales the same step-start load.
+            flags, residual, energy = law(device, precision, **measured, policy=2, weight=0.5)
+            test.assertEqual(flags, [0, UNSET, 0])
+            friction = friction_force(residual, GAP, TILTED, weight=0.5)
+            np.testing.assert_allclose(
+                friction, 0.5 * wanted * tangential / rho, rtol=tolerance, atol=tolerance * wanted
+            )
+            test.assertAlmostEqual(energy[1], 0.5 * wanted * (rho - FALLOFF / 3.0), delta=tolerance * wanted * rho)
+
+        with case("uncertified step start"):
+            # A step-start field value outside its certified domain may not carry friction load. Where it
+            # carries none the sample is fine, whatever the current iterate would have suggested.
+            flags, _, _ = law(device, precision, **measured, start_uncertified=True)
+            test.assertEqual(flags, [5, 0, 1 << 5])
+            flags, residual, _ = law(
+                device, precision, gap=GAP, gradient=TILTED, slip=SLIP, start_gap=1.5e-4, start_uncertified=True
+            )
+            test.assertEqual(flags, [0, UNSET, 0])
+            np.testing.assert_allclose(friction_force(residual, GAP, TILTED), 0.0, atol=tolerance * wanted)
 
 
 def rest_gap(force, stiffness):
