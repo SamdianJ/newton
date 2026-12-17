@@ -315,7 +315,7 @@ class TestContactStreamOracle(unittest.TestCase):
             self.assertGreater(result[category]["errors"]["tangent"]["l2"], 0)
 
     def test_frozen_load_after_separation(self):
-        """Retain the separated C-IE friction load from the start gap minus g dot displacement."""
+        """Retain the C-IE friction load of the step start after the sample has separated."""
         run = contact_solver(contact_scene("cpu", "R-static"))
         state = contact_state(run, "R-static")
         start = physical(state)

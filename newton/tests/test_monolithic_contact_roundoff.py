@@ -29,6 +29,7 @@ def _analytic_samples(
     points: wp.array[Any],
     normals: wp.array[Any],
     slips: wp.array[Any],
+    starts: wp.array[Any],
     coefficients: wp.array[Any],
     scale: Any,
     parameters: wp.array[Any],
@@ -43,7 +44,8 @@ def _analytic_samples(
     p, dp, _ddp = penetration(phi, smoothing)
     n = g / wp.length(g)
     w, _dw = orientation_weight(wp.dot(normals[i], n), eta)
-    pp, dpp, _ddpp = penetration(phi - wp.dot(g, slips[i]), smoothing)
+    # The friction load is the load at the stored step-start field value.
+    pp, dpp, _ddpp = penetration(starts[i], smoothing)
     v = slips[i] - wp.dot(n, slips[i]) * n
     rho = wp.length(v)
     factor, psi = type(ell)(0.0), type(ell)(0.0)
@@ -62,8 +64,10 @@ def _analytic_samples(
     # The stored coefficient is identical in both arithmetic precisions. Its
     # generation error is checked in column 12, never mixed into the force A.
     ae, ar = normal_magnitude(phi, g, k, smoothing, c, ap, ag, type(ell)(0.0), eps)
+    # As in the law: the stored start value carries no field magnitude, only its own arithmetic.
+    start_magnitude = type(ell)(2.0) * wp.abs(starts[i])
     ad, arf = friction_magnitude(
-        phi, g, slips[i], k, smoothing, mu, falloff, c, ap, ag, type(g)(0.0), type(ell)(0.0), eps
+        starts[i], g, slips[i], k, smoothing, mu, falloff, c, start_magnitude, ag, type(g)(0.0), type(ell)(0.0), eps
     )
     values[i, 0] = phi
     magnitudes[i, 0] = ap
@@ -82,7 +86,7 @@ def _analytic_samples(
         magnitudes[i, 9 + axis] = arf[axis]
 
 
-def _analytic_reference(point, normal, slip, coefficient, scale, parameters):
+def _analytic_reference(point, normal, slip, start, coefficient, scale, parameters):
     """Longdouble scalar definitions, independent of the Warp implementation."""
     ell, eta, stiffness, smoothing, mu, falloff = parameters
     planes = np.r_[point - scale, -point - scale]
@@ -105,7 +109,7 @@ def _analytic_reference(point, normal, slip, coefficient, scale, parameters):
         return smoothing * u**3 * (2 - u), u * u * (3 - 2 * u)
 
     p, dp = pressure(phi)
-    friction_p, friction_dp = pressure(phi - gradient @ slip)
+    friction_p, friction_dp = pressure(start)
     tangent = slip - (direction @ slip) * direction
     rho = np.sqrt(tangent @ tangent)
     if rho < falloff:
@@ -152,6 +156,7 @@ def test_lse_magnitudes(test, device, dtype):
             point.astype(np.longdouble),
             np.array([1, 0, 0]),
             np.zeros(3),
+            np.longdouble(0),
             1,
             scale.astype(np.longdouble),
             parameters.astype(np.longdouble),
@@ -165,6 +170,29 @@ def test_lse_magnitudes(test, device, dtype):
     normals = np.asarray(normals, dtype=np.float32)
     slips = (rng.normal(size=points.shape) * 1e-5).astype(np.float32)
     slips[::8] = 0
+    # Stored step-start field values: near each point's own value, so that they span the smoothing band,
+    # quantized once like the other inputs.
+    starts = np.array(
+        [
+            float(result[0] - result[1:4] @ slip)
+            for result, slip in (
+                (
+                    _analytic_reference(
+                        point.astype(np.longdouble),
+                        np.array([1, 0, 0]),
+                        slip.astype(np.longdouble),
+                        np.longdouble(0),
+                        1,
+                        scale.astype(np.longdouble),
+                        parameters.astype(np.longdouble),
+                    ),
+                    slip.astype(np.longdouble),
+                )
+                for point, slip in zip(points, slips, strict=True)
+            )
+        ],
+        dtype=np.float32,
+    )
     coefficients = np.resize(np.array([0, 0.2, 0.5, 1], dtype=np.float32), len(points))
     values = wp.empty((len(points), 13), dtype=dtype, device=device)
     magnitudes = wp.empty_like(values)
@@ -173,6 +201,7 @@ def test_lse_magnitudes(test, device, dtype):
         len(points),
         [
             *(wp.array(a, dtype=vector, device=device) for a in (points, normals, slips)),
+            wp.array(starts, dtype=dtype, device=device),
             wp.array(coefficients, dtype=dtype, device=device),
             vector(scale),
             wp.array(parameters, dtype=dtype, device=device),
@@ -186,11 +215,12 @@ def test_lse_magnitudes(test, device, dtype):
         [
             _analytic_reference(
                 *(a.astype(np.longdouble) for a in (point, normal, slip)),
+                np.longdouble(start),
                 np.longdouble(c),
                 scale.astype(np.longdouble),
                 parameters.astype(np.longdouble),
             )
-            for point, normal, slip, c in zip(points, normals, slips, coefficients, strict=True)
+            for point, normal, slip, start, c in zip(points, normals, slips, starts, coefficients, strict=True)
         ]
     )
     actual, amounts = values.numpy(), magnitudes.numpy()
