@@ -25,7 +25,19 @@ from scripts.monolithic_reference.contact_oracle import local
 from scripts.monolithic_reference.tet_oracle import TetOracle, material
 
 
-def scene(device, *, contact=True, fixed=False, particles=True, articulation=True, rigid_specs=(), rigids_before=False):
+def scene(
+    device,
+    *,
+    contact=True,
+    fixed=False,
+    particles=True,
+    articulation=True,
+    rigid_specs=(),
+    rigids_before=False,
+    collider_radius=None,
+):
+    """The tet over a collider on a two-joint articulation: a plane, or with ``collider_radius`` [m] a ball
+    of that radius whose top touches the same point."""
     builder = newton.ModelBuilder(gravity=(0, 0, -9.81))
     deferred = []
 
@@ -75,7 +87,15 @@ def scene(device, *, contact=True, fixed=False, particles=True, articulation=Tru
             builder.add_joint_prismatic(root, body, axis=(0, 0, 1)),
         ]
         builder.add_articulation(joints)
-        builder.add_shape_plane(body=body, width=0, length=0, cfg=builder.ShapeConfig(density=0))
+        if collider_radius is None:
+            builder.add_shape_plane(body=body, width=0, length=0, cfg=builder.ShapeConfig(density=0))
+        else:
+            builder.add_shape_sphere(
+                body=body,
+                xform=wp.transform(wp.vec3(0.0, 0.0, -collider_radius), wp.quat_identity()),
+                radius=collider_radius,
+                cfg=builder.ShapeConfig(density=0),
+            )
     for args in deferred:
         add_free(*args)
     if particles:

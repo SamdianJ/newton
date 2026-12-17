@@ -148,6 +148,14 @@ def test_lse_magnitudes(test, device, dtype):
                 points.append(point)
     for _ in range(12):
         points.append(scale + rng.normal(0, 25e-6, 3) - 1e-4)
+    # Four samples whose slip runs three band widths along the gradient, from a loaded step start: the load
+    # and its magnitude belong to the stored start value, wherever the slip would carry the current one.
+    for axis in (0, 2):
+        for sign in (-1, 1):
+            point = np.zeros(3)
+            point[axis] = sign * (float(scale[axis]) + 5e-5)
+            points.append(point)
+    carried = slice(len(points) - 4, len(points))
     points = np.asarray(points, dtype=np.float32)
     normals = []
     alignments = (-1e-6, 0, 1e-6, 0.05, 0.1 - 1e-6, 0.1, 0.1 + 1e-6)
@@ -170,6 +178,10 @@ def test_lse_magnitudes(test, device, dtype):
     normals = np.asarray(normals, dtype=np.float32)
     slips = (rng.normal(size=points.shape) * 1e-5).astype(np.float32)
     slips[::8] = 0
+    for i in range(carried.start, carried.stop):
+        axis = int(np.argmax(np.abs(points[i])))
+        slips[i] = 1e-5
+        slips[i, axis] = -3e-4 * np.sign(points[i, axis])
     # Stored step-start field values: near each point's own value, so that they span the smoothing band,
     # quantized once like the other inputs.
     starts = np.array(
@@ -193,6 +205,7 @@ def test_lse_magnitudes(test, device, dtype):
         ],
         dtype=np.float32,
     )
+    starts[carried] = (2e-5, -5e-5, 6e-5, 0.0)
     coefficients = np.resize(np.array([0, 0.2, 0.5, 1], dtype=np.float32), len(points))
     values = wp.empty((len(points), 13), dtype=dtype, device=device)
     magnitudes = wp.empty_like(values)
@@ -225,6 +238,11 @@ def test_lse_magnitudes(test, device, dtype):
     )
     actual, amounts = values.numpy(), magnitudes.numpy()
     _check_magnitudes(test, actual, expected, amounts, native)
+    # The premise of the four: friction they carry, at a start value the slip would carry out of the band.
+    weighted = np.flatnonzero(coefficients[carried] > 0) + carried.start
+    test.assertEqual(len(weighted), 3)
+    test.assertTrue(np.all(np.linalg.norm(expected[weighted, 9:12], axis=1) > 0), expected[weighted, 9:12])
+    test.assertTrue(np.all(np.linalg.norm(amounts[weighted, 9:12], axis=1) > 0), amounts[weighted, 9:12])
     np.testing.assert_array_equal(actual[coefficients == 0, 4:12], 0)
     np.testing.assert_array_equal(amounts[coefficients == 0, 4:12], 0)
 
