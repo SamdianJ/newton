@@ -172,7 +172,9 @@ slip of the step. A sample that first comes under load during a step therefore
 has no friction until the next step, and one that leaves contact during a step
 keeps the friction of its step-start load for that step. Angular friction, cable
 friction and the frozen orientation weight take their step-start quantities the
-same way.
+same way. The cloth point-cloud pool does not yet: it still estimates the
+step-start gap of a pair from the current gap and the slip along the current
+direction.
 
 Every contact pair uses ``friction_coefficient`` unless the experimental
 ``contact_friction`` option resolves coefficients per shape and pair. With
