@@ -9,7 +9,7 @@ import numpy as np
 
 from .linear_types import MonolithicPcgWarmStart
 from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
-from .solver_types import _StepFailure
+from .solver_types import Status, _StepFailure
 
 
 def acceptance(
@@ -82,6 +82,32 @@ def _constraint_note(solver, iteration):
         if a["iteration"] == iteration and str(a["failure_reason"]).startswith("constraint_")
     ]
     return f"; last hard-constraint direction failure: {reasons[-1]}" if reasons else ""
+
+
+_CURVATURE_FAILURES = frozenset(
+    {
+        Status.LINEAR_NON_POSITIVE_CURVATURE.value,
+        Status.PRECONDITIONER_FACTORIZATION_FAILED.value,
+        Status.LINEAR_PRECONDITIONER_NOT_SPD.value,
+    }
+)
+"""Linear failures of a search direction that the projected contact tangent can resolve."""
+
+
+def _search_projected(solver, iteration, residual, reference):
+    """Assemble, scale and assess this round with the projected contact tangent (negative local contact curvature
+    removed). It passes the same assembly and scaling checks as the signed tangent; a round whose projected
+    assembly fails too is recorded in ``projected_search_failed``."""
+    try:
+        with solver._checks.batch():
+            scale = solver._problem.linearize(iteration, search=True, project_contact=True)
+            solver._reference_residual = reference
+            assessment = measure(solver, residual, reference, scale)
+    except _StepFailure:
+        solver._variational["projected_search_failed"] = iteration
+        raise
+    solver._variational.setdefault("projected_search", []).append(iteration)
+    return scale, assessment
 
 
 def measure(solver, residual, reference, scale):
@@ -246,15 +272,7 @@ def iterate(solver, dt):
             projected = True
             # The signed assembly ran; its count was dropped with its failed checks.
             self._metrics["matrix_assembly_count"] += 1
-            try:
-                with self._checks.batch():
-                    scale = problem.linearize(iteration, search=True, project_contact=True)
-                    self._reference_residual = reference
-                    assessment = measure(self, residual, reference, scale)
-            except _StepFailure:
-                self._variational["projected_search_failed"] = iteration
-                raise
-            self._variational.setdefault("projected_search", []).append(iteration)
+            scale, assessment = _search_projected(self, iteration, residual, reference)
         merit = assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration
@@ -276,118 +294,132 @@ def iterate(solver, dt):
             )
         if iteration == self.newton_max_iterations:
             return self.Status.NONLINEAR_MAX_ITERATIONS
-        caps = assessment.caps
-        # Inexact Newton with one global forcing term: each direction reduces the
-        # whole scaled residual by the linear tolerance, or already lies within
-        # half of every row tolerance. A per-block forcing term would ask FP32 PCG
-        # for absolute accuracy that coupling to larger blocks cannot provide.
-        rhs_norm = self._rhs_norms_host[0]
-        forcing = native(self.linear_tolerance) * rhs_norm
-        limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
-        pcg = problem.pcg_config(limits)
         accepted = False
-        for retry, regularization in enumerate(config.regularization_values):
-            self._metrics["regularization_retries"] += int(retry > 0)
-            self._metrics["lambda_value"] = regularization
-            try:
-                self._require_linear(self._linear.set_regularization(regularization, generation=self._generation))
-                self._require_linear(
-                    self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
-                )
-            except _StepFailure:
-                continue
-            if not solve_direction(
-                self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
-            ):
-                continue
-            searched = len(self._variational["trials"])
-            for search in range(self.line_search_max_iterations):
-                alpha = native(0.5**search)
-                self._metrics["line_search_iterations"] += 1
-                problem.candidate(alpha, dt)
-                trial = problem.evaluate_trial(dt)
-                if trial is None:
+        while True:
+            caps = assessment.caps
+            # Inexact Newton with one global forcing term: each direction reduces the
+            # whole scaled residual by the linear tolerance, or already lies within
+            # half of every row tolerance. A per-block forcing term would ask FP32 PCG
+            # for absolute accuracy that coupling to larger blocks cannot provide.
+            rhs_norm = self._rhs_norms_host[0]
+            forcing = native(self.linear_tolerance) * rhs_norm
+            limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
+            pcg = problem.pcg_config(limits)
+            failures, directed = [], False
+            for retry, regularization in enumerate(config.regularization_values):
+                self._metrics["regularization_retries"] += int(retry > 0)
+                self._metrics["lambda_value"] = regularization
+                try:
+                    self._require_linear(self._linear.set_regularization(regularization, generation=self._generation))
+                    self._require_linear(
+                        self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
+                    )
+                except _StepFailure as failure:
+                    failures.append(failure.status.value)
                     continue
-                # Domain, merit, step statistics and representability of the trial, read together (None: it left
-                # a domain).
-                metrics = problem.trial_metrics(residual, eps)
-                if metrics is None:
+                if not solve_direction(
+                    self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
+                ):
+                    failures.append(self._variational["linear_direction_attempts"][-1]["failure_reason"])
                     continue
-                te, _, ta = trial
-                trial_value, slope_dot, weighted, moved, trial_small = metrics
-                slope = slope_dot / alpha
-                # Rounding allowances in the selected precision for energy, merit and slope.
-                allowance = native(128) * eps
-                en = allowance * max(tiny, absolute, ta)
-                rn = allowance * max(tiny, merit, trial_value)
-                sn = allowance * max(tiny, weighted)
-                passes, a, r, improved = acceptance(
-                    e,
-                    te,
-                    slope,
-                    alpha,
-                    merit,
-                    trial_value,
-                    energy_noise=en,
-                    residual_noise=rn,
-                    slope_noise=sn,
-                    best_energy=best_energy,
-                    best_merit=best_merit,
-                    dtype=native,
-                )
-                connections = getattr(self, "_connections", None)
-                if connections is not None and connections.feasibility(self._trial) > 1:
-                    passes = r and passes
-                conservative = problem.conservative_energy()
-                self._variational["trials"].append(
-                    {
-                        "iteration": iteration,
-                        "retry": retry,
-                        "alpha": alpha,
-                        "energy": te,
-                        "merit": trial_value,
-                        "slope": slope if conservative else None,
-                        "Armijo": a if conservative else None,
-                        "acceptance_slope": slope,
-                        "energy_predicate": a,
-                        "energy_change": te - e,
-                        "energy_noise": en,
-                        "residual_noise": rn,
-                        "slope_noise": sn,
-                        "ResNorm": r,
-                        "accepted": passes,
-                        "improved": improved,
-                        "best_energy": best_energy,
-                        "best_merit": best_merit,
-                    }
-                )
-                if passes:
-                    problem.record_step(moved)
-                    # No coordinate changed by more than its rounding: further iterations cannot move.
-                    small = trial_small
-                    if connections is not None and np.any(connections.dlambda):
-                        small = False
-                    problem.accept()
-                    self._metrics["accepted_alpha"] = alpha
-                    accepted = True
+                directed = True
+                searched = len(self._variational["trials"])
+                for search in range(self.line_search_max_iterations):
+                    alpha = native(0.5**search)
+                    self._metrics["line_search_iterations"] += 1
+                    problem.candidate(alpha, dt)
+                    trial = problem.evaluate_trial(dt)
+                    if trial is None:
+                        continue
+                    # Domain, merit, step statistics and representability of the trial, read together (None: it left
+                    # a domain).
+                    metrics = problem.trial_metrics(residual, eps)
+                    if metrics is None:
+                        continue
+                    te, _, ta = trial
+                    trial_value, slope_dot, weighted, moved, trial_small = metrics
+                    slope = slope_dot / alpha
+                    # Rounding allowances in the selected precision for energy, merit and slope.
+                    allowance = native(128) * eps
+                    en = allowance * max(tiny, absolute, ta)
+                    rn = allowance * max(tiny, merit, trial_value)
+                    sn = allowance * max(tiny, weighted)
+                    passes, a, r, improved = acceptance(
+                        e,
+                        te,
+                        slope,
+                        alpha,
+                        merit,
+                        trial_value,
+                        energy_noise=en,
+                        residual_noise=rn,
+                        slope_noise=sn,
+                        best_energy=best_energy,
+                        best_merit=best_merit,
+                        dtype=native,
+                    )
+                    connections = getattr(self, "_connections", None)
+                    if connections is not None and connections.feasibility(self._trial) > 1:
+                        passes = r and passes
+                    conservative = problem.conservative_energy()
+                    self._variational["trials"].append(
+                        {
+                            "iteration": iteration,
+                            "retry": retry,
+                            "alpha": alpha,
+                            "energy": te,
+                            "merit": trial_value,
+                            "slope": slope if conservative else None,
+                            "Armijo": a if conservative else None,
+                            "acceptance_slope": slope,
+                            "energy_predicate": a,
+                            "energy_change": te - e,
+                            "energy_noise": en,
+                            "residual_noise": rn,
+                            "slope_noise": sn,
+                            "ResNorm": r,
+                            "accepted": passes,
+                            "improved": improved,
+                            "best_energy": best_energy,
+                            "best_merit": best_merit,
+                        }
+                    )
+                    if passes:
+                        problem.record_step(moved)
+                        # No coordinate changed by more than its rounding: further iterations cannot move.
+                        small = trial_small
+                        if connections is not None and np.any(connections.dlambda):
+                            small = False
+                        problem.accept()
+                        self._metrics["accepted_alpha"] = alpha
+                        accepted = True
+                        break
+                if accepted:
                     break
-            if accepted:
+                # An energy step along the direction (P8S-H4): a larger regularization turns and shortens the direction
+                # toward the gradient, and on the Sharpa windows the trials it then accepted after an earlier accepted
+                # trial were tiny steps that never led the step to converge (P10b PR-10 audits). Once the step has
+                # accepted a trial (any iteration after the first), end it where the policy publishes the stop; under
+                # ``strict`` the stop would roll the step back, so the ladder is still climbed.
+                if (
+                    iteration
+                    and self._policy_publishes(self.Status.REGULARIZATION_EXHAUSTED)
+                    and energy_step(self._variational["trials"][searched:])
+                ):
+                    raise _StepFailure(
+                        self.Status.REGULARIZATION_EXHAUSTED,
+                        f"No trial passed at an energy step along the direction (regularization {regularization}); "
+                        "larger regularizations not tried" + _constraint_note(self, iteration),
+                    )
+            # A signed tangent that is indefinite with a positive diagonal (finite negative contact curvature
+            # spread over several coordinates) passes the scaling, but every regularization of the ladder fails
+            # with non-positive curvature or pivots and the step would publish no update. The round then searches
+            # with the projected contact tangent, as for a non-positive diagonal; a ladder that found a direction,
+            # or failed for another reason, is final.
+            if accepted or projected or directed or not failures or not set(failures) <= _CURVATURE_FAILURES:
                 break
-            # An energy step along the direction (P8S-H4): a larger regularization turns and shortens the direction
-            # toward the gradient, and on the Sharpa windows the trials it then accepted after an earlier accepted
-            # trial were tiny steps that never led the step to converge (P10b PR-10 audits). Once the step has
-            # accepted a trial (any iteration after the first), end it where the policy publishes the stop; under
-            # ``strict`` the stop would roll the step back, so the ladder is still climbed.
-            if (
-                iteration
-                and self._policy_publishes(self.Status.REGULARIZATION_EXHAUSTED)
-                and energy_step(self._variational["trials"][searched:])
-            ):
-                raise _StepFailure(
-                    self.Status.REGULARIZATION_EXHAUSTED,
-                    f"No trial passed at an energy step along the direction (regularization {regularization}); "
-                    "larger regularizations not tried" + _constraint_note(self, iteration),
-                )
+            projected = True
+            scale, assessment = _search_projected(self, iteration, residual, reference)
         if not accepted:
             message = "No direction/trial passed unchanged physical gates" + _constraint_note(self, iteration)
             raise _StepFailure(self.Status.REGULARIZATION_EXHAUSTED, message)

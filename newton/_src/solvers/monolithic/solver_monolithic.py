@@ -277,7 +277,9 @@ class SolverMonolithic(SolverBase):
     final signed tangent check use the scene's contact law. With the default
     ``"signed"``, a Newton round whose signed tangent has a non-positive diagonal
     entry (finite negative curvature: a large load deep near a curved or smoothed
-    edge can outweigh the inertia) takes its direction from the projected tangent;
+    edge can outweigh the inertia), or is indefinite so that no regularization of
+    the ladder yields a direction (cloth landing on a convex target), takes its
+    direction from the projected tangent;
     ``Stats.variational["projected_search"]`` lists those rounds (and
     ``"projected_search_failed"`` the round whose projected assembly failed too). A
     missing, nonfinite or non-positive inertia entry still fails the step. A contact

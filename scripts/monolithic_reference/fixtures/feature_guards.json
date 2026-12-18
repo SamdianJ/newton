@@ -3995,20 +3995,24 @@
    "stage": "P10c",
    "unit": {
     "cpu": [
+     "TestContactNegativeCurvature.test_cloth_on_convex_target_takes_an_update_cpu",
      "TestContactNegativeCurvature.test_concave_contact_energy_publishes_cpu",
      "TestContactNegativeCurvature.test_concave_contact_hessian_is_exact_cpu",
      "TestContactNegativeCurvature.test_flat_target_negative_factor_is_rejected_cpu",
      "TestContactNegativeCurvature.test_nonfinite_contact_entry_is_rejected_cpu",
      "TestContactNegativeCurvature.test_nonpositive_inertia_row_is_rejected_cpu",
+     "TestContactNegativeCurvature.test_projected_search_control_converges_cpu",
      "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cpu"
     ],
     "cuda": [
+     "TestContactNegativeCurvature.test_cloth_on_convex_target_takes_an_update_cuda_0",
      "TestContactNegativeCurvature.test_concave_contact_energy_publishes_cuda_0",
      "TestContactNegativeCurvature.test_concave_contact_hessian_is_exact_cuda_0",
      "TestContactNegativeCurvature.test_flat_target_negative_factor_is_rejected_cuda_0",
      "TestContactNegativeCurvature.test_mixed_drop_bracket_edge_publishes_cuda_0",
      "TestContactNegativeCurvature.test_nonfinite_contact_entry_is_rejected_cuda_0",
      "TestContactNegativeCurvature.test_nonpositive_inertia_row_is_rejected_cuda_0",
+     "TestContactNegativeCurvature.test_projected_search_control_converges_cuda_0",
      "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cuda_0"
     ]
    },
@@ -4020,7 +4024,7 @@
      "approved": "Claude 2026-12-18 (P10c PR-03, pending user review)"
     },
     "daily": {
-     "reason": "no job of its own yet: P10c's E4 mixed-drop is the scene and runs locally until the stage close decides its job; the daily's rigid jobs re-qualify the unchanged signed path",
+     "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the indefinite cloth-shape tangent from its request 103, and P10c's E4 mixed-drop (non-positive diagonal) runs locally until the stage close decides its job; the daily's rigid jobs re-qualify the unchanged signed path",
      "approved": "Claude 2026-12-18 (P10c PR-03, pending user review)"
     }
    }

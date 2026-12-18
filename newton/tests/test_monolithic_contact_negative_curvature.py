@@ -332,6 +332,110 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
             test.assertIn(0, stats.variational.get("projected_search", []))
 
 
+# CLOTH-CURV-01 (S002-F4): cloth landing on a convex target. One E2-sized cloth triangle (20 mm legs, lumped node
+# mass 1.2e-5 kg, m/h^2 = 3 N/m at h = 2 ms) falls flat onto the apex of a fixed analytic sphere (R = 0.12 m), out
+# of contact at the step start, with the E2 contact law and ``current_iterate``. The signed cloth-shape tangent's
+# tangential term -load * H (negative on a convex target), spread over the triangle's nodes by the Q3 weights,
+# makes the tangent indefinite while every diagonal entry stays positive: every regularization of the ladder fails
+# with non-positive curvature. Before the fix the step stopped REGULARIZATION_EXHAUSTED without an update and
+# published the inertial predictor inside the sphere; in the E2 cloth stacks this repeated for 24 steps until the
+# shape pool overflowed at request 127.
+
+CLOTH_SPHERE = 0.12  # sphere [m]
+CLOTH_DT = 0.002  # [s]
+GAP0 = 3e-4  # step-start gap of the triangle above the apex [m], larger than the smoothing width
+THICKNESS = 0.0005  # [m]
+CLOTH_DENSITY = 0.18  # [kg/m^2]
+LEG = 0.02  # [m]
+# E2 shell material (young 1e5 Pa, poisson 0.3, thickness 0.5 mm) as Lame/bending coefficients.
+MATERIAL = {
+    "young_modulus_Pa": 1e5,
+    "poisson_ratio": 0.3,
+    "thickness_m": THICKNESS,
+    "surface_density_kg_m2": CLOTH_DENSITY,
+}
+
+
+def _shell_coefficients():
+    from scripts.monolithic_reference.material_recipes import shell_coefficients  # noqa: PLC0415
+
+    return shell_coefficients(MATERIAL)
+
+
+def falling_triangle(device, precision, speed, *, search="signed"):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_shape_sphere(-1, xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()), radius=CLOTH_SPHERE)
+    corners = np.array([[-LEG / 3, -LEG / 3], [2 * LEG / 3, -LEG / 3], [-LEG / 3, 2 * LEG / 3]])
+    mass = LEG * LEG / 2 * CLOTH_DENSITY / 3
+    z = CLOTH_SPHERE + THICKNESS / 2 + GAP0
+    for x, y in corners:
+        builder.add_particle(wp.vec3(x, y, z), wp.vec3(0.0, 0.0, -speed), mass, radius=THICKNESS / 2)
+    lam, mu, alpha, beta = _shell_coefficients()
+    builder.add_triangle(0, 1, 2, tri_ke=mu, tri_ka=lam, tri_kd=0, tri_drag=0, tri_lift=0)
+    model = builder.finalize(device=device)
+    solver = SolverMonolithic(
+        model,
+        cloth_inputs=[
+            SolverMonolithic.ClothInput(
+                triangle_ids=(0,), bending=(alpha, beta), thickness=THICKNESS, surface_density=CLOTH_DENSITY
+            )
+        ],
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        normal_smoothing=1e-4,
+        newton_max_iterations=10,
+        mass_mode="lumped",
+        publish_policy="current_iterate",
+        contact_search_tangent=search,
+        use_cuda_graph=False,
+    )
+    return solver, solver.create_state(dt=CLOTH_DT)
+
+
+def _penetration(state):
+    """Largest particle penetration of the cloth mid-surface offset [m] (positive inside)."""
+    x = state.particle_q.numpy().astype(np.float64)
+    return float((CLOTH_SPHERE + THICKNESS / 2 - np.linalg.norm(x, axis=1)).max())
+
+
+def test_cloth_on_convex_target_takes_an_update(test, device):
+    """Predictor depth 1.7 mm (1 m/s) and 5.7 mm (3 m/s): the step must accept a Newton update and stop the
+    triangle at the surface instead of publishing the inertial predictor inside the sphere."""
+    for precision in ("fp64", "fp32"):
+        for speed in (1.0, 3.0):
+            with test.subTest(precision=precision, speed=speed):
+                solver, state = falling_triangle(device, precision, speed)
+                solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
+                stats = solver.last_stats
+                variational = stats.variational or {}
+                attempts = [a["status"] for a in variational.get("linear_direction_attempts") or []]
+                detail = f"{stats.status.value}: {stats.failure_reason}; attempts {attempts}"
+                test.assertNotEqual(stats.status, solver.Status.REGULARIZATION_EXHAUSTED, detail)
+                test.assertFalse(variational.get("zero_accepted_publication", False), detail)
+                test.assertGreater(variational.get("accepted_count", 0), 0, detail)
+                # The signed ladder found no direction; the round searched with the projected tangent.
+                test.assertIn(0, variational.get("projected_search", []), detail)
+                # Physical outcome: the sphere decelerates the triangle and it stays outside the contact band.
+                test.assertLess(_penetration(state), 1e-4, detail)
+                test.assertGreater(float(state.particle_qd.numpy()[:, 2].max()), -0.5 * speed, detail)
+
+
+def test_projected_search_control_converges(test, device):
+    """Control (passes before and after): the projected contact search tangent converges from the same input, so a
+    descent direction exists and the signed run's failure is the missing route to it."""
+    for precision in ("fp64", "fp32"):
+        for speed in (1.0, 3.0):
+            with test.subTest(precision=precision, speed=speed):
+                solver, state = falling_triangle(device, precision, speed, search="positive_semidefinite")
+                solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
+                stats = solver.last_stats
+                test.assertEqual(stats.status, solver.Status.SUCCESS, stats.failure_reason)
+                test.assertLess(_penetration(state), 1e-4)
+
+
 class TestContactNegativeCurvature(unittest.TestCase):
     pass
 
@@ -344,6 +448,8 @@ for _device in get_test_devices():
         test_sign_error_only_at_the_predictor_is_searched_past,
         test_nonfinite_contact_entry_is_rejected,
         test_nonpositive_inertia_row_is_rejected,
+        test_cloth_on_convex_target_takes_an_update,
+        test_projected_search_control_converges,
     ):
         add_function_test(TestContactNegativeCurvature, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:
