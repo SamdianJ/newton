@@ -46,7 +46,10 @@ refresh at each Newton boundary and remain frozen during its trials. This
 approximation can omit contacts reached by a trial outside the frozen bounds;
 it does not provide continuous collision detection or automatic correction.
 The convergence reference, the residual at the step's first iterate, is
-evaluated with the same spatial candidates.
+evaluated with the same spatial candidates. A static plane target admits only
+the patches whose swept bounds reach its half-space, the plane offset by the
+reach of its samples, as a finite target admits the patches whose bounds overlap
+its own; a plane on a body admits every allowed patch.
 
 ``contact_candidate_capacity=None`` reserves the model's complete static sample
 upper bound, and ``contact_factor_capacity=None`` reserves three times that
