@@ -1870,7 +1870,8 @@ class SolverMonolithic(SolverBase):
         self._require_linear(result.status)
 
     def _count_assembly(self):
-        # Counted once its checks have passed, as before they were read here.
+        # Counted once its checks have passed, as before they were read here. A failed assembly is not counted,
+        # except a signed search assembly that the Newton loop follows with a projected one (``iteration.py``).
         self._metrics["matrix_assembly_count"] += 1
 
     def _physical_linear_error(self, matrix, direction, residual, scale, *, device_result=False):

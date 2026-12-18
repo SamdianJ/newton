@@ -155,8 +155,10 @@ def test_concave_contact_energy_publishes(test, device):
                 test.assertFalse(stats.rolled_back, f"step {step}: {stats.status.value} {stats.failure_reason}")
                 test.assertNotIn("INVALID_DIAGONAL", stats.failure_reason or "")
                 if step == 0:
-                    # The predictor's round met the non-positive diagonal and searched with the projected tangent.
+                    # The predictor's round met the non-positive diagonal and searched with the projected tangent;
+                    # both of its assemblies count (signed, projected, then the next round and the final validation).
                     test.assertIn(0, stats.variational.get("projected_search", []))
+                    test.assertEqual(stats.matrix_assembly_count, 4)
             test.assertTrue(np.isfinite(snapshot(run, state)[0]).all())
             test.assertGreater(com_z(run, state), z0)
 
@@ -228,6 +230,9 @@ def test_flat_target_negative_factor_is_rejected(test, device):
                 test.assertNotIn("projected_search_failed", stats.variational)
                 if search == "signed":
                     test.assertIn(0, stats.variational.get("projected_search", []))
+                else:
+                    # The projected search tangent never needs the fallback.
+                    test.assertNotIn("projected_search", stats.variational)
                 for a, b in zip(before, snapshot(run, state), strict=True):
                     np.testing.assert_array_equal(a, b)
 
