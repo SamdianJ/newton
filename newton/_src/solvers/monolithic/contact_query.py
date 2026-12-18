@@ -137,10 +137,35 @@ def _query_faces(
             _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped)
 
 
+@wp.func
+def _below(lower: wp.vec3, upper: wp.vec3, normal: wp.vec3d, limit: wp.float64, tolerance: wp.float64):
+    """Whether a face box reaches the half-space {x: n.x <= limit}: its lowest corner x along n, in FP64, lies at
+    most ``limit`` above the origin. The allowance 4 eps sum |n_i x_i| covers the rounding of the sum (an FMA
+    included) and ``tolerance`` sum |x_i| a plane frame that is not exactly the unit normal's, so a box that
+    reaches the half-space is never dropped; a limit of +inf keeps every box."""
+    lowest = wp.float64(0.0)
+    scale = wp.float64(0.0)
+    extent = wp.float64(0.0)
+    for axis in range(3):
+        x = wp.float64(lower[axis])
+        if normal[axis] < wp.float64(0.0):
+            x = wp.float64(upper[axis])
+        term = normal[axis] * x
+        lowest += term
+        scale += wp.abs(term)
+        extent += wp.abs(x)
+    return lowest <= limit + wp.float64(4.0 * 2.220446049250313e-16) * scale + tolerance * extent
+
+
 @wp.kernel(enable_backward=False)
 def _query_planes(
     face_sources: wp.array[int],
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
     planes: wp.array[int],
+    normals: wp.array[wp.vec3d],
+    limits: wp.array[wp.float64],
+    tolerance: wp.float64,
     targets: int,
     samples_per_patch: int,
     offsets: wp.array[int],
@@ -153,8 +178,12 @@ def _query_planes(
 ):
     face, plane = wp.tid()
     target = planes[plane]
-    # Keep allowed plane patches, parallel across faces instead of one long loop.
-    if status[0] == 0 and _allowed(face_sources[face], target, offsets, sources):
+    # Keep allowed plane patches that reach the plane's half-space, parallel across faces.
+    if (
+        status[0] == 0
+        and _allowed(face_sources[face], target, offsets, sources)
+        and _below(lower[face], upper[face], normals[plane], limits[plane], tolerance)
+    ):
         _emit_candidates(face, target, targets, samples_per_patch, keys, indices, count, dropped)
 
 
@@ -177,6 +206,9 @@ def _query_faces_reserved(
     upper: wp.array[wp.vec3],
     finite_targets: wp.array[int],
     planes: wp.array[int],
+    normals: wp.array[wp.vec3d],
+    limits: wp.array[wp.float64],
+    tolerance: wp.float64,
     targets: int,
     samples_per_patch: int,
     offsets: wp.array[int],
@@ -199,7 +231,9 @@ def _query_faces_reserved(
                 slot = _store_candidates(face, target, targets, samples_per_patch, slot, keys)
     for plane in range(planes.shape[0]):
         target = planes[plane]
-        if _allowed(face_sources[face], target, offsets, sources):
+        if _allowed(face_sources[face], target, offsets, sources) and _below(
+            lower[face], upper[face], normals[plane], limits[plane], tolerance
+        ):
             slot = _store_candidates(face, target, targets, samples_per_patch, slot, keys)
     prefix[face + 1] = slot - starts[face]
 
@@ -233,6 +267,13 @@ class _ContactQuery:
     permission key only: the source shape, -1 for tet, or shape_count + shape for a
     box's same-tree face grid; bounds passed to update follow ``faces`` and ``targets``. Directed permissions
     come from the sampling owner, including particle flags and shape pair filters.
+    A plane target has no box. ``plane_halfspaces`` = (unit normals n, limits), one
+    per entry of ``planes`` in the given order, bounds each plane to the half-space
+    {x: n.x <= limit}: a face box that reaches it is a candidate, as a finite target
+    is when the boxes overlap. ``plane_tolerance`` widens every half-space by that
+    fraction of the face box's coordinates (a plane frame within that relative
+    distance of the unit normal's). Without half-spaces, or with a limit of +inf, a
+    plane is unbounded and every allowed face is a candidate.
     Each patch retains all three P1Q3 slots. Candidate capacity drops individual
     whole identities; downstream contact resource admission is still required.
 
@@ -242,7 +283,18 @@ class _ContactQuery:
     """
 
     def __init__(
-        self, faces, targets, allowed, *, planes=(), capacity, device, initial_bounds=None, _samples_per_patch=3
+        self,
+        faces,
+        targets,
+        allowed,
+        *,
+        planes=(),
+        plane_halfspaces=None,
+        plane_tolerance=0.0,
+        capacity,
+        device,
+        initial_bounds=None,
+        _samples_per_patch=3,
     ):
         def integers(values, columns):
             a = np.asarray(values)
@@ -261,7 +313,12 @@ class _ContactQuery:
         self.faces = integers(faces, 2)
         self.targets = np.unique(integers(targets, 1))
         self.allowed = np.unique(integers(allowed, 2), axis=0)
-        self.planes = tuple(np.unique(integers(planes, 1)))
+        given_planes = integers(planes, 1)
+        self.planes = tuple(np.unique(given_planes))
+        normals, limits = self._halfspaces(given_planes, plane_halfspaces)
+        if isinstance(plane_tolerance, bool) or not np.isfinite(plane_tolerance) or not plane_tolerance >= 0:
+            raise ValueError(f"Contact query plane tolerance must be finite and nonnegative, got {plane_tolerance!r}")
+        self.plane_tolerance = wp.float64(plane_tolerance)
         if (
             np.any(self.faces[:, 1] < 0)
             or np.any(self.targets < 0)
@@ -294,6 +351,9 @@ class _ContactQuery:
         self.finite_targets = wp.array(
             [i for i, t in enumerate(self.targets) if t not in self.planes], dtype=int, device=self.device
         )
+        # One half-space per plane target, in plane_targets order (both follow the sorted plane identities).
+        self.plane_normals = wp.array(normals, dtype=wp.vec3d, device=self.device)
+        self.plane_limits = wp.array(limits, dtype=wp.float64, device=self.device)
         self.face_lo = wp.zeros(len(self.faces), dtype=wp.vec3, device=self.device)
         self.face_hi = wp.zeros_like(self.face_lo)
         self.target_lo = wp.zeros(len(self.targets), dtype=wp.vec3, device=self.device)
@@ -342,6 +402,32 @@ class _ContactQuery:
         self._result_keys = self._scratch_keys if (max(1, capacity) - 1).bit_length() % 2 else self._keys
         for a in (self.faces, self.targets, self.allowed):
             a.setflags(write=False)
+
+    def _halfspaces(self, given, halfspaces):
+        """Unit normals and limits of the planes in sorted plane order; unbounded planes without half-spaces."""
+        count = len(self.planes)
+        if halfspaces is None:
+            return np.zeros((count, 3)), np.full(count, np.inf)
+        if not count:
+            raise ValueError("Contact query plane half-spaces need plane targets")
+        if len(given) != count:
+            raise ValueError("Contact query plane half-spaces need distinct plane targets")
+        normals, limits = (np.asarray(a, dtype=np.float64) for a in halfspaces)
+        if normals.shape != (count, 3):
+            raise ValueError(
+                f"Contact query plane half-space normals must have shape ({count}, 3), got {normals.shape}"
+            )
+        if limits.shape != (count,):
+            raise ValueError(f"Contact query plane half-space limits must have shape ({count},), got {limits.shape}")
+        if not np.all(np.isfinite(normals)):
+            raise ValueError(f"Contact query plane half-space normals must be finite, got {normals.tolist()}")
+        lengths = np.linalg.norm(normals, axis=1)
+        if np.any(np.abs(lengths - 1.0) > 1e-12):
+            raise ValueError(f"Contact query plane half-space normals must be unit vectors, lengths {lengths.tolist()}")
+        if np.any(np.isnan(limits) | (limits == -np.inf)):
+            raise ValueError(f"Contact query plane half-space limit must be a number or +inf, got {limits.tolist()}")
+        order = [given.tolist().index(plane) for plane in self.planes]
+        return normals[order], limits[order]
 
     def buffers(self):
         return tuple(self._owned.values())
@@ -419,6 +505,9 @@ class _ContactQuery:
                     self.face_hi,
                     self.finite_targets,
                     self.plane_targets,
+                    self.plane_normals,
+                    self.plane_limits,
+                    self.plane_tolerance,
                     len(self.targets),
                     self.samples_per_patch,
                     self.offsets,
@@ -473,7 +562,12 @@ class _ContactQuery:
                 (len(self.faces), len(self.planes)),
                 [
                     self.face_sources,
+                    self.face_lo,
+                    self.face_hi,
                     self.plane_targets,
+                    self.plane_normals,
+                    self.plane_limits,
+                    self.plane_tolerance,
                     len(self.targets),
                     self.samples_per_patch,
                     self.offsets,

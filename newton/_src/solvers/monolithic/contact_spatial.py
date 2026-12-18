@@ -257,6 +257,37 @@ def _transform_points(transform, points):
     return t + (2 * w * w - 1) * points + 2 * (points @ v)[:, None] * v + 2 * w * np.cross(v, points)
 
 
+def _plane_halfspaces(planes, ordinals, transforms, bodies, target_lo, target_hi, tolerance):
+    """Half-spaces {x: n.x <= limit} that bound each static plane target's contacts, in ``planes`` order.
+
+    n is the unit +z axis of the plane's stored rotation in FP64 and limit = n.p + r: r is the target's own
+    outward-rounded padding (its candidate box is p +- r, the reach of its samples plus rounding), so a face box
+    reaches the half-space exactly when it would overlap a finite target with the same padding. ``tolerance`` is
+    the relative distance by which the solver's plane frame may differ from the unit normal's (the accepted
+    quaternion norms): it widens r and covers |p| here, and the query applies it to the face coordinates. A plane
+    on a body (material contact only) moves within the step and stays unbounded."""
+    normals, limits = [], []
+    eps = np.finfo(np.float64).eps
+    for plane in planes:
+        if bodies[plane] != -1:
+            normals.append((0.0, 0.0, 1.0))
+            limits.append(np.inf)
+            continue
+        position = transforms[plane, :3].astype(np.float64)
+        normal = _transform_points(np.r_[np.zeros(3), transforms[plane, 3:7]], np.array([[0.0, 0.0, 1.0]]))[0]
+        normal /= np.linalg.norm(normal)
+        lo, hi = target_lo[ordinals[plane]], target_hi[ordinals[plane]]
+        padding = np.nextafter(max(float(np.max(hi - position)), float(np.max(position - lo))), np.inf)
+        offset = float(normal @ position)
+        allowance = 4 * eps * float(np.sum(np.abs(normal * position))) + tolerance * float(np.sum(np.abs(position)))
+        limit = np.nextafter(offset + padding * (1 + tolerance) + allowance, np.inf)
+        if not np.isfinite(limit) or not np.all(np.isfinite(normal)):
+            raise ValueError(f"Plane target {int(plane)} has no finite contact half-space")
+        normals.append(normal)
+        limits.append(limit)
+    return np.asarray(normals, dtype=np.float64).reshape(-1, 3), np.asarray(limits, dtype=np.float64)
+
+
 @wp.kernel(enable_backward=False)
 def _mark_cloth_target(
     lower: wp.array[wp.vec3],
@@ -294,7 +325,10 @@ class _ContactSpatial:
     Construction and begin_step snapshot the physical-step start. Updates query q0→q1,
     vertex segments and COM segments. Trials consume the resulting frozen IDs;
     they can miss contacts outside these envelopes, without automatic repair.
-    Candidate envelopes use the law's smoothing width with no extra margin.
+    Candidate envelopes use the law's smoothing width with no extra margin. A static
+    plane target bounds its candidates by the half-space its own envelope reaches
+    (``_plane_halfspaces``): faces whose swept box stays above it are not candidates,
+    as for a finite target whose box they do not overlap.
     The solver lifecycle owner controls refresh/freeze and rollback.
     """
 
@@ -494,6 +528,18 @@ class _ContactSpatial:
         self._bounds(q0, x0, self.com0, self._roots(None))
         if self.status.numpy()[0] or self.sweep.status.numpy()[0]:
             raise ValueError("Invalid initial contact envelopes")
+        planes = [t for t in unique_targets if types[t] == GeoType.PLANE]
+        # Relative distance by which a plane frame of an accepted quaternion differs from the unit normal's.
+        plane_tolerance = 2 * (1 + c.quaternion_norm_tolerance) ** 2 - 2
+        halfspaces = _plane_halfspaces(
+            planes,
+            target_index,
+            transforms,
+            bodies,
+            self.target_lo.numpy(),
+            self.target_hi.numpy(),
+            plane_tolerance,
+        )
         query_faces = unique_faces
         if material:
             query_faces = [(i, 0) for i in range(len(unique_faces))]
@@ -502,7 +548,9 @@ class _ContactSpatial:
             query_faces,
             unique_targets,
             allowed,
-            planes=[t for t in unique_targets if types[t] == GeoType.PLANE],
+            planes=planes,
+            plane_halfspaces=halfspaces if planes else None,
+            plane_tolerance=plane_tolerance,
             capacity=capacity,
             device=self.device,
             initial_bounds=(self.face_lo, self.face_hi, self.target_lo, self.target_hi),
