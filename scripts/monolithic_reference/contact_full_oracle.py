@@ -247,7 +247,10 @@ def iter_full(
             old_rt = initial[target][:3, :3]
             old_geometry = geometry(yn, kind, scales[target], box_smoothing=box_smoothing)
             gradient = geometry(y, kind, scales[target], box_smoothing=box_smoothing)[1]
-            masked = np.dot(rt.T @ normal, gradient) > 0
+            # The solver decides the mask at the step start (an analytic field is certified everywhere).
+            masked = np.dot(old_rt.T @ old_normal, old_geometry[1]) > 0
+            if np.linalg.norm(old_geometry[1]) == 0:
+                masked = np.dot(rt.T @ normal, gradient) > 0
             if alignment_policy == "guard":
                 # The solver's crossing test: unit dot product above GUARD_ALIGNMENT.
                 old_gradient = old_geometry[1]

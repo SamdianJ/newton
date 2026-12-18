@@ -4042,11 +4042,13 @@
     "cpu": [
      "TestMonolithicContactMaskStart.test_mask_decision_holds_within_the_step_cpu",
      "TestMonolithicContactMaskStart.test_resting_tilted_box_step_converges_cpu",
+     "TestMonolithicContactMaskStart.test_uncertified_start_keeps_the_iterate_decision_cpu",
      "TestMonolithicContactMaskStart.test_wrong_side_samples_stay_masked_cpu"
     ],
     "cuda": [
      "TestMonolithicContactMaskStart.test_mask_decision_holds_within_the_step_cuda_0",
      "TestMonolithicContactMaskStart.test_resting_tilted_box_step_converges_cuda_0",
+     "TestMonolithicContactMaskStart.test_uncertified_start_keeps_the_iterate_decision_cuda_0",
      "TestMonolithicContactMaskStart.test_wrong_side_samples_stay_masked_cuda_0"
     ]
    },

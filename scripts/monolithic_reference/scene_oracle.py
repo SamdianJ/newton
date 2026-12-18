@@ -230,8 +230,12 @@ class SceneOracle:
             falloff = float(np.asarray(dt, dtype=native) * np.asarray(velocity, dtype=native))
             psi = np.where(rho < falloff, rho**2 / falloff - rho**3 / (3 * falloff**2), rho - falloff / 3)
             factor = np.where(rho < falloff, 2 / falloff - rho / falloff**2, 1 / np.maximum(rho, 1e-300))
+            # The solver decides the mask at the step start, or at the iterate where the step start is outside the
+            # certified field or has no gradient.
+            old_g, old_soft = old[2], old[6]
+            undecided = old_outside | (np.linalg.norm(old_g, axis=1) == 0)
             mask = (
-                np.sum(soft * direction, axis=1) > 0
+                np.where(undecided, np.sum(soft * direction, axis=1) > 0, np.sum(old_soft * old_g, axis=1) > 0)
                 if self.config.get("alignment", "mask") == "mask"
                 else np.zeros(len(y), bool)
             )

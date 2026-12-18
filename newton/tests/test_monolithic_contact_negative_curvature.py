@@ -304,8 +304,9 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
     """The original failure (CUDA, texture SDF): E4 mixed-drop under mask reaches step 32, where a prism sample sits
     8.8 mm inside the bracket foot on the bisector plane of its convex bottom edge (smoothed SDF tangential
     curvature 670 1/m, load 41.5 N, against the prism's m/h^2 = 6902 N/m). Every step up to 32 must publish
-    (converged or stopped) in both precisions, step 32's predictor round searching with the projected tangent, and
-    no pair may cross: every depth stays below the thinner body's half thickness."""
+    (converged or stopped) in both precisions and no pair may cross: every depth stays below the thinner body's half
+    thickness. (Since the mask decision is taken at the step start, PR-07, step 32 no longer needs the projected
+    round; the box on an analytic sphere keeps covering that route.)"""
     from scripts.monolithic_reference.rigid_scenes import Geometry, build, load, setup  # noqa: PLC0415
     from scripts.monolithic_reference.run_rigid_scene import origins  # noqa: PLC0415
 
@@ -331,7 +332,6 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
                 depths = geometry.depths(*origins(config, fixture, com, rotation))
                 for pair, depth in depths.items():
                     test.assertLess(depth, limits[pair], f"step {step}: {pair}")
-            test.assertIn(0, stats.variational.get("projected_search", []))
 
 
 def test_projected_search_needs_curvature_and_no_update(test, device):

@@ -278,6 +278,40 @@ def overlap(state):
     return float(np.min(extent - np.abs(axes @ (p[0] - p[1]))))
 
 
+def test_uncertified_start_keeps_the_iterate_decision(test, device):
+    """A step start outside the certified field cannot decide the mask for the whole step. Samples unloaded at the
+    step start get a reversed step-start gradient, so the step-start decision opposes the iterate's; pushed into
+    contact, they follow the reversed step-start decision while the step start is certified and the iterate's own
+    decision once it is marked uncertified."""
+    for precision in PRECISIONS:
+        for uncertified in (False, True):
+            with test.subTest(precision=precision, uncertified=uncertified):
+                solver = tilted_box(device, precision)
+                observer = Observer(solver, solver.create_state(dt=DT))
+                batch, n = observer.batch, observer.count
+                smoothing = float(solver._contact.parameters[3])
+                start_gap = batch.start.distance.numpy()[:n].astype(float) - observer.gaps
+                # Unloaded at the step start, with a step-start decision that reversing the gradient reverses.
+                chosen = np.flatnonzero(
+                    (start_gap >= 2.0 * smoothing) & (start_gap < 1.5e-3) & (observer.start_dot != 0)
+                )
+                test.assertGreater(chosen.size, 0)
+                gradient = batch.start.gradient.numpy()
+                gradient[chosen] = -gradient[chosen]
+                batch.start.gradient.assign(gradient)
+                if uncertified:
+                    flags = batch.start.uncertified.numpy()
+                    flags[chosen] = 1
+                    batch.start.uncertified.assign(flags)
+                result = observer.at(DOWN, 1.6e-3)
+                test.assertEqual(result[0][0], 0, result[0])
+                bits, iterate = result[2], result[3]
+                loaded = chosen[bits[chosen] != 0]
+                test.assertGreater(loaded.size, 0)
+                decision = iterate[loaded] if uncertified else ~observer.start_masked[loaded]
+                test.assertTrue(np.array_equal(bits[loaded], np.where(decision, 2, 1)), int(loaded.size))
+
+
 def test_resting_tilted_box_step_converges(test, device):
     """The first step of the resting scene converges, without a stop, a retry or a rollback, and does not deepen
     the overlap."""
@@ -294,8 +328,8 @@ def test_resting_tilted_box_step_converges(test, device):
             test.assertEqual(stats.regularization_retries, 0, stats.failure_reason)
             after = overlap(state)
             test.assertGreater(before, 1.0e-3)
-            # Resting under gravity: the contact holds the box within 0.1 mm of its starting overlap.
-            test.assertLess(after, before + 1.0e-4, (before, after))
+            # Pressed 2 mm in at k = 1e7, the contact pushes the box back: the overlap does not deepen.
+            test.assertLessEqual(after, before, (before, after))
 
 
 class TestMonolithicContactMaskStart(unittest.TestCase):
@@ -306,6 +340,7 @@ for _test in (
     test_mask_decision_holds_within_the_step,
     test_wrong_side_samples_stay_masked,
     test_resting_tilted_box_step_converges,
+    test_uncertified_start_keeps_the_iterate_decision,
 ):
     add_function_test(TestMonolithicContactMaskStart, _test.__name__, _test, devices=get_test_devices())
 
