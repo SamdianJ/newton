@@ -282,10 +282,10 @@ def test_uncertified_start_keeps_the_iterate_decision(test, device):
     """A step start outside the certified field cannot decide the mask for the whole step. Samples unloaded at the
     step start get a reversed step-start gradient, so the step-start decision opposes the iterate's; pushed into
     contact, they follow the reversed step-start decision while the step start is certified and the iterate's own
-    decision once it is marked uncertified."""
+    decision once it is marked uncertified or its step-start gradient is zero."""
     for precision in PRECISIONS:
-        for uncertified in (False, True):
-            with test.subTest(precision=precision, uncertified=uncertified):
+        for case in ("certified", "uncertified", "no gradient"):
+            with test.subTest(precision=precision, case=case):
                 solver = tilted_box(device, precision)
                 observer = Observer(solver, solver.create_state(dt=DT))
                 batch, n = observer.batch, observer.count
@@ -297,9 +297,9 @@ def test_uncertified_start_keeps_the_iterate_decision(test, device):
                 )
                 test.assertGreater(chosen.size, 0)
                 gradient = batch.start.gradient.numpy()
-                gradient[chosen] = -gradient[chosen]
+                gradient[chosen] = 0 if case == "no gradient" else -gradient[chosen]
                 batch.start.gradient.assign(gradient)
-                if uncertified:
+                if case == "uncertified":
                     flags = batch.start.uncertified.numpy()
                     flags[chosen] = 1
                     batch.start.uncertified.assign(flags)
@@ -308,7 +308,9 @@ def test_uncertified_start_keeps_the_iterate_decision(test, device):
                 bits, iterate = result[2], result[3]
                 loaded = chosen[bits[chosen] != 0]
                 test.assertGreater(loaded.size, 0)
-                decision = iterate[loaded] if uncertified else ~observer.start_masked[loaded]
+                # The reversed step-start decision differs from the iterate's for some of them, so the cases differ.
+                test.assertTrue(np.any(iterate[loaded] != ~observer.start_masked[loaded]))
+                decision = ~observer.start_masked[loaded] if case == "certified" else iterate[loaded]
                 test.assertTrue(np.array_equal(bits[loaded], np.where(decision, 2, 1)), int(loaded.size))
 
 

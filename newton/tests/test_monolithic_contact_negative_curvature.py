@@ -305,8 +305,9 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
     8.8 mm inside the bracket foot on the bisector plane of its convex bottom edge (smoothed SDF tangential
     curvature 670 1/m, load 41.5 N, against the prism's m/h^2 = 6902 N/m). Every step up to 32 must publish
     (converged or stopped) in both precisions and no pair may cross: every depth stays below the thinner body's half
-    thickness. (Since the mask decision is taken at the step start, PR-07, step 32 no longer needs the projected
-    round; the box on an analytic sphere keeps covering that route.)"""
+    thickness. Since the mask decision is taken at the step start (PR-07a) step 32 no longer needs the projected
+    round: this is now a regression of the mixed-drop scene publishing up to the original failure without a
+    crossing, not of the mechanism, which the box on an analytic sphere keeps covering."""
     from scripts.monolithic_reference.rigid_scenes import Geometry, build, load, setup  # noqa: PLC0415
     from scripts.monolithic_reference.run_rigid_scene import origins  # noqa: PLC0415
 
