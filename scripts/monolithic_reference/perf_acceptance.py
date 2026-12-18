@@ -524,7 +524,8 @@ def noise(runs):
         inputs[str(folder)] = run["run_sha256"]
         if protocol is None:
             continue
-        if not str(run.get("suite", "")).startswith("noise-"):
+        suite = str(run.get("suite", ""))
+        if suite != "noise" and not suite.startswith("noise-"):
             findings.add("REFUSED", f"{folder} is a {run.get('suite')} run, not a noise run")
             continue
         samples = check_samples(

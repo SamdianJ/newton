@@ -3680,6 +3680,7 @@
      "TestPerfNoise.test_freeze_refuses_runs_of_another_draft",
      "TestPerfNoise.test_noise_refuses_a_run_of_another_suite",
      "TestPerfNoise.test_noise_refuses_another_baseline",
+     "TestPerfNoise.test_noise_suite_and_freeze_of_a_protocol_without_e1",
      "TestPerfNoise.test_noise_takes_the_largest_pair_of_all_runs",
      "TestPerfNsys.test_analyze_synthetic_export",
      "TestPerfNsys.test_union",
