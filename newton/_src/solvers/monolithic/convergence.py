@@ -58,9 +58,10 @@ class ConvergencePolicy:
     """Per-unit absolute targets, relative tolerances and rounding multipliers, indexed by :class:`Unit`."""
 
     # The absolute targets keep the frozen cable L2 residual gates satisfiable row by
-    # row (2163 position and 720 angle rows for the finest helix) only while they exceed
-    # the relative term: a FP64 load switch whose block imbalance tops ~3e-5 N lets
-    # rtol * max|r0| decide instead, so the FP64 helix recipe lowers its relative
+    # row (about 4311 position and 1438 angle rows for the 1440-segment helix) while
+    # rtol * max|r0| <= gate / sqrt(n_rows): beyond that a block's imbalance lets rows stop
+    # above what the gate allows (FP64 position gate 1e-9 N: about 3.1e-5 N at 360
+    # segments, 1.5e-5 N at 1440), so the FP64 helix recipe lowers its relative
     # tolerance (cable_recipes.json v13).
     # Rounding multiplier: step-start residuals of component fixtures carry at most
     # 0.83 eps a of FP32 arithmetic error, but replayed stalled FP32 Sharpa steps
