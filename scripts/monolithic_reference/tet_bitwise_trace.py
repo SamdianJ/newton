@@ -65,6 +65,16 @@ Set X2' (plan PR3a): ``multi-e1-off``, ``multi-e2-off`` and ``multi-e3-off`` tra
 multi-tet support cannot build them, so they are traced only when named with ``--scenes`` (the default
 scene list is the single-tet and floating set of X2).
 
+Spike S-008 (rigid contact cost) adds opt-in scenes, traced only when named. ``rigid-<case>`` runs a
+``rigid_perf_cases`` case from t = 0 over its full length (box-drop, ball-ramp and the 64-box stack also on CPU
+FP64; the refined box and the mixed drop need CUDA) and ends after the first rolled-back step
+(``stopped_at_rollback``). ``pr-<case>`` runs a frozen pr case through the checkout's ``run_pr_e2e.run_case`` in
+this process over its frozen length and records every ``SolverMonolithic.step`` (``trace_pr_case``); a case that
+steps more than one solver, or whose receipt is ERROR, is ERROR. Every step record also holds ``pairs``, the
+SHA-256 of the published ``actor_contact_pairs`` with every float as ``float.hex`` (``pairs_digest``), and
+``pool``, the contact pool counts of the step; ``compare`` compares both. ``diagnostics`` (spatial candidate and
+refresh counts) is listed in the comparison and never compared.
+
 Steps: 100 per configuration by default, the fixture window length (200) for the fixed
 windows. ``--steps`` sets every configuration, ``--scene-steps`` one scene. Only the inputs
 of the scenes a trace builds are hashed (same device predicate as the trace); a missing
@@ -87,6 +97,7 @@ hashed state array names.
 """
 
 import argparse
+import collections.abc
 import dataclasses
 import enum
 import hashlib
@@ -94,7 +105,9 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -111,6 +124,11 @@ CONFIGS = {
     "default": (("cpu", "fp64", False), ("cpu", "fp32", False), ("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
     # Set X2': several tet bodies with tet contact off (plan PR3a).
     "multi-off": (("cpu", "fp64", False), ("cuda:0", "fp32", True)),
+    # S-008 rigid cases: analytic shapes also on CPU FP64; texture SDF meshes on CUDA only.
+    "rigid-analytic": (("cpu", "fp64", False), ("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    "rigid-mesh": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    # S-008 frozen pr cases, each in its manifest precision (FP32) with CUDA graphs.
+    "pr-cases": (("cuda:0", "fp32", True),),
 }
 
 
@@ -168,7 +186,40 @@ def stats_record(stats):
     return record
 
 
+def canonical(value):
+    """A JSON value of ``value`` that keeps every bit: floats as ``float.hex`` (``-0.0`` differs from ``0.0``),
+    mappings with sorted string keys, sequences as lists in their order. Anything else raises TypeError."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value).hex()
+    if isinstance(value, enum.Enum):
+        return f"{type(value).__name__}.{value.name}"
+    if isinstance(value, np.ndarray):
+        return [canonical(v) for v in value.tolist()]
+    if isinstance(value, collections.abc.Mapping):
+        return {str(k): canonical(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+    if isinstance(value, collections.abc.Sequence):
+        return [canonical(v) for v in value]
+    raise TypeError(f"no exact JSON form for a {type(value).__name__}")
+
+
+def pairs_digest(pairs):
+    """SHA-256 of the canonical JSON of the published ``actor_contact_pairs`` (order kept, every float bit)."""
+    text = json.dumps(canonical(pairs), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+#: Spatial candidate diagnostics a record lists without comparing them (S-008 changes them on purpose).
+DIAGNOSTIC_SKIP = ("graphs", "reference_graphs", "scope")
+
+
 def step_record(solver, state):
+    """Hashes of the state and published forces, the Stats record, the published contact pairs (``pairs``, a
+    digest) and contact pool counts (``pool``), all compared; ``diagnostics`` (spatial candidate counts) is listed
+    only."""
     stats = solver.last_stats
     record = {"state": digest(_arrays(state, "", set()))}
     if not stats.rolled_back:
@@ -179,6 +230,18 @@ def step_record(solver, state):
             if getattr(forces, name, None) is not None
         )
     record["stats"] = stats_record(stats)
+    v = stats.variational or {}
+    if "actor_contact_pairs" in v:
+        record["pairs"] = pairs_digest(v["actor_contact_pairs"])
+    if "contact_pool" in v:
+        record["pool"] = json.dumps(canonical(v["contact_pool"]), sort_keys=True)
+    spatial = v.get("contact_spatial")
+    if isinstance(spatial, collections.abc.Mapping):
+        record["diagnostics"] = {
+            k: value
+            for k, value in spatial.items()
+            if k not in DIAGNOSTIC_SKIP and isinstance(value, (bool, int, float))
+        }
     return record
 
 
@@ -329,6 +392,75 @@ def _multi(scene, recipe_name):
     return build
 
 
+def _rigid(case):
+    """An S-008 rigid case (``rigid_perf_cases``) from t = 0 with zero control."""
+
+    def build(device, precision, graph):
+        from scripts.monolithic_reference import rigid_perf_cases  # noqa: PLC0415
+
+        run = rigid_perf_cases.build(case, device, precision, graph)
+        return run.solver, run.state, run.step
+
+    return build
+
+
+def _pr_manifest():
+    """The frozen pr cases of this tool's checkout, by id."""
+    path = Path(__file__).with_name("fixtures") / "pr_e2e_cases_frozen_v1.json"
+    return {case["id"]: case for case in json.loads(path.read_text())["cases"]}
+
+
+def trace_pr_case(case_id, device, precision):
+    """Trace a frozen pr case over its full frozen length: the checkout's ``run_pr_e2e.run_case`` runs in this
+    process (into a temporary directory) while every ``SolverMonolithic.step`` call is recorded after it returns.
+    Returns the configuration entry; a case that steps more than one solver, or whose receipt is ERROR, is ERROR."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    from scripts.monolithic_reference import run_pr_e2e as runner  # noqa: PLC0415
+
+    case = next((c for c in runner.load_manifest(runner.MANIFEST)["cases"] if c["id"] == case_id), None)
+    if case is None:
+        raise ValueError(f"pr case {case_id} is not in {runner.MANIFEST}")
+    if case["precision"] != precision:
+        raise ValueError(f"pr case {case_id} is frozen in {case['precision']}, not {precision}")
+    original = SolverMonolithic.step
+    records, solvers, last = [], set(), {}
+
+    def step(self, state_in, state_out, *args, **kwargs):
+        solvers.add(id(self))
+        try:
+            result = original(self, state_in, state_out, *args, **kwargs)
+        except Exception as failure:  # Keep the hash of the failing step's state too.
+            records.append(
+                {"state": digest(_arrays(state_out, "", set())), "error": f"{type(failure).__name__}: {failure}"}
+            )
+            raise
+        record = step_record(self, state_out)
+        record["error"] = None
+        records.append(record)
+        last.update(solver=self, state=state_out)
+        return result
+
+    with tempfile.TemporaryDirectory() as folder, patch.object(SolverMonolithic, "step", step):
+        receipt = runner.run_case(case, Path(folder), device=device, manifest_sha256=None)
+    entry = {
+        "status": "TRACED",
+        "steps": case["steps"],
+        "graph_requested": str(device).startswith("cuda"),
+        "receipt_status": receipt.get("status"),
+        "solvers": len(solvers),
+        "records": records,
+    }
+    if last:
+        entry.update(_graph_totals(last["solver"].last_stats.variational))
+        entry["state_arrays"] = state_array_names(last["state"])
+    if receipt.get("status") == "ERROR":
+        entry.update(status="ERROR", error=receipt.get("error"))
+    elif len(solvers) != 1:
+        entry.update(status="ERROR", error=f"the case stepped {len(solvers)} solvers; the trace expects one")
+    return entry
+
+
 def _floating_module():
     from scripts.monolithic_reference import floating_hand_scenes  # noqa: PLC0415
 
@@ -416,6 +548,18 @@ def _floating_window(fixed_name):
 
 
 DEFAULT_STEPS = 100
+#: S-008 rigid scenes: trace name -> (``rigid_perf_cases`` case, CONFIGS kind). Box and ball scenes use analytic
+#: shapes; the refined box and the mixed drop need texture SDF meshes.
+RIGID_KINDS = {
+    "rigid-box-drop": ("box-drop", "rigid-analytic"),
+    "rigid-box-drop-refine10": ("box-drop-refine10", "rigid-mesh"),
+    "rigid-ball-ramp": ("ball-ramp", "rigid-analytic"),
+    "rigid-mixed-drop": ("mixed-drop", "rigid-mesh"),
+    "rigid-stack-64": ("stack-64", "rigid-analytic"),
+}
+RIGID_SCENES = {name: case for name, (case, _) in RIGID_KINDS.items()}
+#: S-008 pr scenes: trace name -> frozen pr case (``pr_e2e_cases_frozen_v1.json`` of this tool's checkout).
+PR_SCENES = {f"pr-{case_id}": case for case_id, case in _pr_manifest().items()}
 FLOATING_RECIPE = "floating_hand_e1a_capsule_v1.json"
 # name -> (fixture, required activity, rule). "every": the activity on every traced step (fist-self was selected as
 # the earliest window with self contact on every step); "any": on at least one step (grasp-box is the hold phase of an
@@ -428,6 +572,8 @@ FLOATING_WINDOWS = {
 REQUIRED_ACTIVITY = {name: (required, rule) for name, (_, required, rule) in FLOATING_WINDOWS.items()}
 CPU_NOT_APPLICABLE = {
     "quick-windows": "quick snapshot windows need CUDA (Sharpa/Franka meshes and SDF)",
+    "rigid-mesh": "prism, mesh and refined box shapes need a CUDA texture SDF",
+    "pr-cases": "the frozen pr cases are CUDA FP32 graph runs",
     "floating-windows": "fixed-state floating windows replay 1100-2600 recipe steps first, about 0.9 s per step "
     "on CPU; traced on CUDA only",
 }
@@ -444,6 +590,12 @@ def default_steps(name, device):
     """Default traced steps: the fixture window for fixed-state floating windows, else DEFAULT_STEPS."""
     if name in FLOATING_WINDOWS:
         return fixed_window_steps(name)
+    if name in RIGID_SCENES:
+        from scripts.monolithic_reference import rigid_perf_cases  # noqa: PLC0415
+
+        return rigid_perf_cases.default_steps(RIGID_SCENES[name])
+    if name in PR_SCENES:
+        return int(PR_SCENES[name]["steps"])
     return DEFAULT_STEPS
 
 
@@ -465,9 +617,13 @@ SCENES = {
     "multi-e1-off": (_multi("E1", "tet_contact_e1_stack_frozen_v1.json"), "multi-off"),
     "multi-e2-off": (_multi("E2", "tet_contact_e2_balls_frozen_v1.json"), "multi-off"),
     "multi-e3-off": (_multi("E3", "tet_contact_e3_bin_frozen_v1.json"), "multi-off"),
+    # S-008 rigid cases (full length; a trace stops after a rolled-back step) and frozen pr cases.
+    **{name: (_rigid(case), kind) for name, (case, kind) in RIGID_KINDS.items()},
+    **dict.fromkeys(PR_SCENES, (None, "pr-cases")),
 }
-#: Scenes traced only when named: checkouts without multi-tet support cannot build them.
-OPT_IN_SCENES = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
+#: Scenes traced only when named: checkouts without multi-tet support cannot build the multi scenes, and the S-008
+#: rigid and pr scenes are long acceptance traces.
+OPT_IN_SCENES = ("multi-e1-off", "multi-e2-off", "multi-e3-off", *RIGID_SCENES, *PR_SCENES)
 DEFAULT_SCENES = tuple(sorted(name for name in SCENES if name not in OPT_IN_SCENES))
 # Inputs per scene, as (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes),
 # wherever that module resolves; "checkout" files are read by modules of the traced checkout. A trace hashes only
@@ -514,12 +670,34 @@ SCENE_INPUTS = {
         (_FIXTURES + "tet_contact_e3_bin_frozen_v1.json", "helpers"),
         (_FIXTURES + "soft_cube_40mm/cube_r1.npz", "helpers"),
     ),
+    **{
+        name: ((_FIXTURES + "rigid_drop_scenes_v1.json", "checkout"),)
+        for name in RIGID_SCENES
+        if name != "rigid-stack-64"
+    },
+    "rigid-stack-64": (),
+    **{
+        name: (
+            (_FIXTURES + "pr_e2e_cases_frozen_v1.json", "checkout"),
+            *((path, "checkout") for path in case["inputs"]),
+        )
+        for name, case in PR_SCENES.items()
+    },
 }
 
 
 # Scene-builder modules (``scripts.monolithic_reference.<name>``) each scene imports, with their module-level
 # dependencies; their path and sha256 are recorded, so a builder change between checkouts is visible.
 _QUICK_MODULES = ("quick_scenes", "retained_assets", "robot_contact_acceptance", "state_snapshots")
+#: Runner and criteria modules of each pr family (``run_pr_e2e.FAMILIES``).
+PR_FAMILY_MODULES = {
+    "floating-hand": ("run_floating_hand", "floating_hand_criteria", "floating_hand_scenes"),
+    "tet-contact": ("run_tet_contact", "tet_contact_criteria", "tet_contact_scenes"),
+    "cloth-stack": ("cloth_contact_run", "run_cloth_stack"),
+    "cable-contact": ("run_cable_contact", "cable_contact_criteria"),
+    "admittance-gripper": ("run_admittance_gripper",),
+    "rigid-stack": ("run_rigid_stack", "rigid_stack_scene"),
+}
 _FLOATING_MODULES = ("floating_hand_scenes", "retained_assets", "floating_hand_criteria")
 SCENE_MODULES = {
     "quick-sharpa-close": _QUICK_MODULES,
@@ -537,6 +715,9 @@ SCENE_MODULES = {
     "multi-e1-off": ("tet_contact_scenes",),
     "multi-e2-off": ("tet_contact_scenes",),
     "multi-e3-off": ("tet_contact_scenes",),
+    **{name: ("rigid_perf_cases", "rigid_scenes") for name in RIGID_SCENES if name != "rigid-stack-64"},
+    "rigid-stack-64": ("rigid_perf_cases", "rigid_stack_scene", "contact_routes"),
+    **{name: ("run_pr_e2e", *PR_FAMILY_MODULES[case["family"]]) for name, case in PR_SCENES.items()},
 }
 # Helpers of this tool, hashed for every trace.
 TOOL_MODULES = ("run_tet_contact", "cloth_contact_run")
@@ -649,7 +830,7 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
             f"{name}/{device}/{precision}": config_steps(name, device, steps, scene_steps)
             for name in scenes
             for device, precision, _ in CONFIGS[SCENES[name][1]]
-            if device in devices
+            if device in devices and SCENES[name][1] != "pr-cases"
         }
         if perturb[0] not in traced or not 1 <= perturb[1] <= traced[perturb[0]]:
             raise ValueError(
@@ -671,6 +852,12 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
             key = f"{name}/{device}/{precision}"
             if device not in devices:
                 report["scenes"][key] = {"status": "NOT_RUN", "reason": f"device {device} not requested"}
+                continue
+            if kind == "pr-cases":
+                try:
+                    report["scenes"][key] = trace_pr_case(PR_SCENES[name]["id"], device, precision)
+                except Exception as failure:
+                    report["scenes"][key] = {"status": "ERROR", "error": f"{type(failure).__name__}: {failure}"}
                 continue
             try:
                 built = factory(device, precision, graph and device.startswith("cuda"))
@@ -707,6 +894,11 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                     sample = probe(solver.last_stats) if counted else dict.fromkeys(activity, 0)
                     for field, value in sample.items():
                         activity[field].append(value)
+                if name in RIGID_SCENES and error is None and solver.last_stats.rolled_back:
+                    rolled_back = step
+                    break
+            else:
+                rolled_back = None
             entry = {
                 "status": "TRACED",
                 "steps": count,
@@ -716,6 +908,9 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                 "state_arrays": state_array_names(state),
                 "records": records,
             }
+            if rolled_back is not None:
+                # A rigid trace ends at its first rolled-back step: later steps would retry the same state.
+                entry["stopped_at_rollback"] = rolled_back
             if window_start is not None:
                 entry["window_start"] = window_start
             if probe is not None:
@@ -808,11 +1003,15 @@ def compare(a, b):
         for i, (ra, rb) in enumerate(zip(x["records"], y["records"], strict=True)):
             p = dict(ra, stats={k: v for k, v in ra["stats"].items() if k in shared})
             q = dict(rb, stats={k: v for k, v in rb["stats"].items() if k in shared})
-            fields = [f for f in ("state", "forces", "stats", "error") if p.get(f) != q.get(f)]
+            fields = [f for f in ("state", "forces", "stats", "pairs", "pool", "error") if p.get(f) != q.get(f)]
             if fields:
                 stats = sorted(k for k in shared if p["stats"][k] != q["stats"][k]) if "stats" in fields else []
                 verdict = {"verdict": "DIFFERENT", "first_step": i + 1, "fields": fields, "stats_fields": stats}
                 break
+        listed = candidate_listing(x["records"]), candidate_listing(y["records"])
+        if any(listed):
+            # Listed, never compared: S-008 changes the candidate counts on purpose.
+            verdict["candidates"] = {"a": listed[0], "b": listed[1]}
         if "window_start" in x or "window_start" in y:
             # A replayed window: its start is compared apart from the window records.
             same_start = x.get("window_start") is not None and x.get("window_start") == y.get("window_start")
@@ -822,6 +1021,15 @@ def compare(a, b):
                 verdict["reason"] = "the replayed window start differs"
         result[key] = verdict
     return result
+
+
+def candidate_listing(records):
+    """Mean and largest spatial candidate count and the last refresh count of a configuration, or None."""
+    counts = [r["diagnostics"]["candidates"] for r in records if "candidates" in (r.get("diagnostics") or {})]
+    if not counts:
+        return None
+    refreshes = [r["diagnostics"].get("refreshes") for r in records if "refreshes" in (r.get("diagnostics") or {})]
+    return {"mean": float(np.mean(counts)), "max": max(counts), "refreshes": refreshes[-1] if refreshes else None}
 
 
 def inputs_differ(a, b):

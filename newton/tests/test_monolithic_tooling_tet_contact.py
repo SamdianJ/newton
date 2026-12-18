@@ -1785,9 +1785,12 @@ class TestBitwiseTrace(unittest.TestCase):
         """Set X2' scenes (E1-E3 with tet contact off) are traced only when named, on CPU FP64 eager and CUDA FP32
         graph, hash their recipe and asset; a repeated one-step E1 trace is identical."""
         opt_in = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
-        self.assertEqual(tet_bitwise_trace.OPT_IN_SCENES, opt_in)
+        # The S-008 rigid and pr scenes are opt-in as well.
+        self.assertLessEqual(set(opt_in), set(tet_bitwise_trace.OPT_IN_SCENES))
         self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))
-        self.assertEqual(set(tet_bitwise_trace.DEFAULT_SCENES) | set(opt_in), set(tet_bitwise_trace.SCENES))
+        self.assertEqual(
+            set(tet_bitwise_trace.DEFAULT_SCENES) | set(tet_bitwise_trace.OPT_IN_SCENES), set(tet_bitwise_trace.SCENES)
+        )
         self.assertEqual(tet_bitwise_trace.CONFIGS["multi-off"], (("cpu", "fp64", False), ("cuda:0", "fp32", True)))
         for name in opt_in:
             self.assertEqual(tet_bitwise_trace.SCENES[name][1], "multi-off")

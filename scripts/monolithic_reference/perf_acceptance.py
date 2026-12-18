@@ -16,9 +16,10 @@
     python -m scripts.monolithic_reference.perf_acceptance e3-chain --declarations FILE --head SHA --records E3 ...
     python -m scripts.monolithic_reference.perf_acceptance e4 --a DIR --b DIR --e1 RUN --expect-b SHA
 
-The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v2.json``; every
-other verdict uses ``fixtures/perf_protocol_frozen_v2.json``, which must equal the committed draft plus the delta
-that its recorded A/A runs give again. Harness modules that legitimately differ between the baseline and the judged
+The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v3.json``; every
+other verdict uses ``fixtures/perf_protocol_frozen_v3.json``, which must equal the committed draft plus the delta
+that its recorded A/A runs give again. v3 is the protocol of spike S-008 (rigid contact cost); the P10b verdicts
+of v2 were judged at their own HEADs. Harness modules that legitimately differ between the baseline and the judged
 checkout are pinned in ``fixtures/perf_harness_pins_v1.json``. Each must be byte-identical to the judge's HEAD.
 
 Every verdict is REFUSED (the inputs cannot be judged), FAIL, DIAGNOSTIC (not the acceptance configuration) or
@@ -45,8 +46,9 @@ SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 FIXTURES = "scripts/monolithic_reference/fixtures"
-DRAFT = f"{FIXTURES}/perf_protocol_draft_v2.json"
-FROZEN = f"{FIXTURES}/perf_protocol_frozen_v2.json"
+DRAFT = f"{FIXTURES}/perf_protocol_draft_v3.json"
+FROZEN = f"{FIXTURES}/perf_protocol_frozen_v3.json"
+RIGID_FIXTURE = "rigid_drop_scenes_v1.json"
 PINS = f"{FIXTURES}/perf_harness_pins_v1.json"
 TOOL_MODULES = "scripts/monolithic_reference/perf_"
 SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
@@ -280,6 +282,10 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
     if closure.get("foreign") is None or closure.get("foreign"):
         findings.add("REFUSED", f"{where}: modules imported from another checkout: {closure.get('foreign')}")
     check_manifests(identity, findings, where)
+    if spec["kind"] == "rigid":
+        content = committed(f"{FIXTURES}/{RIGID_FIXTURE}")
+        if content is None or identity.get("rigid_fixture_sha256") != hashlib.sha256(content).hexdigest():
+            findings.add("REFUSED", f"{where}: {RIGID_FIXTURE} differs from the file committed at the judge's HEAD")
     env = identity.get("env") or {}
     if env.get("CUDA_LAUNCH_BLOCKING") not in (None, "", "0"):
         findings.add("DIAGNOSTIC", f"{where}: CUDA_LAUNCH_BLOCKING={env['CUDA_LAUNCH_BLOCKING']}")
@@ -551,7 +557,9 @@ def freeze(noise_runs):
     measured = {item: round(entry["delta"], 6) for item, entry in result["items"].items()}
     needed = set()
     for name in ("e1", "e2"):
-        needed |= set(draft["suites"][name]["items"])
+        needed |= set((draft["suites"].get(name) or {}).get("items", ()))
+    if not needed:
+        raise ValueError("the draft has neither an e1 nor an e2 suite to freeze a delta for")
     missing = sorted(needed - set(measured))
     if missing:
         raise ValueError(f"no A/A noise for {missing}")

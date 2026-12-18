@@ -3652,6 +3652,8 @@
      "TestMonolithicStateChecks.test_repeated_packs_replay_their_launch_cpu",
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cpu",
      "TestMonolithicStateChecks.test_values_come_back_exactly_cpu",
+     "TestPairRecords.test_compare_lists_candidate_counts_and_compares_pairs_and_pool",
+     "TestPairRecords.test_pairs_digest_sees_one_bit_and_the_sign_of_zero",
      "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
      "TestPerfBreakdown.test_missing_scope_raises",
      "TestPerfBreakdown.test_reads_counted_per_scope_on_device_arrays_only",
@@ -3829,7 +3831,14 @@
      "TestPerfTrace.test_unrecorded_tool_is_refused",
      "TestPerfTrace.test_unrelated_perturbed_trace_is_refused",
      "TestPerfTrace.test_wrapped_with_removed_segments_is_refused",
-     "TestProblem.test_failed_evaluation_leaves_the_bound_unmet_cpu"
+     "TestProblem.test_failed_evaluation_leaves_the_bound_unmet_cpu",
+     "TestRigidCostBreakdown.test_refuses_a_dirty_tree_and_a_foreign_newton",
+     "TestRigidTiming.test_judge_refuses_a_rigid_sample_from_a_dirty_tree_or_another_fixture",
+     "TestRigidTiming.test_rigid_kind_times_a_completed_window",
+     "TestRigidTraceScenes.test_a_rigid_trace_ends_at_the_first_rollback",
+     "TestRigidTraceScenes.test_mesh_scenes_are_not_applicable_on_cpu",
+     "TestRigidTraceScenes.test_pr_case_records_every_solver_step",
+     "TestRigidTraceScenes.test_rigid_scene_traces_bitwise_and_records_contact"
     ],
     "cuda": [
      "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cuda_0",
