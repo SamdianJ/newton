@@ -2014,8 +2014,14 @@ class SolverMonolithic(SolverBase):
         if self._cloths or self._cables:
             self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
-        for pair in self._variational.get("actor_contact_pairs", ()):
-            pair["force_generation"] = self._step_generation
+        generation = self._step_generation
+
+        def force_generation():
+            # Judged after the contact pairs (added by the publication above) and before the self-collision counts.
+            for pair in self._variational.get("actor_contact_pairs", ()):
+                pair["force_generation"] = generation
+
+        self._checks.add((), force_generation)
         self._force_status.zero_()
         for index, array in enumerate(arrays):
             values = state_checks.scalar_view(array)

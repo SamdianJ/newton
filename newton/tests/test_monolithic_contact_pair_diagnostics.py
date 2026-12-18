@@ -176,6 +176,7 @@ def test_publish_reads_pairs_with_the_step_checks(test, device):
     test.assertTrue(run.last_stats.converged, run.last_stats)
     test.assertEqual(reads, [])
     pairs = run.last_stats.variational["actor_contact_pairs"]
+    test.assertEqual({p.pop("force_generation") for p in pairs}, {run._step_generation})
     test.assertEqual(exact(pairs), exact(host_pairs(contact)))
     test.assertTrue(any(any(any(row) for row in p["world_wrench"]) for p in pairs))
 
