@@ -13,7 +13,8 @@ a non-finite entry (and, at the kernel level, a missing diagonal, see test_monol
 Before the fix the two "publishes" tests failed with INVALID_DIAGONAL rollbacks; the characterization and the
 controls pass before and after. A Newton round whose signed tangent fails the scaling takes its direction from the
 projected contact tangent (``Stats.variational["projected_search"]``); the final validation keeps the signed law,
-so an injected sign error still rolls the step back.
+so a sign error that persists to the published iterate still rolls the step back. One present only at searched
+iterates is searched past like curvature (``test_sign_error_only_at_the_predictor_is_searched_past``).
 """
 
 import unittest
@@ -185,14 +186,16 @@ def _inject(records, value):
     return c, a
 
 
-def _with_injected_factor(run, value):
-    """Every contact assembly sees the injected factor (search and final signed assemblies alike)."""
+def _with_injected_factor(run, value, *, count=None):
+    """Every contact assembly sees the injected factor (search and final signed assemblies alike), or only the
+    first ``count`` assemblies."""
     pipeline = run._contact
     original = pipeline.assemble_tangent
     seen = []
 
     def assemble_tangent(assembly):
-        seen.append(_inject(pipeline.pool.records, value))
+        if count is None or len(seen) < count:
+            seen.append(_inject(pipeline.pool.records, value))
         return original(assembly)
 
     pipeline.assemble_tangent = assemble_tangent
@@ -218,10 +221,29 @@ def test_flat_target_negative_factor_is_rejected(test, device):
                 seen = _with_injected_factor(run, -1e7)
                 run.step(state, state, control, dt=DT)
                 test.assertTrue(any(s is not None for s in seen))
-                test.assertTrue(run.last_stats.rolled_back)
-                test.assertIn("INVALID_DIAGONAL", run.last_stats.failure_reason or "")
+                stats = run.last_stats
+                test.assertTrue(stats.rolled_back)
+                test.assertIn("INVALID_DIAGONAL", stats.failure_reason or "")
+                # The search rounds projected the error away; the final signed validation rejected it.
+                test.assertNotIn("projected_search_failed", stats.variational)
+                if search == "signed":
+                    test.assertIn(0, stats.variational.get("projected_search", []))
                 for a, b in zip(before, snapshot(run, state), strict=True):
                     np.testing.assert_array_equal(a, b)
+
+
+def test_sign_error_only_at_the_predictor_is_searched_past(test, device):
+    """The limit of the control above: a sign error injected into the predictor's assembly only is indistinguishable
+    there from curvature. Its round searches with the projected tangent, the later rounds and the final validation
+    see the signed tangent without it, and the step publishes. Forces and trials never saw the error."""
+    _model, run = sliding_box(device, "fp64")
+    state, control = run.create_state(dt=DT), run.create_control()
+    seen = _with_injected_factor(run, -1e7, count=1)
+    run.step(state, state, control, dt=DT)
+    stats = run.last_stats
+    test.assertIsNotNone(seen[0])
+    test.assertFalse(stats.rolled_back, stats.failure_reason)
+    test.assertEqual(stats.variational.get("projected_search"), [0])
 
 
 def test_nonfinite_contact_entry_is_rejected(test, device):
@@ -233,7 +255,11 @@ def test_nonfinite_contact_entry_is_rejected(test, device):
             before = snapshot(run, state)
             _with_injected_factor(run, float("nan"))
             run.step(state, state, control, dt=DT)
-            test.assertTrue(run.last_stats.rolled_back)
+            stats = run.last_stats
+            test.assertTrue(stats.rolled_back)
+            # Judged as a contribution before any scaling: the projected round never runs.
+            test.assertEqual(stats.failure_reason, "NONFINITE_CONTRIBUTION")
+            test.assertNotIn("projected_search", stats.variational)
             for a, b in zip(before, snapshot(run, state), strict=True):
                 np.testing.assert_array_equal(a, b)
 
@@ -259,28 +285,46 @@ def test_nonpositive_inertia_row_is_rejected(test, device):
 
                 linear.build_scaling = build_scaling
                 run.step(state, state, control, dt=DT)
-                test.assertTrue(run.last_stats.rolled_back)
-                test.assertIn("INVALID_DIAGONAL", run.last_stats.failure_reason or "")
+                stats = run.last_stats
+                test.assertTrue(stats.rolled_back)
+                test.assertIn("INVALID_DIAGONAL", stats.failure_reason or "")
+                test.assertNotIn("projected_search", stats.variational)
+                # The signed round fell back and its projected assembly failed too.
+                test.assertEqual("projected_search_failed" in stats.variational, search == "signed")
 
 
 def test_mixed_drop_bracket_edge_publishes(test, device):
     """The original failure (CUDA, texture SDF): E4 mixed-drop under mask reaches step 32, where a prism sample sits
     8.8 mm inside the bracket foot on the bisector plane of its convex bottom edge (smoothed SDF tangential
-    curvature 670 1/m, load 41.5 N, against the prism's m/h^2 = 6902 N/m). Steps 1-31 converge; step 32 must
-    publish without rollback in both precisions."""
-    from scripts.monolithic_reference.rigid_scenes import build, load, setup  # noqa: PLC0415
+    curvature 670 1/m, load 41.5 N, against the prism's m/h^2 = 6902 N/m). Every step up to 32 must publish
+    (converged or stopped) in both precisions, step 32's predictor round searching with the projected tangent, and
+    no pair may cross: every depth stays below the thinner body's half thickness."""
+    from scripts.monolithic_reference.rigid_scenes import Geometry, build, load, setup  # noqa: PLC0415
+    from scripts.monolithic_reference.run_rigid_scene import origins  # noqa: PLC0415
 
     fixture = load()
     for precision in ("fp32", "fp64"):
         with test.subTest(precision=precision):
             config = setup("mixed-drop", "mask", precision, str(device), 0.0, fixture)
             _model, run = build(config, fixture)
+            geometry = Geometry(config, fixture)
+            limits = geometry.limits()
+            # The scene's dynamic bodies in model order, as the E4 runner reads them.
+            slot_of = {int(b): k for k, b in enumerate(np.asarray(run._rigid.body_indices))}
+            order = [slot_of[b] for b in range(sum(not b["static"] for b in config["spec"]["bodies"]))]
             dt = config["spec"]["dt"]
             state, control = run.create_state(dt=dt), run.create_control()
             for step in range(1, 33):
                 run.step(state, state, control, dt=dt)
                 stats = run.last_stats
                 test.assertFalse(stats.rolled_back, f"step {step}: {stats.status.value} {stats.failure_reason}")
+                history = state._monolithic_coupled
+                com = history.rigid_com.numpy().astype(np.float64)[order]
+                rotation = history.rigid_rotation.numpy().astype(np.float64)[order]
+                depths = geometry.depths(*origins(config, fixture, com, rotation))
+                for pair, depth in depths.items():
+                    test.assertLess(depth, limits[pair], f"step {step}: {pair}")
+            test.assertIn(0, stats.variational.get("projected_search", []))
 
 
 class TestContactNegativeCurvature(unittest.TestCase):
@@ -292,6 +336,7 @@ for _device in get_test_devices():
         test_concave_contact_hessian_is_exact,
         test_concave_contact_energy_publishes,
         test_flat_target_negative_factor_is_rejected,
+        test_sign_error_only_at_the_predictor_is_searched_past,
         test_nonfinite_contact_entry_is_rejected,
         test_nonpositive_inertia_row_is_rejected,
     ):

@@ -239,15 +239,22 @@ def iterate(solver, dt):
             # in a contact it can outweigh the inertia on a diagonal. This round's direction then uses the projected
             # contact tangent (negative local curvature removed), which must pass the same assembly and scaling
             # checks: a missing, nonfinite or non-positive inertia row fails both. Forces, trials and the final
-            # validation keep the signed law.
+            # validation keep the signed law, so a contact sign error that persists to the published iterate still
+            # fails there; one present only at searched iterates is searched past like curvature.
             if projected or str(failure) != "INVALID_DIAGONAL":
                 raise
             projected = True
+            # The signed assembly ran; its count was dropped with its failed checks.
+            self._metrics["matrix_assembly_count"] += 1
+            try:
+                with self._checks.batch():
+                    scale = problem.linearize(iteration, search=True, project_contact=True)
+                    self._reference_residual = reference
+                    assessment = measure(self, residual, reference, scale)
+            except _StepFailure:
+                self._variational["projected_search_failed"] = iteration
+                raise
             self._variational.setdefault("projected_search", []).append(iteration)
-            with self._checks.batch():
-                scale = problem.linearize(iteration, search=True, project_contact=True)
-                self._reference_residual = reference
-                assessment = measure(self, residual, reference, scale)
         merit = assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration

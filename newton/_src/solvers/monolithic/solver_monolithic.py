@@ -278,8 +278,11 @@ class SolverMonolithic(SolverBase):
     ``"signed"``, a Newton round whose signed tangent has a non-positive diagonal
     entry (finite negative curvature: a large load deep near a curved or smoothed
     edge can outweigh the inertia) takes its direction from the projected tangent;
-    ``Stats.variational["projected_search"]`` lists those rounds. A missing,
-    nonfinite or non-positive inertia entry still fails the step.
+    ``Stats.variational["projected_search"]`` lists those rounds (and
+    ``"projected_search_failed"`` the round whose projected assembly failed too). A
+    missing, nonfinite or non-positive inertia entry still fails the step. A contact
+    sign error is caught by the final signed validation only if it persists to the
+    published iterate.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
