@@ -1,7 +1,7 @@
 {
-  "version": 12,
+  "version": 13,
   "status": "FROZEN_BEFORE_FINAL_MATRIX",
-  "change": "v12 (P8b2): the cantilever matrix also runs rotated 45 degrees about z (geometry, director and load); the axis-aligned cases, physical parameters, loads and gates are unchanged. v11 (P8b): the solver judges every residual row against its own physical tolerance; the per-recipe solve_position_tolerance and solve_theta_tolerance options are removed.",
+  "change": "v13 (P10c PR-04): the FP64 localized_helix runs with fp64_residual_tolerances (relative 1e-12, the default absolute targets), so its absolute raw residual gates hold row by row at the load switches; this reverses v11's removal of per-recipe solve tolerances for that case only, and the FP64 helix no longer exercises the default FP64 stopping rule. Physical parameters, loads, gates, FP32 and the cantilever are unchanged. v12 (P8b2): the cantilever matrix also runs rotated 45 degrees about z (geometry, director and load); the axis-aligned cases, physical parameters, loads and gates are unchanged. v11 (P8b): the solver judges every residual row against its own physical tolerance; the per-recipe solve_position_tolerance and solve_theta_tolerance options are removed.",
   "cantilever": {
     "angles": [
       0,

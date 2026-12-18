@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import warp as wp
 
 
 def imported_reference_modules(name):
@@ -36,6 +37,60 @@ def imported_reference_modules(name):
 
 
 class TestMonolithicCableBenchmark(unittest.TestCase):
+    def test_helix_recipe_tolerances_reach_the_solver(self):
+        """The FP64 helix runs with its recipe's residual tolerances, whether the precision is named by string or
+        enum; FP32 and the cantilever keep the solver's defaults."""
+        from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+        from scripts.monolithic_reference.cable_benchmarks import RECIPES, CableBenchmark  # noqa: PLC0415
+
+        tolerances = RECIPES["localized_helix"]["fp64_residual_tolerances"]
+        cases = [
+            ("localized_helix", "fp64", True),
+            ("localized_helix", SolverMonolithic.Precision.FP64, True),
+            ("localized_helix", "fp32", False),
+            ("cantilever", "fp64", False),
+        ]
+        with wp.ScopedDevice("cpu"):
+            for kind, precision, expected in cases:
+                with self.subTest(kind=kind, precision=precision):
+                    case = CableBenchmark(kind, segments=8, precision=precision, device="cpu")
+                    # Absolute force and torque targets, then the FP64 relative tolerances.
+                    policy = case.solver._coupled_config["convergence_policy"]
+                    if expected:
+                        np.testing.assert_array_equal(
+                            policy[:4], [tolerances["force"], tolerances["torque"], *[tolerances["relative"]] * 2]
+                        )
+                    else:
+                        self.assertNotIn("residual_tolerances", case.solver_options)
+
+    def test_loading_transition(self):
+        """S004-HELIX-01: rotate, shorten and hold one step each with the helix recipe's single-step increments. Each
+        step's raw position and angle residuals stay within the frozen gates: with the default FP64 relative term the
+        shortening step's predictor imbalance (5.8e-3 N) let every position row stop at 5.8e-9 N and the block L2
+        reach 1.97 and 5.47 times the gate."""
+        from scripts.monolithic_reference.cable_benchmarks import CableBenchmark  # noqa: PLC0415
+        from scripts.monolithic_reference.numerical_gates import blocks, gate_floor  # noqa: PLC0415
+
+        with wp.ScopedDevice("cpu"):
+            case = CableBenchmark("localized_helix", segments=360, precision="fp64", device="cpu")
+            r = case.recipe
+            case.recipe = dict(
+                r,
+                rotation_steps=1,
+                rotation_turns=r["rotation_turns"] / r["rotation_steps"],
+                shortening_steps=1,
+                shortening=r["shortening"] / r["shortening_steps"],
+            )
+            for step in (1, 2, 3):
+                case.step()
+                solver = case.solver
+                residual = np.abs(np.asarray(solver.last_stats.variational["residual"], dtype=float))
+                floor = gate_floor(solver)
+                for part, group in (("position", "x"), ("theta", "theta")):
+                    rows = dict(blocks(solver))[f"cable_0_{group}"]
+                    gate = max(r["gates"][f"raw_{part}_residual"], np.linalg.norm(floor[rows]))
+                    self.assertLessEqual(np.linalg.norm(residual[rows]), gate, f"step {step} {part}")
+
     def test_preserve_before_first_excess(self):
         """Keep the actual pre-step checkpoint when only the middle residual exceeds its gate."""
         from scripts.monolithic_reference import run_cable_benchmark as runner  # noqa: PLC0415
