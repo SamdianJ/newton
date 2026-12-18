@@ -90,6 +90,30 @@ class TestHardStepAudit(unittest.TestCase):
         )
         self.assertEqual(self.causes(record), {"pcg_nonpositive": 2})
 
+    def test_exhausted_last_iteration_is_seen(self):
+        """S002-F4's shape: the last iteration's every retry ends on non-positive curvature, all recorded."""
+        nonpositive = {"status": "NON_POSITIVE_CURVATURE", "failure": "linear_non_positive_curvature"}
+        record = step([attempt(1, r, **nonpositive) for r in range(8)], retries=7)
+        record.update(status="regularization_exhausted", newton=1)
+        self.assertEqual(self.causes(record), {"pcg_nonpositive": 8})
+
+    def test_step_record_keeps_the_tangent(self):
+        """The records the audit collects say which tangent each attempt and trial used."""
+        variational = {
+            "trials": [dict(trial(0, 0, accepted=True), tangent="projected")],
+            "linear_direction_attempts": [dict(attempt(0, 0), tangent="signed")],
+        }
+        stats = types.SimpleNamespace(
+            status=types.SimpleNamespace(value="success"),
+            variational=variational,
+            nonlinear_iterations=1,
+            regularization_retries=0,
+            line_search_iterations=1,
+            factor_failure_count=0,
+        )
+        record = audit.step_record(1, {"publication": "CONVERGED"}, stats, 1.0)
+        self.assertEqual((record["trials"][0]["tangent"], record["attempts"][0]["tangent"]), ("projected", "signed"))
+
     def test_direction_posterior(self):
         record = step(
             [attempt(0, 0, failure="direction_posterior"), attempt(0, 1)], [trial(0, 1, accepted=True)], retries=1

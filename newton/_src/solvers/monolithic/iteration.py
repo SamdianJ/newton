@@ -94,15 +94,29 @@ _CURVATURE_FAILURES = frozenset(
 """Linear failures of a search direction that the projected contact tangent can resolve."""
 
 
+_CURVATURE_STATUSES = (
+    "NON_POSITIVE_CURVATURE",
+    "NEAR_ZERO_CURVATURE",
+    "NON_POSITIVE_PIVOT",
+    "NON_POSITIVE_PRECONDITIONED",
+)
+
+
 def _curvature_failure(reason):
-    """Whether a linear failure of a search direction shows non-positive curvature of the tangent."""
-    return reason in _CURVATURE_FAILURES or (isinstance(reason, str) and "NON_POSITIVE_CURVATURE" in reason)
+    """Whether a linear failure of a search direction shows non-positive curvature of the tangent: a main PCG or
+    factor failure, or a constraint column PCG reporting one of the linear statuses ``_require_linear`` maps to
+    curvature."""
+    return reason in _CURVATURE_FAILURES or (
+        isinstance(reason, str) and any(status in reason for status in _CURVATURE_STATUSES)
+    )
 
 
-def _needs_projected_search(accepted, projected, failures):
-    """Whether a Newton round's ladder that ended with ``failures`` searches again with the projected tangent:
-    a signed round that accepted no trial and met non-positive curvature somewhere in its ladder."""
-    return not accepted and not projected and any(_curvature_failure(reason) for reason in failures)
+def _needs_projected_search(accepted, projected, directed, failures):
+    """Whether a Newton round's ladder that ended with ``failures`` may search again with the projected tangent:
+    a signed round whose ladder found no direction (so evaluated no trial: the contact records are still the
+    iterate's) and met non-positive curvature. The caller also requires that the projection changes the tangent. A
+    round that found a direction keeps its outcome."""
+    return not accepted and not projected and not directed and any(_curvature_failure(reason) for reason in failures)
 
 
 def _search_projected(solver, iteration, residual, reference):
@@ -277,7 +291,8 @@ def iterate(solver, dt):
             # contact tangent (negative local curvature removed), which must pass the same assembly and scaling
             # checks: a missing, nonfinite or non-positive inertia row fails both. Forces, trials and the final
             # validation keep the signed law, so a contact sign error that persists to the published iterate still
-            # fails there; one present only at searched iterates is searched past like curvature.
+            # fails there; one present only at searched iterates is searched past like curvature. (Cloth and cable
+            # rows use a fixed coordinate scaling that does not inspect the assembled diagonal.)
             if projected or str(failure) != "INVALID_DIAGONAL":
                 raise
             projected = True
@@ -317,7 +332,7 @@ def iterate(solver, dt):
             forcing = native(self.linear_tolerance) * rhs_norm
             limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
             pcg = problem.pcg_config(limits)
-            failures, tangent = [], "projected" if projected else "signed"
+            failures, directed, tangent = [], False, "projected" if projected else "signed"
             for retry, regularization in enumerate(config.regularization_values):
                 self._metrics["regularization_retries"] += int(retry > 0)
                 self._metrics["lambda_value"] = regularization
@@ -330,15 +345,19 @@ def iterate(solver, dt):
                     failures.append(failure.status.value)
                     continue
                 recorded = len(self._variational.setdefault("linear_direction_attempts", []))
+                checked = len(self._variational.setdefault("linear_postchecks", []))
                 solved = solve_direction(
                     self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
                 )
                 attempts = self._variational["linear_direction_attempts"][recorded:]
                 for attempt in attempts:
                     attempt["tangent"] = tangent
+                for postcheck in self._variational["linear_postchecks"][checked:]:
+                    postcheck["tangent"] = tangent
                 if not solved:
                     failures.append(attempts[-1].get("failure_reason") if attempts else None)
                     continue
+                directed = True
                 searched = len(self._variational["trials"])
                 for search in range(self.line_search_max_iterations):
                     alpha = native(0.5**search)
@@ -430,10 +449,14 @@ def iterate(solver, dt):
                     )
             # A signed tangent that is indefinite with a positive diagonal (finite negative contact curvature
             # spread over several coordinates) passes the scaling, but the regularizations of the ladder meet
-            # non-positive curvature or pivots and the step would publish no update. A round that accepted no trial
-            # after such a failure searches again with the projected contact tangent, as for a non-positive
-            # diagonal; a round that accepted a trial, or failed without meeting non-positive curvature, is final.
-            if not _needs_projected_search(accepted, projected, failures):
+            # non-positive curvature or pivots and the step would publish no update. A round whose ladder found no
+            # direction after such a failure, and whose contact records carry negative curvature for the projection
+            # to remove, searches again with the projected contact tangent, as for a non-positive diagonal; any other
+            # round is final.
+            if (
+                not _needs_projected_search(accepted, projected, directed, failures)
+                or not problem.projection_changes_tangent()
+            ):
                 break
             projected = True
             scale, assessment = _search_projected(self, iteration, residual, reference)

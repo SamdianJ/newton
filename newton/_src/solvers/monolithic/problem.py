@@ -423,6 +423,12 @@ class _MonolithicProblem:
         publication then checks the signed tangent in its own assembly."""
         return self.solver._options.contact_search_tangent == "positive_semidefinite"
 
+    def projection_changes_tangent(self):
+        """Whether projecting the contact tangent (removing negative local contact curvature) changes this
+        evaluation's search tangent: only the shape contact pool records signed curvature weights."""
+        contact = getattr(self.solver, "_contact", None)
+        return contact is not None and contact.has_negative_curvature()
+
     def linearize(self, iteration, *, search=False, project_contact=False):
         """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact
         tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set."""

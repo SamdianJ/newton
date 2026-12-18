@@ -110,6 +110,7 @@ TRIAL_FIELDS = (
     "energy_noise",
     "residual_noise",
     "slope_noise",
+    "tangent",
 )
 
 
@@ -129,7 +130,10 @@ def step_record(index, row, stats, seconds):
         "factor_failures": int(stats.factor_failure_count),
         "trials": [{k: t.get(k) for k in TRIAL_FIELDS} for t in v.get("trials", [])],
         "attempts": [
-            {k: a.get(k) for k in ("iteration", "retry", "regularization", "iterations", "status", "failure_reason")}
+            {
+                k: a.get(k)
+                for k in ("iteration", "retry", "regularization", "iterations", "status", "failure_reason", "tangent")
+            }
             for a in v.get("linear_direction_attempts", [])
         ],
         "final_ratios": stopped.get("final_ratios"),
@@ -353,7 +357,7 @@ def retry_causes(record):
         raise ValueError(
             f"step {record['step']}: {record['retries']} regularization retries counted, {sum(last.values())} recorded"
         )
-    if record.get("status") == "regularization_exhausted" and record.get("newton") not in last:
+    if record.get("status") == "regularization_exhausted" and not any(i == record.get("newton") for i, _ in last):
         unseen += 1
     causes += ["unseen"] * unseen
     return Counter(causes)
@@ -381,16 +385,22 @@ def rescues(record):
     """(iteration, accepted retry, whether a trial was accepted in an earlier iteration) for every iteration in which
     a retry above 0 was accepted after a line search of that iteration met an energy step."""
     trials = _located(record["trials"])
+    # A projected ladder (see ``retry_causes``) is a ladder of its own.
     groups = defaultdict(list)
     for t in trials:
-        groups[(t["iteration"], t["retry"])].append(t)
+        groups[(t["iteration"], t.get("tangent", "signed"), t["retry"])].append(t)
     found = []
-    for iteration in sorted({i for i, _ in groups}):
-        accepted = [r for (i, r), ts in groups.items() if i == iteration and any(t.get("accepted") for t in ts)]
+    for iteration, tangent in sorted({(i, g) for i, g, _ in groups}):
+        accepted = [
+            r
+            for (i, g, r), ts in groups.items()
+            if (i, g) == (iteration, tangent) and any(t.get("accepted") for t in ts)
+        ]
         if not accepted or min(accepted) == 0:
             continue
         retry = min(accepted)
-        if any(energy_step(groups[(iteration, r)]) for r in range(retry) if (iteration, r) in groups):
+        ladder = (groups[(iteration, tangent, r)] for r in range(retry) if (iteration, tangent, r) in groups)
+        if any(energy_step(trials_of_retry) for trials_of_retry in ladder):
             earlier = any(t.get("accepted") for t in trials if t["iteration"] < iteration)
             found.append((iteration, retry, earlier))
     return found

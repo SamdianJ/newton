@@ -81,6 +81,14 @@ def _remove_negative_factors(
 
 
 @wp.kernel
+def _negative_factor(records: Any, flag: wp.array[int]):
+    # Set flag[0] when any factor weight of the recorded contacts is negative.
+    i = wp.tid()
+    if i < 3 * records.count[0] and records.factor_weights[i] < records.factor_weights.dtype(0):
+        flag[0] = 1
+
+
+@wp.kernel
 def _pool_counts(records: Any, packet: wp.array[int]):
     packet[0] = records.count[0]
     packet[1] = records.used[0]
@@ -170,6 +178,7 @@ class _PooledContactObjective(ContactObjective):
         self.pool = self._batch.pool
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
+        self._negative_flag = wp.zeros(1, dtype=int, device=self.model.device)
         self._packet = wp.zeros(7, dtype=int, device=self.model.device)
         self._model_rows = wp.array(actors.maps["joint_dof_to_global"], dtype=int, device=self.model.device)
         self.dataflow_identity = np.frombuffer(b"complete-pool/fixed-tree/v1", dtype=np.uint8)
@@ -247,6 +256,19 @@ class _PooledContactObjective(ContactObjective):
             admission_generation=self.evaluation_generation,
             tainted=self._tainted,
         )
+
+    def has_negative_curvature(self):
+        """Whether the evaluated contact records carry a negative factor weight, i.e. whether a projected contact
+        tangent differs from the signed one. One device read; the Newton loop asks only after a failed ladder."""
+        records = self.pool.records
+        self._negative_flag.zero_()
+        wp.launch(
+            _negative_factor,
+            records.factor_weights.shape[0],
+            [records, self._negative_flag],
+            device=self.model.device,
+        )
+        return bool(self._negative_flag.numpy()[0])
 
     def assemble_tangent(self, assembly):
         if not self._evaluated or assembly.generation.contact_generation != self.evaluation_generation:

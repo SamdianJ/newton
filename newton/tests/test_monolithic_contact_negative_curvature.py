@@ -335,24 +335,61 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
 
 
 def test_projected_search_needs_curvature_and_no_update(test, device):
-    """A ladder searches again with the projected tangent only when it is signed, accepted no trial and met
-    non-positive curvature somewhere; other failures are final."""
+    """A ladder searches again with the projected tangent only when it is signed, found no direction and met
+    non-positive curvature; any other outcome is final."""
     from newton._src.solvers.monolithic import iteration  # noqa: PLC0415
 
     curvature = SolverMonolithic.Status.LINEAR_NON_POSITIVE_CURVATURE.value
     other = SolverMonolithic.Status.LINEAR_MAX_ITERATIONS.value
-    for accepted, projected, failures, expected in (
-        (False, False, [curvature] * 8, True),
-        (False, False, [curvature, other], True),
-        (False, False, [SolverMonolithic.Status.PRECONDITIONER_FACTORIZATION_FAILED.value], True),
-        (False, False, ["constraint_column_pcg: NON_POSITIVE_CURVATURE at column 3"], True),
-        (True, False, [curvature], False),
-        (False, True, [curvature], False),
-        (False, False, [], False),
-        (False, False, [other, "direction_posterior", None], False),
+    for accepted, projected, directed, failures, expected in (
+        (False, False, False, [curvature] * 8, True),
+        (False, False, False, [curvature, other, "direction_posterior"], True),
+        (False, False, False, [SolverMonolithic.Status.PRECONDITIONER_FACTORIZATION_FAILED.value], True),
+        (False, False, False, ["constraint_column_pcg: NON_POSITIVE_CURVATURE on constraint row 3"], True),
+        (False, False, False, ["constraint_column_pcg: NEAR_ZERO_CURVATURE on constraint row 3"], True),
+        (True, False, True, [curvature], False),
+        (False, True, False, [curvature], False),
+        (False, False, True, [curvature], False),
+        (False, False, False, [], False),
+        (False, False, False, [other, "direction_posterior", None], False),
     ):
-        with test.subTest(accepted=accepted, projected=projected, failures=failures):
-            test.assertEqual(iteration._needs_projected_search(accepted, projected, failures), expected)
+        with test.subTest(accepted=accepted, projected=projected, directed=directed, failures=failures):
+            test.assertEqual(iteration._needs_projected_search(accepted, projected, directed, failures), expected)
+
+
+def test_projected_search_needs_negative_contact_curvature(test, device):
+    """With every direction of the ladder failing on curvature, a round searches again only when its contact records
+    carry negative curvature for the projection to remove: a box on the flat ground has none, a cloth triangle landing
+    on a sphere has some (with every diagonal entry positive, so the round does not take the non-positive diagonal
+    route)."""
+    from newton._src.solvers.monolithic import iteration  # noqa: PLC0415
+
+    def failing(solver, residual, scale, limits, pcg, *, iteration, retry, regularization):
+        solver._variational.setdefault("linear_direction_attempts", []).append(
+            {
+                "iteration": iteration,
+                "retry": retry,
+                "status": "NON_POSITIVE_CURVATURE",
+                "failure_reason": SolverMonolithic.Status.LINEAR_NON_POSITIVE_CURVATURE.value,
+            }
+        )
+        return False
+
+    cases = (
+        ("ground", lambda: sliding_box(device, "fp64")[1], DT, False),
+        ("sphere", lambda: falling_triangle(device, "fp64", 1.0)[0], CLOTH_DT, True),
+    )
+    for name, build, dt, expected in cases:
+        with test.subTest(target=name):
+            run = build()
+            state, control = run.create_state(dt=dt), run.create_control()
+            with patch.object(iteration, "solve_direction", failing):
+                run.step(state, state, control, dt=dt)
+            stats = run.last_stats
+            test.assertEqual(stats.status, SolverMonolithic.Status.REGULARIZATION_EXHAUSTED, stats.failure_reason)
+            test.assertEqual("projected_search" in stats.variational, expected)
+            ladders = {a.get("tangent") for a in stats.variational["linear_direction_attempts"]}
+            test.assertEqual(ladders, {"signed", "projected"} if expected else {"signed"})
 
 
 # CLOTH-CURV-01 (S002-F4): cloth landing on a convex target. One E2-sized cloth triangle (20 mm legs, lumped node
@@ -476,8 +513,14 @@ def test_projected_ladder_judges_trials_on_its_scale(test, device):
 
             with patch.object(iteration, "_search_projected", recorded):
                 solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
-            trials = [t for t in solver.last_stats.variational["trials"] if t.get("tangent") == "projected"]
+            variational = solver.last_stats.variational
+            trials = [t for t in variational["trials"] if t.get("tangent") == "projected"]
             test.assertTrue(merits and trials)
+            # Round 0 reached the projected tangent through its signed ladder, not a non-positive diagonal.
+            signed = [
+                a for a in variational["linear_direction_attempts"] if a["iteration"] == 0 and a["tangent"] == "signed"
+            ]
+            test.assertTrue(signed and all(iteration._curvature_failure(a["failure_reason"]) for a in signed))
             native = np.float64 if precision == "fp64" else np.float32
             eps = np.finfo(native).eps
             for trial in (t for t in trials if t["iteration"] == 0):
@@ -502,6 +545,7 @@ for _device in get_test_devices():
         test_cloth_on_convex_target_takes_an_update,
         test_projected_search_control_converges,
         test_projected_search_needs_curvature_and_no_update,
+        test_projected_search_needs_negative_contact_curvature,
         test_projected_ladder_judges_trials_on_its_scale,
     ):
         add_function_test(TestContactNegativeCurvature, _test.__name__, _test, devices=[_device])
