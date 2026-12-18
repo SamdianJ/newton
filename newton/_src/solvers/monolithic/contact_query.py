@@ -404,10 +404,13 @@ class _ContactQuery:
             a.setflags(write=False)
 
     def _halfspaces(self, given, halfspaces):
-        """Unit normals and limits of the planes in sorted plane order; unbounded planes without half-spaces."""
+        """Unit normals and limits of the planes in sorted plane order; unbounded planes without half-spaces. An
+        unbounded limit is stored as the largest finite float64, which keeps every finite face box and keeps the
+        device storage finite (workload replays refuse nonfinite live-ins)."""
         count = len(self.planes)
+        unbounded = np.finfo(np.float64).max
         if halfspaces is None:
-            return np.zeros((count, 3)), np.full(count, np.inf)
+            return np.zeros((count, 3)), np.full(count, unbounded)
         if not count:
             raise ValueError("Contact query plane half-spaces need plane targets")
         if len(given) != count:
@@ -427,7 +430,7 @@ class _ContactQuery:
         if np.any(np.isnan(limits) | (limits == -np.inf)):
             raise ValueError(f"Contact query plane half-space limit must be a number or +inf, got {limits.tolist()}")
         order = [given.tolist().index(plane) for plane in self.planes]
-        return normals[order], limits[order]
+        return normals[order], np.minimum(limits[order], unbounded)
 
     def buffers(self):
         return tuple(self._owned.values())
