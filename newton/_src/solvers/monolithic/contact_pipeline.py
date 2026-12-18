@@ -608,6 +608,7 @@ def _declare_overloads():
         wp.overload(_pool_counts, {"records": records})
         wp.overload(_publish_pool_joint_force, {"residual": scalars, "result": scalars})
         wp.overload(_remove_negative_factors, {"records": records, "values": scalars})
+        wp.overload(_negative_factor, {"records": records})
 
 
 _declare_overloads()
