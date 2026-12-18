@@ -3989,6 +3989,39 @@
      "approved": "user 2026-12-16"
     }
    }
+  },
+  {
+   "id": "contact-negative-curvature",
+   "stage": "P10c",
+   "unit": {
+    "cpu": [
+     "TestContactNegativeCurvature.test_concave_contact_energy_publishes_cpu",
+     "TestContactNegativeCurvature.test_concave_contact_hessian_is_exact_cpu",
+     "TestContactNegativeCurvature.test_flat_target_negative_factor_is_rejected_cpu",
+     "TestContactNegativeCurvature.test_nonfinite_contact_entry_is_rejected_cpu",
+     "TestContactNegativeCurvature.test_nonpositive_inertia_row_is_rejected_cpu"
+    ],
+    "cuda": [
+     "TestContactNegativeCurvature.test_concave_contact_energy_publishes_cuda_0",
+     "TestContactNegativeCurvature.test_concave_contact_hessian_is_exact_cuda_0",
+     "TestContactNegativeCurvature.test_flat_target_negative_factor_is_rejected_cuda_0",
+     "TestContactNegativeCurvature.test_mixed_drop_bracket_edge_publishes_cuda_0",
+     "TestContactNegativeCurvature.test_nonfinite_contact_entry_is_rejected_cuda_0",
+     "TestContactNegativeCurvature.test_nonpositive_inertia_row_is_rejected_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the projected round runs only where the signed tangent has a non-positive diagonal, which the unit tests reach (analytic sphere on both devices, the mixed-drop bracket edge on CUDA); the pr cases keep the signed path and their gates",
+     "approved": "Claude 2026-12-18 (P10c PR-03, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own yet: P10c's E4 mixed-drop is the scene and runs locally until the stage close decides its job; the daily's rigid jobs re-qualify the unchanged signed path",
+     "approved": "Claude 2026-12-18 (P10c PR-03, pending user review)"
+    }
+   }
   }
  ]
 }

@@ -228,10 +228,26 @@ def iterate(solver, dt):
             self._converged_assessed = False
             return self.Status.SUCCESS
         # The assembly's value checks are read with the assessment (one read).
-        with self._checks.batch():
-            scale = problem.linearize(iteration, search=True)
-            self._reference_residual = reference
-            assessment = measure(self, residual, reference, scale)
+        projected = problem.search_projects_contact
+        try:
+            with self._checks.batch():
+                scale = problem.linearize(iteration, search=True)
+                self._reference_residual = reference
+                assessment = measure(self, residual, reference, scale)
+        except _StepFailure as failure:
+            # A large load on a curved target makes the signed contact tangent's curvature finite and negative; deep
+            # in a contact it can outweigh the inertia on a diagonal. This round's direction then uses the projected
+            # contact tangent (negative local curvature removed), which must pass the same assembly and scaling
+            # checks: a missing, nonfinite or non-positive inertia row fails both. Forces, trials and the final
+            # validation keep the signed law.
+            if projected or str(failure) != "INVALID_DIAGONAL":
+                raise
+            projected = True
+            self._variational.setdefault("projected_search", []).append(iteration)
+            with self._checks.batch():
+                scale = problem.linearize(iteration, search=True, project_contact=True)
+                self._reference_residual = reference
+                assessment = measure(self, residual, reference, scale)
         merit = assessment.merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration
@@ -243,7 +259,7 @@ def iterate(solver, dt):
             # reuses that instead of repeating it on the unchanged iterate (see ``_iterate_token``). A round
             # assembled with the projected search tangent is not the signed tangent the publication checks: the
             # final validation assembles and assesses again.
-            if not problem.search_projects_contact:
+            if not projected:
                 self._converged_energy, self._converged_token = e, self._iterate_token()
                 self._converged_assessed = True
             return self.Status.SUCCESS

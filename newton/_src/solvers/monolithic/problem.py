@@ -423,8 +423,10 @@ class _MonolithicProblem:
         publication then checks the signed tangent in its own assembly."""
         return self.solver._options.contact_search_tangent == "positive_semidefinite"
 
-    def linearize(self, iteration, *, search=False):
-        project = search and self.search_projects_contact
+    def linearize(self, iteration, *, search=False, project_contact=False):
+        """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact
+        tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set."""
+        project = search and (self.search_projects_contact or project_contact)
         return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):

@@ -274,7 +274,12 @@ class SolverMonolithic(SolverBase):
 
     With ``contact_search_tangent="positive_semidefinite"``, Newton directions discard
     negative local contact curvature. Physical forces, trial evaluations and the
-    final signed tangent check use the scene's contact law.
+    final signed tangent check use the scene's contact law. With the default
+    ``"signed"``, a Newton round whose signed tangent has a non-positive diagonal
+    entry (finite negative curvature: a large load deep near a curved or smoothed
+    edge can outweigh the inertia) takes its direction from the projected tangent;
+    ``Stats.variational["projected_search"]`` lists those rounds. A missing,
+    nonfinite or non-positive inertia entry still fails the step.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

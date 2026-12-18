@@ -1,0 +1,309 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""RIGID-DIAG-01: a non-positive assembled diagonal from the finite negative curvature of the contact energy.
+
+A rigid sample pressed into a convex target loses penetration when it slides tangentially: the exact Hessian of
+the penalty energy has the tangential part -load * H of the target field, negative on a convex target. Pressed
+deep enough, that term exceeds the inertia m/h^2 and the exact step Hessian has non-positive diagonal entries.
+Such a configuration must publish (the bug: every step rolls back with INVALID_DIAGONAL), while the scaling still
+rejects what is an assembly error: a negative factor on a flat target, a non-positive dynamic (inertia) diagonal,
+a non-finite entry (and, at the kernel level, a missing diagonal, see test_monolithic_linear_assembly).
+
+Before the fix the two "publishes" tests failed with INVALID_DIAGONAL rollbacks; the characterization and the
+controls pass before and after. A Newton round whose signed tangent fails the scaling takes its direction from the
+projected contact tangent (``Stats.variational["projected_search"]``); the final validation keeps the signed law,
+so an injected sign error still rolls the step back.
+"""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.test_monolithic_contact_actor_pairs import native_batch, query
+from newton.tests.test_monolithic_contact_components import batch_matrix
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+RADIUS = 0.1  # static sphere [m]
+HALF = 0.01  # box half extent [m]
+DENSITY = 1000.0  # box mass 8 g, translational inertia m/h^2 = 115.2 N/m at h = 1/120 s
+DT = 1.0 / 120.0
+DEEP = RADIUS + HALF - 0.007  # box center height: the bottom face 7 mm inside the sphere
+
+
+def sphere_box(device, precision, *, z=DEEP, mu=0.0, search="signed"):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_shape_sphere(
+        body=-1, radius=RADIUS, cfg=builder.ShapeConfig(margin=0.0, density=0.0, has_particle_collision=False)
+    )
+    body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+    builder.add_articulation([builder.add_joint_free(body)])
+    builder.add_shape_box(
+        body,
+        hx=HALF,
+        hy=HALF,
+        hz=HALF,
+        cfg=builder.ShapeConfig(margin=0.0, density=DENSITY, has_particle_collision=False),
+    )
+    model = builder.finalize(device=device)
+    run = SolverMonolithic(
+        model,
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e7,
+        friction_coefficient=mu,
+        alignment_policy="mask",
+        publish_policy="current_iterate",
+        newton_max_iterations=20,
+        contact_search_tangent=search,
+    )
+    return model, run
+
+
+def sliding_box(device, precision, *, search="signed"):
+    """A box sliding on the ground plane (flat target, H = 0) 1 mm deep, friction 0.5: positive tangential weights."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = builder.ShapeConfig(margin=0.0, density=0.0, mu=0.5, has_particle_collision=False)
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg)
+    body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, HALF - 0.001), wp.quat_identity()))
+    joint = builder.add_joint_free(body)
+    builder.add_articulation([joint])
+    start = builder.joint_qd_start[joint]
+    builder.joint_qd[start : start + 6] = [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    builder.add_shape_box(
+        body,
+        hx=HALF,
+        hy=HALF,
+        hz=HALF,
+        cfg=builder.ShapeConfig(margin=0.0, density=DENSITY, mu=0.5, has_particle_collision=False),
+    )
+    model = builder.finalize(device=device)
+    run = SolverMonolithic(
+        model,
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        alignment_policy="mask",
+        publish_policy="current_iterate",
+        newton_max_iterations=20,
+        contact_search_tangent=search,
+    )
+    return model, run
+
+
+def com_z(run, state):
+    return float(state._monolithic_coupled.rigid_com.numpy()[0, 2])
+
+
+def snapshot(run, state):
+    h = state._monolithic_coupled
+    return [h.rigid_com.numpy().copy(), h.rigid_rotation.numpy().copy(), h.rigid_v_com.numpy().copy()]
+
+
+def test_concave_contact_hessian_is_exact(test, device):
+    """Characterization (FP64): the box's translation block of the contact tangent is the central difference of the
+    frictionless residual (the sphere is an exact distance field, nothing is dropped), and with the inertia m/h^2
+    the exact step Hessian has negative x and y diagonal entries: the curvature is the energy's, not an assembly
+    sign error."""
+    model, run = sphere_box(device, "fp64")
+    state = run.create_state(dt=DT)
+    batch = native_batch(run)
+    query(batch, run, state, start=True)
+    query(batch, run, state)
+    rows = run._rigid.actors[0].dof_start + np.arange(3)
+    block = batch_matrix(batch)[np.ix_(rows, rows)]
+    history = state._monolithic_coupled
+    com = history.rigid_com.numpy().astype(np.float64)
+    h = 1e-8
+    columns = []
+    for axis in range(3):
+        values = []
+        for sign in (1, -1):
+            shifted = com.copy()
+            shifted[0, axis] += sign * h
+            history.rigid_com.assign(shifted)
+            query(batch, run, state)
+            values.append(batch.pool.residual.result.numpy()[rows].copy())
+        history.rigid_com.assign(com)
+        columns.append((values[0] - values[1]) / (2 * h))
+    derivative = np.stack(columns, axis=1)
+    np.testing.assert_allclose(block, derivative, rtol=0, atol=1e-5 * np.abs(derivative).max())
+    inertia = float(model.body_mass.numpy()[0]) / DT**2
+    for axis in (0, 1):
+        test.assertLess(derivative[axis, axis] + inertia, -0.5 * inertia, derivative)
+    test.assertGreater(derivative[2, 2] + inertia, inertia)
+
+
+def test_concave_contact_energy_publishes(test, device):
+    """The bug: the configuration above rolls back with INVALID_DIAGONAL at every step. It must publish three steps,
+    in FP64 and FP32, without rollback, and the box must be pushed out of the sphere."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            _model, run = sphere_box(device, precision)
+            state, control = run.create_state(dt=DT), run.create_control()
+            z0 = com_z(run, state)
+            for step in range(3):
+                run.step(state, state, control, dt=DT)
+                stats = run.last_stats
+                test.assertFalse(stats.rolled_back, f"step {step}: {stats.status.value} {stats.failure_reason}")
+                test.assertNotIn("INVALID_DIAGONAL", stats.failure_reason or "")
+                if step == 0:
+                    # The predictor's round met the non-positive diagonal and searched with the projected tangent.
+                    test.assertIn(0, stats.variational.get("projected_search", []))
+            test.assertTrue(np.isfinite(snapshot(run, state)[0]).all())
+            test.assertGreater(com_z(run, state), z0)
+
+
+def _inject(records, value):
+    """Replace the largest tangential factor weight of one contact (and its COO block) by ``value``."""
+    n = int(records.count.numpy()[0])
+    w = records.factor_weights.numpy()
+    tangential = [(abs(w[3 * c + a]), c, a) for c in range(n) for a in (1, 2) if w[3 * c + a] != 0]
+    if not tangential:
+        return None
+    _, c, a = max(tangential)
+    supports = records.support_offsets.numpy()
+    triplets = records.triplet_offsets.numpy()
+    factors = records.factor_offsets.numpy()
+    factor_values = records.factor_values.numpy()
+    values = records.triplet_values.numpy()
+    k = int(supports[c + 1] - supports[c])
+    order = [b for b in range(3) if w[3 * c + b] != 0].index(a)
+    start = int(triplets[c]) + order * k * k
+    first = factors[3 * c + a]
+    factor = factor_values[first : first + k].astype(np.float64)
+    values[start : start + k * k] = (value * np.outer(factor, factor)).ravel()
+    w[3 * c + a] = value
+    records.triplet_values.assign(values)
+    records.factor_weights.assign(w)
+    return c, a
+
+
+def _with_injected_factor(run, value):
+    """Every contact assembly sees the injected factor (search and final signed assemblies alike)."""
+    pipeline = run._contact
+    original = pipeline.assemble_tangent
+    seen = []
+
+    def assemble_tangent(assembly):
+        seen.append(_inject(pipeline.pool.records, value))
+        return original(assembly)
+
+    pipeline.assemble_tangent = assemble_tangent
+    return seen
+
+
+def test_flat_target_negative_factor_is_rejected(test, device):
+    """Control: a negative tangential factor on the ground plane (zero field curvature) is an assembly sign error,
+    not energy curvature. With the default search tangent and with the projected one, the step must still roll
+    back with INVALID_DIAGONAL and leave the state unchanged. Without the injection the same step publishes."""
+    for search in ("signed", "positive_semidefinite"):
+        for precision in ("fp64", "fp32"):
+            with test.subTest(search=search, precision=precision):
+                _model, run = sliding_box(device, precision, search=search)
+                state, control = run.create_state(dt=DT), run.create_control()
+                run.step(state, state, control, dt=DT)
+                test.assertFalse(run.last_stats.rolled_back, run.last_stats.failure_reason)
+                # A positive tangent needs no projected round.
+                test.assertNotIn("projected_search", run.last_stats.variational)
+                _model, run = sliding_box(device, precision, search=search)
+                state, control = run.create_state(dt=DT), run.create_control()
+                before = snapshot(run, state)
+                seen = _with_injected_factor(run, -1e7)
+                run.step(state, state, control, dt=DT)
+                test.assertTrue(any(s is not None for s in seen))
+                test.assertTrue(run.last_stats.rolled_back)
+                test.assertIn("INVALID_DIAGONAL", run.last_stats.failure_reason or "")
+                for a, b in zip(before, snapshot(run, state), strict=True):
+                    np.testing.assert_array_equal(a, b)
+
+
+def test_nonfinite_contact_entry_is_rejected(test, device):
+    """Control: a non-finite contact tangent entry fails the step (no publication, state unchanged)."""
+    for search in ("signed", "positive_semidefinite"):
+        with test.subTest(search=search):
+            _model, run = sliding_box(device, "fp64", search=search)
+            state, control = run.create_state(dt=DT), run.create_control()
+            before = snapshot(run, state)
+            _with_injected_factor(run, float("nan"))
+            run.step(state, state, control, dt=DT)
+            test.assertTrue(run.last_stats.rolled_back)
+            for a, b in zip(before, snapshot(run, state), strict=True):
+                np.testing.assert_array_equal(a, b)
+
+
+def test_nonpositive_inertia_row_is_rejected(test, device):
+    """Control: in the concave configuration, a zero or negative dynamic (inertia) diagonal on the box's x row is
+    still INVALID_DIAGONAL, whatever explains the assembled row: the fix may accept negative curvature only
+    against a finite positive inertia."""
+    for value in (0.0, -1.0):
+        for search in ("signed", "positive_semidefinite"):
+            with test.subTest(value=value, search=search):
+                _model, run = sphere_box(device, "fp64", search=search)
+                state, control = run.create_state(dt=DT), run.create_control()
+                row = int(run._rigid.rows_numpy[0, 0])
+                linear = run._linear
+                original = linear.build_scaling
+
+                def build_scaling(dynamic, *args, original=original, row=row, value=value, **kwargs):
+                    values = dynamic.numpy()
+                    values[row] = value
+                    dynamic.assign(values)
+                    return original(dynamic, *args, **kwargs)
+
+                linear.build_scaling = build_scaling
+                run.step(state, state, control, dt=DT)
+                test.assertTrue(run.last_stats.rolled_back)
+                test.assertIn("INVALID_DIAGONAL", run.last_stats.failure_reason or "")
+
+
+def test_mixed_drop_bracket_edge_publishes(test, device):
+    """The original failure (CUDA, texture SDF): E4 mixed-drop under mask reaches step 32, where a prism sample sits
+    8.8 mm inside the bracket foot on the bisector plane of its convex bottom edge (smoothed SDF tangential
+    curvature 670 1/m, load 41.5 N, against the prism's m/h^2 = 6902 N/m). Steps 1-31 converge; step 32 must
+    publish without rollback in both precisions."""
+    from scripts.monolithic_reference.rigid_scenes import build, load, setup  # noqa: PLC0415
+
+    fixture = load()
+    for precision in ("fp32", "fp64"):
+        with test.subTest(precision=precision):
+            config = setup("mixed-drop", "mask", precision, str(device), 0.0, fixture)
+            _model, run = build(config, fixture)
+            dt = config["spec"]["dt"]
+            state, control = run.create_state(dt=dt), run.create_control()
+            for step in range(1, 33):
+                run.step(state, state, control, dt=dt)
+                stats = run.last_stats
+                test.assertFalse(stats.rolled_back, f"step {step}: {stats.status.value} {stats.failure_reason}")
+
+
+class TestContactNegativeCurvature(unittest.TestCase):
+    pass
+
+
+for _device in get_test_devices():
+    for _test in (
+        test_concave_contact_hessian_is_exact,
+        test_concave_contact_energy_publishes,
+        test_flat_target_negative_factor_is_rejected,
+        test_nonfinite_contact_entry_is_rejected,
+        test_nonpositive_inertia_row_is_rejected,
+    ):
+        add_function_test(TestContactNegativeCurvature, _test.__name__, _test, devices=[_device])
+    if _device.is_cuda:
+        add_function_test(
+            TestContactNegativeCurvature,
+            test_mixed_drop_bracket_edge_publishes.__name__,
+            test_mixed_drop_bracket_edge_publishes,
+            devices=[_device],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
