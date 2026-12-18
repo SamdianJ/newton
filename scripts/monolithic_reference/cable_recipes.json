@@ -85,6 +85,12 @@
     },
     "finite_EA_policy": "All EA samples retain every single-case analytical and physical gate. Low-to-baseline EA shape change is an error-decay sample; baseline-to-high EA shape change must be <=1% and <=half the low-to-baseline change.",
     "loading": "Rotate one end; shorten both ends equally towards the fixed center. No axial localization fit.",
-    "newton_max_iterations": 5000
+    "newton_max_iterations": 5000,
+    "fp64_residual_tolerances": {
+      "relative": 1e-12,
+      "force": 1e-11,
+      "torque": 1e-13,
+      "reason": "The raw residual gates are absolute L2 limits (1e-9 N over up to 2163 position rows); the default absolute row targets keep them satisfiable row by row, but the default FP64 relative term lets a load switch's predictor imbalance (5.8e-3 N at 360 segments) raise every row's tolerance to 5.8e-9 N. A relative 1e-12 keeps the absolute targets in charge for imbalances up to 10 N."
+    }
   }
 }

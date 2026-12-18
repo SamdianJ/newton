@@ -103,6 +103,12 @@ class CableBenchmark:
             "use_cuda_graph": use_cuda_graph,
             "precision": SolverMonolithic.Precision(precision),
         }
+        tolerances = r.get("fp64_residual_tolerances")
+        if tolerances is not None and precision == "fp64":
+            # The recipe's absolute raw residual gates need every row on its absolute target (see its reason).
+            self.solver_options["residual_tolerances"] = SolverMonolithic.ResidualTolerances(
+                relative=tolerances["relative"], force=tolerances["force"], torque=tolerances["torque"]
+            )
         self.solver = SolverMonolithic(self.model, **self.solver_options)
         self.state = self.solver.create_state(dt=self.dt)
         self.control = self.solver.create_control()
