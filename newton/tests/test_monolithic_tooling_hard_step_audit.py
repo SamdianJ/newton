@@ -78,6 +78,18 @@ class TestHardStepAudit(unittest.TestCase):
         self.assertEqual(self.causes(record), {"pcg_nonpositive": 1})
         self.assertEqual(self.main(record), "pcg_nonpositive")
 
+    def test_projected_ladder_keeps_the_signed_causes(self):
+        """A round whose signed ladder met non-positive curvature climbs a second ladder on the projected contact
+        tangent with the same retry numbers; the signed failures stay counted."""
+        nonpositive = {"status": "NON_POSITIVE_CURVATURE", "failure": "linear_non_positive_curvature"}
+        projected = dict(attempt(0, 0), tangent="projected")
+        record = step(
+            [attempt(0, 0, **nonpositive), attempt(0, 1, **nonpositive), projected],
+            [dict(trial(0, 0, accepted=True), tangent="projected")],
+            retries=1,
+        )
+        self.assertEqual(self.causes(record), {"pcg_nonpositive": 2})
+
     def test_direction_posterior(self):
         record = step(
             [attempt(0, 0, failure="direction_posterior"), attempt(0, 1)], [trial(0, 1, accepted=True)], retries=1

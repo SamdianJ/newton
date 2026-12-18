@@ -282,9 +282,10 @@ class SolverMonolithic(SolverBase):
     direction from the projected tangent;
     ``Stats.variational["projected_search"]`` lists those rounds (and
     ``"projected_search_failed"`` the round whose projected assembly failed too). A
-    missing, nonfinite or non-positive inertia entry still fails the step. A contact
-    sign error is caught by the final signed validation only if it persists to the
-    published iterate.
+    missing, nonfinite or non-positive inertia entry of a rigid, joint or tet row
+    still fails the step; cloth and cable rows use a fixed coordinate scaling that
+    does not inspect the assembled diagonal. A contact sign error is caught by the
+    final signed validation only if it persists to the published iterate.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

@@ -94,6 +94,17 @@ _CURVATURE_FAILURES = frozenset(
 """Linear failures of a search direction that the projected contact tangent can resolve."""
 
 
+def _curvature_failure(reason):
+    """Whether a linear failure of a search direction shows non-positive curvature of the tangent."""
+    return reason in _CURVATURE_FAILURES or (isinstance(reason, str) and "NON_POSITIVE_CURVATURE" in reason)
+
+
+def _needs_projected_search(accepted, projected, failures):
+    """Whether a Newton round's ladder that ended with ``failures`` searches again with the projected tangent:
+    a signed round that accepted no trial and met non-positive curvature somewhere in its ladder."""
+    return not accepted and not projected and any(_curvature_failure(reason) for reason in failures)
+
+
 def _search_projected(solver, iteration, residual, reference):
     """Assemble, scale and assess this round with the projected contact tangent (negative local contact curvature
     removed). It passes the same assembly and scaling checks as the signed tangent; a round whose projected
@@ -274,6 +285,7 @@ def iterate(solver, dt):
             self._metrics["matrix_assembly_count"] += 1
             scale, assessment = _search_projected(self, iteration, residual, reference)
         merit = assessment.merit
+        best_merit_before = best_merit
         best_energy, best_merit = min(best_energy, e), min(best_merit, merit)
         self._metrics["nonlinear_iterations"] = iteration
         if iteration == 0:
@@ -305,7 +317,7 @@ def iterate(solver, dt):
             forcing = native(self.linear_tolerance) * rhs_norm
             limits = {name: max(caps[name], forcing) for name, _ in blocks(self)}
             pcg = problem.pcg_config(limits)
-            failures, directed = [], False
+            failures, tangent = [], "projected" if projected else "signed"
             for retry, regularization in enumerate(config.regularization_values):
                 self._metrics["regularization_retries"] += int(retry > 0)
                 self._metrics["lambda_value"] = regularization
@@ -317,12 +329,16 @@ def iterate(solver, dt):
                 except _StepFailure as failure:
                     failures.append(failure.status.value)
                     continue
-                if not solve_direction(
+                recorded = len(self._variational.setdefault("linear_direction_attempts", []))
+                solved = solve_direction(
                     self, residual, scale, limits, pcg, iteration=iteration, retry=retry, regularization=regularization
-                ):
-                    failures.append(self._variational["linear_direction_attempts"][-1]["failure_reason"])
+                )
+                attempts = self._variational["linear_direction_attempts"][recorded:]
+                for attempt in attempts:
+                    attempt["tangent"] = tangent
+                if not solved:
+                    failures.append(attempts[-1].get("failure_reason") if attempts else None)
                     continue
-                directed = True
                 searched = len(self._variational["trials"])
                 for search in range(self.line_search_max_iterations):
                     alpha = native(0.5**search)
@@ -382,6 +398,7 @@ def iterate(solver, dt):
                             "improved": improved,
                             "best_energy": best_energy,
                             "best_merit": best_merit,
+                            "tangent": tangent,
                         }
                     )
                     if passes:
@@ -412,14 +429,17 @@ def iterate(solver, dt):
                         "larger regularizations not tried" + _constraint_note(self, iteration),
                     )
             # A signed tangent that is indefinite with a positive diagonal (finite negative contact curvature
-            # spread over several coordinates) passes the scaling, but every regularization of the ladder fails
-            # with non-positive curvature or pivots and the step would publish no update. The round then searches
-            # with the projected contact tangent, as for a non-positive diagonal; a ladder that found a direction,
-            # or failed for another reason, is final.
-            if accepted or projected or directed or not failures or not set(failures) <= _CURVATURE_FAILURES:
+            # spread over several coordinates) passes the scaling, but the regularizations of the ladder meet
+            # non-positive curvature or pivots and the step would publish no update. A round that accepted no trial
+            # after such a failure searches again with the projected contact tangent, as for a non-positive
+            # diagonal; a round that accepted a trial, or failed without meeting non-positive curvature, is final.
+            if not _needs_projected_search(accepted, projected, failures):
                 break
             projected = True
             scale, assessment = _search_projected(self, iteration, residual, reference)
+            # The trials of the projected ladder are judged on its scale: so is the iterate they are compared with.
+            merit = assessment.merit
+            best_merit = min(best_merit_before, merit)
         if not accepted:
             message = "No direction/trial passed unchanged physical gates" + _constraint_note(self, iteration)
             raise _StepFailure(self.Status.REGULARIZATION_EXHAUSTED, message)

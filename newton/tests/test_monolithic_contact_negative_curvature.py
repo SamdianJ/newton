@@ -17,7 +17,9 @@ so a sign error that persists to the published iterate still rolls the step back
 iterates is searched past like curvature (``test_sign_error_only_at_the_predictor_is_searched_past``).
 """
 
+import itertools
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -332,6 +334,27 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
             test.assertIn(0, stats.variational.get("projected_search", []))
 
 
+def test_projected_search_needs_curvature_and_no_update(test, device):
+    """A ladder searches again with the projected tangent only when it is signed, accepted no trial and met
+    non-positive curvature somewhere; other failures are final."""
+    from newton._src.solvers.monolithic import iteration  # noqa: PLC0415
+
+    curvature = SolverMonolithic.Status.LINEAR_NON_POSITIVE_CURVATURE.value
+    other = SolverMonolithic.Status.LINEAR_MAX_ITERATIONS.value
+    for accepted, projected, failures, expected in (
+        (False, False, [curvature] * 8, True),
+        (False, False, [curvature, other], True),
+        (False, False, [SolverMonolithic.Status.PRECONDITIONER_FACTORIZATION_FAILED.value], True),
+        (False, False, ["constraint_column_pcg: NON_POSITIVE_CURVATURE at column 3"], True),
+        (True, False, [curvature], False),
+        (False, True, [curvature], False),
+        (False, False, [], False),
+        (False, False, [other, "direction_posterior", None], False),
+    ):
+        with test.subTest(accepted=accepted, projected=projected, failures=failures):
+            test.assertEqual(iteration._needs_projected_search(accepted, projected, failures), expected)
+
+
 # CLOTH-CURV-01 (S002-F4): cloth landing on a convex target. One E2-sized cloth triangle (20 mm legs, lumped node
 # mass 1.2e-5 kg, m/h^2 = 3 N/m at h = 2 ms) falls flat onto the apex of a fixed analytic sphere (R = 0.12 m), out
 # of contact at the step start, with the E2 contact law and ``current_iterate``. The signed cloth-shape tangent's
@@ -362,7 +385,7 @@ def _shell_coefficients():
     return shell_coefficients(MATERIAL)
 
 
-def falling_triangle(device, precision, speed, *, search="signed"):
+def falling_triangle(device, precision, speed, *, search="signed", policy="current_iterate"):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_shape_sphere(-1, xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()), radius=CLOTH_SPHERE)
     corners = np.array([[-LEG / 3, -LEG / 3], [2 * LEG / 3, -LEG / 3], [-LEG / 3, 2 * LEG / 3]])
@@ -388,9 +411,9 @@ def falling_triangle(device, precision, speed, *, search="signed"):
         normal_smoothing=1e-4,
         newton_max_iterations=10,
         mass_mode="lumped",
-        publish_policy="current_iterate",
+        publish_policy=policy,
         contact_search_tangent=search,
-        use_cuda_graph=False,
+        use_cuda_graph=wp.get_device(device).is_cuda,
     )
     return solver, solver.create_state(dt=CLOTH_DT)
 
@@ -404,23 +427,22 @@ def _penetration(state):
 def test_cloth_on_convex_target_takes_an_update(test, device):
     """Predictor depth 1.7 mm (1 m/s) and 5.7 mm (3 m/s): the step must accept a Newton update and stop the
     triangle at the surface instead of publishing the inertial predictor inside the sphere."""
-    for precision in ("fp64", "fp32"):
-        for speed in (1.0, 3.0):
-            with test.subTest(precision=precision, speed=speed):
-                solver, state = falling_triangle(device, precision, speed)
-                solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
-                stats = solver.last_stats
-                variational = stats.variational or {}
-                attempts = [a["status"] for a in variational.get("linear_direction_attempts") or []]
-                detail = f"{stats.status.value}: {stats.failure_reason}; attempts {attempts}"
-                test.assertNotEqual(stats.status, solver.Status.REGULARIZATION_EXHAUSTED, detail)
-                test.assertFalse(variational.get("zero_accepted_publication", False), detail)
-                test.assertGreater(variational.get("accepted_count", 0), 0, detail)
-                # The signed ladder found no direction; the round searched with the projected tangent.
-                test.assertIn(0, variational.get("projected_search", []), detail)
-                # Physical outcome: the sphere decelerates the triangle and it stays outside the contact band.
-                test.assertLess(_penetration(state), 1e-4, detail)
-                test.assertGreater(float(state.particle_qd.numpy()[:, 2].max()), -0.5 * speed, detail)
+    for precision, speed, policy in itertools.product(("fp64", "fp32"), (1.0, 3.0), ("current_iterate", "strict")):
+        with test.subTest(precision=precision, speed=speed, policy=policy):
+            solver, state = falling_triangle(device, precision, speed, policy=policy)
+            solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
+            stats = solver.last_stats
+            variational = stats.variational or {}
+            attempts = [a["status"] for a in variational.get("linear_direction_attempts") or []]
+            detail = f"{stats.status.value}: {stats.failure_reason}; attempts {attempts}"
+            test.assertEqual(stats.status, solver.Status.SUCCESS, detail)
+            test.assertFalse(variational.get("zero_accepted_publication", False), detail)
+            test.assertGreater(variational.get("accepted_count", 0), 0, detail)
+            # The signed ladder found no direction; the round searched with the projected tangent.
+            test.assertIn(0, variational.get("projected_search", []), detail)
+            # Physical outcome: the sphere decelerates the triangle and it stays outside the contact band.
+            test.assertLess(_penetration(state), 1e-4, detail)
+            test.assertGreater(float(state.particle_qd.numpy()[:, 2].max()), -0.5 * speed, detail)
 
 
 def test_projected_search_control_converges(test, device):
@@ -434,6 +456,35 @@ def test_projected_search_control_converges(test, device):
                 stats = solver.last_stats
                 test.assertEqual(stats.status, solver.Status.SUCCESS, stats.failure_reason)
                 test.assertLess(_penetration(state), 1e-4)
+
+
+def test_projected_ladder_judges_trials_on_its_scale(test, device):
+    """The merit of the iterate that the projected ladder's trials are compared with is the projected round's, not
+    the signed assessment's (the trial merits are measured with the projected tangent's row tolerances)."""
+    from newton._src.solvers.monolithic import iteration  # noqa: PLC0415
+
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            solver, state = falling_triangle(device, precision, 1.0)
+            merits = []
+            search_projected = iteration._search_projected
+
+            def recorded(*args, search_projected=search_projected, merits=merits, **kwargs):
+                scale, assessment = search_projected(*args, **kwargs)
+                merits.append(float(assessment.merit))
+                return scale, assessment
+
+            with patch.object(iteration, "_search_projected", recorded):
+                solver.step(state, state, solver.create_control(), dt=CLOTH_DT)
+            trials = [t for t in solver.last_stats.variational["trials"] if t.get("tangent") == "projected"]
+            test.assertTrue(merits and trials)
+            native = np.float64 if precision == "fp64" else np.float32
+            eps = np.finfo(native).eps
+            for trial in (t for t in trials if t["iteration"] == 0):
+                # Round 0 has no earlier best: the projected merit is the best merit.
+                test.assertEqual(float(trial["best_merit"]), merits[0])
+                noise = native(128) * eps * max(native(1e-30), native(merits[0]), native(trial["merit"]))
+                test.assertAlmostEqual(float(trial["residual_noise"]), float(noise), delta=1e-6 * float(noise))
 
 
 class TestContactNegativeCurvature(unittest.TestCase):
@@ -450,6 +501,8 @@ for _device in get_test_devices():
         test_nonpositive_inertia_row_is_rejected,
         test_cloth_on_convex_target_takes_an_update,
         test_projected_search_control_converges,
+        test_projected_search_needs_curvature_and_no_update,
+        test_projected_ladder_judges_trials_on_its_scale,
     ):
         add_function_test(TestContactNegativeCurvature, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:

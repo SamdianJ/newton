@@ -316,18 +316,23 @@ def retry_causes(record):
     only retries above 0, so an iteration whose every retry failed before its first attempt (the last iteration of a
     ``regularization_exhausted`` step without any record) adds its retry 0 to ``unseen``."""
     trials = _located(record["trials"])
-    attempts = {(a["iteration"], a["retry"]): a for a in record["attempts"]}
-    accepted = {(t["iteration"], t["retry"]) for t in trials if t.get("accepted")}
+
+    # A round that searched again with the projected contact tangent climbs a second ladder with the same retries.
+    def slot(entry):
+        return entry["iteration"], entry.get("tangent", "signed"), entry["retry"]
+
+    attempts = {slot(a): a for a in record["attempts"]}
+    accepted = {slot(t) for t in trials if t.get("accepted")}
     groups = defaultdict(list)
     for t in trials:
-        groups[(t["iteration"], t["retry"])].append(t)
+        groups[slot(t)].append(t)
     last = defaultdict(int)
-    for iteration, retry in [*attempts, *((t["iteration"], t["retry"]) for t in trials)]:
-        last[iteration] = max(last[iteration], retry)
+    for iteration, tangent, retry in [*attempts, *(slot(t) for t in trials)]:
+        last[iteration, tangent] = max(last[iteration, tangent], retry)
     causes = []
-    for iteration in sorted(last):
-        for retry in range(last[iteration] + 1):
-            key = (iteration, retry)
+    for iteration, tangent in sorted(last):
+        for retry in range(last[iteration, tangent] + 1):
+            key = (iteration, tangent, retry)
             if key in accepted:
                 continue
             attempt = attempts.get(key)
