@@ -1,0 +1,200 @@
+{
+  "schema": "s008-perf-protocol/3",
+  "status": "FROZEN",
+  "note": "S-008 timing protocol v3 (spike document section 7). A is the tool commit C0 (baseline_sha), whose solver equals the trunk 5f4ecb591 (git diff 5f4ecb591 C0 -- newton/_src is empty); stage_start_sha is that trunk commit. Timed on the cloud server's GPU (robofinals-005), each run from its own code copy, FP32 with CUDA graphs. Rigid items are rigid_perf_cases cases timed from t = 0 (perf_sample kind rigid; completion is their gate): the four drops and the 64-box stack over their full length, except mixed-drop, whose first 30 steps precede the rollback of the 2026-12-18 baseline. Robot items are quick_cases_v1 ids, pr items pr_e2e_cases_frozen_v1 ids. DRAFT until the A/A noise of suite noise is measured on A; the frozen copy perf_protocol_frozen_v3.json adds delta and is never edited to obtain a PASS. The hard gate is no regression: every e2 item's mean B/A ratio is at most 1 + delta; the expected gains (refine10 near box-drop, stack-64 about 0.67) are recorded only. The timing negative control covers every timing path e2 judges (kinds rigid, quick and pr_e2e). FP64 timing is NOT_RUN (spike document section 7).",
+  "baseline_sha": "98918f322f71c471bb83047f87229da5a156b3c8",
+  "stage_start_sha": "5f4ecb591478f3bd9786b9a68418076af678f4fc",
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA RTX5880-Ada-48Q",
+  "items": {
+    "rigid-stack-64": {
+      "kind": "rigid",
+      "case": "stack-64",
+      "precision": "fp32",
+      "steps": 120
+    },
+    "rigid-box-drop": {
+      "kind": "rigid",
+      "case": "box-drop",
+      "precision": "fp32",
+      "steps": 240
+    },
+    "rigid-box-drop-refine10": {
+      "kind": "rigid",
+      "case": "box-drop-refine10",
+      "precision": "fp32",
+      "steps": 240
+    },
+    "rigid-ball-ramp": {
+      "kind": "rigid",
+      "case": "ball-ramp",
+      "precision": "fp32",
+      "steps": 240
+    },
+    "rigid-mixed-drop": {
+      "kind": "rigid",
+      "case": "mixed-drop",
+      "precision": "fp32",
+      "steps": 30
+    },
+    "franka-grasp": {
+      "kind": "quick",
+      "case": "franka-grasp",
+      "precision": "fp32"
+    },
+    "franka-release": {
+      "kind": "quick",
+      "case": "franka-release",
+      "precision": "fp32"
+    },
+    "sharpa-close-fp32": {
+      "kind": "quick",
+      "case": "sharpa-close-fp32",
+      "precision": "fp32"
+    },
+    "sharpa-lift-fp32": {
+      "kind": "quick",
+      "case": "sharpa-lift-fp32",
+      "precision": "fp32"
+    },
+    "pr-rigid-stack-short": {
+      "kind": "pr_e2e",
+      "case": "rigid-stack-short",
+      "precision": "fp32"
+    }
+  },
+  "suites": {
+    "noise": {
+      "items": [
+        "rigid-stack-64",
+        "rigid-box-drop",
+        "rigid-box-drop-refine10",
+        "rigid-ball-ramp",
+        "rigid-mixed-drop",
+        "franka-grasp",
+        "franka-release",
+        "sharpa-close-fp32",
+        "sharpa-lift-fp32",
+        "pr-rigid-stack-short"
+      ],
+      "pairs": [
+        "AA",
+        "AA",
+        "AA"
+      ]
+    },
+    "e2": {
+      "items": [
+        "rigid-stack-64",
+        "rigid-box-drop",
+        "rigid-box-drop-refine10",
+        "rigid-ball-ramp",
+        "rigid-mixed-drop",
+        "franka-grasp",
+        "franka-release",
+        "sharpa-close-fp32",
+        "sharpa-lift-fp32",
+        "pr-rigid-stack-short"
+      ],
+      "pairs": [
+        "AA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "limits": {
+        "fp32": "1+delta"
+      }
+    },
+    "negative-timing": {
+      "items": [
+        "rigid-stack-64",
+        "franka-grasp",
+        "pr-rigid-stack-short"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB"
+      ]
+    }
+  },
+  "negative_control": {
+    "delay_ms": 4.0,
+    "max_fraction": {
+      "rigid-stack-64": 0.25,
+      "franka-grasp": 0.25,
+      "pr-rigid-stack-short": 0.25
+    },
+    "note": "B = A plus delay_ms after every timed step (after the step's GPU work). The injected fraction (delay x steps / t_A) must not exceed max_fraction, so the control is no easier to detect than a regression a few times delta; 4 ms is about 0.1 of a stack-64 step and 0.15 of a franka-grasp FP32 step on the server. The items cover the three timing paths of e2 (rigid, quick, pr_e2e)."
+  },
+  "delta": {
+    "franka-grasp": 0.013241,
+    "franka-release": 0.010117,
+    "pr-rigid-stack-short": 0.011527,
+    "rigid-ball-ramp": 0.017836,
+    "rigid-box-drop": 0.020098,
+    "rigid-box-drop-refine10": 0.01686,
+    "rigid-mixed-drop": 0.006423,
+    "rigid-stack-64": 0.006396,
+    "sharpa-close-fp32": 0.016862,
+    "sharpa-lift-fp32": 0.013592
+  },
+  "day_noise_factor": 2.0,
+  "discard_limit": 3,
+  "cpu_contention": {
+    "total_max_cores": 4.0,
+    "process_max_cores": 0.3,
+    "steady": [
+      "AliYunDun",
+      "AliYunDunMonitor",
+      "ToDesk",
+      "Xorg",
+      "gnome-shell"
+    ],
+    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude \u51b3\u5b9a\uff0c\u5f85\u7528\u6237\u590d\u6838 v2 on robofinals-005 (32 cores), idle 2026-12-12: about 0.1 core in total (a browser content process 0.04, the cloud monitoring agent AliYunDun 0.02, the rest below 0.01)."
+  },
+  "w6_gpu_busy_threshold": 0.8,
+  "nsys": {
+    "cuda_graph_trace": "graph",
+    "trace": "cuda",
+    "steps": 200
+  },
+  "breakdown_scopes": [
+    [
+      "problem",
+      "evaluate",
+      "evaluate.tangent|evaluate.residual"
+    ],
+    [
+      "problem",
+      "refresh",
+      "candidate_refresh"
+    ],
+    [
+      "problem",
+      "assess",
+      "assess"
+    ],
+    [
+      "problem",
+      "domain",
+      "domain"
+    ],
+    [
+      "problem",
+      "trial_metrics",
+      "trial_metrics"
+    ],
+    [
+      "iteration",
+      "solve_direction",
+      "solve_direction"
+    ]
+  ],
+  "pcg_mode": "production",
+  "noise_runs": {
+    "/home/lightwheel/Desktop/newton/SamiulJ/dev/monolithic/test/results/S-008-contact-perf/PR-01/noise-98918f32": "6fe91276085f213c2225627f680297ae8e89fd9012248baa528e6b8a70ffc13b"
+  }
+}
