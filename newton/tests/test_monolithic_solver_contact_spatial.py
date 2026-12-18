@@ -5,6 +5,7 @@
 
 import tempfile
 import unittest
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -13,7 +14,11 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic import contact_pipeline, solver_monolithic
+import newton
+from newton._src.solvers.monolithic import contact_pipeline, contact_query, solver_monolithic
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests import test_monolithic_contact_materials as materials
+from newton.tests import test_monolithic_contact_tet as tet
 from newton.tests.test_monolithic_contact_actor_pairs import native_inputs
 from newton.tests.test_monolithic_contact_components import batch_matrix
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state, frame
@@ -425,6 +430,179 @@ def test_spatial_graph_storage(test, device):
         c.margins = margins
 
 
+@contextmanager
+def unbounded_planes():
+    """Build spatial queries with every plane target unbounded: all allowed plane candidates, as before S-008."""
+    original = contact_query._ContactQuery.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.pop("plane_halfspaces", None)
+        original(self, *args, **kwargs)
+
+    with patch.object(contact_query._ContactQuery, "__init__", init):
+        yield
+
+
+def plane_reach(run):
+    """Reach of the scene's one plane target: its samples' largest gap plus the law's smoothing width [m]."""
+    spatial = run._contact._spatial
+    (plane,) = spatial.query.planes
+    return float(spatial.target_reach.numpy()[list(spatial.query.targets).index(plane)])
+
+
+def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravity=0.0):
+    """A 40 x 40 x 20 mm box whose bottom face lies ``distance`` above a static ground plane, falling at
+    ``velocity`` (mode 3 samples); returns the solver and its state. A free box is a rigid actor, whose face
+    envelopes are spheres about its centre of mass (any rotation); a ``link`` slides on a vertical prismatic joint,
+    and each face envelope is the face's box plus the link's motion."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -gravity))
+    cfg = builder.ShapeConfig(density=500.0, margin=0.0, has_particle_collision=False)
+    pose = wp.transform((0.0, 0.0, 0.01 + distance), wp.quat_identity())
+    body = builder.add_link(xform=pose)
+    builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.01, cfg=cfg)
+    if link:
+        axis = builder.JointDofConfig(axis=newton.Axis.Z, limit_ke=0, limit_kd=0)
+        joint = builder.add_joint_prismatic(-1, body, axis=axis, parent_xform=pose)
+        builder.joint_qd[builder.joint_qd_start[joint]] = -velocity
+    else:
+        joint = builder.add_joint_free(body, parent_xform=pose)
+        builder.joint_qd[builder.joint_qd_start[joint] + 2] = -velocity
+    builder.add_articulation([joint])
+    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg)
+    model = builder.finalize(device=device)
+    run = SolverMonolithic(
+        model,
+        precision=precision,
+        contact_stiffness=1e7,
+        friction_velocity_scale=0.01,
+        normal_smoothing=1e-4,
+        use_cuda_graph=device.is_cuda,
+    )
+    return run, run.create_state(dt=1e-3)
+
+
+def step(run, state, *, unbounded=False):
+    """One 1 ms step; ``unbounded`` builds and refreshes the spatial query (created at the first step) with every
+    plane unbounded."""
+    with unbounded_planes() if unbounded else nullcontext():
+        run.step(state, state, run.create_control(), dt=1e-3)
+
+
+def tet_on_plane(device, precision, distance):
+    """A 10 mm tet cube whose bottom face lies ``distance`` above the ground plane (mode 2: tet surface samples)."""
+    model, _, _, _ = tet.tet_model(device, [tet.cube((0.0, 0.0, distance))], ground=True)
+    run = tet.make_solver(model, precision=precision)
+    return run, run.create_state(dt=1e-3)
+
+
+def cloth_on_plane(device, precision, distance):
+    """A one-triangle cloth lying flat ``distance`` above the ground plane (mode 4: cloth samples)."""
+    run = materials.contact_solver(device=device, precision=precision)
+    source = run.model.state()
+    x = source.particle_q.numpy()
+    x[:, 2] = distance
+    source.particle_q.assign(x)
+    return run, run.create_state(dt=1e-3, source=source)
+
+
+def contact_output(run, state):
+    """Active pool records of the step and the largest published contact force or wrench component."""
+    forces = run.get_contact_forces(state)
+    largest = max(
+        float(np.abs(getattr(forces, name)).max(initial=0.0))
+        for name in ("particle_force", "body_wrench")
+        if getattr(forces, name, None) is not None
+    )
+    return run.last_stats.variational["contact_pool"]["admitted"], largest
+
+
+def test_plane_limit_covers_the_law_support(test, device):
+    """For tet surface (mode 2), rigid (mode 3) and cloth (mode 4) samples, the plane target's reach bounds the
+    law's support: a sample inside it is a candidate and carries force, one just beyond it carries none. The plane
+    half-space starts at that reach, so it never drops a sample the law would load."""
+    for precision in ("fp64", "fp32"):
+        for name, build in (("tet", tet_on_plane), ("rigid", box_on_plane), ("cloth", cloth_on_plane)):
+            probe, probe_state = build(device, precision, 1.0)
+            step(probe, probe_state)
+            reach = plane_reach(probe)
+            test.assertGreater(reach, 0.0)
+            for fraction, loaded in ((0.5, True), (1.01, False)):
+                run, state = build(device, precision, fraction * reach)
+                step(run, state)
+                where = (name, precision, fraction)
+                test.assertTrue(run.last_stats.converged, (where, run.last_stats))
+                test.assertFalse(run.last_stats.variational["contact_spatial"]["tainted"], where)
+                admitted, force = contact_output(run, state)
+                if loaded:
+                    test.assertGreater(run.last_stats.variational["contact_spatial"]["candidates"], 0, where)
+                    test.assertGreater(admitted, 0, where)
+                    test.assertGreater(force, 0.0, where)
+                else:
+                    test.assertEqual((admitted, force), (0, 0.0), where)
+
+
+def test_motion_envelope_keeps_approaching_samples(test, device):
+    """Negative control of the plane culling: a sliding box link that starts 3 mm above the ground (beyond the
+    reach) and falls 4 mm within the step stays a candidate through its swept envelope and lands in that step,
+    publishing the same states, forces and contact pairs as with an unbounded plane, in FP64 and FP32."""
+    for precision in ("fp64", "fp32"):
+        runs = [box_on_plane(device, precision, 0.003, link=True, velocity=4.0) for _ in range(2)]
+        for index in range(3):
+            for unbounded, (run, state) in enumerate(runs):
+                step(run, state, unbounded=bool(unbounded))
+                test.assertTrue(run.last_stats.converged, (precision, index, run.last_stats))
+            assert_snapshot(test, runs[0][1], snapshot(runs[1][1]))
+            stats = [run.last_stats.variational for run, _ in runs]
+            test.assertEqual(stats[0]["actor_contact_pairs"], stats[1]["actor_contact_pairs"])
+            test.assertEqual(stats[0]["contact_pool"], stats[1]["contact_pool"])
+            if index == 0:
+                test.assertGreater(0.003, plane_reach(runs[0][0]))
+                test.assertGreater(contact_output(*runs[0])[0], 0, precision)
+
+
+def test_culled_samples_change_no_output(test, device):
+    """A box link resting on the ground under gravity: culling its top face's plane candidates leaves every
+    published state, force, contact pair, pool count and Stats counter of five steps unchanged, with fewer
+    candidates."""
+    for precision in ("fp64", "fp32"):
+        runs = [box_on_plane(device, precision, 5e-5, link=True, gravity=9.81) for _ in range(2)]
+        for index in range(5):
+            for unbounded, (run, state) in enumerate(runs):
+                step(run, state, unbounded=bool(unbounded))
+                test.assertTrue(run.last_stats.converged, (precision, index, run.last_stats))
+            where = (precision, index)
+            assert_snapshot(test, runs[0][1], snapshot(runs[1][1]))
+            stats = [run.last_stats for run, _ in runs]
+            for name in ("actor_contact_pairs", "contact_pool", "publication_status"):
+                test.assertEqual(stats[0].variational[name], stats[1].variational[name], (where, name))
+            for name in ("nonlinear_iterations", "line_search_iterations", "linear_iterations"):
+                test.assertEqual(getattr(stats[0], name), getattr(stats[1], name), (where, name))
+            forces = [run.get_contact_forces(state).body_wrench for run, state in runs]
+            np.testing.assert_array_equal(forces[0], forces[1], err_msg=str(where))
+            counts = [s.variational["contact_spatial"]["candidates"] for s in stats]
+            test.assertLess(counts[0], counts[1], where)
+            test.assertGreater(counts[0], 0, where)
+
+
+def test_moving_plane_is_not_culled(test, device):
+    """A plane on a body (material contact only) moves within the step and stays unbounded: a cloth 0.5 m above it
+    keeps all its plane candidates."""
+    for unbounded in (False, True):
+        run = materials.contact_solver(device=device, plane=True, body=True)
+        source = run.model.state()
+        x = source.particle_q.numpy()
+        x[:, 2] = 0.5
+        source.particle_q.assign(x)
+        state = run.create_state(dt=1e-3, source=source)
+        step(run, state, unbounded=unbounded)
+        test.assertTrue(run.last_stats.converged, run.last_stats)
+        count = run.last_stats.variational["contact_spatial"]["candidates"]
+        if unbounded:
+            test.assertEqual(count, bounded)
+        bounded = count
+    test.assertEqual(bounded, run._contact.count)
+
+
 class TestSolverContactSpatial(unittest.TestCase):
     pass
 
@@ -443,6 +621,10 @@ for _device in get_test_devices():
         test_spatial_reference_batches,
         test_spatial_graph_storage,
         test_spatial_device_iteration,
+        test_plane_limit_covers_the_law_support,
+        test_motion_envelope_keeps_approaching_samples,
+        test_culled_samples_change_no_output,
+        test_moving_plane_is_not_culled,
     ):
         add_function_test(TestSolverContactSpatial, _test.__name__, _test, devices=[_device])
 
