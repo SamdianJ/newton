@@ -4034,6 +4034,34 @@
      "approved": "Claude 2026-12-18 (P10c PR-03, PR-05, pending user review)"
     }
    }
+  },
+  {
+   "id": "contact-mask-start",
+   "stage": "P10c",
+   "unit": {
+    "cpu": [
+     "TestMonolithicContactMaskStart.test_mask_decision_holds_within_the_step_cpu",
+     "TestMonolithicContactMaskStart.test_resting_tilted_box_step_converges_cpu",
+     "TestMonolithicContactMaskStart.test_wrong_side_samples_stay_masked_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicContactMaskStart.test_mask_decision_holds_within_the_step_cuda_0",
+     "TestMonolithicContactMaskStart.test_resting_tilted_box_step_converges_cuda_0",
+     "TestMonolithicContactMaskStart.test_wrong_side_samples_stay_masked_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the quick Sharpa and Franka windows run the mask policy and the pr cloth case runs material surface samples (always masked), so the pr tier re-qualifies the step-start decision on them",
+     "approved": "Claude 2026-12-19 (P10c PR-07, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the daily's robot, cloth-point-cloud and tet jobs run masked samples under the frozen decision; P10c's E6 Sharpa trajectories (stage set) re-qualify it",
+     "approved": "Claude 2026-12-19 (P10c PR-07, pending user review)"
+    }
+   }
   }
  ]
 }

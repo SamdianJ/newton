@@ -1,0 +1,1 @@
+Decide the Monolithic ``mask`` alignment of each contact sample once per step at the physical step start instead of at every iterate, so a sample crossing a target's medial plane or a sample on the orientation boundary no longer switches its whole contact term on or off between line-search trials.

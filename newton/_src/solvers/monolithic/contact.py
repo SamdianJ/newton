@@ -372,8 +372,10 @@ def _law(
             _failure(flags, output_key, 1)
             return
     elif alignment_mask != 0:
-        # Select the entire contact term with the law's explicit/implicit collider normal.
-        masked = wp.dot(current.soft_normal[key], direction) > type(radius)(0.0)
+        # Select the entire contact term with the law's explicit/implicit collider normal, decided once per step at
+        # the physical step start: judged at the iterate, a sample crossing a target's medial plane within the step
+        # switched its whole term off or on between trials, an energy step along the Newton direction (P8S-H4).
+        masked = wp.dot(start.soft_normal[key], start.gradient[key]) > type(radius)(0.0)
         if load_normal > type(radius)(0.0) or load > type(radius)(0.0):
             bit = int(1)
             if masked:
