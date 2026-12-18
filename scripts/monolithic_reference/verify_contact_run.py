@@ -185,11 +185,18 @@ def check_cloth_files(folder, steps):
         raise ValueError("Incomplete cloth trajectory")
 
 
+def cloth_inputs(case):
+    """The recipe and point-cloud configuration of an E2 cloth case, as its registered cloth-point-cloud job runs it."""
+    if case == "pair":
+        return HERE / "fixtures/cloth_contact_v1.json", HERE / "cloth_contact_point_cloud_v1.json"
+    if case == "self-fold":
+        return HERE / "fixtures/cloth_contact_v1.json", HERE / "fixtures/cloth_contact_self_fold_point_cloud_v1.json"
+    return HERE / f"fixtures/cloth_stack_{case}_v1.json", HERE / "fixtures/cloth_stack_point_cloud_v1.json"
+
+
 def check_cloth(folder, case):
     manifest = json.loads((folder / "manifest.json").read_text())
-    stack = case not in ("pair", "self-fold")
-    recipe = HERE / "fixtures" / (f"cloth_stack_{case}_v1.json" if stack else "cloth_contact_v1.json")
-    config = HERE / "fixtures/cloth_stack_point_cloud_v1.json" if stack else HERE / "cloth_contact_point_cloud_v1.json"
+    recipe, config = cloth_inputs(case)
     identity = run_identity(newton.__file__, recipe, config)
     check_identity(manifest, identity)
     args, scene = manifest["arguments"], manifest["scene"]
@@ -207,7 +214,7 @@ def check_cloth(folder, case):
         or args["device"] != "cuda:0"
         or args["max_steps"] is not None
         or manifest["dt_s"] != 0.002
-        or (not stack and args["kind"] != case)
+        or (case in ("pair", "self-fold") and args["kind"] != case)
         or scene["recipe"] != json.loads(recipe.read_text())
         or scene["method_config"] != json.loads(config.read_text())
     ):

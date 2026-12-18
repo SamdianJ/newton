@@ -37,6 +37,25 @@ from scripts.monolithic_reference.verify_contact_run import check_cloth_rows, ch
 
 
 class TestContactVerdict(unittest.TestCase):
+    def test_cloth_inputs_follow_the_registered_jobs(self):
+        """Each E2 cloth case is judged against the recipe and point-cloud configuration its registered
+        cloth-point-cloud job runs (self-fold has its own configuration, unlike pair)."""
+        root = Path(verify_contact_run.__file__).resolve().parents[2]
+        registry = json.loads((root / "scripts/monolithic_reference/fixtures/feature_guards.json").read_text())
+        feature = next(f for f in registry["features"] if f["id"] == "cloth-point-cloud")
+        commands = [feature["daily"]["command"][0]] + [e["command"][0] for e in feature.get("extra", [])]
+        registered = {}
+        for command in commands:
+            recipe = command[command.index("--recipe") + 1]
+            config = command[command.index("--method-config") + 1]
+            case = command[1] if command[0] == "run_cloth_contact" else Path(recipe).stem[len("cloth_stack_") : -3]
+            registered[case] = (recipe, config)
+        self.assertEqual(set(registered), set(verify_contact_run.CLOTH))
+        for case, (recipe, config) in registered.items():
+            with self.subTest(case=case):
+                expected = tuple(str(path.relative_to(root)) for path in verify_contact_run.cloth_inputs(case))
+                self.assertEqual(expected, (recipe, config))
+
     def test_verify_every_replay(self):
         """Keep failed and missing replays separate and check the remaining controls."""
         with tempfile.TemporaryDirectory() as folder:
