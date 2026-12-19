@@ -143,8 +143,9 @@ def _query_faces(
 def _below(lower: wp.vec3, upper: wp.vec3, normal: wp.vec3d, limit: wp.float64, tolerance: wp.float64):
     """Whether a face box reaches the half-space {x: n.x <= limit}: its lowest corner x along n, in FP64, lies at
     most ``limit`` above the origin. The allowance 4 eps sum |n_i x_i| covers the rounding of the sum (an FMA
-    included) and ``tolerance`` sum |x_i| a plane frame that is not exactly the unit normal's, so a box that
-    reaches the half-space is never dropped; a limit of +inf keeps every box."""
+    included) and ``tolerance`` sum_i max(|lower_i|, |upper_i|) a plane frame that is not exactly the unit
+    normal's, wherever the sample lies in the box, so a box that reaches the half-space is never dropped; a limit
+    of +inf keeps every box."""
     lowest = wp.float64(0.0)
     scale = wp.float64(0.0)
     extent = wp.float64(0.0)
@@ -155,7 +156,7 @@ def _below(lower: wp.vec3, upper: wp.vec3, normal: wp.vec3d, limit: wp.float64, 
         term = normal[axis] * x
         lowest += term
         scale += wp.abs(term)
-        extent += wp.abs(x)
+        extent += wp.max(wp.abs(wp.float64(lower[axis])), wp.abs(wp.float64(upper[axis])))
     return lowest <= limit + wp.float64(4.0 * 2.220446049250313e-16) * scale + tolerance * extent
 
 
@@ -378,6 +379,15 @@ class _ContactQuery:
         )
         starts = np.concatenate(([0], np.cumsum(sizes)))
         self._full_capacity = int(starts[-1]) <= capacity
+        # Below the complete capacity a patch reserves with one atomic add after seeing the count below the capacity,
+        # so the count can pass the capacity by one patch per concurrent thread (a face, or a face and plane) before
+        # it is clamped: keep that within int32.
+        headroom = self.samples_per_patch * len(self.faces) * max(1, len(self.planes))
+        if not self._full_capacity and capacity + headroom > np.iinfo(np.int32).max:
+            raise ValueError(
+                f"Contact query capacity {capacity} leaves less than {headroom} int32 slots for concurrent "
+                "reservations; use a smaller capacity or one that holds every allowed candidate"
+            )
         self._candidate_starts = wp.array(starts if self._full_capacity else [], dtype=int, device=self.device)
         self._candidate_keys = wp.empty(
             int(starts[-1]) if self._full_capacity else 0, dtype=wp.uint64, device=self.device
