@@ -3,6 +3,8 @@
 
 """Guard spatial candidates at the real Newton lifecycle boundaries."""
 
+import dataclasses
+import enum
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -450,14 +452,16 @@ def plane_reach(run):
     return float(spatial.target_reach.numpy()[list(spatial.query.targets).index(plane)])
 
 
-def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravity=0.0):
+def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravity=0.0, tilt=0.0):
     """A 40 x 40 x 20 mm box whose bottom face lies ``distance`` above a static ground plane, falling at
     ``velocity`` (mode 3 samples); returns the solver and its state. A free box is a rigid actor, whose face
-    envelopes are spheres about its centre of mass (any rotation); a ``link`` slides on a vertical prismatic joint,
-    and each face envelope is the face's box plus the link's motion."""
+    envelopes are spheres about its centre of mass (any rotation); a ``link`` slides on a prismatic joint along the
+    plane normal, and each face envelope is the face's box plus the link's motion. ``tilt`` [rad] turns the plane
+    and the box together about x."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -gravity))
     cfg = builder.ShapeConfig(density=500.0, margin=0.0, has_particle_collision=False)
-    pose = wp.transform((0.0, 0.0, 0.01 + distance), wp.quat_identity())
+    turn = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
+    pose = wp.transform(wp.quat_rotate(turn, wp.vec3(0.0, 0.0, 0.01 + distance)), turn)
     body = builder.add_link(xform=pose)
     builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.01, cfg=cfg)
     if link:
@@ -468,7 +472,7 @@ def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravi
         joint = builder.add_joint_free(body, parent_xform=pose)
         builder.joint_qd[builder.joint_qd_start[joint] + 2] = -velocity
     builder.add_articulation([joint])
-    builder.add_shape_plane(body=-1, width=0.0, length=0.0, cfg=cfg)
+    builder.add_shape_plane(body=-1, xform=wp.transform(wp.vec3(0.0), turn), width=0.0, length=0.0, cfg=cfg)
     model = builder.finalize(device=device)
     run = SolverMonolithic(
         model,
@@ -505,6 +509,38 @@ def cloth_on_plane(device, precision, distance):
     return run, run.create_state(dt=1e-3, source=source)
 
 
+def cable_on_plane(device, precision, distance):
+    """A three-node cable of radius 10 mm lying straight, its tube surface ``distance`` above the ground plane
+    (mode 4: cable samples on the tube surface, gap 0)."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_shape_plane(width=0.0, length=0.0)
+    ids = tuple(
+        builder.add_particle((float(i), 0.0, 0.01 + distance), (0.0, 0.0, 0.0), mass)
+        for i, mass in enumerate((0.5, 1.0, 0.5))
+    )
+    cable = SolverMonolithic.CableInput(
+        particle_ids=ids,
+        EA=100,
+        bending=((1, 0), (0, 1)),
+        GJ=1,
+        radius=0.01,
+        linear_density=1,
+        rest_theta=(0, 0),
+        rest_director=((0, 1, 0), (0, 1, 0)),
+        fixed_theta=(False, False),
+    )
+    run = SolverMonolithic(
+        builder.finalize(device=device),
+        cable_inputs=[cable],
+        friction_velocity_scale=0.1,
+        contact_stiffness=100,
+        normal_smoothing=1e-5,
+        mass_mode="lumped",
+        precision=precision,
+    )
+    return run, run.create_state(dt=1e-3)
+
+
 def contact_output(run, state):
     """Active pool records of the step and the largest published contact force or wrench component."""
     forces = run.get_contact_forces(state)
@@ -517,11 +553,20 @@ def contact_output(run, state):
 
 
 def test_plane_limit_covers_the_law_support(test, device):
-    """For tet surface (mode 2), rigid (mode 3) and cloth (mode 4) samples, the plane target's reach bounds the
-    law's support: a sample inside it is a candidate and carries force, one just beyond it carries none. The plane
-    half-space starts at that reach, so it never drops a sample the law would load."""
+    """For tet surface (mode 2), rigid and link (mode 3), cloth and cable (mode 4) samples, and a tilted plane, the
+    plane target's reach bounds the law's support: a sample inside it is a candidate and carries force, one just
+    beyond it carries none and raises no contact flag. The plane half-space starts at that reach, so it never drops a
+    sample the law would load."""
+    cases = (
+        ("tet", tet_on_plane),
+        ("rigid", box_on_plane),
+        ("link", partial(box_on_plane, link=True)),
+        ("tilted", partial(box_on_plane, tilt=0.5)),
+        ("cloth", cloth_on_plane),
+        ("cable", cable_on_plane),
+    )
     for precision in ("fp64", "fp32"):
-        for name, build in (("tet", tet_on_plane), ("rigid", box_on_plane), ("cloth", cloth_on_plane)):
+        for name, build in cases:
             probe, probe_state = build(device, precision, 1.0)
             step(probe, probe_state)
             reach = plane_reach(probe)
@@ -539,6 +584,9 @@ def test_plane_limit_covers_the_law_support(test, device):
                     test.assertGreater(force, 0.0, where)
                 else:
                     test.assertEqual((admitted, force), (0, 0.0), where)
+                    # [largest status code, smallest flagged key, status bits]: no code and no bit.
+                    flags = run._contact.flags.numpy()
+                    test.assertEqual((int(flags[0]), int(flags[2])), (0, 0), where)
 
 
 def test_motion_envelope_keeps_approaching_samples(test, device):
@@ -560,23 +608,36 @@ def test_motion_envelope_keeps_approaching_samples(test, device):
                 test.assertGreater(contact_output(*runs[0])[0], 0, precision)
 
 
+def stats_scalars(stats):
+    """Exact repr of every scalar Stats field (energies, norms, counts, statuses), wall-clock times left out."""
+    plain = (int, float, str, bool, enum.Enum, type(None))
+    return {
+        f.name: repr(getattr(stats, f.name))
+        for f in dataclasses.fields(stats)
+        if "time" not in f.name and "seconds" not in f.name and isinstance(getattr(stats, f.name), plain)
+    }
+
+
 def test_culled_samples_change_no_output(test, device):
-    """A box link resting on the ground under gravity: culling its top face's plane candidates leaves every
-    published state, force, contact pair, pool count and Stats counter of five steps unchanged, with fewer
-    candidates."""
-    for precision in ("fp64", "fp32"):
-        runs = [box_on_plane(device, precision, 5e-5, link=True, gravity=9.81) for _ in range(2)]
+    """A box link resting on a level or tilted ground under gravity: culling its top face's plane candidates leaves
+    every published state, force, contact pair, pool count, contact flag, residual and scalar Stats field (energies,
+    norms, iteration counts) of five steps unchanged, with fewer candidates."""
+    for precision, tilt in ((p, t) for p in ("fp64", "fp32") for t in (0.0, 0.5)):
+        runs = [box_on_plane(device, precision, 5e-5, link=True, gravity=9.81, tilt=tilt) for _ in range(2)]
         for index in range(5):
             for unbounded, (run, state) in enumerate(runs):
                 step(run, state, unbounded=bool(unbounded))
-                test.assertTrue(run.last_stats.converged, (precision, index, run.last_stats))
-            where = (precision, index)
+                test.assertTrue(run.last_stats.converged, (precision, tilt, index, run.last_stats))
+            where = (precision, tilt, index)
             assert_snapshot(test, runs[0][1], snapshot(runs[1][1]))
             stats = [run.last_stats for run, _ in runs]
             for name in ("actor_contact_pairs", "contact_pool", "publication_status"):
                 test.assertEqual(stats[0].variational[name], stats[1].variational[name], (where, name))
-            for name in ("nonlinear_iterations", "line_search_iterations", "linear_iterations"):
-                test.assertEqual(getattr(stats[0], name), getattr(stats[1], name), (where, name))
+            test.assertEqual(stats_scalars(stats[0]), stats_scalars(stats[1]), where)
+            np.testing.assert_array_equal(
+                stats[0].variational["residual"], stats[1].variational["residual"], err_msg=str(where)
+            )
+            np.testing.assert_array_equal(runs[0][0]._contact.flags.numpy(), runs[1][0]._contact.flags.numpy())
             forces = [run.get_contact_forces(state).body_wrench for run, state in runs]
             np.testing.assert_array_equal(forces[0], forces[1], err_msg=str(where))
             counts = [s.variational["contact_spatial"]["candidates"] for s in stats]

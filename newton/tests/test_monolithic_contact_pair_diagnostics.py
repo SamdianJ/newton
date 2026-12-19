@@ -241,6 +241,37 @@ def test_force_generation_and_self_collision_are_unchanged(test, device):
     test.assertTrue(run.last_stats.rolled_back, run.last_stats)
     for key in ("actor_contact_pairs", "self_collision"):
         test.assertNotIn(key, run.last_stats.variational)
+    # The pair judge records the pairs; the force check judged after it fails on a nonfinite published force.
+    original = run._problem.publish
+
+    def publish(state):
+        original(state)
+        state._monolithic_coupled.contact_body_force.fill_(float("nan"))
+
+    with patch.object(run._problem, "publish", publish):
+        run.step(state, state, run.create_control(), dt=1e-3)
+    test.assertTrue(run.last_stats.rolled_back, run.last_stats)
+    test.assertEqual(run.last_stats.status, run.Status.NONFINITE)
+    test.assertIn("nonfinite", run.last_stats.failure_reason)
+    for key in ("actor_contact_pairs", "self_collision"):
+        test.assertNotIn(key, run.last_stats.variational)
+
+
+def test_pair_records_outside_the_samples_are_refused(test, device):
+    """A pool record whose identity names no actor sample fails the pair reduction with a message, never an index
+    past the label table."""
+    model = stack_scene(device, columns=((-0.03, 0.0), (0.03, 0.0)), layers=2)
+    run = stack_solver(model, spatial=True)
+    state = run.create_state(dt=DT)
+    run.step(state, state, model.control(), dt=DT)
+    contact = run._contact
+    records = contact.pool.records
+    ids = records.identities.numpy()
+    ids[0] = contact.legacy_count + len(contact._wrench_keys)
+    records.identities.assign(ids)
+    records.count.assign([1])
+    with test.assertRaisesRegex(ValueError, "outside the actor samples"):
+        contact.pair_diagnostics()
 
 
 class TestContactPairDiagnostics(unittest.TestCase):
@@ -252,6 +283,7 @@ for _test in (
     test_publish_reads_pairs_with_the_step_checks,
     test_published_pairs_are_built_when_read,
     test_force_generation_and_self_collision_are_unchanged,
+    test_pair_records_outside_the_samples_are_refused,
 ):
     add_function_test(TestContactPairDiagnostics, _test.__name__, _test, devices=get_test_devices())
 

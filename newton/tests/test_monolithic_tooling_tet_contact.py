@@ -1786,7 +1786,26 @@ class TestBitwiseTrace(unittest.TestCase):
         graph, hash their recipe and asset; a repeated one-step E1 trace is identical."""
         opt_in = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
         # The S-008 rigid and pr scenes are opt-in as well.
-        self.assertLessEqual(set(opt_in), set(tet_bitwise_trace.OPT_IN_SCENES))
+        self.assertEqual(
+            tet_bitwise_trace.OPT_IN_SCENES,
+            (
+                *opt_in,
+                "rigid-box-drop",
+                "rigid-box-drop-refine10",
+                "rigid-ball-ramp",
+                "rigid-mixed-drop",
+                "rigid-stack-64",
+                "pr-floating-hold",
+                "pr-convex-capsule-drop",
+                "pr-fist-self",
+                "pr-tet-stack",
+                "pr-cloth-point-cloud",
+                "pr-cable-pile",
+                "pr-cable-cross",
+                "pr-admittance-hold",
+                "pr-rigid-stack-short",
+            ),
+        )
         self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))
         self.assertEqual(
             set(tet_bitwise_trace.DEFAULT_SCENES) | set(tet_bitwise_trace.OPT_IN_SCENES), set(tet_bitwise_trace.SCENES)

@@ -317,6 +317,32 @@ def test_plane_halfspace_culls_far_faces(test, device):
                     np.testing.assert_array_equal(np.sort(selected(query)), enumerate_keys(query, bounds, halfspaces))
 
 
+def test_plane_tolerance_covers_the_whole_box(test, device):
+    """``plane_tolerance`` widens a half-space by that fraction of the face box's largest coordinate per axis,
+    wherever in the box a sample lies: a box 1 km long in x whose lowest corner sits at x = 0, 0.5 mm above the
+    plane, is kept with tolerance 1e-6 (an allowance of about 1 mm) and culled without it, and a box 2 mm above is
+    culled with it."""
+    for capacity in (3, 2):
+        for height, tolerance, kept in ((5e-4, 1e-6, True), (5e-4, 0.0, False), (2e-3, 1e-6, False)):
+            query = _ContactQuery(
+                [[0, 0]],
+                [1],
+                [[0, 1]],
+                planes=[1],
+                plane_halfspaces=([[0.0, 0.0, 1.0]], [0.0]),
+                plane_tolerance=tolerance,
+                capacity=capacity,
+                device=device,
+            )
+            test.assertEqual(query._full_capacity, capacity == 3)
+            lower, upper = np.array([[0.0, 0.0, height]]), np.array([[1000.0, 1.0, height + 1.0]])
+            target = np.zeros((1, 3))
+            bounds = [wp.array(a, dtype=wp.vec3d, device=device) for a in (lower, upper, target, target)]
+            query.update(*bounds)
+            query.check(warn=False)
+            test.assertEqual(len(selected(query)) > 0, kept, (capacity, height, tolerance))
+
+
 def test_plane_halfspace_matches_a_large_box(test, device):
     """An axis-aligned plane at height h with limit h + r selects what the finite-target rule selects for a box
     whose top face is the plane (half extent 1 km) with the same padding r: planes are as conservative as boxes."""
@@ -408,6 +434,7 @@ for _test in (
     test_plane_halfspace_culls_far_faces,
     test_plane_halfspace_matches_a_large_box,
     test_plane_without_halfspace_emits_all,
+    test_plane_tolerance_covers_the_whole_box,
 ):
     add_function_test(TestContactQuery, _test.__name__, _test, devices=get_test_devices())
 
