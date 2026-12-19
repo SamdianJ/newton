@@ -452,16 +452,16 @@ def plane_reach(run):
     return float(spatial.target_reach.numpy()[list(spatial.query.targets).index(plane)])
 
 
-def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravity=0.0, tilt=0.0):
+def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravity=0.0, tilt=0.0, shift=0.0):
     """A 40 x 40 x 20 mm box whose bottom face lies ``distance`` above a static ground plane, falling at
     ``velocity`` (mode 3 samples); returns the solver and its state. A free box is a rigid actor, whose face
     envelopes are spheres about its centre of mass (any rotation); a ``link`` slides on a prismatic joint along the
     plane normal, and each face envelope is the face's box plus the link's motion. ``tilt`` [rad] turns the plane
-    and the box together about x."""
+    and the box together about x; ``shift`` [m] then moves the box along the plane (its turned y axis)."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -gravity))
     cfg = builder.ShapeConfig(density=500.0, margin=0.0, has_particle_collision=False)
     turn = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
-    pose = wp.transform(wp.quat_rotate(turn, wp.vec3(0.0, 0.0, 0.01 + distance)), turn)
+    pose = wp.transform(wp.quat_rotate(turn, wp.vec3(0.0, shift, 0.01 + distance)), turn)
     body = builder.add_link(xform=pose)
     builder.add_shape_box(body, hx=0.02, hy=0.02, hz=0.01, cfg=cfg)
     if link:
@@ -562,6 +562,8 @@ def test_plane_limit_covers_the_law_support(test, device):
         ("rigid", box_on_plane),
         ("link", partial(box_on_plane, link=True)),
         ("tilted", partial(box_on_plane, tilt=0.5)),
+        # A link 1 m up a vertical wall: a plane frame taken as the world z axis would cull its loaded face.
+        ("wall", partial(box_on_plane, link=True, tilt=0.5 * np.pi, shift=1.0)),
         ("cloth", cloth_on_plane),
         ("cable", cable_on_plane),
     )

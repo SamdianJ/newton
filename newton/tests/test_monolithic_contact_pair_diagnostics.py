@@ -18,6 +18,7 @@ from newton.tests import test_monolithic_contact_self_collision as self_collisio
 from newton.tests import test_monolithic_tet_multibody as multibody
 from newton.tests.test_monolithic_contact_material_mu import solver_for, tet_scene
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state
+from newton.tests.test_monolithic_solver_coupled import assert_snapshot, snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.rigid_stack_scene import DT, stack_scene, stack_solver
 
@@ -270,8 +271,25 @@ def test_pair_records_outside_the_samples_are_refused(test, device):
     ids[0] = contact.legacy_count + len(contact._wrench_keys)
     records.identities.assign(ids)
     records.count.assign([1])
-    with test.assertRaisesRegex(ValueError, "outside the actor samples"):
+    outside = contact.legacy_count + len(contact._wrench_keys)
+    with test.assertRaisesRegex(ValueError, f"identity {outside}\\), outside the {len(contact._wrench_keys)} actor"):
         contact.pair_diagnostics()
+    # Within a step the check's judge raises: the step fails, restores its state and publishes no pairs.
+    run.step(state, state, model.control(), dt=DT)
+    before = snapshot(state)
+    original = contact.publish_pairs
+
+    def publish_pairs(checks, judge):
+        ids = records.identities.numpy()
+        ids[0] = outside
+        records.identities.assign(ids)
+        records.count.assign([max(1, int(records.count.numpy()[0]))])
+        original(checks, judge)
+
+    with patch.object(contact, "publish_pairs", publish_pairs), test.assertRaisesRegex(ValueError, "outside the"):
+        run.step(state, state, model.control(), dt=DT)
+    assert_snapshot(test, state, before)
+    test.assertNotIn("actor_contact_pairs", run._variational)
 
 
 class TestContactPairDiagnostics(unittest.TestCase):

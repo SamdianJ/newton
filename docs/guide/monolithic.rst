@@ -64,11 +64,13 @@ it back without publishing partial forces.
 
 A published step's ``Stats.variational["actor_contact_pairs"]`` holds one
 dictionary per named shape pair: ``source``, ``target``, ``kind``,
-``world_wrench`` (per end, in sorted shape order, the force and the torque about
-the world origin summed over the pair's contacts), ``bounds``, ``"tet"`` when tet pairs are split per body, and the step's
-``force_generation``. The wrenches are summed on the device in a fixed order, and
-the entry is a read-only sequence whose dictionaries are built when first read;
-``json.dumps`` refuses it, so convert it with ``list()`` before encoding it.
+``world_wrench`` (per end, in sorted shape order, the force and the torque
+about the world origin summed over the pair's contacts), ``bounds`` (always an
+empty dictionary), ``"tet"`` when tet pairs are split per body, and the step's
+``force_generation``. The wrenches are summed on the device in a fixed order,
+and the entry is a read-only sequence whose dictionaries are built when first
+read; ``json.dumps`` refuses it, so convert it with ``list()`` before encoding
+it.
 
 Use the public API
 ------------------

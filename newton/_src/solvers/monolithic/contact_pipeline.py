@@ -128,6 +128,7 @@ def _pair_keys(
         offset = identities[i] - legacy
         if offset >= wp.uint64(labels.shape[0]):
             wp.atomic_or(status, 0, 1)
+            wp.atomic_max(status, 1, int(wp.min(offset, wp.uint64(2147483647))))
         else:
             label = labels[int(offset)]
             if label >= 0:
@@ -401,7 +402,8 @@ class _PooledContactObjective(ContactObjective):
         self._pair_slots = (2 * capacity) // _PAIR_BLOCK + len(labels) + 1
         self._pair_blocks = wp.zeros(_PAIR_COMPONENTS * self._pair_slots, dtype=self.dtype, device=device)
         self._pair_table = wp.zeros(_PAIR_COMPONENTS * len(labels), dtype=self.dtype, device=device)
-        self._pair_status = wp.zeros(1, dtype=int, device=device)
+        # [any record outside the actor samples, the largest such sample offset (clamped to int32)].
+        self._pair_status = wp.zeros(2, dtype=int, device=device)
 
     def _pair_table_launch(self):
         """Reduce the pool records into the (pairs, 2, 6) wrench table on the device, without a read."""
@@ -431,7 +433,10 @@ class _PooledContactObjective(ContactObjective):
     def _pair_records(self, table, status):
         """The published pair dictionaries from the read wrench table, in the named pairs' order (built when read)."""
         if status[0]:
-            raise ValueError("Contact pair records name a sample outside the actor samples")
+            raise ValueError(
+                f"Contact pair records name actor sample {int(status[1])} (identity {self.legacy_count + int(status[1])}),"
+                f" outside the {len(self._wrench_keys)} actor samples"
+            )
         return _PairList(self._wrench_records, np.asarray(table, dtype=self.numpy_dtype).reshape(-1, 2, 6))
 
     @property

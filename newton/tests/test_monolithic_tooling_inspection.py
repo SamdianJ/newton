@@ -834,6 +834,20 @@ def test_angular_cancelled_pair_capture(test, device):
 
 
 class TestToolingInspection(unittest.TestCase):
+    def test_sequences_are_written_as_lists(self):
+        """Capture metadata converts read-only sequences, such as the published contact pairs, to JSON lists of their
+        items instead of a string."""
+        from newton._src.solvers.monolithic.contact_pipeline import _PairList  # noqa: PLC0415
+        from newton._src.solvers.monolithic.inspection import _jsonable  # noqa: PLC0415
+
+        wrench = np.arange(12, dtype=np.float32).reshape(1, 2, 6)
+        pairs = _PairList([(0, 1, "R-R", None)], wrench)
+        expected = [
+            {"source": 0, "target": 1, "kind": "R-R", "world_wrench": wrench[0].tolist(), "bounds": {}},
+        ]
+        self.assertEqual(_jsonable({"pairs": pairs, "pair": ("a", 1)}), {"pairs": expected, "pair": ["a", 1]})
+        self.assertEqual(_jsonable("text"), "text")
+
     pass
 
 

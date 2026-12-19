@@ -522,7 +522,9 @@ def _reserve_contacts(
     else:
         wp.atomic_add(records.requested, 0, units)
         # One add reserves the units; a reservation past the capacity is returned. Without overflow every contact
-        # is admitted; with overflow the step fails and which contacts were admitted does not matter.
+        # is admitted; with overflow the step fails and which contacts were admitted does not matter. ``used`` may
+        # pass the capacity while reservations are in flight, but never ``requested``, which already sums every
+        # contact's units in int32.
         if wp.atomic_add(records.used, 0, int(units)) <= capacity - units:
             selected[index] = 1
         else:

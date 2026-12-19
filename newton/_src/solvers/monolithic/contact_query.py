@@ -357,19 +357,6 @@ class _ContactQuery:
         # One half-space per plane target, in plane_targets order (both follow the sorted plane identities).
         self.plane_normals = wp.array(normals, dtype=wp.vec3d, device=self.device)
         self.plane_limits = wp.array(limits, dtype=wp.float64, device=self.device)
-        self.face_lo = wp.zeros(len(self.faces), dtype=wp.vec3, device=self.device)
-        self.face_hi = wp.zeros_like(self.face_lo)
-        self.target_lo = wp.zeros(len(self.targets), dtype=wp.vec3, device=self.device)
-        self.target_hi = wp.zeros_like(self.target_lo)
-        self.finite_lo = wp.zeros(len(self.finite_targets), dtype=wp.vec3, device=self.device)
-        self.finite_hi = wp.zeros_like(self.finite_lo)
-        self._keys = wp.empty(capacity, dtype=wp.uint64, device=self.device)
-        self._scratch_keys = wp.empty_like(self._keys)
-        self._indices = wp.empty(capacity, dtype=int, device=self.device)
-        self._scratch_indices = wp.empty_like(self._indices)
-        self.count = wp.zeros(1, dtype=int, device=self.device)
-        self.dropped = wp.zeros(1, dtype=wp.int64, device=self.device)
-        self.status = wp.zeros(1, dtype=int, device=self.device)
         # Static permissions bound every patch's output, including planes. Only
         # complete capacity can change reservation order without changing clipping.
         source_ids, target_counts = np.unique(self.allowed[:, 0], return_counts=True)
@@ -388,6 +375,19 @@ class _ContactQuery:
                 f"Contact query capacity {capacity} leaves less than {headroom} int32 slots for concurrent "
                 "reservations; use a smaller capacity or one that holds every allowed candidate"
             )
+        self.face_lo = wp.zeros(len(self.faces), dtype=wp.vec3, device=self.device)
+        self.face_hi = wp.zeros_like(self.face_lo)
+        self.target_lo = wp.zeros(len(self.targets), dtype=wp.vec3, device=self.device)
+        self.target_hi = wp.zeros_like(self.target_lo)
+        self.finite_lo = wp.zeros(len(self.finite_targets), dtype=wp.vec3, device=self.device)
+        self.finite_hi = wp.zeros_like(self.finite_lo)
+        self._keys = wp.empty(capacity, dtype=wp.uint64, device=self.device)
+        self._scratch_keys = wp.empty_like(self._keys)
+        self._indices = wp.empty(capacity, dtype=int, device=self.device)
+        self._scratch_indices = wp.empty_like(self._indices)
+        self.count = wp.zeros(1, dtype=int, device=self.device)
+        self.dropped = wp.zeros(1, dtype=wp.int64, device=self.device)
+        self.status = wp.zeros(1, dtype=int, device=self.device)
         self._candidate_starts = wp.array(starts if self._full_capacity else [], dtype=int, device=self.device)
         self._candidate_keys = wp.empty(
             int(starts[-1]) if self._full_capacity else 0, dtype=wp.uint64, device=self.device
