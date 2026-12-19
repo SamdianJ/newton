@@ -98,8 +98,21 @@ def _solver(builder, device, precision, **options):
     return solver
 
 
-def box_pair(device, precision, *, upper_z=0.142, speed=1.0, prismatic=False):
-    """The offset pair; by default the upper box is 2 mm above the lower one and moving down."""
+def _times(first, second):
+    """The quaternion (xyzw) of rotation ``second`` followed by rotation ``first``."""
+    x1, y1, z1, w1 = first
+    x2, y2, z2, w2 = second
+    return (
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    )
+
+
+def box_pair(device, precision, *, upper_z=0.142, speed=1.0, prismatic=False, tilt=0.0):
+    """The offset pair; by default the upper box is 2 mm above the lower one and moving down. ``tilt``
+    [rad] turns the free upper box about its own x axis before its yaw."""
     builder = _builder()
     _free(
         builder,
@@ -121,7 +134,7 @@ def box_pair(device, precision, *, upper_z=0.142, speed=1.0, prismatic=False):
         _free(
             builder,
             pose,
-            _axis((0, 0, 1), 20.0),
+            _times(_axis((0, 0, 1), 20.0), _axis((1, 0, 0), np.rad2deg(tilt))),
             lambda b: builder.add_shape_box(b, hx=0.04, hy=0.04, hz=0.04, cfg=_cfg(builder)),
             (0.0, 0.0, -speed),
         )
@@ -558,10 +571,16 @@ def test_tilted_face_beside_an_edge(test, device):
 
 def test_box_edge_impact_advances(test, device):
     """The offset pair passes its impact: no rollback, the overlap stays under 2 mm, and published
-    states hold the lateral sample the old test rejected."""
+    states hold the lateral sample the old test rejected.
+
+    The upper box arrives tilted by 5 mrad about its own x axis (its lowest corner still 2 mm above the
+    lower box). Arriving level, the lateral sample's dot product is the pair's relative tilt after the
+    impact, some 1e-4 of either sign, and a positive one is a matter of micrometres of sliding. The tilt
+    makes it positive at a few thousandths.
+    """
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
-            solver = box_pair(device, precision)
+            solver = box_pair(device, precision, tilt=-5.0e-3, upper_z=0.142 + 2.6e-4)
             state, control = solver.create_state(dt=2e-3), solver.create_control()
             peak, seen = 0.0, False
             for index in range(12):
@@ -571,7 +590,7 @@ def test_box_edge_impact_advances(test, device):
                 test.assertTrue(stats.converged, f"step {index + 1}: {stats.status.value}")
                 flags, dot, _ = start_geometry(solver, state)
                 test.assertEqual(flags, [0, UNSET, 0])
-                seen = seen or bool(lateral(dot).any())
+                seen = seen or bool((lateral(dot) & (dot > 1.0e-3)).any())
                 peak = max(peak, box_overlap(state))
             test.assertTrue(seen, "the impact never reached the side face")
             test.assertGreater(peak, 1.0e-3)

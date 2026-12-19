@@ -165,6 +165,17 @@ The cloth point-cloud, cable and tet-tet contact pools are not included;
 they report through their own diagnostics.
 ``load_capture`` accepts only the current schema version.
 
+Sliding friction of a shape-contact sample is regularized Coulomb friction
+whose load is the sample's normal load at the step start, a constant of the
+step read from the step-start geometry. The friction direction follows the
+slip of the step. A sample that first comes under load during a step therefore
+has no friction until the next step, and one that leaves contact during a step
+keeps the friction of its step-start load for that step. Angular friction, cable
+friction and the frozen orientation weight take their step-start quantities the
+same way. The cloth point-cloud pool does not yet: it still estimates the
+step-start gap of a pair from the current gap and the slip along the current
+direction.
+
 Every contact pair uses ``friction_coefficient`` unless the experimental
 ``contact_friction`` option resolves coefficients per shape and pair. With
 ``"source": "model"`` each shape uses its ``Model.shape_material_mu``; cloth and

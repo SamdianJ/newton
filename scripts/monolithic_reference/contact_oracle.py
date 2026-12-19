@@ -88,15 +88,15 @@ def penalty(gap, stiffness, width):
 
 
 def local(y, yn, kind, scale, *, offset, stiffness, width=1e-4, mu=0.5, a=1e-5, box_smoothing=0.0):
-    """Evaluate one C-IE sample: friction load from the gap linearized at the start point."""
+    """Evaluate one C-IE sample: the friction load is the normal load at the step-start point ``yn``."""
     phi, g, h = geometry(y, kind, scale, box_smoothing=box_smoothing)
     d = phi - offset
     en, force, curvature = penalty(d, stiffness, width)
     u = y - yn
     n = g / np.linalg.norm(g)
     dnmat = (np.eye(3) - np.outer(n, n)) @ h / np.linalg.norm(g)
-    _, load, load_curvature = penalty(d - g @ u, stiffness, width)
-    dload = load_curvature * h @ u
+    # A constant of the step: it has no derivative with respect to the current point.
+    _, load, _ = penalty(geometry(yn, kind, scale, box_smoothing=box_smoothing)[0] - offset, stiffness, width)
     p = np.eye(3) - np.outer(n, n)
     v = p @ u
     rho = np.linalg.norm(v)
@@ -109,7 +109,7 @@ def local(y, yn, kind, scale, *, offset, stiffness, width=1e-4, mu=0.5, a=1e-5, 
     if rho:
         radial += derivative / rho * np.outer(v, v)
     friction = mu * load * factor * v
-    dr = curvature * np.outer(g, g) - force * h + mu * (np.outer(factor * v, dload) + load * radial @ dv)
+    dr = curvature * np.outer(g, g) - force * h + mu * load * radial @ dv
     b = curvature * np.outer(g, g) + mu * load * radial @ p
     if not isinstance(kind, dict) or "smooth_grid" in kind:
         # The normal force turns with the gradient on a curved target. The

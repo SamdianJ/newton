@@ -269,7 +269,7 @@ def normal_magnitude(
 
 @wp.func
 def friction_magnitude(
-    gap: Any,
+    start_gap: Any,
     g: Any,
     slip: Any,
     k: Any,
@@ -277,7 +277,7 @@ def friction_magnitude(
     mu: Any,
     falloff: Any,
     coefficient: Any,
-    gap_magnitude: Any,
+    start_gap_magnitude: Any,
     gradient_magnitude: Any,
     slip_magnitude: Any,
     coefficient_magnitude: Any,
@@ -285,18 +285,17 @@ def friction_magnitude(
 ):
     """Return A_D [J], A_r_f [N] for c*|g| times the C-IE friction law.
 
-    The frozen-weight uncertainty has the same separate role as in
+    The friction load is the penalty load at ``start_gap``, the sample's gap at the step start, with
+    magnitude ``start_gap_magnitude``. The frozen-weight uncertainty has the same separate role as in
     normal_magnitude. Gradient normalization requires a resolved nonzero g.
     """
+    gap = start_gap
     if mu == type(gap)(0.0):
         return type(gap)(0.0), type(g)(0.0)
     if wp.length(g) == type(gap)(0.0):
         return type(gap)(wp.inf), type(g)(wp.inf)
     n, length, an, alength = _unit_magnitude(g, gradient_magnitude)
-    linear_gap = gap - wp.dot(g, slip)
-    aline = gap_magnitude + wp.dot(_abs_vector(slip), gradient_magnitude) + wp.dot(_abs_vector(g), slip_magnitude)
-    aline += type(gap)(3.0) * wp.dot(_abs_vector(g), _abs_vector(slip)) + wp.abs(linear_gap)
-    _p, load, _ap, al = _pressure_magnitude(linear_gap, k, smoothing, aline, eps)
+    _p, load, _ap, al = _pressure_magnitude(start_gap, k, smoothing, start_gap_magnitude, eps)
     projection = wp.dot(n, slip)
     aprojection = wp.dot(_abs_vector(slip), an) + wp.dot(_abs_vector(n), slip_magnitude)
     aprojection += type(gap)(3.0) * wp.dot(_abs_vector(n), _abs_vector(slip))

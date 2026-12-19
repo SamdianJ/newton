@@ -3991,6 +3991,33 @@
    }
   },
   {
+   "id": "contact-friction-start-load",
+   "stage": "S-007",
+   "unit": {
+    "cpu": [
+     "TestMonolithicContactFrictionLoad.test_box_sliding_over_a_plate_sample_keeps_coulomb_friction_cpu",
+     "TestMonolithicContactFrictionLoad.test_friction_load_is_the_step_start_load_cpu",
+     "TestSceneAudit.test_friction_load_on_a_round_collider"
+    ],
+    "cuda": [
+     "TestMonolithicContactFrictionLoad.test_box_sliding_over_a_plate_sample_keeps_coulomb_friction_cuda_0",
+     "TestMonolithicContactFrictionLoad.test_friction_load_is_the_step_start_load_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the unit tests guard the load of one sample and a 12-step slide over a plate sample; every pr case with friction runs on the changed law and re-qualifies it",
+     "approved": "user 2026-12-17"
+    },
+    "daily": {
+     "reason": "no job of its own (S-007 added none): the job contact-friction-coefficients/e2-material-stack-slide, registered under contact-friction-coefficients, is the full-length guard; it failed its acceleration gate before this change (P9f-EDGE-01)",
+     "approved": "user 2026-12-17"
+    }
+   }
+  },
+  {
    "id": "contact-negative-curvature",
    "stage": "P10c",
    "unit": {

@@ -52,6 +52,52 @@ class TestSceneAudit(unittest.TestCase):
             changed = oracle.evaluate(data)
             self.assertGreater(np.linalg.norm(changed["residual"] - result["residual"]), 1)
 
+    def test_friction_load_on_a_round_collider(self):
+        """Recover the native residual where the friction load depends on its definition: the tet slides
+        over a ball, whose gradient turns along the slip, so the gap carried back from the iterate along
+        the current gradient is not the gap the sample had at the step start."""
+        model = scene("cpu", collider_radius=0.2)
+        velocity = model.particle_qd.numpy()
+        velocity[:, 0] = 0.1
+        model.particle_qd.assign(velocity)
+        run = solver(model)
+        state = run.create_state(dt=0.001)
+        run.step(state, state, model.control(), dt=0.001)
+        self.assertTrue(run.last_stats.converged)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            observer = Observer(run, path)
+            run.step(state, state, model.control(), dt=0.001)
+            self.assertTrue(run.last_stats.converged)
+
+            def load(name, path=path):
+                with np.load(path / (name + ".npz")) as source:
+                    return dict(source)
+
+            oracle = SceneOracle(
+                load("model"), load("physics"), load("contact"), {}, json.loads((path / "physics.json").read_text())
+            )
+            row = observer.rows[-1]
+            data = dict(np.load(path / row["file"]))
+            data["dt"] = row["dt"]
+            # The premise, from the reference's own frames: a sample under friction load whose two candidate
+            # step-start gaps differ by far more than rounding.
+            _, mu, _, width, radius = oracle.config["contact_parameters"]
+            self.assertGreater(mu, 0.0)
+            (y, phi, g, *_), (old_y, old_phi, *_) = (
+                oracle.frame(data[prefix + "joint_q"].astype(float), data[prefix + "particle_q"].astype(float))[3][0]
+                for prefix in ("state.", "original.")
+            )
+            loaded = old_phi - radius < width
+            carried = phi - np.sum(g * (y - old_y), axis=1)
+            self.assertGreater(int(loaded.sum()), 0)
+            self.assertGreater(float(np.abs(carried - old_phi)[loaded].max()), 1e-9)
+            slip = np.linalg.norm(y - old_y, axis=1)[loaded]
+            self.assertGreater(float(slip.min()), 5e-5)
+            result = oracle.evaluate(data)
+            np.testing.assert_allclose(result["residual"], data["native.residual"], atol=1e-9, rtol=1e-7)
+            self.assertAlmostEqual(result["energy"], float(data["native.energy"]), delta=1e-10)
+
     def test_audit_archive(self):
         """Audit a captured successful transaction end to end, including trial and B32 checks."""
         model = scene("cpu")

@@ -239,14 +239,18 @@ def _law(
     shape = shapes[key % shapes.shape[0]]
     k = stiffness * area[face] / type(radius)(3.0)
     gap = current.distance[key] - radius - margins[shape]
+    # The same sample's gap at the step start, formed like the current one.
+    start_gap = start.distance[key] - radius - margins[shape]
     if direct != 0:
         k = stiffness * area[key]
         gap = current.distance[key] - gap_offsets[key]
+        start_gap = start.distance[key] - gap_offsets[key]
         if direct == 2:
             # Bounded legacy geometry keeps the original multiply/divide and
             # two subtractions; changing these would also change the law.
             k /= type(radius)(3.0)
             gap = current.distance[key] - radius - margins[shape]
+            start_gap = start.distance[key] - radius - margins[shape]
     output_key = key + key_offset
     gap_and_force[output_key, 0] = gap
     gap_and_force[output_key, 1] = type(gap)(0.0)
@@ -256,8 +260,11 @@ def _law(
     u = current.slip[key]
     en, load_normal, curvature = _penalty64(gap, k, smoothing)
     direction = g
-    # C-IE: friction load from the gap linearized about the frozen start point.
-    _unused, load, _unused_curvature = _penalty64(gap - wp.dot(g, u), k, smoothing)
+    # C-IE: the friction load is the sample's normal load at the step start, a constant of the step. It
+    # is read from the stored step-start field, as angular friction reads it, not carried back from the
+    # iterate along the current gradient: where the gradient turns within the slip (beside a box edge, on
+    # a round target) that is another gap.
+    _unused, load, _unused_curvature = _penalty64(start_gap, k, smoothing)
     if mu == type(radius)(0.0):
         load = type(radius)(0.0)
     if load_normal > type(radius)(0.0) or load > type(radius)(0.0):
@@ -339,8 +346,10 @@ def _law(
             ae, ar = normal_magnitude(
                 gap, g, k, smoothing, weight, gap_magnitude, current.gradient_magnitude[key], type(radius)(0.0), eps
             )
+            # The stored step-start field value defines the friction load of this step like the stored
+            # weight: only forming the gap from it and the penalty itself round here.
             ad, arf = friction_magnitude(
-                gap,
+                start_gap,
                 g,
                 u,
                 k,
@@ -348,7 +357,7 @@ def _law(
                 mu,
                 falloff,
                 weight,
-                gap_magnitude,
+                wp.abs(start.distance[key]) + wp.abs(start_gap),
                 current.gradient_magnitude[key],
                 current.slip_magnitude[key],
                 type(radius)(0.0),

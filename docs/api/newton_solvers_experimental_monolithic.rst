@@ -25,7 +25,7 @@ and ``tangential_stiffness`` are rejected; option values are validated before
 the Model is inspected. The defaults remain strict publication, diagnostic PCG
 and CUDA graphs disabled.
 Contact always uses C-IE: the normal penalty acts on the current gap and the
-friction load uses the gap linearized at the step start. A Newton trial is
+friction load is the sample's normal load at the step start. A Newton trial is
 accepted when either the Armijo energy predicate or the residual-norm predicate
 holds. Frictional C-IE energy is not a potential, so its energy acceptance is
 reported as heuristic rather than variational.
