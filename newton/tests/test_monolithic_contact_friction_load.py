@@ -100,7 +100,10 @@ def law(
     """
     shift = radius + margin if direct == 2 else offset
     current, dtype, vector = one_sample(device, precision, gap + shift, gradient, slip, soft_normal=soft_normal)
-    start, _, _ = one_sample(device, precision, start_gap + shift, [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], start=True)
+    # The step start faces the target as the iterate does: the mask is decided there.
+    start, _, _ = one_sample(
+        device, precision, start_gap + shift, gradient, [0.0, 0.0, 0.0], soft_normal=soft_normal, start=True
+    )
     start.orientation = wp.array([weight], dtype=dtype, device=device)
     start.uncertified = wp.array([int(start_uncertified)], dtype=int, device=device)
     flags = wp.array([0, UNSET, 0], dtype=int, device=device)
