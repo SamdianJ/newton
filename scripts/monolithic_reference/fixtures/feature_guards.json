@@ -3853,7 +3853,8 @@
      "TestSolverContactSpatial.test_culled_samples_change_no_output_cpu",
      "TestSolverContactSpatial.test_motion_envelope_keeps_approaching_samples_cpu",
      "TestSolverContactSpatial.test_moving_plane_is_not_culled_cpu",
-     "TestSolverContactSpatial.test_plane_limit_covers_the_law_support_cpu"
+     "TestSolverContactSpatial.test_plane_limit_covers_the_law_support_cpu",
+     "TestToolingInspection.test_sequences_are_written_as_lists"
     ],
     "cuda": [
      "TestArticulationContracts.test_bound_certified_step_is_still_assessed_cuda_0",
