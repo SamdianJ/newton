@@ -335,6 +335,94 @@ def test_mixed_drop_bracket_edge_publishes(test, device):
                     test.assertLess(depth, limits[pair], f"step {step}: {pair}")
 
 
+EDGE_CUBE = 0.04  # soft cube edge [m]
+EDGE_HEIGHT = 3.9e-6  # cube bottom above the box top [m]: each bottom sample carries about 0.0145 N
+EDGE_SPEED = 0.02  # cube speed along -y [m/s]
+EDGE_BOX = (0.05, 0.05, 0.005)  # static box half extents [m]
+
+
+def _bottom_sample_ys(points, triangles):
+    """The y [m] of every bottom-face sample point (2/3 of its slot vertex, 1/6 of the other two)."""
+    z = points[:, 2]
+    ys = set()
+    for t in triangles:
+        if np.all(np.isclose(z[t], z.min())):
+            for slot in range(3):
+                w = np.full(3, 1.0 / 6.0)
+                w[slot] = 2.0 / 3.0
+                ys.add(round(float(w @ points[t, 1]), 9))
+    return np.array(sorted(ys))
+
+
+def cube_past_box_edge(device, precision, beyond):
+    """A soft cube sliding off a static box: one row of bottom samples is predicted ``beyond`` [m] past the box's
+    -y edge (inside the top face when negative). The Franka cube's contact settings, gravity off, dt 1 ms."""
+    from newton.examples.softbody.monolithic_soft_cube import generate_cube  # noqa: PLC0415
+
+    dt = 1e-3
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0, 0.0, EDGE_HEIGHT + 0.5 * EDGE_CUBE),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0, -EDGE_SPEED, 0.0),
+        mesh=generate_cube(2),
+        particle_radius=2e-4,
+        add_surface_mesh_edges=False,
+    )
+    probe = builder.finalize(device="cpu")
+    ys = _bottom_sample_ys(probe.particle_q.numpy().astype(np.float64), probe.tri_indices.numpy())
+    # The second lowest row: every lower row is predicted more than 1 mm past the edge (unloaded), every higher
+    # row over the top face.
+    edge_y = ys[1] - EDGE_SPEED * dt + beyond
+    builder.add_shape_box(
+        body=-1,
+        xform=wp.transform(wp.vec3(0.0, edge_y + EDGE_BOX[1], -EDGE_BOX[2]), wp.quat_identity()),
+        hx=EDGE_BOX[0],
+        hy=EDGE_BOX[1],
+        hz=EDGE_BOX[2],
+        cfg=builder.ShapeConfig(density=0.0, margin=0.0),
+    )
+    model = builder.finalize(device=device)
+    run = SolverMonolithic(
+        model,
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        use_cuda_graph=False,
+        tet_rest_density=wp.full(model.tet_count, 1000.0, dtype=float, device=model.device),
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        friction_velocity_scale=0.01,
+        normal_smoothing=1e-4,
+        material_model="smith_log_stabilized",
+        mass_mode="consistent",
+        alignment_policy="mask",
+        newton_max_iterations=10,
+        linear_max_iterations=200,
+        publish_policy="current_iterate",
+    )
+    state, control = run.create_state(dt=dt), run.create_control()
+    run.step(state, state, control, dt=dt)
+    return run.last_stats
+
+
+def test_tet_sample_past_a_box_edge_publishes(test, device):
+    """S002-F2 (Franka FP32 step 4404 of S-007): outside a box edge the distance Hessian is (I - n n^T) / l, so a
+    sample loaded with N newtons at l from the edge adds about -N / l to the tangential block; sliding across the
+    edge (slip beyond the friction falloff) nothing offsets it. A row predicted 3.5 um past the edge, about
+    0.0145 N at l = 5.2 um, gives -2.8e3 N/m against about +200 N/m of mass and elasticity per cube row. The
+    step must publish through the projected search (before: INVALID_DIAGONAL in both precisions). Control: the
+    same row predicted 50 um inside the top face needs no projected search."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            stats = cube_past_box_edge(device, precision, 3.5e-6)
+            test.assertFalse(stats.rolled_back, f"{stats.status.value} {stats.failure_reason}")
+            test.assertIn("projected_search", stats.variational)
+            control = cube_past_box_edge(device, precision, -50e-6)
+            test.assertFalse(control.rolled_back, f"{control.status.value} {control.failure_reason}")
+            test.assertNotIn("projected_search", control.variational)
+
+
 def test_projected_search_needs_curvature_and_no_update(test, device):
     """A ladder searches again with the projected tangent only when it is signed, found no direction and met
     non-positive curvature; any other outcome is final."""
@@ -548,6 +636,7 @@ for _device in get_test_devices():
         test_projected_search_needs_curvature_and_no_update,
         test_projected_search_needs_negative_contact_curvature,
         test_projected_ladder_judges_trials_on_its_scale,
+        test_tet_sample_past_a_box_edge_publishes,
     ):
         add_function_test(TestContactNegativeCurvature, _test.__name__, _test, devices=[_device])
     if _device.is_cuda:

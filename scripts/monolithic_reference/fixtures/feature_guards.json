@@ -4032,7 +4032,8 @@
      "TestContactNegativeCurvature.test_projected_search_control_converges_cpu",
      "TestContactNegativeCurvature.test_projected_search_needs_curvature_and_no_update_cpu",
      "TestContactNegativeCurvature.test_projected_search_needs_negative_contact_curvature_cpu",
-     "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cpu"
+     "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cpu",
+     "TestContactNegativeCurvature.test_tet_sample_past_a_box_edge_publishes_cpu"
     ],
     "cuda": [
      "TestContactNegativeCurvature.test_cloth_on_convex_target_takes_an_update_cuda_0",
@@ -4046,14 +4047,15 @@
      "TestContactNegativeCurvature.test_projected_search_control_converges_cuda_0",
      "TestContactNegativeCurvature.test_projected_search_needs_curvature_and_no_update_cuda_0",
      "TestContactNegativeCurvature.test_projected_search_needs_negative_contact_curvature_cuda_0",
-     "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cuda_0"
+     "TestContactNegativeCurvature.test_sign_error_only_at_the_predictor_is_searched_past_cuda_0",
+     "TestContactNegativeCurvature.test_tet_sample_past_a_box_edge_publishes_cuda_0"
     ]
    },
    "pr": [],
    "daily": null,
    "exempt": {
     "pr": {
-     "reason": "no case of its own: a projected round runs only where the signed contact tangent carries negative curvature and its round would otherwise end without an update (a non-positive diagonal, or a ladder that found no direction on curvature failures while the contact records hold negative weights); the unit tests reach both routes (box on an analytic sphere, cloth triangle on a sphere, the mixed-drop bracket edge on CUDA); in every other round the pr cases keep the signed tangent and re-qualify it",
+     "reason": "no case of its own: a projected round runs only where the signed contact tangent carries negative curvature and its round would otherwise end without an update (a non-positive diagonal, or a ladder that found no direction on curvature failures while the contact records hold negative weights); the unit tests reach both routes (box on an analytic sphere, tet sample past a box edge, cloth triangle on a sphere, the mixed-drop bracket edge on CUDA); in every other round the pr cases keep the signed tangent and re-qualify it",
      "approved": "Claude 2026-12-18 (P10c PR-03, PR-05, pending user review)"
     },
     "daily": {
