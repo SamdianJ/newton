@@ -103,7 +103,9 @@ the sample's surface normal and the target's distance gradient exceeds 0.55
 (57 degrees). A trial with such a sample is refused and a step start with one
 rolls back. Robot surface contact can instead explicitly use ``"mask"`` to
 exclude each complete contact term whose product is positive, including both
-endpoint forces. This existing one-sided sampling model retains
+endpoint forces. The mask decides from the product at the step start, so a
+term is kept or excluded for the whole step; where the step-start field value
+is uncertified or its gradient is zero, the current product decides. This existing one-sided sampling model retains
 invalid-geometry checks and does not provide continuous collision or
 continuous normals at sharp edges.
 
@@ -171,8 +173,8 @@ step read from the step-start geometry. The friction direction follows the
 slip of the step. A sample that first comes under load during a step therefore
 has no friction until the next step, and one that leaves contact during a step
 keeps the friction of its step-start load for that step. Angular friction, cable
-friction and the frozen orientation weight take their step-start quantities the
-same way. The cloth point-cloud pool does not yet: it still estimates the
+friction, the frozen orientation weight and the mask decision take their
+step-start quantities the same way. The cloth point-cloud pool does not yet: it still estimates the
 step-start gap of a pair from the current gap and the slip along the current
 direction.
 

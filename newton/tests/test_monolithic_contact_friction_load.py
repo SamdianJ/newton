@@ -100,9 +100,10 @@ def law(
     """
     shift = radius + margin if direct == 2 else offset
     current, dtype, vector = one_sample(device, precision, gap + shift, gradient, slip, soft_normal=soft_normal)
-    # The step start faces the target as the iterate does: the mask is decided there.
+    # The step start faces the target as the iterate does: the mask is decided there. Its gradient is not the
+    # iterate's, so a law reading it for anything else (the slip's plane, the force direction) changes the result.
     start, _, _ = one_sample(
-        device, precision, start_gap + shift, gradient, [0.0, 0.0, 0.0], soft_normal=soft_normal, start=True
+        device, precision, start_gap + shift, [0.0, 0.0, -1.0], [0.0, 0.0, 0.0], soft_normal=soft_normal, start=True
     )
     start.orientation = wp.array([weight], dtype=dtype, device=device)
     start.uncertified = wp.array([int(start_uncertified)], dtype=int, device=device)

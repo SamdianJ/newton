@@ -356,7 +356,10 @@ def _bottom_sample_ys(points, triangles):
 
 def cube_past_box_edge(device, precision, beyond):
     """A soft cube sliding off a static box: one row of bottom samples is predicted ``beyond`` [m] past the box's
-    -y edge (inside the top face when negative). The Franka cube's contact settings, gravity off, dt 1 ms."""
+    -y edge (inside the top face when negative). The Franka cube's contact settings without friction, gravity off,
+    dt 1 ms. Friction sliding beyond its falloff adds nothing across the slip (as at the Franka step), and its
+    onset from rest slip makes the first step take 12 to 21 Newton rounds with or without the edge, on the trunk
+    too. Returns the solver, its state, the step and the y [m] of the box edge and of the bottom sample rows."""
     from newton.examples.softbody.monolithic_soft_cube import generate_cube  # noqa: PLC0415
 
     dt = 1e-3
@@ -391,7 +394,7 @@ def cube_past_box_edge(device, precision, beyond):
         use_cuda_graph=False,
         tet_rest_density=wp.full(model.tet_count, 1000.0, dtype=float, device=model.device),
         contact_stiffness=1e7,
-        friction_coefficient=0.5,
+        friction_coefficient=0.0,
         friction_velocity_scale=0.01,
         normal_smoothing=1e-4,
         material_model="smith_log_stabilized",
@@ -401,26 +404,50 @@ def cube_past_box_edge(device, precision, beyond):
         linear_max_iterations=200,
         publish_policy="current_iterate",
     )
-    state, control = run.create_state(dt=dt), run.create_control()
-    run.step(state, state, control, dt=dt)
-    return run.last_stats
+    return run, run.create_state(dt=dt), dt, edge_y, ys
+
+
+def _signed_rounds(stats):
+    """The Newton rounds that solved a direction with the signed contact tangent."""
+    attempts = stats.variational.get("linear_direction_attempts", [])
+    return {a["iteration"] for a in attempts if a.get("tangent") == "signed"}
 
 
 def test_tet_sample_past_a_box_edge_publishes(test, device):
     """S002-F2 (Franka FP32 step 4404 of S-007): outside a box edge the distance Hessian is (I - n n^T) / l, so a
     sample loaded with N newtons at l from the edge adds about -N / l to the tangential block; sliding across the
     edge (slip beyond the friction falloff) nothing offsets it. A row predicted 3.5 um past the edge, about
-    0.0145 N at l = 5.2 um, gives -2.8e3 N/m against about +200 N/m of mass and elasticity per cube row. The
-    step must publish through the projected search (before: INVALID_DIAGONAL in both precisions). Control: the
-    same row predicted 50 um inside the top face needs no projected search."""
+    0.0145 N at l = 5.2 um, gives -2.8e3 N/m against about +200 N/m of mass and elasticity per cube row: the
+    signed assembly of the first round has a non-positive diagonal (before: the step rolled back with
+    INVALID_DIAGONAL in both precisions). That round must search with the projected tangent without a signed
+    direction, and the step and the next two must converge without the cube sinking into the box. Control: the
+    same row predicted 50 um inside the top face converges with the signed tangent throughout."""
     for precision in ("fp64", "fp32"):
-        with test.subTest(precision=precision):
-            stats = cube_past_box_edge(device, precision, 3.5e-6)
-            test.assertFalse(stats.rolled_back, f"{stats.status.value} {stats.failure_reason}")
-            test.assertIn("projected_search", stats.variational)
-            control = cube_past_box_edge(device, precision, -50e-6)
-            test.assertFalse(control.rolled_back, f"{control.status.value} {control.failure_reason}")
-            test.assertNotIn("projected_search", control.variational)
+        for beyond in (3.5e-6, -50e-6):
+            with test.subTest(precision=precision, beyond=beyond):
+                run, state, dt, edge_y, ys = cube_past_box_edge(device, precision, beyond)
+                predicted = ys - EDGE_SPEED * dt
+                test.assertLess(predicted[0], edge_y - 1e-3)
+                test.assertGreater(predicted[2], edge_y)
+                if beyond > 0:
+                    test.assertLess(np.hypot(beyond, EDGE_HEIGHT), 6e-6)
+                control = run.create_control()
+                lowest = float(state.particle_q.numpy()[:, 2].min())
+                for step in range(3):
+                    run.step(state, state, control, dt=dt)
+                    stats = run.last_stats
+                    detail = f"step {step}: {stats.status.value} {stats.failure_reason}"
+                    test.assertEqual(stats.status, run.Status.SUCCESS, detail)
+                    test.assertTrue(stats.converged, detail)
+                    projected = stats.variational.get("projected_search", [])
+                    if step == 0 and beyond > 0:
+                        test.assertEqual(projected, [0], detail)
+                        test.assertNotIn(0, _signed_rounds(stats), detail)
+                    elif beyond < 0:
+                        test.assertEqual(projected, [], detail)
+                    q = state.particle_q.numpy()
+                    over = q[:, 1] > edge_y
+                    test.assertGreater(float(q[over, 2].min()), lowest - 1e-5, detail)
 
 
 def test_projected_search_needs_curvature_and_no_update(test, device):

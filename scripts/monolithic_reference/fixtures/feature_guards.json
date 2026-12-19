@@ -4056,7 +4056,7 @@
    "exempt": {
     "pr": {
      "reason": "no case of its own: a projected round runs only where the signed contact tangent carries negative curvature and its round would otherwise end without an update (a non-positive diagonal, or a ladder that found no direction on curvature failures while the contact records hold negative weights); the unit tests reach both routes (box on an analytic sphere, tet sample past a box edge, cloth triangle on a sphere, the mixed-drop bracket edge on CUDA); in every other round the pr cases keep the signed tangent and re-qualify it",
-     "approved": "Claude 2026-12-18 (P10c PR-03, PR-05, pending user review)"
+     "approved": "Claude 2026-12-20 (P10c PR-03, PR-05, PR-06, pending user review)"
     },
     "daily": {
      "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the ladder route from its request 102, and P10c's E4 mixed-drop (non-positive diagonal) runs locally until the stage close decides its job; the other daily jobs re-qualify the signed rounds, which are unchanged",

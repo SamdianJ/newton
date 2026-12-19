@@ -27,8 +27,8 @@ continuous across both events. The control checks that samples on the wrong side
 no energy and that ordinary face contacts are kept. The first step of the scene must converge without deepening the
 overlap.
 
-Friction is not continuous at a medial plane even with a fixed mask: C-IE linearizes the friction load about the
-step start with the current gradient. The energy check covers the normal energy, the term the mask switched.
+Friction is not continuous at a medial plane even with a fixed mask: its load is a constant of the step, but the
+slip is split along the current gradient. The energy check covers the normal energy, the term the mask switched.
 """
 
 import unittest
