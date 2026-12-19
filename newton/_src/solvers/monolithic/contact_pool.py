@@ -523,10 +523,10 @@ def _reserve_contacts(
         wp.atomic_add(records.requested, 0, units)
         # One add reserves the units; a reservation past the capacity is returned. Without overflow every contact
         # is admitted; with overflow the step fails and which contacts were admitted does not matter.
-        if wp.atomic_add(records.used, 0, units) <= capacity - units:
+        if wp.atomic_add(records.used, 0, int(units)) <= capacity - units:
             selected[index] = 1
         else:
-            wp.atomic_add(records.used, 0, -units)
+            wp.atomic_add(records.used, 0, int(-units))
         if selected[index] == 0:
             # No resource counter or partial row is published on failure.
             wp.atomic_add(records.dropped, 0, 1)
