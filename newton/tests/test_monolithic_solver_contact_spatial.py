@@ -480,6 +480,7 @@ def box_on_plane(device, precision, distance, *, link=False, velocity=0.0, gravi
         contact_stiffness=1e7,
         friction_velocity_scale=0.01,
         normal_smoothing=1e-4,
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
         use_cuda_graph=device.is_cuda,
     )
     return run, run.create_state(dt=1e-3)

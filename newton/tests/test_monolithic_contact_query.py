@@ -309,12 +309,15 @@ def test_plane_halfspace_culls_far_faces(test, device):
                 with wp.ScopedCapture(device=device) as capture:
                     query.update(*bounds)
                 original = [a.numpy().copy() for a in bounds[:2]]
-                for shift in (0.05, 0.0):
+                # Down 15 mm faces 0-3 reach the plane: twelve candidates, within both capacities.
+                for shift in (0.015, 0.0):
                     for array, values in zip(bounds[:2], original, strict=True):
                         array.assign(values - shift * n)
                     wp.capture_launch(capture.graph)
-                    query.check(warn=False)
-                    np.testing.assert_array_equal(np.sort(selected(query)), enumerate_keys(query, bounds, halfspaces))
+                    query.check()
+                    expected = enumerate_keys(query, bounds, halfspaces)
+                    test.assertEqual(len(expected), 12 if shift else 9)
+                    np.testing.assert_array_equal(np.sort(selected(query)), expected)
 
 
 def test_plane_tolerance_covers_the_whole_box(test, device):
