@@ -875,6 +875,7 @@ class SolverMonolithic(SolverBase):
             "_complete_r",
             "_complete_a",
             "_coordinates",
+            "_rounding_coordinates",
             "_post_r",
             "_post_error",
             "_post_magnitude",

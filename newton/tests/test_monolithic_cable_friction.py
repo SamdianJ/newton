@@ -170,11 +170,9 @@ class TestMonolithicCableFriction(unittest.TestCase):
         """The FP32 slide publishes a valid state without a rollback; its accuracy is the registered failure below."""
         self.published_slide(SolverMonolithic.Precision.FP32)
 
-    @unittest.expectedFailure
     def test_published_sliding_force_fp32(self):
-        """Known failure, open item P9f-TAU-01: the inflated FP32 contact-row tolerance accepts a state far from the
-        solution (before the P9f-FRIC-01 tangent -0.112 N, after it +0.010 N, against the analytic -0.073 N).
-        Remove the marker when the TAU-01 spike lands."""
+        """P9f-TAU-01: the FP32 contact rows' rounding once multiplied the contact's rounding length by the whole row,
+        so a state far from the solution was accepted (+0.130 N against the analytic -0.073 N)."""
         force, velocity, expected_force, expected_velocity = self.published_slide(SolverMonolithic.Precision.FP32)
         self.assertAlmostEqual(force, expected_force, delta=0.1 * abs(expected_force))
         self.assertAlmostEqual(velocity, expected_velocity, delta=0.1 * expected_velocity)
@@ -665,11 +663,9 @@ class TestMonolithicCableFrictionPull(unittest.TestCase):
         """The FP32 slide runs without a rollback; only its accuracy is the registered failure below."""
         self.completes(SolverMonolithic.Precision.FP32, "cpu")
 
-    @unittest.expectedFailure
     def test_slide_above_the_limit_fp32(self):
-        """Known failure, open item P9f-TAU-01 (also on trunk 7d078e4a, with friction off): the FP32 row
-        tolerance of contact rows is inflated by the contact-raised coordinates, so these small pulls are
-        accepted at iteration 0 and the cable does not move. Remove the marker when the TAU-01 spike lands."""
+        """P9f-TAU-01: the FP32 row tolerance of contact rows was inflated by the contact-raised coordinates, so
+        these small pulls were accepted at iteration 0 and the cable did not move."""
         self.slides(SolverMonolithic.Precision.FP32, "cpu")
 
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
