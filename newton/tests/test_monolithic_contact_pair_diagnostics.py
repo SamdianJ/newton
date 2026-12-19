@@ -4,6 +4,8 @@
 """Published contact pairs: the per-pair wrench sums, their readback with the step's checks, and the Stats that
 read them (force generation, active self-collision pairs)."""
 
+import collections.abc
+import json
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import solver_monolithic
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests import test_monolithic_contact_self_collision as self_collision
 from newton.tests import test_monolithic_tet_multibody as multibody
 from newton.tests.test_monolithic_contact_material_mu import solver_for, tet_scene
@@ -18,8 +21,10 @@ from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, co
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.rigid_stack_scene import DT, stack_scene, stack_solver
 
-#: Samples per pair in the synthetic records, cycled over the pairs: trees of one to sixteen leaves.
-SEGMENTS = (1, 2, 3, 5, 8, 9)
+#: Samples per pair in the synthetic records, cycled over the pairs: trees of one leaf to several 32-leaf subtrees.
+SEGMENTS = (1, 2, 3, 5, 8, 9, 33)
+#: The same for the densely sampled boxes, whose few pairs have hundreds of samples each.
+LONG = (200, 65, 64)
 
 
 def host_pairs(contact):
@@ -68,7 +73,7 @@ def exact(pairs):
     return [{**p, "world_wrench": [[float(v).hex() for v in row] for row in p["world_wrench"]]} for p in list(pairs)]
 
 
-def inject(contact, rng, *, empty=False):
+def inject(contact, rng, *, empty=False, segments=SEGMENTS):
     """Overwrite the pool's records with synthetic ones in identity order: per pair label a run of samples cycling
     through ``SEGMENTS`` (both directions of a pair, so flips occur), some legacy identities in between, random
     wrenches with exact +0.0 and -0.0 entries. Returns the segment lengths used."""
@@ -77,7 +82,7 @@ def inject(contact, rng, *, empty=False):
     chosen, lengths = [], []
     for index, label in enumerate(contact._wrench_labels):
         samples = np.flatnonzero(keys == label)
-        length = min(SEGMENTS[index % len(SEGMENTS)], len(samples))
+        length = min(segments[index % len(segments)], len(samples))
         if length:
             chosen.extend(rng.choice(samples, length, replace=False).tolist())
             lengths.append(length)
@@ -107,6 +112,14 @@ def scenes(device, precision):
     state = run.create_state(dt=DT)
     run.step(state, state, model.control(), dt=DT)
     yield "stack", run
+    # Two boxes sampled every 4 mm: hundreds of samples per pair, trees of several 32-leaf subtrees.
+    model = stack_scene(device, columns=((0.0, 0.0),), layers=2)
+    run = SolverMonolithic(
+        model, friction_velocity_scale=0.01, precision=precision, publish_policy="strict", box_sample_spacing=0.004
+    )
+    state = run.create_state(dt=DT)
+    run.step(state, state, model.control(), dt=DT)
+    yield "dense", run
     builder, cables = multibody.tet_builder(ground=True, cable=True)
     run = multibody.make_solver(builder.finalize(device=device), precision, cable_inputs=cables)
     state = run.create_state(dt=multibody.DT)
@@ -134,7 +147,7 @@ def test_pair_diagnostics_match_the_host_tree(test, device):
             test.assertTrue(run.last_stats.converged, (name, precision, run.last_stats))
             legacy |= contact.legacy_count > 0
             for empty in (False, True):
-                seen.update(inject(contact, rng, empty=empty))
+                seen.update(inject(contact, rng, empty=empty, segments=LONG if name == "dense" else SEGMENTS))
                 ids = contact.pool.records.identities.numpy()[: int(contact.pool.records.count.numpy()[0])]
                 test.assertTrue(np.all(ids[1:] > ids[:-1]), "records are in identity order")
                 host = host_pairs(contact)
@@ -144,7 +157,7 @@ def test_pair_diagnostics_match_the_host_tree(test, device):
                     test.assertTrue(all(v == 0.0 for p in host for row in p["world_wrench"] for v in row))
             if name == "tets":
                 test.assertEqual(sorted(p.get("tet") for p in expected if p["source"] == -1), [0, 1])
-    test.assertLessEqual(set(SEGMENTS), seen)
+    test.assertLessEqual(set(SEGMENTS) | set(LONG), seen)
     test.assertTrue(legacy, "no scene has legacy identities")
 
 
@@ -181,6 +194,29 @@ def test_publish_reads_pairs_with_the_step_checks(test, device):
     test.assertTrue(any(any(any(row) for row in p["world_wrench"]) for p in pairs))
 
 
+def test_published_pairs_are_built_when_read(test, device):
+    """A step publishes its pairs as a read-only sequence built on first access: equal to the host tree with the
+    step's force generation, refused by the JSON encoder, and counting its loaded pairs from the wrench table."""
+    model = stack_scene(device, columns=((-0.03, 0.0), (0.03, 0.0)), layers=2)
+    run = stack_solver(model, spatial=True)
+    state = run.create_state(dt=DT)
+    for _ in range(15):
+        run.step(state, state, model.control(), dt=DT)
+    pairs = run.last_stats.variational["actor_contact_pairs"]
+    test.assertIsInstance(pairs, collections.abc.Sequence)
+    test.assertNotIsInstance(pairs, list)
+    with test.assertRaises(TypeError):
+        json.dumps(pairs)
+    test.assertEqual(len(pairs), len(run._contact._wrench_records))
+    built = [dict(p) for p in pairs]
+    test.assertEqual({p.pop("force_generation") for p in built}, {run._step_generation})
+    test.assertEqual(exact(built), exact(host_pairs(run._contact)))
+    test.assertEqual(pairs, list(pairs))
+    loaded = sum(1 for p in pairs if p["kind"] == "R-R" and any(any(row) for row in p["world_wrench"]))
+    test.assertEqual(pairs.loaded("R-R"), loaded)
+    test.assertGreater(loaded, 0)
+
+
 def test_force_generation_and_self_collision_are_unchanged(test, device):
     """Every published pair carries the step's force generation, the self-collision Stats count the loaded A-self
     pairs among them, and a step that fails at publication publishes neither."""
@@ -214,6 +250,7 @@ class TestContactPairDiagnostics(unittest.TestCase):
 for _test in (
     test_pair_diagnostics_match_the_host_tree,
     test_publish_reads_pairs_with_the_step_checks,
+    test_published_pairs_are_built_when_read,
     test_force_generation_and_self_collision_are_unchanged,
 ):
     add_function_test(TestContactPairDiagnostics, _test.__name__, _test, devices=get_test_devices())
