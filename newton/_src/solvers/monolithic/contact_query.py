@@ -77,15 +77,12 @@ def _emit_candidates(
     count: wp.array[int],
     dropped: wp.array[wp.int64],
 ):
-    slot = wp.atomic_add(count, 0, 0)
+    # One add reserves the whole patch; the slots past the capacity are dropped and the count is clamped after the
+    # query (``_clamp_count``). A full query adds nothing more, so the count stays far from int32 overflow.
     reserved = int(0)
-    while slot < keys.shape[0]:
-        reserved = wp.min(samples_per_patch, keys.shape[0] - slot)
-        previous = wp.atomic_cas(count, 0, slot, slot + reserved)
-        if previous == slot:
-            break
-        slot = previous
-        reserved = 0
+    if wp.atomic_add(count, 0, 0) < keys.shape[0]:
+        slot = wp.atomic_add(count, 0, samples_per_patch)
+        reserved = wp.max(0, wp.min(samples_per_patch, keys.shape[0] - slot))
     for sample in range(reserved):
         # Stable geometric ordinal, independent of the reservation order.
         keys[slot + sample] = (wp.uint64(face) * wp.uint64(targets) + wp.uint64(target)) * wp.uint64(
@@ -94,6 +91,11 @@ def _emit_candidates(
         indices[slot + sample] = slot + sample
     if reserved < samples_per_patch:
         wp.atomic_add(dropped, 0, wp.int64(samples_per_patch - reserved))
+
+
+@wp.kernel(enable_backward=False)
+def _clamp_count(count: wp.array[int], capacity: int):
+    count[0] = wp.min(count[0], capacity)
 
 
 @wp.kernel(enable_backward=False)
@@ -583,6 +585,8 @@ class _ContactQuery:
                 ],
                 device=self.device,
             )
+        if not self._full_capacity:
+            wp.launch(_clamp_count, 1, [self.count, self.capacity], device=self.device)
         if not sort:
             return
         keys, scratch = self._keys, self._scratch_keys
