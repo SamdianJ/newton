@@ -136,11 +136,83 @@ def test_rolling_sphere_feels_its_rolling_resistance(test, device):
             )
 
 
+def _pool(solver, producer):
+    if producer.name == "contact":
+        return solver._contact.pool
+    if producer.name == "angular_friction":
+        return producer.friction.pool
+    return producer.contact.pool
+
+
+def test_gap_rounding_matches_the_records(test, device):
+    """Each pool row adds, per contact, |w f_r| sum_c |f_c| L for the first ``rounding_factors`` factors (the gap; all
+    three for angular friction) at the contact's rounding length L, summed over contacts; other factors add none."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision.value):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            cfg = builder.ShapeConfig(density=0.0, mu=MU, mu_torsional=0.0, mu_rolling=MU_ROLLING)
+            builder.add_shape_box(-1, xform=wp.transform(wp.vec3(0.0), wp.quat_identity()), hx=1.0, hy=1.0, hz=0.05)
+            link = builder.add_link(
+                xform=wp.transform(wp.vec3(0.3, 0.2, 0.05 + RADIUS - 1e-5), wp.quat_identity()),
+                mass=MASS,
+                inertia=wp.diag(wp.vec3(INERTIA, INERTIA, INERTIA)),
+            )
+            builder.add_shape_sphere(link, radius=RADIUS, cfg=cfg)
+            builder.add_articulation([builder.add_joint_free(link)])
+            model = builder.finalize(device=device)
+            solver = SolverMonolithic(
+                model,
+                contact_stiffness=STIFFNESS,
+                friction_velocity_scale=0.001,
+                angular_friction_velocity_scale=0.1,
+                contact_friction={"source": "model"},
+                precision=precision,
+            )
+            state = solver.create_state(dt=DT)
+            solver.step(state, state, solver.create_control(), dt=DT)
+            test.assertFalse(solver.last_stats.rolled_back, solver.last_stats.failure_reason)
+            factors = {}
+            for producer in solver._problem.interactions:
+                pool = _pool(solver, producer)
+                factors[producer.name] = pool.rounding_factors
+                records = pool.records
+                count = int(records.count.numpy()[0])
+                supports = records.support_offsets.numpy()
+                offsets = records.factor_offsets.numpy()
+                columns = records.factor_columns.numpy()
+                values = np.abs(records.factor_values.numpy().astype(np.float64))
+                weights = np.abs(records.factor_weights.numpy().astype(np.float64))
+                lengths = records.rounding.numpy().astype(np.float64)
+                expected = np.zeros(pool.row_count)
+                for contact in range(count):
+                    k = supports[contact + 1] - supports[contact]
+                    for component in range(pool.rounding_factors):
+                        begin = offsets[3 * contact + component]
+                        f = values[begin : begin + k]
+                        cols = columns[begin : begin + k]
+                        np.add.at(expected, cols, weights[3 * contact + component] * f * f.sum() * lengths[contact])
+                test.assertGreater(count, 0, producer.name)
+                test.assertGreater(float(expected.max()), 0.0, producer.name)
+                tolerance = 1e-12 if precision == SolverMonolithic.Precision.FP64 else 1e-5
+                np.testing.assert_allclose(
+                    pool.rounding_magnitude.numpy().astype(np.float64),
+                    expected,
+                    rtol=tolerance,
+                    atol=tolerance * float(expected.max()),
+                    err_msg=producer.name,
+                )
+            test.assertEqual(factors, {"contact": 1, "angular_friction": 3})
+
+
 class TestMonolithicConvergenceContactRounding(unittest.TestCase):
     pass
 
 
-for _test in (test_pulled_resting_cable_moves, test_rolling_sphere_feels_its_rolling_resistance):
+for _test in (
+    test_pulled_resting_cable_moves,
+    test_rolling_sphere_feels_its_rolling_resistance,
+    test_gap_rounding_matches_the_records,
+):
     add_function_test(TestMonolithicConvergenceContactRounding, _test.__name__, _test, devices=get_test_devices())
 
 

@@ -127,14 +127,14 @@ class TestMonolithicCableFriction(unittest.TestCase):
         self.assertGreater(curvature, 0.0)
         self.assertAlmostEqual(curvature, fd, delta=1e-4 * curvature)
 
-    def published_slide(self, precision, *, dt=0.001, speed=0.1, mu=0.35, v_s=0.01):
+    def published_slide(self, precision, *, device="cpu", dt=0.001, speed=0.1, mu=0.35, v_s=0.01):
         """One step of the upper strand sliding at ``speed`` along the fixed one, against its analytic solution.
 
         A uniform slide along the straight fixed strand involves only friction in x (internal forces vanish,
         the lagged normals are along z), so implicit Euler with the regularized law gives the end velocity:
         m (v - v0) = -dt mu N x (2 - x), x = v / v_s < 1, with N the summed lagged patch load.
         """
-        solver, state, ids = sliding_fixture(mu, precision=precision)
+        solver, state, ids = sliding_fixture(mu, device=device, precision=precision)
         v = np.zeros_like(state.particle_q.numpy())
         v[ids, 0] = speed
         state.particle_qd.assign(v)
@@ -167,15 +167,24 @@ class TestMonolithicCableFriction(unittest.TestCase):
         np.testing.assert_array_equal(old._cable_contact.identity, zero._cable_contact.identity)
 
     def test_published_sliding_force_fp32_completes(self):
-        """The FP32 slide publishes a valid state without a rollback; its accuracy is the registered failure below."""
+        """The FP32 slide publishes a valid state without a rollback; its accuracy is checked below."""
         self.published_slide(SolverMonolithic.Precision.FP32)
 
-    def test_published_sliding_force_fp32(self):
-        """P9f-TAU-01: the FP32 contact rows' rounding once multiplied the contact's rounding length by the whole row,
-        so a state far from the solution was accepted (+0.130 N against the analytic -0.073 N)."""
-        force, velocity, expected_force, expected_velocity = self.published_slide(SolverMonolithic.Precision.FP32)
+    def published_sliding_force_fp32(self, device):
+        """P9f-TAU-01: the FP32 contact rows' rounding multiplied the contact's rounding length by the whole row, so
+        a state far from the solution was accepted (+0.130 N against the analytic -0.073 N at f62ab265a)."""
+        force, velocity, expected_force, expected_velocity = self.published_slide(
+            SolverMonolithic.Precision.FP32, device=device
+        )
         self.assertAlmostEqual(force, expected_force, delta=0.1 * abs(expected_force))
         self.assertAlmostEqual(velocity, expected_velocity, delta=0.1 * expected_velocity)
+
+    def test_published_sliding_force_fp32(self):
+        self.published_sliding_force_fp32("cpu")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_published_sliding_force_fp32_cuda(self):
+        self.published_sliding_force_fp32("cuda:0")
 
 
 def _rowdir(solver, contact, direction):
@@ -660,7 +669,7 @@ class TestMonolithicCableFrictionPull(unittest.TestCase):
         self.slides(SolverMonolithic.Precision.FP64, "cpu")
 
     def test_slide_above_the_limit_fp32_completes(self):
-        """The FP32 slide runs without a rollback; only its accuracy is the registered failure below."""
+        """The FP32 slide runs without a rollback; its accuracy is checked below."""
         self.completes(SolverMonolithic.Precision.FP32, "cpu")
 
     def test_slide_above_the_limit_fp32(self):
@@ -679,6 +688,10 @@ class TestMonolithicCableFrictionPull(unittest.TestCase):
     @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
     def test_slide_above_the_limit_fp32_completes_cuda(self):
         self.completes(SolverMonolithic.Precision.FP32, "cuda:0")
+
+    @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
+    def test_slide_above_the_limit_fp32_cuda(self):
+        self.slides(SolverMonolithic.Precision.FP32, "cuda:0")
 
 
 def pressed_pull(

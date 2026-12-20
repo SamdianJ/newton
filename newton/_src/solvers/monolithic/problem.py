@@ -5,7 +5,6 @@
 
 import weakref
 from dataclasses import dataclass, fields, is_dataclass
-from functools import partial
 from typing import Any
 
 import numpy as np
@@ -441,27 +440,16 @@ class _MonolithicProblem:
         return [buffer for producer in self.producers for buffer in producer.graph_buffers(self.solver)]
 
     def coordinates(self):
-        """Write the accepted coordinates' magnitudes: ``_rounding_coordinates`` as the owners represent them, and
-        ``_coordinates`` with every coordinate a contact reads raised to its rounding length (a step smaller than the
-        rounding of that length does not move the gap)."""
         solver = self.solver
 
         def execute():
             for producer in self.producers:
-                producer.coordinates(solver, solver._accepted, solver._rounding_coordinates)
-            wp.copy(solver._coordinates, solver._rounding_coordinates)
-            for producer in self.interactions:
-                producer.raise_coordinates(solver, solver._coordinates)
+                producer.coordinates(solver, solver._accepted, solver._coordinates)
 
         solver._graphs.run(
             "problem_coordinates",
             (),
-            [
-                *self._buffers(solver._accepted),
-                solver._rounding_coordinates,
-                solver._coordinates,
-                *self._interaction_buffers(),
-            ],
+            [*self._buffers(solver._accepted), solver._coordinates, *self._interaction_buffers()],
             execute,
         )
 
@@ -470,15 +458,13 @@ class _MonolithicProblem:
         native = solver._numpy_dtype
         self.coordinates()
         mimic = solver._mimic
-        coordinates = solver._rounding_coordinates
         criterion.round(
             solver._linear.k_global_scalar_bsr,
-            coordinates,
+            solver._coordinates,
             solver._complete_a,
             solver._linear._material_operator,
             rows=None if mimic is None else mimic.groups,
             absolute=None if mimic is None else solver._linear.k_global_scalar_absolute,
-            terms=[partial(producer.rounding, solver, coordinates) for producer in self.interactions],
         )
         # The assessment is read with the step's pending checks (the assembly's value checks before it).
         packet = iteration_device.assessment(solver, residual, reference, solver._checks)

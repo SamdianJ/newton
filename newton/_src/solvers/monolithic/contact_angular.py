@@ -664,6 +664,8 @@ class _AngularFriction:
                 device,
                 use_cuda_graph=use_cuda_graph,
                 force_terms=6,
+                # The rounding length moves the relative rotation angle, which every factor reads.
+                rounding_factors=3,
             )
             self.pool.candidates.count.fill_(self.count)
             for rows in (self.pool._identity, self.pool.energy, self.pool.residual, self.pool.force):

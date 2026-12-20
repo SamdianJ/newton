@@ -54,10 +54,6 @@ class Producer(Protocol):
 
     def coordinates(self, solver: Any, state: Any, out: Any) -> None: ...
 
-    def raise_coordinates(self, solver: Any, out: Any) -> None: ...
-
-    def rounding(self, solver: Any, coordinates: Any, magnitude: Any) -> None: ...
-
     def graph_buffers(self, solver: Any) -> tuple: ...
 
     def assemble(self, solver: Any, assembly: Any, dt: float) -> None: ...
@@ -277,88 +273,6 @@ def _material_coordinates(
             output[rows[r]] = wp.abs(theta[r - 3 * nv])
 
 
-@wp.kernel
-def _raise_coordinates(
-    count: wp.array[int],
-    supports: wp.array[int],
-    columns: wp.array[int],
-    rounding: wp.array[Any],
-    output: wp.array[Any],
-):
-    contact = wp.tid()
-    if contact >= count[0]:
-        return
-    begin, end = supports[contact], supports[contact + 1]
-    # Every factor of a contact shares its support columns; read the first.
-    for j in range(end - begin):
-        wp.atomic_max(output, columns[3 * begin + j], rounding[contact])
-
-
-@wp.kernel
-def _add_contact_rounding(
-    count: wp.array[int],
-    supports: wp.array[int],
-    factor_offsets: wp.array[int],
-    columns: wp.array[int],
-    values: wp.array[Any],
-    weights: wp.array[Any],
-    rounding: wp.array[Any],
-    coordinates: wp.array[Any],
-    components: int,
-    magnitude: wp.array[Any],
-):
-    # A contact's tangent entries w f_r f_c (one per weighted factor) multiply the length its rounding is read at:
-    # |B| |u| holds them at |u_c|, this adds |w f_r| sum_c |f_c| max(0, L - |u_c|) for L the contact's rounding
-    # length. Only the first ``components`` factors read it; other entries of the row keep |u|.
-    contact = wp.tid()
-    if contact >= count[0]:
-        return
-    length = rounding[contact]
-    k = supports[contact + 1] - supports[contact]
-    for component in range(components):
-        weight = wp.abs(weights[3 * contact + component])
-        begin = factor_offsets[3 * contact + component]
-        reach = type(length)(0.0)
-        for j in range(k):
-            reach += wp.abs(values[begin + j]) * wp.max(type(length)(0.0), length - coordinates[columns[begin + j]])
-        if weight * reach > type(length)(0.0):
-            for j in range(k):
-                wp.atomic_add(magnitude, columns[begin + j], weight * wp.abs(values[begin + j]) * reach)
-
-
-def _pool_raise(solver, pool, out):
-    """Raise each coordinate a pool's contacts read to its rounding length, for the representability of a step."""
-    records = pool.records
-    wp.launch(
-        _raise_coordinates,
-        records.rounding.size,
-        [records.count, records.support_offsets, records.factor_columns, records.rounding, out],
-        device=solver.model.device,
-    )
-
-
-def _pool_rounding(solver, pool, coordinates, magnitude, components):
-    """Add a pool's own entries at its contacts' rounding lengths to the rounding magnitude (``_add_contact_rounding``)."""
-    records = pool.records
-    wp.launch(
-        _add_contact_rounding,
-        records.rounding.size,
-        [
-            records.count,
-            records.support_offsets,
-            records.factor_offsets,
-            records.factor_columns,
-            records.factor_values,
-            records.factor_weights,
-            records.rounding,
-            coordinates,
-            components,
-            magnitude,
-        ],
-        device=solver.model.device,
-    )
-
-
 def _contact_geometry_message(solver, flags):
     """The failed contact check's [largest code, smallest key, reported code bits], naming identities out of
     order."""
@@ -410,15 +324,8 @@ class _Producer:
     def coordinates(self, solver, state, out):
         """Write ``|u|`` of the owned rows' coordinates as represented; a producer without rows writes none."""
 
-    def raise_coordinates(self, solver, out):
-        """Raise the coordinates this producer reads at a larger length (contact), for step representability."""
-
-    def rounding(self, solver, coordinates, magnitude):
-        """Add rounding of this producer's rows beyond its contributions and ``|B| |u|``."""
-
     def graph_buffers(self, solver):
-        """Every array ``magnitude``, ``coordinates`` and ``raise_coordinates`` read beyond the problem's own; it joins
-        the problem graph keys."""
+        """Every array ``magnitude`` and ``coordinates`` read beyond the problem's own; it joins the problem graph keys."""
         return ()
 
 
@@ -1298,25 +1205,16 @@ class ContactProducer(_Producer):
         """Contact evaluation already reports its geometry and capacity guards."""
 
     def magnitude(self, solver, out):
-        residual = (
-            solver._contact.pool.magnitude
-            if solver._contact._alignment_policy == "frozen"
-            else solver._contact.residual
-        )
+        pool = solver._contact.pool
+        residual = pool.magnitude if solver._contact._alignment_policy == "frozen" else solver._contact.residual
         wp.launch(_add_absolute, residual.size, [residual, out], device=solver.model.device)
-
-    def raise_coordinates(self, solver, out):
         # A contact's gap reads its local point, the step-start point plus the
-        # slip. Raise each coordinate it reads to the size whose rounding moves
-        # the gap as much as rounding that point. Raising (not adding) keeps
-        # the result independent of order.
-        _pool_raise(solver, solver._contact.pool, out)
-
-    def rounding(self, solver, coordinates, magnitude):
-        # That length rounds the gap, so it multiplies the gap factor's entries
-        # only. Friction reads the step-start load and the slip, a step
-        # increment: its entries and every other term of the row keep |u|.
-        _pool_rounding(solver, solver._contact.pool, coordinates, magnitude, 1)
+        # slip, whose rounding grows with its length. That length rounds the
+        # gap factor's entries only: friction reads the step-start load and the
+        # slip, a step increment, as every other term of the row does.
+        wp.launch(
+            _add_absolute, pool.rounding_magnitude.size, [pool.rounding_magnitude, out], device=solver.model.device
+        )
 
     def graph_buffers(self, solver):
         return solver._contact.buffers()
@@ -1391,20 +1289,14 @@ class _ClothContactProducer(_Producer):
         """Use discrete contact; continuous triangle paths are not guarded."""
 
     def magnitude(self, solver, out):
-        values = self.contact.pool.magnitude
-        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
-
-    def raise_coordinates(self, solver, out):
-        _pool_raise(solver, self.contact.pool, out)
-
-    def rounding(self, solver, coordinates, magnitude):
-        # The rounding length moves the gap: it multiplies the gap factor's entries only.
-        _pool_rounding(solver, self.contact.pool, coordinates, magnitude, 1)
+        # The pool's contributions, then its gap entries at the contacts' rounding lengths.
+        pool = self.contact.pool
+        for values in (pool.magnitude, pool.rounding_magnitude):
+            wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
 
     def graph_buffers(self, solver):
         pool = self.contact.pool
-        records = pool.records
-        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+        return (pool.magnitude, pool.rounding_magnitude)
 
     def assemble(self, solver, assembly, dt):
         self.contact.assemble(assembly)
@@ -1480,20 +1372,14 @@ class _CableContactProducer(_Producer):
         """Use discrete contact; continuous crossing paths are not guarded."""
 
     def magnitude(self, solver, out):
-        values = self.contact.pool.magnitude
-        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
-
-    def raise_coordinates(self, solver, out):
-        _pool_raise(solver, self.contact.pool, out)
-
-    def rounding(self, solver, coordinates, magnitude):
-        # The rounding length moves the gap: it multiplies the gap factor's entries only.
-        _pool_rounding(solver, self.contact.pool, coordinates, magnitude, 1)
+        # The pool's contributions, then its gap entries at the contacts' rounding lengths.
+        pool = self.contact.pool
+        for values in (pool.magnitude, pool.rounding_magnitude):
+            wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
 
     def graph_buffers(self, solver):
         pool = self.contact.pool
-        records = pool.records
-        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+        return (pool.magnitude, pool.rounding_magnitude)
 
     def assemble(self, solver, assembly, dt):
         self.contact.assemble(assembly)
@@ -1559,20 +1445,14 @@ class _AngularFrictionProducer(_Producer):
         """The body owners guard the rotation domain."""
 
     def magnitude(self, solver, out):
-        values = self.friction.pool.magnitude
-        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
-
-    def raise_coordinates(self, solver, out):
-        _pool_raise(solver, self.friction.pool, out)
-
-    def rounding(self, solver, coordinates, magnitude):
-        # The rounding length moves the relative rotation angle, which every factor reads.
-        _pool_rounding(solver, self.friction.pool, coordinates, magnitude, 3)
+        # The pool's contributions, then every factor's entries at the pairs' rounding lengths.
+        pool = self.friction.pool
+        for values in (pool.magnitude, pool.rounding_magnitude):
+            wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
 
     def graph_buffers(self, solver):
         pool = self.friction.pool
-        records = pool.records
-        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+        return (pool.magnitude, pool.rounding_magnitude)
 
     def assemble(self, solver, assembly, dt):
         self.friction.assemble(assembly)
@@ -1622,20 +1502,14 @@ class _TetContactProducer(_Producer):
         """Use discrete contact; continuous crossing paths are not guarded."""
 
     def magnitude(self, solver, out):
-        values = self.contact.pool.magnitude
-        wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
-
-    def raise_coordinates(self, solver, out):
-        _pool_raise(solver, self.contact.pool, out)
-
-    def rounding(self, solver, coordinates, magnitude):
-        # The rounding length moves the gap: it multiplies the gap factor's entries only.
-        _pool_rounding(solver, self.contact.pool, coordinates, magnitude, 1)
+        # The pool's contributions, then its gap entries at the contacts' rounding lengths.
+        pool = self.contact.pool
+        for values in (pool.magnitude, pool.rounding_magnitude):
+            wp.launch(_add_absolute, values.size, [values, out], device=solver.model.device)
 
     def graph_buffers(self, solver):
         pool = self.contact.pool
-        records = pool.records
-        return (pool.magnitude, records.count, records.support_offsets, records.factor_columns, records.rounding)
+        return (pool.magnitude, pool.rounding_magnitude)
 
     def assemble(self, solver, assembly, dt):
         self.contact.assemble(assembly)
@@ -1710,17 +1584,6 @@ def _declare_overloads():
         wp.overload(_contact_reaction, {"materials": wp.array[material], "residual": scalars, "forces": scalars})
         wp.overload(_particle_coordinates, {"x": vectors, "output": scalars})
         wp.overload(_material_coordinates, {"x": vectors, "theta": scalars, "output": scalars})
-        wp.overload(_raise_coordinates, {"rounding": scalars, "output": scalars})
-        wp.overload(
-            _add_contact_rounding,
-            {
-                "values": scalars,
-                "weights": scalars,
-                "rounding": scalars,
-                "coordinates": scalars,
-                "magnitude": scalars,
-            },
-        )
 
 
 _declare_overloads()

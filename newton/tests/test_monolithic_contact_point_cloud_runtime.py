@@ -152,12 +152,12 @@ def test_candidate_overflow_rollback(test, device, *, precision, graph):
                 np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 
 
-# Point-cloud pool records read by problem_coordinates; problem_summary reads pool.magnitude.
-_POOL_RECORDS = ("count", "support_offsets", "factor_columns", "rounding")
+# Point-cloud pool storage problem_summary reads: the contributions and the gap entries' rounding.
+_POOL_ROWS = ("magnitude", "rounding_magnitude")
 
 
 def test_problem_graph_keys_bind_point_cloud_storage(test, device):
-    """problem_summary and problem_coordinates pass the point-cloud pool storage they read to the graph key."""
+    """problem_summary passes the point-cloud pool storage it reads to the graph key."""
     _, solver = _scene(device=device)
     dt = 0.001
     state = solver.create_state(dt=dt)
@@ -172,12 +172,10 @@ def test_problem_graph_keys_bind_point_cloud_storage(test, device):
         solver.step(state, state, solver.create_control(), dt=dt)
     test.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
     pool = solver._cloth_contact.pool
-    named = {"magnitude": pool.magnitude, **{name: getattr(pool.records, name) for name in _POOL_RECORDS}}
+    named = {name: getattr(pool, name) for name in _POOL_ROWS}
     test.assertTrue(all(array.size for array in named.values()))
-    for segment in ("problem_summary", "problem_coordinates"):
-        with test.subTest(segment=segment):
-            missing = sorted(name for name, array in named.items() if array.ptr not in seen[segment])
-            test.assertEqual(missing, [])
+    missing = sorted(name for name, array in named.items() if array.ptr not in seen["problem_summary"])
+    test.assertEqual(missing, [])
 
 
 def test_problem_graphs_recapture_after_pool_reallocation(test, device, *, precision):
@@ -191,19 +189,16 @@ def test_problem_graphs_recapture_after_pool_reallocation(test, device, *, preci
         pool = solver._cloth_contact.pool
         captured = dict(solver._graphs.captures)
         # Keep the old arrays alive so a stale replay reads them rather than freed memory.
-        stale = (pool.magnitude, *(getattr(pool.records, name) for name in _POOL_RECORDS))
-        pool.magnitude = wp.clone(pool.magnitude)
-        for name in _POOL_RECORDS:
-            setattr(pool.records, name, wp.clone(getattr(pool.records, name)))
-        # NaN in the old magnitude fails a stale problem_summary replay; a stale problem_coordinates
-        # replay is caught by the capture count below and by the graph-key test.
-        stale[0].fill_(float("nan"))
+        stale = tuple(getattr(pool, name) for name in _POOL_ROWS)
+        for name in _POOL_ROWS:
+            setattr(pool, name, wp.clone(getattr(pool, name)))
+        # NaN in the old arrays fails a stale problem_summary replay.
+        for array in stale:
+            array.fill_(float("nan"))
         solver.step(state, state, solver.create_control(), dt=dt)
         test.assertFalse(solver.last_stats.rolled_back, solver.last_stats)
         if graph:
-            for name in ("problem_summary", "problem_coordinates"):
-                with test.subTest(segment=name):
-                    test.assertGreater(solver._graphs.captures[name], captured.get(name, 0))
+            test.assertGreater(solver._graphs.captures["problem_summary"], captured.get("problem_summary", 0))
         results[graph] = snapshot(state)
     for key, value in results[False].items():
         np.testing.assert_array_equal(results[True][key], value, err_msg=key)

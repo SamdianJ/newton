@@ -381,6 +381,7 @@ def _pool_types(dtype):
         r_local: wp.array[int]
         r_values: wp.array[dtype]
         a_values: wp.array[dtype]
+        g_values: wp.array[dtype]
         energy_count: wp.array[int]
         e_rows: wp.array[int]
         e_ids: wp.array[wp.uint64]
@@ -574,7 +575,12 @@ def _scan_counts(prefix: wp.array[wp.vec4i], records: Any, complete: bool):
 
 @wp.kernel
 def _write_contacts(
-    candidates: Any, records: Any, indices: wp.array[int], selected: wp.array[int], prefix: wp.array[wp.vec4i]
+    candidates: Any,
+    records: Any,
+    indices: wp.array[int],
+    selected: wp.array[int],
+    prefix: wp.array[wp.vec4i],
+    rounding_factors: int,
 ):
     index = wp.tid()
     if selected[index] == 0:
@@ -610,6 +616,9 @@ def _write_contacts(
             records.factor_columns[begin + j] = candidates.columns[i, j]
             records.factor_local[begin + j] = j
             records.factor_values[begin + j] = candidates.factors[i, component, j]
+    # The gap (and the first ``rounding_factors`` factors) read that length beyond the coordinates of the rows:
+    # each of their entries |w f_r f_c| adds its rounding at that length to row r.
+    length = records.rounding[contact]
     for j in range(k):
         slot = r_begin + j
         records.r_rows[slot] = candidates.columns[i, j]
@@ -617,6 +626,13 @@ def _write_contacts(
         records.r_local[slot] = j
         records.r_values[slot] = candidates.residual[i, j]
         records.a_values[slot] = wp.max(wp.abs(candidates.residual[i, j]), candidates.magnitude[i, j])
+        reached = candidates.rounding.dtype(0)
+        for component in range(rounding_factors):
+            reach = candidates.rounding.dtype(0)
+            for q in range(k):
+                reach += wp.abs(candidates.factors[i, component, q])
+            reached += wp.abs(candidates.weights[i, component] * candidates.factors[i, component, j]) * reach
+        records.g_values[slot] = reached * length
     for j in range(4):
         slot = 4 * contact + j
         if j < 2:
@@ -821,6 +837,7 @@ class _ContactPool:
         batch_capacity=None,
         force_terms=FORCE_TERMS,
         record_gap_and_force=False,
+        rounding_factors=1,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -830,6 +847,7 @@ class _ContactPool:
             ("max_support", max_support, 1, 2**31 - 1),
             ("identity_count", identity_count, 1, 2**64 - 1),
             ("force_terms", force_terms, 1, 2**31 - 1),
+            ("rounding_factors", rounding_factors, 1, 3),
         ):
             if (
                 isinstance(value, (bool, np.bool_))
@@ -922,6 +940,7 @@ class _ContactPool:
                 "factor_contact": ((3 * n,), wp.int32),
                 "rounding": ((n,), dtype),
                 "a_values": ((r,), dtype),
+                "g_values": ((r,), dtype),
                 "triplet_offsets": ((n + 1,), wp.int32),
                 "triplet_rows": ((t,), wp.int32),
                 "triplet_columns": ((t,), wp.int32),
@@ -943,7 +962,7 @@ class _ContactPool:
             for size, (_, scalar) in zip(sizes, (*candidate_spec.values(), *record_spec.values()), strict=True)
         )
         byte_count += 24 * b + 16 * p + (4 + native_bytes) * m
-        byte_count += row_count * native_bytes
+        byte_count += 2 * row_count * native_bytes  # magnitude and rounding magnitude
         byte_count += 12  # packed status
         if batch_capacity is not None:
             byte_count += 8 * m + 4 * b + 32
@@ -972,6 +991,9 @@ class _ContactPool:
         self.energy = _ContactRows(4, 4 * n, identity_count, 1, dtype, self.device)
         self.residual = _ContactRows(row_count, r, identity_count, k, dtype, self.device)
         self.magnitude = wp.zeros(row_count, dtype=dtype, device=self.device)
+        # Per row, the rounding of the records' own entries at their contacts' rounding lengths (``g_values``).
+        self.rounding_magnitude = wp.zeros(row_count, dtype=dtype, device=self.device)
+        self.rounding_factors = rounding_factors
         # Candidate overflow, dropped contacts and record flags of the last evaluation, as written
         # after a failed evaluation clears its outputs; callers read this one array. A batched
         # evaluation reports the overflow staged with its last batch: producers that stage
@@ -999,7 +1021,7 @@ class _ContactPool:
             for name in spec
         ]
         buffers.extend((self._active, self._selected, self._demands, self._prefix, self._zero_rows, self._zero_values))
-        buffers.extend((self.magnitude, self.status))
+        buffers.extend((self.magnitude, self.rounding_magnitude, self.status))
         for owner in (self._identity, self.energy, self.residual, self.force):
             buffers.extend(owner.buffers())
         if self._stream is not None:
@@ -1007,13 +1029,14 @@ class _ContactPool:
         return tuple(buffers)
 
     def _validate_storage(self):
-        if (
-            self.magnitude.shape != (self.row_count,)
-            or self.magnitude.dtype != self.dtype
-            or self.magnitude.device != self.device
-            or not self.magnitude.is_contiguous
-        ):
-            raise ValueError("Invalid contact magnitude storage")
+        for values in (self.magnitude, self.rounding_magnitude):
+            if (
+                values.shape != (self.row_count,)
+                or values.dtype != self.dtype
+                or values.device != self.device
+                or not values.is_contiguous
+            ):
+                raise ValueError("Invalid contact magnitude storage")
         if (
             self.status.shape != (3,)
             or self.status.dtype != wp.int32
@@ -1148,7 +1171,12 @@ class _ContactPool:
         array_scan(self._prefix, self._prefix)
         wp.launch(_scan_counts, 1, [self._prefix, out, complete], device=self.device)
         if m:
-            wp.launch(_write_contacts, m, [a, out, indices, self._selected, self._prefix], device=self.device)
+            wp.launch(
+                _write_contacts,
+                m,
+                [a, out, indices, self._selected, self._prefix, self.rounding_factors],
+                device=self.device,
+            )
         self._finish_records(indices, spans)
 
     def _finish_records(self, indices=None, spans=None):
@@ -1171,6 +1199,9 @@ class _ContactPool:
         self.residual._reduce_values(
             out.a_values, self.residual.capacity if spans is None else spans[2], self.magnitude
         )
+        self.residual._reduce_values(
+            out.g_values, self.residual.capacity if spans is None else spans[2], self.rounding_magnitude
+        )
         wp.launch(
             _pool_row_flags, 1, [out, self.energy.flags, self.residual.flags, self.force.flags], device=self.device
         )
@@ -1189,7 +1220,7 @@ class _ContactPool:
         outputs = [getattr(out, name) for name in self._specs[1] if name not in ("flags", "requested")]
         for owner in (self.energy, self.residual, self.force):
             outputs.extend((owner.result, owner.offsets))
-        outputs.append(self.magnitude)
+        outputs.extend((self.magnitude, self.rounding_magnitude))
         for values in outputs:
             if values.size:
                 workers = min(values.size, self.energy.BLOCK_SIZE)
@@ -1275,7 +1306,12 @@ class _ContactPool:
         array_scan(self._prefix, self._prefix)
         wp.launch(_scan_counts, 1, [self._prefix, out, False], device=self.device)
         if b:
-            wp.launch(_write_contacts, b, [a, out, indices, self._selected, self._prefix], device=self.device)
+            wp.launch(
+                _write_contacts,
+                b,
+                [a, out, indices, self._selected, self._prefix, self.rounding_factors],
+                device=self.device,
+            )
             wp.launch(_contact_batch_sources, b, [out, self._selected, self._prefix, base], device=self.device)
 
     def finish(self, *, _ordered_identities=False):

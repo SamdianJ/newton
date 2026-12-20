@@ -335,8 +335,8 @@ class Criterion:
         self.block.zero_()
         wp.launch(_group_reference, reference.size, [reference, self.groups, self.block], device=self.groups.device)
 
-    def round(self, matrix, coordinates, contributions, operator=None, *, rows=None, absolute=None, terms=()):
-        """Set rounding magnitudes to the summed absolute contributions plus ``|B| |u|`` and producer terms.
+    def round(self, matrix, coordinates, contributions, operator=None, *, rows=None, absolute=None):
+        """Set rounding magnitudes to the summed absolute contributions plus ``|B| |u|``.
 
         Args:
             matrix: Assembled physical tangent ``B`` (scalar BSR, unscaled).
@@ -346,8 +346,6 @@ class Criterion:
             rows: Rows whose ``|B|`` is taken from ``absolute`` instead of ``matrix.values``: rows into which other
                 rows were folded (mimic leaders), whose merged entries can cancel.
             absolute: Per entry of ``matrix``, the sum of |value| of the triplets merged into it.
-            terms: Callables ``term(magnitude)`` adding rounding that ``|B| |u|`` does not describe: a contact's
-                own entries times the length its gap reads beyond ``u``.
         """
         wp.launch(
             _rounding,
@@ -366,8 +364,6 @@ class Criterion:
             )
         if operator is not None:
             operator.add_abs_coordinates(coordinates, self.magnitude)
-        for term in terms:
-            term(self.magnitude)
         self.update(self.magnitude)
 
     def update(self, magnitude):
