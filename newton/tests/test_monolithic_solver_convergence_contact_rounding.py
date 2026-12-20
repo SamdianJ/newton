@@ -200,11 +200,53 @@ def _pool(solver, producer):
     return producer.contact.pool
 
 
+def _check_pool_rounding(test, solver, precision):
+    """Each pool row adds, per contact, |w f_r| sum_c |f_c| L for the first ``rounding_factors`` factors at the
+    contact's rounding length L, summed over contacts; an empty pool adds none. Returns the factor counts of the
+    pools holding contacts, by producer."""
+    factors = {}
+    for producer in solver._problem.interactions:
+        pool = _pool(solver, producer)
+        records = pool.records
+        count = int(records.count.numpy()[0])
+        supports = records.support_offsets.numpy()
+        offsets = records.factor_offsets.numpy()
+        columns = records.factor_columns.numpy()
+        values = np.abs(records.factor_values.numpy().astype(np.float64))
+        weights = np.abs(records.factor_weights.numpy().astype(np.float64))
+        lengths = records.rounding.numpy().astype(np.float64)
+        expected = np.zeros(pool.row_count)
+        for contact in range(count):
+            k = supports[contact + 1] - supports[contact]
+            for component in range(pool.rounding_factors):
+                begin = offsets[3 * contact + component]
+                f = values[begin : begin + k]
+                np.add.at(
+                    expected,
+                    columns[begin : begin + k],
+                    weights[3 * contact + component] * f * f.sum() * lengths[contact],
+                )
+        if not count:
+            test.assertEqual(float(np.abs(pool.rounding_magnitude.numpy()).max(initial=0.0)), 0.0, producer.name)
+            continue
+        factors[producer.name] = pool.rounding_factors
+        test.assertGreater(float(expected.max()), 0.0, producer.name)
+        tolerance = 1e-12 if precision == SolverMonolithic.Precision.FP64 else 1e-5
+        np.testing.assert_allclose(
+            pool.rounding_magnitude.numpy().astype(np.float64),
+            expected,
+            rtol=tolerance,
+            atol=tolerance * float(expected.max()),
+            err_msg=producer.name,
+        )
+    return factors
+
+
 def test_gap_rounding_matches_the_records(test, device):
-    """Each pool row adds, per contact, |w f_r| sum_c |f_c| L for the first ``rounding_factors`` factors (the gap; all
-    three for angular friction) at the contact's rounding length L, summed over contacts; other factors add none."""
+    """The pool rows of a sphere on a box (shape contact: the gap factor; angular friction: all three factors) and of
+    a cable resting on a cable (the gap factor) match a recomputation from the records."""
     for precision in PRECISIONS:
-        with test.subTest(precision=precision.value):
+        with test.subTest(precision=precision.value, scene="sphere"):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
             cfg = builder.ShapeConfig(density=0.0, mu=MU, mu_torsional=0.0, mu_rolling=MU_ROLLING)
             builder.add_shape_box(-1, xform=wp.transform(wp.vec3(0.0), wp.quat_identity()), hx=1.0, hy=1.0, hz=0.05)
@@ -215,9 +257,8 @@ def test_gap_rounding_matches_the_records(test, device):
             )
             builder.add_shape_sphere(link, radius=RADIUS, cfg=cfg)
             builder.add_articulation([builder.add_joint_free(link)])
-            model = builder.finalize(device=device)
             solver = SolverMonolithic(
-                model,
+                builder.finalize(device=device),
                 contact_stiffness=STIFFNESS,
                 friction_velocity_scale=0.001,
                 angular_friction_velocity_scale=0.1,
@@ -227,37 +268,22 @@ def test_gap_rounding_matches_the_records(test, device):
             state = solver.create_state(dt=DT)
             solver.step(state, state, solver.create_control(), dt=DT)
             test.assertFalse(solver.last_stats.rolled_back, solver.last_stats.failure_reason)
-            factors = {}
-            for producer in solver._problem.interactions:
-                pool = _pool(solver, producer)
-                factors[producer.name] = pool.rounding_factors
-                records = pool.records
-                count = int(records.count.numpy()[0])
-                supports = records.support_offsets.numpy()
-                offsets = records.factor_offsets.numpy()
-                columns = records.factor_columns.numpy()
-                values = np.abs(records.factor_values.numpy().astype(np.float64))
-                weights = np.abs(records.factor_weights.numpy().astype(np.float64))
-                lengths = records.rounding.numpy().astype(np.float64)
-                expected = np.zeros(pool.row_count)
-                for contact in range(count):
-                    k = supports[contact + 1] - supports[contact]
-                    for component in range(pool.rounding_factors):
-                        begin = offsets[3 * contact + component]
-                        f = values[begin : begin + k]
-                        cols = columns[begin : begin + k]
-                        np.add.at(expected, cols, weights[3 * contact + component] * f * f.sum() * lengths[contact])
-                test.assertGreater(count, 0, producer.name)
-                test.assertGreater(float(expected.max()), 0.0, producer.name)
-                tolerance = 1e-12 if precision == SolverMonolithic.Precision.FP64 else 1e-5
-                np.testing.assert_allclose(
-                    pool.rounding_magnitude.numpy().astype(np.float64),
-                    expected,
-                    rtol=tolerance,
-                    atol=tolerance * float(expected.max()),
-                    err_msg=producer.name,
-                )
-            test.assertEqual(factors, {"contact": 1, "angular_friction": 3})
+            test.assertEqual(_check_pool_rounding(test, solver, precision), {"contact": 1, "angular_friction": 3})
+        with test.subTest(precision=precision.value, scene="cable"):
+            points, chains = strands(count=12, overlap=0.0)
+            solver, state = cable_contact_solver(
+                points,
+                chains,
+                fixed=list(chains[0]),
+                gravity=(0.0, 0.0, -9.81),
+                config={"self": False, "inter": True},
+                precision=precision,
+                device=device,
+            )
+            for _ in range(3):
+                solver.step(state, state, solver.create_control(), dt=1e-3)
+                test.assertFalse(solver.last_stats.rolled_back, solver.last_stats.failure_reason)
+            test.assertEqual(_check_pool_rounding(test, solver, precision), {"cable_contact": 1})
 
 
 class TestMonolithicConvergenceContactRounding(unittest.TestCase):

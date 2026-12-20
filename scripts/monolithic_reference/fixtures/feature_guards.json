@@ -2314,11 +2314,13 @@
     ],
     "cuda": [
      "TestMonolithicCableFriction.test_lagged_planar_sliding_cuda",
+     "TestMonolithicCableFriction.test_published_sliding_force_fp32_cuda",
      "TestMonolithicCableFrictionGaps.test_step_size_change_reuses_the_graph_cuda",
      "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_converges_cuda",
      "TestMonolithicCableFrictionNearLimit.test_pull_just_above_the_limit_fp32_completes_cuda",
      "TestMonolithicCableFrictionPull.test_creep_below_the_limit_cuda",
      "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_completes_cuda",
+     "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp32_cuda",
      "TestMonolithicCableFrictionPull.test_slide_above_the_limit_fp64_cuda",
      "TestMonolithicCableFrictionReversal.test_reversed_slide_converges_cuda",
      "TestMonolithicCableFrictionReversal.test_reversed_slide_fp32_completes_cuda",
@@ -2641,8 +2643,8 @@
      "TestAngularFrictionLaw.test_tangent_is_the_gauss_newton_block",
      "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude",
      "TestAngularFrictionMagnitude.test_fp32_error_within_magnitude_when_turning_together",
-     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates",
-     "TestAngularFrictionMagnitude.test_pair_without_torsion_factor_does_not_raise_coordinates",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_has_a_rounding_length",
+     "TestAngularFrictionMagnitude.test_pair_without_torsion_factor_has_no_rounding_length",
      "TestAngularFrictionSolver.test_angular_failure_does_not_restart",
      "TestAngularFrictionSolver.test_checkpoint_identity",
      "TestAngularFrictionSolver.test_contact_start_failure_restarts_as_without_angular_friction",
@@ -2754,7 +2756,7 @@
      "TestAngularFrictionDevices.test_restart_paths_agree_cuda_graph",
      "TestAngularFrictionDevices.test_stiff_stick_converges_in_one_step_cuda_graph",
      "TestAngularFrictionLaw.test_single_pair_torque_cuda",
-     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_raises_coordinates_cuda",
+     "TestAngularFrictionMagnitude.test_pair_with_torsion_factor_has_a_rounding_length_cuda",
      "TestAngularFrictionSolver.test_coulomb_torque_per_step_cuda",
      "TestAngularKinematics.test_jacobian_matches_finite_differences_cuda",
      "TestAngularKinematics.test_relative_rotation_cuda",
@@ -4091,6 +4093,36 @@
     "daily": {
      "reason": "no job of its own: the daily's robot, cloth-point-cloud and tet jobs run masked samples under the frozen decision; P10c's E6 Sharpa trajectories (stage set) re-qualify it",
      "approved": "Claude 2026-12-19 (P10c PR-07, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "contact-rounding",
+   "stage": "P10c",
+   "unit": {
+    "cpu": [
+     "TestMonolithicConvergenceContactRounding.test_gap_rounding_matches_the_records_cpu",
+     "TestMonolithicConvergenceContactRounding.test_pulled_resting_cable_moves_cpu",
+     "TestMonolithicConvergenceContactRounding.test_resting_box_on_sphere_converges_without_twist_stall_cpu",
+     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicConvergenceContactRounding.test_gap_rounding_matches_the_records_cuda_0",
+     "TestMonolithicConvergenceContactRounding.test_pulled_resting_cable_moves_cuda_0",
+     "TestMonolithicConvergenceContactRounding.test_resting_box_on_sphere_converges_without_twist_stall_cuda_0",
+     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the contact rounding enters the FP32 tolerance of every contact-supported row, so the quick windows (Franka, Sharpa, both precisions) and every pr short E2E case with contact re-qualify it",
+     "approved": "Claude 2026-12-20 (P10c PR-08, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the angular-friction e3-roll and e3-incline-roll jobs are the full-length guard of the FP32 acceptance it fixes (P9f-TAU-01), and every daily contact job (cable, cloth, tet, rigid, robots) runs with it",
+     "approved": "Claude 2026-12-20 (P10c PR-08, pending user review)"
     }
    }
   }

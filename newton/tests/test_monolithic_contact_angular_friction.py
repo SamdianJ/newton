@@ -348,8 +348,8 @@ class TestAngularFrictionMagnitude(unittest.TestCase):
                 bound = 32 * eps * np.maximum(np.abs(phi32), angular32.rotation_magnitude.numpy().astype(np.float64))
                 self.assertTrue(np.all(np.abs(phi32 - phi64) <= bound))
 
-    def _check_pair_with_torsion_factor_raises_coordinates(self, device):
-        """A pair with a torsion factor raises its support coordinates to |a_phi| max_j |f0_j| / max_cj |f_cj| (the
+    def _check_pair_with_torsion_factor_has_a_rounding_length(self, device):
+        """A pair with a torsion factor has the rounding length |a_phi| max_j |f0_j| / max_cj |f_cj| (the coordinate
         size whose rounding moves phi by its magnitude), which is positive."""
         model, _ = resting_scene(device)
         for precision, rtol in ((SolverMonolithic.Precision.FP64, 1e-12), (SolverMonolithic.Precision.FP32, 1e-6)):
@@ -370,12 +370,12 @@ class TestAngularFrictionMagnitude(unittest.TestCase):
                 self.assertGreater(expected, 0.0)
                 self.assertAlmostEqual(float(candidates.rounding.numpy()[0]), expected, delta=rtol * expected)
 
-    def test_pair_with_torsion_factor_raises_coordinates(self):
-        self._check_pair_with_torsion_factor_raises_coordinates("cpu")
+    def test_pair_with_torsion_factor_has_a_rounding_length(self):
+        self._check_pair_with_torsion_factor_has_a_rounding_length("cpu")
 
     @unittest.skipUnless(CUDA, "CUDA unavailable")
-    def test_pair_with_torsion_factor_raises_coordinates_cuda(self):
-        self._check_pair_with_torsion_factor_raises_coordinates("cuda:0")
+    def test_pair_with_torsion_factor_has_a_rounding_length_cuda(self):
+        self._check_pair_with_torsion_factor_has_a_rounding_length("cuda:0")
 
     def test_fp32_error_within_magnitude_when_turning_together(self):
         """T15: two stacked boxes turning together by 1.2 rad: the R-R pair's phi cancels to rounding, and the FP32
@@ -413,9 +413,9 @@ class TestAngularFrictionMagnitude(unittest.TestCase):
         bound = 32 * eps * np.maximum(np.abs(energy32), c32.energy_magnitude.numpy()[:, 1].astype(np.float64))
         self.assertTrue(np.all(np.abs(energy32 - energy64) <= bound))
 
-    def test_pair_without_torsion_factor_does_not_raise_coordinates(self):
-        """A pair whose every column is perpendicular to the normal (a hinge about x against a z normal) writes no
-        coordinate rounding."""
+    def test_pair_without_torsion_factor_has_no_rounding_length(self):
+        """A pair whose every column is perpendicular to the normal (a hinge about x against a z normal) has no
+        rounding length."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         cfg = builder.ShapeConfig(mu=0.4, mu_torsional=0.01, mu_rolling=0.002)
         builder.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.05, cfg=cfg, label="ground")

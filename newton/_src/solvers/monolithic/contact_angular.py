@@ -435,7 +435,7 @@ def _angular_response(
     candidates.energy_magnitude[p, 1] = a_e
     # The pool divides the rounding by the largest first-factor value; the coordinate size whose rounding moves
     # phi by its magnitude is that magnitude over the largest factor value. A pair without a torsion factor
-    # (every column perpendicular to n) does not raise coordinates.
+    # (every column perpendicular to n) has no rounding length.
     if largest > zero:
         candidates.rounding[p] = wp.length(rotation_magnitude[p]) * first / largest
     # Torque on a: -(I + E_b) J_l^-T g (minus the gradient with respect to a's world rotation); b takes the opposite.
