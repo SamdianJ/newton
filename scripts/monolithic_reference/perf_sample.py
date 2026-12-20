@@ -13,8 +13,10 @@ package. The sample refuses a ``newton`` import from anywhere else.
 A ``quick`` item calls the checkout's own ``benchmark_robot_windows.run``: a whole warm-up window, then the same
 window timed from the frozen snapshot, with the frozen gates of both phases. A ``pr_e2e`` item runs the checkout's
 ``run_pr_e2e.run_case`` twice in this process, the first run as warm-up, and times the second by synchronized
-``SolverMonolithic.step`` calls. Both record the GPU-idle query, temperature, clocks and power at every phase
-boundary and the Warp module builds of each phase. ``--delay-ms`` sleeps inside every timed step: the timing
+``SolverMonolithic.step`` calls. A ``rigid`` item (spike S-008) builds a ``rigid_perf_cases`` case, runs a whole
+warm-up window and times the same window from t = 0 on the same solver, with completion as its gate
+(``run_rigid``). All kinds record the GPU-idle query, temperature, clocks and power at every phase boundary and
+the Warp module builds of each phase. ``--delay-ms`` sleeps inside every timed step: the timing
 negative control, never an acceptance sample.
 
 The step time of this host-bound solver also moves with CPU work that ``nvidia-smi`` does not show. Each phase end
@@ -48,6 +50,9 @@ SCENE_MODULES = (
     "profiling",
     "retained_assets",
     "run_pr_e2e",
+    "rigid_perf_cases",
+    "rigid_scenes",
+    "rigid_stack_scene",
 )
 ENV_FLAGS = ("CUDA_LAUNCH_BLOCKING", "WARP_CACHE_PATH", "CUDA_VISIBLE_DEVICES", "PYTHONPATH")
 #: Environment variables that can change timing; every one with these prefixes is recorded.
@@ -225,6 +230,7 @@ def identity(checkout):
         "scene_modules": modules,
         "quick_manifest_sha256": sha256(fixtures / "quick_cases_v1.json"),
         "pr_manifest_sha256": sha256(fixtures / "pr_e2e_cases_frozen_v1.json"),
+        "rigid_fixture_sha256": sha256(fixtures / "rigid_drop_scenes_v1.json"),
         "asset_root": str(data.resolve()),
         "asset_manifest_sha256": sha256(manifest) if manifest.is_file() else None,
         "frozen_inputs_sha256": sha256(inputs) if inputs.is_file() else None,
@@ -415,7 +421,98 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
     }
 
 
-KINDS = {"quick": run_quick, "pr_e2e": run_pr_e2e}
+#: Publication labels of a rigid window, as the pr cases count them.
+RIGID_LABELS = ("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE")
+
+
+def _rigid_window(run, steps, *, timed, delay_ms, timing):
+    """``steps`` synchronized steps of a rigid case from t = 0; stops after a rolled-back step. Returns the
+    publication counts and whether a contact evaluation was incomplete."""
+    import warp as wp  # noqa: PLC0415
+
+    from scripts.monolithic_reference.profiling import capture_count  # noqa: PLC0415
+
+    solver = run.solver
+    run.reset()
+    counts, tainted = dict.fromkeys(RIGID_LABELS, 0), False
+    for _ in range(steps):
+        captures = capture_count(solver)
+        wp.synchronize_device(solver.model.device)
+        start = time.perf_counter()
+        run.step()
+        wp.synchronize_device(solver.model.device)
+        if timed:
+            timing["seconds"].append(time.perf_counter() - start)
+            timing["captures"] += capture_count(solver) - captures
+            if delay_ms:
+                start = time.perf_counter()
+                time.sleep(delay_ms / 1000.0)
+                timing["seconds"][-1] += time.perf_counter() - start
+        stats = solver.last_stats
+        label = "CONVERGED" if stats.converged else "HARD_FAILURE" if stats.rolled_back else "STOPPED_ACCEPTED"
+        counts[label] += 1
+        tainted |= bool((stats.variational.get("contact_pool") or {}).get("tainted"))
+        tainted |= bool((stats.variational.get("contact_spatial") or {}).get("tainted"))
+        if label == "HARD_FAILURE":
+            break
+    return counts, tainted
+
+
+def run_rigid(item, output, delay_ms, boundaries):
+    """A ``rigid_perf_cases`` case (S-008): build and run a whole warm-up window, then time the same window from
+    t = 0 on the same solver by synchronized steps. ``item["steps"]`` (at most the case's full length) is the
+    window. The window's gate is completion: every step published, none rolled back, no incomplete contact
+    evaluation; a rigid case has no frozen physical gate here."""
+    from scripts.monolithic_reference import rigid_perf_cases  # noqa: PLC0415
+
+    device = item.get("device", "cuda:0")
+    counter, timing = BuildCounter(), {"seconds": [], "captures": 0}
+    patches = counter.install()
+    for p in patches:
+        p.start()
+    try:
+        boundary(counter, boundaries)
+        run = rigid_perf_cases.build(item["case"], device, item["precision"], graph=device.startswith("cuda"))
+        steps = int(item["steps"])
+        if not 1 <= steps <= run.steps:
+            raise ValueError(f"rigid item {item['case']}: {steps} steps, the case has 1 to {run.steps}")
+        phases = {"warmup": _rigid_window(run, steps, timed=False, delay_ms=0.0, timing=timing)}
+        boundary(counter, boundaries)
+        boundary(counter, boundaries)
+        phases["measured"] = _rigid_window(run, steps, timed=True, delay_ms=delay_ms, timing=timing)
+        boundary(counter, boundaries)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    gates = {
+        phase: "PASS" if counts["HARD_FAILURE"] == 0 and sum(counts.values()) == steps and not tainted else "FAIL"
+        for phase, (counts, tainted) in phases.items()
+    }
+    solver = run.solver
+    counts = phases["measured"][0]
+    return {
+        "expected_steps": steps,
+        "warmup_steps": sum(phases["warmup"][0].values()),
+        "steps": len(timing["seconds"]),
+        "seconds": sum(timing["seconds"]),
+        "step_seconds": timing["seconds"],
+        "captures": timing["captures"],
+        "counts": {"stopped_steps": counts["STOPPED_ACCEPTED"], "hard_failures": counts["HARD_FAILURE"]},
+        "publication_counts": counts,
+        "builds": {
+            "warmup": boundaries[1]["builds"] - boundaries[0]["builds"],
+            "measured": boundaries[3]["builds"] - boundaries[2]["builds"],
+        },
+        "gates": {**gates, "status": "PASS" if set(gates.values()) == {"PASS"} else "FAIL"},
+        "precision": precision_name(solver),
+        "graph": bool(solver.use_cuda_graph),
+        "pcg_mode": solver.pcg_mode.value,
+        "device": device,
+        "boundaries": boundaries,
+    }
+
+
+KINDS = {"quick": run_quick, "pr_e2e": run_pr_e2e, "rigid": run_rigid}
 SOLVER = "newton/_src/solvers/monolithic/"
 
 

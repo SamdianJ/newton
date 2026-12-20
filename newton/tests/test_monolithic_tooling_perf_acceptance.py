@@ -969,6 +969,24 @@ class TestPerfNoise(unittest.TestCase):
         r = Records(self)
         self.assertEqual(pa.noise([r.run("e1")])["verdict"], "REFUSED")
 
+    def test_noise_suite_and_freeze_of_a_protocol_without_e1(self):
+        """Protocol v3 (S-008) names its one A/A suite "noise" and judges only E2: its runs give delta and freeze."""
+        data = draft()
+        items = data["suites"]["e2"]["items"]
+        data["suites"] = {
+            "noise": {"items": items, "pairs": ["AA", "AA"]},
+            "e2": data["suites"]["e2"],
+            "negative-timing": data["suites"]["negative-timing"],
+        }
+        r = Records(self)
+        r.write_fixture(pa.DRAFT, data)
+        run = r.run("noise", r.draft, time=noise_time)
+        result = pa.noise([run])
+        self.assertEqual(result["verdict"], "PASS", result["findings"])
+        self.assertEqual(sorted(result["items"]), sorted(items))
+        frozen = pa.freeze([run])
+        self.assertEqual(sorted(frozen["delta"]), sorted(items))
+
 
 PARENT, CHILD = A_HEAD, "c" * 40
 

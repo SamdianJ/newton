@@ -1236,7 +1236,11 @@ class ContactProducer(_Producer):
         solver._contact.assemble_tangent(assembly)
 
     def publish(self, solver, state):
-        solver._variational["actor_contact_pairs"] = solver._contact.publish(state)
+        def pairs(published):
+            solver._variational["actor_contact_pairs"] = published
+
+        # The pair wrenches are read with the publication's checks and recorded when they are judged.
+        solver._contact.publish(state, solver._checks, pairs)
 
 
 class _ClothContactProducer(_Producer):
