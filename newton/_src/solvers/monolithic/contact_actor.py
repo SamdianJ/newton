@@ -12,7 +12,7 @@ from ...geometry import GeoType
 from ...geometry.sdf_texture import TextureSDFData
 from .articulation import _packed_column
 from .contact import _failure, _geometry_type
-from .contact_geometry import _shape64, _shape_hessian
+from .contact_geometry import _linear_gap, _shape64, _shape_hessian
 from .contact_roundoff import _abs_vector, analytic_geometry_magnitude, mesh_geometry_magnitude
 from .contact_smoothing import box_field
 from .rigid_pose import _rotation_step
@@ -275,15 +275,9 @@ def _actor_geometry(
     if incremental:
         y = start_y[key] + slip
     d, g = _shape64(types[target], scales[target], y, sdf_indices[target], table)
-    if incremental and (types[target] == GeoType.PLANE or types[target] == GeoType.BOX):
-        # A plane, and a box within one face region (one-hot gradient, the same at the step start and now), is
-        # linear in the local point: read the gap as the step-start gap plus the slip along that gradient. Read at
-        # the full local point the gap rounds at eps |y| at every iterate, a floor that Newton steps below it cannot
-        # move; this rounds the step-start gap once per step and the iterate's part at eps |slip|.
-        start_d, start_g = _shape64(types[target], scales[target], start_y[key], sdf_indices[target], table)
-        one_hot = wp.abs(g[0]) + wp.abs(g[1]) + wp.abs(g[2]) == type(d)(1.0)
-        if one_hot and start_g[0] == g[0] and start_g[1] == g[1] and start_g[2] == g[2]:
-            d = start_d + wp.dot(g, slip)
+    if incremental:
+        # Within a box face region the gap reads the step-start gap and the slip (see _linear_gap).
+        d = _linear_gap(types[target], scales[target], start_y[key], slip, d, g, sdf_indices[target], table)
     hessian = _shape_hessian(types[target], scales[target], y)
     if types[target] == GeoType.BOX and box_smoothing > type(box_smoothing)(0.0):
         d, g, hessian = box_field(scales[target], y, box_smoothing)

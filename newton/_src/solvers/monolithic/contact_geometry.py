@@ -135,6 +135,37 @@ def _shape64(geo: int, scale: Any, point: Any, index: int, table: wp.array[Textu
 
 
 @wp.func
+def _linear_gap(
+    geo: int,
+    scale: Any,
+    start_point: Any,
+    slip: Any,
+    value: Any,
+    gradient: Any,
+    index: int,
+    table: wp.array[TextureSDFData],
+):
+    """Return the gap at ``start_point + slip`` given its full evaluation ``value``, ``gradient``.
+
+    A box within one face region is linear in the local point: where the gradient is a signed unit axis, the same at
+    the step start and now (the box's exterior face region or the interior beside the nearest face, on the same side),
+    the gap is the step-start gap plus the slip along that axis. Read at the full local point the gap rounds at
+    eps |y| at every iterate, a floor that steps below it cannot move; this rounds the step-start gap once per step
+    and the iterate's part at eps |slip|. Elsewhere (edges, corners, a change of face or side, other shapes) it is
+    ``value``. A plane needs no branch: its gap is the local point's own coordinate.
+    """
+    if geo == GeoType.BOX:
+        start_value, start_gradient = _shape64(geo, scale, start_point, index, table)
+        one_hot = wp.abs(gradient[0]) + wp.abs(gradient[1]) + wp.abs(gradient[2]) == type(value)(1.0)
+        same = (
+            start_gradient[0] == gradient[0] and start_gradient[1] == gradient[1] and start_gradient[2] == gradient[2]
+        )
+        if one_hot and same:
+            return start_value + wp.dot(gradient, slip)
+    return value
+
+
+@wp.func
 def _shape_hessian(geo: int, scale: Any, point: Any):
     """Return the derivative of the ``_shape64`` gradient for closed-form fields [1/m].
 
