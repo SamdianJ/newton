@@ -1,0 +1,1 @@
+Read Monolithic contact gaps on a box face region as the step-start gap plus the slip along the face normal, so FP32 Newton steps below the rounding of the local point still move the gap; a settled FP32 box stack no longer stops at the Newton iteration limit.

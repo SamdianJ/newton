@@ -1,0 +1,1 @@
+Fix Monolithic line-search trials of rigid bodies and floating roots, which normalized the stored rotation step again at every trial and so moved the trial off the accepted iterate by up to an ulp in FP32; a zero-direction trial now reproduces the accepted pose exactly.

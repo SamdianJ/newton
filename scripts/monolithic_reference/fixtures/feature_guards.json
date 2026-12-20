@@ -4101,28 +4101,34 @@
    "stage": "P10c",
    "unit": {
     "cpu": [
+     "TestMonolithicContactLinearGap.test_linear_gap_reads_the_slip_within_a_face_region_cpu",
+     "TestMonolithicContactLinearGap.test_settled_fp32_stack_converges_cpu",
      "TestMonolithicConvergenceContactRounding.test_gap_rounding_matches_the_records_cpu",
      "TestMonolithicConvergenceContactRounding.test_pulled_resting_cable_moves_cpu",
      "TestMonolithicConvergenceContactRounding.test_resting_box_on_sphere_converges_without_twist_stall_cpu",
-     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cpu"
+     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cpu",
+     "TestMonolithicRigidPoseTrial.test_zero_direction_trial_keeps_the_accepted_pose_cpu"
     ],
     "cuda": [
+     "TestMonolithicContactLinearGap.test_linear_gap_reads_the_slip_within_a_face_region_cuda_0",
+     "TestMonolithicContactLinearGap.test_settled_fp32_stack_converges_cuda_0",
      "TestMonolithicConvergenceContactRounding.test_gap_rounding_matches_the_records_cuda_0",
      "TestMonolithicConvergenceContactRounding.test_pulled_resting_cable_moves_cuda_0",
      "TestMonolithicConvergenceContactRounding.test_resting_box_on_sphere_converges_without_twist_stall_cuda_0",
-     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cuda_0"
+     "TestMonolithicConvergenceContactRounding.test_rolling_sphere_feels_its_rolling_resistance_cuda_0",
+     "TestMonolithicRigidPoseTrial.test_zero_direction_trial_keeps_the_accepted_pose_cuda_0"
     ]
    },
    "pr": [],
    "daily": null,
    "exempt": {
     "pr": {
-     "reason": "no case of its own: the contact rounding enters the FP32 tolerance of every contact-supported row, so the quick windows (Franka, Sharpa, both precisions) and every pr short E2E case with contact re-qualify it",
-     "approved": "Claude 2026-12-20 (P10c PR-08, pending user review)"
+     "reason": "no case of its own: the contact rounding, the face-region linear gap and the unnormalized rigid trial step enter every FP32 contact-supported row, so the quick windows (Franka, Sharpa, both precisions) and every pr short E2E case with contact (rigid-stack-short and floating-hold among them) re-qualify them",
+     "approved": "Claude 2026-12-21 (P10c PR-08, pending user review)"
     },
     "daily": {
-     "reason": "no job of its own: the angular-friction e3-roll and e3-incline-roll jobs are the full-length guard of the FP32 acceptance it fixes (P9f-TAU-01), and every daily contact job (cable, cloth, tet, rigid, robots) runs with it",
-     "approved": "Claude 2026-12-20 (P10c PR-08, pending user review)"
+     "reason": "no job of its own: the angular-friction e3-roll and e3-incline-roll jobs are the full-length guard of the FP32 acceptance it fixes (P9f-TAU-01), the FP32 nightly rigid-stack-64 that of the stack convergence, and every daily contact job (cable, cloth, tet, rigid, robots) runs with it",
+     "approved": "Claude 2026-12-21 (P10c PR-08, pending user review)"
     }
    }
   }
