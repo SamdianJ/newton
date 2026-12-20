@@ -72,9 +72,12 @@ def _trial(
     if angle != type(alpha)(0.0):
         increment = wp.quat_from_axis_angle(dr / angle, angle)
     # Advance the exact step and the rotation from the step start, then form
-    # the pose from them once.
+    # the pose from them once. The rotation step is the product of the
+    # increments, not normalized again: an FP32 unit quaternion is not always
+    # a fixed point of normalize, so that would move a trial off the accepted
+    # iterate its linear model describes (a zero direction must reproduce it).
     out_step[i] = step[i] + alpha * dc
-    out_rotation_step[i] = wp.normalize(increment * rotation_step[i])
+    out_rotation_step[i] = increment * rotation_step[i]
     out_com[i] = tn[i] + out_step[i]
     out_rotation[i] = wp.normalize(out_rotation_step[i] * quat_n[i])
 
