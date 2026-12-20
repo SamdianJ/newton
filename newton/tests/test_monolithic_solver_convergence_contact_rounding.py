@@ -19,6 +19,13 @@ row tolerance exceeded the residual of a small load, and the inertial prediction
   increment, and multiplied by the length they still hid the rolling resistance.
 
 Both scenes take every FP32 step at iteration 0 before the fix; FP64 passes before and after.
+
+- Box on a sphere (mask policy): a 20 mm box (8 g) settles on a static 0.1 m sphere. The torque row about the contact
+  normal is balanced by cancelling sample torques; its reference residual is near zero, so its tolerance is the
+  absolute target plus the row's rounding. Under the guard and mask policies the shape contact reported only its
+  summed residual as that rounding, and once the contact lengths no longer multiplied the whole row, FP32 Newton
+  bounced on the twist row (its measured rounding 4 to 18 times the tolerance): 8 iterations in the third step. The
+  per-record magnitudes, summed before the samples cancel, now bound it under every policy.
 """
 
 import unittest
@@ -29,6 +36,8 @@ import warp as wp
 import newton
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cable_contact import cable_contact_solver, strands
+from newton.tests.test_monolithic_contact_negative_curvature import DENSITY, HALF
+from newton.tests.test_monolithic_contact_negative_curvature import RADIUS as SPHERE_RADIUS
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 PRECISIONS = (SolverMonolithic.Precision.FP64, SolverMonolithic.Precision.FP32)
@@ -136,6 +145,53 @@ def test_rolling_sphere_feels_its_rolling_resistance(test, device):
             )
 
 
+def box_on_sphere(device, precision):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_shape_sphere(
+        body=-1,
+        radius=SPHERE_RADIUS,
+        cfg=builder.ShapeConfig(margin=0.0, density=0.0, mu=0.5, has_particle_collision=False),
+    )
+    body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, SPHERE_RADIUS + HALF - 2e-4), wp.quat_identity()))
+    builder.add_articulation([builder.add_joint_free(body)])
+    builder.add_shape_box(
+        body,
+        hx=HALF,
+        hy=HALF,
+        hz=HALF,
+        cfg=builder.ShapeConfig(margin=0.0, density=DENSITY, mu=0.5, has_particle_collision=False),
+    )
+    model = builder.finalize(device=device)
+    return SolverMonolithic(
+        model,
+        precision=precision,
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e7,
+        friction_coefficient=0.5,
+        alignment_policy="mask",
+        publish_policy="current_iterate",
+        newton_max_iterations=20,
+    )
+
+
+def test_resting_box_on_sphere_converges_without_twist_stall(test, device):
+    """After the first (impact) step every step of the settling window converges within 3 Newton iterations."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision.value):
+            solver = box_on_sphere(device, precision)
+            state, control = solver.create_state(dt=1.0 / 120.0), solver.create_control()
+            iterations = []
+            for _ in range(12):
+                solver.step(state, state, control, dt=1.0 / 120.0)
+                stats = solver.last_stats
+                test.assertTrue(stats.converged, f"{stats.status.value}: {stats.failure_reason}")
+                iterations.append(int(stats.nonlinear_iterations))
+            test.assertLessEqual(max(iterations[1:]), 3, f"Newton iterations per step: {iterations}")
+            z = float(np.asarray(state.joint_q.numpy(), dtype=np.float64)[2])
+            test.assertGreater(z, SPHERE_RADIUS + HALF - 1e-3)
+
+
 def _pool(solver, producer):
     if producer.name == "contact":
         return solver._contact.pool
@@ -212,6 +268,7 @@ for _test in (
     test_pulled_resting_cable_moves,
     test_rolling_sphere_feels_its_rolling_resistance,
     test_gap_rounding_matches_the_records,
+    test_resting_box_on_sphere_converges_without_twist_stall,
 ):
     add_function_test(TestMonolithicConvergenceContactRounding, _test.__name__, _test, devices=get_test_devices())
 

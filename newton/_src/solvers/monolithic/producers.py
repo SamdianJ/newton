@@ -1205,9 +1205,10 @@ class ContactProducer(_Producer):
         """Contact evaluation already reports its geometry and capacity guards."""
 
     def magnitude(self, solver, out):
+        # Every policy: per row the records' max(|r|, first-order magnitude), summed before the samples cancel. A row
+        # the samples balance (the twist about a contact normal) otherwise held only its near-zero total.
         pool = solver._contact.pool
-        residual = pool.magnitude if solver._contact._alignment_policy == "frozen" else solver._contact.residual
-        wp.launch(_add_absolute, residual.size, [residual, out], device=solver.model.device)
+        wp.launch(_add_absolute, pool.magnitude.size, [pool.magnitude, out], device=solver.model.device)
         # A contact's gap reads its local point, the step-start point plus the
         # slip, whose rounding grows with its length. That length rounds the
         # gap factor's entries only: friction reads the step-start load and the
