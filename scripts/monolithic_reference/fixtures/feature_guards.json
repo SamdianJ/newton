@@ -1241,6 +1241,7 @@
      "TestMonolithicCableContact.test_diagnostics_off_and_on",
      "TestMonolithicCableContact.test_lateral_pull_over_a_pressed_strand_converges",
      "TestMonolithicCableContact.test_pool_tangent_is_the_residual_derivative",
+     "TestMonolithicCableContact.test_pressed_into_a_groove_settles",
      "TestMonolithicCableContact.test_projected_search_assembly_drops_the_curvature_blocks",
      "TestMonolithicCableContact.test_published_force_matches_the_reference"
     ],

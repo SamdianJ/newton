@@ -182,8 +182,27 @@ def pool_tangent(solver, state, steps, h=1e-9):
             moved[0][p, axis] += h
             moved[1][p, axis] -= h
             derivative[:, rows[p] + axis] = (residual(moved[0]) - residual(moved[1])) / (2 * h)
+    # Leave the records of the given steps.
+    residual(steps)
     window = np.ix_(active, active)
     return matrices[0][window], matrices[1][window], derivative[window]
+
+
+def positive_factors(records, size, *, negative=False):
+    """The sum of a contact pool's factor outer products with positive (or ``negative``) weight, ``size`` rows."""
+    count = int(records.count.numpy()[0])
+    offsets, supports = records.factor_offsets.numpy(), records.support_offsets.numpy()
+    columns, values = records.factor_columns.numpy(), records.factor_values.numpy().astype(float)
+    weights = records.factor_weights.numpy().astype(float)
+    matrix = np.zeros((size, size))
+    for factor in range(3 * count):
+        weight = weights[factor]
+        if (weight < 0) != negative or weight == 0:
+            continue
+        contact = factor // 3
+        span = slice(offsets[factor], offsets[factor] + supports[contact + 1] - supports[contact])
+        np.add.at(matrix, np.ix_(columns[span], columns[span]), weight * np.outer(values[span], values[span]))
+    return matrix
 
 
 def check_pool_tangent(test, device):
@@ -208,6 +227,11 @@ def check_pool_tangent(test, device):
             # The difference quotient's error is near 1e-9 of the largest entry here.
             np.testing.assert_allclose(signed, derivative, rtol=0, atol=1e-7 * scale)
             test.assertGreater(np.abs(projected - derivative).max(), 1e-2 * scale)
+            # The projected tangent is the positive-weight factor outer products alone.
+            records, rows = solver._cable_contact.pool.records, solver._cable_contact.rows.numpy()
+            active = [rows[p] + axis for p in range(len(rows)) if rows[p] >= 0 for axis in range(3)]
+            positive = positive_factors(records, solver._cable_contact.pool.row_count)[np.ix_(active, active)]
+            np.testing.assert_allclose(projected, positive, rtol=0, atol=1e-12 * scale)
             if name == "groove":
                 # Vertex pairs on the concave side carry their subtracted Gauss-Newton term (signed slot).
                 records = solver._cable_contact.pool.records
@@ -372,42 +396,90 @@ class TestMonolithicCableContact(unittest.TestCase):
 
     def test_projected_search_assembly_drops_the_curvature_blocks(self):
         """A projected search assembly appends the cable pool after the other producers' triplets and removes its
-        second-order blocks there: the signed and projected global matrices differ by exactly those blocks."""
+        second-order blocks and negative-weight factors there (pressed strands; a strand pressed into a fixed bend,
+        whose concave-side vertex pairs carry a negative Gauss-Newton term): the signed and projected global matrices
+        differ by exactly those."""
         import scipy.sparse as sparse
 
-        points, chains = strands(count=12, overlap=0.0004)
-        solver, state = cable_contact_solver(points, chains, config={"self": False, "inter": True})
-        solver.step(state, state, solver.create_control(), dt=1e-3)
-        self.assertEqual(solver.last_stats.status, SolverMonolithic.Status.SUCCESS)
-        size = solver._coordinates.size
-        solver._problem.evaluate_accepted(1e-3)
-        matrices = {}
-        for project in (False, True):
-            solver._assemble(0, project_contact=project)
-            bsr = solver._linear.k_global_scalar_bsr
-            offsets = bsr.offsets.numpy()[: size + 1]
-            matrices[project] = sparse.csr_matrix(
-                (bsr.values.numpy()[: offsets[size]].astype(float), bsr.columns.numpy()[: offsets[size]], offsets),
-                shape=(size, size),
-            ).toarray()
-        contact = solver._cable_contact
-        self.assertGreater(int(contact._append_base.numpy()[0]), 0)
-        records = contact.pool.records
-        count = int(records.count.numpy()[0])
-        blocks = np.zeros((size, size))
-        offsets, supports = records.triplet_offsets.numpy(), records.support_offsets.numpy()
-        weights = records.factor_weights.numpy().reshape(-1, 3)
-        rows, columns, values = (
-            getattr(records, n).numpy() for n in ("triplet_rows", "triplet_columns", "triplet_values")
-        )
-        for i in range(count):
-            width = supports[i + 1] - supports[i]
-            first = offsets[i] + int(np.count_nonzero(weights[i])) * width * width
-            np.add.at(
-                blocks, (rows[first : offsets[i + 1]], columns[first : offsets[i + 1]]), values[first : offsets[i + 1]]
+        scenes = (("strands", strands(count=12, overlap=0.0004), ()), ("groove", groove(), tuple(range(9, 18))))
+        for name, (points, chains), fixed in scenes:
+            solver, state = cable_contact_solver(points, chains, config={"self": False, "inter": True}, fixed=fixed)
+            solver.step(state, state, solver.create_control(), dt=1e-3)
+            size = solver._coordinates.size
+            solver._problem.evaluate_accepted(1e-3)
+            matrices = {}
+            for project in (False, True):
+                solver._assemble(0, project_contact=project)
+                bsr = solver._linear.k_global_scalar_bsr
+                offsets = bsr.offsets.numpy()[: size + 1]
+                matrices[project] = sparse.csr_matrix(
+                    (bsr.values.numpy()[: offsets[size]].astype(float), bsr.columns.numpy()[: offsets[size]], offsets),
+                    shape=(size, size),
+                ).toarray()
+            contact = solver._cable_contact
+            records = contact.pool.records
+            count = int(records.count.numpy()[0])
+            removed = positive_factors(records, size, negative=True)
+            offsets, supports = records.triplet_offsets.numpy(), records.support_offsets.numpy()
+            weights = records.factor_weights.numpy().reshape(-1, 3)
+            rows, columns, values = (
+                getattr(records, n).numpy() for n in ("triplet_rows", "triplet_columns", "triplet_values")
             )
-        self.assertGreater(np.abs(blocks).max(), 0.0)
-        np.testing.assert_allclose(matrices[False] - matrices[True], blocks, rtol=0, atol=1e-12 * np.abs(blocks).max())
+            for i in range(count):
+                width = supports[i + 1] - supports[i]
+                first = offsets[i] + int(np.count_nonzero(weights[i])) * width * width
+                span = slice(first, offsets[i + 1])
+                np.add.at(removed, (rows[span], columns[span]), values[span])
+            with self.subTest(scene=name):
+                self.assertEqual(solver.last_stats.status, SolverMonolithic.Status.SUCCESS)
+                self.assertGreater(int(contact._append_base.numpy()[0]), 0)
+                self.assertGreater(np.abs(removed).max(), 0.0)
+                if name == "groove":
+                    self.assertGreater(np.count_nonzero(weights[:count, 1] < 0), 0)
+                np.testing.assert_allclose(
+                    matrices[False] - matrices[True], removed, rtol=0, atol=1e-12 * np.abs(removed).max()
+                )
+
+    def test_pressed_into_a_groove_settles(self):
+        """A strand pressed by 1 N across four fixed V-bent cables (bends of 20 degrees, the concave side) settles with
+        every step converging in at most 6 iterations, in FP64 and FP32. Without the concave vertex pairs' and the
+        distances' second-order terms FP64 used 15-16 and FP32 up to 9."""
+        n, m = 9, 12
+        s = 0.006 * (np.arange(n) - (n - 1) / 2)
+        straight = np.column_stack([np.full(m, 0.0003), 0.006 * (np.arange(m) - (m - 1) / 2), np.full(m, 2 * R + 2e-4)])
+        cradles = [
+            np.column_stack([s, np.full(n, y), np.abs(s) * np.tan(np.radians(10.0))])
+            for y in (-0.02, -0.0067, 0.0067, 0.02)
+        ]
+        points = np.vstack([straight, *cradles])
+        chains = [range(m)] + [range(m + k * n, m + (k + 1) * n) for k in range(4)]
+        upper, lower = list(range(m)), list(range(m, m + 4 * n))
+        for precision in self.precisions:
+            solver, state = cable_contact_solver(
+                points,
+                chains,
+                fixed=lower,
+                config={"self": False, "inter": True},
+                newton_max_iterations=40,
+                precision=precision,
+            )
+            mass = solver.model.particle_mass.numpy().astype(np.float64)
+            force = np.zeros_like(state.particle_q.numpy())
+            force[upper, 2] = -1.0 * mass[upper] / mass[upper].sum()
+            control = solver.create_control()
+            iterations = []
+            for _ in range(10):
+                state.particle_f.assign(force)
+                solver.step(state, state, control, dt=1e-3)
+                self.assertEqual(solver.last_stats.status, SolverMonolithic.Status.SUCCESS)
+                iterations.append(solver.last_stats.nonlinear_iterations)
+                state.particle_qd.zero_()
+                solver.reset_state(state, dt=1e-3)
+            with self.subTest(precision=precision.value):
+                self.assertLessEqual(max(iterations), 6, iterations)
+                # Resting in the grooves, above the cradles' crowns (the strand neither sank through nor rose).
+                height = state.particle_q.numpy()[upper, 2].astype(float)
+                self.assertTrue(np.all((height > 0.0) & (height < 2 * R)), height)
 
     def test_gauge_decision_is_unchanged_by_contact(self):
         """At the step's first evaluation the twist residual and the gauge decision equal those without contact."""
