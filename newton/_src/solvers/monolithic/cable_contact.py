@@ -294,10 +294,22 @@ def _respond(
         if along[0] != zero or along[1] != zero or along[2] != zero:
             ends = int(1)
     else:
-        # The vertex between this incoming segment and the next one.
-        status, energy, ga, gb, g1, normal = cable_vertex_response(
-            xa, xb, _relative(start, steps, d, a), xi, weight, radius_sum, stiffness, smoothing
+        # The vertex between this incoming segment c -> d and the next one d -> e.
+        # The adjacent segments decide only where the subtracted term carries a tangent; the energy reads the vertex.
+        e = tables.seg_b[tables.seg_next[target]]
+        status, energy, ga, gb, g1, normal, coefficient, curvature, lateral, tilt = cable_vertex_response(
+            xa,
+            xb,
+            _relative(start, steps, c, a),
+            _relative(start, steps, d, a),
+            _relative(start, steps, e, a),
+            xi,
+            weight,
+            radius_sum,
+            stiffness,
+            smoothing,
         )
+        c1 = -one
     if status != 0:
         wp.atomic_max(flags, 0, status)
         return
@@ -351,7 +363,9 @@ def _respond(
         )
         force_count = 12
     else:
-        support = _write_slot(candidates, i, 2, support, d, rows[d], g1, zero, normal, lateral, tilt, along)
+        support = _write_slot(
+            candidates, i, 2, support, d, rows[d], g1, c1, normal, c1 * lateral, c1 * tilt, c1 * along
+        )
     segments = wp.uint64(tables.seg_a.shape[0])
     candidates.identities[i] = wp.uint64(sample) * (wp.uint64(2) * segments) + wp.uint64(target)
     if kind != 0:
@@ -365,6 +379,13 @@ def _respond(
     candidates.weights[i, 0] = coefficient
     candidates.weights[i, 1] = zero
     candidates.weights[i, 2] = zero
+    if kind != 0:
+        # A vertex pair's subtracted Gauss-Newton term is negative: the second slot carries it, whose weight may be
+        # signed (friction never reaches a vertex pair); the normal slot's must not be.
+        candidates.weights[i, 0] = zero
+        candidates.weights[i, 1] = coefficient
+        for j in range(support):
+            candidates.factors[i, 1, j] = candidates.factors[i, 0, j]
     candidates.curvature[i] = curvature
     candidates.rounding[i] = rounding + radius_sum
     # Diagnostics: channel 0 between cables, 1 within one cable. The gradient on the sample is

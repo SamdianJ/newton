@@ -1240,6 +1240,8 @@
      "TestContactPool.test_curvature_blocks_and_their_projection_cpu",
      "TestMonolithicCableContact.test_diagnostics_off_and_on",
      "TestMonolithicCableContact.test_lateral_pull_over_a_pressed_strand_converges",
+     "TestMonolithicCableContact.test_pool_tangent_is_the_residual_derivative",
+     "TestMonolithicCableContact.test_projected_search_assembly_drops_the_curvature_blocks",
      "TestMonolithicCableContact.test_published_force_matches_the_reference"
     ],
     "cuda": [
@@ -1280,6 +1282,7 @@
      "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_eager_cuda_0",
      "TestCableContactRuntime.test_used_shift_is_reported_per_step_fp64_graph_cuda_0",
      "TestContactPool.test_curvature_blocks_and_their_projection_cuda_0",
+     "TestMonolithicCableContactCUDA.test_pool_tangent_is_the_residual_derivative",
      "TestMonolithicCableContactCUDA.test_published_forces_match_the_reference"
     ]
    },

@@ -25,14 +25,14 @@ radius (the hemispherical tip). Counting is one way: inside a cable only a lower
 edge index samples a higher segment index, between cables only the lower cable
 index samples.
 
-The gradient is exact. The tangent is the Gauss-Newton term w phi'' (c n)(c n)^T
-of each segment pair with c = (1 - xi, xi, -(1 - t), -t); every coefficient is
-non-negative. A vertex pair has no tangent term: a segment that clamps to a
-vertex whose pair is counted drops its own term instead (the outgoing segment
-only when the incoming one does not clamp there too). A clamped segment's term
-equals the vertex term, so on a straight line and on the convex side the tangent
-is that of the distance to the polyline; on the concave side the subtracted
-vertex term is left out.
+The gradient is exact. The reference tangent is the Gauss-Newton part of the
+solver's: the term w phi'' (c n)(c n)^T of each segment pair with
+c = (1 - xi, xi, -(1 - t), -t), every coefficient non-negative, where a segment
+that clamps to a vertex whose pair is counted drops its own term (the outgoing
+segment only when the incoming one does not clamp there too). The solver adds the
+distance's second-order term and, on the concave side, the vertex pairs' subtracted
+Hessian (``cable_contact_geometry``); tests check those against differences of
+the gradient.
 This module never imports the solver; tests compare the Warp kernels with it.
 """
 

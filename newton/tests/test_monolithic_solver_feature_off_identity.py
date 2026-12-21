@@ -126,7 +126,7 @@ EXPECTED = {
         "cable-contact-e4": {
             "contact_count": 37248,
             "contact_triplet_capacity": 7300608,
-            "digest": "94c37565c956e151facd8b81da7de699cbb3e65b720b40e86d15252ba781419e",
+            "digest": "f38b5c47b477d83b512c5979212a51fbdc14a2737c4dfe912fac3e548e22cc64",
             "layout": "2f29926ddc9628ed021dc8b06d0de6cd066d666772dab7440e951c80b0ec5cf5",
             "pair_kinds": ["cable-shape"],
             "producers": [
@@ -222,7 +222,7 @@ EXPECTED = {
         "cable-contact-e4": {
             "contact_count": 37248,
             "contact_triplet_capacity": 7300608,
-            "digest": "94c37565c956e151facd8b81da7de699cbb3e65b720b40e86d15252ba781419e",
+            "digest": "f38b5c47b477d83b512c5979212a51fbdc14a2737c4dfe912fac3e548e22cc64",
             "layout": "2f29926ddc9628ed021dc8b06d0de6cd066d666772dab7440e951c80b0ec5cf5",
             "pair_kinds": ["cable-shape"],
             "producers": [

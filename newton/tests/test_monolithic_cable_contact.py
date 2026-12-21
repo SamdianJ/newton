@@ -3,6 +3,7 @@
 
 """Cable self and inter-cable contact through the public coupled solver."""
 
+import itertools
 import tempfile
 import unittest
 from pathlib import Path
@@ -123,6 +124,97 @@ def hairpin_and_helix(pitch=0.0045):
     return np.vstack([points, helix]), [range(len(points)), range(len(points), len(points) + len(helix))]
 
 
+def crossing(degrees=60.0, count=10, overlap=0.0004):
+    """Two straight cables, the second laid across the first at ``degrees`` with the given overlap."""
+    s = L * (np.arange(count) - (count - 1) / 2)
+    lower = np.column_stack([s, np.zeros(count), np.zeros(count)])
+    c, si = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+    upper = np.column_stack([s * c + 0.0011, s * si + 0.0007, np.full(count, 2 * R - overlap)])
+    return np.vstack([lower, upper]), [range(count), range(count, 2 * count)]
+
+
+def groove(degrees=20.0, count=9, overlap=0.0004):
+    """A straight cable pressed across the inside of a cable bent by ``2 * degrees`` at its middle vertex: samples
+    near the bend project inside both arms (the concave side)."""
+    s = 0.006 * (np.arange(count) - (count - 1) / 2)
+    straight = np.column_stack([np.full(count, 0.0003), s, np.full(count, 2 * R - overlap)])
+    vee = np.column_stack([s, np.zeros(count), np.abs(s) * np.tan(np.radians(degrees))])
+    return np.vstack([straight, vee]), [range(count), range(count, 2 * count)]
+
+
+def pool_tangent(solver, state, steps, h=1e-9):
+    """The cable contact pool's signed and projected tangents and the central difference of its residual over the
+    step displacements of the free particles, on those rows (FP64)."""
+    from newton._src.solvers.monolithic.contact_pipeline import _remove_negative_factors  # noqa: PLC0415
+
+    contact = solver._cable_contact
+    contact.begin_step(state)
+    rows = contact.rows.numpy()
+    size = contact.pool.row_count
+
+    def residual(values):
+        contact.evaluate(wp.array(values, dtype=wp.vec3d, device=solver.model.device), 1e-3)
+        if int(contact.flags.numpy()[0]) != 0:
+            raise AssertionError("cable contact evaluation failed")
+        return contact.pool.residual.result.numpy().astype(float)
+
+    residual(steps)
+    records = contact.pool.records
+    count = int(records.triplet_count.numpy()[0])
+    values = records.triplet_values.numpy()
+    projected = wp.array(values, dtype=wp.float64, device=solver.model.device)
+    zero = wp.zeros(1, dtype=int, device=solver.model.device)
+    wp.launch(_remove_negative_factors, 32, [records, projected, zero, zero, 1], device=solver.model.device)
+    matrices = []
+    for triplets in (values, projected.numpy()):
+        matrix = np.zeros((size, size))
+        np.add.at(
+            matrix, (records.triplet_rows.numpy()[:count], records.triplet_columns.numpy()[:count]), triplets[:count]
+        )
+        matrices.append(matrix)
+    active = [rows[p] + axis for p in range(len(rows)) if rows[p] >= 0 for axis in range(3)]
+    derivative = np.zeros((size, size))
+    for p in range(len(rows)):
+        if rows[p] < 0:
+            continue
+        for axis in range(3):
+            moved = [steps.copy(), steps.copy()]
+            moved[0][p, axis] += h
+            moved[1][p, axis] -= h
+            derivative[:, rows[p] + axis] = (residual(moved[0]) - residual(moved[1])) / (2 * h)
+    window = np.ix_(active, active)
+    return matrices[0][window], matrices[1][window], derivative[window]
+
+
+def check_pool_tangent(test, device):
+    """FP64 cable contact pools at a random step: the assembled tangent (the production response, slots and pool)
+    equals the central difference of the pool residual over the free particles' steps. Cables crossing at 60
+    degrees (pairs inside their segment, with tilt), parallel strands with fixed particles, a hairpin (self contact,
+    straight and convex vertices) and a straight cable pressed into a bend (the concave side, where the vertex pair
+    carries its subtracted Hessian). The projected tangent (the Gauss-Newton part) does not."""
+    scenes = {
+        "crossing": (*crossing(), {"self": False, "inter": True}, ()),
+        "parallel-fixed": (*strands(count=8), {"self": False, "inter": True}, tuple(range(4))),
+        "hairpin": (*hairpin(leg=10), {"self": True, "inter": False}, ()),
+        "groove": (*groove(), {"self": False, "inter": True}, ()),
+    }
+    for name, (points, chains, config, fixed) in scenes.items():
+        with test.subTest(scene=name):
+            solver, state = cable_contact_solver(points, chains, config=config, fixed=fixed, device=device)
+            steps = np.random.default_rng(0).normal(scale=2e-5, size=(len(points), 3))
+            signed, projected, derivative = pool_tangent(solver, state, steps)
+            scale = np.abs(derivative).max()
+            test.assertGreater(scale, 0.0)
+            # The difference quotient's error is near 1e-9 of the largest entry here.
+            np.testing.assert_allclose(signed, derivative, rtol=0, atol=1e-7 * scale)
+            test.assertGreater(np.abs(projected - derivative).max(), 1e-2 * scale)
+            if name == "groove":
+                # Vertex pairs on the concave side carry their subtracted Gauss-Newton term (signed slot).
+                records = solver._cable_contact.pool.records
+                weights = records.factor_weights.numpy().reshape(-1, 3)[: int(records.count.numpy()[0])]
+                test.assertGreater(np.count_nonzero(weights[:, 1] < 0), 0)
+
+
 def reference_gradient(solver, rest, chains, positions, *, stiffness=1e5, smoothing=1e-4):
     """FP64 reference energy and gradient over every allowed pair at ``positions``.
 
@@ -238,18 +330,22 @@ class TestMonolithicCableContact(unittest.TestCase):
                         self.assertGreater(np.abs(force[list(chain)]).max(), 0.1 * scale)
 
     def test_lateral_pull_over_a_pressed_strand_converges(self):
-        """A strand pressed by 3.5 N onto a fixed parallel one and pulled sideways rolls around its crown (FP64). The
-        pair tangent carries the distance's second-order term, whose negative lateral stiffness -N / d the
-        Gauss-Newton tangent lacked: Newton then contracted by about 0.85 per iterate and used all 40 (P9f-NRM-01).
-        Frictionless and with sliding friction alike, the step now converges quadratically."""
+        """A strand pressed by 3.5 N onto a fixed parallel one and pulled sideways rolls around its crown. The pair
+        tangent carries the distance's second-order term, whose negative lateral stiffness -N / d the Gauss-Newton
+        tangent lacked: Newton then contracted by about 0.85 per iterate and used all 40 in FP64, 38 frictionless
+        and all 40 with friction in FP32 (P9f-NRM-01). Frictionless and with sliding friction alike, in both
+        precisions, the step now converges quadratically (FP64 4 and 9 iterations, FP32 3 and 9)."""
         press, dt = 3.5, 1e-3
-        for friction, pull, limit in ((0.0, 0.1, 6), (0.35, 1.1, 12)):
+        cases = itertools.product(self.precisions, ((0.0, 0.1, 6), (0.35, 1.1, 12)))
+        for precision, (friction, pull, limit) in cases:
             points, chains = strands(count=12, overlap=0.0)
             lower, upper = list(chains[0]), list(chains[1])
             config = {"self": False, "inter": True}
             if friction:
                 config.update(friction_coefficient=friction, friction_velocity_scale=0.01)
-            solver, state = cable_contact_solver(points, chains, fixed=lower, config=config, newton_max_iterations=40)
+            solver, state = cable_contact_solver(
+                points, chains, fixed=lower, config=config, newton_max_iterations=40, precision=precision
+            )
             mass = solver.model.particle_mass.numpy().astype(np.float64)
             share = mass[upper] / mass[upper].sum()
             force = np.zeros_like(state.particle_q.numpy())
@@ -264,10 +360,54 @@ class TestMonolithicCableContact(unittest.TestCase):
             state.particle_f.assign(force)
             solver.step(state, state, control, dt=dt)
             stats = solver.last_stats
-            with self.subTest(friction=friction):
+            with self.subTest(precision=precision.value, friction=friction):
                 message = f"{stats.status.value} after {stats.nonlinear_iterations} iterations"
                 self.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS, message)
                 self.assertLessEqual(stats.nonlinear_iterations, limit, message)
+
+    def test_pool_tangent_is_the_residual_derivative(self):
+        """FP64 cable contact pools at a random step: the assembled tangent equals the residual's difference
+        (``check_pool_tangent``)."""
+        check_pool_tangent(self, "cpu")
+
+    def test_projected_search_assembly_drops_the_curvature_blocks(self):
+        """A projected search assembly appends the cable pool after the other producers' triplets and removes its
+        second-order blocks there: the signed and projected global matrices differ by exactly those blocks."""
+        import scipy.sparse as sparse
+
+        points, chains = strands(count=12, overlap=0.0004)
+        solver, state = cable_contact_solver(points, chains, config={"self": False, "inter": True})
+        solver.step(state, state, solver.create_control(), dt=1e-3)
+        self.assertEqual(solver.last_stats.status, SolverMonolithic.Status.SUCCESS)
+        size = solver._coordinates.size
+        solver._problem.evaluate_accepted(1e-3)
+        matrices = {}
+        for project in (False, True):
+            solver._assemble(0, project_contact=project)
+            bsr = solver._linear.k_global_scalar_bsr
+            offsets = bsr.offsets.numpy()[: size + 1]
+            matrices[project] = sparse.csr_matrix(
+                (bsr.values.numpy()[: offsets[size]].astype(float), bsr.columns.numpy()[: offsets[size]], offsets),
+                shape=(size, size),
+            ).toarray()
+        contact = solver._cable_contact
+        self.assertGreater(int(contact._append_base.numpy()[0]), 0)
+        records = contact.pool.records
+        count = int(records.count.numpy()[0])
+        blocks = np.zeros((size, size))
+        offsets, supports = records.triplet_offsets.numpy(), records.support_offsets.numpy()
+        weights = records.factor_weights.numpy().reshape(-1, 3)
+        rows, columns, values = (
+            getattr(records, n).numpy() for n in ("triplet_rows", "triplet_columns", "triplet_values")
+        )
+        for i in range(count):
+            width = supports[i + 1] - supports[i]
+            first = offsets[i] + int(np.count_nonzero(weights[i])) * width * width
+            np.add.at(
+                blocks, (rows[first : offsets[i + 1]], columns[first : offsets[i + 1]]), values[first : offsets[i + 1]]
+            )
+        self.assertGreater(np.abs(blocks).max(), 0.0)
+        np.testing.assert_allclose(matrices[False] - matrices[True], blocks, rtol=0, atol=1e-12 * np.abs(blocks).max())
 
     def test_gauge_decision_is_unchanged_by_contact(self):
         """At the step's first evaluation the twist residual and the gauge decision equal those without contact."""
@@ -508,6 +648,10 @@ class TestMonolithicCableContact(unittest.TestCase):
 
 @unittest.skipUnless(wp.is_cuda_available(), "CUDA unavailable")
 class TestMonolithicCableContactCUDA(unittest.TestCase):
+    def test_pool_tangent_is_the_residual_derivative(self):
+        """The CPU test's scenes on CUDA (``check_pool_tangent``)."""
+        check_pool_tangent(self, "cuda:0")
+
     def test_published_forces_match_the_reference(self):
         """On CUDA with production PCG and CUDA graphs, inter-cable (pressed strands) and self contact (hairpin)
         forces are minus the reference gradient at the published positions, balanced and torque-free."""

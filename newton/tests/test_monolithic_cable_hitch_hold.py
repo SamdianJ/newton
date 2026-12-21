@@ -36,19 +36,19 @@ def hold_step(precision, scratch):
     solver, state, mass = cable_hitch.make_solver(
         LockingHitch().initial_points, "cuda:0", recipe, method, "lock", precision=precision, use_cuda_graph=True
     )
-    path = CHECKPOINT
-    if precision == "fp64":
-        # The same state values in FP64: every field the FP64 checkpoint stores in float64, and its identity.
-        template_path = Path(scratch) / "template.npz"
-        solver.save_checkpoint(state, template_path)
-        template, data = dict(np.load(template_path)), dict(np.load(CHECKPOINT))
-        for key, value in data.items():
-            if template[key].dtype == np.float64:
-                data[key] = value.astype(np.float64)
-        for key in ("history.config_digest", "history.precision"):
-            data[key] = template[key]
-        path = Path(scratch) / "fp64.npz"
-        np.savez(path, **data)
+    # The recorded state values under this configuration's identity: the configuration digest also binds the
+    # cable contact's tangent rule, which changes the Newton path but not what the state means. In FP64 every
+    # field the FP64 checkpoint stores in float64 is converted.
+    template_path = Path(scratch) / f"template-{precision}.npz"
+    solver.save_checkpoint(state, template_path)
+    template, data = dict(np.load(template_path)), dict(np.load(CHECKPOINT))
+    for key, value in data.items():
+        if template[key].dtype == np.float64:
+            data[key] = value.astype(np.float64)
+    for key in ("history.config_digest", "history.precision"):
+        data[key] = template[key]
+    path = Path(scratch) / f"{precision}.npz"
+    np.savez(path, **data)
     solver.load_checkpoint(state, path)
     velocity = state.particle_qd.numpy().astype(np.float64)
     load = recipe["load"]

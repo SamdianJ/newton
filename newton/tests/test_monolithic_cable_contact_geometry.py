@@ -78,7 +78,9 @@ def _segments(
 def _vertices(
     xa: wp.array[Any],
     xb: wp.array[Any],
+    incoming: wp.array[Any],
     vertex: wp.array[Any],
+    outgoing: wp.array[Any],
     xi: wp.array[Any],
     weight: wp.array[Any],
     radius_sum: wp.array[Any],
@@ -90,10 +92,14 @@ def _vertices(
     gb: wp.array[Any],
     gv: wp.array[Any],
     normal: wp.array[Any],
+    coefficient: wp.array[Any],
+    curvature: wp.array[Any],
+    lateral: wp.array[Any],
+    tilt: wp.array[Any],
 ):
     i = wp.tid()
-    s, e, a, b, c, n = cable_vertex_response(
-        xa[i], xb[i], vertex[i], xi[i], weight[i], radius_sum[i], stiffness, smoothing
+    s, e, a, b, c, n, k, q, p, m = cable_vertex_response(
+        xa[i], xb[i], incoming[i], vertex[i], outgoing[i], xi[i], weight[i], radius_sum[i], stiffness, smoothing
     )
     status[i] = s
     energy[i] = e
@@ -101,6 +107,10 @@ def _vertices(
     gb[i] = b
     gv[i] = c
     normal[i] = n
+    coefficient[i] = k
+    curvature[i] = q
+    lateral[i] = p
+    tilt[i] = m
 
 
 @wp.kernel
@@ -176,11 +186,29 @@ def evaluate_segments(device, dtype, pairs):
 
 
 def evaluate_vertices(device, dtype, pairs):
-    status, (energy, ga, gb, gv, normal) = _launch(
-        _vertices, device, dtype, ("xa", "xb", "vertex"), ("xi", "weight", "radius_sum"), (), pairs, "svvvv"
+    # The vertex joins the segments previous -> y0 (incoming) and y0 -> y1 (outgoing).
+    inputs = {**pairs, "incoming": pairs["previous"], "outgoing": pairs["y1"]}
+    status, (energy, ga, gb, gv, normal, coefficient, curvature, lateral, tilt) = _launch(
+        _vertices,
+        device,
+        dtype,
+        ("xa", "xb", "incoming", "vertex", "outgoing"),
+        ("xi", "weight", "radius_sum"),
+        (),
+        inputs,
+        "svvvvsvvv",
     )
     gradient = np.stack([ga, gb, gv], axis=1)
-    return {"status": status, "energy": energy, "gradient": gradient, "normal": normal}
+    return {
+        "status": status,
+        "energy": energy,
+        "gradient": gradient,
+        "normal": normal,
+        "coefficient": coefficient,
+        "curvature": curvature,
+        "lateral": lateral,
+        "tilt": tilt,
+    }
 
 
 def random_pairs(count, seed, *, offset=0.0):
@@ -362,7 +390,8 @@ def test_matches_fp64_reference(test, device):
 
 
 def test_clamp_ties_keep_one_tangent_term(test, device):
-    """Around a shared vertex of a straight or convex polyline exactly one segment keeps its term, ties included."""
+    """Around a shared vertex of a straight or convex polyline exactly one segment keeps its term, ties included, and
+    the vertex pair carries none."""
     overlap = 0.0004  # deeper than the smoothing: every kept coefficient is w k
     height = 2 * R - overlap
     for dtype in (wp.float32, wp.float64):
@@ -387,7 +416,11 @@ def test_clamp_ties_keep_one_tangent_term(test, device):
             outgoing.update(start=np.ones(count), end=np.zeros(count))
             first = evaluate_segments(device, dtype, incoming)
             second = evaluate_segments(device, dtype, outgoing)
-            corner = evaluate_vertices(device, dtype, {**rows, "vertex": [vertex] * count})
+            corner = evaluate_vertices(
+                device,
+                dtype,
+                {**rows, "previous": [previous] * count, "vertex": [vertex] * count, "y1": [following] * count},
+            )
             kept = (first["coefficient"] > 0).astype(int) + (second["coefficient"] > 0).astype(int)
             total = first["coefficient"] + second["coefficient"]
             energy = first["energy"] + second["energy"] + corner["energy"]
@@ -397,6 +430,8 @@ def test_clamp_ties_keep_one_tangent_term(test, device):
             with test.subTest(dtype=dtype.__name__, degrees=degrees):
                 test.assertTrue(np.all(first["status"] == 0) and np.all(second["status"] == 0))
                 np.testing.assert_array_equal(kept, 1)
+                np.testing.assert_array_equal(corner["coefficient"], 0.0)
+                np.testing.assert_array_equal(corner["curvature"], 0.0)
                 np.testing.assert_allclose(total, 0.002 * K, rtol=tolerance)
                 np.testing.assert_allclose(energy, 0.002 * expected, rtol=100 * tolerance)
                 # At the exact tie the clamped incoming segment and the vertex measure the same distance.
@@ -445,7 +480,9 @@ def pressed_configuration():
 
 
 def test_assembled_tangent_matches_reference(test, device):
-    """Over a pressed hairpin and helix, the tangent assembled from Warp equals the reference one."""
+    """Over a pressed hairpin and helix, the Gauss-Newton part of the tangent assembled from Warp equals the reference
+    one. The second-order terms are checked against gradient differences per pair (above) and per pool
+    (``test_monolithic_cable_contact``)."""
     positions, rest, ranges = pressed_configuration()
     inputs, indices, tables = configuration_pairs(positions, rest, ranges)
     _, _, results = oracle.evaluate(positions, *tables, stiffness=K, smoothing=S)
