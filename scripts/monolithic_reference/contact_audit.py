@@ -352,7 +352,17 @@ def _contact_at(run, frame, start, dt, *, sparse=False, frozen=None, allow_taint
     run._assembly_sequence = sequence
     generation = MonolithicLinearGeneration(1, sequence, c.evaluation_generation, sequence)
     assembly = run._linear.begin_assembly(generation)
-    c.assemble_tangent(assembly)
+    # The full oracle is the Gauss-Newton tangent: assemble without the turning-frame blocks (checked against finite
+    # differences by test_monolithic_contact_target_rotation_tangent), then restore the records.
+    values = c.pool.records.triplet_values
+    original = values.numpy().copy()
+    gauss_newton = original.copy()
+    gauss_newton[_frame_triplets(c.pool.records)] = 0
+    values.assign(gauss_newton)
+    try:
+        c.assemble_tangent(assembly)
+    finally:
+        values.assign(original)
     result = run._linear.finalize_assembly(generation=generation)
     if result.status != MonolithicLinearStatus.SUCCESS:
         raise ValueError("Contact audit assembly failed")
@@ -383,6 +393,20 @@ def _contact_at(run, frame, start, dt, *, sparse=False, frozen=None, allow_taint
         "joint_force": h.contact_joint_force.numpy().copy(),
         "static_wrench": static,
     }
+
+
+def _frame_triplets(records):
+    """Mask of the recorded triplets in turning-frame blocks: past each contact's weighted factor outer products."""
+    count = int(records.count.numpy()[0])
+    offsets = records.triplet_offsets.numpy()
+    supports = records.support_offsets.numpy()
+    weights = records.factor_weights.numpy().reshape(-1, 3)
+    mask = np.zeros(records.triplet_values.shape[0], dtype=bool)
+    for contact in range(count):
+        k = supports[contact + 1] - supports[contact]
+        start = offsets[contact] + int(np.count_nonzero(weights[contact])) * k * k
+        mask[start : offsets[contact + 1]] = True
+    return mask
 
 
 def _check_contact(actual, full):

@@ -323,12 +323,14 @@ def _project_contact_column(
     magnitude: Any,
     jacobian_magnitude: Any,
     angular: Any,
+    source_angular: Any,
 ):
     candidates.columns[contact, local] = row
     if candidates.frame_force.shape[0] > 0:
-        # The support's world point column and, on a turning target, its world angular column (_frame_entry).
+        # The support's world point column and its world angular column on the target or the source (_frame_entry).
         candidates.point_columns[contact, local] = rotation * jacobian
         candidates.angular_columns[contact, local] = angular
+        candidates.source_angular_columns[contact, local] = source_angular
     candidates.residual[contact, local] = wp.dot(jacobian, residual)
     candidates.factors[contact, 0, local] = wp.dot(jacobian, gradient)
     candidates.factors[contact, 1, local] = wp.dot(jacobian, radial)
@@ -440,6 +442,7 @@ def _project_contact_chunk(
                             response.residual_magnitude[i],
                             type(bary)(8.0) * _abs_vector(jacobian),
                             type(point)(0.0),
+                            type(point)(0.0),
                         )
                         k += 1
         else:
@@ -460,10 +463,13 @@ def _project_contact_chunk(
                     jacobian_magnitude = wp.transpose(_absolute_matrix(rotation)) * (
                         column_magnitude + type(point[0])(8.0) * _abs_vector(column)
                     )
-                    # The force is formed in the target's frame: its supports turn it.
-                    angular = type(point)(0.0)
+                    # The force is formed in the target's frame: its supports turn it; the source's turn the point.
+                    turning = _angular_column(body, support.local[index], point, support.kinds, support.indices, jw)
+                    angular, source_angular = type(point)(0.0), type(point)(0.0)
                     if shape == target and sign < type(point[0])(0.0):
-                        angular = _angular_column(body, support.local[index], point, support.kinds, support.indices, jw)
+                        angular = turning
+                    elif shape == source:
+                        source_angular = turning
                     _project_contact_column(
                         candidates,
                         i,
@@ -481,6 +487,7 @@ def _project_contact_chunk(
                         response.residual_magnitude[i],
                         jacobian_magnitude,
                         angular,
+                        source_angular,
                     )
                     k += 1
     candidates.support_counts[i] = k

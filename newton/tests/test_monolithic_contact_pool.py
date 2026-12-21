@@ -480,6 +480,106 @@ def test_project_contact_search(test, device):
         np.testing.assert_array_equal(values.numpy(), packed)
 
 
+def _frame_oracle(data, rows):
+    """The turning-frame blocks of every contact, stated here independently of the pool kernels."""
+    matrix = np.zeros((rows, rows))
+    for i, k in enumerate(data["support_counts"]):
+        force = np.asarray(data["frame_force"][i], float)
+        target = np.asarray(data["angular_columns"][i, :k], float)
+        if not k or not force.any() or not target.any():
+            continue
+        point = np.asarray(data["point_columns"][i, :k], float)
+        source = np.asarray(data["source_angular_columns"][i, :k], float)
+        columns = data["columns"][i, :k]
+        for a in range(k):
+            for b in range(k):
+                value = force @ np.cross(point[a], target[b]) + force @ np.cross(point[b], target[a])
+                if target[a].any() and target[b].any():
+                    value *= 0.5
+                if source[a].any() and source[b].any():
+                    value -= 0.5 * (force @ np.cross(point[a], source[b]) + force @ np.cross(point[b], source[a]))
+                matrix[columns[a], columns[b]] += value
+    return matrix
+
+
+def _frame_payload(native):
+    data = contact_payload(native)
+    for name in ("point_columns", "angular_columns", "source_angular_columns"):
+        data[name] = np.zeros((5, 3, 3), native)
+    data["frame_force"] = np.zeros((5, 3), native)
+    # Contact 0: a source translation, a source rotation and a target rotation support.
+    data["point_columns"][0] = [[1, 0, 0], [0, 0.5, 0.25], [-0.25, 0, 0.5]]
+    data["source_angular_columns"][0, 1] = [1, 0, 0]
+    data["angular_columns"][0, 2] = [0, 1, 0]
+    data["frame_force"][0] = [0.5, -2, 3]
+    # Contact 4 turns its target too but carries no force: no block.
+    data["angular_columns"][4, 1] = [0, 0, 1]
+    # Contact 2 has a force but no turning target: no block.
+    data["frame_force"][2] = [1, 1, 1]
+    return data
+
+
+def _assembled(records, values, size):
+    matrix = np.zeros((4, 4))
+    rows, cols = records.triplet_rows.numpy()[:size], records.triplet_columns.numpy()[:size]
+    np.add.at(matrix, (rows, cols), values[:size].astype(float))
+    return matrix
+
+
+def _factor_tangent(data, positive):
+    matrix = np.zeros((4, 4))
+    for i, k in enumerate(data["support_counts"]):
+        for w, f in zip(data["weights"][i], data["factors"][i], strict=True):
+            axis = np.zeros(4)
+            np.add.at(axis, data["columns"][i, :k], f[:k])
+            matrix += (max(0.0, float(w)) if positive else float(w)) * np.outer(axis, axis)
+    return matrix
+
+
+def test_frame_blocks_and_their_projection(test, device):
+    """A pool recording turning frames writes, after each contact's weighted factor outer products, the block of its
+    force turning with the target (and the source point's own turning) only where a target support turns and the
+    force is nonzero. The block alone counts as negative curvature, and the projected tangent drops it with the
+    negative factors, leaving the positive outer products."""
+    from newton._src.solvers.monolithic.contact_pipeline import _negative_factor  # noqa: PLC0415
+
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        tolerance = 1e-12 if dtype == wp.float64 else 1e-5
+        data = _frame_payload(native)
+        pool = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device, frame_rotation=True)
+        assign_contacts(pool, data)
+        pool.evaluate()
+        records = pool.records
+        size = int(records.triplet_count.numpy()[0])
+        plain = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device)
+        assign_contacts(plain, {k: v for k, v in data.items() if k not in _FRAME_FIELDS})
+        plain.evaluate()
+        # Only contact 0 adds a block, of its three supports.
+        test.assertEqual(size, int(plain.records.triplet_count.numpy()[0]) + 3 * 3)
+        values = records.triplet_values.numpy()
+        expected = _factor_tangent(data, positive=False) + _frame_oracle(data, 4)
+        np.testing.assert_allclose(_assembled(records, values, size), expected, rtol=0, atol=tolerance)
+        projected = wp.array(values, dtype=dtype, device=device)
+        status = wp.zeros(1, dtype=int, device=device)
+        base = wp.array([0], dtype=int, device=device)
+        wp.launch(_remove_negative_factors, 32, [records, projected, status, base, 1], device=device)
+        positive = _factor_tangent(data, positive=True)
+        np.testing.assert_allclose(_assembled(records, projected.numpy(), size), positive, rtol=0, atol=tolerance)
+        # With every factor weight positive the frame block alone sets the negative curvature flag.
+        data["weights"][4] = [2, 1, 0]
+        for frame in (True, False):
+            with test.subTest(dtype=str(dtype), frame=frame):
+                pool = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device, frame_rotation=frame)
+                assign_contacts(pool, {k: v for k, v in data.items() if frame or k not in _FRAME_FIELDS})
+                pool.evaluate()
+                flag = wp.zeros(1, dtype=int, device=device)
+                wp.launch(_negative_factor, pool.records.factor_weights.shape[0], [pool.records, flag], device=device)
+                test.assertEqual(int(flag.numpy()[0]), int(frame))
+
+
+_FRAME_FIELDS = ("point_columns", "angular_columns", "source_angular_columns", "frame_force")
+
+
 def test_admission_order(test, device):
     """Preserve complete record and reduced output bits when producer order changes without overflow."""
     for capacity in (8, 15):
@@ -1018,6 +1118,7 @@ for _device in get_test_devices():
         test_explicit_scratch,
         test_whole_contact_admission,
         test_project_contact_search,
+        test_frame_blocks_and_their_projection,
         test_admission_order,
         test_invalid_contact_payload,
         test_force_and_dense_operator,

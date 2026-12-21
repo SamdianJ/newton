@@ -282,6 +282,7 @@ def _projection_probe(
         zero,
         magnitude,
         zero,
+        zero,
     )
 
 

@@ -21,6 +21,7 @@ from newton._src.solvers.monolithic.linear_types import (
     MonolithicPcgWarmStart,
 )
 from newton.tests.monolithic_test_utils import add_contact_free_tet
+from newton.tests.test_monolithic_contact_components import frame_matrix
 from newton.tests.test_monolithic_linear_assembly import _pcg_config
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, independent_objective, scene, snapshot, solver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -54,7 +55,9 @@ def test_dense_layout(test, device):
         oracle = linear.densify_for_test(generation=run._generation)
         test.assertLessEqual(abs(energy - expected_e), 5.820766091346741e-11 / 8)
         np.testing.assert_allclose(residual[indices], expected_r, rtol=0, atol=2.0935893019213836e-9 / 8)
-        np.testing.assert_allclose(oracle.raw_matrix[np.ix_(indices, indices)], expected_b, rtol=2e-5, atol=2e-3)
+        # The independent objective is the Gauss-Newton tangent; the turning-frame blocks are checked elsewhere.
+        gauss_newton = oracle.raw_matrix - frame_matrix(run._contact._batch)
+        np.testing.assert_allclose(gauss_newton[np.ix_(indices, indices)], expected_b, rtol=2e-5, atol=2e-3)
         scale = linear.scale.numpy()
         np.testing.assert_allclose(
             scale,

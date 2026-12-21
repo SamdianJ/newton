@@ -367,6 +367,7 @@ def _pool_types(dtype):
         pairs: wp.array3d[dtype]
         point_columns: wp.array2d[vector]
         angular_columns: wp.array2d[vector]
+        source_angular_columns: wp.array2d[vector]
         frame_force: wp.array[vector]
 
     @wp.struct
@@ -415,6 +416,7 @@ def _pool_types(dtype):
         pairs: wp.array3d[dtype]
         point_columns: wp.array[vector]
         angular_columns: wp.array[vector]
+        source_angular_columns: wp.array[vector]
         frame_force: wp.array[vector]
 
     return Candidates, Records
@@ -557,6 +559,9 @@ def _turns_with_target(candidates: Any, i: int, k: int):
     """Whether a candidate's force is formed in a target frame that its supports turn (it adds the frame block)."""
     if candidates.frame_force.shape[0] == 0:
         return False
+    force = candidates.frame_force[i]
+    if force[0] == force.dtype(0) and force[1] == force.dtype(0) and force[2] == force.dtype(0):
+        return False
     turns = int(0)
     for j in range(k):
         column = candidates.angular_columns[i, j]
@@ -655,6 +660,7 @@ def _write_contacts(
         if records.frame_force.shape[0] > 0:
             records.point_columns[slot] = candidates.point_columns[i, j]
             records.angular_columns[slot] = candidates.angular_columns[i, j]
+            records.source_angular_columns[slot] = candidates.source_angular_columns[i, j]
         reached = candidates.rounding.dtype(0)
         for component in range(rounding_factors):
             reach = candidates.rounding.dtype(0)
@@ -683,22 +689,29 @@ def _write_contacts(
 
 
 @wp.func
+def _turns(column: Any):
+    return column[0] != column.dtype(0) or column[1] != column.dtype(0) or column[2] != column.dtype(0)
+
+
+@wp.func
 def _frame_entry(records: Any, contact: int, a: int, b: int):
-    """The Hessian entry of a contact force formed in a turning target frame, F = R r: with u the signed world point
-    column of a support and w the target's world angular column (zero off the target), d(R^T u)/dq_b = -R^T (w_b x
-    u_a) gives T_ab = F . (u_a x w_b). The exact symmetric block holds T_ab + T_ba, or the mean of the two where both
-    supports turn the target (the symmetric second derivative of R^T)."""
+    """The rigid-frame Hessian entry of a contact force formed in a turning target frame, F = R r.
+
+    With u the signed world point column of a support (source +, target -) and w the world angular column of a
+    target support (zero elsewhere): d(R^T u_a)/dq_b = -R^T (w_b x u_a) gives T_ab = F . (u_a x w_b). The symmetric
+    block holds T_ab + T_ba, or their mean where both supports turn the target (the symmetric second derivative of
+    R^T). With v the angular column of a source support, the source point's own second derivative adds
+    -(F . (u_a x v_b) + F . (u_b x v_a)) / 2 where both supports turn the source. Kinematic Hessians of joint chains
+    and friction through the turning normal are not included."""
     force = records.frame_force[contact]
     u_a, u_b = records.point_columns[a], records.point_columns[b]
     w_a, w_b = records.angular_columns[a], records.angular_columns[b]
-    ab = wp.dot(force, wp.cross(u_a, w_b))
-    ba = wp.dot(force, wp.cross(u_b, w_a))
-    value = ab + ba
-    zero = w_a.dtype(0)
-    turns_a = w_a[0] != zero or w_a[1] != zero or w_a[2] != zero
-    turns_b = w_b[0] != zero or w_b[1] != zero or w_b[2] != zero
-    if turns_a and turns_b:
+    value = wp.dot(force, wp.cross(u_a, w_b)) + wp.dot(force, wp.cross(u_b, w_a))
+    if _turns(w_a) and _turns(w_b):
         value = w_a.dtype(0.5) * value
+    v_a, v_b = records.source_angular_columns[a], records.source_angular_columns[b]
+    if _turns(v_a) and _turns(v_b):
+        value -= v_a.dtype(0.5) * (wp.dot(force, wp.cross(u_a, v_b)) + wp.dot(force, wp.cross(u_b, v_a)))
     return value
 
 
@@ -976,6 +989,7 @@ class _ContactPool:
             "pairs": ((b, 2, 6), dtype),
             "point_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
             "angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
+            "source_angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
             "frame_force": ((b if frame_rotation else 0,), vector),
         }
         record_spec = dict.fromkeys(
@@ -1017,6 +1031,7 @@ class _ContactPool:
                 "pairs": ((n, 2, 6), dtype),
                 "point_columns": ((r if frame_rotation else 0,), vector),
                 "angular_columns": ((r if frame_rotation else 0,), vector),
+                "source_angular_columns": ((r if frame_rotation else 0,), vector),
                 "frame_force": ((n if frame_rotation else 0,), vector),
             }
         )
@@ -1467,8 +1482,9 @@ def _declare_overloads():
         wp.overload(_publish_contact_stream, {"records": records})
         wp.overload(_clear_published_contacts, {"records": records})
         wp.overload(_contact_finish_counts, {"records": records})
-        # A failed evaluation clears every published array: counts, identities and values.
-        for values in (wp.array[wp.int32], wp.array[wp.uint64], scalars):
+        # A failed evaluation clears every published array: counts, identities, values and frame vectors.
+        vector = wp.vec3d if dtype == wp.float64 else wp.vec3f
+        for values in (wp.array[wp.int32], wp.array[wp.uint64], scalars, wp.array[vector]):
             wp.overload(_clear_failed_pool, {"values": values})
 
 

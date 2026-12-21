@@ -527,8 +527,9 @@ class _PooledContactObjective(ContactObjective):
         )
 
     def has_negative_curvature(self):
-        """Whether the evaluated contact records carry a negative factor weight, i.e. whether a projected contact
-        tangent differs from the signed one. One device read; the Newton loop asks only after a failed ladder."""
+        """Whether the evaluated contact records carry a negative factor weight or an (indefinite) turning-frame
+        block, i.e. whether a projected contact tangent differs from the signed one. One device read; the Newton
+        loop asks only after a failed ladder."""
         records = self.pool.records
         self._negative_flag.zero_()
         wp.launch(

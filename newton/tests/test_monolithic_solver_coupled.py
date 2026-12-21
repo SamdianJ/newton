@@ -18,6 +18,7 @@ from newton._src.geometry.sdf_texture import TextureSDFData, create_sparse_sdf_t
 from newton._src.solvers.monolithic import convergence
 from newton._src.solvers.monolithic.articulation import ArticulationKinematics
 from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic, _StepFailure
+from newton.tests.test_monolithic_contact_components import frame_matrix
 from newton.tests.test_monolithic_contact_mesh import synthetic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.articulation_oracle import Kinematics, joint_terms
@@ -643,8 +644,9 @@ def test_complete_oracle_and_noise(test, device):
                 energy_errors.append(abs(energy - expected_e))
                 residual_errors.append(abs(residual - expected_r))
         run._assemble(0)
+        # The independent objective is the Gauss-Newton tangent; the turning-frame blocks are checked elsewhere.
         actual_b = run._linear.densify_for_test(generation=run._generation).raw_matrix
-        np.testing.assert_allclose(actual_b, expected_b, rtol=2e-5, atol=2e-3)
+        np.testing.assert_allclose(actual_b - frame_matrix(run._contact._batch), expected_b, rtol=2e-5, atol=2e-3)
         test.assertLessEqual(8 * max(energy_errors), 5.820766091346741e-11)
         envelope = 8 * np.max(residual_errors, axis=0)
         test.assertLessEqual(envelope.max(), 2.0935893019213836e-9)

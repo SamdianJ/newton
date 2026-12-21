@@ -125,7 +125,7 @@ EXPECTED = {
     "cpu": {
         "cable-contact-e4": {
             "contact_count": 37248,
-            "contact_triplet_capacity": 5475456,
+            "contact_triplet_capacity": 7300608,
             "digest": "a08d54806447e198bbeeb52630051ab871cadd77a7099ba70b96c18d5d571ff0",
             "layout": "2f29926ddc9628ed021dc8b06d0de6cd066d666772dab7440e951c80b0ec5cf5",
             "pair_kinds": ["cable-shape"],
@@ -142,7 +142,7 @@ EXPECTED = {
         },
         "allegro-wrist-box": {
             "contact_count": 49632,
-            "contact_triplet_capacity": 30921984,
+            "contact_triplet_capacity": 41229312,
             "digest": "d2b1c2e0136d2c30d87d338921a87cb5ce58b7972f51ed5364172d72cc780508",
             "layout": "28b1748985459c0c0a9b861daa98b71700c493d7c07da1028a1215e1f485ee3d",
             "pair_kinds": ["A-R", "A-static", "rigid-static"],
@@ -164,7 +164,7 @@ EXPECTED = {
         },
         "cable-sphere": {
             "contact_count": 2816,
-            "contact_triplet_capacity": 482304,
+            "contact_triplet_capacity": 643072,
             "digest": "e62eb5ef94567f372624a62e95eb6e6e8691eac004cdfca1be9da42fccc29578",
             "layout": "5392121c3d8ec193645b0101767e192237c64e2919a6229b4719dfa7d8186d42",
             "pair_kinds": ["cable-shape"],
@@ -175,7 +175,7 @@ EXPECTED = {
         },
         "cloth-point-cloud": {
             "contact_count": 2400,
-            "contact_triplet_capacity": 583200,
+            "contact_triplet_capacity": 777600,
             "digest": "4e3eafca1e518c490ce168cb729288c854101b3a1b68d1ca54c7a136e5d57ced",
             "layout": "8cf9bf46c88173de45e325da9fb7b79643dc8199d4d2d08518dac5caa6cdc371",
             "pair_kinds": ["cloth-shape"],
@@ -186,7 +186,7 @@ EXPECTED = {
         },
         "remote-tree": {
             "contact_count": 36000,
-            "contact_triplet_capacity": 2513880,
+            "contact_triplet_capacity": 3351840,
             "digest": "5cebec613293351f2b7727ee81a60166b2db7692b7c7ea0107f2a33d5b7b3f9c",
             "layout": "4b049bf7cbb022a9696a329e74297844def7828da1249ba37a92061c841aa3c9",
             "pair_kinds": ["A-A", "A-static"],
@@ -197,7 +197,7 @@ EXPECTED = {
         },
         "rigid-stack": {
             "contact_count": 1296,
-            "contact_triplet_capacity": 513216,
+            "contact_triplet_capacity": 684288,
             "digest": "6f7ec373bce55e78ab1017856022526738f02aa523dfc17fe5d0a93d4ab7c284",
             "layout": "dca475dbbad611b47c1fc0866e5361e28bdcea06d76ec385c9fdd127ca199bd8",
             "pair_kinds": ["R-R", "rigid-static"],
@@ -221,7 +221,7 @@ EXPECTED = {
     "cuda:0": {
         "cable-contact-e4": {
             "contact_count": 37248,
-            "contact_triplet_capacity": 5475456,
+            "contact_triplet_capacity": 7300608,
             "digest": "a08d54806447e198bbeeb52630051ab871cadd77a7099ba70b96c18d5d571ff0",
             "layout": "2f29926ddc9628ed021dc8b06d0de6cd066d666772dab7440e951c80b0ec5cf5",
             "pair_kinds": ["cable-shape"],
@@ -238,7 +238,7 @@ EXPECTED = {
         },
         "allegro-wrist-box": {
             "contact_count": 49632,
-            "contact_triplet_capacity": 30921984,
+            "contact_triplet_capacity": 41229312,
             "digest": "0a10afb3fa3f7f0874a94180371eec30bb95a7c2e0ccd6605af025124dabff80",
             "layout": "28b1748985459c0c0a9b861daa98b71700c493d7c07da1028a1215e1f485ee3d",
             "pair_kinds": ["A-R", "A-static", "rigid-static"],
@@ -260,7 +260,7 @@ EXPECTED = {
         },
         "cable-sphere": {
             "contact_count": 2816,
-            "contact_triplet_capacity": 482304,
+            "contact_triplet_capacity": 643072,
             "digest": "e62eb5ef94567f372624a62e95eb6e6e8691eac004cdfca1be9da42fccc29578",
             "layout": "5392121c3d8ec193645b0101767e192237c64e2919a6229b4719dfa7d8186d42",
             "pair_kinds": ["cable-shape"],
@@ -271,7 +271,7 @@ EXPECTED = {
         },
         "cloth-point-cloud": {
             "contact_count": 2400,
-            "contact_triplet_capacity": 583200,
+            "contact_triplet_capacity": 777600,
             "digest": "4e3eafca1e518c490ce168cb729288c854101b3a1b68d1ca54c7a136e5d57ced",
             "layout": "8cf9bf46c88173de45e325da9fb7b79643dc8199d4d2d08518dac5caa6cdc371",
             "pair_kinds": ["cloth-shape"],
@@ -282,7 +282,7 @@ EXPECTED = {
         },
         "remote-tree": {
             "contact_count": 36000,
-            "contact_triplet_capacity": 2513880,
+            "contact_triplet_capacity": 3351840,
             "digest": "5cebec613293351f2b7727ee81a60166b2db7692b7c7ea0107f2a33d5b7b3f9c",
             "layout": "4b049bf7cbb022a9696a329e74297844def7828da1249ba37a92061c841aa3c9",
             "pair_kinds": ["A-A", "A-static"],
@@ -293,7 +293,7 @@ EXPECTED = {
         },
         "rigid-stack": {
             "contact_count": 1296,
-            "contact_triplet_capacity": 513216,
+            "contact_triplet_capacity": 684288,
             "digest": "6f7ec373bce55e78ab1017856022526738f02aa523dfc17fe5d0a93d4ab7c284",
             "layout": "dca475dbbad611b47c1fc0866e5361e28bdcea06d76ec385c9fdd127ca199bd8",
             "pair_kinds": ["R-R", "rigid-static"],
