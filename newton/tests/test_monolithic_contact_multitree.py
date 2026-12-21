@@ -181,8 +181,8 @@ def test_two_tree_contact(test, device):
             test.assertEqual(int(batch.flags.numpy()[0]), 0)
             test.assertEqual(run._contact.actor_samples.count, 36 if fixed else 72)
             test.assertEqual(run._contact.actor_samples.support_size, 36 * 3 * 2 if fixed else 72 * 3 * 3)
-            # Three factor outer products and the turning-frame block per sample.
-            test.assertEqual(run._contact.actor_samples.triplet_capacity, 36 * 4 * 2**2 if fixed else 72 * 4 * 3**2)
+            # Three factor outer products, and the turning-frame block where the target tree moves.
+            test.assertEqual(run._contact.actor_samples.triplet_capacity, 36 * 3 * 2**2 if fixed else 72 * 4 * 3**2)
             np.testing.assert_allclose(batch.pool.energy.result.numpy()[:2], energy, rtol=tol, atol=tol * 1e-4)
             np.testing.assert_allclose(batch.pool.residual.result.numpy()[rows], residual, rtol=tol, atol=tol)
             np.testing.assert_allclose(actual, matrix, rtol=max(tol, 1e-5), atol=max(tol, 1e-5))
