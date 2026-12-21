@@ -4169,6 +4169,30 @@
      "approved": "Claude 2026-12-21 (P10c PR-08, pending user review)"
     }
    }
+  },
+  {
+   "id": "contact-frame-tangent",
+   "stage": "P10c",
+   "unit": {
+    "cpu": [
+     "TestMonolithicContactTargetRotationTangent.test_translation_and_rotation_blocks_match_the_residual_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicContactTargetRotationTangent.test_translation_and_rotation_blocks_match_the_residual_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: every contact with a dynamic target carries the turning-frame block, so the quick windows (Franka, Sharpa, both precisions) and the pr short E2E cases with rigid targets (rigid-stack-short, floating-hold, convex-capsule-drop, fist-self) re-qualify it",
+     "approved": "Claude 2026-12-21 (P10c PR-08b, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the FP32 nightly rigid-stack-64 is the full-length guard of the convergence it restores, and the robot trajectories and rigid, cloth and tet daily jobs with dynamic targets run with it",
+     "approved": "Claude 2026-12-21 (P10c PR-08b, pending user review)"
+    }
+   }
   }
  ]
 }
