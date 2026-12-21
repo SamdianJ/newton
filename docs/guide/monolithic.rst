@@ -46,7 +46,10 @@ refresh at each Newton boundary and remain frozen during its trials. This
 approximation can omit contacts reached by a trial outside the frozen bounds;
 it does not provide continuous collision detection or automatic correction.
 The convergence reference, the residual at the step's first iterate, is
-evaluated with the same spatial candidates.
+evaluated with the same spatial candidates. A static plane target admits only
+the patches whose swept bounds reach its half-space, the plane offset by the
+reach of its samples, as a finite target admits the patches whose bounds overlap
+its own; a plane on a body admits every allowed patch.
 
 ``contact_candidate_capacity=None`` reserves the model's complete static sample
 upper bound, and ``contact_factor_capacity=None`` reserves three times that
@@ -58,6 +61,16 @@ Scenes with many static samples (self-collision) should set ``F`` explicitly;
 the default pool holds every sample. Explicitly reducing either budget can
 discard whole contacts; candidate or factor overflow fails the step and rolls
 it back without publishing partial forces.
+
+A published step's ``Stats.variational["actor_contact_pairs"]`` holds one
+dictionary per named shape pair: ``source``, ``target``, ``kind``,
+``world_wrench`` (per end, in sorted shape order, the force and the torque
+about the world origin summed over the pair's contacts), ``bounds`` (always an
+empty dictionary), ``"tet"`` when tet pairs are split per body, and the step's
+``force_generation``. The wrenches are summed on the device in a fixed order,
+and the entry is a read-only sequence whose dictionaries are built when first
+read; ``json.dumps`` refuses it, so convert it with ``list()`` before encoding
+it.
 
 Use the public API
 ------------------

@@ -2026,8 +2026,18 @@ class SolverMonolithic(SolverBase):
         if self._cloths or self._cables:
             self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
-        for pair in self._variational.get("actor_contact_pairs", ()):
-            pair["force_generation"] = self._step_generation
+        generation = self._step_generation
+
+        def force_generation():
+            # Judged after the contact pairs (added by the publication above) and before the self-collision counts.
+            pairs = self._variational.get("actor_contact_pairs", ())
+            if hasattr(pairs, "set_force_generation"):
+                pairs.set_force_generation(generation)
+            else:
+                for pair in pairs:
+                    pair["force_generation"] = generation
+
+        self._checks.add((), force_generation)
         self._force_status.zero_()
         for index, array in enumerate(arrays):
             values = state_checks.scalar_view(array)
@@ -2077,9 +2087,12 @@ class SolverMonolithic(SolverBase):
 
             def self_collision():
                 pairs = self._variational.get("actor_contact_pairs") or ()
-                active = sum(
-                    1 for p in pairs if p.get("kind") == "A-self" and any(any(v) for v in p.get("world_wrench", ()))
-                )
+                if hasattr(pairs, "loaded"):
+                    active = pairs.loaded("A-self")
+                else:
+                    active = sum(
+                        1 for p in pairs if p.get("kind") == "A-self" and any(any(v) for v in p.get("world_wrench", ()))
+                    )
                 self._variational["self_collision"] = {
                     "pairs": len(self._self_collision.pairs),
                     "active_pairs": active,

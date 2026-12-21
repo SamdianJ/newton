@@ -3,6 +3,7 @@
 
 """Record complete monolithic states and unchanged diagnostic quantities."""
 
+import collections.abc
 import dataclasses
 import enum
 import json
@@ -73,7 +74,8 @@ def serial(value):
         return {str(k): serial(v) for k, v in value.items()}
     if isinstance(value, np.ndarray):
         return serial(value.tolist())
-    if isinstance(value, (tuple, list)):
+    if isinstance(value, collections.abc.Sequence) and not isinstance(value, (str, bytes)):
+        # Lists, tuples and read-only sequences such as the solver's published contact pairs.
         return [serial(v) for v in value]
     return value
 

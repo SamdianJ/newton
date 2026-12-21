@@ -1,4 +1,15 @@
 {
-  "note": "P10b harness pins (plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. Empty at PR-00.",
-  "pins": {}
+  "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. Empty at P10b PR-00; the S-008 entries pin A = its timing baseline C0 98918f322.",
+  "pins": {
+    "scripts/monolithic_reference/profiling.py": {
+      "A": "1ecf988097e28cc095869eeabb53ac5294373eaa13dea8e0d479518fc4163b86",
+      "B": "64063e61df2b2b46a3fde42495c178f9c18c49a9f949420ca5cbe4d6ff382b8b",
+      "reason": "S-008 C3 (80a262486): contact_pair_diagnostics also replaces publish_pairs, which the step calls instead of pair_diagnostics. Only that switch changed; the timing samples import the module for capture_count and never enter the switch."
+    },
+    "newton/examples/softbody/monolithic_recording.py": {
+      "A": "782d0c4cedb6b2b3a962d638da54e0e16bd856f5e5499a785767932a0bfcf65e",
+      "B": "a291286d885f1a19aa4629ba462de0429ceca08ef8193066bd80f48c3714edf0",
+      "reason": "S-008 0df2a0176: serial converts every non-string sequence, so recordings write the published contact pairs (now a read-only Sequence). Only serial changed; no timed window calls it."
+    }
+  }
 }

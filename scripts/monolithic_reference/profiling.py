@@ -21,11 +21,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @contextmanager
 def contact_pair_diagnostics(run, *, enabled=True):
-    """Optionally omit host pair reports while retaining native force publication."""
+    """Optionally omit the pair reports (their device reduction and host dictionaries) while retaining native force
+    publication: a step then publishes an empty pair list."""
     if enabled or not run._contact_pool:
         yield
         return
-    with patch.object(run._contact, "pair_diagnostics", new=lambda: []):
+
+    def publish_pairs(checks, judge):
+        checks.add((), lambda: judge([]))
+
+    with (
+        patch.object(run._contact, "pair_diagnostics", new=lambda: []),
+        patch.object(run._contact, "publish_pairs", new=publish_pairs),
+    ):
         yield
 
 

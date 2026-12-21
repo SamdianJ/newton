@@ -7,11 +7,13 @@ The complete-candidate pooled objective is an offline audit oracle; the solver
 always constructs the spatial objective.
 """
 
+import collections.abc
 import warnings
 from typing import Any
 
 import numpy as np
 import warp as wp
+from warp.utils import radix_sort_pairs
 
 from . import state_checks
 from .bsr import ASSEMBLY_STRUCTS
@@ -107,6 +109,204 @@ def _publish_pool_joint_force(rows: wp.array[int], residual: wp.array[Any], resu
         result[i] = -residual[rows[i]]
 
 
+#: Pending partial sums of one pair wrench component's tree, one per level: FP32 values are exact in FP64.
+_PairTreeStack = wp.types.vector(length=32, dtype=wp.float64)
+#: Wrench components of a pair: two rows of six.
+_PAIR_COMPONENTS = 12
+#: Leaves of one aligned subtree that one thread sums; the subtrees' sums are then combined in the same tree.
+_PAIR_BLOCK = 32
+
+
+@wp.kernel(enable_backward=False)
+def _pair_keys(
+    identities: wp.array[wp.uint64],
+    count: wp.array[int],
+    legacy: wp.uint64,
+    labels: wp.array[int],
+    sentinel: int,
+    keys: wp.array[int],
+    order: wp.array[int],
+    status: wp.array[int],
+):
+    """Sort key of each pool record: the pair label ordinal of its actor sample, or ``sentinel`` (sorted last) for
+    a slot past the count, a legacy sample or a sample of no named pair."""
+    i = wp.tid()
+    key = sentinel
+    if i < count[0] and identities[i] >= legacy:
+        offset = identities[i] - legacy
+        if offset >= wp.uint64(labels.shape[0]):
+            wp.atomic_or(status, 0, 1)
+            wp.atomic_max(status, 1, int(wp.min(offset, wp.uint64(2147483647))))
+        else:
+            label = labels[int(offset)]
+            if label >= 0:
+                key = label
+    keys[i] = key
+    order[i] = i
+
+
+@wp.func
+def _lower_bound(keys: wp.array[int], size: int, value: int):
+    lo, hi = int(0), size
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if keys[mid] < value:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@wp.func
+def _tree_leaves(size: int):
+    """Leaves of a segment's tree: the smallest power of two not below its size (one for an empty segment)."""
+    leaves = int(1)
+    while leaves < size:
+        leaves *= 2
+    return leaves
+
+
+@wp.kernel(enable_backward=False)
+def _pair_bounds(keys: wp.array[int], size: int, starts: wp.array[int], ends: wp.array[int], offsets: wp.array[int]):
+    """Each label's record range in the sorted keys, and its first block slot: 2 start // B + label leaves room
+    for its leaves / B blocks (fewer than 2 size / B + 1) before the next label's."""
+    label = wp.tid()
+    start = _lower_bound(keys, size, label)
+    starts[label] = start
+    ends[label] = _lower_bound(keys, size, label + 1)
+    offsets[label] = (2 * start) // _PAIR_BLOCK + label
+
+
+@wp.kernel(enable_backward=False)
+def _pair_blocks(
+    pairs: wp.array3d[Any],
+    order: wp.array[int],
+    identities: wp.array[wp.uint64],
+    legacy: wp.uint64,
+    flips: wp.array[int],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    offsets: wp.array[int],
+    blocks: wp.array[Any],
+):
+    """One wrench component of one aligned subtree of a pair's tree: its leaves are the pair's records in identity
+    order (the stable sort keeps it), each flipped to the pair's canonical endpoint order, then +0.0 up to the tree's
+    power of two. A binary counter walks the leaves; a finished subtree is added to its pending left sibling."""
+    tid = wp.tid()
+    slot = tid // 12
+    component = tid - 12 * slot
+    row = component // 6
+    col = component - 6 * row
+    label = _lower_bound(offsets, offsets.shape[0], slot + 1) - 1
+    if label < 0:
+        return
+    start = starts[label]
+    size = ends[label] - start
+    leaves = _tree_leaves(size)
+    width = wp.min(leaves, _PAIR_BLOCK)
+    block = slot - offsets[label]
+    if block >= leaves // width:
+        return
+    stack = _PairTreeStack()
+    depth = int(0)
+    for offset in range(width):
+        leaf = block * width + offset
+        value = type(blocks[0])(0.0)
+        if leaf < size:
+            record = order[start + leaf]
+            source = row
+            if flips[int(identities[record] - legacy)] != 0:
+                source = 1 - row
+            value = pairs[record, source, col]
+        bits = offset
+        level = int(0)
+        while (bits & 1) == 1:
+            value = type(blocks[0])(stack[level]) + value
+            bits = bits >> 1
+            level += 1
+        stack[level] = wp.float64(value)
+        depth = level
+    blocks[tid] = type(blocks[0])(stack[depth])
+
+
+@wp.kernel(enable_backward=False)
+def _pair_tree(
+    starts: wp.array[int],
+    ends: wp.array[int],
+    offsets: wp.array[int],
+    blocks: wp.array[Any],
+    table: wp.array[Any],
+):
+    """One wrench component of one pair: its subtrees' sums combined in the upper levels of the same fixed tree."""
+    tid = wp.tid()
+    label = tid // 12
+    component = tid - 12 * label
+    leaves = _tree_leaves(ends[label] - starts[label])
+    count = leaves // wp.min(leaves, _PAIR_BLOCK)
+    stack = _PairTreeStack()
+    depth = int(0)
+    for block in range(count):
+        value = blocks[(offsets[label] + block) * 12 + component]
+        bits = block
+        level = int(0)
+        while (bits & 1) == 1:
+            value = type(table[0])(stack[level]) + value
+            bits = bits >> 1
+            level += 1
+        stack[level] = wp.float64(value)
+        depth = level
+    table[tid] = type(table[0])(stack[depth])
+
+
+class _PairList(collections.abc.Sequence):
+    """Published shape-pair dictionaries of one evaluation, built from the read wrench table on first access (a
+    JSON encoder refuses this sequence instead of writing it empty). ``set_force_generation`` adds the step's
+    generation to each dictionary; ``loaded(kind)`` counts the pairs of a kind that carry force from the table."""
+
+    def __init__(self, records, wrenches):
+        self._records, self._wrenches, self._items, self._generation = records, wrenches, None, None
+
+    def _build(self):
+        if self._items is None:
+            items = []
+            for (source, target, kind, tet), wrench in zip(self._records, self._wrenches.tolist(), strict=True):
+                record = {"source": source, "target": target, "kind": kind, "world_wrench": wrench, "bounds": {}}
+                if tet is not None:
+                    record["tet"] = tet
+                if self._generation is not None:
+                    record["force_generation"] = self._generation
+                items.append(record)
+            self._items = items
+        return self._items
+
+    def set_force_generation(self, generation):
+        self._generation = generation
+        for record in self._items or ():
+            record["force_generation"] = generation
+
+    def loaded(self, kind):
+        """Pairs of ``kind`` with a nonzero wrench component."""
+        kinds = np.array([record[2] == kind for record in self._records], dtype=bool)
+        nonzero = np.any(self._wrenches.reshape(len(self._records), -1) != 0, axis=1)
+        return int(np.count_nonzero(kinds & nonzero))
+
+    def __getitem__(self, index):
+        return self._build()[index]
+
+    def __len__(self):
+        return len(self._records)
+
+    def __eq__(self, other):
+        if isinstance(other, collections.abc.Sequence) and not isinstance(other, str):
+            return list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"_PairList({self._build()!r})"
+
+
 def _pair_wrench_tables(samples, width):
     """Sample flips, sample keys, sorted record labels and records of the published shape-pair wrenches.
 
@@ -171,11 +371,12 @@ class _PooledContactObjective(ContactObjective):
             owned=True,
         )
         samples = self.actor_samples
+        self.pool = self._batch.pool
         if samples.pair_kinds:
             self._wrench_flip, self._wrench_keys, self._wrench_labels, self._wrench_records = _pair_wrench_tables(
                 samples, self.model.shape_count
             )
-        self.pool = self._batch.pool
+            self._pair_tables()
         self.triplet_capacity = self.pool.triplet_capacity
         self._append_base = wp.zeros(1, dtype=int, device=self.model.device)
         self._negative_flag = wp.zeros(1, dtype=int, device=self.model.device)
@@ -191,6 +392,61 @@ class _PooledContactObjective(ContactObjective):
         for owner in (self.pool._identity, self.pool.energy, self.pool.residual, self.pool.force):
             for array in owner.buffers():
                 array.zero_()
+
+    def _pair_tables(self):
+        """Device tables of the published pairs: each actor sample's pair label ordinal (-1 outside the named pairs)
+        and flip, and the sort, bound and (pairs, 2, 6) result storage of ``_pair_table_launch``."""
+        device, labels = self.model.device, self._wrench_labels
+        order = np.argsort(labels, kind="stable")
+        place = np.minimum(np.searchsorted(labels[order], self._wrench_keys), len(labels) - 1)
+        ordinals = np.where(labels[order][place] == self._wrench_keys, order[place], -1)
+        capacity = self.pool.records.identities.shape[0]
+        self._pair_labels = wp.array(ordinals.astype(np.int32), dtype=int, device=device)
+        self._pair_flips = wp.array(self._wrench_flip.astype(np.int32), dtype=int, device=device)
+        self._pair_keys = wp.empty(2 * max(1, capacity), dtype=int, device=device)
+        self._pair_order = wp.empty_like(self._pair_keys)
+        self._pair_starts = wp.empty(len(labels), dtype=int, device=device)
+        self._pair_ends = wp.empty_like(self._pair_starts)
+        self._pair_offsets = wp.empty_like(self._pair_starts)
+        self._pair_slots = (2 * capacity) // _PAIR_BLOCK + len(labels) + 1
+        self._pair_blocks = wp.zeros(_PAIR_COMPONENTS * self._pair_slots, dtype=self.dtype, device=device)
+        self._pair_table = wp.zeros(_PAIR_COMPONENTS * len(labels), dtype=self.dtype, device=device)
+        # [any record outside the actor samples, the largest such sample offset (clamped to int32)].
+        self._pair_status = wp.zeros(2, dtype=int, device=device)
+
+    def _pair_table_launch(self):
+        """Reduce the pool records into the (pairs, 2, 6) wrench table on the device, without a read."""
+        records, device = self.pool.records, self.model.device
+        capacity, pairs = records.identities.shape[0], len(self._wrench_labels)
+        legacy = wp.uint64(self.legacy_count)
+        self._pair_status.zero_()
+        wp.launch(
+            _pair_keys,
+            capacity,
+            [records.identities, records.count, legacy, self._pair_labels, pairs, self._pair_keys, self._pair_order],
+            outputs=[self._pair_status],
+            device=device,
+        )
+        if capacity:
+            radix_sort_pairs(self._pair_keys, self._pair_order, capacity, end_bit=pairs.bit_length())
+        bounds = (self._pair_starts, self._pair_ends, self._pair_offsets)
+        wp.launch(_pair_bounds, pairs, [self._pair_keys, capacity, *bounds], device=device)
+        wp.launch(
+            _pair_blocks,
+            _PAIR_COMPONENTS * self._pair_slots,
+            [records.pairs, self._pair_order, records.identities, legacy, self._pair_flips, *bounds, self._pair_blocks],
+            device=device,
+        )
+        wp.launch(_pair_tree, _PAIR_COMPONENTS * pairs, [*bounds, self._pair_blocks, self._pair_table], device=device)
+
+    def _pair_records(self, table, status):
+        """The published pair dictionaries from the read wrench table, in the named pairs' order (built when read)."""
+        if status[0]:
+            raise ValueError(
+                f"Contact pair records name actor sample {int(status[1])} (identity {self.legacy_count + int(status[1])}),"
+                f" outside the {len(self._wrench_keys)} actor samples"
+            )
+        return _PairList(self._wrench_records, np.asarray(table, dtype=self.numpy_dtype).reshape(-1, 2, 6))
 
     @property
     def flags(self):
@@ -309,7 +565,9 @@ class _PooledContactObjective(ContactObjective):
         self._assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
 
-    def publish(self, state):
+    def publish(self, state, checks=None, judge=None):
+        """Publish the final evaluation's forces into ``state`` and its shape-pair wrenches: returned at once, or
+        with ``checks`` (``state_checks.Checks``) handed to ``judge`` when they are judged (``publish_pairs``)."""
         if not self._evaluated or self._assembled_generation != self.evaluation_generation:
             raise ValueError("Contact forces require the finally assembled evaluation")
         history = state._monolithic_coupled
@@ -329,51 +587,30 @@ class _PooledContactObjective(ContactObjective):
                 [self._model_rows, self.residual, history.contact_joint_force],
                 device=self.model.device,
             )
-        return self.pair_diagnostics()
+        if checks is None:
+            return self.pair_diagnostics()
+        self.publish_pairs(checks, judge)
+        return None
+
+    def publish_pairs(self, checks, judge):
+        """Reduce the shape-pair wrenches on the device and read them with ``checks``: ``judge`` receives the pair
+        dictionaries when the checks are judged, in the order the checks were added."""
+        if not self.actor_samples.pair_kinds:
+            checks.add((), lambda: judge([]))
+            return
+        self._pair_table_launch()
+        checks.add(
+            (self._pair_table, self._pair_status), lambda table, status: judge(self._pair_records(table, status))
+        )
 
     def pair_diagnostics(self):
+        """The shape-pair wrenches of the pool records, read at once: per named pair, its actor samples' records in
+        identity order, flipped to the pair's canonical endpoint order and summed in a fixed binary tree padded with
+        +0.0 to a power of two (``_pair_tree``)."""
         if not self.actor_samples.pair_kinds:
             return []
-        records = self.pool.records
-        count = int(records.count.numpy()[0])
-        identities = records.identities[:count].numpy() if count else np.empty(0, dtype=np.uint64)
-        active = np.flatnonzero(identities >= self.legacy_count)
-        sample_ids = identities[active] - self.legacy_count
-        keys = self._wrench_keys[sample_ids]
-        # Stable directed-sample order within each named pair defines the summation tree.
-        order = np.lexsort((identities[active], keys))
-        keys = keys[order]
-        starts = np.searchsorted(keys, self._wrench_labels)
-        ends = np.searchsorted(keys, self._wrench_labels, side="right")
-        values = np.empty((0, 2, 6), dtype=self.numpy_dtype)
-        if active.size:
-            values = records.pairs[:count].numpy()[active[order]]
-            flip = self._wrench_flip[sample_ids[order]]
-            values[flip] = values[flip, ::-1]
-        zero = np.zeros((2, 6), dtype=self.numpy_dtype)
-        result = []
-        for (source, target, kind, tet), start, end in zip(self._wrench_records, starts, ends, strict=True):
-            size = int(end - start)
-            wrench = zero
-            if size:
-                tree = np.zeros((1 << (size - 1).bit_length(), 2, 6), dtype=self.numpy_dtype)
-                tree[:size] = values[start:end]
-                step = 1
-                while step < len(tree):
-                    tree[:: 2 * step] += tree[step :: 2 * step]
-                    step *= 2
-                wrench = tree[0]
-            record = {
-                "source": source,
-                "target": target,
-                "kind": kind,
-                "world_wrench": wrench.tolist(),
-                "bounds": {},
-            }
-            if tet is not None:
-                record["tet"] = tet
-            result.append(record)
-        return result
+        self._pair_table_launch()
+        return list(self._pair_records(self._pair_table.numpy(), self._pair_status.numpy()))
 
 
 class _TrialContactBuffers:
@@ -606,6 +843,8 @@ def _declare_overloads():
         wp.overload(_reserve_pool_triplets, {"records": records, "triplets": assembly.scalar})
         wp.overload(_copy_pool_triplets, {"records": records, "triplets": assembly.scalar})
         wp.overload(_pool_counts, {"records": records})
+        wp.overload(_pair_blocks, {"pairs": wp.array3d[dtype], "blocks": scalars})
+        wp.overload(_pair_tree, {"blocks": scalars, "table": scalars})
         wp.overload(_publish_pool_joint_force, {"residual": scalars, "result": scalars})
         wp.overload(_remove_negative_factors, {"records": records, "values": scalars})
         wp.overload(_negative_factor, {"records": records})

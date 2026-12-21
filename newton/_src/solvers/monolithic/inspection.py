@@ -27,6 +27,7 @@ Non-finite values in the JSON records are written as null; the schema's
 ``nonfinite`` maps each such path to its original value.
 """
 
+import collections.abc
 import json
 import math
 from pathlib import Path
@@ -545,7 +546,8 @@ def _jsonable(value, path="", nonfinite=None):
     """Convert to JSON with non-finite numbers as null, recording each such path and value in ``nonfinite``."""
     if isinstance(value, dict):
         return {str(k): _jsonable(v, f"{path}.{k}", nonfinite) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, collections.abc.Sequence) and not isinstance(value, (str, bytes)):
+        # Lists, tuples and read-only sequences such as the published contact pairs.
         return [_jsonable(v, f"{path}[{i}]", nonfinite) for i, v in enumerate(value)]
     if isinstance(value, np.ndarray):
         return _jsonable(value.tolist(), path, nonfinite)
