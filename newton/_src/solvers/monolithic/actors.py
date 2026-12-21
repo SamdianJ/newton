@@ -362,10 +362,12 @@ def articulation_view(actors):
 def rotation_groups(model):
     """The first DoF of each Model DoF's simultaneous rotation.
 
-    A BALL joint and the rotation of a FREE joint step by one exponential of their three DoFs; every other DoF moves
-    after the DoFs before it on its root path (a D6 joint composes its axes in order).
+    A BALL joint and the rotation of a FREE joint (and of a DISTANCE joint, which moves as one) step by one
+    exponential of their three DoFs; every other DoF moves after the DoFs before it on its root path (a D6 joint
+    composes its axes in order).
     """
-    types, starts = model.joint_type.numpy(), model.joint_qd_start.numpy()
+    types = _joint_motion_types(model.joint_type.numpy(), model.joint_dof_dim.numpy())
+    starts = model.joint_qd_start.numpy()
     groups = np.arange(model.joint_dof_count, dtype=np.int32)
     for joint, kind in enumerate(types):
         start, end = int(starts[joint]), int(starts[joint + 1])

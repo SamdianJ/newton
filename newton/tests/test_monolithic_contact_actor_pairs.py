@@ -14,7 +14,7 @@ import newton
 from newton._src.geometry import GeoType, Mesh
 from newton._src.solvers.monolithic.actors import ActorTable
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
-from newton._src.solvers.monolithic.contact_sampling import _checked_contact_capacity, _surface_samples
+from newton._src.solvers.monolithic.contact_sampling import ContactSamples, _checked_contact_capacity, _surface_samples
 from newton._src.solvers.monolithic.linear_types import MonolithicPcgWarmStart
 from newton.tests.monolithic_test_utils import add_contact_free_tet
 from newton.tests.test_monolithic_contact_components import batch_matrix
@@ -170,6 +170,57 @@ def test_sampling_identity_and_capacity(test, device):
             assert_snapshot(test, state, before)
 
 
+def test_frame_block_capacity_plan(test, device):
+    """A cable over the ground and a free box: every sample, material or actor, plans three factor outer products of
+    its support, and a fourth, the turning-frame block, where its target is a dynamic body."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    half = 0.05
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.add_shape_box(-1, hx=2.0, hy=2.0, hz=half, label="ground")
+    box = builder.add_link(
+        xform=wp.transform((1.0, 0.0, 0.1 - 0.01 - half + 2e-4), wp.quat_identity()),
+        mass=1.0,
+        inertia=wp.diag(wp.vec3(2 * half * half / 3)),
+        label="box",
+    )
+    builder.add_shape_box(box, hx=half, hy=half, hz=half, label="box")
+    builder.add_articulation([builder.add_joint_free(box)])
+    ids = tuple(builder.add_particle((0.95 + 0.05 * v, 0.0, 0.1), (0, 0, 0), m) for v, m in enumerate((0, 0.05, 0.025)))
+    cable = SolverMonolithic.CableInput(
+        particle_ids=ids,
+        EA=10,
+        bending=((2, 0.2), (0.2, 1)),
+        GJ=1,
+        radius=0.01,
+        linear_density=1,
+        rest_theta=(7.0, 7.2),
+        rest_director=((0, 1, 0), (0, 1, 0)),
+        fixed_theta=(False, True),
+    )
+    run = SolverMonolithic(
+        builder.finalize(device=device),
+        cable_inputs=[cable],
+        friction_velocity_scale=0.01,
+        contact_stiffness=1e5,
+        precision="fp64",
+        mass_mode="lumped",
+    )
+    samples = ContactSamples(
+        run.model, run._actors, radius=0.0, base_triplet_count=0, _expand_support=True, _materials=run._materials
+    )
+    bodies = run.model.shape_body.numpy()
+    kinds = set(samples.pair_kinds.values())
+    test.assertTrue({"cable-shape"} <= kinds, kinds)
+    dynamic = [bodies[target] >= 0 for target in samples.targets]
+    test.assertTrue(any(dynamic) and not all(dynamic))
+    expected = sum(
+        (4 if turning else 3) * len(support) ** 2 for turning, support in zip(dynamic, samples.supports, strict=True)
+    )
+    test.assertEqual(samples.triplet_capacity, expected)
+    test.assertEqual(run._contact.actor_samples.triplet_capacity, expected)
+
+
 def test_real_trial_activation(test, device):
     """Keep a distant legal pair's stable slots and activate it in a later trial."""
     run = contact_solver(contact_scene(device, "A-R"))
@@ -320,6 +371,7 @@ for _device in get_test_devices():
         test_surface_area,
         test_dense_contact,
         test_sampling_identity_and_capacity,
+        test_frame_block_capacity_plan,
         test_real_trial_activation,
         test_branch_and_fixed_support,
         test_contact_linear_blocks,

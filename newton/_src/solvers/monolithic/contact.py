@@ -696,6 +696,13 @@ class ContactObjective:
                 ancestors[body] = sorted(selected)
             groups = rotation_groups(model)
             legacy_groups = {i: local_dofs[int(groups[index])] for index, i in local_dofs.items()}
+        elif q_dof_count:
+            # Without an articulation actor the columns are the Model's joint DoFs.
+            groups = rotation_groups(model)
+            if len(groups) == q_dof_count:
+                legacy_groups = {i: int(group) for i, group in enumerate(groups)}
+            elif np.any(groups != np.arange(len(groups))):
+                raise ValueError("Contact DoFs without an articulation actor must be the Model's joint DoFs")
         self._legacy_ancestors = {body: tuple(selected) for body, selected in ancestors.items()}
         # The local DoF that leads each local DoF's simultaneous rotation (rotation_groups).
         self._legacy_groups = legacy_groups

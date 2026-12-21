@@ -13,7 +13,9 @@ Frictionless FP64 scenes pressed 0.2 mm into contact: the whole assembled tangen
 of the pool residual. A pair of FREE boxes is each the target of the other's samples, so a box's rotation block holds
 both the target frame's turning and, as a source, its sample points' own turning. On a joint chain the joint first on
 the root path turns the frame and the point a later joint moves (a slide after a hinge adds nothing; two hinges are
-not symmetric), checked with a tet on a chain and with a chain pressing on a free box.
+not symmetric), checked with a tet on a chain and with a chain pressing on a free box. The three rotation DoFs of one
+exponential (a BALL, the rotation of a FREE or DISTANCE joint) have no order: checked on such joints in a chain, a
+BALL at the root, a D6 joint and a self contact of one tree.
 """
 
 import itertools
@@ -23,7 +25,8 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.tests.test_monolithic_contact_actor_pairs import native_batch, query
+from newton._src.sim import JointType
+from newton.tests.test_monolithic_contact_actor_pairs import native_batch, physical, query
 from newton.tests.test_monolithic_contact_capsule import _free
 from newton.tests.test_monolithic_contact_components import batch_matrix
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -32,6 +35,9 @@ HALF = 0.02
 # Of the largest tangent entry: four times the antisymmetric part of the box pairs' difference quotient (5e-8), which
 # no symmetric tangent goes below; a missing source term of the box pair is ten times this.
 TOLERANCE = 2e-7
+# Of the largest entry of the symmetric difference quotient, for the joint scenes: their tangents meet it within
+# 7.3e-11; ungrouped exponential rotations miss it by 5e-8 to 2e-6.
+GROUP_TOLERANCE = 1e-9
 
 
 def _left_rotate(quat, w):
@@ -269,6 +275,228 @@ def test_joint_chain_on_free_box_tangent_matches_the_residual(test, device):
             _chain_tangent(test, builder, device)
 
 
+def _rotate(quat, vector):
+    axis, w = quat[:3], quat[3]
+    return vector + 2 * w * np.cross(axis, vector) + 2 * np.cross(axis, np.cross(axis, vector))
+
+
+def _joint_perturb(run, state, start, row, h):
+    """Move the scalar coordinate ``row`` by ``h`` as the solver's step does: a BALL turns its child by exp(h e_k) in
+    the joint's parent frame, the rotation of a FREE or DISTANCE joint turns the child about its center of mass, a
+    rigid body turns by a left rotation; other coordinates add ``h``."""
+    model = run.model
+    q, com, quat = (start[name].copy() for name in ("q", "com", "rotation"))
+    rows = list(run._layout.indices("articulation"))
+    if row in rows:
+        dof = run._articulation_actor.dof_indices[rows.index(row)]
+        qd_starts, q_starts = model.joint_qd_start.numpy(), model.joint_q_start.numpy()
+        joint = int(np.searchsorted(qd_starts, dof, side="right") - 1)
+        k, s = dof - qd_starts[joint], q_starts[joint]
+        kind = model.joint_type.numpy()[joint]
+        if kind == JointType.BALL:
+            q[s : s + 4] = _left_rotate(q[s : s + 4], h * np.eye(3)[k])
+        elif kind in (JointType.FREE, JointType.DISTANCE) and k >= 3:
+            child_xform = model.joint_X_c.numpy()[joint]
+            inverse = np.r_[-child_xform[3:6], child_xform[6]]
+            lever = _rotate(inverse, model.body_com.numpy()[model.joint_child.numpy()[joint]] - child_xform[:3])
+            old = q[s + 3 : s + 7].copy()
+            q[s + 3 : s + 7] = _left_rotate(old, h * np.eye(3)[k - 3])
+            q[s : s + 3] += _rotate(old, lever) - _rotate(q[s + 3 : s + 7], lever)
+        else:
+            q[s + k] += h
+    for i, actor in enumerate(run._rigid.actors):
+        if actor.dof_start <= row < actor.dof_start + 6:
+            axis = row - actor.dof_start
+            if axis < 3:
+                com[i, axis] += h
+            else:
+                quat[i] = _left_rotate(quat[i], h * np.eye(3)[axis - 3])
+    state.joint_q.assign(q)
+    state._monolithic_coupled.rigid_com.assign(com)
+    state._monolithic_coupled.rigid_rotation.assign(quat)
+
+
+def _check_symmetric_tangent(test, run, state):
+    """Compare the assembled tangent with the symmetric part of the residual's central difference, and return it.
+
+    The difference quotient of an exponential coordinate (a BALL at the root) carries an antisymmetric part, the Lie
+    bracket of its left-trivialized steps, which no symmetric tangent holds."""
+    batch = native_batch(run)
+    query(batch, run, state, start=True)
+    query(batch, run, state)
+    matrix, gauss_newton = batch_matrix(batch, frame=True), batch_matrix(batch)
+    start = physical(state)
+    size, h = run._layout.scalar_dof_count, 1e-7
+    derivative = np.zeros((size, size))
+    for column in range(size):
+        values = []
+        for sign in (1, -1):
+            _joint_perturb(run, state, start, column, sign * h)
+            query(batch, run, state)
+            values.append(batch.pool.residual.result.numpy().copy())
+        derivative[:, column] = (values[0] - values[1]) / (2 * h)
+    _joint_perturb(run, state, start, -1, 0.0)
+    symmetric = 0.5 * (derivative + derivative.T)
+    tolerance = GROUP_TOLERANCE * np.abs(symmetric).max()
+    # The frame block stands far above the tolerance in every scene.
+    test.assertGreater(np.abs(symmetric - gauss_newton).max(), 1e3 * tolerance)
+    np.testing.assert_allclose(matrix, symmetric, rtol=0, atol=tolerance)
+    return matrix
+
+
+def _link(builder, origin, label):
+    link = builder.add_link(xform=wp.transform(origin, wp.quat_identity()), mass=0.01, label=label)
+    builder.body_inertia[link] = wp.mat33(np.eye(3) * 1e-5)
+    builder.body_inv_inertia[link] = wp.inverse(builder.body_inertia[link])
+    return link
+
+
+def _grouped_chain(builder, kind, z):
+    """A box centered at height ``z`` on a chain: a hinge about y 5 cm aside and 3 cm above, then ``kind`` (a BALL, an
+    internal FREE, a DISTANCE or a D6 joint with two slides and three hinges) pivoting 1 cm above the box center;
+    or a BALL at the root 2 cm aside and 3 cm above, then a hinge about x (``ball-root``)."""
+    cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=False)
+    base = (-0.02 if kind == "ball-root" else -0.05, 0.0, z + 0.03)
+    link, box = _link(builder, base, "link"), _link(builder, (0.0, 0.0, z), "chain box")
+    builder.add_shape_box(box, hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    parent = wp.transform(base, wp.quat_identity())
+    child = wp.transform((0.0, 0.0, 0.01), wp.quat_identity())
+    if kind == "ball-root":
+        first = builder.add_joint_ball(-1, link, parent_xform=parent)
+        offset = wp.transform((0.02, 0.0, -0.02), wp.quat_identity())
+        second = builder.add_joint_revolute(
+            link, box, parent_xform=offset, child_xform=child, axis=(1.0, 0.0, 0.0), limit_ke=0, limit_kd=0
+        )
+        builder.add_articulation([first, second])
+        return
+    first = builder.add_joint_revolute(-1, link, parent_xform=parent, axis=(0.0, 1.0, 0.0), limit_ke=0, limit_kd=0)
+    pivot = wp.transform((0.05, 0.0, -0.02), wp.quat_identity())
+    if kind == "ball":
+        second = builder.add_joint_ball(link, box, parent_xform=pivot, child_xform=child)
+    elif kind == "free":
+        second = builder.add_joint_free(box, parent=link, parent_xform=pivot, child_xform=child)
+    elif kind == "distance":
+        second = builder.add_joint_distance(
+            link, box, parent_xform=pivot, child_xform=child, min_distance=-1.0, max_distance=-1.0
+        )
+    else:
+        axis = newton.ModelBuilder.JointDofConfig
+        second = builder.add_joint_d6(
+            link,
+            box,
+            parent_xform=pivot,
+            child_xform=child,
+            linear_axes=[
+                axis(axis=(1.0, 0.0, 0.0), limit_ke=0, limit_kd=0),
+                axis(axis=(0.0, 0.0, 1.0), limit_ke=0, limit_kd=0),
+            ],
+            angular_axes=[
+                axis(axis=(0.0, 1.0, 0.0), limit_ke=0, limit_kd=0),
+                axis(axis=(1.0, 0.0, 0.0), limit_ke=0, limit_kd=0),
+                axis(axis=(0.0, 0.0, 1.0), limit_ke=0, limit_kd=0),
+            ],
+        )
+    builder.add_articulation([first, second])
+
+
+def test_joint_rotation_groups_tangent_matches_the_residual(test, device):
+    """A chain box pressed on a free box (frictionless): the rotation of a BALL, an internal FREE or a DISTANCE joint
+    is one exponential (one order), a D6 joint turns its axes in order and a BALL at the root precedes the hinge."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    for kind in ("ball", "free", "distance", "d6", "ball-root"):
+        with test.subTest(kind=kind):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            _grouped_chain(builder, kind, 2 * HALF - 2e-4)
+            _free(builder, _box, (0.001, 0.0005, 0.0), mass=0.01, label="free")
+            run = SolverMonolithic(
+                builder.finalize(device=device),
+                friction_velocity_scale=0.01,
+                friction_coefficient=0.0,
+                contact_stiffness=1e5,
+                precision="fp64",
+            )
+            _check_symmetric_tangent(test, run, run.create_state(dt=1e-3))
+
+
+def test_self_contact_tangent_matches_the_residual(test, device):
+    """Two boxes of one tree pressed together (frictionless): the hub DoF shared by both ends moves them rigidly and
+    drops out; one box hangs from a slide and a hinge, the other from a hinge and a BALL or a hinge."""
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    half, gap = 0.01, 2e-3
+    for second in ("ball", "hinge"):
+        with test.subTest(second=second):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=False)
+            inertia = wp.diag(wp.vec3(1e-4, 1e-4, 1e-4))
+            hub = builder.add_link(mass=0.5, inertia=inertia, label="hub")
+            joints = [builder.add_joint_revolute(-1, hub, axis=(0, 0, 1), limit_ke=0.0, limit_kd=0.0)]
+            slider, left = (builder.add_link(mass=0.1, inertia=inertia, label=label) for label in ("slider", "left"))
+            builder.add_shape_box(left, hx=half, hy=half, hz=half, cfg=cfg)
+            joints.append(
+                builder.add_joint_prismatic(
+                    hub,
+                    slider,
+                    parent_xform=wp.transform((0.0, 0.03, 0.02), wp.quat_identity()),
+                    axis=(0, 1, 0),
+                    limit_ke=0.0,
+                    limit_kd=0.0,
+                )
+            )
+            joints.append(
+                builder.add_joint_revolute(
+                    slider,
+                    left,
+                    parent_xform=wp.transform((0.0, half + gap / 2 - 0.03, 0.0), wp.quat_identity()),
+                    child_xform=wp.transform((0.0, 0.0, 0.02), wp.quat_identity()),
+                    axis=(1, 0, 0),
+                    limit_ke=0.0,
+                    limit_kd=0.0,
+                )
+            )
+            arm, right = (builder.add_link(mass=0.1, inertia=inertia, label=label) for label in ("arm", "right"))
+            builder.add_shape_box(right, hx=half, hy=half, hz=half, cfg=cfg)
+            joints.append(
+                builder.add_joint_revolute(
+                    hub,
+                    arm,
+                    parent_xform=wp.transform((0.04, -0.01, 0.0), wp.quat_identity()),
+                    axis=(0, 0, 1),
+                    limit_ke=0.0,
+                    limit_kd=0.0,
+                )
+            )
+            pivot = wp.transform((-0.039, -(half + gap / 2) + 0.01, 0.005), wp.quat_identity())
+            child = wp.transform((0.0, 0.0, 0.005), wp.quat_identity())
+            if second == "ball":
+                joints.append(builder.add_joint_ball(arm, right, parent_xform=pivot, child_xform=child))
+            else:
+                joints.append(
+                    builder.add_joint_revolute(
+                        arm, right, parent_xform=pivot, child_xform=child, axis=(1, 0, 0), limit_ke=0.0, limit_kd=0.0
+                    )
+                )
+            builder.add_articulation(joints)
+            model = builder.finalize(device=device)
+            run = SolverMonolithic(
+                model,
+                friction_velocity_scale=0.01,
+                contact_stiffness=1e5,
+                friction_coefficient=0.0,
+                precision="fp64",
+                self_collision={},
+            )
+            state = run.create_state(dt=1e-3)
+            q, starts = state.joint_q.numpy(), model.joint_q_start.numpy()
+            q[starts[0]] = 0.1  # the hub, shared by both ends, turned
+            q[starts[1]] = -(gap + 2e-4)  # the left box slid 0.2 mm into the right
+            state.joint_q.assign(q)
+            matrix = _check_symmetric_tangent(test, run, state)
+            hub = run._layout.indices("articulation")[0]
+            test.assertEqual(np.abs(matrix[hub]).max(), 0.0)
+
+
 class TestMonolithicContactTargetRotationTangent(unittest.TestCase):
     pass
 
@@ -279,6 +507,8 @@ for _test in (
     test_hinged_target_tangent_matches_the_residual,
     test_tet_on_joint_chain_tangent_matches_the_residual,
     test_joint_chain_on_free_box_tangent_matches_the_residual,
+    test_joint_rotation_groups_tangent_matches_the_residual,
+    test_self_contact_tangent_matches_the_residual,
 ):
     add_function_test(TestMonolithicContactTargetRotationTangent, _test.__name__, _test, devices=get_test_devices())
 

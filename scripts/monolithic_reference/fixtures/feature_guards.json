@@ -4175,18 +4175,24 @@
    "stage": "P10c",
    "unit": {
     "cpu": [
+     "TestActorContactPairs.test_frame_block_capacity_plan_cpu",
      "TestContactPool.test_frame_blocks_and_their_projection_cpu",
      "TestMonolithicContactTargetRotationTangent.test_free_box_pair_tangent_matches_the_residual_cpu",
      "TestMonolithicContactTargetRotationTangent.test_hinged_target_tangent_matches_the_residual_cpu",
      "TestMonolithicContactTargetRotationTangent.test_joint_chain_on_free_box_tangent_matches_the_residual_cpu",
+     "TestMonolithicContactTargetRotationTangent.test_joint_rotation_groups_tangent_matches_the_residual_cpu",
+     "TestMonolithicContactTargetRotationTangent.test_self_contact_tangent_matches_the_residual_cpu",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_joint_chain_tangent_matches_the_residual_cpu",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_rigid_target_tangent_matches_the_residual_cpu"
     ],
     "cuda": [
+     "TestActorContactPairs.test_frame_block_capacity_plan_cuda_0",
      "TestContactPool.test_frame_blocks_and_their_projection_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_free_box_pair_tangent_matches_the_residual_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_hinged_target_tangent_matches_the_residual_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_joint_chain_on_free_box_tangent_matches_the_residual_cuda_0",
+     "TestMonolithicContactTargetRotationTangent.test_joint_rotation_groups_tangent_matches_the_residual_cuda_0",
+     "TestMonolithicContactTargetRotationTangent.test_self_contact_tangent_matches_the_residual_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_joint_chain_tangent_matches_the_residual_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_rigid_target_tangent_matches_the_residual_cuda_0"
     ]

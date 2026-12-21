@@ -655,6 +655,9 @@ class _ContactBatch:
                 local.append(j)
                 orders.append(order)
             offsets.append(len(columns))
+        if orders and max(orders) >= 2**30:
+            # The pool stores 2 * order + end in int32.
+            raise ValueError("Contact support rows exceed the turning-frame order range")
         for name, values, scalar in (
             ("kinds", kinds, int),
             ("indices", indices, int),
