@@ -368,6 +368,7 @@ def _pool_types(dtype):
         point_columns: wp.array2d[vector]
         angular_columns: wp.array2d[vector]
         source_angular_columns: wp.array2d[vector]
+        frame_orders: wp.array2d[int]
         frame_force: wp.array[vector]
 
     @wp.struct
@@ -417,6 +418,7 @@ def _pool_types(dtype):
         point_columns: wp.array[vector]
         angular_columns: wp.array[vector]
         source_angular_columns: wp.array[vector]
+        frame_orders: wp.array[int]
         frame_force: wp.array[vector]
 
     return Candidates, Records
@@ -661,6 +663,7 @@ def _write_contacts(
             records.point_columns[slot] = candidates.point_columns[i, j]
             records.angular_columns[slot] = candidates.angular_columns[i, j]
             records.source_angular_columns[slot] = candidates.source_angular_columns[i, j]
+            records.frame_orders[slot] = candidates.frame_orders[i, j]
         reached = candidates.rounding.dtype(0)
         for component in range(rounding_factors):
             reach = candidates.rounding.dtype(0)
@@ -689,30 +692,31 @@ def _write_contacts(
 
 
 @wp.func
-def _turns(column: Any):
-    return column[0] != column.dtype(0) or column[1] != column.dtype(0) or column[2] != column.dtype(0)
-
-
-@wp.func
 def _frame_entry(records: Any, contact: int, a: int, b: int):
     """The rigid-frame Hessian entry of a contact force formed in a turning target frame, F = R r.
 
-    With u the signed world point column of a support (source +, target -) and w the world angular column of a
-    target support (zero elsewhere): d(R^T u_a)/dq_b = -R^T (w_b x u_a) gives T_ab = F . (u_a x w_b). The symmetric
-    block holds T_ab + T_ba, or their mean where both supports turn the target (the symmetric second derivative of
-    R^T). With v the angular column of a source support, the source point's own second derivative adds
-    -(F . (u_a x v_b) + F . (u_b x v_a)) / 2 where both supports turn the source. Kinematic Hessians of joint chains
-    and friction through the turning normal are not included."""
+    With u the signed world point column of a support (source +, target -), w the world angular column of a target
+    support and v that of a source support (each zero elsewhere), supports on different ends give
+    F . (u_a x w_b) + F . (u_b x w_a). On one end, with a before b on the end's root path (a smaller order), the
+    later rotation turns the frame under the earlier point column and the earlier rotation turns the later source
+    point column: F . (u_a x w_b) + F . (v_a x u_b). The rotation DoFs of one exponential share an order
+    (rotation_groups) and take the mean of both. Friction through the turning normal is not included."""
     force = records.frame_force[contact]
     u_a, u_b = records.point_columns[a], records.point_columns[b]
     w_a, w_b = records.angular_columns[a], records.angular_columns[b]
-    value = wp.dot(force, wp.cross(u_a, w_b)) + wp.dot(force, wp.cross(u_b, w_a))
-    if _turns(w_a) and _turns(w_b):
-        value = w_a.dtype(0.5) * value
+    before = wp.dot(force, wp.cross(u_a, w_b))
+    after = wp.dot(force, wp.cross(u_b, w_a))
+    order_a, order_b = records.frame_orders[a], records.frame_orders[b]
+    if (order_a & 1) != (order_b & 1):
+        return before + after
     v_a, v_b = records.source_angular_columns[a], records.source_angular_columns[b]
-    if _turns(v_a) and _turns(v_b):
-        value -= v_a.dtype(0.5) * (wp.dot(force, wp.cross(u_a, v_b)) + wp.dot(force, wp.cross(u_b, v_a)))
-    return value
+    before += wp.dot(force, wp.cross(v_a, u_b))
+    after += wp.dot(force, wp.cross(v_b, u_a))
+    if order_a < order_b:
+        return before
+    if order_b < order_a:
+        return after
+    return u_a.dtype(0.5) * (before + after)
 
 
 @wp.kernel
@@ -990,6 +994,7 @@ class _ContactPool:
             "point_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
             "angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
             "source_angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
+            "frame_orders": ((b if frame_rotation else 0, k if frame_rotation else 0), wp.int32),
             "frame_force": ((b if frame_rotation else 0,), vector),
         }
         record_spec = dict.fromkeys(
@@ -1032,6 +1037,7 @@ class _ContactPool:
                 "point_columns": ((r if frame_rotation else 0,), vector),
                 "angular_columns": ((r if frame_rotation else 0,), vector),
                 "source_angular_columns": ((r if frame_rotation else 0,), vector),
+                "frame_orders": ((r if frame_rotation else 0,), wp.int32),
                 "frame_force": ((n if frame_rotation else 0,), vector),
             }
         )

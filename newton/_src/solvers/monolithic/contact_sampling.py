@@ -320,12 +320,12 @@ class ContactSamples:
             support[a.body_indices[0]] = [(a.dof_start + j, j) for j in range(6)]
         points, normals, weights, offsets, source_shapes, targets, faces, slots = [], [], [], [], [], [], [], []
 
-        def append(source, target, face, slot, point, normal, area, gap_offset, columns, selectors):
+        def append(source, target, face, slot, point, normal, area, gap_offset, columns, selectors, turning=False):
             k = len(columns)
             self.count += 1
             self.support_size += 3 * k
             # Three factor outer products, and the block of the force turning with a dynamic target's frame.
-            turning = any(end == 1 for end, _ in selectors)
+            turning = turning or any(end == 1 for end, _ in selectors)
             self.triplet_capacity += (4 if turning else 3) * k * k
             _checked_contact_capacity(self.count, self.support_size, self.triplet_capacity, base_triplet_count)
             self.keys.append((source, target, face, slot))

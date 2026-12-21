@@ -36,9 +36,21 @@ def _append_material_samples(samples, materials, support, append):
             if int(obj["world"]) != -1 and worlds[target] not in (-1, int(obj["world"])):
                 continue
             used.add(int(target))
-            columns = list(rows) + [col for col, _ in support.get(int(bodies[target]), ())]
-            # Only the bounded producer consumes material samples.
-            append(source, int(target), face, slot, point, normal, area, gap + margins[target], columns, [])
+            moving = [col for col, _ in support.get(int(bodies[target]), ())]
+            # Only the bounded producer consumes material samples; a dynamic target turns their frame.
+            append(
+                source,
+                int(target),
+                face,
+                slot,
+                point,
+                normal,
+                area,
+                gap + margins[target],
+                rows + moving,
+                [],
+                bool(moving),
+            )
             samples.pair_kinds[source, int(target)] = "cloth-shape" if source == -2 else "cable-shape"
 
     for obj in materials.cloth:

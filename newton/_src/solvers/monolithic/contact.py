@@ -18,6 +18,7 @@ import warp as wp
 
 from ...geometry import GeoType, ShapeFlags
 from ...geometry.sdf_texture import TextureSDFData
+from .actors import rotation_groups
 from .contact_roundoff import friction_magnitude, frozen_weight_magnitude, normal_magnitude
 from .contact_sampling import ContactSamples, _canonical_shapes, _checked_contact_capacity
 from .contact_smoothing import orientation_weight
@@ -680,7 +681,7 @@ class ContactObjective:
             _materials is None and self.layout.dynamic_particle_count != len(dynamic)
         ):
             raise ValueError("Contact layout does not match endpoint DoFs")
-        ancestors = {}
+        ancestors, legacy_groups = {}, {}
         if articulation_actor is not None:
             parents, children = model.joint_parent.numpy(), model.joint_child.numpy()
             starts = model.joint_qd_start.numpy()
@@ -693,7 +694,11 @@ class ContactObjective:
                     selected.extend(local_dofs[i] for i in range(int(starts[joint]), int(starts[joint + 1])))
                     cursor = int(parents[joint])
                 ancestors[body] = sorted(selected)
+            groups = rotation_groups(model)
+            legacy_groups = {i: local_dofs[int(groups[index])] for index, i in local_dofs.items()}
         self._legacy_ancestors = {body: tuple(selected) for body, selected in ancestors.items()}
+        # The local DoF that leads each local DoF's simultaneous rotation (rotation_groups).
+        self._legacy_groups = legacy_groups
         if type(base_triplet_count) is not int or not 0 <= base_triplet_count < 2**31:
             raise ValueError("Invalid base triplet capacity")
         support_count, triplet_count = 0, 0

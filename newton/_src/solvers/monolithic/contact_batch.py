@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from .actors import articulation_support
+from .actors import articulation_support, rotation_groups
 from .contact import (
     _freeze_orientation,
     _geometry_type,
@@ -65,6 +65,7 @@ def _batch_types(dtype):
         offsets: wp.array[int]
         columns: wp.array[int]
         local: wp.array[int]
+        orders: wp.array[int]
         particles: wp.array[int]
         com: wp.array[vector]
 
@@ -324,13 +325,16 @@ def _project_contact_column(
     jacobian_magnitude: Any,
     angular: Any,
     source_angular: Any,
+    order: int,
 ):
     candidates.columns[contact, local] = row
     if candidates.frame_force.shape[0] > 0:
-        # The support's world point column and its world angular column on the target or the source (_frame_entry).
+        # The support's world point column, its world angular column on the target or the source and its order
+        # along the end's root path (_frame_entry).
         candidates.point_columns[contact, local] = rotation * jacobian
         candidates.angular_columns[contact, local] = angular
         candidates.source_angular_columns[contact, local] = source_angular
+        candidates.frame_orders[contact, local] = order
     candidates.residual[contact, local] = wp.dot(jacobian, residual)
     candidates.factors[contact, 0, local] = wp.dot(jacobian, gradient)
     candidates.factors[contact, 1, local] = wp.dot(jacobian, radial)
@@ -443,6 +447,7 @@ def _project_contact_chunk(
                             type(bary)(8.0) * _abs_vector(jacobian),
                             type(point)(0.0),
                             type(point)(0.0),
+                            0,
                         )
                         k += 1
         else:
@@ -466,8 +471,11 @@ def _project_contact_chunk(
                     # The force is formed in the target's frame: its supports turn it; the source's turn the point.
                     turning = _angular_column(body, support.local[index], point, support.kinds, support.indices, jw)
                     angular, source_angular = type(point)(0.0), type(point)(0.0)
+                    # An end's supports lie on its body's root path; the order's parity marks the end.
+                    order = 2 * support.orders[index]
                     if shape == target and sign < type(point[0])(0.0):
                         angular = turning
+                        order += 1
                     elif shape == source:
                         source_angular = turning
                     _project_contact_column(
@@ -488,6 +496,7 @@ def _project_contact_chunk(
                         jacobian_magnitude,
                         angular,
                         source_angular,
+                        order,
                     )
                     k += 1
     candidates.support_counts[i] = k
@@ -604,22 +613,33 @@ class _ContactBatch:
         kinds = np.zeros(model.body_count, np.int32)
         indices = contact.body_local.numpy()
         body_support = {}
+        # Each support's order along its body's root path: the row of the first DoF of its simultaneous rotation
+        # (rotation_groups), so the rotations of a rigid body, a BALL or a FREE joint share one order (_frame_entry).
         if actors is not None:
             kinds.fill(-1)
             indices = np.full(model.body_count, -1, np.int32)
             arms = tuple(a for a in actors.actors if a.kind == "articulation")
+            groups, group_rows = rotation_groups(model), {}
+            for actor in arms:
+                position = {int(d): j for j, d in enumerate(actor.dof_indices)}
+                for j, d in enumerate(actor.dof_indices):
+                    group_rows[actor.dof_start + j] = actor.dof_start + position[int(groups[d])]
             for body, (local, columns) in articulation_support(model, arms).items():
                 kinds[body], indices[body] = 0, local
-                body_support[body] = columns
+                body_support[body] = [(row, j, group_rows[row]) for row, j in columns]
             for local, actor in enumerate(a for a in actors.actors if a.kind == "rigid"):
                 body = actor.body_indices[0]
                 kinds[body], indices[body] = 1, local
-                body_support[body] = [(actor.dof_start + j, j) for j in range(6)]
+                body_support[body] = [(actor.dof_start + j, j, actor.dof_start + min(j, 3)) for j in range(6)]
             particles = np.asarray(actors.maps["particle_to_global"], np.int32)
         else:
             body_support = {
                 body: [
-                    (contact.layout.q_scalar_offset + j, indices[body] * contact.nq + j)
+                    (
+                        contact.layout.q_scalar_offset + j,
+                        indices[body] * contact.nq + j,
+                        contact.layout.q_scalar_offset + contact._legacy_groups.get(j, j),
+                    )
                     for j in contact._legacy_ancestors.get(body, range(contact.nq))
                 ]
                 for body in range(model.body_count)
@@ -628,11 +648,12 @@ class _ContactBatch:
             mapping = contact.mapping.numpy()
             particles = np.where(mapping >= 0, contact.layout.x_scalar_offset + 3 * mapping, -1).astype(np.int32)
         self.rigid_count = int(np.count_nonzero(kinds == 1))
-        offsets, columns, local = [0], [], []
+        offsets, columns, local, orders = [0], [], [], []
         for body in range(model.body_count):
-            for row, j in body_support.get(body, ()):
+            for row, j, order in body_support.get(body, ()):
                 columns.append(row)
                 local.append(j)
+                orders.append(order)
             offsets.append(len(columns))
         for name, values, scalar in (
             ("kinds", kinds, int),
@@ -640,6 +661,7 @@ class _ContactBatch:
             ("offsets", offsets, int),
             ("columns", columns, int),
             ("local", local, int),
+            ("orders", orders, int),
             ("particles", particles, int),
             ("com", model.body_com.numpy().astype(contact.numpy_dtype), self.vector),
         ):

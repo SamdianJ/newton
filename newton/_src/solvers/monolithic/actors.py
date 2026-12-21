@@ -359,6 +359,23 @@ def articulation_view(actors):
     )
 
 
+def rotation_groups(model):
+    """The first DoF of each Model DoF's simultaneous rotation.
+
+    A BALL joint and the rotation of a FREE joint step by one exponential of their three DoFs; every other DoF moves
+    after the DoFs before it on its root path (a D6 joint composes its axes in order).
+    """
+    types, starts = model.joint_type.numpy(), model.joint_qd_start.numpy()
+    groups = np.arange(model.joint_dof_count, dtype=np.int32)
+    for joint, kind in enumerate(types):
+        start, end = int(starts[joint]), int(starts[joint + 1])
+        if kind == JointType.BALL:
+            groups[start:end] = start
+        elif kind == JointType.FREE:
+            groups[start + 3 : end] = start + 3
+    return groups
+
+
 def articulation_support(model, actors):
     """Map each tree body to its packed body index and (global row, Jacobian entry) support."""
     parent, child, starts = (getattr(model, n).numpy() for n in ("joint_parent", "joint_child", "joint_qd_start"))

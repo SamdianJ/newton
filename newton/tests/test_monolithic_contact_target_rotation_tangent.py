@@ -9,11 +9,14 @@ block. In the FP32 64-box stack every Newton step answering the vertical rows' F
 rotation part, which the omission turned into about 1.5e-11 N of lateral imbalance against the 1e-11 N force target,
 and step 279 stopped at the iteration limit (with the block, in an in-process counterfactual, one iteration).
 
-Frictionless FP64 pair of FREE boxes, the upper pressed 0.2 mm into the lower: the whole assembled tangent of both
-boxes must equal the central difference of the pool residual. Each box is the target of the other's samples, so its
-rotation block holds both the target frame's turning and, as a source, its sample points' own turning.
+Frictionless FP64 scenes pressed 0.2 mm into contact: the whole assembled tangent must equal the central difference
+of the pool residual. A pair of FREE boxes is each the target of the other's samples, so a box's rotation block holds
+both the target frame's turning and, as a source, its sample points' own turning. On a joint chain the joint first on
+the root path turns the frame and the point a later joint moves (a slide after a hinge adds nothing; two hinges are
+not symmetric), checked with a tet on a chain and with a chain pressing on a free box.
 """
 
+import itertools
 import unittest
 
 import numpy as np
@@ -26,6 +29,9 @@ from newton.tests.test_monolithic_contact_components import batch_matrix
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 HALF = 0.02
+# Of the largest tangent entry: four times the antisymmetric part of the box pairs' difference quotient (5e-8), which
+# no symmetric tangent goes below; a missing source term of the box pair is ten times this.
+TOLERANCE = 2e-7
 
 
 def _left_rotate(quat, w):
@@ -83,7 +89,7 @@ def test_free_box_pair_tangent_matches_the_residual(test, device):
     test.assertGreater(abs(derivative[6, 4]), 1e-3)
     # Frictionless free bodies: with the target frame's turning and the source point's own, every block (each box's
     # translation and rotation, on itself and across the pair) is the exact Hessian.
-    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=1e-6 * np.abs(derivative).max())
+    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=TOLERANCE * np.abs(derivative).max())
 
 
 def _pool_derivative(run, state, batch, h):
@@ -129,14 +135,13 @@ def test_tet_on_rigid_target_tangent_matches_the_residual(test, device):
     rigid = run._rigid.actors[0]
     rotation = rigid.dof_start + 3 + np.arange(3)
     test.assertGreater(np.abs(derivative[:, rotation]).max(), 1e-3)
-    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=1e-6 * np.abs(derivative).max())
+    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=TOLERANCE * np.abs(derivative).max())
 
 
-def test_hinged_target_cross_blocks_match_the_residual(test, device):
+def test_hinged_target_tangent_matches_the_residual(test, device):
     """A free box pressed on a box hinged about y through its center (frictionless). The upper box's samples turn
-    with the hinge through the joint's angular column: the blocks coupling the upper box and the hinge are exact. The
-    hinged box's own samples also press on the upper box, so the hinge's own entry would need the joint's kinematic
-    Hessian and is not checked."""
+    with the hinge through the joint's angular column, and the hinged box's samples on the upper box turn with the
+    hinge as their source: the whole tangent is exact."""
     from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
 
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -162,11 +167,106 @@ def test_hinged_target_cross_blocks_match_the_residual(test, device):
     test.assertEqual(len(hinge), 1)
     # The hinge turns the upper box's lateral rows by about the load of its samples.
     test.assertGreater(abs(derivative[upper[0], hinge[0]]), 1e-3)
-    scale = np.abs(derivative).max()
-    for rows, columns in ((upper, hinge), (hinge, upper)):
-        np.testing.assert_allclose(
-            matrix[np.ix_(rows, columns)], derivative[np.ix_(rows, columns)], rtol=0, atol=1e-6 * scale
-        )
+    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=TOLERANCE * np.abs(derivative).max())
+
+
+def _chain_box(builder, second, z):
+    """A box centered at height ``z`` on the second link of a chain: a hinge about y 5 cm aside and 3 cm above the box
+    center, then ``second`` at the box center (a hinge about y or a slide along x)."""
+    base = (-0.05, 0.0, z + 0.03)
+    links = []
+    for label, origin in (("link", base), ("chain box", (0.0, 0.0, z))):
+        link = builder.add_link(xform=wp.transform(origin, wp.quat_identity()), mass=0.01, label=label)
+        builder.body_inertia[link] = wp.mat33(np.eye(3) * 1e-5)
+        builder.body_inv_inertia[link] = wp.inverse(builder.body_inertia[link])
+        links.append(link)
+    cfg = builder.ShapeConfig(density=0.0, margin=0.0, has_particle_collision=True)
+    builder.add_shape_box(links[1], hx=HALF, hy=HALF, hz=HALF, cfg=cfg)
+    hinge = builder.add_joint_revolute(
+        -1, links[0], parent_xform=wp.transform(base, wp.quat_identity()), axis=(0.0, 1.0, 0.0), limit_ke=0, limit_kd=0
+    )
+    add = builder.add_joint_revolute if second == "hinge" else builder.add_joint_prismatic
+    axis = (0.0, 1.0, 0.0) if second == "hinge" else (1.0, 0.0, 0.0)
+    joint = add(
+        links[0],
+        links[1],
+        parent_xform=wp.transform((0.05, 0.0, -0.03), wp.quat_identity()),
+        axis=axis,
+        limit_ke=0,
+        limit_kd=0,
+    )
+    builder.add_articulation([hinge, joint])
+
+
+def _chain_tangent(test, builder, device):
+    from newton.solvers.experimental.monolithic import SolverMonolithic  # noqa: PLC0415
+
+    model = builder.finalize(device=device)
+    tet = {}
+    if model.tet_count:
+        tet["tet_rest_density"] = wp.full(model.tet_count, 1000.0, dtype=float, device=device)
+    run = SolverMonolithic(
+        model, friction_velocity_scale=0.01, friction_coefficient=0.0, contact_stiffness=1e5, precision="fp64", **tet
+    )
+    state = run.create_state(dt=1e-3)
+    batch = native_batch(run)
+    query(batch, run, state, start=True)
+    query(batch, run, state)
+    matrix = batch_matrix(batch, frame=True)
+    derivative = _pool_derivative(run, state, batch, 1e-7)
+    chain = np.asarray(run._layout.indices("articulation"))
+    test.assertEqual(len(chain), 2)
+    # The hinge turns the chain box's frame by a sizable share of the load.
+    test.assertGreater(np.abs(derivative[np.ix_(chain, chain)]).max(), 1e-3)
+    np.testing.assert_allclose(matrix, derivative, rtol=0, atol=TOLERANCE * np.abs(derivative).max())
+
+
+def test_tet_on_joint_chain_tangent_matches_the_residual(test, device):
+    """A tet cube (a source only) pressed on the box of a hinge-hinge and a hinge-slide chain (frictionless)."""
+    radius, edge = 0.002, 0.02
+    vertices = np.array(list(itertools.product((-edge / 2, edge / 2), repeat=3)))
+    tets = []
+    for axes in itertools.permutations((4, 2, 1)):
+        ids = [0, axes[0], axes[0] + axes[1], 7]
+        if np.linalg.det((vertices[ids[1:]] - vertices[ids[0]]).T) < 0:
+            ids[1], ids[2] = ids[2], ids[1]
+        tets.extend(ids)
+    for second in ("hinge", "slide"):
+        with test.subTest(second=second):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            _chain_box(builder, second, 0.0)
+            builder.add_soft_mesh(
+                pos=(0.003, 0.002, HALF + radius - 2e-4 + edge / 2),
+                rot=wp.quat_identity(),
+                scale=1.0,
+                vel=(0.0, 0.0, 0.0),
+                vertices=vertices.tolist(),
+                indices=tets,
+                density=1000.0,
+                k_mu=1e4,
+                k_lambda=1e4,
+                k_damp=0.0,
+                particle_radius=radius,
+                tri_ke=0.0,
+                tri_ka=0.0,
+                tri_kd=0.0,
+                tri_drag=0.0,
+                tri_lift=0.0,
+                edge_ke=0.0,
+                edge_kd=0.0,
+            )
+            _chain_tangent(test, builder, device)
+
+
+def test_joint_chain_on_free_box_tangent_matches_the_residual(test, device):
+    """The box of a hinge-hinge and a hinge-slide chain pressed on a free box and the free box on it (frictionless):
+    the chain is the source of its samples and the target of the free box's."""
+    for second, above in itertools.product(("hinge", "slide"), (True, False)):
+        with test.subTest(second=second, above=above):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            _chain_box(builder, second, 2 * HALF - 2e-4 if above else 0.0)
+            _free(builder, _box, (0.001, 0.0005, 0.0 if above else 2 * HALF - 2e-4), mass=0.01, label="free")
+            _chain_tangent(test, builder, device)
 
 
 class TestMonolithicContactTargetRotationTangent(unittest.TestCase):
@@ -176,7 +276,9 @@ class TestMonolithicContactTargetRotationTangent(unittest.TestCase):
 for _test in (
     test_free_box_pair_tangent_matches_the_residual,
     test_tet_on_rigid_target_tangent_matches_the_residual,
-    test_hinged_target_cross_blocks_match_the_residual,
+    test_hinged_target_tangent_matches_the_residual,
+    test_tet_on_joint_chain_tangent_matches_the_residual,
+    test_joint_chain_on_free_box_tangent_matches_the_residual,
 ):
     add_function_test(TestMonolithicContactTargetRotationTangent, _test.__name__, _test, devices=get_test_devices())
 

@@ -170,6 +170,7 @@ def _project_surface(
                 type(point[0])(8.0) * (wp.transpose(_absolute_matrix(rotation)) * _abs_vector(jacobian[face, j])),
                 type(point)(0.0),
                 type(point)(0.0),
+                0,
             )
             k += 1
         candidates.force_rows[i, j] = force_row
@@ -207,6 +208,7 @@ def _project_surface(
                 local_magnitude,
                 angular,
                 type(point)(0.0),
+                2 * support.orders[index] + 1,
             )
             k += 1
     candidates.support_counts[i] = k

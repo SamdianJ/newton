@@ -4177,13 +4177,17 @@
     "cpu": [
      "TestContactPool.test_frame_blocks_and_their_projection_cpu",
      "TestMonolithicContactTargetRotationTangent.test_free_box_pair_tangent_matches_the_residual_cpu",
-     "TestMonolithicContactTargetRotationTangent.test_hinged_target_cross_blocks_match_the_residual_cpu",
+     "TestMonolithicContactTargetRotationTangent.test_hinged_target_tangent_matches_the_residual_cpu",
+     "TestMonolithicContactTargetRotationTangent.test_joint_chain_on_free_box_tangent_matches_the_residual_cpu",
+     "TestMonolithicContactTargetRotationTangent.test_tet_on_joint_chain_tangent_matches_the_residual_cpu",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_rigid_target_tangent_matches_the_residual_cpu"
     ],
     "cuda": [
      "TestContactPool.test_frame_blocks_and_their_projection_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_free_box_pair_tangent_matches_the_residual_cuda_0",
-     "TestMonolithicContactTargetRotationTangent.test_hinged_target_cross_blocks_match_the_residual_cuda_0",
+     "TestMonolithicContactTargetRotationTangent.test_hinged_target_tangent_matches_the_residual_cuda_0",
+     "TestMonolithicContactTargetRotationTangent.test_joint_chain_on_free_box_tangent_matches_the_residual_cuda_0",
+     "TestMonolithicContactTargetRotationTangent.test_tet_on_joint_chain_tangent_matches_the_residual_cuda_0",
      "TestMonolithicContactTargetRotationTangent.test_tet_on_rigid_target_tangent_matches_the_residual_cuda_0"
     ]
    },

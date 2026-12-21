@@ -481,7 +481,10 @@ def test_project_contact_search(test, device):
 
 
 def _frame_oracle(data, rows):
-    """The turning-frame blocks of every contact, stated here independently of the pool kernels."""
+    """The turning-frame blocks of every contact, stated here independently of the pool kernels.
+
+    Across ends both target terms F . (u_a x w_b) + F . (u_b x w_a); on one end (the order's parity) the support
+    first on the root path gives F . (u_up x w_down) + F . (v_up x u_down), and one order the mean of both."""
     matrix = np.zeros((rows, rows))
     for i, k in enumerate(data["support_counts"]):
         force = np.asarray(data["frame_force"][i], float)
@@ -490,14 +493,20 @@ def _frame_oracle(data, rows):
             continue
         point = np.asarray(data["point_columns"][i, :k], float)
         source = np.asarray(data["source_angular_columns"][i, :k], float)
+        orders = data["frame_orders"][i, :k]
         columns = data["columns"][i, :k]
         for a in range(k):
             for b in range(k):
-                value = force @ np.cross(point[a], target[b]) + force @ np.cross(point[b], target[a])
-                if target[a].any() and target[b].any():
-                    value *= 0.5
-                if source[a].any() and source[b].any():
-                    value -= 0.5 * (force @ np.cross(point[a], source[b]) + force @ np.cross(point[b], source[a]))
+                up = {
+                    c: force @ np.cross(point[c], target[d]) + force @ np.cross(source[c], point[d])
+                    for c, d in ((a, b), (b, a))
+                }
+                if orders[a] % 2 != orders[b] % 2:
+                    value = force @ np.cross(point[a], target[b]) + force @ np.cross(point[b], target[a])
+                elif orders[a] != orders[b]:
+                    value = up[a] if orders[a] < orders[b] else up[b]
+                else:
+                    value = 0.5 * (up[a] + up[b])
                 matrix[columns[a], columns[b]] += value
     return matrix
 
@@ -506,11 +515,13 @@ def _frame_payload(native):
     data = contact_payload(native)
     for name in ("point_columns", "angular_columns", "source_angular_columns"):
         data[name] = np.zeros((5, 3, 3), native)
+    data["frame_orders"] = np.zeros((5, 3), np.int32)
     data["frame_force"] = np.zeros((5, 3), native)
-    # Contact 0: a source translation, a source rotation and a target rotation support.
+    # Contact 0: a source rotation, a source slide after it on the source's root path and a target rotation.
     data["point_columns"][0] = [[1, 0, 0], [0, 0.5, 0.25], [-0.25, 0, 0.5]]
-    data["source_angular_columns"][0, 1] = [1, 0, 0]
+    data["source_angular_columns"][0, 0] = [1, 0, 0]
     data["angular_columns"][0, 2] = [0, 1, 0]
+    data["frame_orders"][0] = [0, 2, 1]
     data["frame_force"][0] = [0.5, -2, 3]
     # Contact 4 turns its target too but carries no force: no block.
     data["angular_columns"][4, 1] = [0, 0, 1]
@@ -538,8 +549,8 @@ def _factor_tangent(data, positive):
 
 def test_frame_blocks_and_their_projection(test, device):
     """A pool recording turning frames writes, after each contact's weighted factor outer products, the block of its
-    force turning with the target (and the source point's own turning) only where a target support turns and the
-    force is nonzero. The block alone counts as negative curvature, and the projected tangent drops it with the
+    force turning with the target (and the source point's own turning, by the supports' order on their root path)
+    only where a target support turns and the force is nonzero. The block alone counts as negative curvature, and the projected tangent drops it with the
     negative factors, leaving the positive outer products."""
     from newton._src.solvers.monolithic.contact_pipeline import _negative_factor  # noqa: PLC0415
 
@@ -577,7 +588,7 @@ def test_frame_blocks_and_their_projection(test, device):
                 test.assertEqual(int(flag.numpy()[0]), int(frame))
 
 
-_FRAME_FIELDS = ("point_columns", "angular_columns", "source_angular_columns", "frame_force")
+_FRAME_FIELDS = ("point_columns", "angular_columns", "source_angular_columns", "frame_orders", "frame_force")
 
 
 def test_admission_order(test, device):
