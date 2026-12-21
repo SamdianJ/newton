@@ -237,6 +237,38 @@ class TestMonolithicCableContact(unittest.TestCase):
                         # Every cable carries contact force (the helix through its pressed turns).
                         self.assertGreater(np.abs(force[list(chain)]).max(), 0.1 * scale)
 
+    def test_lateral_pull_over_a_pressed_strand_converges(self):
+        """A strand pressed by 3.5 N onto a fixed parallel one and pulled sideways rolls around its crown (FP64). The
+        pair tangent carries the distance's second-order term, whose negative lateral stiffness -N / d the
+        Gauss-Newton tangent lacked: Newton then contracted by about 0.85 per iterate and used all 40 (P9f-NRM-01).
+        Frictionless and with sliding friction alike, the step now converges quadratically."""
+        press, dt = 3.5, 1e-3
+        for friction, pull, limit in ((0.0, 0.1, 6), (0.35, 1.1, 12)):
+            points, chains = strands(count=12, overlap=0.0)
+            lower, upper = list(chains[0]), list(chains[1])
+            config = {"self": False, "inter": True}
+            if friction:
+                config.update(friction_coefficient=friction, friction_velocity_scale=0.01)
+            solver, state = cable_contact_solver(points, chains, fixed=lower, config=config, newton_max_iterations=40)
+            mass = solver.model.particle_mass.numpy().astype(np.float64)
+            share = mass[upper] / mass[upper].sum()
+            force = np.zeros_like(state.particle_q.numpy())
+            force[upper, 2] = -press * share
+            control = solver.create_control()
+            for _ in range(20):
+                state.particle_f.assign(force)
+                solver.step(state, state, control, dt=dt)
+                state.particle_qd.zero_()
+                solver.reset_state(state, dt=dt)
+            force[upper, 1] = pull * 0.35 * press * share
+            state.particle_f.assign(force)
+            solver.step(state, state, control, dt=dt)
+            stats = solver.last_stats
+            with self.subTest(friction=friction):
+                message = f"{stats.status.value} after {stats.nonlinear_iterations} iterations"
+                self.assertEqual(stats.status, SolverMonolithic.Status.SUCCESS, message)
+                self.assertLessEqual(stats.nonlinear_iterations, limit, message)
+
     def test_gauge_decision_is_unchanged_by_contact(self):
         """At the step's first evaluation the twist residual and the gauge decision equal those without contact."""
         points, chains = strands()

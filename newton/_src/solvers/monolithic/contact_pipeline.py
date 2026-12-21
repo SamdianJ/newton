@@ -79,7 +79,8 @@ def _remove_negative_factors(
                     values[first + j] = values.dtype(0)
             if weight != records.factor_weights.dtype(0):
                 first += count
-        # The turning-frame block after the weighted factors is indefinite: the projection drops it too.
+        # The turning-frame or pair-curvature block after the weighted factors is indefinite: the projection drops
+        # it too.
         if first < base[0] + records.triplet_offsets[contact + 1]:
             for j in range(lane, count, 32):
                 values[first + j] = values.dtype(0)
@@ -89,7 +90,7 @@ def _remove_negative_factors(
 @wp.kernel
 def _negative_factor(records: Any, flag: wp.array[int]):
     # Set flag[0] when any factor weight of the recorded contacts is negative, or a contact carries the
-    # (indefinite) turning-frame block past its weighted factors.
+    # (indefinite) turning-frame or pair-curvature block past its weighted factors.
     i = wp.tid()
     if i < 3 * records.count[0] and records.factor_weights[i] < records.factor_weights.dtype(0):
         flag[0] = 1

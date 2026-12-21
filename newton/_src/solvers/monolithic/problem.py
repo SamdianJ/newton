@@ -425,9 +425,13 @@ class _MonolithicProblem:
 
     def projection_changes_tangent(self):
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
-        evaluation's search tangent: only the shape contact pool records signed curvature weights."""
+        evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
+        blocks, the cable contact pool the second-order blocks of its pair distances."""
         contact = getattr(self.solver, "_contact", None)
-        return contact is not None and contact.has_negative_curvature()
+        cable = getattr(self.solver, "_cable_contact", None)
+        return (contact is not None and contact.has_negative_curvature()) or (
+            cable is not None and cable.has_negative_curvature()
+        )
 
     def linearize(self, iteration, *, search=False, project_contact=False):
         """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact

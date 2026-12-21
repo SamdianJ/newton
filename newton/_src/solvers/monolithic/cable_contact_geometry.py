@@ -24,9 +24,12 @@ Samples are three Gauss-Legendre points per edge (weight: Gauss weight times the
 rest edge length) plus one point at each free end of a cable (weight: the cable
 radius, the hemispherical tip). A rest edge is at least its cable's radius and at
 most four times the smallest radius of the cables it can touch. The gradient is
-exact. The tangent is the Gauss-Newton term ``w phi'' (c n)(c n)^T`` of each
-segment pair with ``c = (1 - xi, xi, -(1 - t), -t)``, and every coefficient is
-non-negative. A vertex pair carries energy and gradient only; the cancellation
+exact. The tangent of each segment pair is the Hessian of its energy: the
+Gauss-Newton term ``w phi'' (c n)(c n)^T`` with ``c = (1 - xi, xi, -(1 - t), -t)``
+(a non-negative coefficient) and the second-order term ``-N Q`` of the distance,
+``N = w phi'`` the normal load and ``Q`` the second variation of the distance
+(``cable_segment_response``); ``-N Q`` is indefinite, it holds the negative lateral
+stiffness ``-N / d`` of a strand pressed across another. A vertex pair carries energy and gradient only; the cancellation
 it would need is done by the segments: a segment that clamps to a vertex whose
 vertex pair is counted drops its term, the outgoing segment only when the
 incoming one does not also clamp there. Where a segment clamps, its term equals
@@ -88,8 +91,8 @@ RULES = {
     "sampling": "gauss-legendre-per-edge, length weighted; free-end tip sample weighted by the radius",
     "edge_length": "own radius <= rest edge <= 4 x smallest radius of the cables in contact",
     "target": "clamped segments minus interior vertices (no double count at shared vertices)",
-    "tangent": "Gauss-Newton per segment, non-negative; a segment clamped to a counted vertex drops its term "
-    "(outgoing only if incoming does not clamp); vertex pairs carry no tangent",
+    "tangent": "Hessian per segment (Gauss-Newton plus the distance's second-order term); a segment clamped to a "
+    "counted vertex drops its terms (outgoing only if incoming does not clamp); vertex pairs carry no tangent",
     "counting": "one way: lower edge index within a cable, lower cable index between cables",
 }
 
@@ -121,23 +124,34 @@ def cable_segment_response(
     start_vertex: int,
     end_vertex: int,
 ):
-    """Segment pair: energy, the gradient on (xa, xb, y0, y1), Gauss-Newton coefficient, normal n and parameter t.
+    """Segment pair: energy, the gradient on (xa, xb, y0, y1), Gauss-Newton coefficient, normal n, parameter t
+    and the second-order term of the tangent.
 
-    The pair tangent is ``coefficient * outer(J, J)`` with ``J = (c0 n, c1 n, c2 n, c3 n)`` and
-    ``c = (1 - xi, xi, -(1 - t), -t)``. ``start_vertex`` and ``end_vertex`` are nonzero when the
-    vertex pair of this sample at ``y0`` or ``y1`` is counted; the coefficient is then zero if the
-    segment clamps to that vertex (at ``y0`` only if the incoming segment ``previous -> y0`` does not
-    clamp to it as well). ``previous`` is read only for that decision. Status 0 is valid, 1 nonfinite,
-    2 a degenerate segment or a sample on the segment.
+    The Gauss-Newton term is ``coefficient * outer(J, J)`` with ``J = (c0 n, c1 n, c2 n, c3 n)`` and
+    ``c = (1 - xi, xi, -(1 - t), -t)``. The second-order term ``-N Q`` (``N`` the normal load) has the entries
+    ``A p_a p_b + B q_a q_b + C (q_a s_b + s_a q_b)`` over the coordinates of the four points, with
+    ``(A, B, C) = curvature`` and, for point ``k`` and axis ``i``, ``p = c_k lateral[i]``,
+    ``s = c_k along[i]`` and ``q = e_k tilt[i]``, ``e = (0, 0, -1, 1)`` where the projection lies inside the
+    segment, ``q = c_k tilt[i]`` where it clamps to an end point. Inside the segment (``e = y1 - y0``,
+    ``b = e x n / |e|``) the second variation of the distance ``d`` is
+    ``Q = (u.b)^2 / d - d (n.de)^2 / |e|^2 - 2 (n.de)(u.e) / |e|^2`` with ``u = sum c_k dx_k`` and
+    ``de = dy1 - dy0``: lateral ``b``, tilt ``n``, along ``e / |e|``, ``(A, B, C) = N (-1 / d, d / |e|^2, 1 / |e|)``.
+    At an end point ``Q = |u_perp|^2 / d``: lateral and tilt span the plane normal to ``n``, ``along`` is zero
+    and ``(A, B, C) = N (-1 / d, -1 / d, 0)``.
+
+    ``start_vertex`` and ``end_vertex`` are nonzero when the vertex pair of this sample at ``y0`` or
+    ``y1`` is counted; both terms are then dropped if the segment clamps to that vertex (at ``y0`` only
+    if the incoming segment ``previous -> y0`` does not clamp to it as well). ``previous`` is read only
+    for that decision. Status 0 is valid, 1 nonfinite, 2 a degenerate segment or a sample on the segment.
     """
     zero, one = type(xi)(0.0), type(xi)(1.0)
     vzero = type(xa)(zero)
     p = (one - xi) * xa + xi * xb
     along, length2 = cable_projection(p, y0, y1)
     if not (wp.isfinite(along) and wp.isfinite(length2)):
-        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, zero
+        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, zero, vzero, vzero, vzero, vzero
     if not (length2 > zero):
-        return int(2), zero, vzero, vzero, vzero, vzero, zero, vzero, zero
+        return int(2), zero, vzero, vzero, vzero, vzero, zero, vzero, zero, vzero, vzero, vzero, vzero
     at_start = along <= zero
     at_end = along >= length2
     # A clamped sample measures from the end point itself, bit for bit as the vertex pair does.
@@ -151,9 +165,9 @@ def cable_segment_response(
         y = p - y1
     distance = wp.length(y)
     if not wp.isfinite(distance):
-        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, t
+        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, t, vzero, vzero, vzero, vzero
     if not (distance > zero):
-        return int(2), zero, vzero, vzero, vzero, vzero, zero, vzero, t
+        return int(2), zero, vzero, vzero, vzero, vzero, zero, vzero, t, vzero, vzero, vzero, vzero
     gap = distance - radius_sum
     finite = wp.isfinite(gap)
     drop = at_end and end_vertex != 0
@@ -162,7 +176,7 @@ def cable_segment_response(
         finite = finite and wp.isfinite(incoming_along) and wp.isfinite(incoming_length2)
         drop = not (incoming_along >= incoming_length2)
     if not finite:
-        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, t
+        return int(1), zero, vzero, vzero, vzero, vzero, zero, vzero, t, vzero, vzero, vzero, vzero
     n = y / distance
     phi, dphi, ddphi = _penalty64(gap, stiffness, smoothing)
     # d(distance)/dx = c n, and the overlap u = R - distance decreases with distance.
@@ -173,10 +187,31 @@ def cable_segment_response(
     gb = load * xi * n
     g0 = -load * (one - t) * n
     g1 = -load * t * n
+    # The second-order term -N Q of the distance, N = w phi_u the normal load.
+    normal_load = weight * dphi
+    curvature, lateral, tilt, along_unit = type(xa)(zero), vzero, vzero, vzero
+    if not drop and normal_load != zero:
+        if at_start or at_end:
+            axis = type(xa)(one, zero, zero)
+            if wp.abs(n[1]) < wp.abs(n[0]) and wp.abs(n[1]) <= wp.abs(n[2]):
+                axis = type(xa)(zero, one, zero)
+            elif wp.abs(n[2]) < wp.abs(n[0]):
+                axis = type(xa)(zero, zero, one)
+            lateral = wp.normalize(wp.cross(n, axis))
+            tilt = wp.cross(n, lateral)
+            curvature = type(xa)(-normal_load / distance, -normal_load / distance, zero)
+        else:
+            length = wp.sqrt(length2)
+            along_unit = (y1 - y0) / length
+            lateral = wp.cross(along_unit, n)
+            tilt = n
+            curvature = type(xa)(-normal_load / distance, normal_load * distance / length2, normal_load / length)
     status = int(0)
     if not wp.isfinite(energy) or not wp.isfinite(ddphi) or not wp.isfinite(load):
         status = int(1)
-    return status, energy, ga, gb, g0, g1, coefficient, n, t
+    if not (wp.isfinite(curvature[0]) and wp.isfinite(curvature[1]) and wp.isfinite(curvature[2])):
+        status = int(1)
+    return status, energy, ga, gb, g0, g1, coefficient, n, t, curvature, lateral, tilt, along_unit
 
 
 @wp.func

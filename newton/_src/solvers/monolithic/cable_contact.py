@@ -36,7 +36,7 @@ from .cable_contact_geometry import (
 )
 from .cable_friction import add_friction, freeze_patches
 from .cloth_contact_point_cloud import _bucket, _cell, _finish_query
-from .contact_pipeline import _copy_pool_triplets, _reserve_pool_triplets
+from .contact_pipeline import _copy_pool_triplets, _negative_factor, _remove_negative_factors, _reserve_pool_triplets
 from .contact_pool import _ContactPool, _ContactRows, _pool_types
 from .segment_graph import _SegmentGraphCache
 
@@ -215,6 +215,9 @@ def _write_slot(
     gradient: Any,
     scale: Any,
     normal: Any,
+    lateral: Any,
+    tilt: Any,
+    along: Any,
 ):
     zero = type(scale)(0.0)
     for axis in range(3):
@@ -229,6 +232,8 @@ def _write_slot(
         candidates.factors[i, 0, support + axis] = scale * normal[axis]
         candidates.factors[i, 1, support + axis] = zero
         candidates.factors[i, 2, support + axis] = zero
+        # The scalars (p, q, s) of the pair distance's second-order block (cable_segment_response).
+        candidates.curvature_columns[i, support + axis] = type(normal)(lateral[axis], tilt[axis], along[axis])
     return support + 3
 
 
@@ -269,6 +274,8 @@ def _respond(
     ga, gb, g0, g1 = type(xa)(zero), type(xa)(zero), type(xa)(zero), type(xa)(zero)
     normal = type(xa)(zero)
     c0, c1 = zero, zero
+    curvature, lateral, tilt, along = type(xa)(zero), type(xa)(zero), type(xa)(zero), type(xa)(zero)
+    ends = int(0)
     if kind == 0:
         y0 = _relative(start, steps, c, a)
         y1 = _relative(start, steps, d, a)
@@ -277,10 +284,15 @@ def _respond(
         start_vertex = bits % 2
         if start_vertex != 0:
             previous = _relative(start, steps, tables.seg_a[tables.seg_prev[target]], a)
-        status, energy, ga, gb, g0, g1, coefficient, normal, t = cable_segment_response(
-            xa, xb, previous, y0, y1, xi, weight, radius_sum, stiffness, smoothing, start_vertex, bits / 2
+        status, energy, ga, gb, g0, g1, coefficient, normal, t, curvature, lateral, tilt, along = (
+            cable_segment_response(
+                xa, xb, previous, y0, y1, xi, weight, radius_sum, stiffness, smoothing, start_vertex, bits / 2
+            )
         )
         c0, c1 = -(one - t), -t
+        # Inside the segment the tilt scalar of a point is its share of the segment vector (0, 0, -1, 1).
+        if along[0] != zero or along[1] != zero or along[2] != zero:
+            ends = int(1)
     else:
         # The vertex between this incoming segment and the next one.
         status, energy, ga, gb, g1, normal = cable_vertex_response(
@@ -289,15 +301,57 @@ def _respond(
     if status != 0:
         wp.atomic_max(flags, 0, status)
         return
-    support = _write_slot(candidates, i, 0, 0, a, rows[a], ga, (one - xi), normal)
-    support = _write_slot(candidates, i, 1, support, b, rows[b], gb, xi, normal)
+    ca, cb = one - xi, xi
+    support = _write_slot(
+        candidates, i, 0, 0, a, rows[a], ga, ca, normal, ca * lateral, wp.where(ends != 0, zero, ca) * tilt, ca * along
+    )
+    support = _write_slot(
+        candidates,
+        i,
+        1,
+        support,
+        b,
+        rows[b],
+        gb,
+        cb,
+        normal,
+        cb * lateral,
+        wp.where(ends != 0, zero, cb) * tilt,
+        cb * along,
+    )
     force_count = int(9)
     if kind == 0:
-        support = _write_slot(candidates, i, 2, support, c, rows[c], g0, c0, normal)
-        support = _write_slot(candidates, i, 3, support, d, rows[d], g1, c1, normal)
+        support = _write_slot(
+            candidates,
+            i,
+            2,
+            support,
+            c,
+            rows[c],
+            g0,
+            c0,
+            normal,
+            c0 * lateral,
+            wp.where(ends != 0, -one, c0) * tilt,
+            c0 * along,
+        )
+        support = _write_slot(
+            candidates,
+            i,
+            3,
+            support,
+            d,
+            rows[d],
+            g1,
+            c1,
+            normal,
+            c1 * lateral,
+            wp.where(ends != 0, one, c1) * tilt,
+            c1 * along,
+        )
         force_count = 12
     else:
-        support = _write_slot(candidates, i, 2, support, d, rows[d], g1, zero, normal)
+        support = _write_slot(candidates, i, 2, support, d, rows[d], g1, zero, normal, lateral, tilt, along)
     segments = wp.uint64(tables.seg_a.shape[0])
     candidates.identities[i] = wp.uint64(sample) * (wp.uint64(2) * segments) + wp.uint64(target)
     if kind != 0:
@@ -311,6 +365,7 @@ def _respond(
     candidates.weights[i, 0] = coefficient
     candidates.weights[i, 1] = zero
     candidates.weights[i, 2] = zero
+    candidates.curvature[i] = curvature
     candidates.rounding[i] = rounding + radius_sum
     # Diagnostics: channel 0 between cables, 1 within one cable. The gradient on the sample is
     # ga + gb = -load n, with the compressive load non-negative for a segment pair and the
@@ -511,8 +566,10 @@ class _CableContact:
             self.dtype,
             self.device,
             use_cuda_graph=use_cuda_graph,
+            pair_curvature=True,
         )
         self.flags = wp.zeros(1, dtype=int, device=self.device)
+        self._negative_flag = wp.zeros(1, dtype=int, device=self.device)
         self.query_flags = wp.zeros(1, dtype=int, device=self.device)
         self._append_base = wp.zeros(1, dtype=int, device=self.device)
         # Diagnostics (see the module docstring): per-channel counts and overlaps, and per-slot
@@ -809,8 +866,26 @@ class _CableContact:
                 [self.pool.records, assembly.global_scalar_triplets, self._append_base, workers],
                 device=self.device,
             )
+            if assembly.generation.project_contact:
+                # The projected search tangent drops the indefinite second-order blocks, as for shape contact.
+                groups = min(self.pool.records.identities.size, 256)
+                triplets = assembly.global_scalar_triplets
+                wp.launch(
+                    _remove_negative_factors,
+                    groups * 32,
+                    [self.pool.records, triplets.values, triplets.status, self._append_base, groups],
+                    device=self.device,
+                )
         self.assembled_generation = self.evaluation_generation
         self._last_assembly = assembly.generation
+
+    def has_negative_curvature(self):
+        """Whether the evaluated pairs carry a second-order block (indefinite), i.e. whether the projected search
+        tangent differs from the signed one. One device read; the Newton loop asks only after a failed ladder."""
+        records = self.pool.records
+        self._negative_flag.zero_()
+        wp.launch(_negative_factor, records.factor_weights.shape[0], [records, self._negative_flag], device=self.device)
+        return bool(self._negative_flag.numpy()[0])
 
 
 def _declare_overloads():

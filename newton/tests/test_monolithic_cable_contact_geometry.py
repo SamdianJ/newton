@@ -50,11 +50,19 @@ def _segments(
     coefficient: wp.array[Any],
     normal: wp.array[Any],
     t: wp.array[Any],
+    curvature: wp.array[Any],
+    lateral: wp.array[Any],
+    tilt: wp.array[Any],
+    along: wp.array[Any],
 ):
     i = wp.tid()
-    s, e, a, b, c, d, k, n, u = cable_segment_response(
+    s, e, a, b, c, d, k, n, u, q, p, m, h = cable_segment_response(
         xa[i], xb[i], previous[i], y0[i], y1[i], xi[i], weight[i], radius_sum[i], stiffness, smoothing, start[i], end[i]
     )
+    curvature[i] = q
+    lateral[i] = p
+    tilt[i] = m
+    along[i] = h
     status[i] = s
     energy[i] = e
     ga[i] = a
@@ -142,7 +150,7 @@ def _launch(kernel, device, dtype, vector_keys, scalar_keys, int_keys, pairs, ou
 
 
 def evaluate_segments(device, dtype, pairs):
-    status, (energy, ga, gb, g0, g1, coefficient, normal, t) = _launch(
+    status, (energy, ga, gb, g0, g1, coefficient, normal, t, curvature, lateral, tilt, along) = _launch(
         _segments,
         device,
         dtype,
@@ -150,7 +158,7 @@ def evaluate_segments(device, dtype, pairs):
         ("xi", "weight", "radius_sum"),
         ("start", "end"),
         pairs,
-        "svvvvsvs",
+        "svvvvsvsvvvv",
     )
     gradient = np.stack([ga, gb, g0, g1], axis=1)
     return {
@@ -160,6 +168,10 @@ def evaluate_segments(device, dtype, pairs):
         "coefficient": coefficient,
         "normal": normal,
         "t": t,
+        "curvature": curvature,
+        "lateral": lateral,
+        "tilt": tilt,
+        "along": along,
     }
 
 
@@ -447,6 +459,59 @@ def test_assembled_tangent_matches_reference(test, device):
         with test.subTest(dtype=dtype.__name__):
             test.assertTrue(np.all(warp["status"] == 0))
             np.testing.assert_allclose(tangent, expected, rtol=0, atol=tolerance * np.max(np.abs(expected)))
+
+
+def pair_tangent(out, xi):
+    """The 12 x 12 tangent of each segment pair over (xa, xb, y0, y1): Gauss-Newton plus the second-order block."""
+    c = np.stack([1 - xi, xi, -(1 - out["t"]), -out["t"]], axis=-1)
+    inside = np.any(out["along"] != 0, axis=-1)
+    q = np.where(inside[:, None], np.array([0.0, 0.0, -1.0, 1.0]), c)
+    jacobian = (c[..., None] * out["normal"][:, None, :]).reshape(-1, 12)
+    p = (c[..., None] * out["lateral"][:, None, :]).reshape(-1, 12)
+    t = (q[..., None] * out["tilt"][:, None, :]).reshape(-1, 12)
+    s = (c[..., None] * out["along"][:, None, :]).reshape(-1, 12)
+    a, b, cc = (out["curvature"][:, i, None, None] for i in range(3))
+    outer = lambda u, v: u[:, :, None] * v[:, None, :]  # noqa: E731
+    gauss_newton = out["coefficient"][:, None, None] * outer(jacobian, jacobian)
+    return gauss_newton + a * outer(p, p) + b * outer(t, t) + cc * (outer(t, s) + outer(s, t)), gauss_newton
+
+
+def test_segment_tangent_is_the_gradient_derivative(test, device):
+    """FP64 segment pairs, projected inside their segment and clamped to an end point: the tangent (Gauss-Newton plus
+    the second-order term of the distance) equals the central difference of the pair gradient over the twelve
+    coordinates. A pair whose clamp to a counted vertex drops its term carries neither."""
+    pairs = random_pairs(400, 21)
+    out = evaluate_segments(device, wp.float64, pairs)
+    test.assertTrue(np.all(out["status"] == 0))
+    tangent, gauss_newton = pair_tangent(out, pairs["xi"])
+    h = 1e-9
+    derivative = np.zeros_like(tangent)
+    keys = ("xa", "xb", "y0", "y1")
+    for column in range(12):
+        values = []
+        for sign in (1.0, -1.0):
+            moved = {key: np.array(value, copy=True) for key, value in pairs.items()}
+            moved[keys[column // 3]][:, column % 3] += sign * h
+            if column // 3 == 2:
+                moved["vertex"] = moved["y0"]
+            values.append(evaluate_segments(device, wp.float64, moved)["gradient"].reshape(-1, 12))
+        derivative[:, :, column] = (values[0] - values[1]) / (2 * h)
+    loaded = out["coefficient"] > 0
+    inside = np.any(out["along"] != 0, axis=-1)
+    clamped = loaded & ~inside
+    test.assertGreater(np.count_nonzero(loaded & inside), 50)
+    test.assertGreater(np.count_nonzero(clamped), 10)
+    # h = 1e-9 m: the smoothing zone's third derivative leaves a truncation error below 1.2e-7 of a pair's
+    # largest entry (1.2e-5 at 1e-8, scaling with h^2), the rounding is far below.
+    scale = np.abs(derivative[loaded]).max(axis=(1, 2))
+    error = np.abs(tangent[loaded] - derivative[loaded]).max(axis=(1, 2)) / scale
+    test.assertLess(error.max(), 1e-6)
+    # The Gauss-Newton term alone misses every loaded pair by more than 50 times that (median 0.5).
+    missing = np.abs(gauss_newton[loaded] - derivative[loaded]).max(axis=(1, 2)) / scale
+    test.assertGreater(missing.min(), 5e-5)
+    dropped = (out["coefficient"] == 0) & np.any(out["gradient"].reshape(-1, 12) != 0, axis=-1)
+    test.assertGreater(np.count_nonzero(dropped), 5)
+    np.testing.assert_array_equal(out["curvature"][dropped], 0.0)
 
 
 def test_fp32_needs_anchor_relative_inputs(test, device):
@@ -863,6 +928,7 @@ for _test in (
     test_matches_fp64_reference,
     test_clamp_ties_keep_one_tangent_term,
     test_assembled_tangent_matches_reference,
+    test_segment_tangent_is_the_gradient_derivative,
     test_fp32_needs_anchor_relative_inputs,
     test_exclusion_matches_reference,
 ):

@@ -589,6 +589,67 @@ def test_frame_blocks_and_their_projection(test, device):
 
 
 _FRAME_FIELDS = ("point_columns", "angular_columns", "source_angular_columns", "frame_orders", "frame_force")
+_CURVATURE_FIELDS = ("curvature_columns", "curvature")
+
+
+def _curvature_oracle(data, rows):
+    """The pair-curvature blocks: A p_a p_b + B q_a q_b + C (q_a s_b + s_a q_b) per contact with nonzero (A, B, C)."""
+    matrix = np.zeros((rows, rows))
+    for i, k in enumerate(data["support_counts"]):
+        a, b, c = np.asarray(data["curvature"][i], float)
+        if not k or not (a or b or c):
+            continue
+        p, q, s = (np.asarray(data["curvature_columns"][i, :k, axis], float) for axis in range(3))
+        block = a * np.outer(p, p) + b * np.outer(q, q) + c * (np.outer(q, s) + np.outer(s, q))
+        columns = data["columns"][i, :k]
+        np.add.at(matrix, (columns[:, None], columns[None, :]), block)
+    return matrix
+
+
+def test_curvature_blocks_and_their_projection(test, device):
+    """A pair-curvature pool writes, after each contact's weighted factor outer products, the second-order block of
+    its pair distance where the contact carries nonzero coefficients. The block alone counts as negative curvature,
+    and the projected tangent drops it with the negative factors."""
+    from newton._src.solvers.monolithic.contact_pipeline import _negative_factor  # noqa: PLC0415
+
+    for dtype, native in ((wp.float32, np.float32), (wp.float64, np.float64)):
+        tolerance = 1e-12 if dtype == wp.float64 else 1e-5
+        data = contact_payload(native)
+        data["curvature_columns"] = np.zeros((5, 3, 3), native)
+        data["curvature"] = np.zeros((5, 3), native)
+        # Contact 0: three supports with every coefficient; contact 4 none (no block).
+        data["curvature_columns"][0] = [[0.5, -1, 2], [1, 0.25, -0.5], [-2, 1, 0.75]]
+        data["curvature"][0] = [-3, 0.5, 1.5]
+        data["curvature_columns"][4, :2] = [[1, 1, 1], [2, 2, 2]]
+        pool = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device, pair_curvature=True)
+        assign_contacts(pool, data)
+        pool.evaluate()
+        records = pool.records
+        size = int(records.triplet_count.numpy()[0])
+        plain = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device)
+        assign_contacts(plain, {k: v for k, v in data.items() if k not in _CURVATURE_FIELDS})
+        plain.evaluate()
+        test.assertEqual(size, int(plain.records.triplet_count.numpy()[0]) + 3 * 3)
+        values = records.triplet_values.numpy()
+        expected = _factor_tangent(data, positive=False) + _curvature_oracle(data, 4)
+        np.testing.assert_allclose(_assembled(records, values, size), expected, rtol=0, atol=tolerance)
+        projected = wp.array(values, dtype=dtype, device=device)
+        status = wp.zeros(1, dtype=int, device=device)
+        base = wp.array([0], dtype=int, device=device)
+        wp.launch(_remove_negative_factors, 32, [records, projected, status, base, 1], device=device)
+        positive = _factor_tangent(data, positive=True)
+        np.testing.assert_allclose(_assembled(records, projected.numpy(), size), positive, rtol=0, atol=tolerance)
+        data["weights"][4] = [2, 1, 0]
+        for curved in (True, False):
+            with test.subTest(dtype=str(dtype), curved=curved):
+                pool = _ContactPool(4, 2, 5, 15, 3, 64, dtype, device, pair_curvature=curved)
+                assign_contacts(pool, {k: v for k, v in data.items() if curved or k not in _CURVATURE_FIELDS})
+                pool.evaluate()
+                flag = wp.zeros(1, dtype=int, device=device)
+                wp.launch(_negative_factor, pool.records.factor_weights.shape[0], [pool.records, flag], device=device)
+                test.assertEqual(int(flag.numpy()[0]), int(curved))
+    with test.assertRaisesRegex(ValueError, "either turning frames or pair curvature"):
+        _ContactPool(4, 2, 5, 15, 3, 64, wp.float64, device, frame_rotation=True, pair_curvature=True)
 
 
 def test_admission_order(test, device):
@@ -1130,6 +1191,7 @@ for _device in get_test_devices():
         test_whole_contact_admission,
         test_project_contact_search,
         test_frame_blocks_and_their_projection,
+        test_curvature_blocks_and_their_projection,
         test_admission_order,
         test_invalid_contact_payload,
         test_force_and_dense_operator,

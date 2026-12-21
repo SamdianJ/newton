@@ -370,6 +370,8 @@ def _pool_types(dtype):
         source_angular_columns: wp.array2d[vector]
         frame_orders: wp.array2d[int]
         frame_force: wp.array[vector]
+        curvature_columns: wp.array2d[vector]
+        curvature: wp.array[vector]
 
     @wp.struct
     class Records:
@@ -420,6 +422,8 @@ def _pool_types(dtype):
         source_angular_columns: wp.array[vector]
         frame_orders: wp.array[int]
         frame_force: wp.array[vector]
+        curvature_columns: wp.array[vector]
+        curvature: wp.array[vector]
 
     return Candidates, Records
 
@@ -550,7 +554,7 @@ def _reserve_contacts(
     for axis in range(3):
         if candidates.weights[i, axis] != candidates.weights.dtype(0):
             components += 1
-    if _turns_with_target(candidates, i, k):
+    if _turns_with_target(candidates, i, k) or _curves(candidates, i):
         components += 1
     # Keep zero products within weighted factors, omitting zero-weight factors.
     demands[index] = wp.vec4i(1, k, components * k * k, candidates.force_counts[i])
@@ -570,6 +574,15 @@ def _turns_with_target(candidates: Any, i: int, k: int):
         if column[0] != column.dtype(0) or column[1] != column.dtype(0) or column[2] != column.dtype(0):
             turns = 1
     return turns != 0
+
+
+@wp.func
+def _curves(candidates: Any, i: int):
+    """Whether a candidate carries the second-order block of its pair distance (a pair-curvature pool)."""
+    if candidates.curvature.shape[0] == 0:
+        return False
+    value = candidates.curvature[i]
+    return value[0] != value.dtype(0) or value[1] != value.dtype(0) or value[2] != value.dtype(0)
 
 
 @wp.kernel
@@ -628,6 +641,8 @@ def _write_contacts(
     records.source_slots[contact] = i
     if records.frame_force.shape[0] > 0:
         records.frame_force[contact] = candidates.frame_force[i]
+    if records.curvature.shape[0] > 0:
+        records.curvature[contact] = candidates.curvature[i]
     records.support_offsets[contact] = r_begin
     records.triplet_offsets[contact] = offset[2]
     # The coordinate size whose rounding moves the gap by the rounding of its
@@ -664,6 +679,8 @@ def _write_contacts(
             records.angular_columns[slot] = candidates.angular_columns[i, j]
             records.source_angular_columns[slot] = candidates.source_angular_columns[i, j]
             records.frame_orders[slot] = candidates.frame_orders[i, j]
+        if records.curvature.shape[0] > 0:
+            records.curvature_columns[slot] = candidates.curvature_columns[i, j]
         reached = candidates.rounding.dtype(0)
         for component in range(rounding_factors):
             reach = candidates.rounding.dtype(0)
@@ -719,6 +736,15 @@ def _frame_entry(records: Any, contact: int, a: int, b: int):
     return u_a.dtype(0.5) * (before + after)
 
 
+@wp.func
+def _curvature_entry(records: Any, contact: int, a: int, b: int):
+    """The second-order block of a pair distance: A p_a p_b + B q_a q_b + C (q_a s_b + s_a q_b), with the scalars
+    (p, q, s) of each support and the coefficients (A, B, C) of the contact (``cable_contact``)."""
+    coefficients = records.curvature[contact]
+    u, v = records.curvature_columns[a], records.curvature_columns[b]
+    return coefficients[0] * u[0] * v[0] + coefficients[1] * u[1] * v[1] + coefficients[2] * (u[1] * v[2] + u[2] * v[1])
+
+
 @wp.kernel
 def _write_contact_triplets(records: Any, workers: int):
     i = wp.tid()
@@ -750,14 +776,18 @@ def _write_contact_triplets(records: Any, workers: int):
                 records.factor_weights[3 * lo + component] * records.factor_values[row]
             ) * records.factor_values[column]
         else:
-            # The block past the weighted factors: the force turning with its target frame (_frame_entry).
+            # The block past the weighted factors: the force turning with its target frame (_frame_entry), or the
+            # second-order block of a pair distance (_curvature_entry).
             begin = records.factor_offsets[3 * lo]
             a = (local % (k * k)) // k
             b = local % k
             records.triplet_rows[i] = records.factor_columns[begin + a]
             records.triplet_columns[i] = records.factor_columns[begin + b]
             first = records.support_offsets[lo]
-            records.triplet_values[i] = _frame_entry(records, lo, first + a, first + b)
+            if records.frame_force.shape[0] > 0:
+                records.triplet_values[i] = _frame_entry(records, lo, first + a, first + b)
+            else:
+                records.triplet_values[i] = _curvature_entry(records, lo, first + a, first + b)
         if workers >= records.triplet_count[0] - i:
             break
         i += workers
@@ -915,6 +945,7 @@ class _ContactPool:
         record_gap_and_force=False,
         rounding_factors=1,
         frame_rotation=False,
+        pair_curvature=False,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -946,10 +977,14 @@ class _ContactPool:
         if m * k >= 2**31:
             raise ValueError("Contact requested budget exceeds int32")
         requested_capacity = c
-        if type(frame_rotation) is not bool:
-            raise ValueError("Contact pool frame_rotation must be boolean")
-        # Three factor outer products per contact, and the turning-frame block when the pool records it.
-        blocks = 4 if frame_rotation else 3
+        if type(frame_rotation) is not bool or type(pair_curvature) is not bool:
+            raise ValueError("Contact pool frame_rotation and pair_curvature must be boolean")
+        if frame_rotation and pair_curvature:
+            raise ValueError("A contact pool records either turning frames or pair curvature")
+        # Three factor outer products per contact, and the turning-frame or pair-curvature block when the pool
+        # records it.
+        extra = frame_rotation or pair_curvature
+        blocks = 4 if extra else 3
         vector = wp.vec3d if dtype == wp.float64 else wp.vec3f
         for name, limit in (("factor", contact_factor_capacity), ("triplet", contact_triplet_capacity)):
             if limit is None:
@@ -996,6 +1031,8 @@ class _ContactPool:
             "source_angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
             "frame_orders": ((b if frame_rotation else 0, k if frame_rotation else 0), wp.int32),
             "frame_force": ((b if frame_rotation else 0,), vector),
+            "curvature_columns": ((b if pair_curvature else 0, k if pair_curvature else 0), vector),
+            "curvature": ((b if pair_curvature else 0,), vector),
         }
         record_spec = dict.fromkeys(
             (
@@ -1039,6 +1076,8 @@ class _ContactPool:
                 "source_angular_columns": ((r if frame_rotation else 0,), vector),
                 "frame_orders": ((r if frame_rotation else 0,), wp.int32),
                 "frame_force": ((n if frame_rotation else 0,), vector),
+                "curvature_columns": ((r if pair_curvature else 0,), vector),
+                "curvature": ((n if pair_curvature else 0,), vector),
             }
         )
         for prefix, size in (("r", r), ("e", 4 * n), ("f", f * n)):
@@ -1087,6 +1126,7 @@ class _ContactPool:
         self.rounding_magnitude = wp.zeros(row_count, dtype=dtype, device=self.device)
         self.rounding_factors = rounding_factors
         self.frame_rotation = frame_rotation
+        self.pair_curvature = pair_curvature
         # Candidate overflow, dropped contacts and record flags of the last evaluation, as written
         # after a failed evaluation clears its outputs; callers read this one array. A batched
         # evaluation reports the overflow staged with its last batch: producers that stage
@@ -1198,7 +1238,10 @@ class _ContactPool:
                 (support, self.residual.capacity),
                 (self.force_terms * contacts, self.force.capacity),
                 (contacts, self.contact_capacity),
-                ((4 if self.frame_rotation else 3) * self.max_support * support, self.triplet_capacity),
+                (
+                    (4 if self.frame_rotation or self.pair_curvature else 3) * self.max_support * support,
+                    self.triplet_capacity,
+                ),
             )
             spans = tuple(
                 min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0 for count, capacity in bounds
