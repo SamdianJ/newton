@@ -344,6 +344,8 @@ class _ContactRows:
 
 @cache
 def _pool_types(dtype):
+    vector = wp.vec3d if dtype == wp.float64 else wp.vec3f
+
     @wp.struct
     class Candidates:
         count: wp.array[int]
@@ -363,6 +365,9 @@ def _pool_types(dtype):
         forces: wp.array2d[dtype]
         gap_and_force: wp.array2d[dtype]
         pairs: wp.array3d[dtype]
+        point_columns: wp.array2d[vector]
+        angular_columns: wp.array2d[vector]
+        frame_force: wp.array[vector]
 
     @wp.struct
     class Records:
@@ -408,6 +413,9 @@ def _pool_types(dtype):
         triplet_values: wp.array[dtype]
         gap_and_force: wp.array2d[dtype]
         pairs: wp.array3d[dtype]
+        point_columns: wp.array[vector]
+        angular_columns: wp.array[vector]
+        frame_force: wp.array[vector]
 
     return Candidates, Records
 
@@ -538,8 +546,23 @@ def _reserve_contacts(
     for axis in range(3):
         if candidates.weights[i, axis] != candidates.weights.dtype(0):
             components += 1
+    if _turns_with_target(candidates, i, k):
+        components += 1
     # Keep zero products within weighted factors, omitting zero-weight factors.
     demands[index] = wp.vec4i(1, k, components * k * k, candidates.force_counts[i])
+
+
+@wp.func
+def _turns_with_target(candidates: Any, i: int, k: int):
+    """Whether a candidate's force is formed in a target frame that its supports turn (it adds the frame block)."""
+    if candidates.frame_force.shape[0] == 0:
+        return False
+    turns = int(0)
+    for j in range(k):
+        column = candidates.angular_columns[i, j]
+        if column[0] != column.dtype(0) or column[1] != column.dtype(0) or column[2] != column.dtype(0):
+            turns = 1
+    return turns != 0
 
 
 @wp.kernel
@@ -596,6 +619,8 @@ def _write_contacts(
         records.gap_and_force[contact, 1] = candidates.gap_and_force[i, 1]
     records.identities[contact] = identity
     records.source_slots[contact] = i
+    if records.frame_force.shape[0] > 0:
+        records.frame_force[contact] = candidates.frame_force[i]
     records.support_offsets[contact] = r_begin
     records.triplet_offsets[contact] = offset[2]
     # The coordinate size whose rounding moves the gap by the rounding of its
@@ -627,6 +652,9 @@ def _write_contacts(
         records.r_local[slot] = j
         records.r_values[slot] = candidates.residual[i, j]
         records.a_values[slot] = wp.max(wp.abs(candidates.residual[i, j]), candidates.magnitude[i, j])
+        if records.frame_force.shape[0] > 0:
+            records.point_columns[slot] = candidates.point_columns[i, j]
+            records.angular_columns[slot] = candidates.angular_columns[i, j]
         reached = candidates.rounding.dtype(0)
         for component in range(rounding_factors):
             reach = candidates.rounding.dtype(0)
@@ -654,6 +682,26 @@ def _write_contacts(
             records.pairs[contact, end, axis] = candidates.pairs[i, end, axis]
 
 
+@wp.func
+def _frame_entry(records: Any, contact: int, a: int, b: int):
+    """The Hessian entry of a contact force formed in a turning target frame, F = R r: with u the signed world point
+    column of a support and w the target's world angular column (zero off the target), d(R^T u)/dq_b = -R^T (w_b x
+    u_a) gives T_ab = F . (u_a x w_b). The exact symmetric block holds T_ab + T_ba, or the mean of the two where both
+    supports turn the target (the symmetric second derivative of R^T)."""
+    force = records.frame_force[contact]
+    u_a, u_b = records.point_columns[a], records.point_columns[b]
+    w_a, w_b = records.angular_columns[a], records.angular_columns[b]
+    ab = wp.dot(force, wp.cross(u_a, w_b))
+    ba = wp.dot(force, wp.cross(u_b, w_a))
+    value = ab + ba
+    zero = w_a.dtype(0)
+    turns_a = w_a[0] != zero or w_a[1] != zero or w_a[2] != zero
+    turns_b = w_b[0] != zero or w_b[1] != zero or w_b[2] != zero
+    if turns_a and turns_b:
+        value = w_a.dtype(0.5) * value
+    return value
+
+
 @wp.kernel
 def _write_contact_triplets(records: Any, workers: int):
     i = wp.tid()
@@ -669,20 +717,30 @@ def _write_contact_triplets(records: Any, workers: int):
         k = records.support_offsets[lo + 1] - records.support_offsets[lo]
         local = i - records.triplet_offsets[lo]
         remaining = local // (k * k)
-        component = int(0)
+        component = int(-1)
         for axis in range(3):
             if records.factor_weights[3 * lo + axis] != records.factor_weights.dtype(0):
                 if remaining == 0:
                     component = axis
                 remaining -= 1
-        begin = records.factor_offsets[3 * lo + component]
-        row = begin + (local % (k * k)) // k
-        column = begin + local % k
-        records.triplet_rows[i] = records.factor_columns[row]
-        records.triplet_columns[i] = records.factor_columns[column]
-        records.triplet_values[i] = (
-            records.factor_weights[3 * lo + component] * records.factor_values[row]
-        ) * records.factor_values[column]
+        if component >= 0:
+            begin = records.factor_offsets[3 * lo + component]
+            row = begin + (local % (k * k)) // k
+            column = begin + local % k
+            records.triplet_rows[i] = records.factor_columns[row]
+            records.triplet_columns[i] = records.factor_columns[column]
+            records.triplet_values[i] = (
+                records.factor_weights[3 * lo + component] * records.factor_values[row]
+            ) * records.factor_values[column]
+        else:
+            # The block past the weighted factors: the force turning with its target frame (_frame_entry).
+            begin = records.factor_offsets[3 * lo]
+            a = (local % (k * k)) // k
+            b = local % k
+            records.triplet_rows[i] = records.factor_columns[begin + a]
+            records.triplet_columns[i] = records.factor_columns[begin + b]
+            first = records.support_offsets[lo]
+            records.triplet_values[i] = _frame_entry(records, lo, first + a, first + b)
         if workers >= records.triplet_count[0] - i:
             break
         i += workers
@@ -839,6 +897,7 @@ class _ContactPool:
         force_terms=FORCE_TERMS,
         record_gap_and_force=False,
         rounding_factors=1,
+        frame_rotation=False,
     ):
         for name, value, minimum, maximum in (
             ("row_count", row_count, 0, 2**31 - 2),
@@ -870,6 +929,11 @@ class _ContactPool:
         if m * k >= 2**31:
             raise ValueError("Contact requested budget exceeds int32")
         requested_capacity = c
+        if type(frame_rotation) is not bool:
+            raise ValueError("Contact pool frame_rotation must be boolean")
+        # Three factor outer products per contact, and the turning-frame block when the pool records it.
+        blocks = 4 if frame_rotation else 3
+        vector = wp.vec3d if dtype == wp.float64 else wp.vec3f
         for name, limit in (("factor", contact_factor_capacity), ("triplet", contact_triplet_capacity)):
             if limit is None:
                 continue
@@ -881,12 +945,12 @@ class _ContactPool:
                 raise ValueError(f"Invalid contact {name} capacity")
             if name == "factor" and 3 * min(m, c) > limit:
                 c = min(c, int(limit) // 3)
-            if name == "triplet" and 3 * k * min(m * k, c) > limit:
-                c = min(c, int(limit) // (3 * k))
+            if name == "triplet" and blocks * k * min(m * k, c) > limit:
+                c = min(c, int(limit) // (blocks * k))
         n, r, f = min(m, c), min(m * k, c), int(force_terms)
-        t = 3 * k * r
+        t = blocks * k * r
         p = b + 1  # Include the existing base and the final total.
-        if 3 * k * k >= 2**31:
+        if blocks * k * k >= 2**31:
             raise ValueError("Contact triplet demand exceeds int32")
         for rows, local in ((1, 1), (4, 1), (row_count, k), (force_row_count, f)):
             stride = int(identity_count) * local
@@ -910,6 +974,9 @@ class _ContactPool:
             "forces": ((b, f), dtype),
             "gap_and_force": ((b if record_gap_and_force else 0, 2), dtype),
             "pairs": ((b, 2, 6), dtype),
+            "point_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
+            "angular_columns": ((b if frame_rotation else 0, k if frame_rotation else 0), vector),
+            "frame_force": ((b if frame_rotation else 0,), vector),
         }
         record_spec = dict.fromkeys(
             (
@@ -948,6 +1015,9 @@ class _ContactPool:
                 "triplet_values": ((t,), dtype),
                 "gap_and_force": ((n if record_gap_and_force else 0, 2), dtype),
                 "pairs": ((n, 2, 6), dtype),
+                "point_columns": ((r if frame_rotation else 0,), vector),
+                "angular_columns": ((r if frame_rotation else 0,), vector),
+                "frame_force": ((n if frame_rotation else 0,), vector),
             }
         )
         for prefix, size in (("r", r), ("e", 4 * n), ("f", f * n)):
@@ -995,6 +1065,7 @@ class _ContactPool:
         # Per row, the rounding of the records' own entries at their contacts' rounding lengths (``g_values``).
         self.rounding_magnitude = wp.zeros(row_count, dtype=dtype, device=self.device)
         self.rounding_factors = rounding_factors
+        self.frame_rotation = frame_rotation
         # Candidate overflow, dropped contacts and record flags of the last evaluation, as written
         # after a failed evaluation clears its outputs; callers read this one array. A batched
         # evaluation reports the overflow staged with its last batch: producers that stage
@@ -1106,7 +1177,7 @@ class _ContactPool:
                 (support, self.residual.capacity),
                 (self.force_terms * contacts, self.force.capacity),
                 (contacts, self.contact_capacity),
-                (3 * self.max_support * support, self.triplet_capacity),
+                ((4 if self.frame_rotation else 3) * self.max_support * support, self.triplet_capacity),
             )
             spans = tuple(
                 min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0 for count, capacity in bounds

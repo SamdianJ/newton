@@ -324,7 +324,8 @@ class ContactSamples:
             k = len(columns)
             self.count += 1
             self.support_size += 3 * k
-            self.triplet_capacity += 3 * k * k
+            # Three factor outer products and the block of the force turning with its target frame.
+            self.triplet_capacity += 4 * k * k
             _checked_contact_capacity(self.count, self.support_size, self.triplet_capacity, base_triplet_count)
             self.keys.append((source, target, face, slot))
             if _expand_support:

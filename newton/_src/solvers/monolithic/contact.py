@@ -707,9 +707,9 @@ class ContactObjective:
                     else (q_dof_count if body >= 0 else 0)
                 )
                 k = q_count + soft_count
-                # Three quadrature samples, each with three stable factors.
+                # Three quadrature samples, each with three stable factors and the turning-frame block.
                 support_count += 9 * k
-                triplet_count += 9 * k * k
+                triplet_count += 12 * k * k
                 if support_count >= 2**31 or base_triplet_count + triplet_count >= 2**31:
                     raise ValueError("Contact support/triplet capacity exceeds int32")
         self.legacy_count = count

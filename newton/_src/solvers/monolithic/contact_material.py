@@ -11,7 +11,7 @@ import warp as wp
 
 from .cable import _transport, _transport_differential
 from .contact import _failure, _geometry_type, _reset_flags, _response_type
-from .contact_actor import _absolute_matrix, _center, _point_column, _point_column_magnitude
+from .contact_actor import _absolute_matrix, _angular_column, _center, _point_column, _point_column_magnitude
 from .contact_batch import _batch_types, _project_contact_column
 from .contact_pool import _pool_types
 from .contact_roundoff import _abs_vector
@@ -168,6 +168,7 @@ def _project_surface(
                 rotation,
                 response.residual_magnitude[i],
                 type(point[0])(8.0) * (wp.transpose(_absolute_matrix(rotation)) * _abs_vector(jacobian[face, j])),
+                type(point)(0.0),
             )
             k += 1
         candidates.force_rows[i, j] = force_row
@@ -185,6 +186,8 @@ def _project_surface(
             local_magnitude = wp.transpose(_absolute_matrix(rotation)) * (
                 column_magnitude + type(point[0])(8.0) * _abs_vector(world_column)
             )
+            # The force is formed in the target's frame: its supports turn it.
+            angular = _angular_column(body, support.local[index], point, support.kinds, support.indices, jw)
             _project_contact_column(
                 candidates,
                 i,
@@ -201,9 +204,12 @@ def _project_surface(
                 rotation,
                 response.residual_magnitude[i],
                 local_magnitude,
+                angular,
             )
             k += 1
     candidates.support_counts[i] = k
+    if candidates.frame_force.shape[0] > 0:
+        candidates.frame_force[i] = world
     f = int(7)
     for end in range(2):
         force = -world

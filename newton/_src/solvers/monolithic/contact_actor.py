@@ -115,6 +115,24 @@ def _point_column(
 
 
 @wp.func
+def _angular_column(
+    body: int,
+    column: int,
+    point: Any,
+    kinds: wp.array[int],
+    indices: wp.array[int],
+    jw: wp.array2d[Any],
+):
+    """World angular velocity of ``body`` per unit of its support column (zero for a translation)."""
+    result = type(point)(0.0)
+    if kinds[body] == 0:
+        result = _packed_column(jw, column)
+    elif column >= 3:
+        result[column % 3] = type(point[0])(1.0)
+    return result
+
+
+@wp.func
 def _point_column_magnitude(
     body: int,
     column: int,

@@ -16,7 +16,7 @@ from newton._src.solvers.monolithic.contact_spatial import _ContactSpatial
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.monolithic_test_utils import add_contact_free_tet
 from newton.tests.test_monolithic_contact_actor_pairs import native_batch, native_inputs, query
-from newton.tests.test_monolithic_contact_components import batch_matrix
+from newton.tests.test_monolithic_contact_components import batch_matrix, frame_matrix
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.actor_contact_oracle import box_face_samples
 from scripts.monolithic_reference.articulation_oracle import Kinematics, transform
@@ -181,7 +181,8 @@ def test_two_tree_contact(test, device):
             test.assertEqual(int(batch.flags.numpy()[0]), 0)
             test.assertEqual(run._contact.actor_samples.count, 36 if fixed else 72)
             test.assertEqual(run._contact.actor_samples.support_size, 36 * 3 * 2 if fixed else 72 * 3 * 3)
-            test.assertEqual(run._contact.actor_samples.triplet_capacity, 36 * 3 * 2**2 if fixed else 72 * 3 * 3**2)
+            # Three factor outer products and the turning-frame block per sample.
+            test.assertEqual(run._contact.actor_samples.triplet_capacity, 36 * 4 * 2**2 if fixed else 72 * 4 * 3**2)
             np.testing.assert_allclose(batch.pool.energy.result.numpy()[:2], energy, rtol=tol, atol=tol * 1e-4)
             np.testing.assert_allclose(batch.pool.residual.result.numpy()[rows], residual, rtol=tol, atol=tol)
             np.testing.assert_allclose(actual, matrix, rtol=max(tol, 1e-5), atol=max(tol, 1e-5))
@@ -295,7 +296,8 @@ def test_coupled_contact_step(test, device):
         np.testing.assert_allclose(history.contact_body_force.numpy(), forces, rtol=1e-8, atol=1e-9)
         test.assertEqual(int(history.force_generation.numpy()[0]), step + 1)
         test.assertEqual(len(run.last_stats.variational["articulation_blocks"]), 2)
-        actual = run._linear.densify_for_test(generation=run._generation).raw_matrix
+        # The independent terms are the Gauss-Newton tangent; the turning-frame blocks are checked elsewhere.
+        actual = run._linear.densify_for_test(generation=run._generation).raw_matrix - frame_matrix(run._contact._batch)
         np.testing.assert_allclose(actual[:2, 2], matrix[:2, 2], rtol=2e-5, atol=2e-5)
         test.assertGreater(np.linalg.norm(actual[:2, 2]), 1e-3)
     test.assertGreater(np.linalg.norm(state.joint_q.numpy()[:2] - initial[:2]), 1e-7)

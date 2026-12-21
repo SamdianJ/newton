@@ -152,7 +152,7 @@ def test_sampling_identity_and_capacity(test, device):
     samples = run._contact.actor_samples
     test.assertEqual(samples.count, 72)
     test.assertEqual(samples.support_size, 2592)
-    test.assertEqual(samples.triplet_capacity, 31104)
+    test.assertEqual(samples.triplet_capacity, 41472)
     area = 2 * sum(np.prod(np.delete(run.model.shape_scale.numpy()[0] * 2, i)) for i in range(3))
     for source in set(samples.source_shapes):
         test.assertAlmostEqual(samples.weights[samples.source_shapes == source].sum(), area / 2, places=9)

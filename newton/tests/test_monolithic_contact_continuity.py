@@ -281,6 +281,7 @@ def _projection_probe(
         wp.identity(n=3, dtype=type(point[0])),
         zero,
         magnitude,
+        zero,
     )
 
 

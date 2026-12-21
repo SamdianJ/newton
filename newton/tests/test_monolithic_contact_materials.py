@@ -25,7 +25,7 @@ from newton._src.solvers.monolithic.linear_types import MonolithicLinearCapaciti
 from newton._src.solvers.monolithic.material_inputs import _MaterialInputs
 from newton.solvers.experimental.monolithic import SolverMonolithic, build_smooth_sdf
 from newton.tests.monolithic_test_utils import add_contact_free_tet
-from newton.tests.test_monolithic_contact_components import batch_matrix
+from newton.tests.test_monolithic_contact_components import batch_matrix, frame_matrix
 from newton.tests.test_monolithic_material_state import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.contact_routes import pooled_audit_route
@@ -443,14 +443,15 @@ class TestMaterialContactDerivatives(unittest.TestCase):
                 c.assemble_tangent(assembly)
             self.assertEqual(int(linear.finalize_assembly(generation=generation).status), 0)
             matrix = linear.densify_for_test(generation=generation).raw_matrix
-            np.testing.assert_allclose(matrix, batch_matrix(c._batch), rtol=3e-6, atol=1e-9)
+            np.testing.assert_allclose(matrix, batch_matrix(c._batch, frame=True), rtol=3e-6, atol=1e-9)
             rigid = solver._rigid.rows_numpy.ravel()
             cable = solver._layout.indices("cable")
             self.assertGreater(np.linalg.norm(matrix[np.ix_(rigid, cable)]), 1e-7)
             theta = np.asarray(solver._actors.maps["theta_to_global"])
             self.assertGreater(np.linalg.norm(matrix[np.ix_(rigid, theta)]), 1e-7)
             np.testing.assert_allclose(matrix, matrix.T, atol=1e-9)
-            self.assertGreater(np.linalg.eigvalsh(matrix).min(), -1e-5)
+            # The factor outer products are PSD; the turning-frame blocks of the exact Hessian need not be.
+            self.assertGreater(np.linalg.eigvalsh(matrix - frame_matrix(c._batch)).min(), -1e-5)
             order = np.r_[rigid, cable]
             matrices.append(matrix[np.ix_(order, order)])
             residuals.append(c.residual.numpy()[order].copy())

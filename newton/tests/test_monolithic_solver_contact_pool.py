@@ -14,7 +14,7 @@ import warp as wp
 from newton._src.solvers.monolithic import solver_monolithic
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearGeneration, MonolithicLinearStatus
 from newton.tests.test_monolithic_contact_actor_pairs import physical
-from newton.tests.test_monolithic_contact_components import batch_matrix
+from newton.tests.test_monolithic_contact_components import batch_matrix, frame_matrix
 from newton.tests.test_monolithic_solver_actor_contacts import contact_scene, contact_solver, contact_state, frame
 from newton.tests.test_monolithic_solver_coupled import assert_snapshot, independent_objective, scene, snapshot, solver
 from newton.tests.test_monolithic_solver_rigid import assert_physical
@@ -338,9 +338,9 @@ def test_pooled_device_energy(test, device):
         test.assertLessEqual(abs(energy - host_e), 5.820766091346741e-11 / 8)
         test.assertLessEqual(abs(absolute - host_abs), 5.820766091346741e-11 / 8)
         run._assemble(run._metrics["nonlinear_iterations"])
-        np.testing.assert_allclose(
-            run._linear.densify_for_test(generation=run._generation).raw_matrix, expected_b, rtol=2e-5, atol=2e-3
-        )
+        # The independent objective is the Gauss-Newton tangent; the turning-frame blocks are checked elsewhere.
+        assembled = run._linear.densify_for_test(generation=run._generation).raw_matrix
+        np.testing.assert_allclose(assembled - frame_matrix(run._contact._batch), expected_b, rtol=2e-5, atol=2e-3)
 
 
 def test_pooled_rejected_trial(test, device):

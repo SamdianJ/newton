@@ -112,8 +112,29 @@ def native(objective, *, batch_capacity=None):
     return _ContactBatch(objective, batch_capacity=count, capacity=None)
 
 
-def batch_matrix(batch):
+def frame_triplets(records):
+    """Mask of the recorded triplets in turning-frame blocks: past each contact's weighted factor outer products."""
+    count = int(records.count.numpy()[0])
+    offsets = records.triplet_offsets.numpy()
+    supports = records.support_offsets.numpy()
+    weights = records.factor_weights.numpy().reshape(-1, 3)
+    mask = np.zeros(records.triplet_values.shape[0], dtype=bool)
+    for contact in range(count):
+        k = supports[contact + 1] - supports[contact]
+        start = offsets[contact] + int(np.count_nonzero(weights[contact])) * k * k
+        mask[start : offsets[contact + 1]] = True
+    return mask
+
+
+def batch_matrix(batch, *, frame=False):
+    """The pool's assembled contact tangent. By default only the factor outer products (the Gauss-Newton and
+    friction law); ``frame=True`` adds the blocks of forces turning with their target frames."""
     records = batch.pool.records
+    values = records.triplet_values
+    if not frame:
+        host = values.numpy().copy()
+        host[frame_triplets(records)] = 0
+        values = wp.array(host, dtype=values.dtype, device=values.device)
     builder = _FixedScalarBsrReduction(
         batch.contact.layout.scalar_dof_count,
         batch.pool.triplet_capacity,
@@ -126,13 +147,19 @@ def batch_matrix(batch):
         SimpleNamespace(
             rows=records.triplet_rows,
             columns=records.triplet_columns,
-            values=records.triplet_values,
+            values=values,
             count=records.triplet_count,
             status=status,
         )
     )
     assert int(status.numpy()[0]) == 0
     return _dense_bsr(builder.matrix)
+
+
+def frame_matrix(batch):
+    """The pool's turning-frame blocks alone (checked against finite differences by the target rotation test); an
+    independent Gauss-Newton oracle compares with the assembled tangent less these."""
+    return batch_matrix(batch, frame=True) - batch_matrix(batch)
 
 
 def state(model, x, q):

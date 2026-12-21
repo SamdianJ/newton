@@ -23,7 +23,14 @@ from .contact import (
     _response_type,
     _validate_start,
 )
-from .contact_actor import _absolute_matrix, _actor_geometry, _center, _point_column, _point_column_magnitude
+from .contact_actor import (
+    _absolute_matrix,
+    _actor_geometry,
+    _angular_column,
+    _center,
+    _point_column,
+    _point_column_magnitude,
+)
 from .contact_pool import ORDER_FLAG, _ContactPool, _ContactRows, _pool_types
 from .contact_roundoff import _abs_vector
 from .contact_sampling import _shared_prefix
@@ -315,8 +322,13 @@ def _project_contact_column(
     rotation: Any,
     magnitude: Any,
     jacobian_magnitude: Any,
+    angular: Any,
 ):
     candidates.columns[contact, local] = row
+    if candidates.frame_force.shape[0] > 0:
+        # The support's world point column and, on a turning target, its world angular column (_frame_entry).
+        candidates.point_columns[contact, local] = rotation * jacobian
+        candidates.angular_columns[contact, local] = angular
     candidates.residual[contact, local] = wp.dot(jacobian, residual)
     candidates.factors[contact, 0, local] = wp.dot(jacobian, gradient)
     candidates.factors[contact, 1, local] = wp.dot(jacobian, radial)
@@ -427,6 +439,7 @@ def _project_contact_chunk(
                             rotation,
                             response.residual_magnitude[i],
                             type(bary)(8.0) * _abs_vector(jacobian),
+                            type(point)(0.0),
                         )
                         k += 1
         else:
@@ -447,6 +460,10 @@ def _project_contact_chunk(
                     jacobian_magnitude = wp.transpose(_absolute_matrix(rotation)) * (
                         column_magnitude + type(point[0])(8.0) * _abs_vector(column)
                     )
+                    # The force is formed in the target's frame: its supports turn it.
+                    angular = type(point)(0.0)
+                    if shape == target and sign < type(point[0])(0.0):
+                        angular = _angular_column(body, support.local[index], point, support.kinds, support.indices, jw)
                     _project_contact_column(
                         candidates,
                         i,
@@ -463,10 +480,13 @@ def _project_contact_chunk(
                         rotation,
                         response.residual_magnitude[i],
                         jacobian_magnitude,
+                        angular,
                     )
                     k += 1
     candidates.support_counts[i] = k
     world = rotation * r
+    if candidates.frame_force.shape[0] > 0:
+        candidates.frame_force[i] = world
     f = int(0)
     for end in range(2):
         shape = source
@@ -690,6 +710,7 @@ class _ContactBatch:
             record_gap_and_force=True,
             contact_factor_capacity=contact_factor_capacity,
             use_cuda_graph=use_cuda_graph,
+            frame_rotation=True,
         )
         for name in fields:
             array = getattr(self.all_samples, name)
