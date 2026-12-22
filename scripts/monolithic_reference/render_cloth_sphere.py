@@ -7,16 +7,19 @@
 
 Each run is a ``cloth_contact_run`` record of a cloth stack dropped on a sphere (the E2 ``sphere`` and
 ``sphere_mesh`` cases): ``manifest.json``, ``summary.json``, ``mesh.npz`` and ``states-*.npz``, each with the
-hash its ``files.sha256`` lists. The runs must share ``dt`` and their published step count. Writes into
-``--output``:
+hash its ``files.sha256`` lists. The runs must share ``dt``, their published step count and the cloth recipe.
+Writes into ``--output``:
 
-- ``motion.gif``: the runs side by side at the same step, seen obliquely, the cloth coloured by layer and the
-  sphere of the recipe the manifest records, each panel titled with the run's support, precision and the
-  step's publication (converged or stopped);
+- ``motion.gif``: the runs side by side at the same step, seen obliquely and drawn with a depth buffer, the
+  cloth coloured by layer and the sphere of the recipe the manifest records; each panel is titled with the
+  run's support, method, precision, device, status and published steps, and the step's publication (converged
+  or stopped);
 - ``motion.png``: the last frame;
-- ``clearance.png``: per run, the smallest distance from a cloth vertex to the sphere surface after each step
-  (negative inside the sphere), and the stopped steps. The clearance is this renderer's vertex measurement for
-  illustration; the judged geometry is the run's ``quality.jsonl``.
+- ``clearance.png``: per run, the smallest gap from a cloth vertex to the contact surface ``R + h/2`` of the
+  recipe's analytic sphere after each step (negative inside), and the stopped steps. A mesh sphere collides
+  with its inscribed mesh, whose facets lie slightly inside that reference. The gap is this renderer's vertex
+  measurement for illustration; E2 does not judge the cloth-sphere gap (its ``quality.jsonl`` checks the
+  cloth layers against each other).
 """
 
 import argparse
@@ -33,6 +36,7 @@ from .render_rigid_contact import ball_mesh
 AZIMUTH, ELEVATION = np.radians(-60.0), np.radians(20.0)
 LIGHT = np.array([-0.4, -0.8, 0.45]) / np.linalg.norm([-0.4, -0.8, 0.45])
 LAYERS = ("tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple", "tab:brown")
+SIZE = 480
 
 
 def _checked(run_dir, listed, name):
@@ -56,8 +60,10 @@ def load(run_dir):
     if sphere is None:
         raise ValueError(f"{run_dir}: not a cloth-on-sphere record")
     with np.load(io.BytesIO(_checked(run_dir, listed, "mesh.npz"))) as mesh:
-        triangles, owners = mesh["triangles"], mesh["owners"]
+        triangles, owners, thickness = mesh["triangles"], mesh["owners"], mesh["thicknesses"]
         positions = [mesh["reference"].astype(float)]
+    if not np.all(thickness == thickness[0]):
+        raise ValueError(f"{run_dir}: the cloth thickness varies, so no single contact surface R + h/2 exists")
     steps = []
     for name in sorted(n for n in listed if n.startswith("states-") and n.endswith(".npz")):
         with np.load(io.BytesIO(_checked(run_dir, listed, name))) as chunk:
@@ -69,13 +75,18 @@ def load(run_dir):
     return {
         "dir": run_dir,
         "support": manifest["scene"]["sphere"],
+        "method": manifest["arguments"]["method"],
         "precision": manifest["arguments"]["precision"],
         "device": manifest["arguments"]["device"],
         "dt": float(manifest["dt_s"]),
+        "cloth": manifest["scene"]["recipe"]["cloth"],
         "status": summary["status"],
+        "published": published,
+        "planned": summary["planned_steps"],
         "stopped": sorted(s["step"] for s in summary["stopped_steps"]),
         "center": np.asarray(sphere["center_m"], dtype=float),
         "radius": float(sphere["radius_m"]),
+        "half_thickness": 0.5 * float(thickness[0]),
         "triangles": triangles,
         "owners": owners,
         "x": np.asarray(positions),
@@ -83,8 +94,9 @@ def load(run_dir):
 
 
 def clearance(run):
-    """Per state, the smallest distance from a cloth vertex to the sphere surface."""
-    return np.min(np.linalg.norm(run["x"] - run["center"], axis=2), axis=1) - run["radius"]
+    """Per state, the smallest gap from a cloth vertex to the contact surface ``R + h/2`` of the sphere."""
+    distance = np.min(np.linalg.norm(run["x"] - run["center"], axis=2), axis=1)
+    return distance - run["radius"] - run["half_thickness"]
 
 
 def view_axes(azimuth=AZIMUTH, elevation=ELEVATION):
@@ -94,38 +106,66 @@ def view_axes(azimuth=AZIMUTH, elevation=ELEVATION):
     return right, np.cross(toward, right), toward
 
 
-def _faces(points, triangles, colors, two_sided):
-    right, up, toward = view_axes()
+def shade(points, triangles, colors, two_sided):
+    """Face colours lit by ``LIGHT``; a two-sided face is lit on the side the viewer sees."""
+    _right, _up, toward = view_axes()
     tri = points[triangles]
     normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     length = np.linalg.norm(normal, axis=1, keepdims=True)
     normal = np.divide(normal, length, out=np.zeros_like(normal), where=length > 0)
-    light = normal @ LIGHT
-    light = 0.35 + 0.65 * (np.abs(light) if two_sided else np.clip(light, 0.0, 1.0))
-    screen = np.stack([tri @ right, tri @ up], axis=-1)
-    depth = (tri @ toward).mean(axis=1)
-    return [(d, s, np.clip(c * v, 0.0, 1.0)) for d, s, c, v in zip(depth, screen, colors, light, strict=True)]
+    if two_sided:
+        normal *= np.where(normal @ toward < 0.0, -1.0, 1.0)[:, None]
+    light = 0.35 + 0.65 * np.clip(normal @ LIGHT, 0.0, 1.0)
+    return np.clip(colors * light[:, None], 0.0, 1.0)
+
+
+def raster(surfaces, span, size=SIZE):
+    """An RGB image of ``surfaces`` (points, triangles, face colours) over the screen ``span``: per pixel the
+    surface nearest the viewer, with the depth interpolated across each triangle."""
+    right, up, toward = view_axes()
+    image = np.ones((size, size, 3))
+    nearest = np.full((size, size), -np.inf)
+    scale = size / (span[1] - span[0])
+    for points, triangles, colors in surfaces:
+        column, row, depth = (points @ right - span[0]) * scale, (span[3] - points @ up) * scale, points @ toward
+        for corners, color in zip(triangles, colors, strict=True):
+            xs, ys, zs = column[corners], row[corners], depth[corners]
+            area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0])
+            x0, x1 = max(int(np.floor(xs.min())), 0), min(int(np.ceil(xs.max())), size - 1)
+            y0, y1 = max(int(np.floor(ys.min())), 0), min(int(np.ceil(ys.max())), size - 1)
+            if abs(area) < 1e-12 or x0 > x1 or y0 > y1:
+                continue
+            gx, gy = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+            w0 = ((xs[1] - gx) * (ys[2] - gy) - (xs[2] - gx) * (ys[1] - gy)) / area
+            w1 = ((xs[2] - gx) * (ys[0] - gy) - (xs[0] - gx) * (ys[2] - gy)) / area
+            w2 = 1.0 - w0 - w1
+            z = w0 * zs[0] + w1 * zs[1] + w2 * zs[2]
+            block = nearest[y0 : y1 + 1, x0 : x1 + 1]
+            win = (w0 >= 0) & (w1 >= 0) & (w2 >= 0) & (z > block)
+            block[win] = z[win]
+            image[y0 : y1 + 1, x0 : x1 + 1][win] = color
+    return image
 
 
 def draw_frame(ax, run, k, span):
-    """Draw state ``k`` of the run (0 the initial state), faces sorted far to near."""
-    from matplotlib.collections import PolyCollection
+    """Draw state ``k`` of the run (0 the initial state) through a depth buffer."""
     from matplotlib.colors import to_rgb
 
     vertices, triangles = ball_mesh(run["radius"], 24)
-    faces = _faces(vertices + run["center"], triangles, np.tile(to_rgb("0.75"), (len(triangles), 1)), False)
+    sphere = vertices + run["center"]
+    gray = np.tile(to_rgb("0.75"), (len(triangles), 1))
     layer = np.asarray([to_rgb(LAYERS[o % len(LAYERS)]) for o in run["owners"]])
-    faces += _faces(run["x"][k], run["triangles"], layer, True)
-    faces.sort(key=lambda item: item[0])
+    surfaces = [
+        (sphere, triangles, shade(sphere, triangles, gray, False)),
+        (run["x"][k], run["triangles"], shade(run["x"][k], run["triangles"], layer, True)),
+    ]
     ax.cla()
-    ax.add_collection(PolyCollection([f[1] for f in faces], facecolors=[f[2] for f in faces], edgecolors="none"))
-    ax.set_xlim(span[0], span[1])
-    ax.set_ylim(span[2], span[3])
-    ax.set_aspect("equal")
+    ax.imshow(raster(surfaces, span), extent=span, interpolation="nearest")
     ax.set_axis_off()
     state = "initial" if k == 0 else f"step {k}, {'STOPPED' if k in run['stopped'] else 'converged'}"
     ax.set_title(
-        f"{run['support'].split(';')[0]}\n{run['precision']} {run['device']}  {state}, t = {k * run['dt']:.3f} s",
+        f"{run['support'].split(';')[0]}\n{run['method']} {run['precision']} {run['device']}, {run['status']} "
+        f"{run['published']} of {run['planned']} steps\n{state}, t = {k * run['dt']:.3f} s",
         fontsize=8,
     )
 
@@ -154,8 +194,8 @@ def render(run_dirs, output, fps=25):
     from matplotlib.animation import FuncAnimation, PillowWriter
 
     runs = [load(d) for d in run_dirs]
-    if len({(r["dt"], len(r["x"])) for r in runs}) != 1:
-        raise ValueError("the runs must share dt and their published step count")
+    if len({(r["dt"], len(r["x"]), json.dumps(r["cloth"], sort_keys=True)) for r in runs}) != 1:
+        raise ValueError("the runs must share dt, their published step count and the cloth recipe")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     span = frame_span(runs)
@@ -180,8 +220,10 @@ def render(run_dirs, output, fps=25):
         top.plot(np.arange(count), 1e3 * clearance(run), color=color, linewidth=0.8, label=label)
         bottom.plot(run["stopped"], np.full(len(run["stopped"]), index), "|", color=color, markersize=10)
     top.axhline(0.0, color="0.3", linewidth=1.0)
-    top.set_ylabel("vertex to sphere surface [mm]")
-    top.set_title("renderer's vertex clearance, not the judged geometry", fontsize=8)
+    top.set_ylabel("vertex gap to R + h/2 [mm]")
+    top.set_title(
+        "renderer's vertex gap to the contact surface of the recipe's analytic sphere; E2 does not judge it", fontsize=8
+    )
     top.legend(fontsize=7)
     bottom.set_yticks(range(len(runs)), [f"{len(r['stopped'])} stopped" for r in runs], fontsize=7)
     bottom.set_ylim(-0.5, len(runs) - 0.5)

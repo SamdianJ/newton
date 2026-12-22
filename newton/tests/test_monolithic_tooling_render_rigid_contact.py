@@ -277,12 +277,16 @@ class TestRenderCableBalance(unittest.TestCase):
                 render_cable_balance.render(directory)
 
 
-def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01):
-    """Two square layers above a sphere, three published steps, each sinking ``drop``; step 2 stopped."""
+CENTER, RADIUS = np.array([0.03, -0.02, 0.15]), 0.1
+
+
+def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01, status="COMPLETE", planned=3, sphere=True):
+    """Two square layers above a sphere (not the frozen recipe's), three published steps, each sinking ``drop``;
+    step 2 stopped."""
     directory.mkdir()
-    square = np.array([[-0.1, -0.1, 0.0], [0.1, -0.1, 0.0], [0.1, 0.1, 0.0], [-0.1, 0.1, 0.0]])
     lift = np.array([0.0, 0.0, 1.0])
-    reference = np.vstack([square + 0.32 * lift, square + 0.34 * lift])
+    square = np.array([[-0.1, -0.1, 0.0], [0.1, -0.1, 0.0], [0.1, 0.1, 0.0], [-0.1, 0.1, 0.0]]) + CENTER * [1, 1, 0]
+    reference = np.vstack([square + 0.29 * lift, square + 0.31 * lift])
     triangles = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int32)
     np.savez_compressed(
         directory / "mesh.npz",
@@ -292,24 +296,30 @@ def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01):
         reference=reference.astype(np.float32),
     )
     steps = np.arange(1, 4)
-    x = np.stack([reference - [0.0, 0.0, drop * k] for k in steps]).astype(np.float32)
-    np.savez_compressed(directory / "states-0000.npz", step=steps, x=x)
+    x = np.stack([reference - drop * k * lift for k in steps]).astype(np.float32)
+    np.savez_compressed(directory / "states-0000.npz", step=steps[:2], x=x[:2])
+    np.savez_compressed(directory / "states-0001.npz", step=steps[2:], x=x[2:])
+    recipe = {"cloth": {"layers": 2, "cells_per_side": 1}}
+    if sphere:
+        recipe["sphere"] = {"center_m": CENTER.tolist(), "radius_m": RADIUS}
     manifest = {
-        "arguments": {"precision": "fp32", "device": "cuda:0"},
+        "arguments": {"precision": "fp32", "device": "cuda:0", "method": "point-cloud"},
         "dt_s": dt,
-        "scene": {
-            "sphere": "fixed analytic collision sphere; no additional ground plane",
-            "recipe": {"sphere": {"center_m": [0.0, 0.0, 0.18], "radius_m": 0.12}},
-        },
+        "scene": {"sphere": "fixed analytic collision sphere; no additional ground plane", "recipe": recipe},
     }
     (directory / "manifest.json").write_text(json.dumps(manifest))
     summary = {
-        "status": "COMPLETE",
+        "status": status,
         "published_steps": 3,
+        "planned_steps": planned,
         "stopped_steps": [{"step": k, "reason": "nonlinear_max_iterations"} for k in stopped],
     }
     (directory / "summary.json").write_text(json.dumps(summary))
-    names = sorted(path.name for path in directory.iterdir())
+    return _list_files(directory)
+
+
+def _list_files(directory):
+    names = sorted(path.name for path in directory.iterdir() if path.name != "files.sha256")
     (directory / "files.sha256").write_text(
         "".join(f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n" for n in names)
     )
@@ -317,14 +327,33 @@ def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01):
 
 
 class TestRenderClothSphere(unittest.TestCase):
-    def test_clearance_is_the_lowest_vertex_above_the_sphere(self):
-        """The lowest layer starts 0.02 m above the sphere top (0.30 m) and sinks 0.01 m per step."""
+    def test_clearance_is_the_lowest_vertex_gap_to_the_contact_surface(self):
+        """The record's own sphere (centre and radius off the frozen recipe) and half thickness set the gap; the
+        lowest layer's corners sink 0.01 m per step."""
         with tempfile.TemporaryDirectory() as tmp:
             run = render_cloth_sphere.load(cloth_record(Path(tmp) / "run"))
-        center_to_corner = np.sqrt(0.1**2 + 0.1**2 + (0.32 - 0.18 - 0.01 * np.arange(4)) ** 2)
-        np.testing.assert_allclose(render_cloth_sphere.clearance(run), center_to_corner - 0.12, atol=1e-6)
+        center_to_corner = np.sqrt(0.1**2 + 0.1**2 + (0.29 - CENTER[2] - 0.01 * np.arange(4)) ** 2)
+        np.testing.assert_allclose(render_cloth_sphere.clearance(run), center_to_corner - RADIUS - 2.5e-4, atol=1e-6)
         self.assertEqual(run["stopped"], [2])
         self.assertEqual(run["x"].shape, (4, 8, 3))
+        np.testing.assert_allclose(run["x"][3] - run["x"][0], np.tile([0.0, 0.0, -0.03], (8, 1)), atol=1e-6)
+
+    def test_frame_titles_name_the_publication_and_the_run_status(self):
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = render_cloth_sphere.load(cloth_record(Path(tmp) / "run", status="HARD_FAILURE", planned=750))
+        fig, ax = plt.subplots()
+        span = render_cloth_sphere.frame_span([run])
+        render_cloth_sphere.draw_frame(ax, run, 2, span)
+        self.assertIn("point-cloud fp32 cuda:0, HARD_FAILURE 3 of 750 steps", ax.get_title())
+        self.assertIn("step 2, STOPPED, t = 0.004 s", ax.get_title())
+        render_cloth_sphere.draw_frame(ax, run, 3, span)
+        self.assertIn("step 3, converged", ax.get_title())
+        plt.close(fig)
 
     def test_view_axes_are_orthonormal_and_face_the_viewer(self):
         right, up, toward = render_cloth_sphere.view_axes()
@@ -333,6 +362,57 @@ class TestRenderClothSphere(unittest.TestCase):
         )
         self.assertGreater(up[2], 0.0)
         np.testing.assert_allclose(np.cross(right, up), toward, atol=1e-12)
+
+    def test_the_upper_layer_hides_the_lower_one(self):
+        """Two parallel layers 1 mm apart overlap on screen; the upper one is nearer the viewer and must show,
+        though its triangles are shifted so that their centroids lie farther from the viewer than the lower
+        layer's (a centroid painter's sort draws the lower layer over it)."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import to_rgb
+
+        right, up, toward = render_cloth_sphere.view_axes()
+        away = -np.array([toward[0], toward[1], 0.0]) / np.hypot(toward[0], toward[1])
+        square = np.array([[-0.02, -0.02, 0.0], [0.02, -0.02, 0.0], [0.02, 0.02, 0.0], [-0.02, 0.02, 0.0]])
+        lower = square + np.array([0.0, 0.0, 0.30])
+        upper = square + np.array([0.0, 0.0, 0.301]) + 0.03 * away
+        run = {
+            "x": np.vstack([lower, upper])[None],
+            "triangles": np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]),
+            "owners": np.array([0, 0, 1, 1]),
+            "center": np.array([0.0, 0.0, -1.0]),
+            "radius": 0.01,
+            "stopped": [],
+            "dt": 0.002,
+            "support": "fixed analytic collision sphere",
+            "method": "point-cloud",
+            "precision": "fp32",
+            "device": "cpu",
+            "status": "COMPLETE",
+            "published": 0,
+            "planned": 0,
+        }
+        triangles = np.array([[0, 1, 2], [0, 2, 3]])
+        self.assertLess((upper[triangles].mean(axis=1) @ toward).max(), (lower[triangles].mean(axis=1) @ toward).min())
+        overlap = 0.5 * (lower.mean(axis=0) + upper.mean(axis=0))
+        sx, sy = overlap @ right, overlap @ up
+        span = (sx - 0.05, sx + 0.05, sy - 0.05, sy + 0.05)
+        fig, ax = plt.subplots(figsize=(4, 4))
+        try:
+            render_cloth_sphere.draw_frame(ax, run, 0, span)
+            fig.canvas.draw()
+            pixels = np.asarray(fig.canvas.buffer_rgba())[..., :3] / 255.0
+            col, row = ax.transData.transform((sx, sy))
+            color = pixels[pixels.shape[0] - int(row), int(col)]
+        finally:
+            plt.close(fig)
+        orange, blue = np.asarray(to_rgb("tab:orange")), np.asarray(to_rgb("tab:blue"))
+        hue = color / max(color.max(), 1e-9)
+        self.assertLess(
+            np.linalg.norm(hue - orange / orange.max()), np.linalg.norm(hue - blue / blue.max()), f"pixel {color}"
+        )
 
     def test_a_pair_writes_its_media(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -349,6 +429,18 @@ class TestRenderClothSphere(unittest.TestCase):
             summary.write_text(summary.read_text().replace('"published_steps": 3', '"published_steps": 4'))
             with self.assertRaisesRegex(ValueError, "summary.json: hash differs"):
                 render_cloth_sphere.load(directory)
+            directory = cloth_record(Path(tmp) / "states")
+            with np.load(directory / "states-0001.npz") as chunk:
+                np.savez_compressed(directory / "states-0001.npz", step=chunk["step"], x=chunk["x"] + 1e-3)
+            with self.assertRaisesRegex(ValueError, "states-0001.npz: hash differs"):
+                render_cloth_sphere.load(directory)
+            directory = cloth_record(Path(tmp) / "order")
+            with np.load(directory / "states-0001.npz") as chunk:
+                np.savez_compressed(directory / "states-0001.npz", step=chunk["step"] + 1, x=chunk["x"])
+            with self.assertRaisesRegex(ValueError, "published steps 1 to 3 in order"):
+                render_cloth_sphere.load(_list_files(directory))
+            with self.assertRaisesRegex(ValueError, "not a cloth-on-sphere record"):
+                render_cloth_sphere.load(cloth_record(Path(tmp) / "table", sphere=False))
             other = cloth_record(Path(tmp) / "other-dt", dt=0.001)
             with self.assertRaisesRegex(ValueError, "share dt"):
                 render_cloth_sphere.render([cloth_record(Path(tmp) / "a"), other], Path(tmp) / "media")
