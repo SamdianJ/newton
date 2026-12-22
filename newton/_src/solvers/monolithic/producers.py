@@ -1150,6 +1150,8 @@ class ContactProducer(_Producer):
         evaluate = contact.evaluate
         if solver._contact_spatial and contact._trial_buffers is not None and not reference_mode:
             evaluate = partial(contact.evaluate_newton, state, not build_tangent)
+        # A trial's friction tangent compares its slips with the current iterate's, an iterate's with the previous.
+        contact.evaluating_trial(not build_tangent)
         evaluate(
             state.particle_q,
             k.poses,
@@ -1197,6 +1199,9 @@ class ContactProducer(_Producer):
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Contact uses the candidate geometry supplied by its state owners."""
+
+    def accept(self, solver):
+        solver._contact.accept_iterate()
 
     def difference(self, solver, accepted, trial, out):
         """Contact owns no tangent rows."""
@@ -1263,7 +1268,7 @@ class _ClothContactProducer(_Producer):
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
-        contact.evaluate(solver._displacement(state), dt)
+        contact.evaluate(solver._displacement(state), dt, build_tangent)
         counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
 
         def tally(overflow, dropped):
@@ -1286,6 +1291,9 @@ class _ClothContactProducer(_Producer):
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by cloth owners."""
+
+    def accept(self, solver):
+        self.contact.accept_iterate()
 
     def difference(self, solver, accepted, trial, out):
         """Own no independent rows."""

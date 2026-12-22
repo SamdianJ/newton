@@ -1584,6 +1584,9 @@ class SolverMonolithic(SolverBase):
             for target, source in zip(self._steps[id(state)], self._steps[id(self._original)], strict=True):
                 wp.copy(target, source)
         self._delta.zero_()
+        self._contact.reset_step_history()
+        if self._cloth_contact is not None:
+            self._cloth_contact.reset_step_history()
         if self._cable_contact is not None:
             self._cable_contact.reset_step_history()
         if self._angular is not None:

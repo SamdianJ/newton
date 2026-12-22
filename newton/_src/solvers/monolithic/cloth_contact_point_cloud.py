@@ -18,7 +18,14 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
-def _point_response(y: Any, slip: Any, radius: Any, stiffness: Any, smoothing: Any, mu: Any, falloff: Any):
+def _point_response(y: Any, slip: Any, radius: Any, stiffness: Any, smoothing: Any, mu: Any, falloff: Any, before: Any):
+    """Energy, dissipation, residual, tangent, loads and status of one point pair at slip ``slip``.
+
+    ``before`` is the pair's slip at the previous Newton iterate. The exact friction Hessian has no curvature along a
+    sliding slip, so a step from a sliding iterate whose answer sticks crosses the stick zone, and the next crosses
+    back (P9f-FRIC-01). As for cable, angular and shape friction, a pair whose tangential slip reversed against
+    ``before`` takes the upper bound psi'(rho) / rho along the slip too; psi'(rho) / rho does not increase, so that
+    quadratic bounds the friction energy from above. Energy, residual and forces do not depend on it."""
     zero = type(radius)(0.0)
     n = type(y)(zero)
     matrix = wp.outer(n, n)
@@ -44,6 +51,9 @@ def _point_response(y: Any, slip: Any, radius: Any, stiffness: Any, smoothing: A
             psi = rho - falloff / type(radius)(3.0)
             factor = type(radius)(1.0) / rho
     beta = mu * friction_load * factor
+    previous = before - wp.dot(n, before) * n
+    if friction_load > zero and rho > zero and wp.dot(previous, v) < zero:
+        radial = beta
     residual = -load * n + beta * v
     tangent = type(y)(zero)
     transverse = wp.cross(n, v)
@@ -79,7 +89,7 @@ def _evaluate_local(
     radius = length + (thickness[i, 0] + thickness[i, 1]) / type(length)(2.0)
     k = stiffness * areas[i, 0] * areas[i, 1] / (length * length)
     en, ed, r, h, normal_load, friction_load, status = _point_response(
-        separation[i], slip[i], radius, k, smoothing, mu, falloff
+        separation[i], slip[i], radius, k, smoothing, mu, falloff, type(slip[i])(type(length)(0.0))
     )
     energy[i, 0] = en
     energy[i, 1] = ed
@@ -212,6 +222,7 @@ def _finish_query(total: wp.array[wp.uint64], count: wp.array[int], overflow: wp
 def _point_candidates(
     start: wp.array[Any],
     steps: wp.array[Any],
+    previous: wp.array[Any],
     triangles: wp.array[wp.vec3i],
     triangle_owners: wp.array[int],
     sample_area: wp.array[Any],
@@ -245,14 +256,17 @@ def _point_candidates(
     mu = mu_table[owner * thickness.shape[0] + other]
     y0 = type(start[0])(type(length)(0.0))
     u = type(start[0])(type(length)(0.0))
+    before = type(start[0])(type(length)(0.0))
     for j in range(3):
         b = _bary(slot, j, length)
         y0 += b * (start[tri[j]] - start[p])
         u += b * (steps[tri[j]] - steps[p])
+        if previous.shape[0] > 0:
+            before += b * (previous[tri[j]] - previous[p])
     y = y0 + u
     radius = length + (thickness[owner] + thickness[other]) / type(length)(2.0)
     k = stiffness * sample_area[face] * node_area[node] / (length * length)
-    en, ed, r, matrix, load, friction_load, status = _point_response(y, u, radius, k, smoothing, mu, falloff)
+    en, ed, r, matrix, load, friction_load, status = _point_response(y, u, radius, k, smoothing, mu, falloff, before)
     if status != 0:
         wp.atomic_max(flags, 0, status)
         return
@@ -440,6 +454,12 @@ class _PointCloudContact:
         self.rows = array(solver._actors.maps["particle_to_global"], int)
         self.width = self.length + max(thickness) + self.smoothing + self.padding
         self.start = wp.zeros(self.model.particle_count, dtype=self.vector, device=self.device)
+        # The particle steps of the current and the previous Newton iterate (``_point_response``'s ``before``), only
+        # with friction.
+        history = self.model.particle_count if np.any(self.mu_values.numpy() > 0) else 0
+        self.iterate_steps, self.previous_steps = (
+            wp.zeros(history, dtype=self.vector, device=self.device) for _ in range(2)
+        )
         self.pairs = wp.zeros(capacity, dtype=wp.vec2i, device=self.device)
         # Each sample/node identity is admitted at most once across both grids.
         # Match the pool's checked uint64 identity domain before narrowing counts.
@@ -496,7 +516,18 @@ class _PointCloudContact:
 
     def begin_step(self, state):
         wp.copy(self.start, state.particle_q)
+        self.reset_step_history()
         self.refresh(state.particle_q)
+
+    def reset_step_history(self):
+        """Start the iterate history over (step start, and the restart from the step start)."""
+        self.iterate_steps.zero_()
+        self.previous_steps.zero_()
+
+    def accept_iterate(self):
+        """A candidate became the next iterate: the current iterate's steps become the previous ones."""
+        if self.iterate_steps.shape[0]:
+            wp.copy(self.previous_steps, self.iterate_steps)
 
     def refresh(self, x):
         metadata = (
@@ -574,10 +605,16 @@ class _PointCloudContact:
             )
         wp.launch(_finish_query, 1, [self._query_count, c.count, c.overflow, self.pairs.size], device=self.device)
 
-    def evaluate(self, steps, dt):
+    def evaluate(self, steps, dt, build_tangent=True):
+        """Write the pairs' responses into the pool. ``build_tangent`` marks an evaluation of the current Newton
+        iterate rather than of a line-search trial and records ``steps`` as that iterate; the friction tangent
+        compares with the previous iterate's, which only ``accept_iterate`` advances."""
+        if build_tangent and self.iterate_steps.shape[0]:
+            wp.copy(self.iterate_steps, steps)
         buffers = (
             self.start,
             steps,
+            self.previous_steps,
             self.triangles,
             self.triangle_owners,
             self.sample_area,
@@ -617,6 +654,7 @@ class _PointCloudContact:
             [
                 self.start,
                 steps,
+                self.previous_steps,
                 self.triangles,
                 self.triangle_owners,
                 self.sample_area,
@@ -716,6 +754,7 @@ def _declare_overloads():
             {
                 "start": vectors,
                 "steps": vectors,
+                "previous": vectors,
                 "sample_area": scalars,
                 "node_area": scalars,
                 "thickness": scalars,

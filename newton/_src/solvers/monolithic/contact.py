@@ -101,6 +101,32 @@ def _response_type(dtype):
     return Response
 
 
+@cache
+def _slip_history_type(dtype):
+    vector = wp.vec3d if dtype == wp.float64 else wp.vec3
+
+    @wp.struct
+    class SlipHistory:
+        # Per sample: the slip of the previous Newton iterate, of the current one and of the last trial; ``mode``
+        # holds 1 while a line-search trial is evaluated, 0 for an iterate (``_slip_reversed``). An empty ``mode``
+        # turns the history off.
+        mode: wp.array[int]
+        previous: wp.array[vector]
+        iterate: wp.array[vector]
+        trial: wp.array[vector]
+
+    return SlipHistory
+
+
+def _slip_history(dtype, count, device):
+    """Zeroed slip history of ``count`` samples (``count = 0``: off)."""
+    vector = wp.vec3d if dtype == wp.float64 else wp.vec3
+    result = _slip_history_type(dtype)()
+    result.mode = wp.zeros(1 if count else 0, dtype=int, device=device)
+    result.previous, result.iterate, result.trial = (wp.zeros(count, dtype=vector, device=device) for _ in range(3))
+    return result
+
+
 def _response(dtype, count, device):
     result = _response_type(dtype)()
     result.orientation = wp.zeros(count, dtype=dtype, device=device)
@@ -193,6 +219,29 @@ def _validate_start(
             _failure(flags, key, 2)
 
 
+@wp.func
+def _slip_reversed(history: Any, identity: int, u: Any, n: Any, rho: Any):
+    """Record this evaluation's slip of a sample and whether it reversed against the comparison iterate.
+
+    The exact friction Hessian has no curvature along a sliding slip, so a Newton step from a sliding iterate whose
+    answer sticks crosses the stick zone, and the next crosses back (P9f-FRIC-01). As for cable and angular friction,
+    a sample whose slip reversed takes the upper bound psi'(rho) / rho along the slip too; psi'(rho) / rho does not
+    increase, so that quadratic bounds the friction energy from above. An accepted trial's evaluation becomes the
+    next iterate's (``evaluate_newton``), so a trial compares with the current iterate and records into ``trial``,
+    an iterate with the previous one and records into ``iterate``; accepting a trial shifts both
+    (``_ContactBatch.accept_iterate``). Energy, residual and forces do not depend on it."""
+    trial = history.mode[0] != 0
+    before = history.previous[identity]
+    if trial:
+        before = history.iterate[identity]
+        history.trial[identity] = u
+    else:
+        history.iterate[identity] = u
+    across = before - wp.dot(n, before) * n
+    v = u - wp.dot(n, u) * n
+    return rho > type(rho)(0.0) and wp.dot(across, v) < type(rho)(0.0)
+
+
 @wp.kernel
 def _law(
     current: Any,
@@ -226,6 +275,8 @@ def _law(
     energy_magnitude: wp.array2d[Any],
     gap_and_force: wp.array2d[Any],
     eps: Any,
+    identities: wp.array[wp.uint64],
+    slip_history: Any,
 ):
     falloff = scalar_value(falloff_arg)
     key = wp.tid()
@@ -298,6 +349,11 @@ def _law(
             psi = rho - falloff / type(radius)(3.0)
             factor = type(radius)(1.0) / rho
     beta = mu * load * factor
+    if slip_history.mode.shape[0] > 0:
+        # A slip that reversed against the comparison iterate crossed the stick zone in the last step: along it the
+        # tangent takes the upper-bound curvature psi'(rho) / rho, as across (``_slip_reversed``).
+        if _slip_reversed(slip_history, int(identities[key]), u, n, rho) and load > type(radius)(0.0):
+            radial = beta
     r = -load_normal * g + beta * v
     dissipative = mu * load * psi
     normal_weight = type(radius)(1.0)
@@ -897,6 +953,8 @@ def _declare_overloads():
                     "energy_magnitude": scalars2d,
                     "gap_and_force": scalars2d,
                     "eps": dtype,
+                    "identities": wp.array[wp.uint64],
+                    "slip_history": _slip_history_type(dtype),
                 },
             )
 

@@ -485,6 +485,18 @@ class _PooledContactObjective(ContactObjective):
     def buffers(self):
         return (*self._batch.buffers(), self._append_base, self._packet, self._model_rows)
 
+    def reset_step_history(self):
+        """Start the friction slip history over (``_ContactBatch.reset_step_history``)."""
+        self._batch.reset_step_history()
+
+    def evaluating_trial(self, trial):
+        """Mark the next evaluations as of a line-search trial or of a Newton iterate (``_slip_reversed``)."""
+        self._batch.evaluating_trial(trial)
+
+    def accept_iterate(self):
+        """A trial became the next iterate (``_ContactBatch.accept_iterate``)."""
+        self._batch.accept_iterate()
+
     def begin_step(self, *state, **options):
         self._evaluated = False
         self._assembled_generation = -1

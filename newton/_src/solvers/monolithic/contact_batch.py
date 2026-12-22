@@ -21,6 +21,7 @@ from .contact import (
     _reset_flags,
     _response,
     _response_type,
+    _slip_history,
     _validate_start,
 )
 from .contact_actor import (
@@ -761,6 +762,8 @@ class _ContactBatch:
         self.omitted = wp.zeros((batch_capacity, 4), dtype=self.dtype, device=self.device)
         self.mask = wp.zeros(batch_capacity, dtype=int, device=self.device)
         self.response = _response(self.dtype, batch_capacity, self.device)
+        # Per sample, the slips that decide where a reversed slip takes the upper-bound friction tangent (``_law``).
+        self.slip_history = _slip_history(self.dtype, m if contact.friction_active else 0, self.device)
         # [largest code, smallest key, codes reported as bits (bit 6: a pool failure of no sample, bit 7: identities
         # out of order)]
         self.flags, self.start_flags, self._flags = (wp.zeros(3, dtype=int, device=self.device) for _ in range(3))
@@ -833,6 +836,7 @@ class _ContactBatch:
                     "start",
                     "_start_chunk",
                     "response",
+                    "slip_history",
                 )
                 for owner in (getattr(self, owner_name) if owner_name else self,)
             )
@@ -1244,6 +1248,8 @@ class _ContactBatch:
                 out.energy_magnitude,
                 out.gap_and_force,
                 self.dtype(np.finfo(c.numpy_dtype).eps),
+                out.identities,
+                self.slip_history,
             ],
             device=self.device,
         )
@@ -1277,7 +1283,27 @@ class _ContactBatch:
         if self.material_surface is not None:
             self.material_surface.project(state)
 
+    def reset_step_history(self):
+        """Start the slip history over (step start, and the restart from the step start)."""
+        history = self.slip_history
+        for values in (history.mode, history.previous, history.iterate, history.trial):
+            values.zero_()
+
+    def evaluating_trial(self, trial):
+        """Mark the next evaluations as of a line-search trial (``True``) or of a Newton iterate (``_slip_reversed``)."""
+        if self.slip_history.mode.shape[0]:
+            self.slip_history.mode.fill_(1 if trial else 0)
+
+    def accept_iterate(self):
+        """A trial became the next iterate: the current iterate's slips become the previous ones, the trial's the
+        current ones (its evaluation is the new iterate's, ``evaluate_newton``)."""
+        history = self.slip_history
+        if history.mode.shape[0]:
+            wp.copy(history.previous, history.iterate)
+            wp.copy(history.iterate, history.trial)
+
     def begin_step(self, x, poses, com, jt, jw, *, rigid_com=None, rigid_rotation=None):
+        self.reset_step_history()
         state = self._snapshot(self._state(x, poses, com, jt, jw, rigid_com, rigid_rotation))
         self.graphs.run("contact_start", (), (*self.buffers(), *state), partial(self._begin_step, state))
         self._started = True

@@ -354,12 +354,12 @@ def _bottom_sample_ys(points, triangles):
     return np.array(sorted(ys))
 
 
-def cube_past_box_edge(device, precision, beyond):
+def cube_past_box_edge(device, precision, beyond, *, friction=0.0, alignment="mask", publish="current_iterate"):
     """A soft cube sliding off a static box: one row of bottom samples is predicted ``beyond`` [m] past the box's
-    -y edge (inside the top face when negative). The Franka cube's contact settings without friction, gravity off,
-    dt 1 ms. Friction sliding beyond its falloff adds nothing across the slip (as at the Franka step), and its
-    onset from rest slip makes the first step take 12 to 21 Newton rounds with or without the edge, on the trunk
-    too. Returns the solver, its state, the step and the y [m] of the box edge and of the bottom sample rows."""
+    -y edge (inside the top face when negative). The Franka cube's contact settings (``alignment`` the policy,
+    ``publish`` the publication policy), without friction unless given, gravity off, dt 1 ms. Friction sliding beyond its falloff adds nothing across the slip (as at the Franka step);
+    its onset is ``test_monolithic_contact_friction_reversal``'s scene. Returns the solver, its state, the step and
+    the y [m] of the box edge and of the bottom sample rows."""
     from newton.examples.softbody.monolithic_soft_cube import generate_cube  # noqa: PLC0415
 
     dt = 1e-3
@@ -394,15 +394,15 @@ def cube_past_box_edge(device, precision, beyond):
         use_cuda_graph=False,
         tet_rest_density=wp.full(model.tet_count, 1000.0, dtype=float, device=model.device),
         contact_stiffness=1e7,
-        friction_coefficient=0.0,
+        friction_coefficient=friction,
         friction_velocity_scale=0.01,
         normal_smoothing=1e-4,
         material_model="smith_log_stabilized",
         mass_mode="consistent",
-        alignment_policy="mask",
+        alignment_policy=alignment,
         newton_max_iterations=10,
         linear_max_iterations=200,
-        publish_policy="current_iterate",
+        publish_policy=publish,
     )
     return run, run.create_state(dt=dt), dt, edge_y, ys
 

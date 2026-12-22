@@ -4218,6 +4218,41 @@
      "approved": "Claude 2026-12-21 (P10c PR-08b, pending user review)"
     }
    }
+  },
+  {
+   "id": "contact-friction-reversal",
+   "stage": "P10c",
+   "unit": {
+    "cpu": [
+     "TestMonolithicContactFrictionReversal.test_cloth_rejected_trial_keeps_the_history_cpu",
+     "TestMonolithicContactFrictionReversal.test_final_validation_reproduces_the_loop_tangent_cpu",
+     "TestMonolithicContactFrictionReversal.test_pressed_sheets_stick_in_few_iterations_cpu",
+     "TestMonolithicContactFrictionReversal.test_rejected_trial_keeps_the_slip_history_cpu",
+     "TestMonolithicContactFrictionReversal.test_reversed_slip_changes_only_the_tangent_cpu",
+     "TestMonolithicContactFrictionReversal.test_soft_cube_friction_onset_converges_cpu"
+    ],
+    "cuda": [
+     "TestMonolithicContactFrictionReversal.test_cloth_rejected_trial_keeps_the_history_cuda_0",
+     "TestMonolithicContactFrictionReversal.test_final_validation_reproduces_the_loop_tangent_cuda_0",
+     "TestMonolithicContactFrictionReversal.test_pressed_sheets_stick_in_few_iterations_cuda_0",
+     "TestMonolithicContactFrictionReversal.test_rejected_trial_keeps_the_slip_history_cuda_0",
+     "TestMonolithicContactFrictionReversal.test_reversed_slip_changes_only_the_tangent_cuda_0",
+     "TestMonolithicContactFrictionReversal.test_soft_cube_friction_onset_converges_cuda_0",
+     "TestMonolithicContactFrictionReversalCUDA.test_reused_trial_tangent"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: the law changes only the tangent of shape and point-cloud cloth friction where a slip reversed, so the quick windows (Franka, Sharpa, both precisions) and the pr short E2E cases with friction re-qualify it",
+     "approved": "Claude 2026-12-22 (P10c PR-10, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the friction jobs (contact-friction-coefficients, angular-friction, cable-friction, cloth-point-cloud) and the robot trajectories run on the changed tangent",
+     "approved": "Claude 2026-12-22 (P10c PR-10, pending user review)"
+    }
+   }
   }
  ]
 }
