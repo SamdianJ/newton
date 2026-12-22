@@ -4108,8 +4108,8 @@
      "approved": "Claude 2026-12-20 (P10c PR-03, PR-05, PR-06, pending user review)"
     },
     "daily": {
-     "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the ladder route from its request 102, and P10c's E4 mixed-drop (non-positive diagonal) runs locally until the stage close decides its job; the other daily jobs re-qualify the signed rounds, which are unchanged",
-     "approved": "Claude 2026-12-18 (P10c PR-03, PR-05, pending user review)"
+     "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the ladder route from its request 102; the non-positive-diagonal route's only full-length scene, P10c's E4 mixed-drop, stays a local stage acceptance run, because under the guard policy it still fails on the deep edge impact (RIGID-FREEZE-01, moved out of P10c) and a daily job would carry that known failure; its job is decided with that fix, which re-runs mixed-drop; the unit tests reach both routes on CPU and CUDA, and the other daily jobs re-qualify the signed rounds, which are unchanged",
+     "approved": "Claude 2026-12-22 (P10c pre-review r1, pending user review)"
     }
    }
   },
@@ -4171,11 +4171,11 @@
    "exempt": {
     "pr": {
      "reason": "no case of its own: the contact rounding, the face-region linear gap and the unnormalized rigid trial step enter every FP32 contact-supported row, so the quick windows (Franka, Sharpa, both precisions) and every pr short E2E case with contact (rigid-stack-short and floating-hold among them) re-qualify them",
-     "approved": "Claude 2026-12-21 (P10c PR-08, pending user review)"
+     "approved": "Claude 2026-12-21 (P10c PR-08), reviewed by the user 2026-12-21"
     },
     "daily": {
      "reason": "no job of its own: the angular-friction e3-roll and e3-incline-roll jobs are the full-length guard of the FP32 acceptance it fixes (P9f-TAU-01), the FP32 nightly rigid-stack-64 that of the stack convergence, and every daily contact job (cable, cloth, tet, rigid, robots) runs with it",
-     "approved": "Claude 2026-12-21 (P10c PR-08, pending user review)"
+     "approved": "Claude 2026-12-21 (P10c PR-08), reviewed by the user 2026-12-21"
     }
    }
   },

@@ -285,7 +285,12 @@ class SolverMonolithic(SolverBase):
     missing, nonfinite or non-positive inertia entry of a rigid, joint or tet row
     still fails the step; cloth and cable rows use a fixed coordinate scaling that
     does not inspect the assembled diagonal. A contact sign error is caught by the
-    final signed validation only if it persists to the published iterate.
+    final signed validation only if it persists to the published iterate. That
+    validation also rolls back legal negative contact curvature that persists to
+    the published iterate: a load L on a target of curvature kappa with
+    L * kappa above a row's inertia m / h^2 at the converged iterate, where the
+    signed step Hessian (exact on an analytic distance field) is not locally
+    convex, so the iterate is stationary but not a minimizer of the step.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

@@ -665,7 +665,10 @@ def _write_contacts(
             records.factor_local[begin + j] = j
             records.factor_values[begin + j] = candidates.factors[i, component, j]
     # The gap (and the first ``rounding_factors`` factors) read that length beyond the coordinates of the rows:
-    # each of their entries |w f_r f_c| adds its rounding at that length to row r.
+    # each of their entries |w f_r f_c| adds its rounding at that length to row r. Factors past
+    # ``rounding_factors`` add nothing to this term, nor do the frame and curvature blocks; a cable vertex pair,
+    # whose term sits in the second factor with a zero first weight, adds none. Where those terms dominate, a row's
+    # FP32 floor can lie below its rounding: a step can stop at its iteration limit, but is not accepted early.
     length = records.rounding[contact]
     for j in range(k):
         slot = r_begin + j
