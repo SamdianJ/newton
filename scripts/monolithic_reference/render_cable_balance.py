@@ -10,7 +10,8 @@ hash the receipt records. Writes ``balance.png`` into ``<run_dir>/media`` (or ``
 angle residual excess of every step (the block norm over ``max(gate, rounding floor)``, as
 ``run_cable_benchmark.balance_peaks`` judges it; above 1 is an excess) and the Newton iterations per step, with
 the rotation, shortening and hold phases marked. The gates come from ``cable_recipes.json``, which must have the
-hash the run recorded.
+hash the run recorded. The title gives the peaks ``balance_peaks`` finds in the plotted rows; a receipt that
+records other peaks is refused, and a run that stopped early is titled with the steps it recorded.
 """
 
 import argparse
@@ -19,6 +20,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from .run_cable_benchmark import balance_peaks
 
 RECIPES = Path(__file__).with_name("cable_recipes.json")
 
@@ -51,6 +54,31 @@ def excess(rows, gates):
     }
 
 
+def total_steps(recipe):
+    """The steps of a complete run of the recipe."""
+    return (
+        recipe.get("ramp_steps", 0)
+        + recipe.get("rotation_steps", 0)
+        + recipe.get("shortening_steps", 0)
+        + recipe["hold_steps"]
+    )
+
+
+def title(receipt, rows, recipe):
+    """The plot title: the run, its status and the peaks of the rows; refuses a receipt with other peaks."""
+    peaks = balance_peaks(rows, recipe["gates"], len(rows))
+    recorded = receipt.get("balance_peaks")
+    if recorded is not None and recorded != {name: peaks[name] for name in recorded}:
+        raise ValueError(f"the receipt's balance_peaks {recorded} differ from the rows' {peaks}")
+    segments = receipt["arguments"].get("segments") or recipe["segments"][-1]
+    precision = receipt.get("precision") or receipt["arguments"]["precision"]
+    status = receipt.get("status", "")
+    if len(rows) != total_steps(recipe):
+        status = f"{status}, {len(rows)} of {total_steps(recipe)} steps"
+    summary = ", ".join(f"{k} peak {v['ratio']:.3g} at {v['step']}" for k, v in peaks.items())
+    return f"localized_helix {segments} segments {precision}  {status}\n{summary}"
+
+
 def render(run_dir, output=None):
     """Write the run's balance plot; returns the written file names."""
     import matplotlib
@@ -72,18 +100,12 @@ def render(run_dir, output=None):
     bottom.plot(steps, [row["iterations"] for row in rows], color="k", linewidth=0.6)
     bottom.set_ylabel("Newton iterations")
     bottom.set_xlabel("step")
-    edges = np.cumsum([recipe["rotation_steps"], recipe["shortening_steps"]])
+    edges = recipe.get("ramp_steps", 0) + np.cumsum([recipe["rotation_steps"], recipe["shortening_steps"]])
     for ax in (top, bottom):
         for edge in edges:
             ax.axvline(edge + 0.5, color="0.5", linestyle=":", linewidth=1.0)
     top.set_title("rotation | shortening | hold", fontsize=9)
-    arguments = receipt["arguments"]
-    peaks = receipt.get("balance_peaks") or {}
-    summary = ", ".join(f"{k} peak {v['ratio']:.3g} at {v['step']}" for k, v in peaks.items())
-    fig.suptitle(
-        f"localized_helix {arguments['segments']} segments {arguments['precision']}  {receipt.get('status', '')}\n{summary}",
-        fontsize=10,
-    )
+    fig.suptitle(title(receipt, rows, recipe), fontsize=10)
     fig.tight_layout()
     fig.savefig(output / "balance.png", dpi=100)
     plt.close(fig)

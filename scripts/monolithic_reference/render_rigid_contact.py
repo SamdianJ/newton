@@ -8,14 +8,20 @@
 The run is a ``run_rigid_contact`` record (the E3 box pair and pile) or a ``run_rigid_scene`` record (the E4
 drop scenes): ``steps.jsonl`` and ``summary.json``. Writes into ``<run_dir>/media`` (or ``--output``):
 
-- ``motion.gif``: the bodies seen along +y, frames sampled at ``fps`` in simulated time, each titled with its
-  step, time and publication (stopped or rolled back);
+- ``motion.gif``: the bodies seen along +y, one frame per ``1 / (fps * dt)`` step requests, each titled with
+  its step, publication (stopped or rolled back) and the simulated time of the state it shows;
 - ``motion.png``: the last frame;
 - ``series.png``: every pair's penetration depth after each step against the run's limit, and the energy
-  against its initial value, with the stopped and rolled-back steps marked.
+  against its initial value, over the step number, with the stopped and rolled-back steps marked.
+
+A rolled-back step publishes nothing, so the state and its simulated time stay where they were: the simulated
+time of state ``k`` is ``dt`` times the steps published up to ``k``, and the frames and the series follow the
+step requests rather than that time.
 
 Depths, limits, energies and publications are the runner's records; the renderer only builds the drawn surfaces.
-An E4 record names the scene fixture by hash, and a fixture with another hash is refused.
+``steps.jsonl`` must have the hash its summary records, and an E4 record must name the scene fixture by the
+hash of the one in this tree. An E4 limit is the summary's; an E3 summary records none, so E3 runs are drawn
+against ``run_rigid_contact.PENETRATION_LIMIT`` of this tree, as the plot says.
 """
 
 import argparse
@@ -73,10 +79,13 @@ def load(run_dir):
     """The run's rows and summary, and per body its id, drawn surface and world pose per published state (index 0
     the initial state, index k the state after step k)."""
     run_dir = Path(run_dir)
-    rows = [json.loads(line) for line in (run_dir / "steps.jsonl").read_text().splitlines() if line.strip()]
+    summary = json.loads((run_dir / "summary.json").read_text())
+    steps = (run_dir / "steps.jsonl").read_bytes()
+    if hashlib.sha256(steps).hexdigest() != summary.get("steps_sha256"):
+        raise ValueError(f"{run_dir}: steps.jsonl differs from the summary's steps_sha256")
+    rows = [json.loads(line) for line in steps.decode().splitlines() if line.strip()]
     if not rows or rows[0]["step"] != 1 or [r["step"] for r in rows] != list(range(1, len(rows) + 1)):
         raise ValueError(f"{run_dir}: steps.jsonl must hold the steps 1, 2, ... in order")
-    summary = json.loads((run_dir / "summary.json").read_text())
     setup = rows[0]["setup"]
     positions = np.asarray([rows[0]["initial_position"]] + [r["position"] for r in rows], dtype=float)
     rotations = np.asarray([rows[0]["initial_rotation"]] + [r["rotation"] for r in rows], dtype=float)
@@ -94,7 +103,7 @@ def load(run_dir):
                 raise ValueError(f"{run_dir}: unsupported E3 shape {obj['shape']!r}")
             bodies.append((obj["id"], mesh, positions[:, k], rotations[:, k]))
         limits = dict.fromkeys(rows[0]["penetration_pairs"], PENETRATION_LIMIT)
-        depth_key = "penetration_pairs"
+        depth_key, limit_source = "penetration_pairs", "run_rigid_contact.PENETRATION_LIMIT of this tree"
     elif "spec" in setup:
         kind, spec = "E4", setup["spec"]
         name = rigid_scenes.FIXTURE.name
@@ -112,10 +121,15 @@ def load(run_dir):
             origin = np.asarray([pose[0][k] for pose in poses])
             quat = np.asarray([pose[1][k] for pose in poses])
             bodies.append((body["id"], mesh, origin, quat))
-        limits, depth_key = summary["limits"], "depths"
+        limits, depth_key, limit_source = summary["limits"], "depths", "the summary's limits"
     else:
         raise ValueError(f"{run_dir}: not a run_rigid_contact or run_rigid_scene record")
-    t = dt * np.arange(len(rows) + 1)
+    for r in rows:
+        if r[depth_key].keys() != limits.keys():
+            raise ValueError(
+                f"{run_dir}: step {r['step']} measures the pairs {sorted(r[depth_key])}, not {sorted(limits)}"
+            )
+    t = dt * np.concatenate([[0], np.cumsum([not r["rollback"] for r in rows])])
     depths = {pair: np.asarray([r[depth_key][pair] for r in rows]) for pair in limits}
     energy = np.asarray([rows[0]["initial_energy"]] + [r["energy"] for r in rows], dtype=float)
     return {
@@ -126,9 +140,11 @@ def load(run_dir):
         "summary": summary,
         "bodies": bodies,
         "ground": ground,
+        "dt": dt,
         "t": t,
         "depths": depths,
         "limits": limits,
+        "limit_source": limit_source,
         "energy": energy,
     }
 
@@ -138,6 +154,12 @@ def publication(row):
     if row["rollback"]:
         return "ROLLED BACK"
     return "converged" if row["converged"] else "STOPPED"
+
+
+def marked_steps(rows):
+    """The stopped and the rolled-back step numbers."""
+    stopped = [r["step"] for r in rows if not r["converged"] and not r["rollback"]]
+    return stopped, [r["step"] for r in rows if r["rollback"]]
 
 
 def draw_frame(ax, run, k, span):
@@ -171,7 +193,7 @@ def draw_frame(ax, run, k, span):
     else:
         row = run["rows"][k - 1]
         state = f"step {row['step']}, {publication(row)}"
-    ax.set_title(f"{run['kind']} {run['case']} {run['precision']}  t = {run['t'][k]:.3f} s  ({state})")
+    ax.set_title(f"{run['kind']} {run['case']} {run['precision']}  {state}, t = {run['t'][k]:.3f} s")
 
 
 def frame_span(run):
@@ -190,17 +212,17 @@ def frame_span(run):
 
 
 def render_series(run, path, plt):
-    rows, t = run["rows"], run["t"]
-    stopped = [t[r["step"]] for r in rows if not r["converged"] and not r["rollback"]]
-    rolled = [t[r["step"]] for r in rows if r["rollback"]]
+    stopped, rolled = marked_steps(run["rows"])
+    steps = np.arange(len(run["t"]))
     fig, (top, bottom) = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
     for index, (pair, depth) in enumerate(run["depths"].items()):
         color = COLORS[index % len(COLORS)]
-        top.plot(t[1:], 1e3 * depth, color=color, label=pair)
+        top.plot(steps[1:], 1e3 * depth, color=color, label=pair)
         top.axhline(1e3 * run["limits"][pair], color=color, linestyle=":", linewidth=1.0)
-    top.set_ylabel("penetration [mm] (dotted: limit)")
+    top.set_ylabel("penetration [mm]")
+    top.set_title(f"dotted: limit ({run['limit_source']})", fontsize=8)
     top.legend(fontsize=7, loc="upper left")
-    bottom.plot(t, run["energy"], color="k", label="energy")
+    bottom.plot(steps, run["energy"], color="k", label="energy")
     bottom.axhline(run["energy"][0], color="0.5", linestyle="--", linewidth=1.0, label="initial")
     for ax in (top, bottom):
         for x in stopped:
@@ -208,7 +230,7 @@ def render_series(run, path, plt):
         for x in rolled:
             ax.axvline(x, color="tab:red", alpha=0.3, linewidth=0.8)
     bottom.set_ylabel("energy [J]")
-    bottom.set_xlabel("t [s] (orange: stopped, red: rolled back)")
+    bottom.set_xlabel(f"step (dt = {run['dt']:g} s; orange: stopped, red: rolled back)")
     bottom.legend(fontsize=7)
     fig.suptitle(f"{run['kind']} {run['case']} {run['precision']}  {run['summary'].get('status', '')}")
     fig.tight_layout()
@@ -229,7 +251,7 @@ def render(run_dir, fps=25, output=None):
     output.mkdir(parents=True, exist_ok=True)
     span = frame_span(run)
     fig, ax = plt.subplots(figsize=(6, 6))
-    frames = picks(run["t"], fps)
+    frames = picks(run["dt"] * np.arange(len(run["t"])), fps)
     FuncAnimation(fig, lambda k: draw_frame(ax, run, k, span), frames=frames).save(
         output / "motion.gif", writer=PillowWriter(fps=fps)
     )
