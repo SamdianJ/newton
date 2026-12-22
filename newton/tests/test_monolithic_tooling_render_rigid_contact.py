@@ -280,7 +280,9 @@ class TestRenderCableBalance(unittest.TestCase):
 CENTER, RADIUS = np.array([0.03, -0.02, 0.15]), 0.1
 
 
-def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01, status="COMPLETE", planned=3, sphere=True):
+def cloth_record(
+    directory, dt=0.002, stopped=(2,), drop=0.01, status="COMPLETE", planned=3, sphere=True, thickness=5e-4, cells=1
+):
     """Two square layers above a sphere (not the frozen recipe's), three published steps, each sinking ``drop``;
     step 2 stopped."""
     directory.mkdir()
@@ -292,16 +294,18 @@ def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01, status="COMPLETE"
         directory / "mesh.npz",
         triangles=triangles,
         owners=np.array([0, 0, 1, 1]),
-        thicknesses=np.full(4, 5e-4),
+        thicknesses=np.array([5e-4, 5e-4, 5e-4, thickness]),
         reference=reference.astype(np.float32),
     )
     steps = np.arange(1, 4)
     x = np.stack([reference - drop * k * lift for k in steps]).astype(np.float32)
     np.savez_compressed(directory / "states-0000.npz", step=steps[:2], x=x[:2])
     np.savez_compressed(directory / "states-0001.npz", step=steps[2:], x=x[2:])
-    recipe = {"cloth": {"layers": 2, "cells_per_side": 1}}
+    recipe = {"cloth": {"layers": 2, "cells_per_side": cells}, "material": {"thickness_m": 5e-4}}
     if sphere:
         recipe["sphere"] = {"center_m": CENTER.tolist(), "radius_m": RADIUS}
+    if sphere == "mesh":
+        recipe["sphere"]["mesh"] = {"num_latitudes": 32, "num_longitudes": 64}
     manifest = {
         "arguments": {"precision": "fp32", "device": "cuda:0", "method": "point-cloud"},
         "dt_s": dt,
@@ -404,19 +408,32 @@ class TestRenderClothSphere(unittest.TestCase):
             render_cloth_sphere.draw_frame(ax, run, 0, span)
             fig.canvas.draw()
             pixels = np.asarray(fig.canvas.buffer_rgba())[..., :3] / 255.0
-            col, row = ax.transData.transform((sx, sy))
-            color = pixels[pixels.shape[0] - int(row), int(col)]
+
+            def pixel(x, y):
+                col, row = ax.transData.transform((x, y))
+                return pixels[pixels.shape[0] - int(row), int(col)]
+
+            # the overlap, a point only the upper square covers (it lies up the screen) and its mirror image
+            # about the overlap, which only the lower square covers
+            shift = (upper.mean(axis=0) - lower.mean(axis=0)) @ up
+            colors = [pixel(sx, sy), pixel(sx, sy + 0.7 * shift), pixel(sx, sy - 0.7 * shift)]
         finally:
             plt.close(fig)
+        self.assertGreater(shift, 0.005)
         orange, blue = np.asarray(to_rgb("tab:orange")), np.asarray(to_rgb("tab:blue"))
-        hue = color / max(color.max(), 1e-9)
-        self.assertLess(
-            np.linalg.norm(hue - orange / orange.max()), np.linalg.norm(hue - blue / blue.max()), f"pixel {color}"
-        )
+
+        def nearer_orange(color):
+            hue = color / max(color.max(), 1e-9)
+            return np.linalg.norm(hue - orange / orange.max()) < np.linalg.norm(hue - blue / blue.max())
+
+        self.assertTrue(nearer_orange(colors[0]), f"overlap pixel {colors[0]}")
+        self.assertTrue(nearer_orange(colors[1]), f"upper-only pixel {colors[1]}")
+        self.assertFalse(nearer_orange(colors[2]), f"lower-only pixel {colors[2]}")
 
     def test_a_pair_writes_its_media(self):
+        """The analytic and the mesh sphere differ only in the sphere's mesh entry, so they compare."""
         with tempfile.TemporaryDirectory() as tmp:
-            runs = [cloth_record(Path(tmp) / "a"), cloth_record(Path(tmp) / "b", stopped=())]
+            runs = [cloth_record(Path(tmp) / "a"), cloth_record(Path(tmp) / "b", stopped=(), sphere="mesh")]
             names = render_cloth_sphere.render(runs, Path(tmp) / "media", fps=1000)
             self.assertEqual(names, ["motion.gif", "motion.png", "clearance.png"])
             for name in names:
@@ -441,9 +458,17 @@ class TestRenderClothSphere(unittest.TestCase):
                 render_cloth_sphere.load(_list_files(directory))
             with self.assertRaisesRegex(ValueError, "not a cloth-on-sphere record"):
                 render_cloth_sphere.load(cloth_record(Path(tmp) / "table", sphere=False))
-            other = cloth_record(Path(tmp) / "other-dt", dt=0.001)
-            with self.assertRaisesRegex(ValueError, "share dt"):
-                render_cloth_sphere.render([cloth_record(Path(tmp) / "a"), other], Path(tmp) / "media")
+            with self.assertRaisesRegex(ValueError, "thickness varies"):
+                render_cloth_sphere.load(cloth_record(Path(tmp) / "thickness", thickness=1e-3))
+            first = cloth_record(Path(tmp) / "a")
+            for name, other in (
+                ("other-dt", {"dt": 0.001}),
+                ("other-cloth", {"cells": 2}),
+            ):
+                with self.assertRaisesRegex(ValueError, "share dt"):
+                    render_cloth_sphere.render([first, cloth_record(Path(tmp) / name, **other)], Path(tmp) / "media")
+            with self.assertRaisesRegex(ValueError, "must be square"):
+                render_cloth_sphere.raster([], (0.0, 0.2, 0.0, 0.1))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@
 
 Each run is a ``cloth_contact_run`` record of a cloth stack dropped on a sphere (the E2 ``sphere`` and
 ``sphere_mesh`` cases): ``manifest.json``, ``summary.json``, ``mesh.npz`` and ``states-*.npz``, each with the
-hash its ``files.sha256`` lists. The runs must share ``dt``, their published step count and the cloth recipe.
+hash its ``files.sha256`` lists. The runs must share ``dt``, their published step count and the recipe up to
+the sphere's ``mesh`` entry (the analytic and the mesh sphere recipes differ only there).
 Writes into ``--output``:
 
 - ``motion.gif``: the runs side by side at the same step, seen obliquely and drawn with a depth buffer, the
@@ -79,7 +80,9 @@ def load(run_dir):
         "precision": manifest["arguments"]["precision"],
         "device": manifest["arguments"]["device"],
         "dt": float(manifest["dt_s"]),
-        "cloth": manifest["scene"]["recipe"]["cloth"],
+        "recipe": json.dumps(
+            {**manifest["scene"]["recipe"], "sphere": {k: v for k, v in sphere.items() if k != "mesh"}}, sort_keys=True
+        ),
         "status": summary["status"],
         "published": published,
         "planned": summary["planned_steps"],
@@ -122,6 +125,8 @@ def shade(points, triangles, colors, two_sided):
 def raster(surfaces, span, size=SIZE):
     """An RGB image of ``surfaces`` (points, triangles, face colours) over the screen ``span``: per pixel the
     surface nearest the viewer, with the depth interpolated across each triangle."""
+    if not np.isclose(span[1] - span[0], span[3] - span[2]):
+        raise ValueError(f"the screen span {span} must be square")
     right, up, toward = view_axes()
     image = np.ones((size, size, 3))
     nearest = np.full((size, size), -np.inf)
@@ -194,8 +199,8 @@ def render(run_dirs, output, fps=25):
     from matplotlib.animation import FuncAnimation, PillowWriter
 
     runs = [load(d) for d in run_dirs]
-    if len({(r["dt"], len(r["x"]), json.dumps(r["cloth"], sort_keys=True)) for r in runs}) != 1:
-        raise ValueError("the runs must share dt, their published step count and the cloth recipe")
+    if len({(r["dt"], len(r["x"]), r["recipe"]) for r in runs}) != 1:
+        raise ValueError("the runs must share dt, their published step count and the recipe up to the sphere mesh")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     span = frame_span(runs)
