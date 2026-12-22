@@ -5,10 +5,11 @@
 
 The asset is the E1 ``lock`` trajectory (FP32, CUDA graph, frozen recipe and method) published at
 t = 4.199985 s. The next step (dt 3 ms, node 0 loaded with 12 mN, mass-proportional drag, guides
-released) is replayed in FP32 and, from the same values, in FP64. Both still stop at
-``nonlinear_max_iterations`` and are expected failures: FP64 converges at a linear rate and needs
-17 iterations (P9c-TAN-01), FP32 cycles on the cable position rows (P9c-HOLD-01). The mandrel is a
-mesh SDF texture, so the test runs on CUDA only.
+released) is replayed in FP32 and, from the same values, in FP64. Without the slip-reversal
+tangent of the shape contact friction (P10c PR-10) both stopped at ``nonlinear_max_iterations``:
+FP32 cycled on the cable position rows (P9c-HOLD-01) and FP64 needed 17 iterations. With it FP32
+converges in 9 and FP64 in 16; FP64 still converges at a linear rate on the angle rows
+(P9c-TAN-01). The mandrel is a mesh SDF texture, so the test runs on CUDA only.
 """
 
 import tempfile
@@ -85,8 +86,8 @@ def hold_step(precision, scratch):
 class TestCableHitchHoldCUDA(unittest.TestCase):
     """The locked hitch's hold step converges within the frozen Newton limit (16).
 
-    The step runs once per precision outside the expected failures: a missing asset, a rejected checkpoint or
-    a step that rolls back fails the class instead of passing as an expected failure."""
+    The step runs once per precision in ``setUpClass``: a missing asset, a rejected checkpoint or a step that
+    rolls back fails the class."""
 
     @classmethod
     def setUpClass(cls):
@@ -118,11 +119,9 @@ class TestCableHitchHoldCUDA(unittest.TestCase):
             f"worst |r|/tau {stats.convergence_ratio:.4g}, groups {groups}",
         )
 
-    @unittest.expectedFailure  # P9c-HOLD-01: FP32 cycles on the cable position rows.
     def test_hold_step_converges_fp32_cuda(self):
         self.check("fp32")
 
-    @unittest.expectedFailure  # P9c-TAN-01: the locked hold still converges linearly in FP64.
     def test_hold_step_converges_fp64_cuda(self):
         self.check("fp64")
 
