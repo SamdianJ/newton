@@ -68,7 +68,7 @@ def title(receipt, rows, recipe):
     """The plot title: the run, its status and the peaks of the rows; refuses a receipt with other peaks."""
     peaks = balance_peaks(rows, recipe["gates"], len(rows))
     recorded = receipt.get("balance_peaks")
-    if recorded is not None and recorded != {name: peaks[name] for name in recorded}:
+    if recorded is not None and recorded != peaks:
         raise ValueError(f"the receipt's balance_peaks {recorded} differ from the rows' {peaks}")
     segments = receipt["arguments"].get("segments") or recipe["segments"][-1]
     precision = receipt.get("precision") or receipt["arguments"]["precision"]
@@ -87,6 +87,7 @@ def render(run_dir, output=None):
     import matplotlib.pyplot as plt
 
     receipt, rows, recipe = load(run_dir)
+    heading = title(receipt, rows, recipe)
     output = Path(output) if output is not None else Path(run_dir) / "media"
     output.mkdir(parents=True, exist_ok=True)
     steps = np.array([row["step"] for row in rows])
@@ -105,7 +106,7 @@ def render(run_dir, output=None):
         for edge in edges:
             ax.axvline(edge + 0.5, color="0.5", linestyle=":", linewidth=1.0)
     top.set_title("rotation | shortening | hold", fontsize=9)
-    fig.suptitle(title(receipt, rows, recipe), fontsize=10)
+    fig.suptitle(heading, fontsize=10)
     fig.tight_layout()
     fig.savefig(output / "balance.png", dpi=100)
     plt.close(fig)

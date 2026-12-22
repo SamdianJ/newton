@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The rigid contact and cable balance renderers on small synthetic records (no physics)."""
+"""The rigid contact, cable balance and cloth-on-sphere renderers on small synthetic records (no physics)."""
 
 import hashlib
 import json
@@ -12,7 +12,13 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from scripts.monolithic_reference import render_cable_balance, render_rigid_contact, rigid_scenes, run_cable_benchmark
+from scripts.monolithic_reference import (
+    render_cable_balance,
+    render_cloth_sphere,
+    render_rigid_contact,
+    rigid_scenes,
+    run_cable_benchmark,
+)
 
 
 def _signed_volume(vertices, triangles):
@@ -169,12 +175,14 @@ class TestRenderRigidContact(unittest.TestCase):
                     self.assertGreater((directory / "media" / name).stat().st_size, 0, name)
             run = render_rigid_contact.load(Path(tmp) / "e3")
             self.assertEqual(set(run["limits"].values()), {0.002})
+            self.assertEqual(run["limit_source"], "run_rigid_contact.PENETRATION_LIMIT of this tree")
             np.testing.assert_allclose(run["depths"]["box1-ground"], [1e-4, 2e-4, 3e-4])
             self.assertEqual(
                 [render_rigid_contact.publication(r) for r in run["rows"]], ["converged", "STOPPED", "converged"]
             )
             self.assertEqual(render_rigid_contact.marked_steps(run["rows"]), ([2], []))
             run = render_rigid_contact.load(Path(tmp) / "e4")
+            self.assertEqual(run["limit_source"], "the summary's limits")
             self.assertEqual(render_rigid_contact.publication(run["rows"][2]), "ROLLED BACK")
             self.assertEqual(render_rigid_contact.marked_steps(run["rows"]), ([], [3]))
 
@@ -249,7 +257,7 @@ class TestRenderCableBalance(unittest.TestCase):
             receipt, rows, recipe = render_cable_balance.load(helix_record(Path(tmp) / "helix", segments=None))
             title = render_cable_balance.title(receipt, rows, recipe)
             self.assertIn(f"{recipe['segments'][-1]} segments fp64", title)
-            self.assertIn(f"4 of {render_cable_balance.total_steps(recipe)} steps", title)
+            self.assertIn("4 of 3000 steps", title)
 
     def test_refuses_mismatched_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,6 +268,90 @@ class TestRenderCableBalance(unittest.TestCase):
             other = {"position": {"first_excess": None, "step": 3, "ratio": 0.6}}
             with self.assertRaisesRegex(ValueError, "balance_peaks"):
                 render_cable_balance.render(helix_record(Path(tmp) / "c", peaks=other))
+            self.assertFalse((Path(tmp) / "c" / "media").exists())
+            directory = helix_record(Path(tmp) / "d")
+            receipt = json.loads((directory / "receipt.json").read_text())
+            del receipt["balance_peaks"]["theta"]
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, "balance_peaks"):
+                render_cable_balance.render(directory)
+
+
+def cloth_record(directory, dt=0.002, stopped=(2,), drop=0.01):
+    """Two square layers above a sphere, three published steps, each sinking ``drop``; step 2 stopped."""
+    directory.mkdir()
+    square = np.array([[-0.1, -0.1, 0.0], [0.1, -0.1, 0.0], [0.1, 0.1, 0.0], [-0.1, 0.1, 0.0]])
+    lift = np.array([0.0, 0.0, 1.0])
+    reference = np.vstack([square + 0.32 * lift, square + 0.34 * lift])
+    triangles = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int32)
+    np.savez_compressed(
+        directory / "mesh.npz",
+        triangles=triangles,
+        owners=np.array([0, 0, 1, 1]),
+        thicknesses=np.full(4, 5e-4),
+        reference=reference.astype(np.float32),
+    )
+    steps = np.arange(1, 4)
+    x = np.stack([reference - [0.0, 0.0, drop * k] for k in steps]).astype(np.float32)
+    np.savez_compressed(directory / "states-0000.npz", step=steps, x=x)
+    manifest = {
+        "arguments": {"precision": "fp32", "device": "cuda:0"},
+        "dt_s": dt,
+        "scene": {
+            "sphere": "fixed analytic collision sphere; no additional ground plane",
+            "recipe": {"sphere": {"center_m": [0.0, 0.0, 0.18], "radius_m": 0.12}},
+        },
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    summary = {
+        "status": "COMPLETE",
+        "published_steps": 3,
+        "stopped_steps": [{"step": k, "reason": "nonlinear_max_iterations"} for k in stopped],
+    }
+    (directory / "summary.json").write_text(json.dumps(summary))
+    names = sorted(path.name for path in directory.iterdir())
+    (directory / "files.sha256").write_text(
+        "".join(f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n" for n in names)
+    )
+    return directory
+
+
+class TestRenderClothSphere(unittest.TestCase):
+    def test_clearance_is_the_lowest_vertex_above_the_sphere(self):
+        """The lowest layer starts 0.02 m above the sphere top (0.30 m) and sinks 0.01 m per step."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run = render_cloth_sphere.load(cloth_record(Path(tmp) / "run"))
+        center_to_corner = np.sqrt(0.1**2 + 0.1**2 + (0.32 - 0.18 - 0.01 * np.arange(4)) ** 2)
+        np.testing.assert_allclose(render_cloth_sphere.clearance(run), center_to_corner - 0.12, atol=1e-6)
+        self.assertEqual(run["stopped"], [2])
+        self.assertEqual(run["x"].shape, (4, 8, 3))
+
+    def test_view_axes_are_orthonormal_and_face_the_viewer(self):
+        right, up, toward = render_cloth_sphere.view_axes()
+        np.testing.assert_allclose(
+            np.stack([right, up, toward]) @ np.stack([right, up, toward]).T, np.eye(3), atol=1e-12
+        )
+        self.assertGreater(up[2], 0.0)
+        np.testing.assert_allclose(np.cross(right, up), toward, atol=1e-12)
+
+    def test_a_pair_writes_its_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = [cloth_record(Path(tmp) / "a"), cloth_record(Path(tmp) / "b", stopped=())]
+            names = render_cloth_sphere.render(runs, Path(tmp) / "media", fps=1000)
+            self.assertEqual(names, ["motion.gif", "motion.png", "clearance.png"])
+            for name in names:
+                self.assertGreater((Path(tmp) / "media" / name).stat().st_size, 0, name)
+
+    def test_refuses_altered_or_mismatched_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = cloth_record(Path(tmp) / "altered")
+            summary = directory / "summary.json"
+            summary.write_text(summary.read_text().replace('"published_steps": 3', '"published_steps": 4'))
+            with self.assertRaisesRegex(ValueError, "summary.json: hash differs"):
+                render_cloth_sphere.load(directory)
+            other = cloth_record(Path(tmp) / "other-dt", dt=0.001)
+            with self.assertRaisesRegex(ValueError, "share dt"):
+                render_cloth_sphere.render([cloth_record(Path(tmp) / "a"), other], Path(tmp) / "media")
 
 
 if __name__ == "__main__":
