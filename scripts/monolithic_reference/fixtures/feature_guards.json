@@ -4108,7 +4108,7 @@
      "approved": "Claude 2026-12-20 (P10c PR-03, PR-05, PR-06, pending user review)"
     },
     "daily": {
-     "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the ladder route from its request 102; the non-positive-diagonal route's only full-length scene, P10c's E4 mixed-drop, stays a local stage acceptance run, because under the guard policy it still fails on the deep edge impact (RIGID-FREEZE-01, moved out of P10c) and a daily job would carry that known failure; its job is decided with that fix, which re-runs mixed-drop; the unit tests reach both routes on CPU and CUDA, and the other daily jobs re-qualify the signed rounds, which are unchanged",
+     "reason": "no job of its own: the cloth-point-cloud daily job (E2 analytic sphere) reaches the ladder route from its request 102; the only full-length scene that reproduces the non-positive-diagonal route at a fixed step, P10c's E4 mixed-drop, stays a local stage acceptance run (the Franka FP32 trajectory reached the route once, at step 4404 (S002-F2), only because its trajectory put a sample just past a finger box edge, which guards nothing), because under the guard policy it still fails on the deep edge impact (RIGID-FREEZE-01, moved out of P10c) and a daily job would carry that known failure; its job is decided with that fix, which re-runs mixed-drop; the unit tests reach both routes on CPU and CUDA, and the other daily jobs re-qualify the signed rounds, which are unchanged",
      "approved": "Claude 2026-12-22 (P10c pre-review r1, pending user review)"
     }
    }

@@ -287,10 +287,15 @@ class SolverMonolithic(SolverBase):
     does not inspect the assembled diagonal. A contact sign error is caught by the
     final signed validation only if it persists to the published iterate. That
     validation also rolls back legal negative contact curvature that persists to
-    the published iterate: a load L on a target of curvature kappa with
-    L * kappa above a row's inertia m / h^2 at the converged iterate, where the
-    signed step Hessian (exact on an analytic distance field) is not locally
-    convex, so the iterate is stationary but not a minimizer of the step.
+    the published iterate: it rejects a non-positive assembled diagonal of a
+    rigid, joint or tet row (inertia, elasticity, friction and contact together),
+    which a load L on a target of curvature kappa produces where L * kappa
+    outweighs the rest of that diagonal. Just outside an analytic box edge kappa
+    is the inverse distance to the edge, so a small load suffices there. A signed
+    tangent that is indefinite with a positive diagonal is not rejected. Without
+    friction on a true distance field the signed tangent is the exact step
+    Hessian and such an iterate is stationary but not a minimizer of the step;
+    with friction, or on a mesh SDF whose tangent omits terms, it need not be.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
