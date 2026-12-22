@@ -414,8 +414,9 @@ def _signed_rounds(stats):
 
 
 def test_tet_sample_past_a_box_edge_publishes(test, device):
-    """S002-F2 (Franka FP32 step 4404 of S-007): outside a box edge the distance Hessian is (I - n n^T) / l, so a
-    sample loaded with N newtons at l from the edge adds about -N / l to the tangential block; sliding across the
+    """S002-F2 (Franka FP32 step 4404 of S-007): outside a box edge the distance Hessian is (I - n n^T - t t^T) / l
+    (t the edge direction; (I - n n^T) / l only past a corner), so a sample loaded with N newtons at l from the edge
+    adds about -N / l to the block across the edge; sliding across the
     edge (slip beyond the friction falloff) nothing offsets it. A row predicted 3.5 um past the edge, about
     0.0145 N at l = 5.2 um, gives -2.8e3 N/m against about +200 N/m of mass and elasticity per cube row: the
     signed assembly of the first round has a non-positive diagonal (before: the step rolled back with

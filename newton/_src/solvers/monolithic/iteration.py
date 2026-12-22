@@ -286,8 +286,9 @@ def iterate(solver, dt):
                 self._reference_residual = reference
                 assessment = measure(self, residual, reference, scale)
         except _StepFailure as failure:
-            # A large load on a curved target makes the signed contact tangent's curvature finite and negative; deep
-            # in a contact it can outweigh the inertia on a diagonal. This round's direction then uses the projected
+            # A load on a curved target makes the signed contact tangent's curvature finite and negative; deep in a
+            # contact, or just outside an unsmoothed box edge where the curvature is the inverse distance to the edge,
+            # it can outweigh the inertia on a diagonal. This round's direction then uses the projected
             # contact tangent (negative local curvature removed), which must pass the same assembly and scaling
             # checks: a missing, nonfinite or non-positive inertia row fails both. Forces, trials and the final
             # validation keep the signed law, so a contact sign error that persists to the published iterate still

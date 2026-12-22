@@ -276,8 +276,8 @@ class SolverMonolithic(SolverBase):
     negative local contact curvature. Physical forces, trial evaluations and the
     final signed tangent check use the scene's contact law. With the default
     ``"signed"``, a Newton round whose signed tangent has a non-positive diagonal
-    entry (finite negative curvature: a large load deep near a curved or smoothed
-    edge can outweigh the inertia), or is indefinite so that no regularization of
+    entry (finite negative curvature: a load near a curved or smoothed edge, or a
+    small one just outside an unsmoothed box edge, can outweigh the inertia), or is indefinite so that no regularization of
     the ladder yields a direction (cloth landing on a convex target), takes its
     direction from the projected tangent;
     ``Stats.variational["projected_search"]`` lists those rounds (and
@@ -288,14 +288,12 @@ class SolverMonolithic(SolverBase):
     final signed validation only if it persists to the published iterate. That
     validation also rolls back legal negative contact curvature that persists to
     the published iterate: it rejects a non-positive assembled diagonal of a
-    rigid, joint or tet row (inertia, elasticity, friction and contact together),
-    which a load L on a target of curvature kappa produces where L * kappa
-    outweighs the rest of that diagonal. Just outside an analytic box edge kappa
-    is the inverse distance to the edge, so a small load suffices there. A signed
-    tangent that is indefinite with a positive diagonal is not rejected. Without
-    friction on a true distance field the signed tangent is the exact step
-    Hessian and such an iterate is stationary but not a minimizer of the step;
-    with friction, or on a mesh SDF whose tangent omits terms, it need not be.
+    rigid, joint or tet row (inertia, elasticity, friction and contact together).
+    A contact with load L on a target of curvature kappa adds up to -L * kappa to
+    a diagonal entry; just outside an unsmoothed box edge (the default
+    ``box_smoothing``) kappa is the inverse distance to the edge, so a small load
+    suffices there. A signed tangent that is indefinite with a positive diagonal
+    is not rejected.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
