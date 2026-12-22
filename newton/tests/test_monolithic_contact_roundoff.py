@@ -10,7 +10,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.geometry import GeoType
-from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response
+from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response, _slip_history
 from newton._src.solvers.monolithic.contact_pool import _ContactPool
 from newton._src.solvers.monolithic.contact_roundoff import (
     analytic_geometry_magnitude,
@@ -434,6 +434,8 @@ def _law_probe(
             energy_magnitude,
             wp.zeros_like(energy),
             dtype(np.finfo(native).eps),
+            wp.empty(0, dtype=wp.uint64, device=device),
+            _slip_history(dtype, 0, device),
         ],
         device=device,
     )

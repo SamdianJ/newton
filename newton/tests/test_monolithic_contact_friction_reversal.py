@@ -74,13 +74,16 @@ def _shifted_steps(run, state, shift):
 def test_rejected_trial_keeps_the_slip_history(test, device):
     """The shape contact's slip history: an iterate evaluation records into ``iterate`` and leaves ``previous``, a
     trial's records into ``trial`` and leaves both, so a rejected trial changes nothing the next tangent reads.
-    Accepting shifts ``iterate`` into ``previous`` and ``trial`` into ``iterate``; the step start clears all three."""
+    Accepting shifts ``iterate`` into ``previous`` and ``trial`` into ``iterate``; the publication and the step start
+    clear all three, so an evaluation after the step takes the tangent of its state alone."""
     run, state, dt, _edge, _rows = cube_past_box_edge(device, "fp64", -50e-6, friction=0.5)
     run.step(state, state, run.create_control(), dt=dt)
     contact = run._contact
     history = contact._batch.slip_history
     slots = ("previous", "iterate", "trial")
     test.assertGreater(history.previous.shape[0], 0)
+    for name in slots:
+        test.assertEqual(np.abs(getattr(history, name).numpy()).max(), 0.0)
     falloff = 0.01 * dt
     contact.evaluating_trial(False)
     _evaluate_contact(run, state, dt, _shifted_steps(run, state, (0.0, -50 * falloff, 0.0)))
@@ -259,7 +262,14 @@ def check_reused_trial_tangent(test, device):
             before = calls[0]
             result = evaluate_newton(token, trial, *args, **kwargs)
             if not trial:
-                reused.append(calls[0] == before)
+                records = contact.pool.records
+                weights = records.factor_weights.numpy()[: 3 * int(records.count.numpy()[0])].reshape(-1, 3)
+                loaded = weights[:, 0] > 0
+                # Loaded records whose curvature along the slip equals the one across it (reversed, flat ground).
+                reversed_records = int(
+                    np.count_nonzero(loaded & (weights[:, 1] == weights[:, 2]) & (weights[:, 1] > 0))
+                )
+                reused.append((calls[0] == before, reversed_records))
             return result
 
         rows = []
@@ -274,8 +284,10 @@ def check_reused_trial_tangent(test, device):
         results.append((rows, state.body_q.numpy().copy(), state.body_qd.numpy().copy(), reused))
     (rows, q, qd, reused), (fresh_rows, fresh_q, fresh_qd, fresh_reused) = results
     test.assertTrue(all(status == "success" for status, _ in rows), rows)
-    test.assertTrue(any(reused), reused)
-    test.assertFalse(any(fresh_reused), fresh_reused)
+    test.assertTrue(any(hit for hit, _ in reused), reused)
+    test.assertFalse(any(hit for hit, _ in fresh_reused), fresh_reused)
+    # A reused evaluation carried reversed slips (the path the reuse must get right).
+    test.assertTrue(any(hit and count > 0 for hit, count in reused), reused)
     test.assertEqual(rows, fresh_rows)
     np.testing.assert_array_equal(q, fresh_q)
     np.testing.assert_array_equal(qd, fresh_qd)
@@ -350,10 +362,15 @@ def test_pressed_sheets_stick_in_few_iterations(test, device):
 
 def test_cloth_rejected_trial_keeps_the_history(test, device):
     """The point-cloud cloth contact records the iterate's steps only for an iterate evaluation; a trial leaves both
-    histories, accepting shifts the iterate's steps into the previous ones, and the step start clears them."""
+    histories, accepting shifts the iterate's steps into the previous ones, and the publication and the step start
+    clear them."""
     solver, state, control = pressed_sheets(device, SolverMonolithic.Precision.FP64)
     solver.step(state, state, control, dt=0.001)
     contact = solver._cloth_contact
+    test.assertEqual(np.abs(contact.iterate_steps.numpy()).max(), 0.0)
+    test.assertEqual(np.abs(contact.previous_steps.numpy()).max(), 0.0)
+    displacement = solver._displacement(state)
+    contact.evaluate(displacement, 0.001, build_tangent=True)
     iterate, previous = contact.iterate_steps.numpy().copy(), contact.previous_steps.numpy().copy()
     test.assertGreater(np.abs(iterate).max(), 0.0)
     steps = wp.array(iterate * 3.0, dtype=contact.iterate_steps.dtype, device=contact.device)

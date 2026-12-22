@@ -26,7 +26,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response
+from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response, _slip_history
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -149,6 +149,8 @@ def law(
             wp.zeros((1, 2), dtype=dtype, device=device),
             wp.zeros((1, 2), dtype=dtype, device=device),
             dtype(np.finfo(np.float64 if precision == "fp64" else np.float32).eps),
+            wp.empty(0, dtype=wp.uint64, device=device),
+            _slip_history(dtype, 0, device),
         ],
         device=device,
     )

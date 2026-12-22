@@ -456,7 +456,7 @@ class _PointCloudContact:
         self.start = wp.zeros(self.model.particle_count, dtype=self.vector, device=self.device)
         # The particle steps of the current and the previous Newton iterate (``_point_response``'s ``before``), only
         # with friction.
-        history = self.model.particle_count if np.any(self.mu_values.numpy() > 0) else 0
+        history = self.model.particle_count if self.friction_active else 0
         self.iterate_steps, self.previous_steps = (
             wp.zeros(history, dtype=self.vector, device=self.device) for _ in range(2)
         )

@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from newton._src.solvers.monolithic.contact import _freeze_orientation, _geometry_type, _law, _response
+from newton._src.solvers.monolithic.contact import _freeze_orientation, _geometry_type, _law, _response, _slip_history
 from newton._src.solvers.monolithic.contact_actor import _point_column, _point_column_magnitude
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch, _project_contact_column
 from newton._src.solvers.monolithic.contact_pool import _ContactPool
@@ -99,6 +99,8 @@ def local_law(device, alignment, current_alignment=None):
             wp.zeros((1, 2), dtype=wp.float64, device=device),
             wp.zeros((1, 2), dtype=wp.float64, device=device),
             wp.float64(np.finfo(float).eps),
+            wp.empty(0, dtype=wp.uint64, device=device),
+            _slip_history(wp.float64, 0, device),
         ],
         device=device,
     )
@@ -484,6 +486,8 @@ def test_recorded_gap_and_normal_force(test, device):
                     wp.zeros((1, 2), dtype=dtype, device=device),
                     recorded,
                     eps,
+                    wp.empty(0, dtype=wp.uint64, device=device),
+                    _slip_history(dtype, 0, device),
                 ],
                 device=device,
             )

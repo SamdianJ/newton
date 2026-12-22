@@ -241,7 +241,7 @@ def test_point_cloud_status_selects_the_failure(test, device):
         ((0, 0, 0), None),
     ):
 
-        def evaluate(steps, dt, status=status):
+        def evaluate(steps, dt, build_tangent=True, status=status):
             contact.pool.status.assign(np.asarray(status, dtype=np.int32))
 
         with test.subTest(status=status), mock.patch.object(contact, "evaluate", evaluate):

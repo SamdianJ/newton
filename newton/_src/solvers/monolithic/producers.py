@@ -1234,6 +1234,9 @@ class ContactProducer(_Producer):
 
         # The pair wrenches are read with the publication's checks and recorded when they are judged.
         solver._contact.publish(state, solver._checks, pairs)
+        # The friction slip history belongs to this step's iterates: an evaluation after the step (an oracle, a
+        # diagnostic) takes the tangent of its state alone.
+        solver._contact.reset_step_history()
 
 
 class _ClothContactProducer(_Producer):
@@ -1326,6 +1329,8 @@ class _ClothContactProducer(_Producer):
             [contact.pool.force.result, scalar_view(history.contact_particle_force)],
             device=solver.model.device,
         )
+        # The friction iterate history belongs to this step (as for shape contact).
+        contact.reset_step_history()
 
 
 class _CableContactProducer(_Producer):

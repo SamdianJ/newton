@@ -39,7 +39,7 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response, _validate_start
+from newton._src.solvers.monolithic.contact import _geometry_type, _law, _response, _slip_history, _validate_start
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton.examples.softbody.monolithic_soft_cube import generate_cube
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -810,6 +810,8 @@ def law_flags(device, precision, length, alignment, *, distance=-1.0e-3, smoothi
             wp.zeros((1, 2), dtype=dtype, device=device),
             wp.zeros((1, 2), dtype=dtype, device=device),
             dtype(np.finfo(np.float64 if precision == "fp64" else np.float32).eps),
+            wp.empty(0, dtype=wp.uint64, device=device),
+            _slip_history(dtype, 0, device),
         ],
         device=device,
     )
