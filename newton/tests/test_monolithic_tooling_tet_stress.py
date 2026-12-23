@@ -11,16 +11,18 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton.solvers.experimental.monolithic import SolverMonolithic
 from scripts.monolithic_reference import feature_verdict, run_tet_stress, tet_benchmarks
 from scripts.monolithic_reference import tet_stress_criteria as C
 from scripts.monolithic_reference.tet_oracle import material
-from scripts.monolithic_reference.tet_stress_scenes import twist_about_x
+from scripts.monolithic_reference.tet_stress_scenes import TetStressScene, twist_about_x
 
 FIXTURES = "scripts/monolithic_reference/fixtures"
 SIZE = (0.5, 0.05, 0.05)
@@ -1073,6 +1075,66 @@ class TestTetStressPhysics(_JudgeCase):
             C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge, gravity) / ends, 1.0, 9
         )
         self.assertGreater(abs(C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge) / ends - 1.0), 1e-2)
+
+    def test_reaction_balance_closes_on_solver_steps(self):
+        """Solver steps (CPU FP64) of a beam whose tip is twisted while the interior starts untwisted with a random
+        velocity: the end torques are balanced by inertia, and the judge's residual form closes them to the Newton
+        tolerance about the axis and, with its gravity term, about the edge line."""
+        cells, size, dt = (6, 1, 1), (0.5, 0.05, 0.05), 2.0e-3
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+        builder.add_soft_grid(
+            pos=wp.vec3(0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=cells[0],
+            dim_y=cells[1],
+            dim_z=cells[2],
+            cell_x=size[0] / cells[0],
+            cell_y=size[1] / cells[1],
+            cell_z=size[2] / cells[2],
+            density=1000.0,
+            k_mu=1.0e5,
+            k_lambda=1.0e5,
+            k_damp=0.0,
+            add_surface_mesh_edges=False,
+            particle_radius=0.001,
+        )
+        rest = np.asarray(builder.particle_q, dtype=float)
+        root, tip = rest[:, 0] < 1e-9, rest[:, 0] > size[0] - 1e-9
+        center = (0.5 * size[1], 0.5 * size[2])
+        start = rest.copy()
+        start[tip] = twist_about_x(rest[tip], np.full(int(tip.sum()), 0.3), center)
+        velocity = np.random.default_rng(5).standard_normal(rest.shape) * 0.05
+        velocity[root | tip] = 0.0
+        for i, v in enumerate(velocity):
+            builder.particle_qd[i] = wp.vec3(*v)
+        scene = TetStressScene(
+            builder, start, root | tip, density=1000.0, dt=dt, precision="fp64", device="cpu", use_cuda_graph=False
+        )
+        topology = run_tet_stress._topology(scene, {})
+        mech = C.Mechanics(topology, "smith_log_stabilized")
+        free = np.flatnonzero(~(root | tip))
+        frames = [(scene.state.particle_q.numpy().astype(float), scene.state.particle_qd.numpy().astype(float))]
+        for _ in range(3):
+            self.assertEqual(scene.step().status, SolverMonolithic.Status.SUCCESS)
+            frames.append((scene.state.particle_q.numpy().astype(float), scene.state.particle_qd.numpy().astype(float)))
+        run = SimpleNamespace(topology=topology, frames={"x": np.stack([x for x, _v in frames])})
+        for step in range(1, len(frames)):
+            (x, _v), (x_previous, v_previous) = frames[step], frames[step - 1]
+            ends = C.twist_frame(mech, run, step, size, (0.25, 0.75))
+            tip_torque, total = ends["torque_tip"], ends["torque_tip"] + ends["torque_root"]
+            inertial = C.inertial_torque(mech, x, x_previous, v_previous, dt, free, center, topology["gravity"])
+            self.assertGreater(abs(inertial), 0.5 * abs(tip_torque))  # a dynamic step, not a quasi-static one
+            self.assertLess(abs(total - inertial) / abs(tip_torque), 1.0e-4)
+            edge = (0.0, 0.0)
+            force = mech.forces(x)
+            about_edge = C.axis_torque(x, force, np.flatnonzero(tip), edge) + C.axis_torque(
+                x, force, np.flatnonzero(root), edge
+            )
+            with_gravity = C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge, topology["gravity"])
+            self.assertLess(abs(about_edge - with_gravity) / abs(about_edge), 1.0e-4)
+            without = C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge)
+            self.assertGreater(abs(about_edge - without) / abs(about_edge), 1.0e-2)
 
     def test_reaction_balance_detects_unbalanced_end(self):
         gates = copy.deepcopy(GATES)
