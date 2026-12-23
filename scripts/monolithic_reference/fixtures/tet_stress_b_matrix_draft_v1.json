@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "scene": "B",
+  "description": "P10d B benchmark matrix, measurement only (PRD section 5, plan section 2). Static-pose cases: the fixed vertices stay at their Model positions (twisted beam end, displaced armadillo hands, fixed cube base) and the body settles. twist-N@0.05 also previews the E1 Saint-Venant gate on the static equilibrium; twist-80@4pi probes the self-contact-free range (R7). The frozen tet cantilevers run through run_tet_benchmark and tet-stack through its pr short case.",
+  "frame_stride": 1,
+  "meshes": {
+    "10k": {
+      "path": "data/tet/armadillo/10k.npz",
+      "sha256": "ffc741ea978798d8e61a4a886e39fc30901d6712f803ffc56d012d82b778bf35"
+    },
+    "20k": {
+      "path": "data/tet/armadillo/20k.npz",
+      "sha256": "f6f78bb202fe6d8ee965b3d34a6de0f202b3d51a7aa9a3e5b0eed2a6066bf6e8"
+    }
+  },
+  "solver": {
+    "newton_max_iterations": 50,
+    "linear_max_iterations": 1000,
+    "publish_policy": "current_iterate",
+    "material_model": "smith_log_stabilized"
+  },
+  "cases": {
+    "twist-20@0.05": {
+      "builder": "twisting_beam",
+      "cells": [
+        20,
+        2,
+        2
+      ],
+      "angle_rad": 0.05,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 10
+    },
+    "twist-20@pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        20,
+        2,
+        2
+      ],
+      "angle_rad": 3.141592653589793,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "twist-40@0.05": {
+      "builder": "twisting_beam",
+      "cells": [
+        40,
+        4,
+        4
+      ],
+      "angle_rad": 0.05,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 10
+    },
+    "twist-40@pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        40,
+        4,
+        4
+      ],
+      "angle_rad": 3.141592653589793,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "twist-80@0.05": {
+      "builder": "twisting_beam",
+      "cells": [
+        80,
+        8,
+        8
+      ],
+      "angle_rad": 0.05,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 10
+    },
+    "twist-80@pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        80,
+        8,
+        8
+      ],
+      "angle_rad": 3.141592653589793,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "twist-80@2pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        80,
+        8,
+        8
+      ],
+      "angle_rad": 6.283185307179586,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "twist-80@4pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        80,
+        8,
+        8
+      ],
+      "angle_rad": 12.566370614359172,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "twist-160@pi": {
+      "builder": "twisting_beam",
+      "cells": [
+        160,
+        16,
+        16
+      ],
+      "angle_rad": 3.141592653589793,
+      "size_m": [
+        0.5,
+        0.05,
+        0.05
+      ],
+      "dt": 0.1,
+      "steps": 5
+    },
+    "contrast-1e3": {
+      "builder": "stiffness_contrast_cube",
+      "cells": 15,
+      "ratio": 1000.0,
+      "dt": 0.01,
+      "steps": 20
+    },
+    "contrast-1e4": {
+      "builder": "stiffness_contrast_cube",
+      "cells": 15,
+      "ratio": 10000.0,
+      "dt": 0.01,
+      "steps": 20
+    },
+    "incomp-0.3": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.3,
+      "dt": 0.01,
+      "steps": 20
+    },
+    "incomp-0.45": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.45,
+      "dt": 0.01,
+      "steps": 20
+    },
+    "incomp-0.49": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.49,
+      "dt": 0.01,
+      "steps": 20
+    },
+    "arm-10k@1.15": {
+      "builder": "armadillo",
+      "mesh": "10k",
+      "span_factor": 1.15,
+      "dt": 0.01,
+      "steps": 10
+    },
+    "arm-20k@1.15": {
+      "builder": "armadillo",
+      "mesh": "20k",
+      "span_factor": 1.15,
+      "dt": 0.01,
+      "steps": 10
+    }
+  }
+}

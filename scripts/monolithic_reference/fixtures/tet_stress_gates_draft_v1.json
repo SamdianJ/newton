@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence (Claude decision, pending user review); a draft gates file never gives PASS.",
+  "hard_gates": {
+    "E1": [
+      "hard_failures",
+      "min_det_f",
+      "self_intersection",
+      "twist_tracking",
+      "saint_venant_order",
+      "saint_venant_extrapolation",
+      "reaction_balance",
+      "energy"
+    ],
+    "E2": [
+      "hard_failures",
+      "min_det_f",
+      "self_intersection",
+      "recovery",
+      "energy"
+    ]
+  },
+  "hard_failure_max": 0,
+  "min_det_f": {
+    "min": 0.2,
+    "definition": "Smallest det F over all tets and recorded frames, recomputed in FP64 from the published positions and the rest positions; 0.2 is the solver's min_det_f_guard."
+  },
+  "self_intersection": {
+    "max": 0,
+    "definition": "Strictly intersecting boundary triangle pairs of the body that share no vertex, FP64 signed-volume tests, in every recorded frame. Pairs sharing a vertex are not compared."
+  },
+  "twist_tracking": {
+    "max_abs_rad": 0.001,
+    "definition": "E1: largest |tip section angle - scheduled angle| over the recorded frames; the section angle is the Procrustes rotation of the x = L face unwrapped from the root."
+  },
+  "saint_venant": {
+    "phase": "small-hold",
+    "mid_span": [
+      0.25,
+      0.75
+    ],
+    "extrapolated_relative_error": 0.05,
+    "minimum_observed_order": 1.0,
+    "shear_modulus_controls": [
+      0.9,
+      1.1
+    ],
+    "definition": "E1: torsional stiffness T_L / theta'_mid at the end of the phase for the three meshes, against G J (G = mu, J the exact rectangle series); theta'_mid is the least-squares slope of the section angles over the mid-span fraction (R4). Cantilever rule (tet_benchmarks.summarize_matrix): minimum observed order of the errors and the Richardson extrapolation's relative error. The extrapolation gate also fails unless the same values judged against each scaled shear modulus fail."
+  },
+  "reaction_balance": {
+    "phases": [
+      "small-hold",
+      "ramp",
+      "hold"
+    ],
+    "relative_max": 0.02,
+    "absolute_floor_n_m": 0.001,
+    "definition": "E1: |T_0 + T_L| / max(|T_L|, floor) about the beam axis from the FP64 elastic reactions of the two end faces, every recorded frame of the phases."
+  },
+  "recovery": {
+    "phase": "settle",
+    "max_height_fraction": 0.01,
+    "definition": "E2: largest vertex distance from the E2-ref run at the end of the phase, over the recipe height."
+  },
+  "energy": {
+    "phases": {
+      "E1": [
+        "small-hold",
+        "hold"
+      ],
+      "E2": [
+        "hold",
+        "settle"
+      ],
+      "B": [
+        "all"
+      ]
+    },
+    "frame_increment_abs_J": 1e-06,
+    "frame_increment_rel": 0.0001,
+    "definition": "E = kinetic (P1 consistent mass) + elastic (FP64, recipe material model) + gravity potential. In each listed phase (targets at rest) every frame-to-frame increment and the net change stay within max(frame_increment_abs_J, frame_increment_rel * |E - gravity potential| at the phase start)."
+  },
+  "diagnostics": {
+    "stopped_steps": "reported per run, not gated (AGENTS policy: Stopped is not convergence)",
+    "mean_rate_twist": "Saint-Venant with theta/L instead of theta'_mid, reported only"
+  }
+}

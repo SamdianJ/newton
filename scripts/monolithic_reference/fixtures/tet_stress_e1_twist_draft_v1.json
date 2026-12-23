@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "scene": "E1",
+  "description": "P10d E1 twisting beam (PRD section 5, plan D3-D5). Square 0.5 x 0.05 x 0.05 m beam, the frozen cantilever material; the x = 0 end face is held at rest and the x = L end face rigidly at the scheduled angle about the beam axis (y, z) = (b/2, c/2). small: ramp to 0.05 rad; small-hold: Saint-Venant torque at the end of the phase; ramp: two turns at about 2 degrees per step; hold. Draft until PR1 freezes it (plan section 7).",
+  "size_m": [
+    0.5,
+    0.05,
+    0.05
+  ],
+  "cells": [
+    [
+      20,
+      2,
+      2
+    ],
+    [
+      40,
+      4,
+      4
+    ],
+    [
+      80,
+      8,
+      8
+    ]
+  ],
+  "material": {
+    "model": "smith_log_stabilized",
+    "mu_pa": 1000000.0,
+    "lambda_pa": 0.0,
+    "density_kg_m3": 1000.0
+  },
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "dt_s": 0.1,
+  "particle_radius_m": 0.001,
+  "frame_stride": 1,
+  "solver": {
+    "newton_max_iterations": 50,
+    "linear_max_iterations": 1000,
+    "publish_policy": "current_iterate",
+    "material_model": "smith_log_stabilized"
+  },
+  "phases": [
+    {
+      "name": "small",
+      "steps": 10,
+      "end_angle_rad": 0.05
+    },
+    {
+      "name": "small-hold",
+      "steps": 20,
+      "end_angle_rad": 0.05
+    },
+    {
+      "name": "ramp",
+      "steps": 360,
+      "end_angle_rad": 12.566370614359172
+    },
+    {
+      "name": "hold",
+      "steps": 100,
+      "end_angle_rad": 12.566370614359172
+    }
+  ]
+}
