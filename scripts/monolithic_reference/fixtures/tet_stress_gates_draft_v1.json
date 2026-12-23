@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "status": "draft",
-  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence as tet_stress_gates_frozen_v1.json (Claude decision, pending user review); a draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); a control may be replaced by a recorded waiver with its reason.",
+  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence as tet_stress_gates_frozen_v1.json (Claude decision, pending user review); a draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); twist and hand tracking controls rerun the tested recipe with --target static, the others (over-twist, hands not returned) run a variant recipe of the same material and dt; waivable_controls lists the controls a recorded waiver with its reason may replace (plan section 2 allows it only for the over-twist self-intersection control).",
   "hard_gates": {
     "E1": [
       "hard_failures",
@@ -32,6 +32,12 @@
       "hand_tracking",
       "recovery"
     ]
+  },
+  "waivable_controls": {
+    "E1": [
+      "self_intersection"
+    ],
+    "E2": []
   },
   "hard_failure_max": 0,
   "min_det_f": {
@@ -72,7 +78,7 @@
     ],
     "relative_max": 0.02,
     "absolute_floor_n_m": 0.001,
-    "definition": "E1: |T_0 + T_L - dL/dt| / max(|T_L|, floor) about the beam axis. T_0, T_L from the FP64 elastic reactions of the two end faces; dL/dt = sum over free vertices of r x M (v_n - v_(n-1)) / dt with the P1 consistent mass, which equals T_0 + T_L for a converged implicit Euler step (rotation invariance). Every recorded frame of the phases whose previous step is recorded."
+    "definition": "E1: |T_0 + T_L - dL/dt| / max(|T_L|, floor) about the beam axis. T_0, T_L from the FP64 elastic reactions of the two end faces; dL/dt is the torque about the axis of the free rows' inertia and gravity terms of the solver's implicit Euler residual, sum over free vertices of r x (M (x_n - x_(n-1) - dt v_(n-1)) / dt^2 - M g), with the P1 consistent mass coupling every vertex of a tet (clamped ones included). For a converged step it equals T_0 + T_L (rotation invariance of the elastic energy). Every recorded frame of the phases whose previous step is recorded."
   },
   "recovery": {
     "phase": "settle",

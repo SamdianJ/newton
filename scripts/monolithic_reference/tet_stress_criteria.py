@@ -48,10 +48,14 @@ count must equal the summary's. A broken binding gives REFUSED with the first fa
 non-canonical recipe or gates file (PASS needs ``fixtures/tet_stress_*_frozen_v<N>.json``), a missing
 required negative control, a negative-control target, or a run outside the acceptance configuration (FP32,
 CUDA, production PCG, CUDA graphs replayed) gives at most PASS_DIAGNOSTIC. A phase name the recipe lacks,
-or a hard gate of the scene that is not evaluated, is FAIL. Negative controls (``--controls``) name a run of
-the same scene and configuration, the gate it must fail and what it proves (an E2 recovery control also its
-reference run); ``{"gate", "waived"}`` records why one could not be produced. A control that passes, one of
-another commit without a recorded reason, or one whose record or reference is not bound, is REFUSED.
+or a hard gate of the scene that is not evaluated, is FAIL. E2 judges one mesh per call with its reference.
+Negative controls (``--controls``) name a run, the gate it must fail and what it proves. A control is bound to
+the tested run of the same cells (E1) or mesh (E2): the same scene and configuration; a twist or hand tracking
+control reruns the tested recipe with ``--target static``; any other control (over-twist, hands not returned)
+runs a variant recipe of the same material and dt, a recovery control with its own reference run.
+``{"gate", "waived"}`` records why a control could not be produced, only for the gates the gates file lists as
+``waivable_controls``. A control that passes, one of another commit without a recorded reason, one not bound
+this way, or a waiver the gates file does not allow, is REFUSED.
 """
 
 import argparse
@@ -121,6 +125,7 @@ GATE_FIELDS = {
     "description": None,
     "hard_gates": None,
     "required_controls": None,
+    "waivable_controls": None,
     "hard_failure_max": None,
     "min_det_f": {"min", "definition"},
     "self_intersection": {"max", "definition"},
@@ -519,6 +524,14 @@ def binding_problems(run, gates_path, gates):
         or json.loads(recipe_bytes) != manifest.get("recipe")
     ):
         problems.append(("MODIFIED_RECIPE", f"recipe {recipe_path} differs from the file at {sha}"))
+    if arguments.get("scene") == "B":
+        # The runner's case spec is the recipe case plus the pinned mesh path and hash.
+        recipe_case = dict(((manifest.get("recipe") or {}).get("cases") or {}).get(arguments.get("case")) or {})
+        if "mesh" in recipe_case:
+            mesh = ((manifest.get("recipe") or {}).get("meshes") or {}).get(recipe_case["mesh"]) or {}
+            recipe_case.update(mesh_path=mesh.get("path"), mesh_sha256=mesh.get("sha256"))
+        if not recipe_case or manifest.get("case_spec") != recipe_case:
+            problems.append(("MODIFIED_RECIPE", f"case spec of {arguments.get('case')} differs from the recipe case"))
     # Gates: the judge's gates file is a committed file of the run's tree, byte for byte.
     relative = repository_path(source, gates_path) if source else None
     gates_bytes = committed_bytes(source, sha, relative) if relative else None
@@ -554,7 +567,8 @@ def binding_problems(run, gates_path, gates):
     if arguments.get("scene") in ("E2", "E2-ref") or asset is not None:
         listed = listed_assets(source, sha) if source and sha else None
         if arguments.get("scene") == "B":
-            pinned = (manifest.get("case_spec") or {}).get("mesh_sha256")
+            case = (recipe.get("cases") or {}).get(arguments.get("case")) or {}
+            pinned = ((recipe.get("meshes") or {}).get(case.get("mesh")) or {}).get("sha256")
         else:
             pinned = ((recipe.get("meshes") or {}).get(arguments.get("mesh")) or {}).get("sha256")
         if (
@@ -1108,40 +1122,93 @@ def reference_problems(reference, run, gates_path, gates):
     return problems
 
 
-def judge_controls(controls, tested, gates_path, gates, scene):
-    """Judge each negative control against the tested run ``tested``: the same scene and configuration, the same
-    commit or a recorded reason, a bound record (and bound reference), its target gate failing. An entry
-    ``{"gate", "waived"}`` records why a control could not be produced instead."""
+# Controls of these gates rerun the tested recipe with ``--target static``; controls of any other gate run a variant
+# recipe (over-twist, hands not returned) of the same material, dt and mesh, with their own reference run.
+TARGET_CONTROLS = frozenset({"twist_tracking", "hand_tracking"})
+
+
+def _control_binding(manifest, tested, gate):
+    """Why a control run does not test ``gate`` of the tested run (an empty list when it does)."""
+    arguments = manifest.get("arguments") or {}
+    problems = []
+    if gate in TARGET_CONTROLS:
+        if arguments.get("target") != "static":
+            problems.append(f"a {gate} control runs --target static, not {arguments.get('target')!r}")
+        if manifest.get("recipe_sha256") != tested.manifest.get("recipe_sha256"):
+            problems.append(f"a {gate} control reruns the tested recipe")
+        return problems
+    if arguments.get("target") != "recipe":
+        problems.append(f"a {gate} control runs a variant recipe with --target recipe")
+    if manifest.get("recipe_sha256") == tested.manifest.get("recipe_sha256"):
+        problems.append(f"a {gate} control runs a variant recipe, not the tested one")
+    try:
+        same = recipe_material(manifest.get("recipe") or {}) == recipe_material(tested.manifest.get("recipe") or {})
+        same = same and float(manifest["recipe"]["dt_s"]) == float(tested.manifest["recipe"]["dt_s"])
+        same = same and manifest["recipe"]["material"] == tested.manifest["recipe"]["material"]
+    except (KeyError, TypeError, ValueError):
+        same = False
+    if not same:
+        problems.append(f"the {gate} control's recipe differs from the tested one in material or dt")
+    return problems
+
+
+def judge_controls(controls, tested_runs, gates_path, gates, scene):
+    """Judge each negative control against the tested run of the same cells (E1) or mesh (E2): the same scene and
+    configuration, the same commit or a recorded reason, a bound record (and bound reference), the target or variant
+    recipe its gate needs (``TARGET_CONTROLS``), its gate failing. An entry ``{"gate", "waived"}`` records why a
+    control could not be produced instead; only the gates file's ``waivable_controls`` may be waived."""
     records, problems = [], []
-    tested_sha = tested.manifest.get("source_sha")
+    waivable = set((gates.get("waivable_controls") or {}).get(scene) or [])
+    shape_key = "cells" if scene == "E1" else "mesh"
     for entry in controls:
         if "waived" in entry:
             if not entry.get("waived"):
                 problems.append(("CONTROL_NOT_BOUND", f"control waiver for {entry.get('gate')} gives no reason"))
+            elif entry.get("gate") not in waivable:
+                problems.append(
+                    ("CONTROL_NOT_BOUND", f"the gates file does not allow waiving the {entry.get('gate')} control")
+                )
             records.append({"gate": entry.get("gate"), "waived": entry.get("waived")})
             continue
         run = load_run(entry["run"])
         manifest = run.manifest
+        arguments = manifest.get("arguments") or {}
+        matches = [
+            t for t in tested_runs if (t.manifest.get("arguments") or {}).get(shape_key) == arguments.get(shape_key)
+        ]
+        tested = matches[0] if matches else tested_runs[-1]
         sha = manifest.get("source_sha")
         known = bool(sha) and _git(manifest.get("source"), "cat-file", "-e", f"{sha}^{{commit}}") is not None
         record = {
             "run": str(Path(entry["run"]).resolve()),
             "source_sha": sha,
             "recipe_path": manifest.get("recipe_path"),
-            "target": (manifest.get("arguments") or {}).get("target"),
+            "target": arguments.get("target"),
+            shape_key: arguments.get(shape_key),
             "gate": entry["gate"],
             "proves": entry.get("proves"),
             "reason": entry.get("reason"),
         }
         if not known:
             problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} records no known commit"))
-        elif sha != tested_sha and not entry.get("reason"):
+        elif sha != tested.manifest.get("source_sha") and not entry.get("reason"):
             problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} is of {sha} without a reason"))
-        if manifest.get("arguments", {}).get("scene") != scene:
+        if arguments.get("scene") != scene:
             problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} is not a {scene} run"))
+        if not matches:
+            problems.append(
+                (
+                    "CONTROL_NOT_BOUND",
+                    f"control {entry['run']} has {shape_key} {arguments.get(shape_key)}, no tested run does",
+                )
+            )
         for key in ("precision", "device", "graph", "pcg_mode", "preconditioner"):
-            if manifest.get("arguments", {}).get(key) != tested.manifest["arguments"].get(key):
+            if arguments.get(key) != tested.manifest["arguments"].get(key):
                 problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} differs from the tested run in {key}"))
+        problems += [
+            ("CONTROL_NOT_BOUND", f"control {entry['run']}: {p}")
+            for p in _control_binding(manifest, tested, entry["gate"])
+        ]
         binding, _preconditioner = binding_problems(run, gates_path, gates)
         binding += [("BROKEN_RECORD", p) for p in record_problems(run)]
         reference = load_run(entry["reference"]) if entry.get("reference") else None
@@ -1155,9 +1222,13 @@ def judge_controls(controls, tested, gates_path, gates, scene):
             if reference is None:
                 missing["recovery"] = "a recovery control needs its reference run"
             else:
-                found = recovery(run, reference, gates)
-                limit = float(gates["recovery"]["max_height_fraction"])
-                result["recovery"] = _gate(found["fraction"] <= limit, found["fraction"], limit)
+                try:
+                    found = recovery(run, reference, gates)
+                except (KeyError, ValueError) as error:
+                    missing["recovery"] = str(error)
+                else:
+                    limit = float(gates["recovery"]["max_height_fraction"])
+                    result["recovery"] = _gate(found["fraction"] <= limit, found["fraction"], limit)
         gate = result.get(entry["gate"])
         record["gate_result"] = gate if gate is not None else missing.get(entry["gate"], "not evaluated")
         if gate is None:
@@ -1228,6 +1299,8 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
             refusals.append(("MIXED_RUNS", f"E1 runs of cells {cells}, the recipe lists {recipe.get('cells')}"))
         runs = sorted(runs, key=lambda run: run.manifest["arguments"]["cells"][0])
     if scene == "E2":
+        if len(runs) != 1:
+            refusals.append(("MIXED_RUNS", f"E2 judges one mesh per call with its reference; got {len(runs)} runs"))
         if reference is None:
             refusals.append(("MISSING_REFERENCE", "E2 needs the reference settle run (--reference)"))
         else:
@@ -1304,11 +1377,11 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         missing.setdefault("complete", f"run status {criteria['run_status']}")
     criteria["controls"] = []
     if controls:
-        criteria["controls"], control_problems = judge_controls(controls, runs[-1], gates_path, gates, scene)
+        criteria["controls"], control_problems = judge_controls(controls, runs, gates_path, gates, scene)
         refusals += control_problems
     required = (gates.get("required_controls") or {}).get(scene)
     if scene in REQUIRED_GATES:
-        if required is None:
+        if not required:
             diagnostic_reasons.append(f"the gates file lists no required negative controls for {scene}")
         covered = {c.get("gate") for c in criteria["controls"]}
         for gate in required or []:

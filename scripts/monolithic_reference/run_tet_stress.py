@@ -172,6 +172,15 @@ def _asset(spec):
     return record, [path] + ([provenance] if provenance.is_file() else [])
 
 
+def finite_publication(label, frame):
+    """The label of a step whose state is ``frame``: a non-finite particle state is a hard failure, never published.
+
+    Returns (label, error) with error None unless the state demoted the label."""
+    if label == "HARD_FAILURE" or (np.isfinite(frame["x"]).all() and np.isfinite(frame["v"]).all()):
+        return label, None
+    return "HARD_FAILURE", f"Nonfinite particle state after a {label} step"
+
+
 def resolve_case(recipe, args):
     """The scene builder's specification and the planned steps of this run."""
     if args.scene != "B":
@@ -351,6 +360,9 @@ def execute(args):
                     except Exception as failure:
                         label = "HARD_FAILURE"
                         step_error = step_error or f"{type(failure).__name__}: {failure}"
+                    frame = _frame(scene, before + 1) if label != "HARD_FAILURE" else None
+                    label, nonfinite = finite_publication(label, frame)
+                    step_error = step_error or nonfinite
                     counts[label] += 1
                     row["publication_status"] = label
                     if label == "HARD_FAILURE":
@@ -363,10 +375,6 @@ def execute(args):
                             timings.append(row)
                         if label == "STOPPED_ACCEPTED":
                             stopped.append({"step": before + 1, "reason": stats.failure_reason})
-                        frame = _frame(scene, before + 1)
-                        if not (np.isfinite(frame["x"]).all() and np.isfinite(frame["v"]).all()):
-                            error = "Nonfinite published particle state"
-                            row["error"] = error
                         if before + 1 in expected:
                             frames.append(frame)
                             pending = None
