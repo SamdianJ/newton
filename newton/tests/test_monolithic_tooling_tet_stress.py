@@ -110,6 +110,10 @@ RECIPE_FILES = {
     "E1-draft": "tet_stress_e1_twist_draft_v1",
     "E2-noreturn": "tet_stress_e2_noreturn_frozen_v1",
     "E2-stiff": "tet_stress_e2_stiff_frozen_v1",
+    "E2-flat": "tet_stress_e2_flat_frozen_v1",
+    "E2-coarse": "tet_stress_e2_coarse_frozen_v1",
+    "E1-overtwist": "tet_stress_e1_overtwist_frozen_v1",
+    "E1-overtwist-long": "tet_stress_e1_overtwistlong_frozen_v1",
     "B": "tet_stress_b_matrix_draft_v1",
     "B-badpin": "tet_stress_b_badpin_draft_v1",
 }
@@ -134,7 +138,10 @@ GATES_FILES = {
         },
     ),
     "loose": ("loose_gates", GATES),  # frozen content at a path that is not canonical
-    "no-controls": ("tet_stress_gates_frozen_v4", {**GATES, "required_controls": {"E1": [], "E2": []}}),
+    "no-controls": (
+        "tet_stress_gates_frozen_v4",
+        {**GATES, "required_controls": {"E1": [], "E2": []}, "waivable_controls": {"E1": [], "E2": []}},
+    ),
     "late-recovery": ("tet_stress_gates_frozen_v5", {**GATES, "recovery": {**GATES["recovery"], "phase": "Settle"}}),
 }
 METHOD = {"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs", "sweeps": 1}}
@@ -229,6 +236,15 @@ class _Repo:
                 **E2_NORETURN_RECIPE,
                 "meshes": pinned,
                 "material": {**E2_RECIPE["material"], "young_pa": 2.0e5},
+            },
+            # Variants that change the body: height (the recovery normalisation), mesh pin, beam length.
+            "E2-flat": {**E2_NORETURN_RECIPE, "meshes": pinned, "height_m": 1.0e-4},
+            "E2-coarse": {**E2_NORETURN_RECIPE, "meshes": {"10k": {**pinned["10k"], "sha256": _sha(self.provenance)}}},
+            "E1-overtwist": {**E1_RECIPE, "phases": [{**phase, "end_angle_rad": 9.0} for phase in E1_RECIPE["phases"]]},
+            "E1-overtwist-long": {
+                **E1_RECIPE,
+                "size_m": [1.0, SIZE[1], SIZE[2]],
+                "phases": [{**phase, "end_angle_rad": 9.0} for phase in E1_RECIPE["phases"]],
             },
             "B": {**B_RECIPE, "meshes": pinned},
             "B-badpin": {**B_RECIPE, "meshes": {"10k": {**pinned["10k"], "sha256": "3" * 64}}},
@@ -820,6 +836,31 @@ class TestTetStressControls(_JudgeCase):
                 self.assertEqual(criteria["verdict"], "REFUSED")
                 self.assertIn("CONTROL_NOT_BOUND", [r["label"] for r in criteria["refusals"]])
 
+    def test_over_twist_control_keeps_the_beam(self):
+        """A self-intersection control runs an over-twist variant of the same beam; one of another length is refused.
+        The stand-in frames do not fold, so the bound control is refused only because it passes."""
+        runs = self.e1_runs()
+        rest, tets, fixed = self.beams[(4, 1, 1)]
+        for key, bound in (("E1-overtwist", True), ("E1-overtwist-long", False)):
+            with self.subTest(recipe=key):
+                manifest = self.repo.manifest("E1", key, cells=[4, 1, 1])
+                directory = Path(tempfile.mkdtemp(dir=self.work)) / "overtwist"
+                topology = _topology(rest, tets, fixed, mu=1.0e6, lam=0.0)
+                write_run(directory, manifest, topology, beam_frames(E1_RECIPE, rest))
+                control = {"run": str(directory), "gate": "self_intersection", "proves": "the fold is seen"}
+                criteria = self.judge("E1", runs, controls=[self.static_control(runs), control])
+                labels = [r["label"] for r in criteria["refusals"]]
+                self.assertEqual("CONTROL_NOT_BOUND" not in labels, bound, criteria["refusals"])
+                if bound:
+                    self.assertEqual(labels, ["CONTROL_PASSED"])
+
+    def test_waivable_controls_exclude_target_controls(self):
+        for waivable in ({"E1": ["twist_tracking"]}, {"E2": ["self_intersection"]}):
+            with self.subTest(waivable=waivable):
+                with self.assertRaisesRegex(ValueError, "may be waived"):
+                    C.check_gates({**GATES, "waivable_controls": waivable})
+        C.check_gates(GATES)
+
     def test_empty_required_controls_never_pass(self):
         criteria = self.judge("E1", self.e1_runs(), gates="no-controls", controls=[])
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC", criteria["refusals"])
@@ -924,6 +965,10 @@ class TestTetStressE2(_JudgeCase):
         stiff = self.e2_run("stiff", recipe_key="E2-stiff")
         stiff_reference = self.e2_run("stiff-ref", scene="E2-ref", recipe_key="E2-stiff")
         static_variant = self.e2_run("static-variant", recipe_key="E2-noreturn", target="static")
+        flat = self.e2_run("flat", recipe_key="E2-flat")
+        flat_reference = self.e2_run("flat-ref", scene="E2-ref", recipe_key="E2-flat")
+        coarse = self.e2_run("coarse", recipe_key="E2-coarse")
+        coarse_reference = self.e2_run("coarse-ref", scene="E2-ref", recipe_key="E2-coarse")
         moving = self.e2_run("moving", hands=False, recipe_key="E2-noreturn", target="static")
         cases = {
             "tested recipe": [static, {**stuck, "run": str(same_recipe), "reference": str(reference.directory)}],
@@ -932,6 +977,11 @@ class TestTetStressE2(_JudgeCase):
                 {**stuck, "run": str(stiff.directory), "reference": str(stiff_reference.directory)},
             ],
             "static target variant": [static, {**stuck, "run": str(static_variant.directory)}],
+            "other height": [static, {**stuck, "run": str(flat.directory), "reference": str(flat_reference.directory)}],
+            "other mesh pin": [
+                static,
+                {**stuck, "run": str(coarse.directory), "reference": str(coarse_reference.directory)},
+            ],
             "hand control of a variant": [{**static, "run": str(moving.directory)}, stuck],
         }
         for name, controls in cases.items():

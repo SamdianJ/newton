@@ -52,7 +52,8 @@ or a hard gate of the scene that is not evaluated, is FAIL. E2 judges one mesh p
 Negative controls (``--controls``) name a run, the gate it must fail and what it proves. A control is bound to
 the tested run of the same cells (E1) or mesh (E2): the same scene and configuration; a twist or hand tracking
 control reruns the tested recipe with ``--target static``; any other control (over-twist, hands not returned)
-runs a variant recipe of the same material and dt, a recovery control with its own reference run.
+runs a variant recipe that differs from the tested one only in its phases, a recovery control with its own
+reference run. The gates file may list a required control as waivable only if it is not a tracking control.
 ``{"gate", "waived"}`` records why a control could not be produced, only for the gates the gates file lists as
 ``waivable_controls``. A control that passes, one of another commit without a recorded reason, one not bound
 this way, or a waiver the gates file does not allow, is REFUSED.
@@ -1094,6 +1095,15 @@ def check_gates(gates):
             unknown += [f"{key}.{field}" for field in gates[key] if field not in fields]
     if unknown:
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
+    # A waiver may replace only a required control that a variant recipe has to produce (plan section 2).
+    required = gates.get("required_controls") or {}
+    for scene, waivable in (gates.get("waivable_controls") or {}).items():
+        allowed = set(required.get(scene) or []) - TARGET_CONTROLS
+        if not set(waivable or []) <= allowed:
+            raise ValueError(
+                f"waivable_controls.{scene} lists {sorted(set(waivable) - allowed)}: only required controls other "
+                f"than {sorted(TARGET_CONTROLS)} may be waived"
+            )
 
 
 def reference_problems(reference, run, gates_path, gates):
@@ -1123,8 +1133,10 @@ def reference_problems(reference, run, gates_path, gates):
 
 
 # Controls of these gates rerun the tested recipe with ``--target static``; controls of any other gate run a variant
-# recipe (over-twist, hands not returned) of the same material, dt and mesh, with their own reference run.
+# recipe (over-twist, hands not returned) with their own reference run. A variant differs from the tested recipe only
+# in these fields: body, mesh pins, material, dt, gravity, stride and solver settings stay the same.
 TARGET_CONTROLS = frozenset({"twist_tracking", "hand_tracking"})
+VARIANT_FIELDS = frozenset({"phases", "status", "description"})
 
 
 def _control_binding(manifest, tested, gate):
@@ -1141,14 +1153,14 @@ def _control_binding(manifest, tested, gate):
         problems.append(f"a {gate} control runs a variant recipe with --target recipe")
     if manifest.get("recipe_sha256") == tested.manifest.get("recipe_sha256"):
         problems.append(f"a {gate} control runs a variant recipe, not the tested one")
-    try:
-        same = recipe_material(manifest.get("recipe") or {}) == recipe_material(tested.manifest.get("recipe") or {})
-        same = same and float(manifest["recipe"]["dt_s"]) == float(tested.manifest["recipe"]["dt_s"])
-        same = same and manifest["recipe"]["material"] == tested.manifest["recipe"]["material"]
-    except (KeyError, TypeError, ValueError):
-        same = False
-    if not same:
-        problems.append(f"the {gate} control's recipe differs from the tested one in material or dt")
+    variant, recipe = manifest.get("recipe") or {}, tested.manifest.get("recipe") or {}
+    differing = sorted(
+        key for key in (set(variant) | set(recipe)) - VARIANT_FIELDS if variant.get(key) != recipe.get(key)
+    )
+    if differing:
+        problems.append(
+            f"the {gate} control's recipe differs from the tested one outside {sorted(VARIANT_FIELDS)}: {differing}"
+        )
     return problems
 
 
@@ -1176,7 +1188,6 @@ def judge_controls(controls, tested_runs, gates_path, gates, scene):
         matches = [
             t for t in tested_runs if (t.manifest.get("arguments") or {}).get(shape_key) == arguments.get(shape_key)
         ]
-        tested = matches[0] if matches else tested_runs[-1]
         sha = manifest.get("source_sha")
         known = bool(sha) and _git(manifest.get("source"), "cat-file", "-e", f"{sha}^{{commit}}") is not None
         record = {
@@ -1189,12 +1200,6 @@ def judge_controls(controls, tested_runs, gates_path, gates, scene):
             "proves": entry.get("proves"),
             "reason": entry.get("reason"),
         }
-        if not known:
-            problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} records no known commit"))
-        elif sha != tested.manifest.get("source_sha") and not entry.get("reason"):
-            problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} is of {sha} without a reason"))
-        if arguments.get("scene") != scene:
-            problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} is not a {scene} run"))
         if not matches:
             problems.append(
                 (
@@ -1202,6 +1207,15 @@ def judge_controls(controls, tested_runs, gates_path, gates, scene):
                     f"control {entry['run']} has {shape_key} {arguments.get(shape_key)}, no tested run does",
                 )
             )
+            records.append({**record, "gate_result": f"no tested run of the same {shape_key}"})
+            continue
+        tested = matches[0]
+        if not known:
+            problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} records no known commit"))
+        elif sha != tested.manifest.get("source_sha") and not entry.get("reason"):
+            problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} is of {sha} without a reason"))
+        if arguments.get("scene") != scene:
+            problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} is not a {scene} run"))
         for key in ("precision", "device", "graph", "pcg_mode", "preconditioner"):
             if arguments.get(key) != tested.manifest["arguments"].get(key):
                 problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} differs from the tested run in {key}"))
