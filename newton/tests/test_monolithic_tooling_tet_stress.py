@@ -220,9 +220,11 @@ class _Repo:
         (self.root / "newton/__init__.py").write_text("")
         (self.root / "asset/monolithic").mkdir(parents=True)
         self.mesh = b"armadillo mesh bytes"
+        self.coarse = b"coarse armadillo mesh bytes"
         self.provenance = b'{"source": "Stanford 3D Scanning Repository"}'
         listing = (
             f"{_sha(self.mesh)}  data/tet/armadillo/10k.npz\n"
+            f"{_sha(self.coarse)}  data/tet/armadillo/coarse.npz\n"
             f"{_sha(self.provenance)}  data/tet/armadillo/provenance.json\n"
         )
         (self.root / "asset/monolithic/files.sha256").write_text(listing)
@@ -239,7 +241,11 @@ class _Repo:
             },
             # Variants that change the body: height (the recovery normalisation), mesh pin, beam length.
             "E2-flat": {**E2_NORETURN_RECIPE, "meshes": pinned, "height_m": 1.0e-4},
-            "E2-coarse": {**E2_NORETURN_RECIPE, "meshes": {"10k": {**pinned["10k"], "sha256": _sha(self.provenance)}}},
+            # Another listed mesh under the same key: the asset binding holds, only the recipe comparison refuses it.
+            "E2-coarse": {
+                **E2_NORETURN_RECIPE,
+                "meshes": {"10k": {"path": "data/tet/armadillo/coarse.npz", "sha256": _sha(self.coarse)}},
+            },
             "E1-overtwist": {**E1_RECIPE, "phases": [{**phase, "end_angle_rad": 9.0} for phase in E1_RECIPE["phases"]]},
             "E1-overtwist-long": {
                 **E1_RECIPE,
@@ -967,8 +973,11 @@ class TestTetStressE2(_JudgeCase):
         static_variant = self.e2_run("static-variant", recipe_key="E2-noreturn", target="static")
         flat = self.e2_run("flat", recipe_key="E2-flat")
         flat_reference = self.e2_run("flat-ref", scene="E2-ref", recipe_key="E2-flat")
-        coarse = self.e2_run("coarse", recipe_key="E2-coarse")
-        coarse_reference = self.e2_run("coarse-ref", scene="E2-ref", recipe_key="E2-coarse")
+        coarse_asset = self.repo.asset(
+            path="data/tet/armadillo/coarse.npz", sha256=_sha(self.repo.coarse), sha256_end=_sha(self.repo.coarse)
+        )
+        coarse = self.e2_run("coarse", recipe_key="E2-coarse", asset=coarse_asset)
+        coarse_reference = self.e2_run("coarse-ref", scene="E2-ref", recipe_key="E2-coarse", asset=coarse_asset)
         moving = self.e2_run("moving", hands=False, recipe_key="E2-noreturn", target="static")
         cases = {
             "tested recipe": [static, {**stuck, "run": str(same_recipe), "reference": str(reference.directory)}],
@@ -984,10 +993,18 @@ class TestTetStressE2(_JudgeCase):
             ],
             "hand control of a variant": [{**static, "run": str(moving.directory)}, stuck],
         }
+        body_changes = {"other material": "material", "other height": "height_m", "other mesh pin": "meshes"}
         for name, controls in cases.items():
             with self.subTest(case=name):
                 criteria = self.judge("E2", [tested], reference=reference, controls=controls)
                 self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "CONTROL_NOT_BOUND"))
+                if name in body_changes:
+                    details = [r["detail"] for r in criteria["refusals"] if r["label"] == "CONTROL_NOT_BOUND"]
+                    self.assertTrue(
+                        any("outside" in d and f"'{body_changes[name]}'" in d for d in details), criteria["refusals"]
+                    )
+                    labels = {r["label"] for r in criteria["refusals"]}
+                    self.assertNotIn("ASSET_MISMATCH", labels, criteria["refusals"])
         criteria = self.judge("E2", [tested], reference=reference, controls=[static, stuck])
         self.assertEqual(criteria["verdict"], "PASS", criteria["refusals"])
 
