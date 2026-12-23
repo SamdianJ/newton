@@ -5,6 +5,7 @@
 
 import copy
 import hashlib
+import itertools
 import json
 import subprocess
 import tempfile
@@ -46,6 +47,7 @@ E2_RECIPE = {
     "scene": "E2",
     "height_m": 0.1,
     "material": {"model": "smith_log_stabilized", "young_pa": 1.0e5, "poisson": 0.3, "density_kg_m3": 1000.0},
+    "dt_s": 0.01,
     "meshes": {"10k": {"path": "data/tet/armadillo/10k.npz", "sha256": None}},
     "frame_stride": 1,
     "phases": [
@@ -59,17 +61,19 @@ GATES = {
     "schema_version": 1,
     "status": "frozen",
     "hard_gates": {"E1": list(C.REQUIRED_GATES["E1"]), "E2": list(C.REQUIRED_GATES["E2"])},
+    "required_controls": {"E1": ["twist_tracking", "self_intersection"], "E2": ["hand_tracking", "recovery"]},
     "hard_failure_max": 0,
     "min_det_f": {"min": 0.2},
     "self_intersection": {"max": 0},
     "twist_tracking": {"max_abs_rad": 1.0e-3},
-    # Synthetic helix fields on 1-4 cell sections are far from the converged torque: loose limits here.
+    "hand_tracking": {"max_height_fraction": 1.0e-3},
+    # Synthetic helix fields (no warping) extrapolate to 1.186 G J (= I_p / J): a loose limit, wide controls.
     "saint_venant": {
         "phase": "small-hold",
         "mid_span": [0.25, 0.75],
-        "extrapolated_relative_error": 100.0,
-        "minimum_observed_order": -100.0,
-        "shear_modulus_controls": [],
+        "extrapolated_relative_error": 0.5,
+        "minimum_observed_order": 1.0,
+        "shear_modulus_controls": [0.5, 3.0],
     },
     "reaction_balance": {"phases": ["small-hold", "hold"], "relative_max": 100.0, "absolute_floor_n_m": 1.0e-3},
     "recovery": {"phase": "settle", "max_height_fraction": 0.01},
@@ -78,6 +82,33 @@ GATES = {
         "frame_increment_abs_J": 1.0e-6,
         "frame_increment_rel": 1.0e-4,
     },
+}
+RECIPE_FILES = {
+    "E1": "tet_stress_e1_twist_frozen_v1",
+    "E2": "tet_stress_e2_armadillo_frozen_v1",
+    "E1-draft": "tet_stress_e1_twist_draft_v1",
+}
+GATES_FILES = {
+    "gates": ("tet_stress_gates_frozen_v1", GATES),
+    "no-balance": (
+        "tet_stress_gates_frozen_v2",
+        {
+            **GATES,
+            "hard_gates": {
+                "E1": [g for g in GATES["hard_gates"]["E1"] if g != "reaction_balance"],
+                "E2": GATES["hard_gates"]["E2"],
+            },
+        },
+    ),
+    "typo": (
+        "tet_stress_gates_frozen_v3",
+        {
+            **GATES,
+            "energy": {**GATES["energy"], "phases": {**GATES["energy"]["phases"], "E1": ["small-hold", "Hold"]}},
+            "reaction_balance": {**GATES["reaction_balance"], "phases": ["Hold"]},
+        },
+    ),
+    "loose": ("loose_gates", GATES),  # frozen content at a path that is not canonical
 }
 METHOD = {"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs", "sweeps": 1}}
 CLEAN_JUDGE = {
@@ -114,8 +145,12 @@ def _grid(cells, size):
     return np.asarray(builder.particle_q, dtype=float), np.asarray(builder.tet_indices, dtype=np.int64).reshape(-1, 4)
 
 
-def _topology(rest, tets, fixed, *, mu, lam, gravity=(0.0, 0.0, 0.0)):
+def _topology(rest, tets, fixed, *, mu, lam, gravity=(0.0, 0.0, 0.0), dt=0.1, density=1000.0, **masks):
+    """A topology as the runner records it: Model masses are the consistent row sums, zero on fixed vertices."""
+    fixed = np.zeros(len(rest), dtype=bool) if fixed is None else np.asarray(fixed, dtype=bool)
     dm = np.stack([rest[tets[:, k]] - rest[tets[:, 0]] for k in (1, 2, 3)], axis=-1)
+    volume = np.abs(np.linalg.det(dm)) / 6
+    row = np.bincount(tets.ravel(), np.repeat(density * volume / 4, 4), minlength=len(rest))
     return {
         "rest_positions": rest,
         "start_positions": rest,
@@ -123,12 +158,22 @@ def _topology(rest, tets, fixed, *, mu, lam, gravity=(0.0, 0.0, 0.0)):
         "tet_mu": np.full(len(tets), mu),
         "tet_lambda": np.full(len(tets), lam),
         "tet_poses": np.linalg.inv(dm),
-        "particle_mass": np.ones(len(rest)),
+        "particle_mass": np.where(fixed, 0.0, row),
+        "tet_mass_coefficients": density * volume / 20,
         "fixed": fixed,
-        "density": np.array([1000.0]),
+        "density": np.array([density]),
         "gravity": np.asarray(gravity, dtype=float),
-        "dt": np.array([0.1]),
+        "dt": np.array([dt]),
+        **masks,
     }
+
+
+def _dense_mass(mech):
+    """The P1 consistent mass as a dense scalar matrix (one row per vertex)."""
+    mass = np.zeros((mech.count, mech.count))
+    for ids, coefficient in zip(mech.tets, mech.density * mech.volume / 20, strict=True):
+        mass[np.ix_(ids, ids)] += coefficient * (np.ones((4, 4)) + np.eye(4))
+    return mass
 
 
 class _Repo:
@@ -142,43 +187,43 @@ class _Repo:
         (self.root / "asset/monolithic").mkdir(parents=True)
         self.mesh = b"armadillo mesh bytes"
         self.provenance = b'{"source": "Stanford 3D Scanning Repository"}'
-        listing = f"{_sha(self.mesh)}  data/tet/armadillo/10k.npz\n{_sha(self.provenance)}  data/tet/armadillo/provenance.json\n"
+        listing = (
+            f"{_sha(self.mesh)}  data/tet/armadillo/10k.npz\n"
+            f"{_sha(self.provenance)}  data/tet/armadillo/provenance.json\n"
+        )
         (self.root / "asset/monolithic/files.sha256").write_text(listing)
         e2 = copy.deepcopy(E2_RECIPE)
         e2["meshes"]["10k"]["sha256"] = _sha(self.mesh)
         self.recipes = {"E1": E1_RECIPE, "E2": e2, "E1-draft": {**E1_RECIPE, "status": "draft"}}
-        for name, recipe in self.recipes.items():
-            self.write(f"{FIXTURES}/{name}.json", recipe)
-        self.write(f"{FIXTURES}/gates.json", GATES)
-        self.write(
-            f"{FIXTURES}/gates-no-balance.json",
-            {
-                **GATES,
-                "hard_gates": {
-                    "E1": [g for g in GATES["hard_gates"]["E1"] if g != "reaction_balance"],
-                    "E2": GATES["hard_gates"]["E2"],
-                },
-            },
-        )
+        for key, recipe in self.recipes.items():
+            self.write(f"{FIXTURES}/{RECIPE_FILES[key]}.json", recipe)
+        for name, gates in GATES_FILES.values():
+            self.write(f"{FIXTURES}/{name}.json", gates)
         self.write(f"{FIXTURES}/method.json", METHOD)
-        for command in (
-            ["init", "-q"],
-            ["add", "-A"],
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
-        ):
-            subprocess.run(["git", *command], cwd=self.root, check=True, capture_output=True)
-        self.sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.commit("fixtures")
+        self.sha = self.head()
+
+    def git(self, *command):
+        return subprocess.run(["git", *command], cwd=self.root, check=True, capture_output=True, text=True).stdout
+
+    def commit(self, message, *extra):
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", message, *extra)
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
 
     def write(self, relative, value):
         path = self.root / relative
         path.write_text(json.dumps(value, indent=1) + "\n")
         return path
 
-    def gates(self, name="gates"):
-        return self.root / FIXTURES / f"{name}.json"
+    def gates(self, key="gates"):
+        return self.root / FIXTURES / f"{GATES_FILES[key][0]}.json"
 
-    def manifest(self, scene, recipe_name, **arguments):
-        recipe_path = f"{FIXTURES}/{recipe_name}.json"
+    def manifest(self, scene, recipe_key, **arguments):
+        recipe_path = f"{FIXTURES}/{RECIPE_FILES[recipe_key]}.json"
         data = (self.root / recipe_path).read_bytes()
         args = dict.fromkeys(C.ARGUMENTS)
         args.update(
@@ -228,16 +273,24 @@ class _Repo:
             "solver_preconditioner": None,
         }
 
+    def asset(self, **changes):
+        return {
+            "path": "data/tet/armadillo/10k.npz",
+            "sha256": _sha(self.mesh),
+            "sha256_end": _sha(self.mesh),
+            "provenance": "data/tet/armadillo/provenance.json",
+            "provenance_sha256": _sha(self.provenance),
+            **changes,
+        }
+
 
 def write_run(directory, manifest, topology, frames, *, rows=None, summary=None):
     """Write a record in the runner's layout: frames is a list of (step, x, v) with the initial frame first."""
     directory = Path(directory)
     directory.mkdir(parents=True)
     published = int(frames[-1][0])
-    rows = (
-        rows
-        if rows is not None
-        else [
+    if rows is None:
+        rows = [
             {
                 "request": i,
                 "step": i + 1,
@@ -247,7 +300,6 @@ def write_run(directory, manifest, topology, frames, *, rows=None, summary=None)
             }
             for i in range(published)
         ]
-    )
     step0, x0, v0 = frames[0]
     np.savez_compressed(directory / "initial.npz", step=np.int64(step0), x=x0, v=v0)
     np.savez_compressed(
@@ -257,11 +309,12 @@ def write_run(directory, manifest, topology, frames, *, rows=None, summary=None)
         v=np.stack([f[2] for f in frames[1:]]),
     )
     np.savez_compressed(directory / "topology.npz", **topology)
+    hard = sum(1 for r in rows if r.get("publication_status") == "HARD_FAILURE")
     base = {
-        "status": "COMPLETE",
+        "status": "HARD_FAILURE" if hard else "COMPLETE",
         "published_steps": published,
         "attempted_requests": len(rows),
-        "publication_counts": {"CONVERGED": published, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 0},
+        "publication_counts": {"CONVERGED": published, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": hard},
         "stopped_steps": [],
         "counters": {},
         "chunks": ["frames-0000.npz"],
@@ -295,6 +348,12 @@ class _JudgeCase(unittest.TestCase):
             tol = 1e-6 * SIZE[0]
             fixed = (rest[:, 0] < tol) | (rest[:, 0] > SIZE[0] - tol)
             cls.beams[tuple(cells)] = (rest, tets, fixed)
+        # The E2 stand-in body: a cube with fixed feet (bottom face) and two hands (top x edges).
+        rest, tets = _grid((3, 3, 3), (0.1, 0.1, 0.1))
+        tol = 1e-9
+        top = rest[:, 2] > 0.1 - tol
+        left, right = top & (rest[:, 0] < tol), top & (rest[:, 0] > 0.1 - tol)
+        cls.body = (rest, tets, (rest[:, 2] < tol) | left | right, left, right, top & ~left & ~right)
 
     @classmethod
     def tearDownClass(cls):
@@ -303,16 +362,16 @@ class _JudgeCase(unittest.TestCase):
     def setUp(self):
         self.work = Path(tempfile.mkdtemp(dir=self._tmp.name))
         patcher = mock.patch.object(C, "evaluator_identity", return_value=dict(CLEAN_JUDGE))
-        patcher.start()
+        self.identity = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def e1_runs(self, *, recipe_name="E1", edit=None, frames_edit=None, **arguments):
+    def e1_runs(self, *, recipe_key="E1", edit=None, frames_edit=None, **arguments):
         """The three E1 mesh runs; ``edit(manifest, topology, cells)`` and ``frames_edit`` alter them."""
         runs = []
-        recipe = self.repo.recipes[recipe_name]
+        recipe = self.repo.recipes[recipe_key]
         batch = Path(tempfile.mkdtemp(dir=self.work))
         for cells, (rest, tets, fixed) in self.beams.items():
-            manifest = self.repo.manifest("E1", recipe_name, cells=list(cells), **arguments)
+            manifest = self.repo.manifest("E1", recipe_key, cells=list(cells), **arguments)
             topology = _topology(rest, tets, fixed, mu=1.0e6, lam=0.0)
             frames = beam_frames(recipe, rest)
             if frames_edit is not None:
@@ -322,15 +381,59 @@ class _JudgeCase(unittest.TestCase):
             runs.append(write_run(batch / f"{cells[0]}", manifest, topology, frames))
         return [C.load_run(r) for r in runs]
 
-    def judge(self, scene, runs, gates="gates", **kwargs):
-        criteria, _series = C.evaluate(scene, runs, self.repo.gates(gates), **kwargs)
+    def static_control(self, tested, *, follow=False, name="control"):
+        """A copy of the tested coarse E1 run with ``--target static``: the tip stays at rest."""
+        rest, tets, fixed = self.beams[(4, 1, 1)]
+        manifest = copy.deepcopy(next(r for r in tested if r.manifest["arguments"]["cells"][0] == 4).manifest)
+        manifest["arguments"]["target"] = "static"
+        frames = beam_frames(E1_RECIPE, rest, angle_scale=1.0 if follow else 0.0)
+        directory = Path(tempfile.mkdtemp(dir=self.work)) / name
+        write_run(directory, manifest, _topology(rest, tets, fixed, mu=1.0e6, lam=0.0), frames)
+        return {"run": str(directory), "gate": "twist_tracking", "proves": "the angle gate sees a static tip"}
+
+    def e1_controls(self, runs):
+        waiver = {"gate": "self_intersection", "waived": "synthetic fold covered by the unit test"}
+        return [self.static_control(runs), waiver]
+
+    def judge(self, scene, runs, gates="gates", controls="default", **kwargs):
+        if controls == "default":
+            controls = self.e1_controls(runs) if scene == "E1" else None
+        criteria, _series = C.evaluate(scene, runs, self.repo.gates(gates), controls=controls, **kwargs)
         return criteria
+
+    def e2_run(self, name, *, scene="E2", offset=0.0, hands=True, asset=None, **arguments):
+        """An E2 stand-in run: hands follow the span schedule (or stay at rest), top vertices offset in x."""
+        rest, tets, fixed, left, right, top = self.body
+        recipe = self.repo.recipes["E2"]
+        mu, lam = C.recipe_material(recipe)[1:]
+        topology = _topology(
+            rest, tets, fixed, mu=mu, lam=lam, gravity=(0.0, 0.0, -9.81), dt=0.01, left=left, right=right
+        )
+        half = 0.05
+        manifest = self.repo.manifest(scene, "E2", mesh="10k", **arguments)
+        manifest["asset"] = asset or self.repo.asset()
+        frames = []
+        for step in range(9):
+            x = rest.copy()
+            factor = C.scheduled_value(recipe, "span_factor", step, initial=1.0) if hands and scene == "E2" else 1.0
+            x[left, 0] -= (factor - 1) * half
+            x[right, 0] += (factor - 1) * half
+            x[top, 0] += offset
+            frames.append((step, x, np.zeros_like(rest)))
+        return C.load_run(write_run(self.work / name, manifest, topology, frames))
 
 
 class TestTetStressBinding(_JudgeCase):
     def test_baseline_synthetic_run_passes(self):
         criteria = self.judge("E1", self.e1_runs())
         self.assertEqual(criteria["verdict"], "PASS", (criteria["refusals"], criteria["missing_gates"]))
+        self.assertTrue(criteria["gates"]["saint_venant_controls"]["pass"])
+        np.testing.assert_allclose(criteria["gates"]["saint_venant_controls"]["effective_window"], [0.75, 1.5])
+
+    def test_missing_required_control_never_passes(self):
+        criteria = self.judge("E1", self.e1_runs(), controls=None)
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertIn("no negative control (or recorded waiver) for twist_tracking", criteria["diagnostic_reasons"])
 
     def test_dirty_tree_is_refused(self):
         def edit(manifest, _topology, _cells):
@@ -359,8 +462,12 @@ class TestTetStressBinding(_JudgeCase):
         self.assertEqual(identity["newton"], str(Path(newton.__file__).resolve()))
         criteria = self.judge("E1", self.e1_runs())
         self.assertEqual(criteria["evaluator"]["sha256"], identity["sha256"])
-        if identity["file_status"]:
-            self.assertNotEqual(criteria["verdict"], "PASS")  # a modified judge never passes
+
+    def test_modified_judge_never_passes(self):
+        self.identity.return_value = {**CLEAN_JUDGE, "file_status": " M scripts/monolithic_reference/x.py"}
+        criteria = self.judge("E1", self.e1_runs())
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertIn("the judge's files are modified", criteria["diagnostic_reasons"])
 
     def test_foreign_newton_import_is_refused(self):
         def edit(manifest, _topology, _cells):
@@ -368,6 +475,9 @@ class TestTetStressBinding(_JudgeCase):
 
         criteria = self.judge("E1", self.e1_runs(edit=edit))
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "FOREIGN_NEWTON"))
+        self.identity.return_value = {**CLEAN_JUDGE, "newton": "/elsewhere/newton/__init__.py"}
+        judge = self.judge("E1", self.e1_runs())
+        self.assertEqual((judge["verdict"], judge["refusal"]), ("REFUSED", "FOREIGN_NEWTON"))
 
     def test_modified_recipe_copy_is_refused(self):
         def edit(manifest, _topology, _cells):
@@ -379,21 +489,28 @@ class TestTetStressBinding(_JudgeCase):
 
     def test_modified_gates_copy_is_refused(self):
         runs = self.e1_runs()
-        copy_path = self.work / "gates.json"
+        copy_path = self.work / "tet_stress_gates_frozen_v1.json"
         copy_path.write_bytes(self.repo.gates().read_bytes())  # an exact copy outside the run's tree
         criteria, _ = C.evaluate("E1", runs, copy_path)
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "MODIFIED_GATES"))
-        edited = self.repo.write(f"{FIXTURES}/gates.json", {**GATES, "min_det_f": {"min": 0.0}})
+        edited = self.repo.write(f"{FIXTURES}/{GATES_FILES['gates'][0]}.json", {**GATES, "min_det_f": {"min": 0.0}})
         try:
             criteria, _ = C.evaluate("E1", runs, edited)  # the committed path, uncommitted bytes
             self.assertEqual(criteria["refusal"], "MODIFIED_GATES")
         finally:
-            subprocess.run(["git", "checkout", "--", FIXTURES], cwd=self.repo.root, check=True)
+            self.repo.git("checkout", "--", FIXTURES)
+
+    def test_noncanonical_frozen_gates_never_pass(self):
+        criteria = self.judge("E1", self.e1_runs(), gates="loose")
+        self.assertIsNone(criteria["refusal"], criteria["refusals"])
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertTrue(any("not a canonical frozen gates file" in r for r in criteria["diagnostic_reasons"]))
 
     def test_draft_recipe_never_passes(self):
-        criteria = self.judge("E1", self.e1_runs(recipe_name="E1-draft"))
+        criteria = self.judge("E1", self.e1_runs(recipe_key="E1-draft"))
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
         self.assertIn("recipe status 'draft'", criteria["diagnostic_reasons"])
+        self.assertTrue(any("not a canonical frozen recipe" in r for r in criteria["diagnostic_reasons"]))
 
     def test_missing_method_sidecar_is_refused(self):
         criteria = self.judge("E1", self.e1_runs(preconditioner='{"method": "sgs", "sweeps": 1}'))
@@ -402,15 +519,24 @@ class TestTetStressBinding(_JudgeCase):
     def test_preconditioner_mismatch_with_method_is_refused(self):
         method_bytes = (self.repo.root / FIXTURES / "method.json").read_bytes()
 
-        def edit(manifest, _topology, _cells):
+        def edit(manifest, _topology, _cells, reported=True):
             manifest.update(
                 method=json.loads(method_bytes), method_path=f"{FIXTURES}/method.json", method_sha256=_sha(method_bytes)
             )
+            if reported:
+                manifest["solver_preconditioner"] = manifest["arguments"]["preconditioner"]
 
         matching = self.judge("E1", self.e1_runs(edit=edit, preconditioner='{"method": "sgs", "sweeps": 1}'))
-        self.assertIsNone(matching["refusal"], matching["refusals"])
+        self.assertEqual(matching["verdict"], "PASS", matching["refusals"])
         criteria = self.judge("E1", self.e1_runs(edit=edit, preconditioner='{"method": "sgs", "sweeps": 2}'))
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "PRECONDITIONER_MISMATCH"))
+        unreported = self.judge(
+            "E1",
+            self.e1_runs(
+                edit=lambda m, t, c: edit(m, t, c, reported=False), preconditioner='{"method": "sgs", "sweeps": 1}'
+            ),
+        )
+        self.assertEqual(unreported["refusal"], "PRECONDITIONER_MISMATCH")
 
     def test_material_mismatch_is_refused(self):
         def edit(_manifest, topology, _cells):
@@ -418,6 +544,24 @@ class TestTetStressBinding(_JudgeCase):
 
         criteria = self.judge("E1", self.e1_runs(edit=edit))
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "MATERIAL_MISMATCH"))
+
+    def test_mass_mismatch_is_refused(self):
+        for key, scale in (("particle_mass", 2.0), ("tet_mass_coefficients", 1.5)):
+            with self.subTest(key=key):
+
+                def edit(_manifest, topology, _cells, key=key, scale=scale):
+                    topology[key] = topology[key] * scale
+
+                criteria = self.judge("E1", self.e1_runs(edit=edit))
+                self.assertEqual(criteria["refusal"], "MATERIAL_MISMATCH")
+
+    def test_density_must_match_the_recipe(self):
+        def edit(_manifest, topology, cells):
+            rest, tets, fixed = self.beams[tuple(cells)]
+            topology.update(_topology(rest, tets, fixed, mu=1.0e6, lam=0.0, density=2000.0))
+
+        criteria = self.judge("E1", self.e1_runs(edit=edit))
+        self.assertEqual(criteria["refusal"], "MATERIAL_MISMATCH")
 
     def test_rest_shape_must_give_the_model_poses(self):
         def edit(_manifest, topology, _cells):
@@ -427,9 +571,8 @@ class TestTetStressBinding(_JudgeCase):
         self.assertEqual(criteria["refusal"], "MATERIAL_MISMATCH")
 
     def test_fp64_run_is_diagnostic(self):
-        criteria = self.judge(
-            "E1", self.e1_runs(precision="fp64", edit=lambda m, _t, _c: m.update(solver_precision="fp64"))
-        )
+        runs = self.e1_runs(precision="fp64", edit=lambda m, _t, _c: m.update(solver_precision="fp64"))
+        criteria = self.judge("E1", runs)
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
         self.assertTrue(any("precision fp64" in r for r in criteria["diagnostic_reasons"]))
 
@@ -445,12 +588,13 @@ class TestTetStressBinding(_JudgeCase):
                 row["graph_replays"] = row["graph_captures"]
         criteria = self.judge("E1", runs)
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertTrue(any("no growing replays" in r for r in criteria["diagnostic_reasons"]))
 
     def test_nonacceptance_config_never_passes(self):
-        criteria = self.judge(
-            "E1", self.e1_runs(device="cpu", graph=False, edit=lambda m, _t, _c: m.update(device="cpu"))
-        )
+        runs = self.e1_runs(device="cpu", graph=False, edit=lambda m, _t, _c: m.update(device="cpu"))
+        criteria = self.judge("E1", runs)
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertTrue(any("device cpu" in r for r in criteria["diagnostic_reasons"]))
 
     def test_unrecorded_flag_is_refused(self):
         def edit(manifest, _topology, _cells):
@@ -475,11 +619,30 @@ class TestTetStressBinding(_JudgeCase):
         criteria = self.judge("E1", self.e1_runs(frames_edit=lambda frames, _cells: frames[:4] + frames[5:]))
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "BROKEN_RECORD"))
 
+    def test_non_finite_frame_is_refused(self):
+        def poison(frames, _cells):
+            step, x, v = frames[5]
+            x = x.copy()
+            x[0, 0] = np.nan
+            return [*frames[:5], (step, x, v), *frames[6:]]
+
+        criteria = self.judge("E1", self.e1_runs(frames_edit=poison))
+        self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "BROKEN_RECORD"))
+
+    def test_e1_needs_every_frame(self):
+        def strided(frames, _cells):
+            return [f for f in frames if f[0] in C.frame_steps(E1_RECIPE, 8, 3)]
+
+        criteria = self.judge("E1", self.e1_runs(frames_edit=strided, edit=lambda m, _t, _c: m.update(frame_stride=3)))
+        self.assertEqual(criteria["refusal"], "BROKEN_RECORD")
+        self.assertTrue(any("frame stride 3" in r["detail"] for r in criteria["refusals"]))
+
     def test_truncated_run_is_refused(self):
         runs = self.e1_runs()
         directory = runs[2].directory
         summary = json.loads((directory / "summary.json").read_text())
         summary.update(status="PARTIAL", published_steps=6, attempted_requests=6)
+        summary["publication_counts"]["CONVERGED"] = 6
         (directory / "summary.json").write_text(json.dumps(summary))
         rows = (directory / "steps.jsonl").read_text().splitlines()[:6]
         (directory / "steps.jsonl").write_text("".join(r + "\n" for r in rows))
@@ -498,20 +661,46 @@ class TestTetStressBinding(_JudgeCase):
         self.assertIn("MIXED_RUNS", [r["label"] for r in criteria["refusals"]])
 
     def test_hard_failure_is_fail(self):
+        rest, tets, fixed = self.beams[(4, 1, 1)]
+        runs = self.e1_runs()
+        frames = beam_frames(E1_RECIPE, rest)[:6]  # published steps 1..5, then a hard failure
+        rows = [
+            {
+                "request": i,
+                "step": i + 1,
+                "publication_status": "CONVERGED",
+                "graph_captures": 2,
+                "graph_replays": 3 + i,
+            }
+            for i in range(5)
+        ]
+        rows.append({"request": 5, "step": 6, "publication_status": "HARD_FAILURE", "error": "x"})
+        directory = Path(tempfile.mkdtemp(dir=self.work)) / "4"
+        write_run(directory, runs[0].manifest, _topology(rest, tets, fixed, mu=1.0e6, lam=0.0), frames, rows=rows)
+        criteria = self.judge("E1", [C.load_run(directory), *runs[1:]])
+        self.assertIsNone(criteria["refusal"], criteria["refusals"])
+        self.assertEqual(criteria["verdict"], "FAIL")
+        self.assertFalse(criteria["gates"]["hard_failures"]["pass"])
+
+    def test_hard_failure_rows_must_match_summary(self):
         runs = self.e1_runs()
         directory = runs[0].directory
         summary = json.loads((directory / "summary.json").read_text())
         summary["publication_counts"]["HARD_FAILURE"] = 1
         (directory / "summary.json").write_text(json.dumps(summary))
-        runs[0] = C.load_run(directory)
-        criteria = self.judge("E1", runs)
-        self.assertEqual(criteria["verdict"], "FAIL")
-        self.assertFalse(criteria["gates"]["hard_failures"]["pass"])
+        criteria = self.judge("E1", [C.load_run(directory), *runs[1:]])
+        self.assertEqual(criteria["refusal"], "BROKEN_RECORD")
 
     def test_missing_hard_gate_is_fail(self):
-        criteria = self.judge("E1", self.e1_runs(), gates="gates-no-balance")
+        criteria = self.judge("E1", self.e1_runs(), gates="no-balance")
         self.assertEqual(criteria["verdict"], "FAIL")
         self.assertIn("reaction_balance", criteria["missing_gates"])
+
+    def test_phase_name_the_recipe_lacks_is_fail(self):
+        criteria = self.judge("E1", self.e1_runs(), gates="typo")
+        self.assertEqual(criteria["verdict"], "FAIL")
+        self.assertIn("Hold", criteria["missing_gates"]["energy"])
+        self.assertIn("Hold", criteria["missing_gates"]["reaction_balance"])
 
     def test_unknown_gates_field_is_an_error(self):
         path = self.work / "unknown.json"
@@ -521,40 +710,148 @@ class TestTetStressBinding(_JudgeCase):
 
 
 class TestTetStressControls(_JudgeCase):
-    def _control(self, *, angle_scale=0.0, sha=None, reason=None):
-        rest, tets, fixed = self.beams[(4, 1, 1)]
-        manifest = self.repo.manifest("E1", "E1", cells=[4, 1, 1], target="static")
-        if sha is not None:
-            manifest["source_sha"] = manifest["identity_start"]["source_sha"] = sha
-            manifest["identity_end"]["source_sha"] = sha
-        frames = beam_frames(E1_RECIPE, rest, angle_scale=angle_scale)
-        directory = write_run(
-            self.work / f"control-{angle_scale}-{sha}",
-            manifest,
-            _topology(rest, tets, fixed, mu=1.0e6, lam=0.0),
-            frames,
-        )
-        return {
-            "run": str(directory),
-            "gate": "twist_tracking",
-            "proves": "the angle gate sees a static target",
-            "reason": reason,
-        }
-
     def test_failing_control_is_recorded(self):
-        criteria = self.judge("E1", self.e1_runs(), controls=[self._control()])
+        runs = self.e1_runs()
+        criteria = self.judge("E1", runs, controls=self.e1_controls(runs))
         self.assertEqual(criteria["verdict"], "PASS", criteria["refusals"])
         self.assertFalse(criteria["controls"][0]["gate_result"]["pass"])
         self.assertEqual(criteria["controls"][0]["source_sha"], self.repo.sha)
+        self.assertEqual(criteria["controls"][1]["waived"], "synthetic fold covered by the unit test")
 
     def test_control_that_passes_is_an_error(self):
-        criteria = self.judge("E1", self.e1_runs(), controls=[self._control(angle_scale=1.0)])
+        runs = self.e1_runs()
+        criteria = self.judge("E1", runs, controls=[self.static_control(runs, follow=True)])
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "CONTROL_PASSED"))
 
     def test_control_from_unrecorded_commit_is_refused(self):
-        unknown = self._control(sha="0" * 40)
-        criteria = self.judge("E1", self.e1_runs(), controls=[unknown])
+        runs = self.e1_runs()
+        control = self.static_control(runs)
+        manifest_path = Path(control["run"]) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        for identity in (manifest, manifest["identity_start"], manifest["identity_end"]):
+            identity["source_sha"] = "0" * 40
+        manifest_path.write_text(json.dumps(manifest))
+        criteria = self.judge("E1", runs, controls=[control])
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "CONTROL_UNRECORDED_COMMIT"))
+
+    def test_control_from_another_commit_needs_a_reason(self):
+        runs = self.e1_runs()
+        control = self.static_control(runs)
+        self.repo.commit("later", "--allow-empty")
+        other = self.repo.head()
+        try:
+            manifest_path = Path(control["run"]) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            for identity in (manifest, manifest["identity_start"], manifest["identity_end"]):
+                identity["source_sha"] = other
+            manifest_path.write_text(json.dumps(manifest))
+            waiver = {"gate": "self_intersection", "waived": "x"}
+            criteria = self.judge("E1", runs, controls=[control, waiver])
+            self.assertEqual(criteria["refusal"], "CONTROL_UNRECORDED_COMMIT")
+            reasoned = self.judge(
+                "E1", runs, controls=[{**control, "reason": "the control predates a doc fix"}, waiver]
+            )
+            self.assertEqual(reasoned["verdict"], "PASS", reasoned["refusals"])
+        finally:
+            self.repo.git("reset", "-q", "--hard", self.repo.sha)
+
+    def test_control_of_another_configuration_is_refused(self):
+        runs = self.e1_runs()
+        control = self.static_control(runs)
+        manifest_path = Path(control["run"]) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["arguments"]["graph"] = False
+        manifest_path.write_text(json.dumps(manifest))
+        criteria = self.judge("E1", runs, controls=[control])
+        self.assertEqual(criteria["refusal"], "CONTROL_NOT_BOUND")
+
+
+class TestTetStressE2(_JudgeCase):
+    def controls(self, reference):
+        static = self.e2_run("static", target="static", hands=False)
+        stuck = self.e2_run("stuck", hands=False, offset=0.0)
+        # A run whose hands were not brought back: keep them stretched to the end.
+        rest, _tets, _fixed, left, right, _top = self.body
+        x_stuck = []
+        for step, x_rest, v in zip(stuck.frames["step"], stuck.frames["x"], stuck.frames["v"], strict=True):
+            x = x_rest.copy()
+            factor = 1.2 if step >= 2 else C.scheduled_value(E2_RECIPE, "span_factor", int(step), initial=1.0)
+            x[left, 0] = rest[left, 0] - (factor - 1) * 0.05
+            x[right, 0] = rest[right, 0] + (factor - 1) * 0.05
+            x_stuck.append((int(step), x, v))
+        directory = write_run(self.work / "no-return", stuck.manifest, stuck.topology, x_stuck)
+        return [
+            {"run": str(static.directory), "gate": "hand_tracking", "proves": "the hand gate sees static targets"},
+            {
+                "run": str(directory),
+                "gate": "recovery",
+                "reference": str(reference.directory),
+                "proves": "the recovery gate sees hands that were not returned",
+            },
+        ]
+
+    def test_e2_with_controls_passes(self):
+        reference = self.e2_run("ref", scene="E2-ref")
+        criteria = self.judge(
+            "E2", [self.e2_run("e2", offset=0.0005)], reference=reference, controls=self.controls(reference)
+        )
+        self.assertEqual(criteria["verdict"], "PASS", (criteria["refusals"], criteria["missing_gates"]))
+        self.assertAlmostEqual(criteria["recovery"]["max_distance_m"], 0.0005, places=12)
+
+    def test_recovery_error_against_reference_run(self):
+        reference = self.e2_run("ref", scene="E2-ref")
+        criteria = self.judge("E2", [self.e2_run("e2", offset=0.002)], reference=reference)
+        self.assertAlmostEqual(criteria["recovery"]["max_distance_m"], 0.002, places=12)
+        self.assertAlmostEqual(criteria["gates"]["recovery"]["value"], 0.02, places=10)
+        self.assertFalse(criteria["gates"]["recovery"]["pass"])
+        self.assertEqual(criteria["verdict"], "FAIL")
+        without = self.judge("E2", [self.e2_run("e2c")])
+        self.assertEqual(without["refusal"], "MISSING_REFERENCE")
+
+    def test_static_target_e2_never_passes(self):
+        reference = self.e2_run("ref", scene="E2-ref")
+        criteria = self.judge(
+            "E2",
+            [self.e2_run("e2", target="static", hands=False)],
+            reference=reference,
+            controls=self.controls(reference),
+        )
+        self.assertNotIn(criteria["verdict"], ("PASS", "PASS_DIAGNOSTIC"))
+        self.assertFalse(criteria["gates"]["hand_tracking"]["pass"])
+        self.assertTrue(any("negative-control target" in r for r in criteria["diagnostic_reasons"]))
+
+    def test_reference_must_hold_hands_at_rest(self):
+        moving = self.e2_run("ref", scene="E2-ref")
+        left = self.body[3]
+        x = moving.frames["x"].copy()
+        x[3:, left, 0] -= 0.01
+        frames = [(int(s), xi, vi) for s, xi, vi in zip(moving.frames["step"], x, moving.frames["v"], strict=True)]
+        reference = C.load_run(write_run(self.work / "ref-moving", moving.manifest, moving.topology, frames))
+        criteria = self.judge("E2", [self.e2_run("e2")], reference=reference)
+        self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "REFERENCE_NOT_AT_REST"))
+
+    def test_asset_hash_mismatch_is_refused(self):
+        reference = self.e2_run("ref", scene="E2-ref")
+        for name, change in (("sha256", "0" * 64), ("sha256_end", "1" * 64), ("provenance_sha256", "2" * 64)):
+            with self.subTest(field=name):
+                run = self.e2_run(f"e2-{name}", asset=self.repo.asset(**{name: change}))
+                criteria = self.judge("E2", [run], reference=reference)
+                self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "ASSET_MISMATCH"))
+
+    def test_b_armadillo_case_pins_by_case_spec(self):
+        rest, tets, fixed, *_ = self.body
+        for pin, refused in ((_sha(self.repo.mesh), False), ("3" * 64, True)):
+            manifest = self.repo.manifest("B", "E1", case="arm-10k@1.15")
+            manifest.update(
+                asset=self.repo.asset(),
+                case_spec={"builder": "armadillo", "mesh": "10k", "mesh_sha256": pin, "steps": 2},
+            )
+            frames = [(s, rest, np.zeros_like(rest)) for s in range(3)]
+            topology = _topology(rest, tets, fixed, mu=1.0, lam=1.0, dt=0.01)
+            run = C.load_run(write_run(Path(tempfile.mkdtemp(dir=self.work)) / "b", manifest, topology, frames))
+            criteria = self.judge("B", [run])
+            labels = [r["label"] for r in criteria["refusals"]]
+            self.assertEqual("ASSET_MISMATCH" in labels, refused, labels)
 
 
 class TestTetStressPhysics(_JudgeCase):
@@ -618,17 +915,45 @@ class TestTetStressPhysics(_JudgeCase):
         with self.assertRaisesRegex(ValueError, "Fewer than two"):
             C.twist_rate(xs, theta, SIZE[0], (0.5, 0.5))
 
+    def test_inertial_torque_closes_the_balance(self):
+        # A converged implicit Euler step of an accelerating twisted beam under gravity whose clamps move and carry
+        # an arbitrary velocity: the free rows of the solver's residual vanish, M a - M g = f_int.
+        rest, tets, fixed = self.beams[(8, 2, 2)]
+        gravity = np.array([0.0, 0.0, -9.81])
+        mech = C.Mechanics(_topology(rest, tets, fixed, mu=1.0e6, lam=0.0, gravity=gravity), "smith_log_stabilized")
+        x = twist_about_x(rest, 0.2 * (rest[:, 0] / SIZE[0]) ** 2, CENTER)  # not an equilibrium
+        x_previous = twist_about_x(rest, 0.19 * (rest[:, 0] / SIZE[0]) ** 2, CENTER)
+        force = mech.forces(x)
+        mass = _dense_mass(mech)
+        free, clamp = np.flatnonzero(~fixed), np.flatnonzero(fixed)
+        dt = 0.1
+        v_previous = np.random.default_rng(7).standard_normal(rest.shape) * 0.01
+        accel = (x - x_previous - dt * v_previous) / dt**2
+        load = force + mech.row_mass()[:, None] * gravity - mass[:, clamp] @ accel[clamp]
+        accel[free] = np.linalg.solve(mass[np.ix_(free, free)], load[free])
+        v_previous[free] = (x[free] - x_previous[free] - dt**2 * accel[free]) / dt
+        np.testing.assert_allclose(mech.mass_times(accel), mass @ accel, rtol=1e-12, atol=1e-15)
+        tip = np.flatnonzero(rest[:, 0] > SIZE[0] - 1e-6)
+        root = np.flatnonzero(rest[:, 0] < 1e-6)
+        ends = C.axis_torque(x, force, tip, CENTER) + C.axis_torque(x, force, root, CENTER)
+        inertial = C.inertial_torque(mech, x, x_previous, v_previous, dt, free, CENTER, gravity)
+        self.assertGreater(abs(ends), 1e-3 * abs(C.axis_torque(x, force, tip, CENTER)))
+        self.assertAlmostEqual(inertial / ends, 1.0, places=9)
+        # About the beam axis gravity has no torque (each section's centroid stays on it); about the edge line
+        # y = z = 0 the same identity holds only with the gravity term.
+        edge = (0.0, 0.0)
+        ends = C.axis_torque(x, force, tip, edge) + C.axis_torque(x, force, root, edge)
+        self.assertAlmostEqual(
+            C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge, gravity) / ends, 1.0, 9
+        )
+        self.assertGreater(abs(C.inertial_torque(mech, x, x_previous, v_previous, dt, free, edge) / ends - 1.0), 1e-2)
+
     def test_reaction_balance_detects_unbalanced_end(self):
         gates = copy.deepcopy(GATES)
         gates["reaction_balance"]["relative_max"] = 0.05
-        self.repo.write(f"{FIXTURES}/gates.json", gates)
-        subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "tight"],
-            cwd=self.repo.root,
-            check=True,
-            capture_output=True,
-        )
-        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo.root, text=True).strip()
+        self.repo.write(f"{FIXTURES}/{GATES_FILES['gates'][0]}.json", gates)
+        self.repo.commit("tight")
+        sha = self.repo.head()
         try:
 
             def edit(manifest, _topology, _cells):
@@ -645,13 +970,36 @@ class TestTetStressPhysics(_JudgeCase):
                     out.append((step, kicked, v))
                 return out
 
+            def dynamic(frames, cells):
+                # The kicked positions with the velocities that make every step a converged implicit Euler step:
+                # M (x_n - x_n-1 - dt v_n-1) / dt^2 = f_int(x_n) on free rows, clamp rows unaccelerated.
+                rest, tets, fixed = self.beams[tuple(cells)]
+                mech = C.Mechanics(_topology(rest, tets, fixed, mu=1.0e6, lam=0.0), "smith_log_stabilized")
+                mass = _dense_mass(mech)
+                free, dt = np.flatnonzero(~fixed), 0.1
+                kicked = kick(frames, cells)
+                velocities = [(x - x_previous) / dt for (_s, x_previous, _v), (_t, x, _w) in itertools.pairwise(kicked)]
+                velocities.append(velocities[-1])
+                for n in range(1, len(kicked)):
+                    x = kicked[n][1]
+                    accel = np.linalg.solve(mass[np.ix_(free, free)], mech.forces(x)[free])
+                    velocities[n - 1][free] -= dt * accel
+                return [(step, x, v) for (step, x, _v), v in zip(kicked, velocities, strict=True)]
+
             balanced = self.judge("E1", self.e1_runs(edit=edit))
-            self.assertEqual(balanced["verdict"], "PASS", balanced["refusals"])
+            self.assertIsNone(balanced["refusal"], balanced["refusals"])
+            self.assertTrue(balanced["gates"]["reaction_balance"]["pass"], balanced["gates"]["reaction_balance"])
             criteria = self.judge("E1", self.e1_runs(edit=edit, frames_edit=kick))
             self.assertFalse(criteria["gates"]["reaction_balance"]["pass"], criteria["gates"]["reaction_balance"])
             self.assertEqual(criteria["verdict"], "FAIL")
+            # The same unbalanced ends with the angular momentum they change: the inertial term closes the balance.
+            moving = self.judge("E1", self.e1_runs(edit=edit, frames_edit=dynamic))
+            self.assertTrue(moving["gates"]["reaction_balance"]["pass"], moving["gates"]["reaction_balance"])
+            self.assertGreater(
+                moving["per_run"][0]["diagnostics"]["reaction_balance"]["largest_inertial_torque_n_m"], 0
+            )
         finally:
-            subprocess.run(["git", "reset", "-q", "--hard", self.repo.sha], cwd=self.repo.root, check=True)
+            self.repo.git("reset", "-q", "--hard", self.repo.sha)
 
     def test_self_intersection_detects_folded_surface(self):
         rest, tets = _grid((8, 2, 2), (0.4, 0.05, 0.05))
@@ -689,44 +1037,6 @@ class TestTetStressPhysics(_JudgeCase):
         self.assertFalse(criteria["gates"]["energy"]["pass"])
         self.assertEqual(criteria["verdict"], "FAIL")
 
-    def test_recovery_error_against_reference_run(self):
-        rest, tets = _grid((3, 3, 3), (0.1, 0.1, 0.1))
-        fixed = rest[:, 2] < 1e-9
-        mu, lam = C.recipe_material(self.repo.recipes["E2"])[1:]
-        topology = _topology(rest, tets, fixed, mu=mu, lam=lam, gravity=(0.0, 0.0, -9.81))
-        asset = {
-            "path": "data/tet/armadillo/10k.npz",
-            "sha256": _sha(self.repo.mesh),
-            "sha256_end": _sha(self.repo.mesh),
-            "provenance": "data/tet/armadillo/provenance.json",
-            "provenance_sha256": _sha(self.repo.provenance),
-        }
-        top = np.flatnonzero(rest[:, 2] > 0.1 - 1e-9)
-
-        def run(name, scene, offset, asset=asset):
-            manifest = self.repo.manifest(scene, "E2", mesh="10k")
-            manifest["asset"] = dict(asset)
-            frames = []
-            for step in range(9):
-                x = rest.copy()
-                if step >= 7:
-                    x[top, 0] += offset
-                frames.append((step, x, np.zeros_like(rest)))
-            return C.load_run(write_run(self.work / name, manifest, topology, frames))
-
-        reference = run("ref", "E2-ref", 0.0)
-        criteria = self.judge("E2", [run("e2", "E2", 0.002)], reference=reference)
-        self.assertAlmostEqual(criteria["recovery"]["max_distance_m"], 0.002, places=12)
-        self.assertAlmostEqual(criteria["gates"]["recovery"]["value"], 0.02, places=10)
-        self.assertFalse(criteria["gates"]["recovery"]["pass"])
-        recovered = self.judge("E2", [run("e2b", "E2", 0.0005)], reference=reference)
-        self.assertTrue(recovered["gates"]["recovery"]["pass"])
-        self.assertEqual(recovered["verdict"], "FAIL")  # the synthetic offset itself raises the elastic energy
-        without = self.judge("E2", [run("e2c", "E2", 0.0)])
-        self.assertEqual(without["refusal"], "MISSING_REFERENCE")
-        mismatch = self.judge("E2", [run("e2d", "E2", 0.0, asset={**asset, "sha256": "0" * 64})], reference=reference)
-        self.assertEqual((mismatch["verdict"], mismatch["refusal"]), ("REFUSED", "ASSET_MISMATCH"))
-
     def test_extrapolation_matches_cantilever_summary(self):
         gates = tet_benchmarks.RECIPES["cantilever"]["gates"]
         for values, reference in (([1.30, 1.10, 1.03], 1.0), ([0.50, 0.80, 0.93], 1.0), ([0.9, 0.95, 0.99], 1.0)):
@@ -753,6 +1063,8 @@ class TestTetStressPhysics(_JudgeCase):
         self.assertTrue(C.extrapolate(values, 1.0, 1.0, 0.05)["extrapolated_pass"])
         for scale in (0.9, 1.1):
             self.assertFalse(C.extrapolate(values, scale, 1.0, 0.05)["extrapolated_pass"])
+        # A solution without warping (stiffness G I_p) fails the 5 % gate: I_p / J = 1.1856 for a square.
+        self.assertAlmostEqual((1 / 6) / C.torsion_constant(1.0, 1.0), 1.1856, places=4)
 
 
 class TestTetStressRunnerContract(unittest.TestCase):
@@ -768,9 +1080,22 @@ class TestTetStressRunnerContract(unittest.TestCase):
     def test_frame_steps_keep_phase_ends(self):
         recipe = {"phases": [{"name": "a", "steps": 3}, {"name": "b", "steps": 4}]}
         self.assertEqual(C.frame_steps(recipe, 7, 2), [0, 2, 3, 4, 6, 7])
-        self.assertEqual(
-            C.scheduled_value({"phases": [{"name": "a", "steps": 4, "end_angle_rad": 1.0}]}, "end_angle_rad", 1), 0.25
-        )
+        schedule = {"phases": [{"name": "a", "steps": 4, "end_angle_rad": 1.0}]}
+        self.assertEqual(C.scheduled_value(schedule, "end_angle_rad", 1), 0.25)
+
+    def test_draft_fixtures_are_understood(self):
+        fixtures = Path(run_tet_stress.__file__).with_name("fixtures")
+        C.check_gates(json.loads((fixtures / "tet_stress_gates_draft_v1.json").read_text()))
+        gates = json.loads((fixtures / "tet_stress_gates_draft_v1.json").read_text())
+        for scene in ("E1", "E2"):
+            self.assertLessEqual(set(C.REQUIRED_GATES[scene]), set(gates["hard_gates"][scene]))
+        for name in ("e1_twist", "e2_armadillo"):
+            recipe = json.loads((fixtures / f"tet_stress_{name}_draft_v1.json").read_text())
+            names = {phase for phase, *_ in C.phase_windows(recipe)}
+            for listed in gates["energy"]["phases"][recipe["scene"]]:
+                self.assertIn(listed, names)
+        e1 = json.loads((fixtures / "tet_stress_e1_twist_draft_v1.json").read_text())
+        self.assertLessEqual(set(gates["reaction_balance"]["phases"]), {p for p, *_ in C.phase_windows(e1)})
 
     def test_feature_verdict_reads_tet_stress_criteria(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -131,7 +131,9 @@ def _topology(scene, spec):
         "tet_poses": model.tet_poses.numpy().astype(float),
         "particle_mass": model.particle_mass.numpy().astype(float),
         "fixed": scene.fixed,
-        "density": np.asarray([float(spec.get("density", 1000.0))]),
+        "density": np.asarray([scene.density]),
+        # The consistent-mass coefficients rho V / 20 the solver actually uses (the judge's kinetic energy).
+        "tet_mass_coefficients": scene.solver._tet.physics.coefficients.numpy().astype(float),
         "gravity": np.asarray(model.gravity.numpy()[0] if hasattr(model.gravity, "numpy") else model.gravity, float),
         "dt": np.asarray([scene.dt]),
     }

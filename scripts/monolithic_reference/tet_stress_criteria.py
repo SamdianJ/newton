@@ -19,9 +19,15 @@ nothing is read from the solver's own residuals.
   from the root. The twist rate is the least-squares slope over the mid-span fraction of the gates file
   (R4: the clamped ends restrain warping). The torsional stiffness T_L / theta'_mid of the three meshes is
   compared with the Saint-Venant value G J (G = mu, J the exact rectangle series) by the cantilever rule of
-  ``tet_benchmarks.summarize_matrix`` (observed order and Richardson extrapolation). The judge also checks
-  that shear moduli scaled by the gates file's control factors fail the same gate (the gate discriminates).
-- Reaction balance: |T_0 + T_L| about the beam axis, over max(|T_L|, floor), in the listed phases.
+  ``tet_benchmarks.summarize_matrix`` (observed order and Richardson extrapolation). A separate gate checks
+  that shear moduli scaled by the gates file's control factors fail the same rule (the gate discriminates) and
+  reports the effective acceptance window.
+- Reaction balance: |T_0 + T_L - dL/dt| about the beam axis, over max(|T_L|, floor), in the listed phases;
+  dL/dt is the torque of the free rows' inertia and gravity terms of the solver's implicit Euler residual,
+  M (x_n - x_(n-1) - dt v_(n-1)) / dt^2 - M g with the P1 consistent mass over every vertex (clamped ones
+  included), so it equals T_0 + T_L for a converged step whatever velocity the clamp vertices carry.
+- Hand tracking (E2): hand vertices against their scheduled rigid shift along x; the reference run must hold
+  them at rest.
 - Self-intersection: boundary triangle pairs of the single body that share no vertex, FP64 signed-volume
   tests (``tet_contact_criteria.strict_tri_tri``, not exact predicates). Pairs sharing a vertex are never
   compared, so an intersection between adjacent triangles is not detected.
@@ -36,11 +42,16 @@ source, code and inputs at both ends), the runner's newton import from the recor
 gates and preconditioner method files equal byte for byte to the files at the run's commit (``git show``),
 the asset hash listed in ``asset/monolithic/files.sha256`` at that commit, the Model materials equal to the
 recipe, exactly the runner's arguments recorded, one step row per request and every frame of the stride.
-A broken binding gives REFUSED with the first failed condition. A draft recipe or gates file, or a run
-outside the acceptance configuration (FP32, CUDA, production PCG, CUDA graphs replayed), gives at most
-PASS_DIAGNOSTIC. A hard gate of the scene that is not evaluated is FAIL. Negative controls (``--controls``)
-name a run, the gate it must fail and what it proves; a control that passes, or one of another commit
-without a recorded reason, is REFUSED.
+The Model's consistent-mass coefficients and free-vertex masses must follow from the recorded density and rest
+volumes, frames must be finite, E1/E2 need every published frame (stride 1), and the step rows' HARD_FAILURE
+count must equal the summary's. A broken binding gives REFUSED with the first failed condition. A draft or
+non-canonical recipe or gates file (PASS needs ``fixtures/tet_stress_*_frozen_v<N>.json``), a missing
+required negative control, a negative-control target, or a run outside the acceptance configuration (FP32,
+CUDA, production PCG, CUDA graphs replayed) gives at most PASS_DIAGNOSTIC. A phase name the recipe lacks,
+or a hard gate of the scene that is not evaluated, is FAIL. Negative controls (``--controls``) name a run of
+the same scene and configuration, the gate it must fail and what it proves (an E2 recovery control also its
+reference run); ``{"gate", "waived"}`` records why one could not be produced. A control that passes, one of
+another commit without a recorded reason, or one whose record or reference is not bound, is REFUSED.
 """
 
 import argparse
@@ -49,6 +60,7 @@ import importlib
 import itertools
 import json
 import math
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,21 +105,27 @@ REQUIRED_GATES = {
         "twist_tracking",
         "saint_venant_order",
         "saint_venant_extrapolation",
+        "saint_venant_controls",
         "reaction_balance",
         "energy",
     ),
-    "E2": ("hard_failures", "min_det_f", "self_intersection", "recovery", "energy"),
+    "E2": ("hard_failures", "min_det_f", "self_intersection", "hand_tracking", "recovery", "energy"),
 }
+# Only these committed paths can give PASS (the frozen-file hook watches ``*_frozen_v*``).
+CANONICAL_RECIPE = re.compile(r"scripts/monolithic_reference/fixtures/tet_stress_(e1|e2)_[a-z0-9]+_frozen_v\d+\.json")
+CANONICAL_GATES = re.compile(r"scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v\d+\.json")
 # Fields of a gates file the judge understands; any other field is an error, not ignored.
 GATE_FIELDS = {
     "schema_version": None,
     "status": None,
     "description": None,
     "hard_gates": None,
+    "required_controls": None,
     "hard_failure_max": None,
     "min_det_f": {"min", "definition"},
     "self_intersection": {"max", "definition"},
     "twist_tracking": {"max_abs_rad", "definition"},
+    "hand_tracking": {"max_height_fraction", "definition"},
     "saint_venant": {
         "phase",
         "mid_span",
@@ -174,6 +192,17 @@ class Mechanics(TetEnergy):
                 gradient[:, axis] += np.bincount(self.tets[:, k + 1], columns[:, axis, k], minlength=self.count)
             gradient[:, axis] -= np.bincount(self.tets[:, 0], columns[:, axis, :].sum(axis=1), minlength=self.count)
         return -gradient
+
+    def mass_times(self, a):
+        """Consistent mass times per-vertex vectors ``a`` (n, 3): rho V / 20 (a_k + sum of the tet's four)."""
+        coefficient = self.density * self.volume / 20
+        total = a[self.tets].sum(axis=1)
+        out = np.zeros_like(a)
+        for k in range(4):
+            contribution = coefficient[:, None] * (a[self.tets[:, k]] + total)
+            for axis in range(3):
+                out[:, axis] += np.bincount(self.tets[:, k], contribution[:, axis], minlength=self.count)
+        return out
 
     def row_mass(self):
         """Consistent-mass row sums [kg] (= lumped masses) of every vertex from the rest volumes and density."""
@@ -513,15 +542,21 @@ def binding_problems(run, gates_path, gates):
             problems.append(
                 ("PRECONDITIONER_MISMATCH", f"run {preconditioner} differs from method {method.get('preconditioner')}")
             )
-    if manifest.get("solver_preconditioner") is not None and preconditioner is not None:
-        if parse_preconditioner(manifest["solver_preconditioner"]) != preconditioner:
+    if preconditioner is not None:
+        reported = manifest.get("solver_preconditioner")
+        if reported is None and preconditioner != DEFAULT_PRECONDITIONER:
+            problems.append(("PRECONDITIONER_MISMATCH", f"the solver reports no preconditioner for {preconditioner}"))
+        elif reported is not None and parse_preconditioner(reported) != preconditioner:
             problems.append(("PRECONDITIONER_MISMATCH", "the solver reports another preconditioner than requested"))
     # Asset: the hash listed at the run's commit, the recipe pin and the file read at both ends agree.
     asset = manifest.get("asset")
     recipe = manifest.get("recipe") or {}
     if arguments.get("scene") in ("E2", "E2-ref") or asset is not None:
         listed = listed_assets(source, sha) if source and sha else None
-        pinned = ((recipe.get("meshes") or {}).get(arguments.get("mesh")) or {}).get("sha256")
+        if arguments.get("scene") == "B":
+            pinned = (manifest.get("case_spec") or {}).get("mesh_sha256")
+        else:
+            pinned = ((recipe.get("meshes") or {}).get(arguments.get("mesh")) or {}).get("sha256")
         if (
             not isinstance(asset, dict)
             or listed is None
@@ -544,9 +579,11 @@ def binding_problems(run, gates_path, gates):
                 or not np.allclose(topology["tet_mu"], mu, rtol=1e-6, atol=0)
                 or not np.allclose(topology["tet_lambda"], lam, rtol=1e-6, atol=1e-6)
                 or not np.isclose(float(topology["density"][0]), float(recipe["material"]["density_kg_m3"]))
+                or not np.isclose(float(topology["dt"][0]), float(recipe["dt_s"]))
             ):
                 problems.append(("MATERIAL_MISMATCH", f"Model materials differ from the recipe {model} {mu} {lam}"))
     if run.topology is not None:
+        problems += mass_problems(run.topology)
         rest = np.asarray(run.topology["rest_positions"], dtype=float)
         tets = np.asarray(run.topology["tet_indices"], dtype=np.int64)
         dm = np.stack([rest[tets[:, k]] - rest[tets[:, 0]] for k in (1, 2, 3)], axis=-1)
@@ -559,6 +596,24 @@ def binding_problems(run, gates_path, gates):
     return problems, preconditioner
 
 
+def mass_problems(topology):
+    """The solver's consistent-mass coefficients are rho V / 20 of the recorded density and rest volumes, and the
+    Model's free-vertex masses are their row sums."""
+    if "tet_mass_coefficients" not in topology:
+        return [("MATERIAL_MISMATCH", "the record has no tet_mass_coefficients (the solver's rho V / 20 per tet)")]
+    try:
+        mech = Mechanics(topology, "kim_stable_no_log")
+    except (KeyError, ValueError, np.linalg.LinAlgError) as error:
+        return [("MATERIAL_MISMATCH", f"rest data unreadable: {error}")]
+    expected = mech.density * mech.volume / 20
+    if not np.allclose(topology["tet_mass_coefficients"], expected, rtol=1e-5, atol=0):
+        return [("MATERIAL_MISMATCH", f"the solver's mass coefficients differ from density {mech.density}")]
+    free = ~np.asarray(topology["fixed"], dtype=bool)
+    if not np.allclose(np.asarray(topology["particle_mass"], float)[free], mech.row_mass()[free], rtol=1e-5, atol=0):
+        return [("MATERIAL_MISMATCH", "free-vertex particle masses are not the consistent-mass row sums")]
+    return []
+
+
 def record_problems(run):
     """Integrity of the record: one row per request, published rows 1..N, every frame of the stride."""
     summary, rows, manifest = run.summary, run.steps, run.manifest
@@ -568,6 +623,9 @@ def record_problems(run):
     problems = []
     if len(rows) != attempted:
         problems.append(f"{len(rows)} step rows for {attempted} attempted requests")
+    hard = sum(1 for r in rows if r.get("publication_status") == "HARD_FAILURE")
+    if hard != (summary.get("publication_counts") or {}).get("HARD_FAILURE"):
+        problems.append(f"{hard} HARD_FAILURE step rows, the summary counts {summary.get('publication_counts')}")
     steps = [r.get("step") for r in rows if r.get("publication_status") in ("CONVERGED", "STOPPED_ACCEPTED")]
     if steps != list(range(1, published + 1)):
         problems.append(f"published step rows {steps[:5]}... ({len(steps)}) are not steps 1..{published}")
@@ -575,9 +633,14 @@ def record_problems(run):
         problems.append("the record has no topology or no frames")
     else:
         recipe = manifest.get("recipe") or {}
-        expected = frame_steps(recipe, published, int(manifest.get("frame_stride") or 1))
+        stride = int(manifest.get("frame_stride") or 1)
+        if (manifest.get("arguments") or {}).get("scene") in ("E1", "E2", "E2-ref") and stride != 1:
+            problems.append(f"frame stride {stride}: E1 and E2 gates need every published frame")
+        expected = frame_steps(recipe, published, stride)
         if run.frames["step"].tolist() != expected:
             problems.append(f"recorded frame steps differ from the stride's {len(expected)} frames")
+        if not (np.isfinite(run.frames["x"]).all() and np.isfinite(run.frames["v"]).all()):
+            problems.append("a recorded frame has non-finite positions or velocities")
     return problems
 
 
@@ -607,6 +670,8 @@ def acceptance_problems(run, preconditioner):
         reasons.append("instrumented timing")
     if arguments.get("max_steps") is not None:
         reasons.append("--max-steps window")
+    if arguments.get("target") != "recipe":
+        reasons.append(f"negative-control target {arguments.get('target')!r}")
     return reasons
 
 
@@ -621,7 +686,11 @@ def _phase_frames(run, recipe, names):
     """Indices of the frames inside each named phase, including the frame that starts it."""
     steps = run.frames["step"]
     selected = {}
-    for name, first, last, _phase in phase_windows(recipe):
+    windows = phase_windows(recipe)
+    unknown = sorted(set(names) - {"all"} - {name for name, *_ in windows})
+    if unknown:
+        raise ValueError(f"phases {unknown} are not phases of the recipe {[name for name, *_ in windows]}")
+    for name, first, last, _phase in windows:
         if names == ["all"] or name in names:
             selected[name] = np.flatnonzero((steps >= first - 1) & (steps <= last))
     return selected
@@ -674,6 +743,34 @@ def self_intersection_check(run, every=1):
     }
 
 
+def hand_tracking(run, recipe, constant=None):
+    """Largest distance [m] of the hand vertices from their scheduled positions over the recorded frames.
+
+    Each hand set moves rigidly along x by (span_factor - 1) x the rest half span (outward); ``constant``
+    holds the span factor fixed (the E2-ref run keeps the hands at rest)."""
+    topology = run.topology
+    if "left" not in topology or "right" not in topology:
+        raise ValueError("the record has no hand sets (topology left/right)")
+    rest = np.asarray(topology["rest_positions"], dtype=float)
+    left, right = np.asarray(topology["left"], bool), np.asarray(topology["right"], bool)
+    if (
+        not (left.any() and right.any())
+        or (left & right).any()
+        or not np.asarray(topology["fixed"], bool)[left | right].all()
+    ):
+        raise ValueError("the hand sets are empty, overlap or are not fixed vertices")
+    half = 0.5 * (rest[:, 0].max() - rest[:, 0].min())
+    worst = 0.0
+    for step, x in zip(run.frames["step"], run.frames["x"], strict=True):
+        factor = constant if constant is not None else scheduled_value(recipe, "span_factor", int(step), initial=1.0)
+        expected = rest.copy()
+        expected[left, 0] -= (factor - 1) * half
+        expected[right, 0] += (factor - 1) * half
+        hands = left | right
+        worst = max(worst, float(np.linalg.norm(x[hands] - expected[hands], axis=1).max()))
+    return worst
+
+
 def twist_frame(mech, run, frame, size, span):
     """Section angles, tip angle, mid-span twist rate and both end torques of one frame of a beam run."""
     rest = np.asarray(run.topology["rest_positions"], dtype=float)
@@ -691,6 +788,18 @@ def twist_frame(mech, run, frame, size, span):
         "torque_tip": axis_torque(x, force, tip, center),
         "torque_root": axis_torque(x, force, root, center),
     }
+
+
+def inertial_torque(mech, x, x_previous, v_previous, dt, free, center, gravity=(0.0, 0.0, 0.0)):
+    """Torque [N m] about the beam axis of the free rows' inertia and gravity terms of an implicit Euler step.
+
+    The solver's free-row residual is M (x - x_previous - dt v_previous) / dt^2 - M g - f_int with the P1
+    consistent mass coupling every vertex of a tet, clamped ones included (``tet_assembly``). At a converged
+    step the torque of f_int on the free vertices is therefore sum_free r x (M a - M g); rotation invariance
+    of the elastic energy makes it -(T_0 + T_L), the torque of the clamp vertices' elastic forces."""
+    accel = (np.asarray(x) - np.asarray(x_previous) - dt * np.asarray(v_previous)) / (dt * dt)
+    rate = mech.mass_times(accel) - mech.row_mass()[:, None] * np.asarray(gravity, dtype=float)
+    return axis_torque(x, -rate, free, center)
 
 
 def beam_geometry_problems(run, size):
@@ -755,6 +864,18 @@ def evaluate_run(run, gates, scene):
         else:
             diagnostics["energy"] = report
             result["energy"] = _gate(ratio <= 1.0, ratio, 1.0, unit="max rise or net change over allowance")
+    if scene == "E2":
+        spec = gates.get("hand_tracking")
+        if spec is None:
+            missing["hand_tracking"] = "the gates file has no hand_tracking"
+        else:
+            try:
+                fraction = hand_tracking(run, recipe) / float(recipe["height_m"])
+            except (KeyError, ValueError) as error:
+                missing["hand_tracking"] = str(error)
+            else:
+                limit = float(spec["max_height_fraction"])
+                result["hand_tracking"] = _gate(fraction <= limit, fraction, limit)
     beam = _beam_size(run, scene)
     if beam is not None and scene in ("E1", "B"):
         problems = beam_geometry_problems(run, beam)
@@ -809,24 +930,45 @@ def _beam_checks(mech, run, recipe, gates, scene, size, result, diagnostics, mis
         missing["reaction_balance"] = "the gates file has no reaction_balance"
         return
     names = balance["phases"] if scene == "E1" else ["all"]
-    rows = sorted(
-        set(
-            itertools.chain.from_iterable(
-                _phase_frames(run, recipe if scene == "E1" else _b_recipe(run), names).values()
-            )
-        )
-    )
-    rows = [r for r in rows if steps[r] > 0]  # the initial frame is not a solved state
-    if not rows:
-        missing["reaction_balance"] = f"no frames in the phases {names}"
+    try:
+        windows = _phase_frames(run, recipe if scene == "E1" else _b_recipe(run), names)
+    except ValueError as error:
+        missing["reaction_balance"] = str(error)
         return
+    rows = sorted(set(itertools.chain.from_iterable(windows.values())))
+    # A solved frame whose previous step is recorded (the initial frame is not a solved state).
+    previous = {int(s): i for i, s in enumerate(steps)}
+    rows = [r for r in rows if steps[r] > 0 and int(steps[r]) - 1 in previous]
+    if not rows:
+        missing["reaction_balance"] = f"no solved frames with a recorded previous step in the phases {names}"
+        return
+    dt = float(run.topology["dt"][0])
+    free = np.flatnonzero(~np.asarray(run.topology["fixed"], dtype=bool))
+    center = (0.5 * size[1], 0.5 * size[2])
+    inertial = np.array(
+        [
+            inertial_torque(
+                mech,
+                run.frames["x"][r],
+                run.frames["x"][previous[int(steps[r]) - 1]],
+                run.frames["v"][previous[int(steps[r]) - 1]],
+                dt,
+                free,
+                center,
+                run.topology["gravity"],
+            )
+            for r in rows
+        ]
+    )
     tip, root = series["torque_tip"][rows], series["torque_root"][rows]
-    ratio = np.abs(tip + root) / np.maximum(np.abs(tip), float(balance["absolute_floor_n_m"]))
+    ratio = np.abs(tip + root - inertial) / np.maximum(np.abs(tip), float(balance["absolute_floor_n_m"]))
     worst = int(np.argmax(ratio))
     diagnostics["reaction_balance"] = {
         "worst_step": int(steps[rows[worst]]),
         "torque_tip_n_m": float(tip[worst]),
         "torque_root_n_m": float(root[worst]),
+        "inertial_torque_n_m": float(inertial[worst]),
+        "largest_inertial_torque_n_m": float(np.abs(inertial).max()),
     }
     result["reaction_balance"] = _gate(
         ratio.max() <= float(balance["relative_max"]), float(ratio.max()), balance["relative_max"]
@@ -940,18 +1082,53 @@ def check_gates(gates):
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
 
 
-def judge_controls(controls, tested_sha, gates_path, gates, scene):
-    """Judge each negative control: same commit or a recorded reason, a clean record, its target gate failing."""
+def reference_problems(reference, run, gates_path, gates):
+    """Why ``reference`` is not the E2-ref settle run of ``run``: scene, mesh, configuration, binding, record and
+    hands held at rest."""
+    problems = []
+    if reference.manifest.get("arguments", {}).get("scene") != "E2-ref":
+        problems.append(("WRONG_SCENE", f"{reference.directory} is not an E2-ref run"))
+    if reference.manifest["arguments"].get("mesh") != run.manifest["arguments"].get("mesh"):
+        problems.append(("MIXED_RUNS", f"{reference.directory} uses another mesh"))
+    mismatch = same_configuration([run, reference])
+    if mismatch:
+        problems.append(("MIXED_RUNS", mismatch))
+    problems += binding_problems(reference, gates_path, gates)[0]
+    problems += [("BROKEN_RECORD", p) for p in record_problems(reference)]
+    if reference.frames is not None and reference.topology is not None and "hand_tracking" in gates:
+        try:
+            fraction = hand_tracking(reference, reference.manifest["recipe"], constant=1.0) / float(
+                reference.manifest["recipe"]["height_m"]
+            )
+        except (KeyError, ValueError) as error:
+            problems.append(("REFERENCE_NOT_AT_REST", f"{reference.directory}: {error}"))
+        else:
+            if fraction > float(gates["hand_tracking"]["max_height_fraction"]):
+                problems.append(("REFERENCE_NOT_AT_REST", f"{reference.directory} hands move ({fraction:.3g} H)"))
+    return problems
+
+
+def judge_controls(controls, tested, gates_path, gates, scene):
+    """Judge each negative control against the tested run ``tested``: the same scene and configuration, the same
+    commit or a recorded reason, a bound record (and bound reference), its target gate failing. An entry
+    ``{"gate", "waived"}`` records why a control could not be produced instead."""
     records, problems = [], []
+    tested_sha = tested.manifest.get("source_sha")
     for entry in controls:
+        if "waived" in entry:
+            if not entry.get("waived"):
+                problems.append(("CONTROL_NOT_BOUND", f"control waiver for {entry.get('gate')} gives no reason"))
+            records.append({"gate": entry.get("gate"), "waived": entry.get("waived")})
+            continue
         run = load_run(entry["run"])
         manifest = run.manifest
         sha = manifest.get("source_sha")
-        reference = load_run(entry["reference"]) if entry.get("reference") else None
         known = bool(sha) and _git(manifest.get("source"), "cat-file", "-e", f"{sha}^{{commit}}") is not None
         record = {
             "run": str(Path(entry["run"]).resolve()),
             "source_sha": sha,
+            "recipe_path": manifest.get("recipe_path"),
+            "target": (manifest.get("arguments") or {}).get("target"),
             "gate": entry["gate"],
             "proves": entry.get("proves"),
             "reason": entry.get("reason"),
@@ -960,18 +1137,27 @@ def judge_controls(controls, tested_sha, gates_path, gates, scene):
             problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} records no known commit"))
         elif sha != tested_sha and not entry.get("reason"):
             problems.append(("CONTROL_UNRECORDED_COMMIT", f"control {entry['run']} is of {sha} without a reason"))
+        if manifest.get("arguments", {}).get("scene") != scene:
+            problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} is not a {scene} run"))
+        for key in ("precision", "device", "graph", "pcg_mode", "preconditioner"):
+            if manifest.get("arguments", {}).get(key) != tested.manifest["arguments"].get(key):
+                problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']} differs from the tested run in {key}"))
         binding, _preconditioner = binding_problems(run, gates_path, gates)
         binding += [("BROKEN_RECORD", p) for p in record_problems(run)]
+        reference = load_run(entry["reference"]) if entry.get("reference") else None
+        if reference is not None:
+            record["reference"] = str(Path(entry["reference"]).resolve())
+            binding += reference_problems(reference, run, gates_path, gates)
         if binding:
             problems.append(("CONTROL_NOT_BOUND", f"control {entry['run']}: {binding[0][1]}"))
         result, _diagnostics, missing, _series = evaluate_run(run, gates, scene)
-        if entry["gate"] == "recovery" and reference is not None:
-            found = recovery(run, reference, gates)
-            result["recovery"] = _gate(
-                found["fraction"] <= gates["recovery"]["max_height_fraction"],
-                found["fraction"],
-                gates["recovery"]["max_height_fraction"],
-            )
+        if entry["gate"] == "recovery":
+            if reference is None:
+                missing["recovery"] = "a recovery control needs its reference run"
+            else:
+                found = recovery(run, reference, gates)
+                limit = float(gates["recovery"]["max_height_fraction"])
+                result["recovery"] = _gate(found["fraction"] <= limit, found["fraction"], limit)
         gate = result.get(entry["gate"])
         record["gate_result"] = gate if gate is not None else missing.get(entry["gate"], "not evaluated")
         if gate is None:
@@ -1018,7 +1204,7 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
             refusals.append(("TRUNCATED_RUN", f"{run.directory} published {published} of {planned} planned steps"))
         criteria["preconditioner"] = preconditioner
         diagnostic_reasons += [f"{run.directory.name}: {r}" for r in acceptance_problems(run, preconditioner)]
-    mismatch = same_configuration(runs + ([reference] if reference is not None else []))
+    mismatch = same_configuration(runs)
     if mismatch:
         refusals.append(("MIXED_RUNS", mismatch))
     if criteria["evaluator"]["newton"] != str(Path(__file__).resolve().parents[2] / "newton/__init__.py"):
@@ -1030,6 +1216,12 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         diagnostic_reasons.append(f"gates status {gates.get('status')!r}")
     if criteria["evaluator"]["file_status"] != "":
         diagnostic_reasons.append("the judge's files are modified")
+    if scene in REQUIRED_GATES:
+        if not CANONICAL_RECIPE.fullmatch(str(first.get("recipe_path"))):
+            diagnostic_reasons.append(f"recipe path {first.get('recipe_path')} is not a canonical frozen recipe")
+        relative = repository_path(first.get("source"), gates_path) if first.get("source") else None
+        if not CANONICAL_GATES.fullmatch(str(relative)):
+            diagnostic_reasons.append(f"gates path {relative} is not a canonical frozen gates file")
     if scene == "E1":
         cells = sorted((tuple(run.manifest["arguments"].get("cells") or ()) for run in runs), key=lambda c: c[0])
         if cells != sorted((tuple(c) for c in recipe.get("cells", [])), key=lambda c: c[0]):
@@ -1039,12 +1231,7 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         if reference is None:
             refusals.append(("MISSING_REFERENCE", "E2 needs the reference settle run (--reference)"))
         else:
-            if reference.manifest.get("arguments", {}).get("scene") != "E2-ref":
-                refusals.append(("WRONG_SCENE", f"{reference.directory} is not an E2-ref run"))
-            if reference.manifest["arguments"].get("mesh") != arguments.get("mesh"):
-                refusals.append(("MIXED_RUNS", "the reference run uses another mesh"))
-            problems, _ = binding_problems(reference, gates_path, gates)
-            refusals += problems + [("BROKEN_RECORD", p) for p in record_problems(reference)]
+            refusals += reference_problems(reference, runs[0], gates_path, gates)
     gate_results, missing, per_run, series = {}, {}, [], {}
     mechs = []
     for run in runs:
@@ -1079,12 +1266,25 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
                 gate_results["saint_venant_order"] = _gate(
                     main["order_pass"], main["minimum_observed_order"], gates["saint_venant"]["minimum_observed_order"]
                 )
-                passed = main["extrapolated_pass"] and not any(sv["shear_modulus_controls_pass"].values())
                 gate_results["saint_venant_extrapolation"] = _gate(
-                    passed,
+                    main["extrapolated_pass"],
                     main["extrapolated_relative_error"],
                     gates["saint_venant"]["extrapolated_relative_error"],
-                    controls_pass=sv["shear_modulus_controls_pass"],
+                )
+                scaled = sv["shear_modulus_controls_pass"]
+                limit = float(gates["saint_venant"]["extrapolated_relative_error"])
+                window = [1 - limit, 1 + limit]
+                for scale in (float(k) for k in scaled):
+                    # The scaled modulus must fail: X/(s R) outside [1 - limit, 1 + limit].
+                    if scale > 1:
+                        window[1] = min(window[1], scale * (1 - limit))
+                    else:
+                        window[0] = max(window[0], scale * (1 + limit))
+                gate_results["saint_venant_controls"] = _gate(
+                    bool(scaled) and not any(scaled.values()),
+                    scaled,
+                    "every scaled shear modulus fails the extrapolation gate",
+                    effective_window=window,
                 )
     if scene == "E2" and reference is not None and runs[0].frames is not None and reference.frames is not None:
         if "recovery" not in gates:
@@ -1102,11 +1302,18 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
     criteria["run_status"] = statuses.pop() if len(statuses) == 1 else "MIXED"
     if criteria["run_status"] != "COMPLETE" and scene != "B":
         missing.setdefault("complete", f"run status {criteria['run_status']}")
+    criteria["controls"] = []
     if controls:
-        criteria["controls"], control_problems = judge_controls(
-            controls, criteria["source_sha"], gates_path, gates, scene
-        )
+        criteria["controls"], control_problems = judge_controls(controls, runs[-1], gates_path, gates, scene)
         refusals += control_problems
+    required = (gates.get("required_controls") or {}).get(scene)
+    if scene in REQUIRED_GATES:
+        if required is None:
+            diagnostic_reasons.append(f"the gates file lists no required negative controls for {scene}")
+        covered = {c.get("gate") for c in criteria["controls"]}
+        for gate in required or []:
+            if gate not in covered:
+                diagnostic_reasons.append(f"no negative control (or recorded waiver) for {gate}")
     if scene in REQUIRED_GATES:
         listed = set((gates.get("hard_gates") or {}).get(scene) or [])
         for name in REQUIRED_GATES[scene]:

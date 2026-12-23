@@ -83,6 +83,7 @@ class TetStressScene:
             builder.particle_q[i] = wp.vec3(*x)
             builder.particle_mass[i] = 0.0 if fixed[i] else float(mass[i])
         self.rest, self.start, self.fixed, self.tets, self.dt = rest, start, fixed, tets, float(dt)
+        self.density = float(density)
         self.model = builder.finalize(device=device)
         self.solver = SolverMonolithic(
             self.model,

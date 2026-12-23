@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "status": "draft",
-  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence (Claude decision, pending user review); a draft gates file never gives PASS.",
+  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence as tet_stress_gates_frozen_v1.json (Claude decision, pending user review); a draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); a control may be replaced by a recorded waiver with its reason.",
   "hard_gates": {
     "E1": [
       "hard_failures",
@@ -10,6 +10,7 @@
       "twist_tracking",
       "saint_venant_order",
       "saint_venant_extrapolation",
+      "saint_venant_controls",
       "reaction_balance",
       "energy"
     ],
@@ -17,8 +18,19 @@
       "hard_failures",
       "min_det_f",
       "self_intersection",
+      "hand_tracking",
       "recovery",
       "energy"
+    ]
+  },
+  "required_controls": {
+    "E1": [
+      "twist_tracking",
+      "self_intersection"
+    ],
+    "E2": [
+      "hand_tracking",
+      "recovery"
     ]
   },
   "hard_failure_max": 0,
@@ -34,6 +46,10 @@
     "max_abs_rad": 0.001,
     "definition": "E1: largest |tip section angle - scheduled angle| over the recorded frames; the section angle is the Procrustes rotation of the x = L face unwrapped from the root."
   },
+  "hand_tracking": {
+    "max_height_fraction": 0.001,
+    "definition": "E2: largest distance of a hand vertex from its scheduled position (each hand set moved rigidly along x by (span_factor - 1) x the rest half span) over the recorded frames, over the recipe height. The E2-ref run must hold the hands at rest to the same limit."
+  },
   "saint_venant": {
     "phase": "small-hold",
     "mid_span": [
@@ -46,7 +62,7 @@
       0.9,
       1.1
     ],
-    "definition": "E1: torsional stiffness T_L / theta'_mid at the end of the phase for the three meshes, against G J (G = mu, J the exact rectangle series); theta'_mid is the least-squares slope of the section angles over the mid-span fraction (R4). Cantilever rule (tet_benchmarks.summarize_matrix): minimum observed order of the errors and the Richardson extrapolation's relative error. The extrapolation gate also fails unless the same values judged against each scaled shear modulus fail."
+    "definition": "E1: torsional stiffness T_L / theta'_mid at the end of the phase for the three meshes, against G J (G = mu, J the exact rectangle series); theta'_mid is the least-squares slope of the section angles over the mid-span fraction (R4). Cantilever rule (tet_benchmarks.summarize_matrix): minimum observed order of the errors (saint_venant_order) and the Richardson extrapolation's relative error (saint_venant_extrapolation). saint_venant_controls: the same values judged against each scaled shear modulus must fail, so the gate discriminates a 10 % modulus error; the verdict reports the effective acceptance window."
   },
   "reaction_balance": {
     "phases": [
@@ -56,7 +72,7 @@
     ],
     "relative_max": 0.02,
     "absolute_floor_n_m": 0.001,
-    "definition": "E1: |T_0 + T_L| / max(|T_L|, floor) about the beam axis from the FP64 elastic reactions of the two end faces, every recorded frame of the phases."
+    "definition": "E1: |T_0 + T_L - dL/dt| / max(|T_L|, floor) about the beam axis. T_0, T_L from the FP64 elastic reactions of the two end faces; dL/dt = sum over free vertices of r x M (v_n - v_(n-1)) / dt with the P1 consistent mass, which equals T_0 + T_L for a converged implicit Euler step (rotation invariance). Every recorded frame of the phases whose previous step is recorded."
   },
   "recovery": {
     "phase": "settle",
