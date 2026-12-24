@@ -16,10 +16,10 @@
     python -m scripts.monolithic_reference.perf_acceptance e3-chain --declarations FILE --head SHA --records E3 ...
     python -m scripts.monolithic_reference.perf_acceptance e4 --a DIR --b DIR --e1 RUN --expect-b SHA
 
-The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v3.json``; every
-other verdict uses ``fixtures/perf_protocol_frozen_v3.json``, which must equal the committed draft plus the delta
-that its recorded A/A runs give again. v3 is the protocol of spike S-008 (rigid contact cost); the P10b verdicts
-of v2 were judged at their own HEADs. Harness modules that legitimately differ between the baseline and the judged
+The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v4.json``; every
+other verdict uses ``fixtures/perf_protocol_frozen_v4.json``, which must equal the committed draft plus the delta
+that its recorded A/A runs give again. v4 is the protocol of stage P13 (cloth step cost); the P10b verdicts of v2
+and the S-008 verdicts of v3 were judged at their own HEADs. Harness modules that legitimately differ between the baseline and the judged
 checkout are pinned in ``fixtures/perf_harness_pins_v1.json``. Each must be byte-identical to the judge's HEAD.
 
 Every verdict is REFUSED (the inputs cannot be judged), FAIL, DIAGNOSTIC (not the acceptance configuration) or
@@ -40,14 +40,14 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.monolithic_reference import perf_sample
+from scripts.monolithic_reference import cloth_perf_cases, perf_sample
 
 SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 FIXTURES = "scripts/monolithic_reference/fixtures"
-DRAFT = f"{FIXTURES}/perf_protocol_draft_v3.json"
-FROZEN = f"{FIXTURES}/perf_protocol_frozen_v3.json"
+DRAFT = f"{FIXTURES}/perf_protocol_draft_v4.json"
+FROZEN = f"{FIXTURES}/perf_protocol_frozen_v4.json"
 RIGID_FIXTURE = "rigid_drop_scenes_v1.json"
 PINS = f"{FIXTURES}/perf_harness_pins_v1.json"
 TOOL_MODULES = "scripts/monolithic_reference/perf_"
@@ -55,6 +55,8 @@ SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
 PR_CLEAN = {"CLEAN"}
 STAGE_CLEAN = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY"}
 EXTENSION_HOURS = 6.0
+#: Contact pool counts that number evaluations; the others are contact results.
+POOL_COUNTERS = {"candidate_generation", "evaluation_generation", "admission_generation"}
 #: Environment variables that differ between the sides by design.
 SIDE_VARIABLES = ("PYTHONPATH", "WARP_CACHE_PATH")
 IDENTITY_FIELDS = (
@@ -286,6 +288,12 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         content = committed(f"{FIXTURES}/{RIGID_FIXTURE}")
         if content is None or identity.get("rigid_fixture_sha256") != hashlib.sha256(content).hexdigest():
             findings.add("REFUSED", f"{where}: {RIGID_FIXTURE} differs from the file committed at the judge's HEAD")
+    if spec["kind"] == "cloth":
+        recorded = identity.get("cloth_fixture_sha256") or {}
+        for name in cloth_perf_cases.fixtures(spec["case"]):
+            content = committed(f"{FIXTURES}/{name}")
+            if content is None or recorded.get(name) != hashlib.sha256(content).hexdigest():
+                findings.add("REFUSED", f"{where}: {name} differs from the file committed at the judge's HEAD")
     env = identity.get("env") or {}
     if env.get("CUDA_LAUNCH_BLOCKING") not in (None, "", "0"):
         findings.add("DIAGNOSTIC", f"{where}: CUDA_LAUNCH_BLOCKING={env['CUDA_LAUNCH_BLOCKING']}")
@@ -845,8 +853,18 @@ def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
     return all(sum(v[i] for v in y.values()) <= sum(v[i] for v in x.values()) for i in (0, 1))
 
 
-def compare_traces(a, b, rules, required):
-    """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart."""
+def _pool_changes(a, b, declared):
+    """Contact pool counts (canonical JSON objects) that differ between two records, but for the ``declared`` ones."""
+    x, y = (json.loads(v) if isinstance(v, str) else v for v in (a, b))
+    if not isinstance(x, dict) or not isinstance(y, dict):
+        return [] if x == y else ["pool"]
+    return [f"pool.{k}" for k in sorted(set(x) | set(y)) if k not in declared and x.get(k) != y.get(k)]
+
+
+def compare_traces(a, b, rules, required, pool=()):
+    """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart.
+    ``pool`` names the contact pool counts a PR declares as changed; the published contact pairs and every other
+    count must be equal."""
     verdicts, problems = {}, []
     for key, steps in required.items():
         x, y = a["scenes"].get(key), b["scenes"].get(key)
@@ -863,7 +881,8 @@ def compare_traces(a, b, rules, required):
             continue
         verdict = {"verdict": "IDENTICAL"}
         for step, (ra, rb) in enumerate(zip(x["records"], y["records"], strict=True), 1):
-            fields = [f for f in ("state", "forces") if ra.get(f) != rb.get(f)]
+            fields = [f for f in ("state", "forces", "pairs") if ra.get(f) != rb.get(f)]
+            fields += _pool_changes(ra.get("pool"), rb.get("pool"), pool)
             sa, sb = ra["stats"], rb["stats"]
             for name in sorted(set(sa) | set(sb)):
                 applicable = [r for r in rules if r["field"] == name and _applies(r, sa)]
@@ -941,6 +960,11 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         # A removed segment renamed and declared wrapped would escape the totals of the restructuring.
         findings.add("REFUSED", f"{pr} declares both removed and wrapped graph segments")
         rules = []
+    pool = entry.get("pool", [])
+    if not isinstance(pool, list) or not set(pool) <= POOL_COUNTERS:
+        # Contact numbers are results; only how often they were computed may change without changing numerics.
+        findings.add("REFUSED", f"{pr} declares contact pool counts other than {sorted(POOL_COUNTERS)}: {pool!r}")
+        pool = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")
@@ -955,7 +979,7 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         findings.add("REFUSED", "parent and child traces were not taken with the same, recorded trace tool")
     _trace_identity(trace_tool, "parent", parent, None, findings)
     _trace_identity(trace_tool, "child", child, parent, findings)
-    verdicts, problems = compare_traces(parent, child, rules, required)
+    verdicts, problems = compare_traces(parent, child, rules, required, pool)
     for problem in problems:
         findings.add("FAIL", problem)
     perturbed_sha = None

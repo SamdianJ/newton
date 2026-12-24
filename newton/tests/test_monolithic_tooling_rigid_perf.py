@@ -24,8 +24,8 @@ from newton.tests.test_monolithic_tooling_perf_acceptance import (
     QUICK_PATH,
     sample,
 )
+from scripts.monolithic_reference import cloth_perf_cases, perf_sample, rigid_cost_breakdown, rigid_perf_cases
 from scripts.monolithic_reference import perf_acceptance as pa
-from scripts.monolithic_reference import perf_sample, rigid_cost_breakdown, rigid_perf_cases
 from scripts.monolithic_reference import tet_bitwise_trace as trace
 
 PAIRS = [
@@ -173,6 +173,63 @@ class TestRigidTiming(unittest.TestCase):
         self.assertTrue(any("dirty checkout" in m for m in dirty))
         other = judge(lambda s: s["identity"].update(rigid_fixture_sha256="0" * 64))
         self.assertTrue(any("rigid_drop_scenes_v1.json differs" in m for m in other))
+
+
+class TestClothTiming(unittest.TestCase):
+    """The ``cloth`` timing kind of stage P13: the same window logic on ``cloth_perf_cases``."""
+
+    def test_cloth_kind_times_a_completed_window(self):
+        item = {"kind": "cloth", "case": "stack-small", "precision": "fp64", "steps": 2, "device": "cpu"}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(perf_sample, "gpu_state", lambda: {"other_compute_apps": []}),
+        ):
+            with self.assertRaisesRegex(ValueError, "stack-small is not one of the timed cases"):
+                perf_sample.run_cloth(item, Path(folder), 0.0, [])
+            with patch.object(cloth_perf_cases, "TIMED", ("stack-small",)):
+                m = perf_sample.run_cloth(item, Path(folder), 0.0, [])
+        self.assertEqual((m["expected_steps"], m["warmup_steps"], m["steps"]), (2, 2, 2))
+        self.assertEqual(m["gates"], {"warmup": "PASS", "measured": "PASS", "status": "PASS"})
+        self.assertEqual((m["precision"], m["graph"], m["pcg_mode"]), ("fp64", False, "production"))
+        self.assertEqual(len(m["boundaries"]), 4)
+
+    def test_window_restarts_from_the_same_state(self):
+        run = cloth_perf_cases.build("stack-small", "cpu", "fp64", False)
+        run.step()
+        first = run.state.particle_q.numpy().copy()
+        run.reset()
+        run.step()
+        np.testing.assert_array_equal(run.state.particle_q.numpy(), first)
+        self.assertEqual(run.steps, cloth_perf_cases.default_steps("stack-small"))
+
+    def test_judge_refuses_a_cloth_sample_with_another_recipe(self):
+        folder = cloth_perf_cases.FIXTURES
+        names = cloth_perf_cases.fixtures("stack-sphere")
+        files = {QUICK_PATH: QUICK, PR_PATH: PR_CASES}
+        files.update({f"{pa.FIXTURES}/{name}": (folder / name).read_bytes() for name in names})
+        spec = {"kind": "cloth", "case": "stack-sphere", "precision": "fp32", "steps": 10}
+        run = {"checkouts": {"B": {"path": "/ckB", "head": B_HEAD}}, "tools": {}, "caches": {}}
+
+        def judge(recorded):
+            s = sample(spec, "B", B_HEAD, 1.0, 1, "/cacheB")
+            run["tools"]["perf_sample"] = s["identity"]["tool_sha256"]
+            s["identity"]["cloth_fixture_sha256"] = recorded
+            s["measurement"]["counts"] = {"stopped_steps": 13, "hard_failures": 0}
+            findings = pa.Findings()
+            with patch.object(pa, "committed", files.get):
+                pa.check_sample(
+                    s, {"before": [], "after": []}, spec, "B", run, {"cpu_contention": CPU_LIMITS}, findings, "w"
+                )
+            return findings.items["REFUSED"]
+
+        recorded = perf_sample.cloth_fixtures()
+        self.assertLessEqual(set(names), set(recorded))
+        self.assertEqual(judge(recorded), [])
+        for name in names:
+            refused = judge({**recorded, name: "0" * 64})
+            self.assertEqual(len(refused), 1)
+            self.assertIn(f"{name} differs", refused[0])
+        self.assertEqual(len(judge(None)), 2)
 
 
 class TestRigidCostBreakdown(unittest.TestCase):

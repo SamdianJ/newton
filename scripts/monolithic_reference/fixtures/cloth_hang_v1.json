@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 E2: a square sheet held at two corners, released flat and at rest. Same mesh pattern, material and solver options as the 2026-12-24 cost profile (hang10 to hang64).",
+  "dt_s": 0.005,
+  "duration_s": 2.0,
+  "geometry_search_distance_m": 0.003,
+  "cloth": {"width_m": 0.3},
+  "material": {
+    "membrane_lambda_N_m": 0.0,
+    "membrane_mu_N_m": 500.0,
+    "bending_alpha_N_m": 0.0,
+    "bending_beta_N_m": 1e-05,
+    "thickness_m": 0.0005,
+    "surface_density_kg_m2": 0.15
+  },
+  "solver": {
+    "friction_velocity_scale": 0.001,
+    "newton_max_iterations": 20,
+    "linear_max_iterations": 2000,
+    "linear_tolerance": 0.0001,
+    "publish_policy": "current_iterate"
+  }
+}

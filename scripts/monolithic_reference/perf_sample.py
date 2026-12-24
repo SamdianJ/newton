@@ -15,9 +15,9 @@ window timed from the frozen snapshot, with the frozen gates of both phases. A `
 ``run_pr_e2e.run_case`` twice in this process, the first run as warm-up, and times the second by synchronized
 ``SolverMonolithic.step`` calls. A ``rigid`` item (spike S-008) builds a ``rigid_perf_cases`` case, runs a whole
 warm-up window and times the same window from t = 0 on the same solver, with completion as its gate
-(``run_rigid``). All kinds record the GPU-idle query, temperature, clocks and power at every phase boundary and
-the Warp module builds of each phase. ``--delay-ms`` sleeps inside every timed step: the timing
-negative control, never an acceptance sample.
+(``run_rigid``). A ``cloth`` item (stage P13) does the same with a ``cloth_perf_cases`` case. All kinds record the
+GPU-idle query, temperature, clocks and power at every phase boundary and the Warp module builds of each phase.
+``--delay-ms`` sleeps inside every timed step: the timing negative control, never an acceptance sample.
 
 The step time of this host-bound solver also moves with CPU work that ``nvidia-smi`` does not show. Each phase end
 records the CPU the rest of the machine used during the phase (``foreign_cpu``): the total in cores from
@@ -53,6 +53,13 @@ SCENE_MODULES = (
     "rigid_perf_cases",
     "rigid_scenes",
     "rigid_stack_scene",
+    "cloth_perf_cases",
+    "run_cloth_stack",
+    "run_cloth_hang",
+    "run_cloth_contact",
+    "cloth_contact_run",
+    "cloth_contact_method",
+    "material_recipes",
 )
 ENV_FLAGS = ("CUDA_LAUNCH_BLOCKING", "WARP_CACHE_PATH", "CUDA_VISIBLE_DEVICES", "PYTHONPATH")
 #: Environment variables that can change timing; every one with these prefixes is recorded.
@@ -199,6 +206,14 @@ def source_hashes(root):
     return {str(p.relative_to(root)): sha256(p) for p in paths}
 
 
+def cloth_fixtures():
+    """sha256 of the recipes and contact methods of the timed cloth cases, by file name."""
+    from scripts.monolithic_reference import cloth_perf_cases  # noqa: PLC0415
+
+    names = sorted({name for case in cloth_perf_cases.TIMED for name in cloth_perf_cases.fixtures(case)})
+    return {name: sha256(cloth_perf_cases.FIXTURES / name) for name in names}
+
+
 def identity(checkout):
     """Where ``newton`` and the scene modules were imported from, and what the checkout holds."""
     import warp as wp  # noqa: PLC0415
@@ -231,6 +246,7 @@ def identity(checkout):
         "quick_manifest_sha256": sha256(fixtures / "quick_cases_v1.json"),
         "pr_manifest_sha256": sha256(fixtures / "pr_e2e_cases_frozen_v1.json"),
         "rigid_fixture_sha256": sha256(fixtures / "rigid_drop_scenes_v1.json"),
+        "cloth_fixture_sha256": cloth_fixtures(),
         "asset_root": str(data.resolve()),
         "asset_manifest_sha256": sha256(manifest) if manifest.is_file() else None,
         "frozen_inputs_sha256": sha256(inputs) if inputs.is_file() else None,
@@ -421,12 +437,12 @@ def run_pr_e2e(item, output, delay_ms, boundaries):
     }
 
 
-#: Publication labels of a rigid window, as the pr cases count them.
-RIGID_LABELS = ("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE")
+#: Publication labels of a rigid or cloth window, as the pr cases count them.
+WINDOW_LABELS = ("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE")
 
 
-def _rigid_window(run, steps, *, timed, delay_ms, timing):
-    """``steps`` synchronized steps of a rigid case from t = 0; stops after a rolled-back step. Returns the
+def _window(run, steps, *, timed, delay_ms, timing):
+    """``steps`` synchronized steps of a rigid or cloth case from t = 0; stops after a rolled-back step. Returns the
     publication counts and whether a contact evaluation was incomplete."""
     import warp as wp  # noqa: PLC0415
 
@@ -434,7 +450,7 @@ def _rigid_window(run, steps, *, timed, delay_ms, timing):
 
     solver = run.solver
     run.reset()
-    counts, tainted = dict.fromkeys(RIGID_LABELS, 0), False
+    counts, tainted = dict.fromkeys(WINDOW_LABELS, 0), False
     for _ in range(steps):
         captures = capture_count(solver)
         wp.synchronize_device(solver.model.device)
@@ -459,12 +475,26 @@ def _rigid_window(run, steps, *, timed, delay_ms, timing):
 
 
 def run_rigid(item, output, delay_ms, boundaries):
-    """A ``rigid_perf_cases`` case (S-008): build and run a whole warm-up window, then time the same window from
-    t = 0 on the same solver by synchronized steps. ``item["steps"]`` (at most the case's full length) is the
-    window. The window's gate is completion: every step published, none rolled back, no incomplete contact
-    evaluation; a rigid case has no frozen physical gate here."""
+    """A ``rigid_perf_cases`` case (S-008), timed by ``_run_from_start``."""
     from scripts.monolithic_reference import rigid_perf_cases  # noqa: PLC0415
 
+    return _run_from_start(rigid_perf_cases.build, item, delay_ms, boundaries)
+
+
+def run_cloth(item, output, delay_ms, boundaries):
+    """A ``cloth_perf_cases`` case (P13), timed by ``_run_from_start``; only the cases that can start again."""
+    from scripts.monolithic_reference import cloth_perf_cases  # noqa: PLC0415
+
+    if item["case"] not in cloth_perf_cases.TIMED:
+        raise ValueError(f"cloth item {item['case']} is not one of the timed cases {list(cloth_perf_cases.TIMED)}")
+    return _run_from_start(cloth_perf_cases.build, item, delay_ms, boundaries)
+
+
+def _run_from_start(build, item, delay_ms, boundaries):
+    """Build a case and run a whole warm-up window, then time the same window from t = 0 on the same solver by
+    synchronized steps. ``item["steps"]`` (at most the case's full length) is the window. The window's gate is
+    completion: every step published, none rolled back, no incomplete contact evaluation; the timing judges no
+    physical gate of the case."""
     device = item.get("device", "cuda:0")
     counter, timing = BuildCounter(), {"seconds": [], "captures": 0}
     patches = counter.install()
@@ -472,14 +502,14 @@ def run_rigid(item, output, delay_ms, boundaries):
         p.start()
     try:
         boundary(counter, boundaries)
-        run = rigid_perf_cases.build(item["case"], device, item["precision"], graph=device.startswith("cuda"))
+        run = build(item["case"], device, item["precision"], graph=device.startswith("cuda"))
         steps = int(item["steps"])
         if not 1 <= steps <= run.steps:
-            raise ValueError(f"rigid item {item['case']}: {steps} steps, the case has 1 to {run.steps}")
-        phases = {"warmup": _rigid_window(run, steps, timed=False, delay_ms=0.0, timing=timing)}
+            raise ValueError(f"{item['kind']} item {item['case']}: {steps} steps, the case has 1 to {run.steps}")
+        phases = {"warmup": _window(run, steps, timed=False, delay_ms=0.0, timing=timing)}
         boundary(counter, boundaries)
         boundary(counter, boundaries)
-        phases["measured"] = _rigid_window(run, steps, timed=True, delay_ms=delay_ms, timing=timing)
+        phases["measured"] = _window(run, steps, timed=True, delay_ms=delay_ms, timing=timing)
         boundary(counter, boundaries)
     finally:
         for p in reversed(patches):
@@ -512,7 +542,7 @@ def run_rigid(item, output, delay_ms, boundaries):
     }
 
 
-KINDS = {"quick": run_quick, "pr_e2e": run_pr_e2e, "rigid": run_rigid}
+KINDS = {"quick": run_quick, "pr_e2e": run_pr_e2e, "rigid": run_rigid, "cloth": run_cloth}
 SOLVER = "newton/_src/solvers/monolithic/"
 
 

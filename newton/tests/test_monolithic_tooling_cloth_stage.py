@@ -1,0 +1,560 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Judge of the P13 cloth stage runs: one refusal per binding, the physical gates and the negative controls."""
+
+import argparse
+import contextlib
+import dataclasses
+import hashlib
+import io
+import json
+import shutil
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from scripts.monolithic_reference import cloth_contact_run, cloth_perf_cases, feature_verdict, run_cloth_hang
+from scripts.monolithic_reference import cloth_stage_criteria as criteria
+from scripts.monolithic_reference import tet_bitwise_trace as trace
+from scripts.monolithic_reference.cloth_contact_geometry import inspect_geometry
+from scripts.monolithic_reference.run_cloth_contact import _grid
+
+HEAD = "ab12cd34" + "0" * 32
+STEPS = 30
+DT = 0.002
+ZERO_COUNTS = {"shape_evaluations": 2, "shape_dropped": 0, "query_dropped": 0, "cloth_evaluations": 2}
+ZERO_COUNTS.update(peak_requested=9, cloth_dropped=0, cloth_overflow=0)
+STACK_LIMITS = {
+    "hard_failures": {"max": 0},
+    "stopped_steps": {"max": 1},
+    "contact_drops": {"max": 0},
+    "inter_events_max": {"max": 0},
+    "self_events_max": {"max": 0},
+    "settled_inter_events": {"max": 0},
+    "settled_self_events": {"max": 0},
+    "area_ratio_min": {"min": 0.9},
+    "area_ratio_max": {"max": 1.1},
+    "settled_kinetic_energy_J": {"max": 1e-6},
+    "momentum_imbalance": {"max": 0.01},
+    "support_error": {"max": 0.01},
+    "support_lateral": {"max": 0.01},
+}
+HANG_LIMITS = {
+    "hard_failures": {"max": 0},
+    "stopped_steps": {"max": 0},
+    "self_events_max": {"max": 0},
+    "area_ratio_min": {"min": 0.9},
+    "area_ratio_max": {"max": 1.1},
+    "held_drift_m": {"max": 1e-6},
+    "corner_imbalance": {"max": 0.01},
+    "corner_share": {"max": 0.01},
+    "energy_increase": {"max": 1e-6},
+}
+
+
+def identity(newton_path=None, *inputs):
+    return {
+        "source_sha": HEAD,
+        "tree": "7" * 40,
+        "clean": True,
+        "code_sha256": "8" * 64,
+        "newton": "newton/__init__.py",
+        "inputs": {p.name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in inputs if p is not None},
+    }
+
+
+def seal(folder):
+    """Rewrite the file inventory after a change, as a consistent record would carry it."""
+    names = sorted(p.name for p in folder.iterdir() if p.is_file() and p.name != "files.sha256")
+    (folder / "files.sha256").write_text("".join(f"{criteria.digest(folder / n)}  {n}\n" for n in names))
+
+
+def edit(folder, name, change):
+    """Apply ``change`` to a JSON or JSON-lines file of a record and seal the record."""
+    path = folder / name
+    if name.endswith(".jsonl"):
+        rows = criteria.rows_of(path)
+        rows = change(rows) or rows
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    else:
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+    seal(folder)
+
+
+def write_stack(folder, *, crossing=(), support=1.0, method="point-cloud", device="cuda:0"):
+    """A resting two-layer sheet record as ``cloth_contact_run.execute`` writes it: the layers lie still 10 mm apart
+    and the contact force carries ``support`` of the weight. In the steps of ``crossing`` the upper layer dips
+    through the lower one."""
+    folder.mkdir(parents=True)
+    fixtures = criteria.FIXTURES
+    recipe = json.loads((fixtures / "cloth_stack_sphere_v1.json").read_text())
+    config = json.loads((fixtures / criteria.POINT_CLOUD).read_text()) if method != "off" else None
+    sheet, faces = _grid(3, 3, 0.4, 0.4)
+    reference = np.vstack([sheet, sheet + [0, 0, 0.01]])
+    triangles = np.vstack([faces, faces + len(sheet)])
+    owners, thickness = np.repeat([0, 1], len(faces)), np.full(len(triangles), 5e-4)
+    masses = criteria.vertex_masses(reference, triangles, recipe["material"]["surface_density_kg_m2"])
+    x = np.repeat(reference[None], STEPS, axis=0)
+    for step in crossing:
+        x[step - 1, len(sheet)] -= [0, 0, 0.05]
+    force = np.zeros_like(x)
+    force[:, :, 2] = support * masses * 9.81
+    np.savez(folder / "states-0000.npz", step=np.arange(1, STEPS + 1), x=x, v=np.zeros_like(x), particle_force=force)
+    np.savez(folder / "mesh.npz", reference=reference, triangles=triangles, owners=owners, thicknesses=thickness)
+    rows, quality = [], []
+    for step in range(1, STEPS + 1):
+        rows.append(
+            {
+                "request": step - 1,
+                "requested_dt_s": DT,
+                "publication_status": "CONVERGED",
+                "stats_fresh": True,
+                "generation": step,
+                "force_generation": step,
+                "status": "success",
+                "contact_counts": ZERO_COUNTS if method != "off" else None,
+                "area_ratio_min": 1.0,
+                "area_ratio_max": 1.0,
+                "kinetic_energy_J": 0.0,
+            }
+        )
+        frame = {"step": step, "geometry_checked": step == 1 or step % criteria.STRIDE == 0 or step == STEPS}
+        if frame["geometry_checked"]:
+            frame.update(inspect_geometry(x[step - 1], triangles, owners, thickness, search_distance=0.003))
+        quality.append(frame)
+    for name, lines in (("steps.jsonl", rows), ("quality.jsonl", quality)):
+        (folder / name).write_text("".join(json.dumps(cloth_contact_run._plain(line)) + "\n" for line in lines))
+    inputs = [fixtures / "cloth_stack_sphere_v1.json", *([fixtures / criteria.POINT_CLOUD] if config else [])]
+    manifest = {
+        "identity": identity(None, *inputs),
+        "identity_end": identity(None, *inputs),
+        "source": str(criteria.ROOT),
+        "source_sha": HEAD,
+        "git_status": "",
+        "source_files_changed_during_run": [],
+        "environment": {"newton": str(criteria.ROOT / "newton/__init__.py")},
+        "device": device,
+        "dt_s": DT,
+        "planned_steps": STEPS,
+        "arguments": {
+            "recipe": str(inputs[0]),
+            "method": method,
+            "method_config": str(inputs[1]) if config else None,
+            "device": device,
+            "precision": "fp32",
+            "use_cuda_graph": True,
+            "max_steps": None,
+            "geometry_stride": criteria.STRIDE,
+            "output": str(folder),
+        },
+        "scene": {"recipe": recipe, "method_config": config, "gravity_m_s2": [0, 0, -9.81]},
+    }
+    summary = {
+        "status": "COMPLETE",
+        "error": None,
+        "planned_steps": STEPS,
+        "published_steps": STEPS,
+        "attempted_requests": STEPS,
+        "publication_counts": {"CONVERGED": STEPS, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 0},
+        "observer_errors": [],
+    }
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    (folder / "summary.json").write_text(json.dumps(summary))
+    seal(folder)
+    return folder
+
+
+class TestClothStageCriteria(unittest.TestCase):
+    """A synthetic resting stack record and its method-off control, judged as item E1."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.base.cleanup)
+        root = Path(cls.base.name)
+        write_stack(root / "good")
+        write_stack(root / "off", method="off", crossing=range(20, STEPS + 1))
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        for name in ("good", "off"):
+            shutil.copytree(Path(self.base.name) / name, self.root / name)
+        self.run_dir, self.control = self.root / "good", self.root / "off"
+        self.gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": {"limits": STACK_LIMITS}}}
+        item = dataclasses.replace(criteria.ITEMS["E1"], steps=STEPS)
+        gate_file = self.root / criteria.FROZEN
+        gate_file.write_text("{}")
+        for context in (
+            patch.dict(criteria.ITEMS, {"E1": item}),
+            patch.object(criteria, "run_identity", identity),
+            patch.object(criteria, "load_gates", lambda: (self.gates, gate_file)),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def judge(self, control=True):
+        return criteria.judge("E1", self.run_dir, self.control if control else None)
+
+    def refused(self, text):
+        record = self.judge()
+        self.assertEqual(record["verdict"], "REFUSED", record["reasons"])
+        self.assertIn(text, record["reasons"][0])
+
+    def test_clean_run_with_its_control_passes(self):
+        record = self.judge()
+        self.assertEqual((record["verdict"], record["reasons"]), ("PASS", []))
+        self.assertEqual(set(record["gates"]), set(criteria.HARD["stack"]))
+        self.assertEqual(record["run"]["source_sha"], HEAD)
+        control = record["control"]
+        self.assertEqual((control["source_sha"], control["changes"]), (HEAD, {"method": "off"}))
+        self.assertEqual(control["failed"], ["inter_events_max", "settled_inter_events"])
+
+    def test_verdict_records_judge_digest(self):
+        judge = self.judge()["judge"]
+        self.assertEqual(judge["sha256"], criteria.digest(criteria.TOOL))
+        self.assertTrue(judge["newton"].endswith("newton/__init__.py"))
+
+    def test_dirty_tree_is_refused(self):
+        with patch.object(criteria, "run_identity", lambda *a: {**identity(*a), "clean": False}):
+            self.refused("the judge runs from a dirty tree")
+        edit(self.run_dir, "manifest.json", lambda m: m.update(git_status=" M newton/x.py"))
+        self.refused("dirty tree")
+
+    def test_other_commit_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["identity"].update(source_sha="f" * 40))
+        self.refused("identity differs from the judge's checkout in ['source_sha']")
+
+    def test_source_change_during_run_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m.update(source_files_changed_during_run=["newton/x.py"]))
+        self.refused("source changed during the run")
+
+    def test_missing_end_identity_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m.pop("identity_end"))
+        self.refused("end identity is missing")
+
+    def test_foreign_newton_import_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["environment"].update(newton="/other/newton/__init__.py"))
+        self.refused("imported from outside")
+
+        def foreign(*args):
+            raise RuntimeError("Newton imported outside the tested checkout")
+
+        with patch.object(criteria, "run_identity", foreign):
+            self.refused("outside the tested checkout")
+
+    def test_modified_recipe_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["scene"]["recipe"]["solver"].update(contact_stiffness=1.0))
+        self.refused("recorded recipe")
+
+    def test_method_mismatch_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["scene"]["method_config"].update(radius=0.02))
+        self.refused("contact method is not the committed one")
+
+    def test_missing_method_sidecar_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["arguments"].update(method_config=None))
+        self.refused("the method and its configuration file disagree")
+
+    def test_unrecorded_flag_is_refused(self):
+        edit(self.run_dir, "manifest.json", lambda m: m["arguments"].pop("use_cuda_graph"))
+        self.refused("['use_cuda_graph']")
+        edit(self.run_dir, "manifest.json", lambda m: m["arguments"].update(use_cuda_graph=True, fast_mode=True))
+        self.refused("['fast_mode']")
+
+    def test_missing_step_is_refused(self):
+        edit(self.run_dir, "steps.jsonl", lambda rows: rows[:9] + rows[10:])
+        self.refused("step 10 is missing")
+
+    def test_missing_frame_is_refused(self):
+        with np.load(self.run_dir / "states-0000.npz") as data:
+            kept = {name: np.delete(data[name], 9, axis=0) for name in data}
+        np.savez(self.run_dir / "states-0000.npz", **kept)
+        self.refused("states-0000.npz is missing or differs")
+        seal(self.run_dir)
+        self.refused("saved frames are not the published steps")
+
+    def test_missing_geometry_frame_is_refused(self):
+        edit(self.run_dir, "quality.jsonl", lambda rows: rows[24].update(geometry_checked=False))
+        self.refused("geometry of step 25 was not inspected")
+
+    def test_truncated_run_is_refused(self):
+        edit(self.run_dir, "summary.json", lambda s: s.update(status="PARTIAL"))
+        self.refused("truncated run")
+
+    def test_hard_failure_fails(self):
+        """A rolled-back last step is a failed gate, not an unreadable record."""
+
+        def fail(rows):
+            rows[-1].update(publication_status="HARD_FAILURE", stats_fresh=True, status="contact_overflow")
+
+        edit(self.run_dir, "steps.jsonl", fail)
+        with np.load(self.run_dir / "states-0000.npz") as data:
+            kept = {name: data[name][:-1] for name in data}
+        np.savez(self.run_dir / "states-0000.npz", **kept)
+        edit(self.run_dir, "quality.jsonl", lambda rows: [*rows[:-2], {**rows[-1], "step": STEPS - 1}])
+        counts = {"CONVERGED": STEPS - 1, "STOPPED_ACCEPTED": 0, "HARD_FAILURE": 1}
+        update = {"status": "HARD_FAILURE", "error": "overflow", "published_steps": STEPS - 1}
+        edit(self.run_dir, "summary.json", lambda s: s.update(publication_counts=counts, **update))
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL", record["reasons"])
+        self.assertIs(record["gates"]["hard_failures"]["pass"], False)
+
+    def test_modified_gates_are_refused(self):
+        with patch.object(criteria, "FIXTURES", self.root), patch.object(criteria, "ROOT", self.root):
+            (self.root / criteria.FROZEN).write_text(json.dumps(self.gates))
+            with (
+                patch.object(criteria, "committed", lambda path: b"other"),
+                self.assertRaisesRegex(criteria.Refused, "not the file committed at HEAD"),
+            ):
+                LOAD_GATES()
+            with patch.object(criteria, "committed", lambda path: path.read_bytes()):
+                self.assertEqual(LOAD_GATES()[0], self.gates)
+                (self.root / criteria.FROZEN).write_text(json.dumps({**self.gates, "status": "DRAFT"}))
+                with self.assertRaisesRegex(criteria.Refused, "status 'DRAFT'"):
+                    LOAD_GATES()
+                (self.root / criteria.FROZEN).unlink()
+                with self.assertRaisesRegex(criteria.Refused, "no gate file"):
+                    LOAD_GATES()
+
+    def test_draft_gates_never_pass(self):
+        self.gates["status"] = "DRAFT"
+        record = self.judge()
+        self.assertEqual((record["verdict"], record["reasons"]), ("DIAGNOSTIC", ["the limits are a draft"]))
+
+    def test_nonacceptance_config_never_passes(self):
+        changes = {
+            "precision": "fp64",
+            "use_cuda_graph": False,
+            "geometry_stride": 5,
+        }
+        for name, value in changes.items():
+            with self.subTest(name):
+                shutil.rmtree(self.run_dir)
+                shutil.copytree(Path(self.base.name) / "good", self.run_dir)
+                edit(self.run_dir, "manifest.json", lambda m, n=name, v=value: m["arguments"].update({n: v}))
+                if name == "geometry_stride":
+                    self.refused("was not inspected as planned")
+                    continue
+                record = self.judge()
+                self.assertEqual(record["verdict"], "DIAGNOSTIC")
+                self.assertIn(name, record["reasons"][0])
+        edit(self.run_dir, "manifest.json", lambda m: (m.update(device="cpu"), m["arguments"].update(device="cpu")))
+        edit(self.run_dir, "manifest.json", lambda m: m["arguments"].update(geometry_stride=criteria.STRIDE))
+        self.assertEqual(self.judge()["verdict"], "DIAGNOSTIC")
+
+    def test_missing_hard_gate_is_fail(self):
+        limits = {k: v for k, v in STACK_LIMITS.items() if k != "support_error"}
+        self.gates["items"]["E1"] = {"limits": limits}
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertIn("support_error", record["reasons"][0])
+
+    def test_run_without_a_control_is_diagnostic(self):
+        record = self.judge(control=False)
+        self.assertEqual((record["verdict"], record["reasons"]), ("DIAGNOSTIC", ["no negative control was given"]))
+
+    def test_control_that_passes_is_an_error(self):
+        shutil.rmtree(self.control)
+        write_stack(self.control, method="off")
+        self.refused("do not see the change")
+
+    def test_control_from_other_commit_is_refused(self):
+        def other(manifest):
+            manifest["identity"]["source_sha"] = manifest["identity_end"]["source_sha"] = "e" * 40
+
+        edit(self.control, "manifest.json", other)
+        self.refused("identity differs from the judge's checkout")
+
+    def test_control_with_another_change_is_refused(self):
+        edit(self.control, "manifest.json", lambda m: m["arguments"].update(precision="fp64"))
+        self.refused("the control differs from the acceptance configuration")
+
+    def test_layer_crossing_is_detected(self):
+        shutil.rmtree(self.run_dir)
+        write_stack(self.run_dir, crossing=(25,))
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertGreater(record["values"]["inter_events_max"], 0)
+        self.assertGreater(record["values"]["settled_inter_events"], 0)
+
+    def test_support_load_balances_weight(self):
+        self.assertLess(self.judge()["values"]["support_error"], 1e-12)
+        shutil.rmtree(self.run_dir)
+        write_stack(self.run_dir, support=0.95)
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertAlmostEqual(record["values"]["support_error"], 0.05)
+        # Nothing accelerates the sheets, so the missing 5 % also breaks their momentum balance.
+        self.assertAlmostEqual(record["values"]["momentum_imbalance"], 0.05)
+
+    def test_dropped_contacts_fail(self):
+        edit(
+            self.run_dir, "steps.jsonl", lambda rows: rows[4].update(contact_counts={**ZERO_COUNTS, "cloth_dropped": 2})
+        )
+        record = self.judge()
+        self.assertEqual((record["verdict"], record["values"]["contact_drops"]), ("FAIL", 2))
+        edit(self.run_dir, "steps.jsonl", lambda rows: rows[4].update(contact_counts={}))
+        record = self.judge()
+        self.assertEqual((record["verdict"], record["values"]["contact_drops"]), ("FAIL", None))
+
+    def test_feature_verdict_reads_the_stage_verdict(self):
+        path = self.root / "verdict.json"
+        expect = {"source_sha": HEAD, "precision": "fp32", "device": "cuda:0"}
+        for control, status in ((True, "PASS"), (False, "ERROR")):
+            path.write_text(json.dumps(self.judge(control)))
+            record = feature_verdict.verdict("cloth-stage", path, expect)
+            self.assertEqual(record["status"], status, record["reason"])
+        self.gates["items"]["E1"] = {"limits": {**STACK_LIMITS, "support_error": {"max": -1.0}}}
+        path.write_text(json.dumps(self.judge()))
+        self.assertEqual(feature_verdict.verdict("cloth-stage", path, expect)["status"], "FAIL")
+        path.write_text(json.dumps(self.judge()))
+        self.assertEqual(
+            feature_verdict.verdict("cloth-stage", path, {**expect, "source_sha": "0" * 40})["status"], "ERROR"
+        )
+
+
+LOAD_GATES = criteria.load_gates
+
+
+class TestClothHangCriteria(unittest.TestCase):
+    """Corner forces and energy of a short solver run, from the independent shell energy."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.base.cleanup)
+        recipe = json.loads((criteria.FIXTURES / cloth_perf_cases.HANG_RECIPE).read_text())
+        # The CPU runs every scheduled PCG iteration; a 4 x 4 sheet needs far fewer than the recipe allows.
+        recipe["solver"]["linear_max_iterations"] = 120
+        recipe["duration_s"] = 12 * recipe["dt_s"]
+        cls.item = dataclasses.replace(criteria.ITEMS["E2-40"], steps=12, arguments={"cells": 4, "held_corners": 2})
+        cls.recipe = Path(cls.base.name) / "recipe.json"
+        cls.recipe.write_text(json.dumps(recipe))
+        cls.values = {}
+        for held in (2, 1):
+            folder = Path(cls.base.name) / f"held{held}"
+            parser = argparse.ArgumentParser()
+            cloth_contact_run.add_arguments(parser)
+            args = parser.parse_args(["--recipe", str(cls.recipe), "--output", str(folder)])
+            with (
+                patch.object(cloth_contact_run, "run_identity", identity),
+                patch.object(cloth_contact_run, "end_identity", identity),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                code = cloth_contact_run.execute(
+                    lambda held=held: run_cloth_hang.ClothHangScene(recipe, cells=4, held_corners=held), args
+                )
+            assert code == 0
+            manifest = json.loads((folder / "manifest.json").read_text())
+            summary = json.loads((folder / "summary.json").read_text())
+            rows, quality = (criteria.rows_of(folder / f"{n}.jsonl") for n in ("steps", "quality"))
+            counts, published = criteria.check_rows(rows, quality, summary, 0.005, criteria.STRIDE)
+            record = (folder, manifest, cls.item, rows, quality, counts, published)
+            cls.values[held] = criteria.measure(*record)
+            if held == 2:
+                # The same motion judged with a sheet 10 % stiffer than the one that was simulated.
+                manifest["scene"]["recipe"]["material"]["membrane_mu_N_m"] *= 1.1
+                cls.stiffer = criteria.measure(*record)
+
+    def test_corner_reactions_balance_weight(self):
+        gates = criteria.judge_values(self.values[2], self.item, {"limits": HANG_LIMITS})
+        self.assertEqual({k: g["pass"] for k, g in gates.items()}, dict.fromkeys(criteria.HARD["hang"], True), gates)
+        self.assertEqual(self.values[2]["held_drift_m"], 0.0)
+
+    def test_wrong_corner_force_breaks_the_balance(self):
+        self.assertGreater(self.stiffer["corner_imbalance"], 3 * HANG_LIMITS["corner_imbalance"]["max"])
+
+    def test_released_corner_fails_its_gates(self):
+        gates = criteria.judge_values(self.values[1], self.item, {"limits": HANG_LIMITS})
+        for name in self.item.control[1]:
+            self.assertIs(gates[name]["pass"], False, name)
+
+    def test_grid_is_symmetric_and_invalid_input_is_refused(self):
+        points, faces = run_cloth_hang.cross_grid(4, 0.3)
+        self.assertEqual((points.shape, faces.shape), ((25, 3), (32, 3)))
+        normals = np.cross(points[faces[:, 1]] - points[faces[:, 0]], points[faces[:, 2]] - points[faces[:, 0]])
+        self.assertTrue(np.all(normals[:, 2] > 0))
+        for cells, width in ((1, 0.3), (4.0, 0.3), (4, 0.0), (4, float("nan"))):
+            with self.assertRaises(ValueError):
+                run_cloth_hang.cross_grid(cells, width)
+        recipe = json.loads(self.recipe.read_text())
+        with self.assertRaisesRegex(ValueError, "one or two held corners"):
+            run_cloth_hang.ClothHangScene(recipe, cells=4, held_corners=3)
+        with self.assertRaisesRegex(ValueError, "integral planned step count"):
+            run_cloth_hang.ClothHangScene({**recipe, "duration_s": 0.0123}, cells=4)
+
+
+class TestClothTraceScenes(unittest.TestCase):
+    """Activity rules of the cloth bitwise traces."""
+
+    def trace(self, activity, *, rolled_back_at=None):
+        """Trace a mock sphere stack whose step ``i`` reports ``activity[i]``."""
+        steps = [dict(row) for row in activity]
+
+        def factory(device, precision, graph):
+            solver = types.SimpleNamespace(_step_generation=0, last_stats=None)
+
+            def advance():
+                solver._step_generation += 1
+                back = solver._step_generation == rolled_back_at
+                solver.last_stats = types.SimpleNamespace(rolled_back=back, variational={})
+
+            return solver, types.SimpleNamespace(), advance, lambda stats: steps[solver._step_generation - 1]
+
+        with (
+            patch.dict(trace.SCENES, {"cloth-stack-sphere": (factory, "cloth")}),
+            patch.object(trace, "step_record", lambda solver, state: {"state": "s"}),
+            patch.object(trace, "state_array_names", lambda state: []),
+        ):
+            report = trace.trace(["cloth-stack-sphere"], len(steps), ["cuda:0"])
+        return report["scenes"]["cloth-stack-sphere/cuda:0/fp32"]
+
+    FULL = types.MappingProxyType(
+        {"cloth_contacts": 5, "shape_contacts": 3, "stopped_steps": 1, "retries": 1, "rejected_trials": 1}
+    )
+
+    def test_trace_with_every_activity_is_traced(self):
+        entry = self.trace([dict.fromkeys(self.FULL, 0), self.FULL])
+        self.assertEqual(entry["status"], "TRACED", entry.get("error"))
+        self.assertEqual(entry["activity"]["stopped_steps"], {"steps_active": 1, "steps": 2, "max": 1})
+
+    def test_trace_without_one_activity_is_inactive(self):
+        for name in self.FULL:
+            with self.subTest(name):
+                entry = self.trace([{**self.FULL, name: 0}] * 2)
+                self.assertEqual(entry["status"], "INACTIVE")
+                self.assertIn(f"{name} > 0 on 0 of 2 steps", entry["error"])
+
+    def test_cloth_trace_ends_at_a_rollback(self):
+        entry = self.trace([self.FULL] * 4, rolled_back_at=3)
+        self.assertEqual((entry["stopped_at_rollback"], len(entry["records"])), (3, 3))
+        # The activity of the rolled-back step does not count.
+        self.assertEqual(entry["activity"]["stopped_steps"]["steps_active"], 2)
+
+    def test_scene_tables_cover_every_case(self):
+        self.assertEqual(sorted(trace.CLOTH_SCENES.values()), sorted(cloth_perf_cases.CASES))
+        for name, case in trace.CLOTH_SCENES.items():
+            self.assertIn(name, trace.OPT_IN_SCENES)
+            for path, owner in trace.SCENE_INPUTS[name]:
+                self.assertTrue((criteria.ROOT / path).is_file(), path)
+                self.assertEqual(owner, "checkout")
+            if not case.startswith("hang"):
+                self.assertIn(("cloth_contacts", "any"), trace.REQUIRED_ACTIVITY[name])
+        self.assertEqual(trace.default_steps("cloth-stack-sphere", "cuda:0"), 750)
+        self.assertTrue(cloth_perf_cases.needs_cuda("stack-sphere-mesh"))
+        self.assertFalse(cloth_perf_cases.needs_cuda("stack-sphere"))
+        for call in (cloth_perf_cases.fixtures, cloth_perf_cases.needs_cuda):
+            with self.assertRaisesRegex(ValueError, "Unknown cloth case 'x'"):
+                call("x")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

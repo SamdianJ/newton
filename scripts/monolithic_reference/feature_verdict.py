@@ -31,7 +31,8 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
-  on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts.
+  on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts;
+- ``cloth-stage``: the verdict of ``cloth_stage_criteria judge`` (P13 E1 to E3); REFUSED and DIAGNOSTIC are ERROR.
 
 Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
 
@@ -210,6 +211,21 @@ def _cloth(data):
     return "FAIL", data.get("error") or f"run status {data.get('status')}", gates
 
 
+def _cloth_stage(data):
+    """``cloth-stage-verdict/1``: a refused or diagnostic record says nothing about the feature."""
+    gates = {}
+    for name, entry in (data.get("gates") or {}).items():
+        gate = entry if isinstance(entry, dict) else {}
+        limit = gate.get("limit")
+        gates[name] = _gate(gate.get("pass"), gate.get("value"), None if limit is None else json.dumps(limit))
+    verdict = data.get("verdict")
+    if data.get("schema") != "cloth-stage-verdict/1" or verdict not in ("PASS", "FAIL"):
+        return "ERROR", f"cloth stage verdict {verdict!r}: {data.get('reasons')}", gates
+    if verdict == "PASS" and not gates:
+        return "ERROR", "the cloth stage verdict lists no gate", gates
+    return verdict, None if verdict == "PASS" else str(data.get("reasons")), gates
+
+
 def _run_identity(data, path):
     """The run's source sha, precision, device and status as the result records them: top-level keys (tet, cable,
     admittance), the nested ``run`` of a floating-hand verdict, or the ``manifest.json`` beside a cloth summary."""
@@ -246,6 +262,7 @@ FAMILIES = {
     "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,
     "cloth-observation": _cloth,
+    "cloth-stage": _cloth_stage,
 }
 
 

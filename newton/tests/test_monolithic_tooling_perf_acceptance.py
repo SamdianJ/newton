@@ -970,7 +970,7 @@ class TestPerfNoise(unittest.TestCase):
         self.assertEqual(pa.noise([r.run("e1")])["verdict"], "REFUSED")
 
     def test_noise_suite_and_freeze_of_a_protocol_without_e1(self):
-        """Protocol v3 (S-008) names its one A/A suite "noise" and judges only E2: its runs give delta and freeze."""
+        """Protocols v3 (S-008) and v4 (P13) name their one A/A suite "noise": its runs give delta and freeze without an e1 suite."""
         data = draft()
         items = data["suites"]["e2"]["items"]
         data["suites"] = {
@@ -1044,6 +1044,38 @@ class TestPerfTrace(unittest.TestCase):
         child = trace(["s1", "s2"], [2, 3], head=CHILD)
         child["scenes"][CONFIG]["records"][1]["stats"]["linear_iterations"] = "7"
         self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
+
+    def with_contacts(self, report, pairs, **pool):
+        for record in report["scenes"][CONFIG]["records"]:
+            record.update(pairs=pairs, pool=json.dumps({"admitted": 4, "evaluation_generation": 9, **pool}))
+        return report
+
+    def test_contact_pairs_and_pool_counts_are_compared(self):
+        """Published contact pairs must match; only declared evaluation counters of the pool may change."""
+        self.parent = self.write("parent.json", self.with_contacts(trace(["s1", "s2"], [3, 4]), "p"))
+        perturbed = self.with_contacts(trace(["s1", "sX"], [3, 4]), "p")
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+
+        def child(pairs="p", **pool):
+            return self.judge(self.with_contacts(trace(["s1", "s2"], [2, 3], head=CHILD), pairs, **pool))
+
+        self.assertEqual(child()["verdict"], "IDENTICAL")
+        self.assertEqual(child(pairs="q")["verdict"], "DIFFERENT")
+        self.assertEqual(child(admitted=5)["verdict"], "DIFFERENT")
+        result = child(evaluation_generation=6)
+        self.assertEqual(result["verdict"], "DIFFERENT")
+        self.assertIn("pool.evaluation_generation", json.dumps(result["findings"]))
+        data = json.loads(self.declarations.read_text())
+        data["prs"]["PR-01"]["pool"] = ["evaluation_generation"]
+        self.declarations.write_text(json.dumps(data))
+        self.assertEqual(child(evaluation_generation=6)["verdict"], "IDENTICAL")
+        self.assertEqual(child(evaluation_generation=6, admitted=5)["verdict"], "DIFFERENT")
+        data["prs"]["PR-01"]["pool"] = ["admitted"]
+        self.declarations.write_text(json.dumps(data))
+        result = child(admitted=5)
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("contact pool counts other than", json.dumps(result["findings"]))
 
     def test_declared_delta_must_hold_exactly(self):
         result = self.judge(trace(["s1", "s2"], [1, 3], head=CHILD))
