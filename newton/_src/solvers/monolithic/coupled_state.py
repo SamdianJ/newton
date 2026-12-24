@@ -9,7 +9,7 @@ import warp as wp
 from ...sim import Model
 from . import state_checks
 from .articulation_state import ArticulationState
-from .material_inputs import _cable_geometry, _rounding_tilt, _shell_geometry
+from .material_inputs import _cable_geometry, _rounding_tilt
 
 
 class CoupledState(ArticulationState):
@@ -39,9 +39,9 @@ class CoupledState(ArticulationState):
         self.floating = floating
         self.materials = materials
         self._material_host = {}
-        self._cloth_neighbors = []
+        faces_before, triangles, sheets, areas, neighbors = 0, [], [], [], []
         if materials is not None:
-            for obj in materials.cloth:
+            for sheet, obj in enumerate(materials.cloth):
                 faces = {tuple(sorted(face)): index for index, face in enumerate(obj["triangles"])}
                 pairs = []
                 for face, stencil in enumerate(obj["stencils"]):
@@ -50,10 +50,11 @@ class CoupledState(ArticulationState):
                             other = faces[tuple(sorted((stencil[(edge + 1) % 3], stencil[(edge + 2) % 3], opposite)))]
                             if face < other:
                                 pairs.append((face, other))
-                # Derived topology is immutable and is not a new physics/checkpoint field.
-                pairs = np.asarray(pairs, dtype=np.int32).reshape(-1, 2)
-                self._cloth_neighbors.append(np.frombuffer(pairs.tobytes(), dtype=np.int32).reshape(-1, 2))
-        self._cloth_neighbors = tuple(self._cloth_neighbors)
+                triangles.append(obj["triangles"])
+                sheets.append(np.full(len(faces), sheet))
+                areas.append(obj["areas"])
+                neighbors.append(np.asarray(pairs, dtype=np.int32).reshape(-1, 2) + faces_before)
+                faces_before += len(faces)
         if materials is not None:
             self.version = 6
         if kinematics.tree_count > 1:
@@ -164,6 +165,16 @@ class CoupledState(ArticulationState):
         self._fixed_ids = wp.array(np.flatnonzero(self.fixed), dtype=int, device=self.device)
         self._fixed_positions = wp.array(self.fixed_positions, dtype=self.vector, device=self.device)
         self._particle_status = wp.zeros(4, dtype=int, device=self.device)
+        self._cloth_status = None
+        if triangles:
+            # Derived topology is immutable and is not a new physics/checkpoint field.
+            self._cloth_triangles = wp.array(np.concatenate(triangles), dtype=int, device=self.device)
+            self._cloth_sheets = wp.array(np.concatenate(sheets), dtype=int, device=self.device)
+            self._cloth_areas = wp.array(np.concatenate(areas), dtype=wp.float64, device=self.device)
+            self._cloth_pairs = wp.array(np.concatenate(neighbors), dtype=int, device=self.device)
+            self._cloth_status = wp.zeros(
+                len(triangles) * len(state_checks.CLOTH_ERRORS), dtype=int, device=self.device
+            )
 
     def create(self, *, dt, source=None):
         if source is not None:
@@ -256,6 +267,9 @@ class CoupledState(ArticulationState):
             history.force_generation,
             self._particle_status,
         ]
+        cloth = self._cloth_status
+        if cloth is not None:
+            buffers.append(cloth)
 
         def validate_device():
             self._particle_status.zero_()
@@ -265,6 +279,21 @@ class CoupledState(ArticulationState):
                 [*buffers[:7], bits, *buffers[7:9], bound, self._particle_status],
                 device=self.device,
             )
+            if cloth is not None:
+                cloth.zero_()
+                wp.launch(
+                    state_checks.cloth_check,
+                    max(self._cloth_triangles.shape[0], self._cloth_pairs.shape[0]),
+                    [
+                        state.particle_q,
+                        self._cloth_triangles,
+                        self._cloth_sheets,
+                        self._cloth_areas,
+                        self._cloth_pairs,
+                        cloth,
+                    ],
+                    device=self.device,
+                )
 
         if self._graphs is None:
             validate_device()
@@ -307,18 +336,27 @@ class CoupledState(ArticulationState):
                         raise ValueError(f"Incompatible actor layout: {tuple(self.layout_metadata)[index]}")
 
             checks.add(self._layout_status, layout)
-        if self.materials is not None:
+        if cloth is not None:
+
+            def sheets(result):
+                # The first sheet with an error reports its first one.
+                failed = np.flatnonzero(result)
+                if failed.size:
+                    raise ValueError(state_checks.CLOTH_ERRORS[failed[0] % len(state_checks.CLOTH_ERRORS)])
+
+            checks.add(cloth, sheets)
+        if self.materials is not None and self.materials.cable:
+            # Cable histories are judged on the host, after the checks above.
             checks.run()
-            self._validate_material_history(state, history, bound=bound)
+            self._validate_cable_history(state, history, bound=bound)
         return history
 
-    def _read_material_history(self, state, history, bound):
+    def _read_cable_history(self, state, history, bound):
         sources = {"positions": state.particle_q}
-        if self.materials.cable:
-            for name in ("theta", "ref_director", "ref_twist"):
-                sources[name] = getattr(history, "cable_" + name)
-                if bound:
-                    sources["bound_" + name] = getattr(history, "cable_bound_" + name)
+        for name in ("theta", "ref_director", "ref_twist"):
+            sources[name] = getattr(history, "cable_" + name)
+            if bound:
+                sources["bound_" + name] = getattr(history, "cable_bound_" + name)
         if not self.device.is_cuda or not all(array.is_contiguous for array in sources.values()):
             return {name: array.numpy() for name, array in sources.items()}
 
@@ -336,21 +374,13 @@ class CoupledState(ArticulationState):
         if self._graphs is None:
             readback()
         else:
-            self._graphs.run(
-                "material_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False
-            )
+            self._graphs.run("cable_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False)
         wp.synchronize_stream(wp.get_stream(self.device))
         return {name: self._material_host[name].numpy() for name in sources}
 
-    def _validate_material_history(self, state, history, *, bound):
-        snapshot = self._read_material_history(state, history, bound)
+    def _validate_cable_history(self, state, history, *, bound):
+        snapshot = self._read_cable_history(state, history, bound)
         positions = snapshot["positions"]
-        for obj, neighbors in zip(self.materials.cloth, self._cloth_neighbors, strict=True):
-            areas = _shell_geometry(obj["triangles"], positions, neighbors)
-            if np.any(areas / obj["areas"] <= 1e-8):
-                raise ValueError("Cloth state has collapsed triangles")
-        if not self.materials.cable:
-            return
         theta = snapshot["theta"]
         directors, twists = snapshot["ref_director"], snapshot["ref_twist"]
         cursor = 0

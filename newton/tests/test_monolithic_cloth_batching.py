@@ -6,12 +6,15 @@
 import gc
 import unittest
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton._src.solvers.monolithic.cloth_system import ClothBatch
+from newton._src.solvers.monolithic.material_inputs import _shell_geometry
+from newton._src.solvers.monolithic.state_checks import CLOTH_ERRORS
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -163,6 +166,75 @@ def test_failure_names_its_cloth(test, device):
     np.testing.assert_array_equal([block.objective.flags.numpy()[0] for block in solver._cloths], [0, 0, 1])
 
 
+def host_error(solver, positions):
+    """The error of the host geometry check that validates the inputs, on one sheet after the other."""
+    for obj in solver._materials.cloth:
+        faces = {tuple(sorted(face)): index for index, face in enumerate(obj["triangles"])}
+        pairs = [
+            (face, faces[tuple(sorted((stencil[(edge + 1) % 3], stencil[(edge + 2) % 3], opposite)))])
+            for face, stencil in enumerate(obj["stencils"])
+            for edge, opposite in enumerate(stencil[3:])
+            if opposite >= 0
+        ]
+        try:
+            with np.errstate(all="ignore"):
+                areas = _shell_geometry(obj["triangles"], positions.astype(float), np.array(pairs).reshape(-1, 2))
+        except ValueError as error:
+            return str(error)
+        if np.any(areas / obj["areas"] <= 1e-8):
+            return "Cloth state has collapsed triangles"
+    return None
+
+
+def test_state_geometry_matches_the_host_check(test, device):
+    """The device check of the current shape reports what the host check of the inputs reports, in the same order."""
+    for precision in ("fp32", "fp64"):
+        solver, state = sheets(device, precision)
+        states, reference = solver._states, state.particle_q.numpy()
+        first, second, third = (block.ids.numpy() for block in solver._cloths)
+        needle, folded, tiny, degenerate, mixed, later = (reference.copy() for _ in range(6))
+        # Faces of the unit sheet: (a, b, d) and (a, d, c), sharing the diagonal.
+        a, b, c, d = second
+        needle[[a, b, c, d]] = [[0, 0, 0.5], [0.1, 0, 0.5], [-1e-10, 0.05, 0.5], [0, 0.1, 0.5]]
+        folded[c] = folded[b]
+        tiny[second] = tiny[a] + 5e-5 * (tiny[second] - tiny[a])
+        degenerate[third[-1]] = degenerate[third[-2]]
+        mixed[second], mixed[third] = tiny[second], degenerate[third]
+        later[first], later[third] = later[first][::-1], degenerate[third]
+        fixed = states._fixed_positions.numpy()
+        for positions, error in (
+            (reference, None),
+            (needle, 1),
+            (folded, 2),
+            (tiny, 3),
+            (degenerate, 0),
+            # The first sheet with an error reports.
+            (mixed, 3),
+            (later, 0),
+        ):
+            expected = None if error is None else CLOTH_ERRORS[error]
+            state.particle_q.assign(positions)
+            state._monolithic_coupled.bound_x.assign(positions)
+            states._fixed_positions.assign(positions[states._fixed_ids.numpy()])
+            with test.subTest(precision=precision, expected=expected):
+                test.assertEqual(host_error(solver, positions), expected)
+                if expected is None:
+                    states.validate(state)
+                else:
+                    with test.assertRaisesRegex(ValueError, expected):
+                        states.validate(state)
+        states._fixed_positions.assign(fixed)
+
+
+def test_state_check_reads_once(test, device):
+    """A scene with cloth and no cable validates a state with one read of the device."""
+    solver, state = sheets(device, "fp32")
+    checks = solver._states._checks
+    with patch.object(checks, "run", wraps=checks.run) as run:
+        solver._states.validate(state)
+    test.assertEqual(run.call_count, 1)
+
+
 class TestClothBatching(unittest.TestCase):
     def test_only_the_first_producer_launches(self):
         """Every cloth keeps its name, rows and bindings; one producer runs the phases of all."""
@@ -192,6 +264,8 @@ for function in (
     test_batch_is_each_cloth_alone,
     test_only_the_collapsing_cloth_falls_back,
     test_failure_names_its_cloth,
+    test_state_geometry_matches_the_host_check,
+    test_state_check_reads_once,
 ):
     add_function_test(TestClothBatching, function.__name__, function, devices=get_test_devices())
 

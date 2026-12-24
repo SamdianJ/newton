@@ -22,6 +22,26 @@ def scalar_view(array):
     return array.contiguous().view(dtype).flatten()
 
 
+#: Errors of one sheet's current geometry, in the order they are reported.
+CLOTH_ERRORS = (
+    "Cloth requires finite nondegenerate reference triangles",
+    "Cloth reference triangle is ill-conditioned",
+    "Cloth reference normals are antiparallel",
+    "Cloth state has collapsed triangles",
+)
+
+
+@wp.func
+def _corner(x: wp.array[Any], triangles: wp.array2d[int], face: int, corner: int):
+    return wp.vec3d(x[triangles[face, corner]])
+
+
+@wp.func
+def _normal(x: wp.array[Any], triangles: wp.array2d[int], face: int):
+    a = _corner(x, triangles, face, 0)
+    return wp.normalize(wp.cross(_corner(x, triangles, face, 1) - a, _corner(x, triangles, face, 2) - a))
+
+
 @wp.kernel
 def finite(values: wp.array[Any], flags: wp.array[int], slot: int):
     if not wp.isfinite(values[wp.tid()]):
@@ -111,6 +131,36 @@ def particle_check(
             for axis in range(3):
                 if x[i][axis] != bound_x[i][axis] or v[i][axis] != bound_v[i][axis]:
                     wp.atomic_max(flags, 2, 1)
+
+
+@wp.kernel
+def cloth_check(
+    x: wp.array[Any],
+    triangles: wp.array2d[int],
+    sheets: wp.array[int],
+    areas: wp.array[wp.float64],
+    pairs: wp.array2d[int],
+    flags: wp.array[int],
+):
+    """Set each sheet's flags of ``CLOTH_ERRORS``: the limits of ``material_inputs._shell_geometry`` and the collapse
+    of a triangle against its reference area, evaluated in FP64 from the stored positions."""
+    i = wp.tid()
+    limit = wp.float64(1e-8)
+    if i < triangles.shape[0]:
+        a, b, c = _corner(x, triangles, i, 0), _corner(x, triangles, i, 1), _corner(x, triangles, i, 2)
+        u, v, w = wp.length(b - a), wp.length(c - a), wp.length(c - b)
+        twice_area = wp.length(wp.cross(b - a, c - a))
+        slot = 4 * sheets[i]
+        if not (wp.isfinite(twice_area) and twice_area > wp.float64(0.0)):
+            wp.atomic_max(flags, slot, 1)
+        else:
+            if twice_area <= limit * wp.max(u * v, wp.max(u * w, v * w)):
+                wp.atomic_max(flags, slot + 1, 1)
+            if wp.float64(0.5) * twice_area <= limit * areas[i]:
+                wp.atomic_max(flags, slot + 3, 1)
+    if i < pairs.shape[0]:
+        if wp.length_sq(_normal(x, triangles, pairs[i, 0]) + _normal(x, triangles, pairs[i, 1])) <= limit:
+            wp.atomic_max(flags, 4 * sheets[pairs[i, 0]] + 2, 1)
 
 
 @wp.kernel
@@ -263,6 +313,7 @@ def _declare_overloads():
         wp.overload(
             particle_check, {"x": vectors, "v": vectors, "fixed": vectors, "bound_x": vectors, "bound_v": vectors}
         )
+        wp.overload(cloth_check, {"x": vectors})
     # Layout arrays are int32 or uint8.
     for values in (wp.array[wp.int32], wp.array[wp.uint8]):
         wp.overload(equal, {"values": values, "expected": values})
