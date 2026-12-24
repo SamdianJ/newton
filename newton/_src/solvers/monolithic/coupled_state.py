@@ -161,12 +161,19 @@ class CoupledState(ArticulationState):
         if materials is not None:
             for obj in materials.cable:
                 self.fixed[obj["particle_ids"]] = False
-        # Fixed tet vertices follow per-step targets (``control._monolithic_tet``) in the same way.
+        # Fixed tet vertices follow per-step targets (``control._monolithic_tet``) in the same way once a
+        # step has moved them; an explicit initialization (create_state, reset_state) still starts them at
+        # their Model positions at rest, so a Model velocity on a fixed vertex is refused, not turned into an
+        # impulse on its neighbours.
+        model_x = self.model.particle_q.numpy().astype(kinematics.numpy_dtype)
+        reset_fixed = self.fixed.copy()
         if prescribed is not None:
             self.fixed[np.asarray(prescribed, dtype=bool)] = False
-        self.fixed_positions = self.model.particle_q.numpy().astype(kinematics.numpy_dtype)[self.fixed].copy()
+        self.fixed_positions = model_x[self.fixed].copy()
         self._fixed_ids = wp.array(np.flatnonzero(self.fixed), dtype=int, device=self.device)
         self._fixed_positions = wp.array(self.fixed_positions, dtype=self.vector, device=self.device)
+        self._reset_fixed_ids = wp.array(np.flatnonzero(reset_fixed), dtype=int, device=self.device)
+        self._reset_fixed_positions = wp.array(model_x[reset_fixed], dtype=self.vector, device=self.device)
         self._particle_status = wp.zeros(4, dtype=int, device=self.device)
 
     def create(self, *, dt, source=None):
@@ -248,11 +255,13 @@ class CoupledState(ArticulationState):
         history = super().validate(state, bound=bound, checks=checks)
         bits = self.precision_bits if "precision" in self.schema else 0
         precision = history.precision if bits else history.force_valid
+        # Continuations authenticate moved fixed tet vertices by their history; initializations hold every
+        # fixed particle at its Model position at rest.
         buffers = [
             state.particle_q,
             state.particle_qd,
-            self._fixed_ids,
-            self._fixed_positions,
+            self._fixed_ids if bound else self._reset_fixed_ids,
+            self._fixed_positions if bound else self._reset_fixed_positions,
             history.bound_x,
             history.bound_v,
             precision,

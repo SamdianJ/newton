@@ -68,6 +68,16 @@ def tet_targets(
 
 
 @wp.kernel
+def fixed_off_model(x: wp.array[Any], model_x: wp.array[Any], prescribed: wp.array[int], status: wp.array[int]):
+    """Find fixed tet vertices off their Model positions: ``status`` starts at (n, n, 0) and receives the lowest
+    such particle in slot 1 and their count in slot 2."""
+    i = wp.tid()
+    if prescribed[i] != 0 and (x[i][0] != model_x[i][0] or x[i][1] != model_x[i][1] or x[i][2] != model_x[i][2]):
+        wp.atomic_min(status, 1, i)
+        wp.atomic_add(status, 2, 1)
+
+
+@wp.kernel
 def apply_tet_targets(
     source: wp.array[Any],
     model_x: wp.array[Any],
@@ -301,6 +311,7 @@ def _declare_overloads():
         wp.overload(material_control, {"theta": scalars, "torque": scalars, "position": vectors})
         wp.overload(tet_targets, {"source": vectors, "model_x": vectors})
         wp.overload(apply_tet_targets, {"source": vectors, "model_x": vectors, "target": vectors})
+        wp.overload(fixed_off_model, {"x": vectors, "model_x": vectors})
         wp.overload(
             history_check, {"dt": scalars, "q": scalars, "qd": scalars, "bound_q": scalars, "bound_qd": scalars}
         )

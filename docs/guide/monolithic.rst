@@ -723,17 +723,23 @@ tet vertex exactly on its entry, in the inertial prediction, in every trial and
 after a restart from the step start, with the implicit Euler velocity
 ``(target - x_n) / dt``. Their motion enters the elastic terms and, with
 ``mass_mode="consistent"``, the inertia of the neighbouring free vertices. A
-step without the namespace targets the Model positions, so a scene without a tet
-control behaves as before. Every other entry must keep its Model position: a
+step without the namespace holds the fixed tet vertices at their Model
+positions, so a scene without a tet control behaves as before; while any of
+them is elsewhere, such a step raises ``ValueError`` instead of pulling the
+boundary back in one step. Every other entry must keep its Model position: a
 target off it, or a nonfinite target, makes the step raise ``ValueError``
 naming the lowest such particle, before the state changes.
 
-Like fixed cable vertices, fixed tet vertices are authenticated by the state's
-committed history (``bound_x``, ``bound_v``), not by their Model positions, so a
-checkpoint taken after the boundary moved loads and resumes bit for bit, and
-``reset_state`` accepts them wherever the state puts them; the next step moves
-them to that step's targets. ``inspection.capture`` exports the fixed vertices
-(``tet_fixed_particles``) and the last step's targets (``tet_target_position``).
+``create_state`` and ``reset_state`` still require every fixed tet vertex at
+its Model position with zero velocity: a moved boundary exists only as the
+history of the steps that moved it. Within that history, fixed tet vertices are
+authenticated by the state's committed ``bound_x`` and ``bound_v`` (like fixed
+cable vertices), so a checkpoint taken after the boundary moved loads and
+resumes bit for bit. ``inspection.capture`` exports the fixed vertices
+(``tet_fixed_particles``) and the targets of the last published step
+(``tet_target_position``). Contact (shape contact, ``tet_contact``) sees the
+fixed vertices where their targets put them; it has not been qualified with
+moving boundaries.
 
 .. code-block:: python
 

@@ -912,6 +912,8 @@ class SolverMonolithic(SolverBase):
         # controls; every other entry keeps its Model position.
         self._particle_target_x = wp.array(model.particle_q.numpy(), dtype=self._states.vector, device=device)
         self._particle_model_x = wp.clone(self._particle_target_x)
+        # The targets of the last published step (inspection): a refused step leaves them unchanged.
+        self._published_target_x = wp.clone(self._particle_target_x)
         self._tet_prescribed = wp.array(self._tet_prescribed_host.astype(np.int32), dtype=int, device=device)
         self._tet_target_status = wp.zeros(3, dtype=int, device=device)
         self._tet_target_status_start = wp.array(
@@ -968,7 +970,8 @@ class SolverMonolithic(SolverBase):
         With fixed tet vertices (``inv_mass`` 0), ``control._monolithic_tet.target_position`` holds one
         position per particle, initially the Model positions. Each step puts every fixed tet vertex on
         its entry, in the prediction and in every trial, with the velocity (target - x_n) / dt; every other
-        entry must keep its Model position. A step without this namespace targets the Model positions.
+        entry must keep its Model position. A step without this namespace holds the fixed tet vertices at
+        their Model positions and is refused while any of them is elsewhere.
         """
         control = self.model.control()
         if not self.model.joint_count:
@@ -992,11 +995,34 @@ class SolverMonolithic(SolverBase):
             control._monolithic_tet = namespace
         return control
 
-    def _snapshot_tet_control(self, control, checks):
+    def _snapshot_tet_control(self, control, state_in, checks):
         """Set the fixed tet vertices' targets for this step from ``control._monolithic_tet``, judged with
-        the step's input checks (no read of its own)."""
+        the step's input checks (no read of its own).
+
+        Without the namespace the targets are the Model positions; the step is refused while a fixed tet
+        vertex is elsewhere (it would be pulled back in one step)."""
         namespace = getattr(control, "_monolithic_tet", None)
+        count = self.model.particle_count
         if namespace is None:
+            if not self._tet_prescribed_host.any():
+                return
+            wp.copy(self._tet_target_status, self._tet_target_status_start)
+            wp.launch(
+                state_checks.fixed_off_model,
+                count,
+                [state_in.particle_q, self._particle_model_x, self._tet_prescribed, self._tet_target_status],
+                device=self.model.device,
+            )
+
+            def judge_held(status):
+                if status[1] < count:
+                    raise ValueError(
+                        f"Fixed tet vertex {int(status[1])} ({int(status[2])} in total) is off its Model position "
+                        "and the step has no tet control; pass control._monolithic_tet (create_control()) to "
+                        "keep or move the boundary"
+                    )
+
+            checks.add(self._tet_target_status, judge_held)
             if self._tet_targets_moved or self._materials is not None:
                 # The cable control's position array covers every particle; tet vertices keep their Model place.
                 wp.launch(
@@ -1046,7 +1072,6 @@ class SolverMonolithic(SolverBase):
             device=self.model.device,
         )
         self._tet_targets_moved = True
-        count = self.model.particle_count
 
         def judge(status):
             if status[0] < count:
@@ -1431,7 +1456,7 @@ class SolverMonolithic(SolverBase):
             self._states.validate(state_in, checks=checks)
             if state_out is not state_in:
                 self._states.validate(state_out, checks=checks)
-            self._snapshot_tet_control(control, checks)
+            self._snapshot_tet_control(control, state_in, checks)
             for name in ("joint_f", "joint_target_q", "joint_target_qd"):
                 array = getattr(control, name, None)
                 if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
@@ -1571,6 +1596,8 @@ class SolverMonolithic(SolverBase):
                     self._joint_force_metrics(state_out)
                     self._publish_diagnostics()
                 published = True
+                if self._tet_prescribed_host.any():
+                    wp.copy(self._published_target_x, self._particle_target_x)
         except _StepFailure as error:
             status, failure = error.status, str(error)
         except Exception as error:

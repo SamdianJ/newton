@@ -6,7 +6,10 @@
 The scene is the twisting beam of the tet stress cases at 4 x 1 x 1 cells: both end faces fixed, the
 x = L face turned about the beam axis by ``TURN`` [rad] per step. The prediction and every trial put a
 fixed vertex on its target with the velocity (target - x_n) / dt of implicit Euler. Without a tet
-control, or with targets at the Model positions, the fixed vertices stay where the Model puts them.
+control, or with targets at the Model positions, the fixed vertices stay where the Model puts them; a
+step without the control is refused while they are elsewhere, and an initialization requires them at
+their Model positions at rest. The objective with moving fixed vertices is checked against the
+independent NumPy oracle ``tet_oracle.TetOracle``.
 """
 
 import tempfile
@@ -18,7 +21,15 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import inspection
+from newton._src.solvers.monolithic.tet_assembly import (
+    TetScatterBuffers,
+    assemble_tet_residual_tangent,
+    build_tet_triplet_pattern,
+    create_tet_assembly_workspace,
+)
+from newton._src.solvers.monolithic.tet_precision import TetObjective
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.monolithic_reference.tet_oracle import TetOracle
 from scripts.monolithic_reference.tet_stress_scenes import twist_about_x, twisting_beam
 
 CELLS = (4, 1, 1)
@@ -93,16 +104,140 @@ def test_fixed_vertices_follow_targets(test, device):
             )
             turned = (turned + np.pi) % (2 * np.pi) - np.pi
             test.assertTrue(np.all(turned > 0.2 * 3 * TURN) and np.all(turned < 3 * TURN), turned)
-            # A step without a tet control returns the fixed vertices to their Model positions.
+            # A step without a tet control is refused while the boundary is off its Model positions.
+            namespace = beam.control._monolithic_tet
             del beam.control._monolithic_tet
+            tip = int(np.flatnonzero(beam.tip)[0])
+            with test.assertRaisesRegex(ValueError, rf"Fixed tet vertex {tip} .*off its Model position"):
+                beam.step()
+            np.testing.assert_array_equal(snapshot(beam)[0], previous)
+            # Targets at the Model positions bring it back; a step without the control then holds it there.
+            beam.control._monolithic_tet = namespace
+            model_x = beam.model.particle_q.numpy().astype(native(beam))
+            namespace.target_position.assign(model_x)
             stats = beam.step()
             test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
             x, v = snapshot(beam)
-            model_x = beam.model.particle_q.numpy().astype(native(beam))
             np.testing.assert_array_equal(x[beam.fixed], model_x[beam.fixed])
             np.testing.assert_array_equal(
                 v[beam.fixed], (model_x[beam.fixed] - previous[beam.fixed]) / native(beam)(DT)
             )
+            del beam.control._monolithic_tet
+            stats = beam.step()
+            test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+            x, v = snapshot(beam)
+            np.testing.assert_array_equal(x[beam.fixed], model_x[beam.fixed])
+            np.testing.assert_array_equal(v[beam.fixed], np.zeros_like(v[beam.fixed]))
+
+
+def test_initialization_needs_fixed_vertices_at_rest(test, device):
+    """create_state and reset_state hold fixed tet vertices at their Model positions with zero velocity; a moved
+    boundary continues only through its history."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            beam = scene(device, precision)
+            tip = int(np.flatnonzero(beam.tip)[0])
+            source = beam.model.state()
+            velocity = source.particle_qd.numpy()
+            velocity[tip] = (0.0, 0.1, 0.0)
+            source.particle_qd.assign(velocity)
+            with test.assertRaisesRegex(ValueError, "Fixed particles must retain their position and zero velocity"):
+                beam.solver.create_state(dt=DT, source=source)
+            for step in (1, 2):
+                drive(beam, step)
+            moved = snapshot(beam)
+            beam.solver._states.validate(beam.state)
+            with test.assertRaisesRegex(ValueError, "Fixed particles must retain their position and zero velocity"):
+                beam.solver.reset_state(beam.state, dt=DT)
+            for left, right in zip(snapshot(beam), moved, strict=True):
+                np.testing.assert_array_equal(left, right)
+            stats = drive(beam, 3)
+            test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+            assert_on_targets(test, beam, 3, moved[0])
+
+
+def test_objective_matches_oracle(test, device):
+    """With moving fixed vertices (nonzero step and step-start velocity) the native objective and the FP64
+    assembly give the residual of the independent NumPy oracle, and the energy up to the fixed-only constant."""
+    beam = scene(device, "fp64")
+    model, physics = beam.model, beam.solver._tet.physics
+    oracle = TetOracle(model, physics)
+    rng = np.random.default_rng(3)
+    xn = model.particle_q.numpy().astype(np.float64)
+    fixed = beam.fixed
+    target = targets(beam, 1).astype(np.float64)
+    vn = 0.05 * rng.standard_normal(xn.shape)
+    dx = 1.0e-3 * rng.standard_normal(xn.shape)
+    dx[fixed] = target[fixed] - xn[fixed]
+    x = xn + dx
+    forces = np.zeros((model.particle_count, 3), dtype=np.float32)
+    gravity = model.gravity.numpy()[-1].astype(float)
+    parts, residual, _ = oracle.evaluate(x, xn, vn, gravity, forces, DT)
+    # The oracle's inertia sums every vertex pair; the objective leaves out pairs of two fixed vertices.
+    mass = oracle.mass.reshape(model.particle_count, 3, model.particle_count, 3)[:, 0, :, 0]
+    d = dx - DT * vn
+    pairs = mass[np.ix_(fixed, fixed)]
+    constant = 0.5 * np.einsum("ij,ik,jk->", pairs, d[fixed], d[fixed]) / DT**2
+    test.assertGreater(abs(constant), 1.0e-3 * abs(parts[0]))
+    test.assertGreater(np.abs(mass[np.ix_(~fixed, fixed)]).max(), 0.0)
+    for dtype, rtol in ((wp.vec3d, 1.0e-10), (wp.vec3f, 2.0e-4)):
+        with test.subTest(dtype=dtype.__name__):
+            objective = TetObjective(
+                model,
+                material_model=physics.material_model,
+                mass_mode="consistent",
+                density=wp.full(model.tet_count, 1000.0, dtype=float, device=device),
+                dtype=wp.float64 if dtype is wp.vec3d else wp.float32,
+            )
+            native_x = x.astype(np.float64 if dtype is wp.vec3d else np.float32)
+            native_target = target.astype(native_x.dtype)
+            native_x[fixed] = native_target[fixed]
+            objective.evaluate(
+                wp.array(native_x, dtype=dtype, device=device),
+                wp.array(xn, dtype=dtype, device=device),
+                wp.array(vn, dtype=dtype, device=device),
+                wp.array(forces, dtype=wp.vec3, device=device),
+                model.gravity,
+                dt=DT,
+                displacement=wp.array(native_x - xn.astype(native_x.dtype), dtype=dtype, device=device),
+                fixed_target=wp.array(native_target, dtype=dtype, device=device),
+            )
+            test.assertEqual(int(objective.flags.numpy()[0]), 0)
+            scale = np.abs(residual).max()
+            np.testing.assert_allclose(objective.residual.numpy().ravel(), residual, rtol=0, atol=rtol * scale)
+            np.testing.assert_allclose(
+                objective.parts.numpy().astype(float),
+                [parts[0] - constant, parts[1], sum(parts[2:])],
+                rtol=rtol,
+                atol=rtol * abs(parts[0]),
+            )
+    pattern = build_tet_triplet_pattern(model.tet_indices.numpy(), objective.mapping.numpy(), x_dof_start=0)
+    workspace = create_tet_assembly_workspace(
+        pattern, tet_count=model.tet_count, device=device, physics=physics, dtype=wp.float64
+    )
+    scatter = TetScatterBuffers(
+        wp.empty(len(pattern.ax_rows), dtype=wp.mat33d, device=device),
+        wp.empty(len(pattern.global_rows), dtype=wp.float64, device=device),
+    )
+    assembled = wp.empty(objective.ids.size, dtype=wp.vec3d, device=device)
+    x[fixed] = target[fixed]
+    assemble_tet_residual_tangent(
+        model,
+        candidate_particle_q=wp.array(x, dtype=wp.vec3d, device=device),
+        particle_q_n=wp.array(xn, dtype=wp.vec3d, device=device),
+        particle_qd_n=wp.array(vn, dtype=wp.vec3d, device=device),
+        frozen_particle_f=wp.array(forces, dtype=wp.vec3, device=device),
+        dynamic_particle_ids=objective.ids,
+        particle_to_dynamic=objective.mapping,
+        residual_x=assembled,
+        dt=DT,
+        min_det_f_guard=0.2,
+        workspace=workspace,
+        scatter=scatter,
+        fixed_target=wp.array(target, dtype=wp.vec3d, device=device),
+    )
+    test.assertEqual(int(workspace.failure_flags.numpy()[0]), 0)
+    np.testing.assert_allclose(assembled.numpy().ravel(), residual, rtol=0, atol=1.0e-10 * np.abs(residual).max())
 
 
 def test_invalid_targets_are_refused(test, device):
@@ -199,6 +334,29 @@ def test_initial_guesses_follow_targets(test, device):
                 previous = snapshot(beam)[0]
 
 
+def test_shortened_seed_keeps_targets(test, device):
+    """A feasible-velocity seed shortened for a fast free vertex shortens only the free motion: the fixed vertices
+    still start on their targets."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            beam = scene(device, precision, solver_options={"tet_initial_guess": "feasible_velocity"})
+            rest = beam.model.particle_q.numpy().astype(np.float64)
+            # One free vertex on the y = 0 face, mid-span, moving across the section: the full and the halved
+            # inertial seeds push it through the opposite face, a quarter of it keeps every det F above the guard.
+            fast = int(np.flatnonzero((~beam.fixed) & (np.abs(rest[:, 0] - 0.25) < 1e-6) & (rest[:, 1] < 1e-6))[0])
+            velocity = np.zeros_like(rest)
+            velocity[fast] = (0.0, 1.2, 0.0)
+            beam.state.particle_qd.assign(velocity.astype(native(beam)))
+            beam.solver.reset_state(beam.state, dt=DT)
+            producer = next(p for p in beam.solver._producers if type(p).__name__ == "TetProducer")
+            stats = drive(beam, 1)
+            mask = int(producer.rejected_seeds.numpy()[0])
+            test.assertEqual(mask & 3, 3, mask)
+            test.assertNotEqual(mask, 15, mask)
+            test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+            assert_on_targets(test, beam, 1, rest.astype(native(beam)))
+
+
 def test_checkpoint_round_trip(test, device):
     """A checkpoint taken after the boundary moved resumes bit for bit."""
     for precision in PRECISIONS:
@@ -243,6 +401,16 @@ def test_capture_exports_targets(test, device):
             np.testing.assert_array_equal(result["arrays"]["tet_fixed_particles"], ids)
             np.testing.assert_array_equal(result["arrays"]["tet_target_position"], targets(beam, 2)[ids])
             test.assertEqual(result["schema"]["fields"]["tet_target_position"]["unit"], "m")
+            # A step refused after its tet control was read leaves the published step's targets in the capture.
+            joint_f = beam.control.joint_f
+            beam.control.joint_f = wp.zeros(3, dtype=float, device=device)
+            beam.control._monolithic_tet.target_position.assign(targets(beam, 3))
+            with test.assertRaisesRegex(ValueError, "Invalid articulation control: joint_f"):
+                beam.step()
+            beam.control.joint_f = joint_f
+            result = inspection.capture(beam.solver, beam.state, fields=("tet_target_position",))
+            test.assertEqual(result["schema"]["role"], "published")
+            np.testing.assert_array_equal(result["arrays"]["tet_target_position"], targets(beam, 2)[ids])
 
 
 class TestTetMovingBoundary(unittest.TestCase):
@@ -257,6 +425,9 @@ for _test in (
     test_model_targets_match_no_control,
     test_restart_keeps_targets,
     test_initial_guesses_follow_targets,
+    test_initialization_needs_fixed_vertices_at_rest,
+    test_objective_matches_oracle,
+    test_shortened_seed_keeps_targets,
     test_checkpoint_round_trip,
     test_capture_exports_targets,
 ):

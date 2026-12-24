@@ -286,7 +286,7 @@ _FIELDS = {
         "world",
         "targets of the fixed tet vertices in the last step, in solver precision and the order of "
         "tet_fixed_particles; the Model positions in a step without a tet control",
-        "solver._particle_target_x",
+        "solver._published_target_x",
         "role == published and a fixed tet vertex is present",
     ),
     "contact_identity": (
@@ -729,7 +729,7 @@ def capture(solver, state, fields=None):
         elif not evaluated:
             absent["tet_target_position"] = unevaluated
         else:
-            arrays["tet_target_position"] = read("solver._particle_target_x", solver._particle_target_x)[fixed_tet]
+            arrays["tet_target_position"] = read("solver._published_target_x", solver._published_target_x)[fixed_tet]
 
     contact_names = (
         "contact_identity",
