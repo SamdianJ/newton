@@ -2046,7 +2046,9 @@ class SolverMonolithic(SolverBase):
             self._mimic.publish(history.mimic_force)
             arrays.append(history.mimic_force)
         if self._cloths or self._cables:
-            self._variational["cloth_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cloths)
+            # One read of the batch's rows; each sheet gets its read-only part.
+            rows = _diagnostic_snapshot(self._cloth_batch.raw) if self._cloths else ()
+            self._variational["cloth_reactions"] = tuple(rows[cloth.coordinates] for cloth in self._cloths)
             self._variational["cable_reactions"] = tuple(_diagnostic_snapshot(c.raw) for c in self._cables)
         generation = self._step_generation
 

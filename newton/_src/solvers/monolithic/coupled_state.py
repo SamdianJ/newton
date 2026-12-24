@@ -374,7 +374,9 @@ class CoupledState(ArticulationState):
         if self._graphs is None:
             readback()
         else:
-            self._graphs.run("cable_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False)
+            self._graphs.run(
+                "material_history_read", (bound,), (*sources.values(), *destinations), readback, warmup=False
+            )
         wp.synchronize_stream(wp.get_stream(self.device))
         return {name: self._material_host[name].numpy() for name in sources}
 
