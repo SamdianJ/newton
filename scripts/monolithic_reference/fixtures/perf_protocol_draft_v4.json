@@ -1,0 +1,241 @@
+{
+  "schema": "p13-perf-protocol/4",
+  "status": "DRAFT",
+  "note": "P13 timing protocol v4 (plan D9), Claude decision pending the user's review. A is the tool commit C0 (baseline_sha), whose solver equals the trunk 1be2c24ab (git diff 1be2c24ab C0 -- newton/_src is empty); stage_start_sha is that trunk commit. Timed on the cloud server's GPU (robofinals-005), each run from its own code copy, FP32 with CUDA graphs. Cloth items are cloth_perf_cases cases over their full length from t = 0. Suite e2 is the no-regression gate of every PR: B/A at most 1 + delta. Suite e1 is judged once, at the end of PR4: B/A at most the item's target 1 - S/2, where S is the share of a step that PR0 measured as savable (PR-00.md, test/tools/p13/pr0/share.py: stack 0.320, hang-40 0.201, hang-64 0.249; the hanging sheets count H5 and H7 only). The targets were written before any solver change. DRAFT until the A/A noise of suite noise is measured on A; the frozen copy perf_protocol_frozen_v4.json adds delta and is never edited to obtain a PASS. FP64 timing is NOT_RUN.",
+  "baseline_sha": "2212dbb4177aba90a73cbd3979bc225b51829f06",
+  "stage_start_sha": "1be2c24ab296464b4cd4cdd917fdacacb371f3d4",
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA RTX5880-Ada-48Q",
+  "items": {
+    "cloth-stack-sphere": {
+      "kind": "cloth",
+      "case": "stack-sphere",
+      "precision": "fp32",
+      "steps": 750
+    },
+    "cloth-hang-40": {
+      "kind": "cloth",
+      "case": "hang-40",
+      "precision": "fp32",
+      "steps": 400
+    },
+    "cloth-hang-64": {
+      "kind": "cloth",
+      "case": "hang-64",
+      "precision": "fp32",
+      "steps": 400
+    },
+    "rigid-stack-64": {
+      "kind": "rigid",
+      "case": "stack-64",
+      "precision": "fp32",
+      "steps": 120
+    },
+    "franka-grasp": {
+      "kind": "quick",
+      "case": "franka-grasp",
+      "precision": "fp32"
+    }
+  },
+  "suites": {
+    "noise": {
+      "items": [
+        "cloth-stack-sphere",
+        "cloth-hang-40",
+        "cloth-hang-64",
+        "rigid-stack-64",
+        "franka-grasp"
+      ],
+      "pairs": [
+        "AA",
+        "AA",
+        "AA"
+      ]
+    },
+    "e2": {
+      "items": [
+        "cloth-stack-sphere",
+        "cloth-hang-40",
+        "cloth-hang-64",
+        "rigid-stack-64",
+        "franka-grasp"
+      ],
+      "pairs": [
+        "AA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "limits": {
+        "fp32": "1+delta"
+      }
+    },
+    "e1": {
+      "items": [
+        "cloth-stack-sphere",
+        "cloth-hang-40",
+        "cloth-hang-64"
+      ],
+      "pairs": [
+        "AA",
+        "AB",
+        "BA",
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "targets": {
+        "cloth-stack-sphere": 0.84,
+        "cloth-hang-40": 0.9,
+        "cloth-hang-64": 0.876
+      },
+      "extension": "suite e1-extension, once per item, only when the item's mean ratio lies within delta of its target"
+    },
+    "e1-extension": {
+      "items": [
+        "cloth-stack-sphere",
+        "cloth-hang-40",
+        "cloth-hang-64"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ]
+    },
+    "negative-timing": {
+      "items": [
+        "cloth-stack-sphere",
+        "rigid-stack-64",
+        "franka-grasp"
+      ],
+      "pairs": [
+        "AB",
+        "BA",
+        "AB"
+      ]
+    }
+  },
+  "negative_control": {
+    "delay_ms": 4.0,
+    "max_fraction": {
+      "cloth-stack-sphere": 0.1,
+      "rigid-stack-64": 0.25,
+      "franka-grasp": 0.25
+    },
+    "note": "B = A plus delay_ms after every timed step (after the step's GPU work). The injected fraction (delay x steps / t_A) must not exceed max_fraction, so the control is no easier to detect than a regression a few times delta; 4 ms is about 0.084 of a sphere-stack step on the server. The items cover the three timing paths of e1 and e2 (cloth, rigid, quick)."
+  },
+  "e3": {
+    "configurations": {
+      "cloth-stack-small/cpu/fp64": 40,
+      "cloth-stack-small/cpu/fp32": 40,
+      "cloth-stack-small/cuda:0/fp32": 40,
+      "cloth-stack-sphere/cuda:0/fp64": 750,
+      "cloth-stack-sphere/cuda:0/fp32": 750,
+      "cloth-stack-table/cuda:0/fp64": 750,
+      "cloth-stack-table/cuda:0/fp32": 750,
+      "cloth-stack-sphere-mesh/cuda:0/fp64": 750,
+      "cloth-stack-sphere-mesh/cuda:0/fp32": 750,
+      "cloth-pair/cuda:0/fp64": 1500,
+      "cloth-pair/cuda:0/fp32": 1500,
+      "cloth-self-fold/cuda:0/fp64": 1300,
+      "cloth-self-fold/cuda:0/fp32": 1300,
+      "cloth-hang-40/cuda:0/fp64": 400,
+      "cloth-hang-40/cuda:0/fp32": 400,
+      "cloth-hang-64/cuda:0/fp64": 400,
+      "cloth-hang-64/cuda:0/fp32": 400,
+      "quick-franka-grasp/cuda:0/fp64": 500,
+      "quick-franka-grasp/cuda:0/fp32": 500,
+      "quick-franka-release/cuda:0/fp64": 300,
+      "quick-franka-release/cuda:0/fp32": 300,
+      "quick-sharpa-close/cuda:0/fp64": 270,
+      "quick-sharpa-close/cuda:0/fp32": 270,
+      "quick-sharpa-lift/cuda:0/fp64": 200,
+      "quick-sharpa-lift/cuda:0/fp32": 200,
+      "rigid-ball-ramp/cpu/fp64": 240,
+      "rigid-ball-ramp/cuda:0/fp64": 240,
+      "rigid-ball-ramp/cuda:0/fp32": 240,
+      "rigid-box-drop-refine10/cuda:0/fp64": 240,
+      "rigid-box-drop-refine10/cuda:0/fp32": 240,
+      "pr-floating-hold/cuda:0/fp32": 3500,
+      "pr-convex-capsule-drop/cuda:0/fp32": 3500,
+      "pr-fist-self/cuda:0/fp32": 2000,
+      "pr-tet-stack/cuda:0/fp32": 300,
+      "pr-cloth-point-cloud/cuda:0/fp32": 300,
+      "pr-cable-pile/cuda:0/fp32": 300,
+      "pr-cable-cross/cuda:0/fp32": 300,
+      "pr-admittance-hold/cuda:0/fp32": 1000,
+      "pr-rigid-stack-short/cuda:0/fp32": 120,
+      "tet-cantilever-2/cpu/fp64": 100,
+      "tet-cantilever-2/cpu/fp32": 100,
+      "tet-cantilever-2/cuda:0/fp64": 100,
+      "tet-cantilever-2/cuda:0/fp32": 100,
+      "actor-coupling/cpu/fp64": 100,
+      "actor-coupling/cpu/fp32": 100,
+      "actor-coupling/cuda:0/fp64": 100,
+      "actor-coupling/cuda:0/fp32": 100,
+      "single-cube-r2/cpu/fp64": 100,
+      "single-cube-r2/cpu/fp32": 100,
+      "single-cube-r2/cuda:0/fp64": 100,
+      "single-cube-r2/cuda:0/fp32": 100
+    },
+    "command": "tet_bitwise_trace trace --devices cpu cuda:0 --scenes cloth-stack-small cloth-stack-sphere cloth-stack-table cloth-stack-sphere-mesh cloth-pair cloth-self-fold cloth-hang-40 cloth-hang-64 quick-franka-grasp quick-franka-release quick-sharpa-close quick-sharpa-lift rigid-ball-ramp rigid-box-drop-refine10 pr-floating-hold pr-convex-capsule-drop pr-fist-self pr-tet-stack pr-cloth-point-cloud pr-cable-pile pr-cable-cross pr-admittance-hold pr-rigid-stack-short tet-cantilever-2 actor-coupling single-cube-r2 --scene-steps quick-franka-grasp=500 quick-franka-release=300 quick-sharpa-close=270 quick-sharpa-lift=200",
+    "note": "plan D7: the cloth scenes over their full length and the scenes without cloth, each PR against its parent. One trace file per side holds every configuration; a PR that changes the numerics of cloth scenes (PR3, PR4) is compared on the configurations without cloth only, by tet_bitwise_trace compare. The mixed drop is left out: it rolls back after about 40 steps on the trunk."
+  },
+  "day_noise_factor": 2.0,
+  "discard_limit": 3,
+  "cpu_contention": {
+    "total_max_cores": 4.0,
+    "process_max_cores": 0.3,
+    "steady": [
+      "AliYunDun",
+      "AliYunDunMonitor",
+      "ToDesk",
+      "Xorg",
+      "gnome-shell"
+    ],
+    "note": "CPU use of the rest of the machine during a timed window. 2026-12-10, 32 cores: the desktop alone used about 2.3 cores (ToDesk 0.64, gnome-shell 0.28, Xorg 0.08, browsers 0.3, unattributed 0.9); another session's Python job used 0.6 to 1.0. Unrecorded load of this kind moved A/A pairs by up to 14 % at equal GPU clocks (interrupted run3 of PR-00). Claude \u51b3\u5b9a\uff0c\u5f85\u7528\u6237\u590d\u6838 v2 on robofinals-005 (32 cores), idle 2026-12-12: about 0.1 core in total (a browser content process 0.04, the cloud monitoring agent AliYunDun 0.02, the rest below 0.01)."
+  },
+  "w6_gpu_busy_threshold": 0.8,
+  "nsys": {
+    "cuda_graph_trace": "graph",
+    "trace": "cuda",
+    "steps": 200
+  },
+  "breakdown_scopes": [
+    [
+      "problem",
+      "evaluate",
+      "evaluate.tangent|evaluate.residual"
+    ],
+    [
+      "problem",
+      "refresh",
+      "candidate_refresh"
+    ],
+    [
+      "problem",
+      "assess",
+      "assess"
+    ],
+    [
+      "problem",
+      "domain",
+      "domain"
+    ],
+    [
+      "problem",
+      "trial_metrics",
+      "trial_metrics"
+    ],
+    [
+      "iteration",
+      "solve_direction",
+      "solve_direction"
+    ]
+  ],
+  "pcg_mode": "production"
+}
