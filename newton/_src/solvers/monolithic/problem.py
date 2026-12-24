@@ -173,6 +173,8 @@ class _MonolithicProblem:
         self.meets_physical_bound = False
         #: Whether the current evaluation is of a line-search trial that builds its tangents (``_TrialReuse``).
         self.evaluating_trial = False
+        # The form of the shells' current element tangents.
+        self._projected_shells = False
         self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
         # Cable-only FP32 CUDA graph scenes add the assembled operator terms to the physical bound, only in the
         # evaluations that ask for the check (these work arrays select that mode).
@@ -439,17 +441,46 @@ class _MonolithicProblem:
     def projection_changes_tangent(self):
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
         evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
-        blocks, the cable contact pool the second-order blocks of its pair distances."""
+        blocks, the cable contact pool the second-order blocks of its pair distances. Exact shell tangents are
+        projected with it, and bending stress always changes them."""
         contact = getattr(self.solver, "_contact", None)
         cable = getattr(self.solver, "_cable_contact", None)
-        return (contact is not None and contact.has_negative_curvature()) or (
-            cable is not None and cable.has_negative_curvature()
+        return (
+            self._exact_shells
+            or (contact is not None and contact.has_negative_curvature())
+            or (cable is not None and cable.has_negative_curvature())
         )
+
+    @property
+    def _exact_shells(self):
+        batch = getattr(self.solver, "_cloth_batch", None)
+        return batch is not None and batch.objective.exact_tangent
+
+    def _form_shells(self, project):
+        """Give the shells' element tangents the form this assembly needs. Evaluations build the exact form, so only
+        a projected search, and an assembly after one without a new evaluation, form them again."""
+        if not self._exact_shells or project == self._projected_shells:
+            return
+        solver, batch = self.solver, self.solver._cloth_batch
+        solver._graphs.run(
+            "problem_shells",
+            (project,),
+            self._buffers(solver._current_state),
+            lambda: batch.rebuild_tangent(not project),
+        )
+        self._projected_shells = project
+
+        def judge(flags):
+            if flags.any():
+                raise _StepFailure(solver.Status.NONFINITE, "Invalid cloth geometry or projection")
+
+        solver._checks.add(batch.objective.flags, judge)
 
     def linearize(self, iteration, *, search=False, project_contact=False):
         """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact
         tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set."""
         project = search and (self.search_projects_contact or project_contact)
+        self._form_shells(project)
         return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):
@@ -829,7 +860,9 @@ class _MonolithicProblem:
 
         reference = solver._contact_spatial and solver._contact._reference_mode
         parameters = (self.layout.identity, solver.precision.value, build_tangent, iterate, reference)
-        solver._graphs.run("problem_owners", parameters, buffers, owners)
+        solver._graphs.run("problem_owners", (*parameters, self._exact_shells), buffers, owners)
+        if build_tangent:
+            self._projected_shells = not self._exact_shells
         # One read after the contact pool counts: each contact producer's status, the evaluation packet, the cable
         # gauge summary and (FP32 with cables) the physical bound judged after the gauges, judged in that order (as
         # when each was read and judged in turn).

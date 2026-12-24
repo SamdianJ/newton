@@ -389,6 +389,10 @@ class ClothBatch:
             device=self.device,
         )
 
+    def rebuild_tangent(self, exact):
+        """Form the element tangents of the last evaluated configuration again, in the given form."""
+        self.objective.evaluate(self.original_x, exact_tangent=exact, step=self.step)
+
     def assemble(self, assembly, dt, *, dt_buffer=None):
         """Retain every free-coordinate shell block and inertia entry."""
         dt = self.dtype(dt) if dt_buffer is None else dt_buffer

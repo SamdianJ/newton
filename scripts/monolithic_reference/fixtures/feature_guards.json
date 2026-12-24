@@ -4342,6 +4342,37 @@
      "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
     }
    }
+  },
+  {
+   "id": "cloth-tangent-terms",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothTangent.test_option",
+     "TestClothTangent.test_exact_tangent_is_the_derivative_of_the_residual_cpu",
+     "TestClothTangent.test_projection_removes_negative_curvature_cpu",
+     "TestClothTangent.test_search_falls_back_to_the_projected_shells_cpu",
+     "TestClothTangent.test_shell_form_follows_the_assembly_cpu"
+    ],
+    "cuda": [
+     "TestClothTangent.test_exact_tangent_is_the_derivative_of_the_residual_cuda_0",
+     "TestClothTangent.test_projection_removes_negative_curvature_cuda_0",
+     "TestClothTangent.test_search_falls_back_to_the_projected_shells_cuda_0",
+     "TestClothTangent.test_shell_form_follows_the_assembly_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "the exact form is an option that no feature selects: the P13 comparison on the sphere stack (rule D6) did not release it as the default; every cloth case runs the default form",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    },
+    "daily": {
+     "reason": "as for the pr tier: the default form runs in the cloth jobs, the exact form is an option",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    }
+   }
   }
  ]
 }

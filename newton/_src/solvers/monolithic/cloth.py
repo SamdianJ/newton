@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) Meta Platforms, Inc. and affiliates.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native shell E/r with full projected membrane and curvature-material tangents.
+"""Native shell E/r with projected or exact element tangents.
+
+The element tangent has three terms: the membrane, the bending material (stiffness of the curvature change) and the
+bending geometry (bending stress times the second derivative of the curvature). The projected form keeps the positive
+part of the membrane term and leaves the bending geometry out, so it is positive semidefinite; the exact form is the
+derivative of the residual.
 
 The six-node curvature convention follows Mochi's fem_shell element. Missing
 neighbors are eliminated by affine extrapolation before differentiation.
@@ -64,6 +69,79 @@ def _kernels(dtype):
         return value, differential
 
     @wp.func
+    def bending_gradient_change(p: points_type, dp: points_type, w: vec):
+        """Derivative along ``dp`` of the gradient of ``dot(w, curvature(p))`` with respect to the nodes.
+
+        ``curvature`` differentiated in reverse at constant weights, and each step of that forward along ``dp``.
+        """
+        two = dtype(2.0)
+        four = dtype(4.0)
+        normals = normals_type()
+        dnormals = normals_type()
+        for face in range(4):
+            a, b, c = int(0), int(1), int(2)
+            if face > 0:
+                a, b, c = face + 2, (face + 1) % 3, face % 3
+            u, v = p[b] - p[a], p[c] - p[a]
+            cross = wp.cross(u, v)
+            length = wp.length(cross)
+            normal = cross / length
+            dn = wp.cross(dp[b] - dp[a], v) + wp.cross(u, dp[c] - dp[a])
+            normals[face] = normal
+            dnormals[face] = (dn - normal * wp.dot(normal, dn)) / length
+        # The value is the sum of dot(mean[i], arm[i]) with arms linear in the edges.
+        e, f = p[1] - p[0], p[0] - p[2]
+        de, df = dp[1] - dp[0], dp[0] - dp[2]
+        arm = mat3()
+        darm = mat3()
+        arm[0] = (f * (w[1] + w[2]) - e * w[0]) * two
+        darm[0] = (df * (w[1] + w[2]) - de * w[0]) * two
+        arm[1] = e * (two * w[0])
+        darm[1] = de * (two * w[0])
+        arm[2] = f * (-two * w[1])
+        darm[2] = df * (-two * w[1])
+        dmean = mat3()
+        adjoints = normals_type()
+        dadjoints = normals_type()
+        for i in range(3):
+            q, dq = normals[0] + normals[i + 1], dnormals[0] + dnormals[i + 1]
+            s, ds = wp.dot(q, q), two * wp.dot(q, dq)
+            t, dt = wp.dot(arm[i], q), wp.dot(darm[i], q) + wp.dot(arm[i], dq)
+            dmean[i] = (dq - q * (ds / s)) * (two / s)
+            g = arm[i] * (two / s) - q * (four * t / (s * s))
+            dg = darm[i] * (two / s) - arm[i] * (two * ds / (s * s))
+            dg = dg - dq * (four * t / (s * s)) - q * ((four * dt - dtype(8.0) * t * ds / s) / (s * s))
+            adjoints[0] = adjoints[0] + g
+            adjoints[i + 1] = g
+            dadjoints[0] = dadjoints[0] + dg
+            dadjoints[i + 1] = dg
+        change = points_type()
+        edge = (dmean[1] - dmean[0]) * (two * w[0])
+        other = ((dmean[0] - dmean[2]) * w[1] + dmean[0] * w[2]) * two
+        change[0] = other - edge
+        change[1] = edge
+        change[2] = -other
+        for face in range(4):
+            a, b, c = int(0), int(1), int(2)
+            if face > 0:
+                a, b, c = face + 2, (face + 1) % 3, face % 3
+            u, v = p[b] - p[a], p[c] - p[a]
+            du, dv = dp[b] - dp[a], dp[c] - dp[a]
+            length = wp.length(wp.cross(u, v))
+            dlength = wp.dot(normals[face], wp.cross(du, v) + wp.cross(u, dv))
+            n, dn = normals[face], dnormals[face]
+            t = wp.dot(n, adjoints[face])
+            dt = wp.dot(dn, adjoints[face]) + wp.dot(n, dadjoints[face])
+            x = (adjoints[face] - n * t) / length
+            dx = (dadjoints[face] - dn * t - n * dt - x * dlength) / length
+            first = wp.cross(dv, x) + wp.cross(v, dx)
+            second = wp.cross(dx, u) + wp.cross(x, du)
+            change[a] = change[a] - first - second
+            change[b] = change[b] + first
+            change[c] = change[c] + second
+        return change
+
+    @wp.func
     def absolute_dot(a: vec, b: vec):
         return wp.abs(a[0] * b[0]) + wp.abs(a[1] * b[1]) + wp.abs(a[2] * b[2])
 
@@ -109,6 +187,7 @@ def _kernels(dtype):
         materials: wp.array2d[dtype],
         owners: wp.array[int],
         build_tangent: bool,
+        exact_tangent: bool,
         defer_tangent: bool,
         energy: wp.array2d[dtype],
         residual: wp.array2d[dtype],
@@ -210,7 +289,7 @@ def _kernels(dtype):
             dj[a] = wp.dot(n, dn[a])
         h = mat6()
         vectors = mat6()
-        projected = build_tangent
+        written = build_tangent
         if build_tangent:
             for a in range(6):
                 vectors[a, a] = dtype(1.0)
@@ -228,6 +307,7 @@ def _kernels(dtype):
                     h[a, b] = (lam + mu) * dj[a] * dj[b] + pressure * d2j
                     if a == b:
                         h[a, b] += mu
+        if build_tangent and not exact_tangent:
             # Cyclic Jacobi diagonalizes the entire symmetric material Hessian.
             for _sweep in range(16):
                 for a in range(5):
@@ -266,7 +346,7 @@ def _kernels(dtype):
                     return
                 # Energy and residual need no tangent: they are still written, and the face keeps its old tangent.
                 wp.atomic_max(tangent_flags, owners[face], 1)
-                projected = False
+                written = False
         curvature_value, _unused = curvature(p, points_type())
         s = strain(curvature_value - reference_curvature[face], transform)
         stress = beta * s + alpha * (s[0] + s[1]) * vec(dtype(1.0), dtype(1.0), dtype(0.0))
@@ -283,6 +363,10 @@ def _kernels(dtype):
         stress_bound = wp.abs(beta) * s_bound + wp.abs(alpha) * (s_bound[0] + s_bound[1]) * vec(
             dtype(1.0), dtype(1.0), dtype(0.0)
         )
+        # The bending energy's derivative with respect to the untransformed curvature.
+        root = stress[2] / wp.sqrt(dtype(2.0))
+        moment = transform * mat2(stress[0], root, root, stress[1]) * wp.transpose(transform)
+        weights = vec(moment[0, 0], moment[1, 1], dtype(2.0) * moment[0, 1])
         jac = jac_type()
         mapping = map_type()
         for column in range(18):
@@ -313,15 +397,33 @@ def _kernels(dtype):
                 for k in range(3):
                     mapping[k, column] = df[k]
                     mapping[k + 3, column] = dg[k]
+            if written and exact_tangent:
+                change = bending_gradient_change(p, dp, weights)
+                for i in range(3):
+                    if stencils[face, i + 3] < 0:
+                        change[(i + 1) % 3] = change[(i + 1) % 3] + change[i + 3]
+                        change[(i + 2) % 3] = change[(i + 2) % 3] + change[i + 3]
+                        change[i] = change[i] - change[i + 3]
+                        change[i + 3] = vec()
+                for row in range(column + 1):
+                    tangent[face, row, column] = change[row // 3, row % 3]
             residual[face, column] = area * value
             rounding[face, column] = area * (wp.abs(value) + bending_bound)
-        if projected:
+        if written:
+            force = map_type()
+            if exact_tangent:
+                force = h * mapping
             for a in range(18):
                 for bcol in range(a, 18):
                     value = alpha * (jac[0, a] + jac[1, a]) * (jac[0, bcol] + jac[1, bcol])
                     for k in range(3):
                         value += beta * jac[k, a] * jac[k, bcol]
-                    if a < 9 and bcol < 9:
+                    if exact_tangent:
+                        value += tangent[face, a, bcol]
+                        if bcol < 9:
+                            for k in range(6):
+                                value += mapping[k, a] * force[k, bcol]
+                    elif a < 9 and bcol < 9:
                         for k in range(6):
                             va, vb = dtype(0.0), dtype(0.0)
                             for row in range(6):
@@ -337,6 +439,7 @@ def _kernels(dtype):
 class ClothObjective:
     """Own per-face native residuals and full shell tangents.
 
+    ``exact_tangent`` is the form of the tangents (see the module) unless an evaluation asks for another.
     ``owners`` names the sheet of each face when one objective holds several; each sheet has its own entry of
     ``flags`` and ``tangent_flags`` (a failed projection that ``evaluate`` was asked to defer).
     """
@@ -378,9 +481,10 @@ class ClothObjective:
         self.flags = wp.zeros(int(owners.max(initial=0)) + 1, dtype=int, device=device)
         self.tangent_flags = wp.zeros_like(self.flags)
         self.kernel = _kernels(dtype)
+        self.exact_tangent = False
         self._no_step = None
 
-    def evaluate(self, positions, *, build_tangent=True, defer_tangent=False, step=None):
+    def evaluate(self, positions, *, build_tangent=True, exact_tangent=None, defer_tangent=False, step=None):
         """Overwrite element data without changing any reference quantity.
 
         With ``step``, the configuration is ``positions + step``: the step-start
@@ -408,6 +512,7 @@ class ClothObjective:
                 self.materials,
                 self.owners,
                 build_tangent,
+                self.exact_tangent if exact_tangent is None else exact_tangent,
                 defer_tangent,
                 self.energy,
                 self.residual,

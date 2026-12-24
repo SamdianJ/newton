@@ -295,6 +295,14 @@ class SolverMonolithic(SolverBase):
     suffices there. A signed tangent that is indefinite with a positive diagonal
     is not rejected.
 
+    ``cloth_search_tangent`` is the shells' part of the Newton matrix. The default
+    ``"projected"`` keeps the positive part of the membrane stiffness and leaves out
+    bending stress times the second derivative of the curvature, so it is positive
+    semidefinite. ``"exact"`` is the derivative of the shell forces: compressed sheets
+    that buckle can converge in far fewer rounds. Where it is indefinite, the round
+    takes its direction from the projected tangents, shells and contact together, as
+    above. Shell forces and energies do not depend on it.
+
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.
     ``alignment_smoothing`` is its dimensionless C2 transition width (zero is
@@ -367,6 +375,7 @@ class SolverMonolithic(SolverBase):
         tet_initial_guess="velocity",
         joint_initial_guess="velocity",
         contact_search_tangent="signed",
+        cloth_search_tangent="projected",
         floating_drive_joints=(),
         contact_factor_capacity=None,
         contact_candidate_capacity=None,
@@ -407,6 +416,7 @@ class SolverMonolithic(SolverBase):
             tet_initial_guess=tet_initial_guess,
             joint_initial_guess=joint_initial_guess,
             contact_search_tangent=contact_search_tangent,
+            cloth_search_tangent=cloth_search_tangent,
             contact_factor_capacity=contact_factor_capacity,
             contact_candidate_capacity=contact_candidate_capacity,
             publish_policy=publish_policy,
@@ -535,6 +545,7 @@ class SolverMonolithic(SolverBase):
         if cloth_actors:
             inputs = [self._materials.cloth[actor.source_index] for actor in cloth_actors]
             self._cloth_batch = ClothBatch(inputs, cloth_actors, dtype=self._dtype, device=device)
+            self._cloth_batch.objective.exact_tangent = self._options.cloth_search_tangent == "exact"
         # Each cloth's part of the batch.
         self._cloths = [] if self._cloth_batch is None else self._cloth_batch.blocks()
         self._cables = []
