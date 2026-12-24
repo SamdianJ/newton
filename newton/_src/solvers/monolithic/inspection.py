@@ -284,7 +284,7 @@ _FIELDS = {
         "last_evaluation",
         "m",
         "world",
-        "targets of the fixed tet vertices in the last step, in solver precision and the order of "
+        "targets of the fixed tet vertices in the last published step, in solver precision and the order of "
         "tet_fixed_particles; the Model positions in a step without a tet control",
         "solver._published_target_x",
         "role == published and a fixed tet vertex is present",

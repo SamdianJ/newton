@@ -108,7 +108,8 @@ def test_fixed_vertices_follow_targets(test, device):
             namespace = beam.control._monolithic_tet
             del beam.control._monolithic_tet
             tip = int(np.flatnonzero(beam.tip)[0])
-            with test.assertRaisesRegex(ValueError, rf"Fixed tet vertex {tip} .*off its Model position"):
+            off = rf"Fixed tet vertex {tip} \({int(beam.tip.sum())} in total\) is off its Model position"
+            with test.assertRaisesRegex(ValueError, off):
                 beam.step()
             np.testing.assert_array_equal(snapshot(beam)[0], previous)
             # Targets at the Model positions bring it back; a step without the control then holds it there.
@@ -122,6 +123,27 @@ def test_fixed_vertices_follow_targets(test, device):
             np.testing.assert_array_equal(
                 v[beam.fixed], (model_x[beam.fixed] - previous[beam.fixed]) / native(beam)(DT)
             )
+            del beam.control._monolithic_tet
+            stats = beam.step()
+            test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+            x, v = snapshot(beam)
+            np.testing.assert_array_equal(x[beam.fixed], model_x[beam.fixed])
+            np.testing.assert_array_equal(v[beam.fixed], np.zeros_like(v[beam.fixed]))
+
+
+def test_refused_step_leaves_no_stale_target(test, device):
+    """A controlled step refused after its targets were read leaves them in the solver's buffer; the next step
+    without a tet control holds the boundary at its Model positions instead of moving it to those targets."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            beam = scene(device, precision)
+            model_x = beam.model.particle_q.numpy().astype(native(beam))
+            joint_f = beam.control.joint_f
+            beam.control.joint_f = wp.zeros(3, dtype=float, device=device)
+            beam.control._monolithic_tet.target_position.assign(targets(beam, 1))
+            with test.assertRaisesRegex(ValueError, "Invalid articulation control: joint_f"):
+                beam.step()
+            beam.control.joint_f = joint_f
             del beam.control._monolithic_tet
             stats = beam.step()
             test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
@@ -421,6 +443,7 @@ devices = get_test_devices()
 cuda_devices = [d for d in devices if wp.get_device(d).is_cuda]
 for _test in (
     test_fixed_vertices_follow_targets,
+    test_refused_step_leaves_no_stale_target,
     test_invalid_targets_are_refused,
     test_model_targets_match_no_control,
     test_restart_keeps_targets,
