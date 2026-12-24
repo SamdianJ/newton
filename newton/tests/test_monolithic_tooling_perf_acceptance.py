@@ -1202,6 +1202,23 @@ class TestPerfTrace(unittest.TestCase):
         self.assertEqual(result["verdict"], "REFUSED")
         self.assertIn("both removed and wrapped", json.dumps(result["findings"]))
 
+    def test_rule_limited_to_scenes(self):
+        # A segment gone from the named scenes only: any other scene must keep its graphs exactly.
+        scene = CONFIG.split("/", maxsplit=1)[0]
+        parent = self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (2, 9), "history": (1, 5)})
+        child = self.with_graphs(trace(["s1", "s2"], [3, 4], head=CHILD), {"owners": (2, 9)})
+        for scenes, verdict in (([scene], "IDENTICAL"), ([scene, "other"], "IDENTICAL"), (["other"], "DIFFERENT")):
+            rule = {"field": "graph_captures", "replays_not_more": True, "removed": ["history"], "scenes": scenes}
+            verdicts, problems = pa.compare_traces(parent, child, [rule], {CONFIG: 2})
+            self.assertEqual((verdicts[CONFIG]["verdict"], problems), (verdict, []))
+        declared = self.declarations.read_text()
+        for scenes in (scene, ["elsewhere"]):
+            self.declarations.write_text(declared)
+            self.graph_rule(scenes=scenes)
+            result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+            self.assertEqual(result["verdict"], "REFUSED")
+            self.assertIn("does not trace", json.dumps(result["findings"]))
+
     def test_segment_names_must_be_a_list(self):
         self.graph_rule(removed="trial", added=["metrics"])
         result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))

@@ -820,9 +820,12 @@ def _value(text):
         return text
 
 
-def _applies(rule, stats):
+def _applies(rule, stats, scene):
+    """Whether a rule covers a record: one of its ``scenes`` (every scene when it names none), and its ``when``."""
     when = rule.get("when") or {}
-    return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
+    return scene in rule.get("scenes", (scene,)) and all(
+        stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items()
+    )
 
 
 def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
@@ -888,7 +891,7 @@ def compare_traces(a, b, rules, required, pool=()):
             fields += _pool_changes(ra.get("pool"), rb.get("pool"), pool)
             sa, sb = ra["stats"], rb["stats"]
             for name in sorted(set(sa) | set(sb)):
-                applicable = [r for r in rules if r["field"] == name and _applies(r, sa)]
+                applicable = [r for r in rules if r["field"] == name and _applies(r, sa, key.split("/")[0])]
                 if not applicable:
                     if sa.get(name) != sb.get(name):
                         fields.append(f"stats.{name}")
@@ -963,6 +966,10 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
             if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
                 findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")
                 rules = []
+    known = {key.split("/")[0] for key in required}
+    if any(not isinstance(r.get("scenes", []), list) or not set(r.get("scenes", [])) <= known for r in rules):
+        findings.add("REFUSED", f"{pr} limits a Stats rule to scenes the protocol does not trace")
+        rules = []
     if any(r.get("removed") for r in rules) and any(r.get("wrapped") for r in rules):
         # A removed segment renamed and declared wrapped would escape the totals of the restructuring.
         findings.add("REFUSED", f"{pr} declares both removed and wrapped graph segments")
