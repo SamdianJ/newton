@@ -3,6 +3,7 @@
 
 """Assemble cloth into constant matrix slots and merge the other triplets, against dense host sums."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 import warp as wp
 
+import newton
 from newton._src.solvers.monolithic import cloth_preconditioner
 from newton._src.solvers.monolithic.bsr_merge import _MergedScalarBsrReduction
 from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReduction
@@ -70,16 +72,15 @@ def read(matrix):
     return rows, columns, values
 
 
-def expected(dense, entries, dtype):
+def expected(dense, pattern, rows, columns, values):
     """Each position's pairwise sum in input order, added to its slot, and the stored positions."""
-    entries = np.array(entries, dtype=[("row", int), ("column", int), ("value", dtype)])
-    result, stored = dense.copy(), np.zeros(dense.shape, dtype=bool)
-    for row, column in BLOCKS.T:
-        stored[row : row + 3, column : column + 3] = True
-    for row, column in {(int(e["row"]), int(e["column"])) for e in entries}:
-        terms = entries["value"][(entries["row"] == row) & (entries["column"] == column)]
-        result[row, column] += _tree(terms)
-        stored[row, column] |= bool(np.any(terms != 0))
+    result, stored = dense.copy(), pattern.copy()
+    order = np.lexsort((columns, rows))  # stable
+    rows, columns, values = rows[order], columns[order], values[order]
+    ends = np.flatnonzero(np.r_[(np.diff(rows) != 0) | (np.diff(columns) != 0), len(rows) > 0]) + 1
+    for first, last in itertools.pairwise([0, *ends]):
+        result[rows[first], columns[first]] += _tree(values[first:last])
+        stored[rows[first], columns[first]] |= bool(np.any(values[first:last] != 0))
     return result, stored
 
 
@@ -122,7 +123,8 @@ def test_merge_is_the_dense_sum(test, device):
                 for first, second in zip(*published, strict=True):
                     np.testing.assert_array_equal(first, second)
                 rows, columns, values = published[0]
-                reference, stored = expected(dense, entries, dense.dtype)
+                listed = np.array(entries, dtype=[("row", int), ("column", int), ("value", dense.dtype)])
+                reference, stored = expected(dense, inside, listed["row"], listed["column"], listed["value"])
                 np.testing.assert_array_equal(np.c_[rows, columns], np.argwhere(stored))
                 np.testing.assert_array_equal(values, reference[stored])
 
@@ -166,6 +168,13 @@ def test_failed_builds(test, device):
                 reduction.build(buffer)
                 test.assertEqual(int(buffer.status.numpy()[0]), 0)
                 test.assertEqual(len(read(reduction.matrix)[0]), 9 * BLOCKS.shape[1] + 1)
+        # A count above the caller's, over keys of the larger build before.
+        five = [(row, 0, 1.0) for row in range(5)]
+        reduction.build(triplets(five, 8, dtype, device), active_count=5)
+        buffer = triplets(five, 8, dtype, device)
+        reduction.build(buffer, active_count=2)
+        test.assertEqual(int(buffer.status.numpy()[0]), int(MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW))
+        np.testing.assert_array_equal(reduction.matrix.offsets.numpy(), 0)
         # A failure before the build stays reported.
         buffer = triplets(good, 8, dtype, device)
         buffer.status.fill_(int(MonolithicLinearStatus.CONTACT_FACTOR_OVERFLOW))
@@ -184,9 +193,33 @@ def test_no_other_triplets(test, device):
     np.testing.assert_array_equal(values, dense[rows, columns])
 
 
-def evaluated(device, precision):
-    """Three wrinkled sheets of one solver, evaluated away from rest."""
-    solver, state = sheets(device, precision)
+def pyramid(device, precision):
+    """Three triangles around one vertex: the vertex opposite two edges of a triangle is the same, so one face couples
+    a pair of vertices several times."""
+    builder = newton.ModelBuilder()
+    for x, y, z in ((0, 0, 0.03), (0.1, 0, 0), (-0.05, 0.08, 0), (-0.05, -0.08, 0)):
+        builder.add_particle(wp.vec3(x, y, z), wp.vec3(), 0.01)
+    faces = ((0, 1, 2), (0, 2, 3), (0, 3, 1))
+    for face in faces:
+        builder.add_triangle(*face, tri_ke=50, tri_ka=20, tri_kd=0, tri_drag=0, tri_lift=0)
+    model = builder.finalize(device=device)
+    points = model.particle_q.numpy().astype(float)
+    areas = [np.linalg.norm(np.cross(points[b] - points[a], points[c] - points[a])) / 2 for a, b, c in faces]
+    mass = np.zeros(4)
+    for face, area in zip(faces, areas, strict=True):
+        mass[list(face)] += area / 3
+    model.particle_mass.assign(mass.astype(np.float32))
+    model.particle_inv_mass.assign((1 / mass).astype(np.float32))
+    cloth = SolverMonolithic.ClothInput(triangle_ids=(0, 1, 2), bending=(1e-3, 1e-3), thickness=1e-3, surface_density=1)
+    solver = SolverMonolithic(model, cloth_inputs=[cloth], friction_velocity_scale=0.1, precision=precision)
+    stencils = solver._cloth_batch.objective.stencils.numpy()
+    assert any(len(set(stencil[stencil >= 0])) < np.count_nonzero(stencil >= 0) for stencil in stencils)
+    return solver, solver.create_state(dt=DT)
+
+
+def evaluated(device, precision, build):
+    """Cloths evaluated away from rest."""
+    solver, state = build(device, precision)
     generator, count = np.random.default_rng(5), solver.model.particle_count
     batch = solver._cloth_batch
     step = wp.array(1e-3 * generator.normal(size=(count, 3)), dtype=batch.step.dtype, device=device)
@@ -198,8 +231,8 @@ def evaluated(device, precision):
 
 def test_cloth_slots_hold_the_triplet_sums(test, device):
     """Every coupling and inertia entry of several sheets reaches its slot; pairs that share no face have none."""
-    for precision in ("fp32", "fp64"):
-        solver, step, state, residual = evaluated(device, precision)
+    for build, precision in itertools.product((sheets, pyramid), ("fp32", "fp64")):
+        solver, step, state, residual = evaluated(device, precision, build)
         batch, size = solver._cloth_batch, solver._layout.scalar_dof_count
         reduction = solver._linear._fixed_bsr[0]
         test.assertIsInstance(reduction, _MergedScalarBsrReduction)
@@ -236,9 +269,10 @@ def test_nonfinite_slots_fail_the_assembly(test, device):
         for sequence, spoiled in ((1, False), (2, True), (3, False)):
             generation = MonolithicLinearGeneration(10**6, 0, 1, sequence)
             linear.begin_assembly(generation)
-            values = reduction.fixed_values.numpy()
-            values[-1] = value if spoiled else 1
-            reduction.fixed_values.assign(values)
+            # Without the cloth's producer its slots are zero, not those of the last assembly.
+            test.assertFalse(reduction.fixed_values.numpy().any())
+            reduction.fixed_values.fill_(1)
+            reduction.fixed_values[-1:].fill_(value if spoiled else 1)
             status = linear.finalize_assembly(generation=generation).status
             expected = MonolithicLinearStatus.NONFINITE_CONTRIBUTION if spoiled else MonolithicLinearStatus.SUCCESS
             test.assertEqual(status, expected)
@@ -271,6 +305,21 @@ def dense_matrix(solver):
     dense = np.zeros((matrix.nrow, matrix.ncol))
     dense[rows, columns] = values
     return dense
+
+
+def check_against_buffers(test, solver):
+    """The published matrix is, bit for bit, the host sum of the cloth's slots and the triplets of the assembly."""
+    linear, reduction = solver._linear, solver._linear._fixed_bsr[0]
+    count = int(linear._global.count.numpy()[0])
+    listed = [getattr(linear._global, name).numpy()[:count] for name in ("rows", "columns", "values")]
+    dense = np.zeros((reduction.size, reduction.size), dtype=listed[2].dtype)
+    slots = reduction.fixed_rows.numpy(), reduction.fixed_columns.numpy()
+    pattern = np.zeros(dense.shape, dtype=bool)
+    dense[slots], pattern[slots] = reduction.fixed_values.numpy(), True
+    reference, stored = expected(dense, pattern, *listed)
+    rows, columns, values = read(reduction.matrix)
+    np.testing.assert_array_equal(np.c_[rows, columns], np.argwhere(stored))
+    np.testing.assert_array_equal(values, reference[stored])
 
 
 def mixed(device, precision):
@@ -309,6 +358,7 @@ def check_solver_matrix(test, device, build, steps):
             for _ in range(steps):
                 run.step(run_state, run_state, run.create_control(), dt=CONTACT_DT)
                 test.assertTrue(run.last_stats.converged, run.last_stats)
+        check_against_buffers(test, solver)
         if precision == "fp64":
             matrix, reference = dense_matrix(solver), dense_matrix(other)
             scale = np.sqrt(np.outer(reference.diagonal(), reference.diagonal()))
@@ -321,8 +371,35 @@ def check_solver_matrix(test, device, build, steps):
             test.assertTrue(np.isin(rows, solver._rigid.rows_numpy).any())
 
 
+def test_candidate_order_does_not_change_the_matrix(test, device):
+    """The query of cloth contact lists its pairs in any order on CUDA; the matrix has the same bits for each."""
+    for precision in ("fp32", "fp64"):
+        solver, state = landing(device, precision)
+        for _ in range(3):
+            solver.step(state, state, solver.create_control(), dt=CONTACT_DT)
+        problem, contact = solver._problem, solver._cloth_contact
+        problem.refresh()
+        count, pairs = int(contact.pool.candidates.count.numpy()[0]), contact.pairs.numpy()
+        test.assertGreater(count, 20)
+        generator, matrices = np.random.default_rng(2), []
+        for order in (np.arange(count), np.arange(count)[::-1], generator.permutation(count)):
+            shuffled = pairs.copy()
+            shuffled[:count] = pairs[order]
+            contact.pairs.assign(shuffled)
+            problem.evaluate(solver._accepted, CONTACT_DT, build_tangent=True)
+            solver._assemble(0)
+            solver._checks.run()
+            matrices.append(read(solver._linear.k_global_scalar_bsr))
+            check_against_buffers(test, solver)
+        test.assertGreater(int(contact.pool.records.count.numpy()[0]), 5)
+        for matrix in matrices[1:]:
+            for first, second in zip(matrices[0], matrix, strict=True):
+                np.testing.assert_array_equal(first, second)
+
+
 def test_other_scenes_keep_their_reduction(test, device):
-    """Without cloth, or with cloth and a mimic joint, the scalar matrix is built from triplets as before."""
+    """Without cloth, with only held cloth, or with cloth and a mimic joint, the scalar matrix is built from triplets
+    as before."""
     graph = {"pcg_mode": "production", "use_cuda_graph": wp.get_device(device).is_cuda}
     _, solver = scene(cloth=False, cables=1, rigid=True, tet=True, precision="fp32", device=device, **graph)
     builder, (leader, follower) = sliders()
@@ -335,15 +412,19 @@ def test_other_scenes_keep_their_reduction(test, device):
     mimic = SolverMonolithic(
         builder.finalize(device=device), cloth_inputs=[cloth], friction_velocity_scale=0.1, precision="fp32", **graph
     )
-    for run, absolute in ((solver, False), (mimic, True)):
+    _, held = scene(cables=1, fixed_particles=(1, 2), precision="fp32", device=device, **graph)
+    test.assertEqual(len(held._cloth_batch.tangent_blocks()[0]), 0)
+    for run, absolute in ((solver, False), (held, False), (mimic, True)):
         reduction = run._linear._fixed_bsr[0]
         test.assertIs(type(reduction), _FixedScalarBsrReduction)
         test.assertEqual(reduction.absolute, absolute)
         state = run.create_state(dt=0.001)
         run.step(state, state, run.create_control(), dt=0.001)
         test.assertTrue(run.last_stats.converged, run.last_stats)
-        segments = run._linear._fixed_bsr[0].graphs.summary()
-        test.assertNotIn("merged_scalar_bsr", str(segments))
+        if wp.get_device(device).is_cuda:
+            segments = str(reduction.graphs.summary())
+            test.assertIn("fixed_scalar_bsr", segments)
+            test.assertNotIn("merged_scalar_bsr", segments)
     dense = dense_matrix(mimic)
     np.testing.assert_allclose(dense[-9:, -9:].diagonal(), dense[-9:, -9:].diagonal().max(), rtol=1e-3)
 
@@ -417,6 +498,7 @@ for function in (
     test_no_other_triplets,
     test_cloth_slots_hold_the_triplet_sums,
     test_nonfinite_slots_fail_the_assembly,
+    test_candidate_order_does_not_change_the_matrix,
     test_other_scenes_keep_their_reduction,
     test_cloth_preconditioner_ignores_stored_zeros,
 ):

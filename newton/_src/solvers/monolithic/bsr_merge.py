@@ -97,6 +97,7 @@ def _merge_seed(
     starts: wp.array[int],
     live: wp.array[int],
     count: wp.array[int],
+    status: wp.array[int],
     scan_size: wp.array[int],
     size: int,
     fixed_offsets: wp.array[int],
@@ -107,9 +108,8 @@ def _merge_seed(
 ):
     """Mark the positions outside the constant pattern; ``places`` is the slot that follows each, -1 for the rest."""
     i = wp.tid()
-    n = count[0]
-    if n < 0 or n > starts.shape[0]:
-        n = 0
+    # After a failure the keys may be stale.
+    n = wp.where(status[0] == 0, count[0], 0)
     while i < scan_size[0]:
         value = int(0)
         if i < n:
@@ -209,8 +209,8 @@ class _MergedScalarBsrReduction:
     """Build the scalar matrix from a constant pattern of 3x3 blocks and a counted list of other triplets.
 
     ``block_rows`` and ``block_columns`` hold the first scalar row and column of every block, each pair once. The
-    pattern keeps a slot for every coordinate, also where its value is zero. The owner of the blocks writes all of
-    ``fixed_values`` before each build: value ``(i, j)`` of block ``b`` goes to
+    pattern keeps a slot for every coordinate, also where its value is zero. The owner of the blocks writes
+    ``fixed_values`` before each build (``begin_assembly`` clears them): value ``(i, j)`` of block ``b`` goes to
     ``block_slots[b] + i * block_widths[b] + j``.
 
     The other triplets are sorted by position once. Values at one position are added in input order by the pairwise
@@ -349,6 +349,7 @@ class _MergedScalarBsrReduction:
                 self.starts,
                 self.live,
                 count,
+                status,
                 self.scan_size,
                 self.size,
                 self.fixed_offsets,

@@ -448,6 +448,7 @@ class MonolithicLinearWorkspace:
                 buffers.extend((buffer.rows, buffer.columns, buffer.values, buffer.count, buffer.status))
             if self._fixed_patterns is not None:
                 buffers.extend(array for pattern in self._fixed_patterns for array in pattern)
+            buffers.extend(self._constant_slots())
             self._segment_graphs.run(
                 "assembly_initialize", (self.layout.identity,), buffers, self._initialize_assembly_device
             )
@@ -470,6 +471,13 @@ class MonolithicLinearWorkspace:
                 buffer.count.fill_(count)
         self._factors.values.zero_()
         self._factors.weights.zero_()
+        for values in self._constant_slots():
+            values.zero_()
+
+    def _constant_slots(self):
+        """The values an owner writes in place; like reserved triplets they are zero until it does."""
+        scalar = None if self._fixed_bsr is None else self._fixed_bsr[0]
+        return (scalar.fixed_values,) if isinstance(scalar, _MergedScalarBsrReduction) else ()
 
     def finalize_assembly(
         self, *, generation: MonolithicLinearGeneration, checks=None, judge=None
