@@ -4278,6 +4278,7 @@
      "TestTetStressBinding.test_e1_needs_every_frame",
      "TestTetStressBinding.test_eager_run_is_diagnostic",
      "TestTetStressBinding.test_foreign_newton_import_is_refused",
+     "TestTetStressBinding.test_gates_report_the_worst_run",
      "TestTetStressBinding.test_fp64_run_is_diagnostic",
      "TestTetStressBinding.test_graph_without_replays_is_diagnostic",
      "TestTetStressBinding.test_hard_failure_is_fail",

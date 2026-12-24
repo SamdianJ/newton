@@ -491,6 +491,23 @@ class TestTetStressBinding(_JudgeCase):
         self.assertTrue(criteria["gates"]["saint_venant_controls"]["pass"])
         np.testing.assert_allclose(criteria["gates"]["saint_venant_controls"]["effective_window"], [0.75, 1.5])
 
+    def test_gates_report_the_worst_run(self):
+        """A gate over the three meshes reports its worst run, not the first one."""
+        criteria = self.judge("E1", self.e1_runs())
+        self.assertEqual(criteria["verdict"], "PASS", criteria["refusals"])
+        checked = 0
+        for key, gate in criteria["gates"].items():
+            values = {Path(r["run"]).name: r["gates"][key]["value"] for r in criteria["per_run"] if key in r["gates"]}
+            if len(values) < 3:
+                continue  # judged over all runs at once (Saint-Venant)
+            worst = min(values.values()) if key == "min_det_f" else max(values.values())
+            self.assertEqual(gate["value"], worst, (key, values))
+            self.assertEqual(values[gate["run"]], worst, key)
+            checked += 1
+        self.assertEqual(checked, 6)
+        # The synthetic reaction imbalance grows with the mesh, so the first run is not the worst one.
+        self.assertEqual(criteria["gates"]["reaction_balance"]["run"], "16")
+
     def test_missing_required_control_never_passes(self):
         criteria = self.judge("E1", self.e1_runs(), controls=None)
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")

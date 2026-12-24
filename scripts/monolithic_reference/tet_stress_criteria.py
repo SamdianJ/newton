@@ -715,6 +715,20 @@ def _gate(passed, value, limit, **extra):
     return {"pass": bool(passed), "value": value, "limit": limit, **extra}
 
 
+_LOWER_IS_WORSE = frozenset({"min_det_f"})
+"""Per-run gates bounded from below; every other per-run gate is bounded from above."""
+
+
+def _worse(key, gate, previous):
+    """Whether ``gate`` is a worse result of per-run gate ``key`` than ``previous``: a failure, else the value."""
+    if gate["pass"] != previous["pass"]:
+        return not gate["pass"]
+    value, other = float(gate["value"]), float(previous["value"])
+    if math.isnan(value) or math.isnan(other):
+        return math.isnan(value) and not math.isnan(other)
+    return value < other if key in _LOWER_IS_WORSE else value > other
+
+
 def _phase_frames(run, recipe, names):
     """Indices of the frames inside each named phase, including the frame that starts it."""
     steps = run.frames["step"]
@@ -1345,8 +1359,9 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         name = run.directory.name
         series.update({f"{name}/{key}": value for key, value in run_series.items()})
         for key, gate in result.items():
+            # Report the worst run of each gate, so the value shows the smallest margin over all meshes.
             previous = gate_results.get(key)
-            if previous is None or (previous["pass"] and not gate["pass"]):
+            if previous is None or _worse(key, gate, previous):
                 gate_results[key] = {**gate, "run": name}
         for key, reason in absent.items():
             missing.setdefault(key, f"{name}: {reason}")
