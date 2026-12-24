@@ -566,6 +566,49 @@ def test_large_ordered_products(test, device):
         test.assertEqual(bool(plan.error.numpy()[0]), not valid)
 
 
+def test_large_ordered_norms(test, device):
+    """Match the serial sums of every chunk and quantity at a checkpoint, over entries of very different size."""
+    rng = np.random.default_rng(41)
+    for bodies in (342, 343, 1000):  # 2052, 2058 and 6000 rows; the last chunk is short.
+        plan = _rigid_worlds(device, 1, bodies)
+        rhs, y, recursive = (rng.choice([-1, 1], (3, plan.n)) * 10 ** rng.uniform(-8, 8, (3, plan.n))).astype(
+            np.float32
+        )
+        plan.rhs.assign(rhs)
+        plan.y.assign(y)
+        plan.r.assign(recursive)
+        for initial in (True, False):
+            wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
+            plan.norm_partials.fill_(17)
+            plan._emit_checkpoint(0, initial=initial)
+            test.assertEqual(int(plan.error.numpy()[0]), 0)
+            wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
+            expected = wp.full_like(plan.norm_partials, 17)
+            wp.launch(
+                impl._chunk_norm_sums,
+                expected.shape[0],
+                [
+                    plan.rhs,
+                    plan.true_r,
+                    plan.gap,
+                    plan.magnitude,
+                    plan.maxima,
+                    plan.chunk_group,
+                    plan.chunk_start,
+                    plan.chunk_end,
+                    expected,
+                    plan.state,
+                    plan.error,
+                    initial,
+                ],
+                device=device,
+            )
+            expected = expected.numpy()
+            test.assertTrue(np.all(expected[:, [0, 3, 4, 7]] > 0))
+            test.assertEqual(bool(expected[:, [2, 6]].any()), initial)
+            test.assertEqual(plan.norm_partials.numpy().tobytes(), expected.tobytes())
+
+
 def test_world_segment_products(test, device):
     """Reduce each world's products over its own chunk tree, whatever the other worlds hold."""
     count = 50  # 300 rows per world, so each world spans two chunks.
@@ -626,6 +669,7 @@ for fn in (
     test_no_stagnation_exit,
     test_fixed_order_reductions,
     test_large_ordered_products,
+    test_large_ordered_norms,
     test_world_segment_products,
     test_world_segment_layout,
 ):
