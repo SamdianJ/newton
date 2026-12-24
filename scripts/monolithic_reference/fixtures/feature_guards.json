@@ -4274,10 +4274,15 @@
      "TestMonolithicPcgProduction.test_large_ordered_norms_cpu",
      "TestTrialReuse.test_changed_contacts_are_evaluated_cpu",
      "TestTrialReuse.test_deferred_shell_tangent_failure_cpu",
-     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_cpu",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp32_cpu",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp64_cpu",
      "TestTrialReuse.test_only_cloth_scenes_without_other_couplings",
      "TestTrialReuse.test_refused_evaluations_cpu",
-     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_cpu"
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp32_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cpu"
     ],
     "cuda": [
      "TestClothBatching.test_batch_is_each_cloth_alone_cuda_0",
@@ -4292,9 +4297,14 @@
      "TestMonolithicPcgProduction.test_large_ordered_norms_cuda_0",
      "TestTrialReuse.test_changed_contacts_are_evaluated_cuda_0",
      "TestTrialReuse.test_deferred_shell_tangent_failure_cuda_0",
-     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_cuda_0",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp32_cuda_0",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp64_cuda_0",
      "TestTrialReuse.test_refused_evaluations_cuda_0",
-     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_cuda_0"
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp32_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cuda_0"
     ]
    },
    "pr": [],

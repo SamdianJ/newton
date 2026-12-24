@@ -1321,6 +1321,8 @@ class _ClothContactProducer(_Producer):
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
+        # Present once cloth contact was evaluated, also when another pool's judge fails the step first.
+        solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
         contact.evaluate(solver._displacement(state), dt, build_tangent)
         _judge_pool(
             solver,
@@ -1336,7 +1338,7 @@ class _ClothContactProducer(_Producer):
 
     @staticmethod
     def _tally(solver, overflow, dropped):
-        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
+        counts = solver._variational["cloth_contact_counts"]
         counts["evaluations"] += 1
         counts["dropped"] += dropped
         counts["overflow"] += overflow

@@ -54,7 +54,10 @@ def scope_patches(solver, scopes, profiler, calls):
         if label == "evaluate.tangent|evaluate.residual":
 
             def tag(*args, **kwargs):
-                return "evaluate.tangent" if kwargs.get("build_tangent") else "evaluate.residual"
+                # The evaluations of iterates against those of trials, which may build tangents too.
+                iterate = kwargs.get("iterate")
+                iterate = kwargs.get("build_tangent") if iterate is None else iterate
+                return "evaluate.tangent" if iterate else "evaluate.residual"
         else:
 
             def tag(*args, _label=label, **kwargs):

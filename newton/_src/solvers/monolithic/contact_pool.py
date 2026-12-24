@@ -935,7 +935,8 @@ def _match_contacts(
     slots: wp.array[int],
 ):
     """Find each contributing candidate among the records by identity. The records of one evaluation lie in identity
-    order; ``slots`` takes each record's candidate slot plus one."""
+    order; ``slots`` takes each record's candidate slot plus one. Unlike a full evaluation this does not look at the
+    identities of candidates that contribute nothing: the query that staged them gives each pair one valid identity."""
     i = wp.tid()
     if i >= candidates.count[0] or match[0] != 0:
         return

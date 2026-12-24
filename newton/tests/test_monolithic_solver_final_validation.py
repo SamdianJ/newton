@@ -133,7 +133,7 @@ def run_steps(build, device, *, precision="fp64", repeat_final=False, assessed=F
     problem, contact = run._problem, run._contact
     original, evaluate, side_conditions = run._validate_final, problem.evaluate, problem.side_conditions
     # Per step: whether the loop's verdict applies to the published iterate, whether the loop returned on the
-    # iterate's physical bounds (FP32, before assembling it), the evaluations with tangents and whether the last
+    # iterate's physical bounds (FP32, before assembling it), the evaluations of iterates and whether the last
     # evaluation of an accepted iterate reused its trial's spatial contacts.
     step = {}
 
@@ -148,7 +148,8 @@ def run_steps(build, device, *, precision="fp64", repeat_final=False, assessed=F
         return original(dt_, status)
 
     def counted_evaluate(*args, **kwargs):
-        step["tangent"] += int(kwargs["build_tangent"])
+        iterate = kwargs.get("iterate")
+        step["tangent"] += int(kwargs["build_tangent"] if iterate is None else iterate)
         return evaluate(*args, **kwargs)
 
     def bound():
@@ -187,6 +188,8 @@ def run_steps(build, device, *, precision="fp64", repeat_final=False, assessed=F
             step.update(reusable=False, bound=False, tangent=0, cached=False)
             run.step(state, state, control, dt=dt)
             stats = run.last_stats
+            # A kept trial evaluation stands for the iterate's own.
+            step["tangent"] += stats.variational.get("trial_reuse", {}).get("reused", 0)
             rows.append(
                 (
                     stats.variational["publication_status"],

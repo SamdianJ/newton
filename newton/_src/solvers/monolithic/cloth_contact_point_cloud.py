@@ -696,12 +696,13 @@ class _PointCloudContact:
             *self._load_sums.buffers(),
             *self.pool.buffers(),
         )
-        span, lazy = self._pair_span(), self.pool.lazy_force
+        # With lazy forces the recorded work does not depend on the number of pairs.
+        span = None if self.pool.lazy_force else self._pair_span()
         self.graphs.run(
             "point_cloud_response",
-            (float(dt), span, lazy),
+            (float(dt), span),
             buffers,
-            lambda: self._evaluate(steps, before, dt, None if lazy else span),
+            lambda: self._evaluate(steps, before, dt, span),
             warmup=False,
         )
 

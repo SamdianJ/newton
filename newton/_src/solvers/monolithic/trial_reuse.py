@@ -78,14 +78,13 @@ class _TrialReuse:
         kept, self._kept = self._kept, None
         solver = problem.solver
         state = solver._accepted
-        if (
-            kept is None
-            or solver._current_state is not state
-            or kept[0] != self._identity(solver, state, dt, refreshed=1)
-        ):
+        # The state objects change places when a trial is accepted.
+        if kept is None or kept[0][0] != id(state):
             return None
         counts = solver._variational.setdefault("trial_reuse", {"accepted": 0, "reused": 0})
         counts["accepted"] += 1
+        if solver._current_state is not state or kept[0] != self._identity(solver, state, dt, refreshed=1):
+            return None
         sources = [solver._cloth_batch.objective.tangent_flags]
         for producer in self.contacts:
             producer.match(solver, state, dt)

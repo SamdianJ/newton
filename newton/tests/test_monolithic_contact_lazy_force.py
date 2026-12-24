@@ -17,8 +17,9 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 DT = 0.002
 
 
-def layers(device, precision, *, lazy=True):
-    """Two sheets falling on each other and on the ground, each held at one corner."""
+def layers(device, precision, *, lazy=True, body=False, speed=0.3):
+    """Two sheets falling on each other and on the ground, each held at one corner; ``body`` drops a free box on them
+    that also reaches the ground beside them."""
     builder = newton.ModelBuilder(gravity=(0, 0, -9.81))
     builder.add_ground_plane()
     inputs = []
@@ -36,6 +37,11 @@ def layers(device, precision, *, lazy=True):
                 triangle_ids=(face, face + 1), bending=(1e-4, 1e-4), thickness=1e-3, surface_density=1
             )
         )
+    if body:
+        pose = wp.transform(wp.vec3(0.032, 0.012, 0.018), wp.quat_from_axis_angle(wp.vec3(0, 1, 0), 0.2))
+        box = builder.add_body(xform=pose)
+        builder.joint_qd[-6:] = (0.02, 0, -speed, 0, 0, 0)
+        builder.add_shape_box(box, hx=0.012, hy=0.008, hz=0.004, cfg=builder.ShapeConfig(density=500.0, margin=0.0))
     graph = wp.get_device(device).is_cuda
     solver = SolverMonolithic(
         builder.finalize(device=device),

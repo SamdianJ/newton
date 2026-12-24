@@ -145,13 +145,13 @@ class Observer:
         self.base = state_arrays(self.run._accepted)
         return self._take_trial_native(alpha, dt)
 
-    def _evaluate(self, state, dt, *, build_tangent=True, check_physical_bound=False):
+    def _evaluate(self, state, dt, *, build_tangent=True, iterate=None, check_physical_bound=False):
         run = self.run
         role = "original" if state is run._original else "trial" if state is run._trial else "accepted"
         error, result = None, None
         try:
             result = self._evaluate_native(
-                state, dt, build_tangent=build_tangent, check_physical_bound=check_physical_bound
+                state, dt, build_tangent=build_tangent, iterate=iterate, check_physical_bound=check_physical_bound
             )
             return result
         except Exception as exc:
