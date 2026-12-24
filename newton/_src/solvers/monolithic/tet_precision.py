@@ -228,10 +228,7 @@ def _elements(
                     weight *= type(dt)(2.0)
                 r += weight * db / (dt * dt)
                 magnitude += abs3(weight * db / (dt * dt))
-                # A pair of fixed vertices adds a constant of the step (their motion is prescribed); leaving it
-                # out keeps the energy differences of the trials free of its rounding.
-                if mapping[ia] >= 0 or mapping[ib] >= 0:
-                    inertia += weight * wp.dot(da, db) / (type(dt)(2.0) * dt * dt)
+                inertia += weight * wp.dot(da, db) / (type(dt)(2.0) * dt * dt)
         if mapping[ia] >= 0:
             terms[4 * e + a] = r
             absolute_terms[4 * e + a] = magnitude

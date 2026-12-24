@@ -180,7 +180,7 @@ def test_initialization_needs_fixed_vertices_at_rest(test, device):
 
 def test_objective_matches_oracle(test, device):
     """With moving fixed vertices (nonzero step and step-start velocity) the native objective and the FP64
-    assembly give the residual of the independent NumPy oracle, and the energy up to the fixed-only constant."""
+    assembly give the residual and the energy of the independent NumPy oracle."""
     beam = scene(device, "fp64")
     model, physics = beam.model, beam.solver._tet.physics
     oracle = TetOracle(model, physics)
@@ -195,12 +195,8 @@ def test_objective_matches_oracle(test, device):
     forces = np.zeros((model.particle_count, 3), dtype=np.float32)
     gravity = model.gravity.numpy()[-1].astype(float)
     parts, residual, _ = oracle.evaluate(x, xn, vn, gravity, forces, DT)
-    # The oracle's inertia sums every vertex pair; the objective leaves out pairs of two fixed vertices.
+    # The consistent mass couples free and fixed vertices, so the boundary motion enters the free rows' inertia.
     mass = oracle.mass.reshape(model.particle_count, 3, model.particle_count, 3)[:, 0, :, 0]
-    d = dx - DT * vn
-    pairs = mass[np.ix_(fixed, fixed)]
-    constant = 0.5 * np.einsum("ij,ik,jk->", pairs, d[fixed], d[fixed]) / DT**2
-    test.assertGreater(abs(constant), 1.0e-3 * abs(parts[0]))
     test.assertGreater(np.abs(mass[np.ix_(~fixed, fixed)]).max(), 0.0)
     for dtype, rtol in ((wp.vec3d, 1.0e-10), (wp.vec3f, 2.0e-4)):
         with test.subTest(dtype=dtype.__name__):
@@ -229,7 +225,7 @@ def test_objective_matches_oracle(test, device):
             np.testing.assert_allclose(objective.residual.numpy().ravel(), residual, rtol=0, atol=rtol * scale)
             np.testing.assert_allclose(
                 objective.parts.numpy().astype(float),
-                [parts[0] - constant, parts[1], sum(parts[2:])],
+                [parts[0], parts[1], sum(parts[2:])],
                 rtol=rtol,
                 atol=rtol * abs(parts[0]),
             )
