@@ -554,8 +554,16 @@ class MaskedPcgPlan:
         wp.launch(kernel, dim=dim, inputs=args, device=self.device)
 
     def _launch_chunks(self, serial, coalesced, chunks, args):
-        """Reduce fixed chunks: one thread each, or one CUDA block each for a large FP32 system, with the same sums."""
-        if self.device.is_cuda and self.dtype == wp.float32 and self.n > 2048 and self.layout.world_count == 1:
+        """Reduce fixed chunks: one thread each, or one CUDA block each for a large FP32 system, with the same sums.
+
+        A block pays off for long chunks only: the norms' chunks end with their group, three rows for a rigid body.
+        """
+        if (
+            self.device.is_cuda
+            and self.dtype == wp.float32
+            and self.n > max(2048, REDUCTION_CHUNK // 4 * chunks)
+            and self.layout.world_count == 1
+        ):
             wp.launch(
                 coalesced,
                 dim=chunks * REDUCTION_CHUNK,

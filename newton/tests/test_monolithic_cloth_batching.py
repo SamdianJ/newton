@@ -226,6 +226,30 @@ def test_state_geometry_matches_the_host_check(test, device):
         states._fixed_positions.assign(fixed)
 
 
+def test_state_geometry_limits(test, device):
+    """The limits hold in FP64 on the stored positions, also where the solver precision cannot resolve them."""
+    for precision in ("fp32", "fp64"):
+        solver, state = sheets(device, precision)
+        states, reference = solver._states, state.particle_q.numpy()
+        a, b, c, d = solver._cloths[1].ids.numpy()
+        fixed = states._fixed_positions.numpy()
+        # A flat sheet whose first triangle has two sides of 0.1: the sine of its narrow angle and its area over the
+        # reference area are both height / 0.1, against the limit 1e-8.
+        for height, error in ((2e-9, None), (0.5e-9, 1)):
+            positions = reference.copy()
+            positions[[a, b, c, d]] = [[0, 0, 0], [0.1, -height, 0], [0, 0.1, 0], [0.1, 0, 0]]
+            state.particle_q.assign(positions)
+            state._monolithic_coupled.bound_x.assign(positions)
+            states._fixed_positions.assign(positions[states._fixed_ids.numpy()])
+            with test.subTest(precision=precision, height=height):
+                if error is None:
+                    states.validate(state)
+                else:
+                    with test.assertRaisesRegex(ValueError, CLOTH_ERRORS[error]):
+                        states.validate(state)
+        states._fixed_positions.assign(fixed)
+
+
 def test_state_check_reads_once(test, device):
     """A scene with cloth and no cable validates a state with one read of the device."""
     solver, state = sheets(device, "fp32")
@@ -265,6 +289,7 @@ for function in (
     test_only_the_collapsing_cloth_falls_back,
     test_failure_names_its_cloth,
     test_state_geometry_matches_the_host_check,
+    test_state_geometry_limits,
     test_state_check_reads_once,
 ):
     add_function_test(TestClothBatching, function.__name__, function, devices=get_test_devices())

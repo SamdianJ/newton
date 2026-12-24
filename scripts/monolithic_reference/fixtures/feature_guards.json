@@ -4253,6 +4253,51 @@
      "approved": "Claude 2026-12-22 (P10c PR-10, pending user review)"
     }
    }
+  },
+  {
+   "id": "cloth-performance",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothBatching.test_batch_is_each_cloth_alone_cpu",
+     "TestClothBatching.test_dropped_solver_frees_the_batch",
+     "TestClothBatching.test_failure_names_its_cloth_cpu",
+     "TestClothBatching.test_only_the_collapsing_cloth_falls_back_cpu",
+     "TestClothBatching.test_only_the_first_producer_launches",
+     "TestClothBatching.test_state_check_reads_once_cpu",
+     "TestClothBatching.test_state_geometry_limits_cpu",
+     "TestClothBatching.test_state_geometry_matches_the_host_check_cpu",
+     "TestLazyContactForce.test_forces_belong_to_the_last_evaluation_cpu",
+     "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cpu",
+     "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cpu",
+     "TestLazyContactForce.test_scene_with_a_cable_sums_every_evaluation",
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cpu"
+    ],
+    "cuda": [
+     "TestClothBatching.test_batch_is_each_cloth_alone_cuda_0",
+     "TestClothBatching.test_failure_names_its_cloth_cuda_0",
+     "TestClothBatching.test_only_the_collapsing_cloth_falls_back_cuda_0",
+     "TestClothBatching.test_state_check_reads_once_cuda_0",
+     "TestClothBatching.test_state_geometry_limits_cuda_0",
+     "TestClothBatching.test_state_geometry_matches_the_host_check_cuda_0",
+     "TestLazyContactForce.test_forces_belong_to_the_last_evaluation_cuda_0",
+     "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cuda_0",
+     "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cuda_0",
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: cloth-point-cloud/fp32 runs the batched shells, the device geometry check, the deferred contact sums and the block norms in every pr tier",
+     "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the cloth-point-cloud job and its extra jobs run these paths over full trajectories; timing is valid only on the machine the protocol names",
+     "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
+    }
+   }
   }
  ]
 }

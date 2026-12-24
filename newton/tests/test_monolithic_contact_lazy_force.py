@@ -10,7 +10,6 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.monolithic import producers
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_material_state import scene, snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
@@ -110,27 +109,55 @@ def test_published_step_is_bitwise_the_eager_one(test, device):
             test.assertEqual(sums[1]["cloth"], evaluations[1])
 
 
-def test_force_sum_error_rolls_the_step_back(test, device):
-    """An error of the sums a step left to its publication fails that step and publishes nothing."""
-    for name, message in (("_contact", "Invalid contact force sums"), ("_cloth_contact", "Invalid cloth contact")):
+def test_overflowing_sums_roll_the_step_back(test, device):
+    """Finite contributions whose sum overflows, left to the publication, fail that step and publish nothing."""
+    huge = 3e38
+
+    def forces(contact):
+        # Two contributions to one row.
+        records = contact.pool.records
+        count = int(records.force_count.numpy()[0])
+        rows, values = records.f_rows.numpy()[:count], records.f_values.numpy()
+        values[np.flatnonzero(rows == rows[0])[:2]] = huge
+        records.f_values.assign(values)
+
+    def loads(solver):
+        contact = solver._cloth_contact
+        count = int(contact._load_count.numpy()[0])
+        channels, values = contact._load_rows.numpy()[:count], contact._loads.numpy()
+        values[np.flatnonzero(channels == channels[0])[:2]] = huge
+        contact._loads.assign(values)
+
+    def rows(solver):
+        # Finite sums of the forces, one of each sign, on top of shell rows of the same size.
+        records = solver._cloth_contact.pool.records
+        rows, values = records.f_rows.numpy(), np.zeros_like(records.f_values.numpy())
+        values[0], values[np.flatnonzero(rows != rows[0])[0]] = huge, -huge
+        records.f_values.assign(values)
+        solver._cloth_batch.raw.fill_(huge)
+
+    for overflow, message in (
+        (lambda solver: forces(solver._contact), "Invalid contact force sums"),
+        (lambda solver: forces(solver._cloth_contact), "Invalid cloth contact records"),
+        (loads, "Invalid cloth contact diagnostics"),
+        (rows, "Final contact force is nonfinite"),
+    ):
         solver, state = layers(device, "fp32")
-        solver.step(state, state, solver.create_control(), dt=DT)
-        test.assertTrue(solver.last_stats.converged, solver.last_stats.failure_reason)
-        before = snapshot(state)
-        judge = producers._judge_deferred
-        pool = getattr(solver, name).pool
-
-        def failing(solver, flags, message, pool=pool, judge=judge):
-            if flags is pool._force.flags:
-                flags = wp.full(1, 4, dtype=int, device=flags.device)
-            judge(solver, flags, message)
-
-        with patch.object(producers, "_judge_deferred", failing):
+        for _ in range(8):
             solver.step(state, state, solver.create_control(), dt=DT)
-        test.assertTrue(solver.last_stats.rolled_back)
-        test.assertIn(message, solver.last_stats.failure_reason)
-        for field, value in before.items():
-            np.testing.assert_array_equal(snapshot(state)[field], value, err_msg=field)
+            test.assertTrue(solver.last_stats.converged, solver.last_stats.failure_reason)
+        before, publish = snapshot(state), solver._problem.publish
+
+        def overflowing(target, solver=solver, overflow=overflow, publish=publish):
+            overflow(solver)
+            publish(target)
+
+        with test.subTest(message=message), patch.object(solver._problem, "publish", overflowing):
+            solver.step(state, state, solver.create_control(), dt=DT)
+            test.assertTrue(solver.last_stats.rolled_back)
+            test.assertIn(message, solver.last_stats.failure_reason)
+            for field, value in before.items():
+                np.testing.assert_array_equal(snapshot(state)[field], value, err_msg=field)
 
 
 def test_forces_belong_to_the_last_evaluation(test, device):
@@ -171,7 +198,7 @@ class TestLazyContactForce(unittest.TestCase):
 
 for function in (
     test_published_step_is_bitwise_the_eager_one,
-    test_force_sum_error_rolls_the_step_back,
+    test_overflowing_sums_roll_the_step_back,
     test_forces_belong_to_the_last_evaluation,
 ):
     add_function_test(TestLazyContactForce, function.__name__, function, devices=get_test_devices())
