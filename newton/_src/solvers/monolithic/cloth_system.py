@@ -82,6 +82,40 @@ def _tangent(
 
 
 @wp.kernel
+def _tangent_blocks(
+    offsets: wp.array[int],
+    entries: wp.array[int],
+    vertices: wp.array[int],
+    mass: wp.array[Any],
+    matrix: wp.array3d[Any],
+    dt_arg: Any,
+    slots: wp.array[int],
+    widths: wp.array[int],
+    output: wp.array[Any],
+):
+    """Sum one vertex pair's 3x3 block over its faces, in face order, and add the inertia of a diagonal block."""
+    dt = scalar_value(dt_arg)
+    block = wp.tid()
+    zero = output.dtype(0.0)
+    value = wp.matrix_from_rows(wp.vector(zero, zero, zero), wp.vector(zero, zero, zero), wp.vector(zero, zero, zero))
+    for k in range(offsets[block], offsets[block + 1]):
+        entry = entries[k]
+        face, a, b = entry // 36, 3 * ((entry % 36) // 6), 3 * (entry % 6)
+        for i in range(3):
+            for j in range(3):
+                value[i, j] += matrix[face, a + i, b + j]
+    vertex = vertices[block]
+    if vertex >= 0:
+        inertia = mass[vertex] / (dt * dt)
+        for i in range(3):
+            value[i, i] += inertia
+    first, width = slots[block], widths[block]
+    for i in range(3):
+        for j in range(3):
+            output[first + i * width + j] = value[i, j]
+
+
+@wp.kernel
 def _candidate(
     ids: wp.array[int],
     rows: wp.array[int],
@@ -264,6 +298,7 @@ class ClothBatch:
         self.triplet_rows, self.triplet_columns = np.asarray(rr, dtype=np.int32), np.asarray(cc, dtype=np.int32)
         self.tangent_entries = wp.array(values, dtype=int, device=device)
         self.triplet_offset = 0
+        self._blocks = None
         self.path_status = wp.zeros(len(objects), dtype=int, device=device)
         self._parts = [
             (
@@ -275,6 +310,37 @@ class ClothBatch:
             )
             for i, (obj, actor) in enumerate(zip(objects, actors, strict=True))
         ]
+
+    def tangent_blocks(self):
+        """The free vertex pairs coupled by a face or by inertia: ``(rows, columns, offsets, entries, vertices)``.
+
+        ``rows`` and ``columns`` are the first scalar row and column of each pair's 3x3 block. Its contributions
+        ``entries[offsets[b]:offsets[b + 1]]`` hold ``36 * face + 6 * i + j`` for the places ``i`` and ``j`` in the
+        face's stencil, in face order. ``vertices`` is the vertex of a diagonal block, which has inertia, else -1.
+        """
+        first = self.rows.numpy()[::3].astype(np.int64)
+        free = np.flatnonzero(first >= 0)
+        dofs = np.r_[first, -1]  # A missing stencil vertex is -1 and reads the last entry.
+        stencils = dofs[self.objective.stencils.numpy()]
+        rows, columns = np.repeat(stencils, 6, axis=1).reshape(-1), np.tile(stencils, (1, 6)).reshape(-1)
+        entries = np.flatnonzero((rows >= 0) & (columns >= 0))
+        size = int(first.max(initial=-1)) + 3
+        keys = rows[entries] * size + columns[entries]
+        pairs, groups = np.unique(np.r_[first[free] * (size + 1), keys], return_inverse=True)
+        groups = groups[len(free) :]
+        vertices = np.full(len(pairs), -1, dtype=np.int32)
+        vertices[np.searchsorted(pairs, first[free] * (size + 1))] = free
+        offsets = np.r_[0, np.cumsum(np.bincount(groups, minlength=len(pairs)))]
+        return pairs // size, pairs % size, offsets, entries[np.argsort(groups, kind="stable")], vertices
+
+    def bind_matrix(self, pattern, matrix):
+        """Assemble into the constant slots of ``matrix`` (``_MergedScalarBsrReduction``) instead of triplets;
+        ``pattern`` is the ``tangent_blocks`` it was built from."""
+        arrays = (*pattern[2:], matrix.block_slots, matrix.block_widths)
+        self._blocks = tuple(
+            a if isinstance(a, wp.array) else wp.array(a, dtype=int, device=self.device) for a in arrays
+        )
+        self._block_values = matrix.fixed_values
 
     def blocks(self):
         """One ``ClothBlock`` per sheet; the caller keeps them, since each refers to the batch."""
@@ -325,6 +391,26 @@ class ClothBatch:
 
     def assemble(self, assembly, dt, *, dt_buffer=None):
         """Retain every free-coordinate shell block and inertia entry."""
+        dt = self.dtype(dt) if dt_buffer is None else dt_buffer
+        if self._blocks is not None:
+            offsets, entries, vertices, slots, widths = self._blocks
+            wp.launch(
+                _tangent_blocks,
+                vertices.size,
+                [
+                    offsets,
+                    entries,
+                    vertices,
+                    self.mass,
+                    self.objective.tangent,
+                    dt,
+                    slots,
+                    widths,
+                    self._block_values,
+                ],
+                device=self.device,
+            )
+            return
         wp.launch(
             _tangent,
             self.tangent_entries.size,
@@ -332,7 +418,7 @@ class ClothBatch:
                 self.tangent_entries,
                 self.mass,
                 self.objective.tangent,
-                self.dtype(dt) if dt_buffer is None else dt_buffer,
+                dt,
                 self.triplet_offset,
                 assembly.global_scalar_triplets.values,
             ],
@@ -426,7 +512,8 @@ def _declare_overloads():
                     "energy": scalars,
                 },
             )
-        wp.overload(_tangent, {"mass": scalars, "matrix": scalars3d, "dt_arg": scalars, "output": scalars})
+        for kernel in (_tangent, _tangent_blocks):
+            wp.overload(kernel, {"mass": scalars, "matrix": scalars3d, "dt_arg": scalars, "output": scalars})
         wp.overload(_path, {"original": vectors, "accepted": vectors, "trial": vectors, "areas": scalars2d})
         candidate = {
             "accepted": vectors,

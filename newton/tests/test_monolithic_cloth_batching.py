@@ -113,9 +113,10 @@ def test_batch_is_each_cloth_alone(test, device):
         matrices = [_Triplets(len(item.triplet_rows), item.dtype, device) for item in (batch, *singles)]
         dt = wp.array([DT], dtype=solver._dtype, device=device)
         for item, matrix in zip((batch, *singles), matrices, strict=True):
-            offset, item.triplet_offset = item.triplet_offset, 0
-            item.assemble(matrix, DT, dt_buffer=dt)
-            item.triplet_offset = offset
+            # The triplet route of a scene with mimic joints; the constant slots are compared with it in
+            # test_monolithic_linear_cloth_assembly.
+            with patch.object(item, "_blocks", None), patch.object(item, "triplet_offset", 0):
+                item.assemble(matrix, DT, dt_buffer=dt)
         np.testing.assert_array_equal(
             matrices[0].values.numpy(), np.concatenate([m.values.numpy() for m in matrices[1:]])
         )

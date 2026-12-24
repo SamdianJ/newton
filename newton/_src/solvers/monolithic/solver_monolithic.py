@@ -581,7 +581,14 @@ class SolverMonolithic(SolverBase):
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())
         global_columns.append(np.tile(self._rigid.rows_numpy, (1, 6)).ravel())
         offset = sum(len(rows) for rows in global_rows)
-        for block in (*([] if self._cloth_batch is None else [self._cloth_batch]), *self._cables):
+        # Cloth writes its constant blocks in place. With a mimic it keeps triplets: the restriction to the leader
+        # rows and the sums of |B| work on them.
+        cloth_blocks = None
+        if self._cloth_batch is not None and self._mimic is None:
+            cloth_blocks = self._cloth_batch.tangent_blocks()
+            cloth_blocks = cloth_blocks if len(cloth_blocks[0]) else None
+        in_triplets = [] if self._cloth_batch is None or cloth_blocks is not None else [self._cloth_batch]
+        for block in (*in_triplets, *self._cables):
             block.triplet_offset = offset
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)
@@ -878,7 +885,9 @@ class SolverMonolithic(SolverBase):
             internal_rows=internal_rows,
             internal_columns=internal_columns,
         )
-        self._linear._enable_fixed_bsr_storage()
+        self._linear._enable_fixed_bsr_storage(None if cloth_blocks is None else cloth_blocks[:2])
+        if cloth_blocks is not None:
+            self._cloth_batch.bind_matrix(cloth_blocks, self._linear._fixed_bsr[0])
         if self._graphs.enabled:
             # Assembly initialization, scaling, preconditioner factorization and FP32 value checks run as segments.
             self._linear._segment_graphs = self._graphs

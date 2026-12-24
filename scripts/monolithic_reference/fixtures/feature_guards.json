@@ -4282,7 +4282,18 @@
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cpu",
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cpu",
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cpu",
-     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cpu"
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cpu",
+     "TestClothAssembly.test_merge_is_the_dense_sum_cpu",
+     "TestClothAssembly.test_long_sums_cpu",
+     "TestClothAssembly.test_failed_builds_cpu",
+     "TestClothAssembly.test_no_other_triplets_cpu",
+     "TestClothAssembly.test_cloth_slots_hold_the_triplet_sums_cpu",
+     "TestClothAssembly.test_nonfinite_slots_fail_the_assembly_cpu",
+     "TestClothAssembly.test_other_scenes_keep_their_reduction_cpu",
+     "TestClothAssembly.test_cloth_preconditioner_ignores_stored_zeros_cpu",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_mixed_cpu",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_landing_cpu",
+     "TestClothAssembly.test_invalid_patterns"
     ],
     "cuda": [
      "TestClothBatching.test_batch_is_each_cloth_alone_cuda_0",
@@ -4304,7 +4315,17 @@
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cuda_0",
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cuda_0",
      "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cuda_0",
-     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cuda_0"
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cuda_0",
+     "TestClothAssembly.test_merge_is_the_dense_sum_cuda_0",
+     "TestClothAssembly.test_long_sums_cuda_0",
+     "TestClothAssembly.test_failed_builds_cuda_0",
+     "TestClothAssembly.test_no_other_triplets_cuda_0",
+     "TestClothAssembly.test_cloth_slots_hold_the_triplet_sums_cuda_0",
+     "TestClothAssembly.test_nonfinite_slots_fail_the_assembly_cuda_0",
+     "TestClothAssembly.test_other_scenes_keep_their_reduction_cuda_0",
+     "TestClothAssembly.test_cloth_preconditioner_ignores_stored_zeros_cuda_0",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_mixed_cuda_0",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_landing_cuda_0"
     ]
    },
    "pr": [],

@@ -22,6 +22,7 @@ from .bsr import (
     _validate_bsr_finite,
     _validate_counted_triplets,
 )
+from .bsr_merge import _MergedScalarBsrReduction
 from .bsr_reduction import (
     _fixed_bsr_publish_status,
     _FixedInternalBsrReduction,
@@ -314,8 +315,12 @@ class MonolithicLinearWorkspace:
             tuple(wp.array(indices, dtype=int, device=self.device) for indices in pattern) for pattern in patterns
         )
 
-    def _enable_fixed_bsr_storage(self):
-        """Bind fixed CUDA builders once for a complete immutable owner pattern."""
+    def _enable_fixed_bsr_storage(self, blocks=None):
+        """Bind fixed CUDA builders once for a complete immutable owner pattern.
+
+        ``blocks`` are the first rows and columns of the 3x3 blocks an owner writes in place (cloth), without
+        triplets; the scalar matrix is then built by ``_MergedScalarBsrReduction``.
+        """
         if self._generation is not None or self._fixed_bsr is not None or self._fixed_patterns is None:
             raise ValueError("Fixed BSR storage requires an unused workspace with owner patterns")
         rows, columns = self._fixed_patterns[1]
@@ -323,14 +328,14 @@ class MonolithicLinearWorkspace:
             raise ValueError("Fixed BSR storage requires the complete internal owner capacity")
         # Release unused legacy scratch before allocating its fixed replacements.
         self._scalar_reduction = None
-        scalar = _FixedScalarBsrReduction(
-            self.layout.scalar_dof_count,
-            self._global.capacity,
-            self.device,
-            use_cuda_graph=self.use_cuda_graph,
-            dtype=self.dtype,
-            absolute=self._absolute_tangent,
-        )
+        size, capacity = self.layout.scalar_dof_count, self._global.capacity
+        options = {"use_cuda_graph": self.use_cuda_graph, "dtype": self.dtype}
+        if blocks is None:
+            scalar = _FixedScalarBsrReduction(size, capacity, self.device, absolute=self._absolute_tangent, **options)
+        elif self._absolute_tangent:
+            raise ValueError("Absolute tangent sums need every block as triplets")
+        else:
+            scalar = _MergedScalarBsrReduction(size, capacity, *blocks, self.device, **options)
         internal = _FixedInternalBsrReduction(
             self.layout.dynamic_particle_count,
             rows.numpy(),
