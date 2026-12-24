@@ -301,7 +301,8 @@ class SolverMonolithic(SolverBase):
     semidefinite. ``"exact"`` is the derivative of the shell forces: compressed sheets
     that buckle can converge in far fewer rounds. Where it is indefinite, the round
     takes its direction from the projected tangents, shells and contact together, as
-    above. Shell forces and energies do not depend on it.
+    above; it therefore requires ``contact_search_tangent="signed"``. Shell forces and
+    energies do not depend on it.
 
     Experimental ``alignment_policy="frozen"`` retains each sample's physical
     step-start orientation weight through Newton and candidate refreshes.

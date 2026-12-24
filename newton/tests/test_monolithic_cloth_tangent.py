@@ -5,15 +5,18 @@
 
 import itertools
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import inspection
 from newton._src.solvers.monolithic.cloth import ClothObjective
 from newton._src.solvers.monolithic.config import MonolithicConfig
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests.test_monolithic_cloth_material import flat_stencil, folded_stencil
+from newton.tests.test_monolithic_material_state import snapshot
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.cloth_oracle import shell_residual
 
@@ -94,11 +97,14 @@ def test_projection_removes_negative_curvature(test, device):
             np.testing.assert_allclose(exact, projected, rtol=0, atol=eps * np.abs(projected).max())
 
 
-def strip(device, precision, *, dt=0.005, form="exact"):
-    """A stiff thin strip held along one edge and squeezed by 5% along its length: flat, it must buckle."""
+def strip(device, precision, *, dt=0.005, form="exact", ground=False, **options):
+    """A stiff thin strip held along one edge and squeezed by 5% along its length: flat, it must buckle. ``ground``
+    lays it on the ground."""
     builder = newton.ModelBuilder(gravity=(0, 0, -9.81))
+    if ground:
+        builder.add_ground_plane()
     columns, size, density = 5, 0.05, 0.2
-    points = [(size * i, size * j, 0.0) for j in range(3) for i in range(columns)]
+    points = [(size * i, size * j, 4e-4 if ground else 0.0) for j in range(3) for i in range(columns)]
     corners = [j * columns + i for j in range(2) for i in range(columns - 1)]
     faces = [face for a in corners for face in ((a, a + 1, a + columns + 1), (a, a + columns + 1, a + columns))]
     mass = np.zeros(len(points))
@@ -118,10 +124,10 @@ def strip(device, precision, *, dt=0.005, form="exact"):
         ],
         friction_velocity_scale=0.1,
         precision=precision,
-        newton_max_iterations=40,
         cloth_search_tangent=form,
         pcg_mode="production",
         use_cuda_graph=wp.get_device(device).is_cuda,
+        **{"newton_max_iterations": 40, **options},
     )
     state = solver.create_state(dt=dt)
     x = state.particle_q.numpy()
@@ -146,6 +152,10 @@ def test_search_falls_back_to_the_projected_shells(test, device):
                 searches.append((len(stats.variational.get("projected_search", ())), stats.nonlinear_iterations))
             test.assertGreater(searches[0][0], 0)
             test.assertTrue(all(projected < rounds for projected, rounds in searches), searches)
+            schema = inspection.capture(solver, state)["schema"]
+            test.assertEqual(schema["cloth_search_tangent"], "exact")
+            test.assertEqual(schema["scalars"]["projected_searches"], searches[-1][0])
+            test.assertFalse(schema["scalars"]["projected_search_failed"])
 
 
 def test_shell_form_follows_the_assembly(test, device):
@@ -169,6 +179,66 @@ def test_shell_form_follows_the_assembly(test, device):
                     np.testing.assert_array_equal(a, b)
 
 
+def test_every_assembly_has_the_shells_of_its_iterate(test, device, precision):
+    """In contact, with kept trials, each assembly reads the shell tangent of the accepted iterate in the form it asks
+    for: up to convergence, and at a published stop, a rollback and the steps after them. The stops follow a
+    projected round."""
+    fresh = strip(device, precision)[0]._cloth_batch.objective
+    for steps, limit, policy, outcome in (
+        (1, 40, "strict", (True, False)),
+        (3, 5, "current_iterate", (False, False)),
+        (2, 5, "strict", (False, True)),
+    ):
+        with test.subTest(limit=limit, policy=policy):
+            solver, state, dt = strip(
+                device, precision, ground=True, newton_max_iterations=limit, publish_policy=policy
+            )
+            assemble, forms, results = solver._assemble, [], []
+
+            def checked(*args, solver=solver, assemble=assemble, forms=forms, **kwargs):
+                batch, projected = solver._cloth_batch, kwargs["project_contact"]
+                step = solver._displacement(solver._accepted)
+                fresh.evaluate(batch.original_x, exact_tangent=not projected, step=step)
+                np.testing.assert_array_equal(batch.objective.tangent.numpy(), fresh.tangent.numpy())
+                forms.append(projected)
+                return assemble(*args, **kwargs)
+
+            with patch.object(solver, "_assemble", checked):
+                for index in range(steps):
+                    solver.step(state, state, solver.create_control(), dt=dt)
+                    stats = solver.last_stats
+                    results.append((stats.converged, stats.rolled_back))
+                    test.assertGreater(stats.variational["trial_reuse"]["reused"], 0)
+                    test.assertGreater(int(solver._contact.pool.records.count.numpy()[0]), 0)
+                    if index == 0:
+                        rounds = stats.variational["projected_search"]
+                        test.assertEqual(limit - 1 in rounds, limit == 5, rounds)
+            test.assertEqual(results[0], outcome)
+            test.assertEqual(set(forms), {False, True})
+
+
+def test_failed_projection_rolls_back(test, device):
+    """A projected form that cannot be built fails the step before the matrix is used."""
+    for precision in ("fp64", "fp32"):
+        with test.subTest(precision=precision):
+            solver, state, dt = strip(device, precision)
+            batch, before = solver._cloth_batch, snapshot(state)
+            rebuild = batch.rebuild_tangent
+
+            def fail(exact, batch=batch, rebuild=rebuild):
+                rebuild(exact)
+                batch.objective.flags.fill_(1)
+
+            with patch.object(batch, "rebuild_tangent", fail):
+                solver.step(state, state, solver.create_control(), dt=dt)
+            stats = solver.last_stats
+            test.assertTrue(stats.rolled_back)
+            test.assertEqual(stats.status, solver.Status.NONFINITE)
+            test.assertIn("projected_search_failed", stats.variational)
+            for name, value in snapshot(state).items():
+                np.testing.assert_array_equal(value, before[name], err_msg=name)
+
+
 class TestClothTangent(unittest.TestCase):
     def test_option(self):
         """The default form leaves the checkpoint identity as it was before the option."""
@@ -178,6 +248,12 @@ class TestClothTangent(unittest.TestCase):
         self.assertEqual(set(exact.identity_fields()) - set(default.identity_fields()), {"cloth_search_tangent"})
         with self.assertRaisesRegex(ValueError, "Unknown cloth search tangent"):
             MonolithicConfig(friction_velocity_scale=0.1, cloth_search_tangent="signed")
+        with self.assertRaisesRegex(ValueError, 'requires contact_search_tangent="signed"'):
+            MonolithicConfig(
+                friction_velocity_scale=0.1,
+                cloth_search_tangent="exact",
+                contact_search_tangent="positive_semidefinite",
+            )
         self.assertFalse(strip("cpu", "fp64", form="projected")[0]._cloth_batch.objective.exact_tangent)
 
 
@@ -187,8 +263,17 @@ for device in get_test_devices():
         test_projection_removes_negative_curvature,
         test_search_falls_back_to_the_projected_shells,
         test_shell_form_follows_the_assembly,
+        test_failed_projection_rolls_back,
     ):
         add_function_test(TestClothTangent, function.__name__, function, devices=[device])
+    for precision in ("fp64", "fp32"):
+        add_function_test(
+            TestClothTangent,
+            f"test_every_assembly_has_the_shells_of_its_iterate_{precision}",
+            test_every_assembly_has_the_shells_of_its_iterate,
+            devices=[device],
+            precision=precision,
+        )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

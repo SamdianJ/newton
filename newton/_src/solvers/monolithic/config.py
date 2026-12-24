@@ -66,6 +66,9 @@ class MonolithicConfig:
             raise ValueError("Unknown contact search tangent")
         if self.cloth_search_tangent not in ("projected", "exact"):
             raise ValueError("Unknown cloth search tangent")
+        if self.cloth_search_tangent == "exact" and self.contact_search_tangent != "signed":
+            # A projected search projects the contact and the shells together, so no round would use the exact form.
+            raise ValueError('cloth_search_tangent="exact" requires contact_search_tangent="signed"')
         if self.joint_initial_guess not in ("velocity", "implicit_drive", "contact_balanced_drive"):
             raise ValueError("Invalid articulation Newton initial guess")
         if self.tet_initial_guess not in ("velocity", "feasible_velocity", "previous_position"):

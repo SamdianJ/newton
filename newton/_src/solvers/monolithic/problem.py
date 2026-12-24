@@ -442,7 +442,8 @@ class _MonolithicProblem:
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
         evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
         blocks, the cable contact pool the second-order blocks of its pair distances. Exact shell tangents are
-        projected with it, and bending stress always changes them."""
+        projected with it and are not inspected: without bending stress and compression the projection leaves them as
+        they were, and a projected round repeats the failed one."""
         contact = getattr(self.solver, "_contact", None)
         cable = getattr(self.solver, "_cable_contact", None)
         return (

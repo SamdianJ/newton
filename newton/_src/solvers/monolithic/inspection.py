@@ -826,6 +826,8 @@ def capture(solver, state, fields=None):
         "precision": solver.precision.value,
         "device": str(solver.model.device),
         "configuration": solver._kinematics.digest.hex(),
+        # The form of the shells in the Newton matrix; None without cloth.
+        "cloth_search_tangent": solver._options.cloth_search_tangent if solver._cloths else None,
         "layout": solver._actors.identity,
         "step_generation": int(stats.step_generation) if role != "none" else None,
         "status": stats.status.value,
@@ -846,6 +848,9 @@ def capture(solver, state, fields=None):
                 # 1 when the step restarted from its start x_n (S-003); the trigger and the first failure are in
                 # Stats.variational["predictor_fallback"] (not exported).
                 "predictor_fallbacks": int(stats.predictor_fallbacks) if role != "none" else None,
+                # Rounds that searched with the projected contact and shell tangents, and whether such an assembly failed.
+                "projected_searches": len(stats.variational.get("projected_search", ())) if role != "none" else None,
+                "projected_search_failed": "projected_search_failed" in stats.variational if role != "none" else None,
                 # Angular friction pairs whose sample loads cancelled exactly at the step start (zero normal, no
                 # angular term that step); None without angular friction.
                 "angular_cancelled_pairs": int(read("solver._angular.cancelled", angular.cancelled)[0])
