@@ -4271,7 +4271,13 @@
      "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cpu",
      "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cpu",
      "TestLazyContactForce.test_scene_with_a_cable_sums_every_evaluation",
-     "TestMonolithicPcgProduction.test_large_ordered_norms_cpu"
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cpu",
+     "TestTrialReuse.test_changed_contacts_are_evaluated_cpu",
+     "TestTrialReuse.test_deferred_shell_tangent_failure_cpu",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_cpu",
+     "TestTrialReuse.test_only_cloth_scenes_without_other_couplings",
+     "TestTrialReuse.test_refused_evaluations_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_cpu"
     ],
     "cuda": [
      "TestClothBatching.test_batch_is_each_cloth_alone_cuda_0",
@@ -4283,14 +4289,19 @@
      "TestLazyContactForce.test_forces_belong_to_the_last_evaluation_cuda_0",
      "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cuda_0",
      "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cuda_0",
-     "TestMonolithicPcgProduction.test_large_ordered_norms_cuda_0"
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cuda_0",
+     "TestTrialReuse.test_changed_contacts_are_evaluated_cuda_0",
+     "TestTrialReuse.test_deferred_shell_tangent_failure_cuda_0",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_cuda_0",
+     "TestTrialReuse.test_refused_evaluations_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_cuda_0"
     ]
    },
    "pr": [],
    "daily": null,
    "exempt": {
     "pr": {
-     "reason": "no case of its own: cloth-point-cloud/fp32 runs the batched shells, the device geometry check, the deferred contact sums and the block norms in every pr tier",
+     "reason": "no case of its own: cloth-point-cloud/fp32 runs the batched shells, the device geometry check, the deferred contact sums, the block norms and the kept trial evaluations in every pr tier",
      "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
     },
     "daily": {

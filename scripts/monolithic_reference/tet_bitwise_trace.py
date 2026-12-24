@@ -227,8 +227,8 @@ DIAGNOSTIC_SKIP = ("graphs", "reference_graphs", "scope")
 
 def step_record(solver, state):
     """Hashes of the state and published forces, the Stats record, the published contact pairs (``pairs``, a
-    digest) and contact pool counts (``pool``), all compared; ``diagnostics`` (spatial candidate counts) is listed
-    only."""
+    digest) and contact pool counts (``pool``), all compared; ``diagnostics`` (spatial candidate counts, kept trial
+    evaluations) is listed only."""
     stats = solver.last_stats
     record = {"state": digest(_arrays(state, "", set()))}
     if not stats.rolled_back:
@@ -251,6 +251,9 @@ def step_record(solver, state):
             for k, value in spatial.items()
             if k not in DIAGNOSTIC_SKIP and isinstance(value, (bool, int, float))
         }
+    if "trial_reuse" in v:
+        # Accepted trials and those whose evaluation the next iterate kept.
+        record.setdefault("diagnostics", {})["trial_reuse"] = dict(v["trial_reuse"])
     return record
 
 
