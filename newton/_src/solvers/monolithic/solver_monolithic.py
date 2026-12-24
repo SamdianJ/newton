@@ -25,7 +25,7 @@ from .cable_gauge import CableGauges
 from .cable_operator import CableOperator
 from .cable_system import CableBlock
 from .cloth_contact_point_cloud import _PointCloudContact
-from .cloth_system import ClothBlock
+from .cloth_system import ClothBatch
 from .config import GLOBALIZATION, MonolithicConfig
 from .contact_angular import _AngularFriction, angular_velocity_scale
 from .contact_forces import MonolithicContactForces
@@ -530,12 +530,16 @@ class SolverMonolithic(SolverBase):
         )
         self._particle_mapping = self._tet.mapping
         self._dynamic_ids_host = self._tet.ids.numpy().copy()
-        self._cloths, self._cables = [], []
+        cloth_actors = [actor for actor in self._actors.actors if actor.kind == "cloth"]
+        self._cloth_batch = None
+        if cloth_actors:
+            inputs = [self._materials.cloth[actor.source_index] for actor in cloth_actors]
+            self._cloth_batch = ClothBatch(inputs, cloth_actors, dtype=self._dtype, device=device)
+        # Each cloth's part of the batch.
+        self._cloths = [] if self._cloth_batch is None else self._cloth_batch.blocks()
+        self._cables = []
         for actor in self._actors.actors:
-            if actor.kind == "cloth":
-                obj = self._materials.cloth[actor.source_index]
-                self._cloths.append(ClothBlock(obj, actor, dtype=self._dtype, device=device))
-            elif actor.kind == "cable":
+            if actor.kind == "cable":
                 obj = self._materials.cable[actor.source_index]
                 phi_offset = sum(len(c["ref_twist"]) for c in self._materials.cable[: actor.source_index])
                 self._cables.append(
@@ -577,7 +581,7 @@ class SolverMonolithic(SolverBase):
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())
         global_columns.append(np.tile(self._rigid.rows_numpy, (1, 6)).ravel())
         offset = sum(len(rows) for rows in global_rows)
-        for block in self._cloths + self._cables:
+        for block in (*([] if self._cloth_batch is None else [self._cloth_batch]), *self._cables):
             block.triplet_offset = offset
             offset += len(block.triplet_rows)
             global_rows.append(block.triplet_rows)

@@ -128,7 +128,7 @@ def test_strided_material_energy(test, device):
         run.step(state, state, run.create_control(), dt=0.001)
         test.assertTrue(run.last_stats.converged, run.last_stats)
         for owner, name in (
-            (run._cloths[0].objective, "energy"),
+            (run._cloth_batch.objective, "energy"),
             (run._cables[0].objective, "bend_twist_energy"),
         ):
             original = getattr(owner, name)
@@ -155,7 +155,7 @@ def test_strided_material_energy(test, device):
             backing = wp.zeros_like(backing)
             values = backing[::2] if original.ndim == 1 else backing[::2, :]
             setattr(owner, name, values)
-            producer = next(p for p in run._problem.owners if any(o is owner for o, _, _ in p.energies))
+            producer = next(p for p in run._problem.owners if any(o is owner for o in p.owners))
             evaluate = producer.evaluate
 
             def nonfinite(*args, evaluate=evaluate, values=values, **kwargs):

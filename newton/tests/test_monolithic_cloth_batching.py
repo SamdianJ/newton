@@ -1,0 +1,200 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Evaluate several cloths in one batch exactly as each on its own."""
+
+import gc
+import unittest
+import weakref
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.monolithic.cloth_system import ClothBatch
+from newton.solvers.experimental.monolithic import SolverMonolithic
+from newton.tests.unittest_utils import add_function_test, get_test_devices
+
+DT = 0.004
+
+
+def sheets(device, precision, sizes=((3, 2), (1, 1), (2, 4))):
+    """Wrinkled sheets of different sizes with one held corner each, in a scene of their own solver."""
+    builder = newton.ModelBuilder(gravity=(0.3, 0, -9.81))
+    generator = np.random.default_rng(3)
+    inputs = []
+    for index, (nx, ny) in enumerate(sizes):
+        first, face = builder.particle_count, builder.tri_count
+        grid = [
+            (0.1 * i, 0.1 * j, 0.5 * index + 0.01 * generator.random()) for j in range(ny + 1) for i in range(nx + 1)
+        ]
+        faces = []
+        for j in range(ny):
+            for i in range(nx):
+                a = j * (nx + 1) + i
+                faces += [(a, a + 1, a + nx + 2), (a, a + nx + 2, a + nx + 1)]
+        points = np.array(grid, dtype=np.float32).astype(float)
+        mass = np.zeros(len(points))
+        for f in faces:
+            area = np.linalg.norm(np.cross(points[f[1]] - points[f[0]], points[f[2]] - points[f[0]])) / 2
+            mass[list(f)] += 0.2 * area / 3
+        mass[0] = 0
+        for point, m in zip(grid, mass, strict=True):
+            builder.add_particle(wp.vec3(*point), wp.vec3(), float(m))
+        for f in faces:
+            builder.add_triangle(
+                *(first + k for k in f), tri_ke=50, tri_ka=20 + index, tri_kd=0, tri_drag=0, tri_lift=0
+            )
+        inputs.append(
+            SolverMonolithic.ClothInput(
+                triangle_ids=tuple(range(face, face + len(faces))),
+                bending=(1e-4, 2e-4 * (index + 1)),
+                thickness=1e-3,
+                surface_density=0.2,
+            )
+        )
+    solver = SolverMonolithic(
+        builder.finalize(device=device),
+        cloth_inputs=inputs,
+        friction_velocity_scale=0.1,
+        precision=precision,
+        pcg_mode="production",
+        use_cuda_graph=wp.get_device(device).is_cuda,
+    )
+    return solver, solver.create_state(dt=DT)
+
+
+def alone(solver):
+    """Each cloth of the solver in a batch of its own."""
+    actors = [actor for actor in solver._actors.actors if actor.kind == "cloth"]
+    objects = [solver._materials.cloth[actor.source_index] for actor in actors]
+    return [
+        ClothBatch([obj], [actor], dtype=solver._dtype, device=solver.model.device)
+        for obj, actor in zip(objects, actors, strict=True)
+    ]
+
+
+class _Triplets:
+    """The one array ``ClothBatch.assemble`` writes."""
+
+    def __init__(self, size, dtype, device):
+        self.global_scalar_triplets = self
+        self.values = wp.zeros(size, dtype=dtype, device=device)
+
+
+def test_batch_is_each_cloth_alone(test, device):
+    """Energies, residuals, magnitudes and matrix entries of the batch are bitwise those of the separate cloths."""
+    for precision in ("fp32", "fp64"):
+        solver, state = sheets(device, precision)
+        batch, singles = solver._cloth_batch, alone(solver)
+        test.assertEqual(len(solver._cloths), 3)
+        generator, count = np.random.default_rng(5), solver.model.particle_count
+        step = wp.array(1e-3 * generator.normal(size=(count, 3)), dtype=batch.step.dtype, device=device)
+        velocity = wp.array(generator.normal(size=(count, 3)), dtype=state.particle_qd.dtype, device=device)
+        state.particle_qd.assign(velocity)
+        forces = wp.array(1e-3 * generator.normal(size=(count, 3)), dtype=wp.vec3, device=device)
+        size = solver._layout.scalar_dof_count
+        rows = [wp.zeros(size, dtype=solver._dtype, device=device) for _ in range(2)]
+        for item, out in ((batch, rows[0]), *((single, rows[1]) for single in singles)):
+            item.begin_step(state, forces)
+            item.evaluate(step, solver.model.gravity, DT, out, build_tangent=True)
+        test.assertGreater(np.count_nonzero(rows[0].numpy()), 0.9 * size)
+        np.testing.assert_array_equal(rows[0].numpy(), rows[1].numpy())
+        for block, single in zip(solver._cloths, singles, strict=True):
+            for name in ("ids", "rows", "raw", "absolute", "external_energy"):
+                np.testing.assert_array_equal(getattr(block, name).numpy(), getattr(single, name).numpy(), err_msg=name)
+            for name in ("energy", "residual", "rounding", "tangent", "areas", "materials", "flags"):
+                values = getattr(block.objective, name).numpy()
+                np.testing.assert_array_equal(values, getattr(single.objective, name).numpy(), err_msg=name)
+            test.assertGreater(abs(block.objective.tangent.numpy()).max(), 0)
+        matrices = [_Triplets(len(item.triplet_rows), item.dtype, device) for item in (batch, *singles)]
+        dt = wp.array([DT], dtype=solver._dtype, device=device)
+        for item, matrix in zip((batch, *singles), matrices, strict=True):
+            offset, item.triplet_offset = item.triplet_offset, 0
+            item.assemble(matrix, DT, dt_buffer=dt)
+            item.triplet_offset = offset
+        np.testing.assert_array_equal(
+            matrices[0].values.numpy(), np.concatenate([m.values.numpy() for m in matrices[1:]])
+        )
+        for name in ("triplet_rows", "triplet_columns"):
+            np.testing.assert_array_equal(getattr(batch, name), np.concatenate([getattr(s, name) for s in singles]))
+
+
+def test_only_the_collapsing_cloth_falls_back(test, device):
+    """The inertial guess that turns a triangle of one sheet over is dropped for that sheet alone."""
+    for precision in ("fp32", "fp64"):
+        solver, state = sheets(device, precision)
+        velocity = np.zeros((solver.model.particle_count, 3))
+        moving, collapsing = (block.ids.numpy() for block in (solver._cloths[0], solver._cloths[1]))
+        velocity[moving[1:]] = [0.1, 0.0, 0.2]
+        velocity[collapsing[-1]] = [-40.0, -40.0, 0.0]
+        state.particle_qd.assign(velocity)
+        batch = solver._cloth_batch
+        start = wp.zeros(solver.model.particle_count, dtype=batch.step.dtype, device=device)
+        step, trial = wp.zeros_like(start), solver.create_state(dt=DT)
+        options = {"dt_buffer": wp.array([DT], dtype=solver._dtype, device=device)}
+        batch.begin_step(state, solver._frozen_force)
+        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, predict=True, **options)
+        test.assertGreater(abs(step.numpy()[collapsing[-1]]).max(), 0.1)
+        batch.path_status.zero_()
+        batch.check_path(state, start, step, batch.path_status)
+        np.testing.assert_array_equal(batch.path_status.numpy(), [0, 1, 0])
+        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, fallback=True, **options)
+        free = moving[1:]
+        expected = velocity[free].astype(solver._numpy_dtype) * solver._numpy_dtype(DT)
+        np.testing.assert_allclose(step.numpy()[free], expected, rtol=1e-6)
+        np.testing.assert_array_equal(step.numpy()[collapsing], 0)
+        # One shared entry collects every sheet.
+        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, predict=True, **options)
+        shared = wp.zeros(1, dtype=int, device=device)
+        batch.check_path(state, start, step, shared)
+        test.assertEqual(shared.numpy()[0], 1)
+
+
+def test_failure_names_its_cloth(test, device):
+    """Only the sheet with a collapsed triangle raises its geometry flag."""
+    solver, _ = sheets(device, "fp64")
+    batch = solver._cloth_batch
+    reference = np.concatenate([block.reference["positions"] for block in solver._cloths])
+    corner = solver._cloths[2].vertices.start
+    reference[corner + 1] = reference[corner]
+    batch.objective.evaluate(wp.array(reference, dtype=batch.objective.vector, device=device))
+    np.testing.assert_array_equal(batch.objective.flags.numpy(), [0, 0, 1])
+    np.testing.assert_array_equal([block.objective.flags.numpy()[0] for block in solver._cloths], [0, 0, 1])
+
+
+class TestClothBatching(unittest.TestCase):
+    def test_only_the_first_producer_launches(self):
+        """Every cloth keeps its name, rows and bindings; one producer runs the phases of all."""
+        solver, _ = sheets("cpu", "fp64")
+        cloths = [p for p in solver._producers if p.name.startswith("cloth_")]
+        self.assertEqual([p.name for p in cloths], ["cloth_0", "cloth_1", "cloth_2"])
+        self.assertEqual([p.launches for p in cloths], [True, False, False])
+        self.assertEqual([p for p in solver._problem.owners if p in cloths], cloths[:1])
+        for producer, block in zip(cloths, solver._cloths, strict=True):
+            self.assertEqual(sorted(producer.rows), sorted(block.rows_host[block.rows_host >= 0]))
+            self.assertIs(producer.energies[0][0], block.objective)
+
+    def test_dropped_solver_frees_the_batch(self):
+        """The sheets refer to the batch, not the batch to them: no cycle keeps the arrays alive."""
+        solver, state = sheets("cpu", "fp64")
+        reference = weakref.ref(solver._cloth_batch)
+        gc.collect()
+        gc.disable()
+        try:
+            del solver, state
+            self.assertIsNone(reference())
+        finally:
+            gc.enable()
+
+
+for function in (
+    test_batch_is_each_cloth_alone,
+    test_only_the_collapsing_cloth_falls_back,
+    test_failure_names_its_cloth,
+):
+    add_function_test(TestClothBatching, function.__name__, function, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

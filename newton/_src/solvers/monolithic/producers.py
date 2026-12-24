@@ -306,6 +306,8 @@ class _Producer:
     """Name, owned rows and declared policies; concrete types supply their phases."""
 
     interaction = False
+    # False when another producer's phases also cover this one's rows; its names and bindings still count.
+    launches = True
     scale_policy = "diagonal"
     # Step-start predictions read state_in; articulation and rigid prediction run last.
     begin_rank = 0
@@ -906,16 +908,17 @@ class _MaterialProducer(_Producer):
     def __init__(self, solver, kind, block):
         source = block.actor.source_index
         super().__init__(f"{kind}_{source}", solver._layout.indices(kind, source))
-        self.block = block
+        # The object of this producer, and the storage its phases launch over.
+        self.block = self.batch = block
         self.checks = ((block.objective, "flags", {}, f"Invalid {kind} geometry or projection"),)
         self.finite_values = ((block, "raw"),)
         self.owners = (block, block.objective)
 
     def assemble(self, solver, assembly, dt):
-        self.block.assemble(assembly, dt, dt_buffer=solver._problem.dt)
+        self.batch.assemble(assembly, dt, dt_buffer=solver._problem.dt)
 
     def magnitude(self, solver, out):
-        block = self.block
+        block = self.batch
         wp.launch(_add_rows, block.absolute.size, [block.absolute, block.rows, out], device=solver.model.device)
 
     def theta(self, solver, state):
@@ -926,7 +929,7 @@ class _MaterialProducer(_Producer):
         # Shell and rod terms read the exact step increments, so their rounding,
         # not that of the absolute coordinates, bounds how closely a row can be
         # resolved.
-        block = self.block
+        block = self.batch
         x = solver._displacement(state)
         wp.launch(
             _material_coordinates,
@@ -936,7 +939,7 @@ class _MaterialProducer(_Producer):
         )
 
     def difference(self, solver, accepted, trial, out):
-        block = self.block
+        block = self.batch
         wp.launch(
             _material_difference,
             block.rows.size,
@@ -953,23 +956,28 @@ class _MaterialProducer(_Producer):
         )
 
     def domain(self, solver, accepted, candidate, flags):
-        self.block.check_path(solver._original, solver._displacement(accepted), solver._displacement(candidate), flags)
+        self.batch.check_path(solver._original, solver._displacement(accepted), solver._displacement(candidate), flags)
 
     def publish(self, solver, state):
         """Candidate geometry already carries velocity and evaluated frame history."""
 
 
 class ClothProducer(_MaterialProducer):
-    """One cloth object."""
+    """One cloth object: its rows, energies and geometry check. The batch evaluates all cloths together, so the first
+    cloth's producer runs every phase for all of them."""
 
     energy_fields = ("energy", "external_energy")
 
     def __init__(self, solver, block):
         super().__init__(solver, "cloth", block)
         self.energies = ((block.objective, "energy", None), (block, "external_energy", None))
+        self.launches = block.index == 0
+        self.batch = batch = block.batch
+        self.owners = (batch, batch.objective) if self.launches else ()
+        self.finite_values = ((batch, "raw"),) if self.launches else ()
 
     def begin_step(self, solver, state_in):
-        cloth, original, accepted = self.block, solver._original, solver._accepted
+        cloth, original, accepted = self.batch, solver._original, solver._accepted
         start, step = solver._displacement(original), solver._displacement(accepted)
         cloth.begin_step(original, solver._frozen_force)
         cloth.candidate(
@@ -983,7 +991,7 @@ class ClothProducer(_MaterialProducer):
         )
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
-        self.block.candidate(
+        self.batch.candidate(
             solver._displacement(accepted),
             solver._original,
             trial,
@@ -996,7 +1004,7 @@ class ClothProducer(_MaterialProducer):
         )
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
-        self.block.evaluate(
+        self.batch.evaluate(
             solver._displacement(state),
             solver._frozen_gravity,
             dt,

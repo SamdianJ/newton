@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Assemble each cloth's shell terms in the shared scalar material solve."""
+"""Assemble the shell terms of all cloths in the shared scalar material solve."""
 
 from typing import Any
 
@@ -21,7 +21,7 @@ def _residual(
     vn: wp.array[Any],
     forces: wp.array[wp.vec3],
     gravity: wp.array[wp.vec3],
-    world: int,
+    worlds: wp.array[int],
     mass: wp.array[Any],
     fixed: wp.array[int],
     offsets: wp.array[int],
@@ -44,7 +44,7 @@ def _residual(
         entry = entries[i]
         value += local[entry // 18, entry % 18]
         magnitude += rounding[entry // 18, entry % 18]
-    force = type(dt)(forces[vertex][axis]) + mass[vertex] * type(dt)(gravity[world][axis])
+    force = type(dt)(forces[vertex][axis]) + mass[vertex] * type(dt)(gravity[worlds[vertex]][axis])
     displacement = step[vertex][axis]
     difference = displacement - dt * vn[vertex][axis]
     value -= force
@@ -93,6 +93,7 @@ def _candidate(
     dt_arg: Any,
     predict: bool,
     fallback: bool,
+    owners: wp.array[int],
     path_status: wp.array[int],
     trial: wp.array[Any],
     trial_velocity: wp.array[Any],
@@ -102,7 +103,7 @@ def _candidate(
     alpha = scalar_value(alpha_arg)
     dt = scalar_value(dt_arg)
     i = wp.tid()
-    if fallback and path_status[0] == 0:
+    if fallback and path_status[owners[i]] == 0:
         return
     p = ids[i]
     step = type(original[0])()
@@ -126,6 +127,7 @@ def _path(
     accepted: wp.array[Any],
     trial: wp.array[Any],
     areas: wp.array2d[Any],
+    owners: wp.array[int],
     status: wp.array[int],
 ):
     face = wp.tid()
@@ -146,60 +148,137 @@ def _path(
     # A positive projection bounds the area away from zero for the entire
     # segment. Conservatively shorten trials leaving this local normal chart.
     if not wp.isfinite(minimum) or minimum <= type(length)(1e-8) * areas[face, 0]:
-        wp.atomic_max(status, 0, 1)
+        # One entry per sheet, or one for all.
+        wp.atomic_max(status, wp.min(owners[face], status.shape[0] - 1), 1)
+
+
+def _part(owner, name, span):
+    """A sheet's part of a batch array; the view is kept until the array is replaced."""
+    array = getattr(owner.source, name)
+    cached = owner.views.get(name)
+    if cached is None or cached[0] is not array:
+        cached = owner.views[name] = (array, array[span])
+    return cached[1]
+
+
+class _ClothFaces:
+    """One sheet's part of the batch's ``ClothObjective``; ``stencils`` index the batch's vertices."""
+
+    def __init__(self, source, faces, index):
+        self.source, self.faces, self.views = source, faces, {}
+        self.status = slice(index, index + 1)
+
+    stencils = property(lambda self: _part(self, "stencils", self.faces))
+    areas = property(lambda self: _part(self, "areas", self.faces))
+    materials = property(lambda self: _part(self, "materials", self.faces))
+    energy = property(lambda self: _part(self, "energy", self.faces))
+    residual = property(lambda self: _part(self, "residual", self.faces))
+    rounding = property(lambda self: _part(self, "rounding", self.faces))
+    tangent = property(lambda self: _part(self, "tangent", self.faces))
+    flags = property(lambda self: _part(self, "flags", self.status))
 
 
 class ClothBlock:
-    """Own a cloth's immutable maps and local buffers without an inner solve."""
+    """One sheet: its input record and its part of the batch that evaluates all sheets together."""
 
-    def __init__(self, obj, actor, *, dtype, device):
-        self.reference, self.actor = obj, actor
+    def __init__(self, batch, index, reference, actor, rows, vertices, faces):
+        self.source = self.batch = batch
+        self.index, self.reference, self.actor = index, reference, actor
+        self.rows_host, self.views = rows, {}
+        self.vertices, self.coordinates = vertices, slice(3 * vertices.start, 3 * vertices.stop)
+        self.objective = _ClothFaces(batch.objective, faces, index)
+
+    ids = property(lambda self: _part(self, "ids", self.vertices))
+    rows = property(lambda self: _part(self, "rows", self.coordinates))
+    raw = property(lambda self: _part(self, "raw", self.coordinates))
+    absolute = property(lambda self: _part(self, "absolute", self.coordinates))
+    external_energy = property(lambda self: _part(self, "external_energy", self.coordinates))
+
+
+class ClothBatch:
+    """Own the immutable maps and local buffers of all sheets, without an inner solve.
+
+    The sheets lie one after the other in every array, so each kind of term takes one launch whatever the number of
+    sheets. A sheet keeps its own prediction status and geometry flag.
+    """
+
+    def __init__(self, objects, actors, *, dtype, device):
         self.dtype, self.device = dtype, wp.get_device(device)
         vector = wp.vec3d if dtype == wp.float64 else wp.vec3
-        ids = obj["particle_ids"]
-        lookup = {p: i for i, p in enumerate(ids)}
-        stencils = np.array([[lookup[p] if p >= 0 else -1 for p in face] for face in obj["stencils"]], dtype=np.int32)
-        material = np.c_[obj["membrane"][:, ::-1], np.tile(obj["bending"], (len(stencils), 1))]
-        self.objective = ClothObjective(obj["positions"], stencils, material, dtype=dtype, device=device)
-        rows = np.full(3 * len(ids), -1, dtype=np.int32)
-        for i, p in enumerate(actor.dynamic_particle_indices):
-            local = lookup[p]
-            rows[3 * local : 3 * local + 3] = actor.dof_start + 3 * i + np.arange(3)
-        self.rows_host = rows
+        vertex_starts = np.cumsum([0, *(len(obj["particle_ids"]) for obj in objects)])
+        face_starts = np.cumsum([0, *(len(obj["stencils"]) for obj in objects)])
+        stencils, materials, row_maps = [], [], []
+        contributions, rr, cc, values = [], [], [], []
+        for obj, actor, vertex_start, face_start in zip(objects, actors, vertex_starts, face_starts, strict=False):
+            lookup = {p: int(vertex_start) + i for i, p in enumerate(obj["particle_ids"])}
+            faces = np.array([[lookup[p] if p >= 0 else -1 for p in face] for face in obj["stencils"]], dtype=np.int32)
+            stencils.append(faces)
+            materials.append(np.c_[obj["membrane"][:, ::-1], np.tile(obj["bending"], (len(faces), 1))])
+            rows = np.full(3 * len(lookup), -1, dtype=np.int32)
+            for i, p in enumerate(actor.dynamic_particle_indices):
+                local = lookup[p] - int(vertex_start)
+                rows[3 * local : 3 * local + 3] = actor.dof_start + 3 * i + np.arange(3)
+            row_maps.append(rows)
+            first = 3 * int(vertex_start)
+            contributions += [[] for _ in rows]
+            for row, global_row in enumerate(rows):
+                if global_row >= 0:
+                    rr.append(global_row)
+                    cc.append(global_row)
+                    values.append(-((first + row) // 3) - 1)
+            for face, stencil in enumerate(faces, int(face_start)):
+                local_rows = np.array([3 * p + axis if p >= 0 else -1 for p in stencil for axis in range(3)])
+                for a, row in enumerate(local_rows):
+                    if row >= 0:
+                        contributions[row].append(18 * face + a)
+                        for b, column in enumerate(local_rows):
+                            if column >= 0 and rows[row - first] >= 0 and rows[column - first] >= 0:
+                                rr.append(rows[row - first])
+                                cc.append(rows[column - first])
+                                values.append(face * 324 + a * 18 + b)
+        counts = np.diff(vertex_starts)
+        rows = np.concatenate(row_maps)
+        self.objective = ClothObjective(
+            np.concatenate([obj["positions"] for obj in objects]),
+            np.concatenate(stencils),
+            np.concatenate(materials),
+            dtype=dtype,
+            device=device,
+            owners=np.repeat(np.arange(len(objects)), np.diff(face_starts)),
+        )
         self.rows = wp.array(rows, dtype=int, device=device)
-        self.ids = wp.array(ids, dtype=int, device=device)
-        self.mass = wp.array(obj["mass"], dtype=dtype, device=device)
-        self.fixed = wp.array(obj["fixed"], dtype=int, device=device)
-        self.step = wp.zeros(len(ids), dtype=vector, device=device)
+        self.ids = wp.array(np.concatenate([obj["particle_ids"] for obj in objects]), dtype=int, device=device)
+        self.mass = wp.array(np.concatenate([obj["mass"] for obj in objects]), dtype=dtype, device=device)
+        self.fixed = wp.array(np.concatenate([obj["fixed"] for obj in objects]), dtype=int, device=device)
+        self.worlds = wp.array(np.repeat([int(obj["world"]) for obj in objects], counts), dtype=int, device=device)
+        self.owners = wp.array(np.repeat(np.arange(len(objects)), counts), dtype=int, device=device)
+        self.step = wp.zeros(self.ids.size, dtype=vector, device=device)
         self.original_x = wp.zeros_like(self.step)
         self.original_v = wp.zeros_like(self.step)
-        self.forces = wp.zeros(len(ids), dtype=wp.vec3, device=device)
-        self.raw = wp.zeros(len(rows), dtype=dtype, device=device)
-        self.absolute = wp.zeros(len(rows), dtype=dtype, device=device)
+        self.forces = wp.zeros(self.ids.size, dtype=wp.vec3, device=device)
+        self.raw = wp.zeros(rows.size, dtype=dtype, device=device)
+        self.absolute = wp.zeros(rows.size, dtype=dtype, device=device)
         self.external_energy = wp.zeros_like(self.raw)
-        contributions = [[] for _ in rows]
-        rr, cc, values = [], [], []
-        for row, global_row in enumerate(rows):
-            if global_row >= 0:
-                rr.append(global_row)
-                cc.append(global_row)
-                values.append(-(row // 3) - 1)
-        for face, stencil in enumerate(stencils):
-            local_rows = np.array([3 * p + axis if p >= 0 else -1 for p in stencil for axis in range(3)])
-            for a, row in enumerate(local_rows):
-                if row >= 0:
-                    contributions[row].append(18 * face + a)
-                    for b, column in enumerate(local_rows):
-                        if column >= 0 and rows[row] >= 0 and rows[column] >= 0:
-                            rr.append(rows[row])
-                            cc.append(rows[column])
-                            values.append(face * 324 + a * 18 + b)
         self.offsets = wp.array(np.r_[0, np.cumsum([len(v) for v in contributions])], dtype=int, device=device)
         self.entries = wp.array([v for group in contributions for v in group], dtype=int, device=device)
         self.triplet_rows, self.triplet_columns = np.asarray(rr, dtype=np.int32), np.asarray(cc, dtype=np.int32)
         self.tangent_entries = wp.array(values, dtype=int, device=device)
         self.triplet_offset = 0
-        self.path_status = wp.zeros(1, dtype=int, device=device)
+        self.path_status = wp.zeros(len(objects), dtype=int, device=device)
+        self._parts = [
+            (
+                obj,
+                actor,
+                row_maps[i],
+                slice(*map(int, vertex_starts[i : i + 2])),
+                slice(*map(int, face_starts[i : i + 2])),
+            )
+            for i, (obj, actor) in enumerate(zip(objects, actors, strict=True))
+        ]
+
+    def blocks(self):
+        """One ``ClothBlock`` per sheet; the caller keeps them, since each refers to the batch."""
+        return [ClothBlock(self, index, *part) for index, part in enumerate(self._parts)]
 
     def begin_step(self, original, forces):
         """Freeze inertia and external loads for all trials in the step."""
@@ -225,7 +304,7 @@ class ClothBlock:
                 self.original_v,
                 self.forces,
                 gravity,
-                int(self.reference["world"]),
+                self.worlds,
                 self.mass,
                 self.fixed,
                 self.offsets,
@@ -292,6 +371,7 @@ class ClothBlock:
                 self.dtype(dt) if dt_buffer is None else dt_buffer,
                 predict,
                 fallback,
+                self.owners,
                 self.path_status,
                 trial.particle_q,
                 trial.particle_qd,
@@ -301,7 +381,8 @@ class ClothBlock:
         )
 
     def check_path(self, original, accepted_step, trial_step, flags):
-        """Reject triangle collapse along the entire actual trial segment."""
+        """Reject triangle collapse along the entire actual trial segment; ``flags`` has one entry per sheet or one
+        for all of them."""
         wp.launch(
             _path,
             self.objective.stencils.shape[0],
@@ -312,6 +393,7 @@ class ClothBlock:
                 accepted_step,
                 trial_step,
                 self.objective.areas,
+                self.objective.owners,
                 flags,
             ],
             device=self.device,

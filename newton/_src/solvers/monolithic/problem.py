@@ -159,8 +159,10 @@ class _MonolithicProblem:
         self._evaluation_copies = {}
         self._bind_evaluation()
         self._energy_shapes = tuple(energy.shape for energy, _ in self.energies)
-        self.owners = tuple(p for p in self.producers if not p.interaction)
-        self.interactions = tuple(p for p in self.producers if p.interaction)
+        # The producers whose phases run; the others only name rows and bindings that one of these covers.
+        self._active = tuple(p for p in self.producers if p.launches)
+        self.owners = tuple(p for p in self._active if not p.interaction)
+        self.interactions = tuple(p for p in self._active if p.interaction)
         count = sum(energy.size for energy, _ in self.energies)
         self.energy_terms = wp.zeros((2, count), dtype=solver._dtype, device=solver.model.device)
         self.energy_reduction = SegmentedReduction(
@@ -198,7 +200,7 @@ class _MonolithicProblem:
         pinned = solver.model.device.is_cuda
         self._trial_host = wp.zeros_like(self._trial_packet, device="cpu", pinned=True) if pinned else None
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
-        self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
+        self._predictors = tuple(sorted(self._active, key=lambda producer: producer.begin_rank))
         self.dt = wp.zeros(1, dtype=solver._dtype, device=solver.model.device)
         self.alpha = wp.zeros_like(self.dt)
         self.inv_dt_sq = wp.zeros_like(self.dt)
@@ -441,13 +443,13 @@ class _MonolithicProblem:
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""
-        return [buffer for producer in self.producers for buffer in producer.graph_buffers(self.solver)]
+        return [buffer for producer in self._active for buffer in producer.graph_buffers(self.solver)]
 
     def coordinates(self):
         solver = self.solver
 
         def execute():
-            for producer in self.producers:
+            for producer in self._active:
                 producer.coordinates(solver, solver._accepted, solver._coordinates)
 
         solver._graphs.run(
@@ -553,7 +555,7 @@ class _MonolithicProblem:
 
         def execute():
             self.domain_flags.zero_()
-            for producer in self.producers:
+            for producer in self._active:
                 producer.domain(solver, accepted, trial, self.domain_flags)
             criterion.assess(solver._complete_r)
             self._write_difference(accepted, trial)
@@ -597,7 +599,7 @@ class _MonolithicProblem:
         self.alpha.fill_(solver._dtype(alpha))
 
         def execute():
-            for producer in self.producers:
+            for producer in self._active:
                 producer.candidate(solver, solver._accepted, solver._trial, solver._delta, alpha, dt)
 
         buffers = [
@@ -647,7 +649,7 @@ class _MonolithicProblem:
     def accept(self):
         solver = self.solver
         solver._accepted, solver._trial = solver._trial, solver._accepted
-        for producer in self.producers:
+        for producer in self._active:
             producer.accept(solver)
 
     def refresh(self):
@@ -722,7 +724,7 @@ class _MonolithicProblem:
 
         def execute():
             self.domain_flags.zero_()
-            for producer in self.producers:
+            for producer in self._active:
                 producer.domain(solver, accepted, candidate, self.domain_flags)
 
         solver._graphs.run(
@@ -821,7 +823,7 @@ class _MonolithicProblem:
                 if operator is not None:
                     # The full check also adds the nonnegative assembled CSR terms.
                     coordinates, magnitude = self._bound_work
-                    for producer in self.producers:
+                    for producer in self._active:
                         producer.coordinates(solver, state, coordinates)
                     wp.copy(magnitude, solver._complete_a)
                     operator.add_abs_coordinates(coordinates, magnitude)
@@ -834,7 +836,7 @@ class _MonolithicProblem:
 
             def summarize():
                 solver._complete_a.zero_()
-                for producer in self.producers:
+                for producer in self._active:
                     producer.magnitude(solver, solver._complete_a)
                 if solver._connections is not None:
                     solver._connections.add_residual(solver._complete_r, solver._complete_a)

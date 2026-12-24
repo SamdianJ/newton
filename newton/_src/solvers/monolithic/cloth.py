@@ -107,6 +107,7 @@ def _kernels(dtype):
         reference_curvature: wp.array[vec],
         areas: wp.array2d[dtype],
         materials: wp.array2d[dtype],
+        owners: wp.array[int],
         build_tangent: bool,
         energy: wp.array2d[dtype],
         residual: wp.array2d[dtype],
@@ -138,11 +139,11 @@ def _kernels(dtype):
                 wp.length(u) * wp.length(v), wp.max(wp.length(u) * wp.length(v - u), wp.length(v) * wp.length(v - u))
             )
             if not wp.isfinite(length) or length <= dtype(1e-8) * wp.max(areas[face, k], bound):
-                wp.atomic_max(flags, 0, 1)
+                wp.atomic_max(flags, owners[face], 1)
                 return
             normals[k] = normal / length
             if k > 0 and wp.length_sq(normals[0] + normals[k]) <= dtype(1e-8):
-                wp.atomic_max(flags, 0, 1)
+                wp.atomic_max(flags, owners[face], 1)
                 return
         transform = transforms[face]
         # Membrane frame f, g at the step start plus its exact step change. The
@@ -257,7 +258,7 @@ def _kernels(dtype):
                 for b in range(a + 1, 6):
                     off_max = wp.max(off_max, wp.abs(h[a, b]))
             if not wp.isfinite(diagonal_scale) or off_max > dtype(1e-6) * diagonal_scale:
-                wp.atomic_max(flags, 0, 2)
+                wp.atomic_max(flags, owners[face], 2)
                 return
         curvature_value, _unused = curvature(p, points_type())
         s = strain(curvature_value - reference_curvature[face], transform)
@@ -327,9 +328,13 @@ def _kernels(dtype):
 
 
 class ClothObjective:
-    """Own per-face native residuals and full shell tangents."""
+    """Own per-face native residuals and full shell tangents.
 
-    def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device):
+    ``owners`` names the sheet of each face when one objective holds several; each sheet has its own entry of
+    ``flags``.
+    """
+
+    def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device, owners=None):
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         stencils = np.asarray(stencils, dtype=np.int32)
@@ -351,6 +356,8 @@ class ClothObjective:
             transforms.append(np.linalg.cholesky(np.linalg.inv(edges.T @ edges)))
             areas.append(sizes)
         count = len(stencils)
+        owners = np.zeros(count, dtype=np.int32) if owners is None else np.asarray(owners, dtype=np.int32)
+        self.owners = wp.array(owners, dtype=int, device=device)
         self.stencils = wp.array(stencils, dtype=int, device=device)
         self.transforms = wp.array(np.asarray(transforms), dtype=wp.types.matrix((2, 2), dtype), device=device)
         self.curvature0 = wp.array(curvature, dtype=self.vector, device=device)
@@ -361,7 +368,7 @@ class ClothObjective:
         # Per-entry operand magnitude whose eps multiple bounds the residual rounding.
         self.rounding = wp.zeros((count, 18), dtype=dtype, device=device)
         self.tangent = wp.zeros((count, 18, 18), dtype=dtype, device=device)
-        self.flags = wp.zeros(1, dtype=int, device=device)
+        self.flags = wp.zeros(int(owners.max(initial=0)) + 1, dtype=int, device=device)
         self.kernel = _kernels(dtype)
         self._no_step = None
 
@@ -388,6 +395,7 @@ class ClothObjective:
                 self.curvature0,
                 self.areas,
                 self.materials,
+                self.owners,
                 build_tangent,
                 self.energy,
                 self.residual,
@@ -404,7 +412,7 @@ class ClothObjective:
             step = wp.array(step, dtype=self.vector, device=self.device)
         self.evaluate(wp.array(positions, dtype=self.vector, device=self.device), step=step)
         arrays = self.energy.numpy(), self.residual.numpy(), self.tangent.numpy()
-        if self.flags.numpy()[0] or not all(np.isfinite(a).all() for a in arrays):
+        if self.flags.numpy().any() or not all(np.isfinite(a).all() for a in arrays):
             raise ValueError("Invalid shell geometry, projection or element values")
         return arrays
 
