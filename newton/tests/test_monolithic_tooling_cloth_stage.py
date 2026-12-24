@@ -22,6 +22,8 @@ from scripts.monolithic_reference import cloth_contact_run, cloth_perf_cases, fe
 from scripts.monolithic_reference import cloth_stage_criteria as criteria
 from scripts.monolithic_reference import tet_bitwise_trace as trace
 from scripts.monolithic_reference.cloth_contact_geometry import inspect_geometry
+from scripts.monolithic_reference.cloth_crossings import follow
+from scripts.monolithic_reference.cloth_oracle import shell_energy
 from scripts.monolithic_reference.run_cloth_contact import _grid
 
 HEAD = "ab12cd34" + "0" * 32
@@ -29,25 +31,34 @@ STEPS = 30
 DT = 0.002
 ZERO_COUNTS = {"shape_evaluations": 2, "shape_dropped": 0, "query_dropped": 0, "cloth_evaluations": 2}
 ZERO_COUNTS.update(peak_requested=9, cloth_dropped=0, cloth_overflow=0)
+GEOMETRY_LIMITS = {
+    "inter_events_max": {"max": 0},
+    "self_events_max": {"max": 0},
+    "uncertain_frames": {"max": 0},
+    "inter_crossed_max": {"max": 0},
+    "self_crossed_max": {"max": 0},
+    "settled_crossed": {"max": 0},
+}
 STACK_LIMITS = {
     "hard_failures": {"max": 0},
     "stopped_steps": {"max": 1},
     "contact_drops": {"max": 0},
-    "inter_events_max": {"max": 0},
-    "self_events_max": {"max": 0},
+    **GEOMETRY_LIMITS,
     "settled_inter_events": {"max": 0},
     "settled_self_events": {"max": 0},
     "area_ratio_min": {"min": 0.9},
     "area_ratio_max": {"max": 1.1},
     "settled_kinetic_energy_J": {"max": 1e-6},
+    "support_depth_m": {"max": 1e-4},
     "momentum_imbalance": {"max": 0.01},
+    "momentum_imbalance_median": {"max": 0.01},
     "support_error": {"max": 0.01},
     "support_lateral": {"max": 0.01},
 }
 HANG_LIMITS = {
     "hard_failures": {"max": 0},
     "stopped_steps": {"max": 0},
-    "self_events_max": {"max": 0},
+    **GEOMETRY_LIMITS,
     "area_ratio_min": {"min": 0.9},
     "area_ratio_max": {"max": 1.1},
     "held_drift_m": {"max": 1e-6},
@@ -88,15 +99,17 @@ def edit(folder, name, change):
     seal(folder)
 
 
-def write_stack(folder, *, crossing=(), support=1.0, method="point-cloud", device="cuda:0"):
-    """A resting two-layer sheet record as ``cloth_contact_run.execute`` writes it: the layers lie still 10 mm apart
-    and the contact force carries ``support`` of the weight. In the steps of ``crossing`` the upper layer dips
-    through the lower one."""
+def write_stack(folder, *, crossing=(), exchanged=(), lift=0.4, support=1.0, method="point-cloud", device="cuda:0"):
+    """A resting two-layer sheet record as ``cloth_contact_run.execute`` writes it: the layers lie still 10 mm apart,
+    ``lift`` above the origin (the support sphere ends at 0.3 m), and the contact force carries ``support`` of the
+    weight. In the steps of ``crossing`` one vertex of the upper layer dips through the lower one; in those of
+    ``exchanged`` the flat layers have changed places."""
     folder.mkdir(parents=True)
     fixtures = criteria.FIXTURES
     recipe = json.loads((fixtures / "cloth_stack_sphere_v1.json").read_text())
     config = json.loads((fixtures / criteria.POINT_CLOUD).read_text()) if method != "off" else None
     sheet, faces = _grid(3, 3, 0.4, 0.4)
+    sheet = sheet + np.array([-0.2, 0, lift])
     reference = np.vstack([sheet, sheet + np.array([0, 0, 0.01])])
     triangles = np.vstack([faces, faces + len(sheet)])
     owners, thickness = np.repeat([0, 1], len(faces)), np.full(len(triangles), 5e-4)
@@ -104,6 +117,8 @@ def write_stack(folder, *, crossing=(), support=1.0, method="point-cloud", devic
     x = np.repeat(reference[None], STEPS, axis=0)
     for step in crossing:
         x[step - 1, len(sheet)] -= [0, 0, 0.05]
+    for step in exchanged:
+        x[step - 1, len(sheet) :] -= [0, 0, 0.02]
     force = np.zeros_like(x)
     force[:, :, 2] = support * masses * 9.81
     np.savez(folder / "states-0000.npz", step=np.arange(1, STEPS + 1), x=x, v=np.zeros_like(x), particle_force=force)
@@ -181,12 +196,13 @@ class TestClothStageCriteria(unittest.TestCase):
         root = Path(cls.base.name)
         write_stack(root / "good")
         write_stack(root / "off", method="off", crossing=range(20, STEPS + 1))
+        write_stack(root / "exchanged", exchanged=range(12, STEPS + 1))
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        for name in ("good", "off"):
+        for name in ("good", "off", "exchanged"):
             shutil.copytree(Path(self.base.name) / name, self.root / name)
         self.run_dir, self.control = self.root / "good", self.root / "off"
         self.gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": {"limits": STACK_LIMITS}}}
@@ -216,7 +232,7 @@ class TestClothStageCriteria(unittest.TestCase):
         self.assertEqual(record["run"]["source_sha"], HEAD)
         control = record["control"]
         self.assertEqual((control["source_sha"], control["changes"]), (HEAD, {"method": "off"}))
-        self.assertEqual(control["failed"], ["inter_events_max", "settled_inter_events"])
+        self.assertEqual(set(control["gates"]), {"inter_events_max", "inter_crossed_max", "settled_crossed"})
 
     def test_verdict_records_judge_digest(self):
         judge = self.judge()["judge"]
@@ -366,6 +382,12 @@ class TestClothStageCriteria(unittest.TestCase):
         write_stack(self.control, method="off")
         self.refused("do not see the change")
 
+    def test_control_must_fail_every_gate_it_names(self):
+        """Exchanged flat layers fail the passage gates and no intersection gate: not enough for a control."""
+        shutil.rmtree(self.control)
+        write_stack(self.control, method="off", exchanged=range(12, STEPS + 1))
+        self.refused("does not fail ['inter_events_max']")
+
     def test_control_from_other_commit_is_refused(self):
         def other(manifest):
             manifest["identity"]["source_sha"] = manifest["identity_end"]["source_sha"] = "e" * 40
@@ -384,6 +406,49 @@ class TestClothStageCriteria(unittest.TestCase):
         self.assertEqual(record["verdict"], "FAIL")
         self.assertGreater(record["values"]["inter_events_max"], 0)
         self.assertGreater(record["values"]["settled_inter_events"], 0)
+
+    def test_exchanged_flat_layers_are_detected(self):
+        """No inspected frame of two parallel sheets that changed places has an intersection."""
+        self.run_dir = self.root / "exchanged"
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertEqual(record["values"]["inter_events_max"], 0)
+        self.assertEqual(record["values"]["inter_crossed_max"], 2 * 16)  # every vertex of both layers
+        self.assertEqual(record["values"]["settled_crossed"], 2 * 16)
+        failed = {name for name, gate in record["gates"].items() if not gate["pass"]}
+        self.assertEqual(failed, {"inter_crossed_max", "settled_crossed"})
+
+    def test_sheet_inside_the_support_is_detected(self):
+        self.assertEqual(self.judge()["values"]["support_depth_m"], 0.0)
+        shutil.rmtree(self.run_dir)
+        write_stack(self.run_dir, lift=0.29)
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        # The center of the lower layer's middle triangles lies closest to the sphere's axis.
+        self.assertGreater(record["values"]["support_depth_m"], 0.005)
+        self.assertLess(record["values"]["support_depth_m"], 0.01)
+
+    def test_balance_gate_that_misses_a_wrong_weight_is_refused(self):
+        """A limit above the 2 % error of the probe accepts wrong contact forces."""
+        record = self.judge()
+        self.assertEqual(
+            {k: g["pass"] for k, g in record["probes"]["gates"].items()},
+            dict.fromkeys(record["probes"]["gates"], False),
+        )
+        self.gates["items"]["E1"] = {"limits": {**STACK_LIMITS, "support_error": {"max": 0.03}}}
+        self.refused("['support_error'] pass on a sheet that is wrong by 2%")
+
+    def test_malformed_limit_is_refused(self):
+        for name, limit in (
+            ("area_ratio_min", {"max": 1.0}),
+            ("support_error", {"min": 0}),
+            ("support_error", {"max": "0.1"}),
+            ("support_error", {"min": 0, "max": 1}),
+            ("support_error", 0.1),
+        ):
+            with self.subTest(gate=name, limit=limit):
+                self.gates["items"]["E1"] = {"limits": {**STACK_LIMITS, name: limit}}
+                self.refused(f"the limit of {name}")
 
     def test_support_load_balances_weight(self):
         self.assertLess(self.judge()["values"]["support_error"], 1e-12)
@@ -407,11 +472,15 @@ class TestClothStageCriteria(unittest.TestCase):
 
     def test_feature_verdict_reads_the_stage_verdict(self):
         path = self.root / "verdict.json"
-        expect = {"source_sha": HEAD, "precision": "fp32", "device": "cuda:0"}
+        expect = {"source_sha": HEAD, "precision": "fp32", "device": "cuda:0", "item": "E1"}
         for control, status in ((True, "PASS"), (False, "ERROR")):
             path.write_text(json.dumps(self.judge(control)))
             record = feature_verdict.verdict("cloth-stage", path, expect)
             self.assertEqual(record["status"], status, record["reason"])
+        path.write_text(json.dumps(self.judge()))
+        for item in ("E3-table", None):
+            record = feature_verdict.verdict("cloth-stage", path, {**expect, "item": item})
+            self.assertEqual(record["status"], "ERROR", item)
         self.gates["items"]["E1"] = {"limits": {**STACK_LIMITS, "support_error": {"max": -1.0}}}
         path.write_text(json.dumps(self.judge()))
         self.assertEqual(feature_verdict.verdict("cloth-stage", path, expect)["status"], "FAIL")
@@ -419,6 +488,57 @@ class TestClothStageCriteria(unittest.TestCase):
         self.assertEqual(
             feature_verdict.verdict("cloth-stage", path, {**expect, "source_sha": "0" * 40})["status"], "ERROR"
         )
+
+
+class TestClothCrossings(unittest.TestCase):
+    """Passages of sheets through each other, followed between published frames."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sheet, cls.faces = _grid(4, 4, 0.4, 0.4)
+        cls.count = len(cls.sheet)
+        cls.triangles = np.vstack([cls.faces, cls.faces + cls.count])
+        cls.owners = np.repeat([0, 1], len(cls.faces))
+
+    def pair(self, height, shift=(0.0, 0.0)):
+        return np.vstack([self.sheet, self.sheet + np.array([*shift, height])])
+
+    def test_aligned_and_shifted_sheets_exchange_places(self):
+        """Vertices that pass exactly at a vertex, on an edge or inside a triangle of the other sheet all count, also
+        when a frame ends with the sheets in one plane; passing back clears them."""
+        heights = (0.03, 0.01, 0.0, -0.01, -0.03, -0.01, 0.02)
+        for shift, through in (((0.0, 0.0), 50), ((0.05, 0.0), 40), ((0.03, 0.017), 32)):
+            with self.subTest(shift=shift):
+                frames = [self.pair(h, shift) for h in heights]
+                counts = follow(self.triangles, self.owners, frames[0], frames[1:])
+                self.assertEqual(counts[:, 1].tolist(), [0] * 6)
+                self.assertEqual((counts[0, 0], counts[-1, 0]), (0, 0))
+                self.assertEqual(counts[2:5, 0].tolist(), [through] * 3)
+
+    def test_motion_that_passes_nothing_counts_nothing(self):
+        """Sheets that turn together, approach without contact, or pass beside each other."""
+        generator = np.random.default_rng(5)
+        rest = self.pair(0.02) + generator.normal(0, 1e-3, (2 * self.count, 3))
+        frames = []
+        for angle in np.linspace(0, 1.5, 12):
+            turn = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]])
+            frames.append(rest @ turn.T + [0, 0, 0.1 * angle])
+        self.assertEqual(follow(self.triangles, self.owners, frames[0], frames[1:]).max(), 0)
+        beside = [self.pair(h, (0.5, 0.0)) for h in (0.05, 0.0, -0.05)]
+        self.assertEqual(follow(self.triangles, self.owners, beside[0], beside[1:]).max(), 0)
+
+    def test_fold_through_itself_is_a_passage_of_its_own_layer(self):
+        """The last column of a sheet is folded over and pushed through the first ones."""
+        frames = []
+        for height in (0.05, 0.02, -0.02):
+            x = self.sheet.copy()
+            row = np.isclose(x[:, 0], 0.4)
+            x[row] = np.c_[np.full(row.sum(), 0.13), x[row, 1], np.full(row.sum(), height)]
+            frames.append(x)
+        counts = follow(self.faces, np.zeros(len(self.faces), int), frames[0], frames[1:])
+        self.assertEqual(counts[0].tolist(), [0, 0])
+        self.assertEqual(counts[1, 0], 0)
+        self.assertGreaterEqual(counts[1, 1], 5)
 
 
 LOAD_GATES = criteria.load_gates
@@ -458,11 +578,9 @@ class TestClothHangCriteria(unittest.TestCase):
             rows, quality = (criteria.rows_of(folder / f"{n}.jsonl") for n in ("steps", "quality"))
             counts, published = criteria.check_rows(rows, quality, summary, 0.005, criteria.STRIDE)
             record = (folder, manifest, cls.item, rows, quality, counts, published)
-            cls.values[held] = criteria.measure(*record)
+            cls.values[held], probes = criteria.measure(*record)
             if held == 2:
-                # The same motion judged with a sheet 10 % stiffer than the one that was simulated.
-                manifest["scene"]["recipe"]["material"]["membrane_mu_N_m"] *= 1.1
-                cls.stiffer = criteria.measure(*record)
+                cls.probes, cls.record = probes, record
 
     def test_corner_reactions_balance_weight(self):
         gates = criteria.judge_values(self.values[2], self.item, {"limits": HANG_LIMITS})
@@ -470,7 +588,50 @@ class TestClothHangCriteria(unittest.TestCase):
         self.assertEqual(self.values[2]["held_drift_m"], 0.0)
 
     def test_wrong_corner_force_breaks_the_balance(self):
-        self.assertGreater(self.stiffer["corner_imbalance"], 3 * HANG_LIMITS["corner_imbalance"]["max"])
+        """The same motion judged with a sheet of another stiffness than the one that was simulated."""
+        self.assertGreater(self.probes["corner_imbalance"], HANG_LIMITS["corner_imbalance"]["max"])
+        folder, manifest, *rest = self.record
+        manifest = json.loads(json.dumps(manifest))
+        manifest["scene"]["recipe"]["material"]["membrane_mu_N_m"] *= 1.1
+        values, _ = criteria.measure(folder, manifest, *rest)
+        self.assertGreater(values["corner_imbalance"], 3 * HANG_LIMITS["corner_imbalance"]["max"])
+
+    def with_states(self, change):
+        """The held run with ``change`` applied to its published positions and velocities."""
+        load = criteria.load_states
+
+        def changed(*args):
+            states = {name: values.copy() for name, values in load(*args).items()}
+            change(states)
+            return states
+
+        with patch.object(criteria, "load_states", changed):
+            return criteria.measure(*self.record)[0]
+
+    def test_energy_gained_in_one_step_is_detected(self):
+        """A single faster step between two inspected frames, which later steps lose again."""
+
+        def kick(states):
+            states["v"][6] *= 1.05
+
+        self.assertGreater(self.with_states(kick)["energy_increase"], 10 * HANG_LIMITS["energy_increase"]["max"])
+
+    def test_collapsed_triangle_fails_without_a_value(self):
+        def collapse(states):
+            states["x"][8, 1] = states["x"][8, 0]
+
+        values = self.with_states(collapse)
+        self.assertIsNone(values["energy_increase"])
+        gates = criteria.judge_values(values, self.item, {"limits": HANG_LIMITS})
+        self.assertIsNone(gates["energy_increase"]["pass"])
+
+    def test_shell_energy_of_a_sheet_matches_the_oracle(self):
+        sheet, faces = _grid(3, 3, 0.3, 0.3)
+        generator = np.random.default_rng(3)
+        x = sheet + generator.normal(0, 0.01, sheet.shape)
+        stencils, material = criteria.stencils_of(faces, len(sheet)), (350.0, 500.0, 2e-5, 1e-5)
+        expected = sum(shell_energy(sheet[ids], x[ids], material, boundary=flags).sum() for ids, flags in stencils)
+        np.testing.assert_allclose(criteria.shell_energies(sheet, stencils, material, [x]), [expected], rtol=1e-12)
 
     def test_released_corner_fails_its_gates(self):
         gates = criteria.judge_values(self.values[1], self.item, {"limits": HANG_LIMITS})

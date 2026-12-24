@@ -7,7 +7,8 @@
         --device cuda:0 --precision fp32 --use-cuda-graph --output NEW_DIR
 
 There is no contact, so the step cost is the shell, the linear solve and the per-step checks. ``--held-corners 1``
-is the negative control of the corner force balance: one of the two corners is free.
+frees one of the two corners: the negative control of how they share the load. (The balance of the forces holds for
+one corner as well; ``cloth_stage_criteria`` checks that gate against a sheet of the wrong stiffness.)
 """
 
 import argparse

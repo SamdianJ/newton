@@ -4,7 +4,7 @@
 """One verdict format for every registered feature E2E job (stage TT, TT-5).
 
     python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT [--expect-precision P] [--expect-device D]
-        --output VERDICT
+        [--expect-item ITEM] --output VERDICT
 
 The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
 formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
@@ -32,7 +32,8 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
   on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts;
-- ``cloth-stage``: the verdict of ``cloth_stage_criteria judge`` (P13 E1 to E3); REFUSED and DIAGNOSTIC are ERROR.
+- ``cloth-stage``: the verdict of ``cloth_stage_criteria judge`` (P13 E1 to E3); REFUSED and DIAGNOSTIC are ERROR, and
+  so is a verdict without ``--expect-item``, or of another item: each job names the run it stands for.
 
 Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
 
@@ -49,7 +50,8 @@ from pathlib import Path
 
 SCHEMA = "feature-verdict/1"
 EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-RUN_KEYS = ("source_sha", "precision", "device", "run_status")  # copied when the run records them (_run_identity)
+#: Copied when the run records them (_run_identity).
+RUN_KEYS = ("source_sha", "precision", "device", "run_status", "item")
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -267,9 +269,9 @@ FAMILIES = {
 
 
 def identity_problem(run, expect):
-    """Why the run identity does not match ``expect`` ({source_sha, precision, device}; a value of None is not
+    """Why the run identity does not match ``expect`` ({source_sha, precision, device, item}; a value of None is not
     checked), or None."""
-    words = {"source_sha": "source", "precision": "precision", "device": "device"}
+    words = {"source_sha": "source", "precision": "precision", "device": "device", "item": "item"}
     for key, wanted in (expect or {}).items():
         if wanted is None:
             continue
@@ -318,6 +320,8 @@ def verdict(family, result, expect=None):
         return record
     if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
         status, reason = "FAIL", "a gate failed or was not evaluated"
+    if family == "cloth-stage" and not (expect or {}).get("item"):
+        status, reason = "ERROR", "the job names no cloth stage item (--expect-item)"
     problem = identity_problem(record["run"], expect)
     if problem:
         reason = f"{reason}; {problem}" if status == "ERROR" and reason else problem  # keep the family's own reason
@@ -332,6 +336,7 @@ def main(argv=None):
     parser.add_argument("result", type=Path, help="the runner's or judge's result file")
     parser.add_argument("--expect-precision", help="the precision the registered job runs (fp32 or fp64)")
     parser.add_argument("--expect-device", help="the device the registered job runs (cuda:0)")
+    parser.add_argument("--expect-item", help="the cloth stage item the registered job runs (E1, E2-40, ...)")
     parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
     args = parser.parse_args(argv)
     head = checkout_head()
@@ -339,6 +344,7 @@ def main(argv=None):
         "source_sha": head or "<unreadable HEAD of the evaluating checkout>",
         "precision": args.expect_precision,
         "device": args.expect_device,
+        "item": args.expect_item,
     }
     record = verdict(args.family, args.result, expect)
     args.output.parent.mkdir(parents=True, exist_ok=True)

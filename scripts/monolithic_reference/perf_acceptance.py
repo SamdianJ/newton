@@ -55,8 +55,9 @@ SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
 PR_CLEAN = {"CLEAN"}
 STAGE_CLEAN = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY"}
 EXTENSION_HOURS = 6.0
-#: Contact pool counts that number evaluations; the others are contact results.
-POOL_COUNTERS = {"candidate_generation", "evaluation_generation", "admission_generation"}
+#: Contact pool counts that number evaluations; the others are contact results. The candidate refreshes are not here:
+#: every iterate needs one, so a PR that changes their number is not judged by e3.
+POOL_COUNTERS = {"evaluation_generation", "admission_generation"}
 #: Environment variables that differ between the sides by design.
 SIDE_VARIABLES = ("PYTHONPATH", "WARP_CACHE_PATH")
 IDENTITY_FIELDS = (
@@ -854,16 +855,18 @@ def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
 
 
 def _pool_changes(a, b, declared):
-    """Contact pool counts (canonical JSON objects) that differ between two records, but for the ``declared`` ones."""
+    """Contact pool counts (canonical JSON objects) that differ between two records; a ``declared`` one may shrink."""
     x, y = (json.loads(v) if isinstance(v, str) else v for v in (a, b))
     if not isinstance(x, dict) or not isinstance(y, dict):
         return [] if x == y else ["pool"]
-    return [f"pool.{k}" for k in sorted(set(x) | set(y)) if k not in declared and x.get(k) != y.get(k)]
+    changed = [k for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)]
+    fewer = {k for k in declared if k in x and k in y and y[k] <= x[k]}
+    return [f"pool.{k}" for k in changed if k not in fewer]
 
 
 def compare_traces(a, b, rules, required, pool=()):
     """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart.
-    ``pool`` names the contact pool counts a PR declares as changed; the published contact pairs and every other
+    ``pool`` names the contact pool counts a PR declares as reduced; the published contact pairs and every other
     count must be equal."""
     verdicts, problems = {}, []
     for key, steps in required.items():
@@ -904,6 +907,10 @@ def compare_traces(a, b, rules, required, pool=()):
             if fields:
                 verdict = {"verdict": "DIFFERENT", "first_step": step, "fields": fields}
                 break
+        if pool:
+            # Information only: the declared counts at the last step of both sides.
+            last = [json.loads(r["records"][-1].get("pool") or "null") or {} for r in (x, y)]
+            verdict["pool"] = {k: [counts.get(k) for counts in last] for k in pool}
         wrapped = {k for r in rules if r["field"] == "graph_captures" for k in r.get("wrapped", ())}
         if wrapped:
             # Information only: the wrapped segments' counts at the child's last step.

@@ -14,8 +14,10 @@ A verdict is REFUSED (the record cannot be judged: another commit, a dirty tree,
 frames), FAIL (a gate failed or a hard gate has no value), DIAGNOSTIC (another precision, device or option than the
 acceptance configuration, draft limits, or no negative control) or PASS. ``--control`` names the item's negative
 control: a run of the same commit that differs from the acceptance configuration only as ``ITEMS[item].control``
-says. At least one of the gates named there must fail on it; a control that passes them makes the verdict REFUSED,
-because the gates then do not see the effect they are meant to guard.
+says. Every gate named there must fail on it; a control that passes one makes the verdict REFUSED, because that gate
+then does not see the effect it is meant to guard. The force balances have a second control that needs no run: the
+same record is balanced against a sheet whose weight (``stack``) or stiffness (``hang``) is wrong by ``MISMATCH``, and
+the gates of ``PROBED`` must fail on it.
 
 Measured values:
 
@@ -23,16 +25,24 @@ Measured values:
 - ``contact_drops``: dropped or overflowed contacts over all steps (point-cloud runs);
 - ``inter_events_max``, ``self_events_max``: largest number of intersecting triangle pairs between layers and
   within a layer in one inspected frame, and ``settled_*`` over the inspected frames of the settled window;
+  ``uncertain_frames``: inspected frames with a pair the inspection could not decide;
+- ``inter_crossed_max``, ``self_crossed_max``: largest number of vertices that are beyond another layer, or beyond a
+  part of their own, in any published frame (``cloth_crossings``), and ``settled_crossed`` over the settled window.
+  Two flat sheets that exchanged places intersect nowhere; only this sees them;
+- ``support_depth_m``: largest depth of a vertex or triangle center of the mid-surface below the support's surface;
 - ``area_ratio_min``, ``area_ratio_max``: triangle area over its rest area, every published step;
 - ``settled_kinetic_energy_J``: mean over the settled window;
-- ``momentum_imbalance``: largest \\|d(sum m v)/dt - contact force - weight\\| over the weight (free sheets);
+- ``momentum_imbalance``: largest \\|d(sum m v)/dt - contact force - weight\\| over the weight (free sheets), and
+  ``momentum_imbalance_median``: the largest value belongs to a stopped or an impact step, the median shows a
+  systematic error of the forces;
 - ``support_error``, ``support_lateral``: mean contact force over the settled window against the weight;
 - ``held_drift_m``: largest displacement of the two corners of a hanging sheet;
 - ``corner_imbalance``: largest \\|d(sum m v)/dt - corner forces - weight\\| over the weight. The corner forces come
   from an independent NumPy shell energy (``cloth_oracle``) at the published positions, so the sheet need not be at
   rest; ``corner_share``: largest difference between the two corners' vertical forces over the weight;
-- ``energy_increase``: largest rise of kinetic, gravitational and shell energy between inspected frames, over the
-  weight times the sheet width; implicit Euler with conservative forces must only lose energy.
+- ``energy_increase``: largest rise of kinetic, gravitational and shell energy in one step, over the weight times the
+  sheet width. Implicit Euler loses energy where the energy is convex; the membrane is not under compression, so this
+  is a measured bound, not an identity.
 """
 
 import argparse
@@ -49,7 +59,8 @@ import numpy as np
 import newton
 
 from .cloth_contact_run import contact_totals
-from .cloth_oracle import shell_energy, shell_residual
+from .cloth_crossings import follow
+from .cloth_oracle import shell_residual
 from .feature_verdict import run_identity, valid_publication
 from .material_recipes import shell_stencils
 
@@ -63,8 +74,9 @@ DRAFT = "cloth_stage_gates_draft_v1.json"
 STRIDE = 25
 #: Steps at the end of a run over which its settled values are taken.
 SETTLED_STEPS = 100
-#: Steps between the frames of a hanging sheet whose corner forces, and whose energy, are recomputed.
-CORNER_STRIDE, ENERGY_STRIDE = 5, 50
+#: Relative error of the sheet's weight or stiffness that the balance gates of ``PROBED`` must see.
+MISMATCH = 0.02
+PROBED = {"stack": ("momentum_imbalance_median", "support_error"), "hang": ("corner_imbalance",), "driven": ()}
 COMMON_ARGUMENTS = {
     "recipe",
     "method",
@@ -100,12 +112,12 @@ class Item:
     dt: float
     method: str | None = None
     arguments: dict = dataclasses.field(default_factory=dict)
-    #: (argument changes, gates of which at least one must fail) of the negative control.
+    #: (argument changes, gates that must all fail) of the negative control.
     control: tuple = ()
 
 
 POINT_CLOUD = "cloth_stack_point_cloud_v1.json"
-_LAYERS = ("inter_events_max", "settled_inter_events")
+_LAYERS = ("inter_events_max", "inter_crossed_max", "settled_crossed")
 _OFF = {"method": "off", "method_config": None}
 ITEMS = {
     "E1": Item("stack", "cloth_stack_sphere_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)),
@@ -115,7 +127,7 @@ ITEMS = {
         400,
         0.005,
         arguments={"cells": 40, "held_corners": 2},
-        control=({"held_corners": 1}, ("held_drift_m", "corner_share")),
+        control=({"held_corners": 1}, ("corner_share",)),
     ),
     "E2-64": Item(
         "hang",
@@ -123,7 +135,7 @@ ITEMS = {
         400,
         0.005,
         arguments={"cells": 64, "held_corners": 2},
-        control=({"held_corners": 1}, ("held_drift_m", "corner_share")),
+        control=({"held_corners": 1}, ("corner_share",)),
     ),
     "E3-table": Item("stack", "cloth_stack_table_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)),
     "E3-sphere-mesh": Item(
@@ -136,7 +148,7 @@ ITEMS = {
         0.002,
         "../cloth_contact_point_cloud_v1.json",
         arguments={"kind": "pair"},
-        control=(_OFF, ("inter_events_max",)),
+        control=(_OFF, ("inter_crossed_max",)),
     ),
     "E3-self-fold": Item(
         "driven",
@@ -145,32 +157,42 @@ ITEMS = {
         0.002,
         "cloth_contact_self_fold_point_cloud_v1.json",
         arguments={"kind": "self-fold"},
-        control=(_OFF, ("self_events_max",)),
+        control=(_OFF, ("self_events_max", "self_crossed_max")),
     ),
 }
+#: Gates of every kind that the sheets stay outside each other.
+_GEOMETRY = (
+    "inter_events_max",
+    "self_events_max",
+    "uncertain_frames",
+    "inter_crossed_max",
+    "self_crossed_max",
+    "settled_crossed",
+    "area_ratio_min",
+    "area_ratio_max",
+)
+#: The gates with a lower limit; every other limit is an upper one.
+LOWER = ("area_ratio_min",)
 #: Hard gates by item kind; a gate without a value or a limit fails.
 HARD = {
     "stack": (
         "hard_failures",
         "stopped_steps",
         "contact_drops",
-        "inter_events_max",
-        "self_events_max",
+        *_GEOMETRY,
         "settled_inter_events",
         "settled_self_events",
-        "area_ratio_min",
-        "area_ratio_max",
+        "support_depth_m",
         "settled_kinetic_energy_J",
         "momentum_imbalance",
+        "momentum_imbalance_median",
         "support_error",
         "support_lateral",
     ),
     "hang": (
         "hard_failures",
         "stopped_steps",
-        "self_events_max",
-        "area_ratio_min",
-        "area_ratio_max",
+        *_GEOMETRY,
         "held_drift_m",
         "corner_imbalance",
         "corner_share",
@@ -180,10 +202,7 @@ HARD = {
         "hard_failures",
         "stopped_steps",
         "contact_drops",
-        "inter_events_max",
-        "self_events_max",
-        "area_ratio_min",
-        "area_ratio_max",
+        *_GEOMETRY,
         "settled_kinetic_energy_J",
     ),
 }
@@ -360,33 +379,102 @@ def corner_forces(reference, stencils, held, material, frames):
 
 
 def shell_energies(reference, stencils, material, frames):
-    """Membrane and bending energy [J] of the sheet in each frame."""
-    return np.array(
-        [
-            sum(shell_energy(reference[ids], x[ids], material, boundary=missing).sum() for ids, missing in stencils)
-            for x in frames
-        ]
-    )
+    """Membrane plus bending energy [J] of the sheet in each frame: ``cloth_oracle.shell_energy`` on all triangles at
+    once."""
+    ids = np.array([ids for ids, _ in stencils])
+    missing = np.array([flags for _, flags in stencils])
+    lam, mu, alpha, beta = material
+
+    def points_of(x):
+        points = x[ids]
+        for i in range(3):
+            across = points[:, (i + 1) % 3] + points[:, (i + 2) % 3] - points[:, i]
+            points[:, 3 + i] = np.where(missing[:, i, None], across, points[:, 3 + i])
+        return points
+
+    def curvature_of(points):
+        corners = points[:, [[0, 1, 2], [3, 2, 1], [4, 0, 2], [5, 1, 0]]]
+        normals = np.cross(corners[:, :, 1] - corners[:, :, 0], corners[:, :, 2] - corners[:, :, 0])
+        normals /= np.linalg.norm(normals, axis=2)[:, :, None]
+        means = (normals[:, :1] + normals[:, 1:]) / 2
+        means /= np.sum(means * means, axis=2)[:, :, None]
+        first, third = points[:, 1] - points[:, 0], points[:, 0] - points[:, 2]
+        result = np.empty((len(points), 2, 2))
+        result[:, 0, 0] = 2 * np.einsum("ij,ij->i", means[:, 1] - means[:, 0], first)
+        result[:, 0, 1] = result[:, 1, 0] = 2 * np.einsum("ij,ij->i", means[:, 0], third)
+        result[:, 1, 1] = 2 * np.einsum("ij,ij->i", means[:, 0] - means[:, 2], third)
+        return result
+
+    rest = points_of(reference)
+    edges = np.swapaxes(rest[:, 1:3] - rest[:, :1], 1, 2)
+    inverse = np.linalg.inv(np.swapaxes(edges, 1, 2) @ edges)
+    factor = np.linalg.cholesky(inverse)
+    area = np.linalg.norm(np.cross(edges[:, :, 0], edges[:, :, 1]), axis=1) / 2
+    natural = curvature_of(rest)
+    energies = []
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        for x in frames:
+            points = points_of(x)
+            edges = np.swapaxes(points[:, 1:3] - points[:, :1], 1, 2)
+            gradient = edges @ factor
+            metric = np.swapaxes(gradient, 1, 2) @ gradient
+            stretch = np.linalg.norm(np.cross(edges[:, :, 0], edges[:, :, 1]), axis=1) / (2 * area)
+            distortion = (metric[:, 0, 0] - metric[:, 1, 1]) ** 2 + 4 * metric[:, 0, 1] ** 2
+            distortion /= np.trace(metric, axis1=1, axis2=2) + 2 * stretch
+            bend = inverse @ (natural - curvature_of(points))
+            density = mu * distortion + (lam + mu) * (stretch - 1) ** 2
+            density += alpha * np.trace(bend, axis1=1, axis2=2) ** 2 + beta * np.einsum("ijk,ikj->i", bend, bend)
+            energies.append(np.sum(area / 2 * density))
+    return np.array(energies)
 
 
-def _balance(result, forces, weight, up):
-    """Mean force over the settled window against the weight: error along gravity and the lateral rest."""
-    mean = forces.mean(axis=0)
-    result["error"] = float(abs(mean @ up / weight - 1.0))
-    result["lateral"] = float(np.linalg.norm(mean - (mean @ up) * up) / weight)
-    return result
+def support_depth(recipe, triangles, frames):
+    """Largest depth [m] of the vertices and triangle centers below the surface of the fixed sphere or box."""
+    depth = 0.0
+    for x in frames:
+        points = np.vstack([x, x[triangles].mean(axis=1)])
+        if "sphere" in recipe:
+            distance = np.linalg.norm(points - recipe["sphere"]["center_m"], axis=1)
+            inside = recipe["sphere"]["radius_m"] - distance
+        else:
+            offset = np.abs(points - recipe["table"]["center_m"])
+            inside = (np.asarray(recipe["table"]["half_extents_m"]) - offset).min(axis=1)
+        depth = max(depth, float(inside.max()))
+    return depth
+
+
+def contact_balance(momentum, contact, weight, up, dt):
+    """The balances of free sheets under contact: every step's momentum and the mean force of the settled window."""
+    imbalance = np.linalg.norm(np.diff(momentum, axis=0) / dt - contact + weight * up, axis=1) / weight
+    mean = contact[-min(SETTLED_STEPS, len(contact)) :].mean(axis=0)
+    return {
+        "momentum_imbalance": float(imbalance.max()),
+        "momentum_imbalance_median": float(np.median(imbalance)),
+        "support_error": float(abs(mean @ up / weight - 1.0)),
+        "support_lateral": float(np.linalg.norm(mean - (mean @ up) * up) / weight),
+    }
+
+
+def corner_balance(momentum, forces, weight, up, dt):
+    """The momentum balance of a hanging sheet's free vertices under the corner forces, and how the corners share."""
+    imbalance = np.diff(momentum, axis=0) / dt - forces.sum(axis=1) + weight * up
+    return {
+        "corner_imbalance": float(np.linalg.norm(imbalance, axis=1).max() / weight),
+        "corner_share": float(np.abs((forces[:, 0] - forces[:, 1]) @ up).max() / weight),
+    }
 
 
 def measure(folder, manifest, item, rows, quality, counts, published):
-    """The measured values of a published record; a value the record cannot give is None."""
-    values = dict.fromkeys(HARD[item.kind])
+    """The measured values of a published record, and the values the gates of ``PROBED`` take on a sheet that is wrong
+    by ``MISMATCH``; a value the record cannot give is None."""
+    values, probes = dict.fromkeys(HARD[item.kind]), dict.fromkeys(PROBED[item.kind])
     values.update(hard_failures=counts["HARD_FAILURE"], stopped_steps=counts["STOPPED_ACCEPTED"])
     if manifest["arguments"]["method"] == "point-cloud":
         totals = contact_totals(row.get("contact_counts") for row in rows)
         if totals.pop("steps") == len(rows):
             values["contact_drops"] = sum(totals.values())
     if not published:
-        return values
+        return values, probes
     valid = rows[:published]
     checked = [frame for frame in quality if frame["geometry_checked"]]
     window = min(SETTLED_STEPS, published)
@@ -398,52 +486,56 @@ def measure(folder, manifest, item, rows, quality, counts, published):
     values["area_ratio_min"] = min(row["area_ratio_min"] for row in valid)
     values["area_ratio_max"] = max(row["area_ratio_max"] for row in valid)
     values["settled_kinetic_energy_J"] = float(np.mean([row["kinetic_energy_J"] for row in valid[-window:]]))
-    if item.kind == "driven":
-        return values
     states = load_states(folder, published)
+    x, v = states["x"].astype(float), states["v"].astype(float)
     with np.load(folder / "mesh.npz", allow_pickle=False) as mesh:
-        reference, triangles = mesh["reference"], mesh["triangles"]
+        reference, triangles, owners = mesh["reference"].astype(float), mesh["triangles"], mesh["owners"]
+    # A driven sheet starts from its own shape, which the record keeps from the first published step on.
+    crossed = follow(triangles, owners, x[0] if item.kind == "driven" else reference, x)
+    values["inter_crossed_max"], values["self_crossed_max"] = (int(n) for n in crossed.max(axis=0))
+    values["settled_crossed"] = int(crossed[-window:].sum(axis=1).max())
+    if item.kind == "driven":
+        return values, probes
     scene, dt = manifest["scene"], manifest["dt_s"]
     gravity = np.asarray(scene["gravity_m_s2"], dtype=float)
     magnitude = np.linalg.norm(gravity)
     up = -gravity / magnitude
-    masses = vertex_masses(reference, triangles, scene["recipe"]["material"]["surface_density_kg_m2"])
+    material = scene["recipe"]["material"]
+    masses = vertex_masses(reference, triangles, material["surface_density_kg_m2"])
     if item.kind == "stack":
-        weight = masses.sum() * magnitude
-        momentum = np.einsum("i,tij->tj", masses, states["v"].astype(float))
-        momentum = np.vstack([np.zeros(3), momentum])  # every layer is released at rest
+        momentum = np.vstack([np.zeros(3), np.einsum("i,tij->tj", masses, v)])  # every layer is released at rest
         contact = states["particle_force"].astype(float).sum(axis=1)
-        imbalance = np.diff(momentum, axis=0) / dt - contact + weight * up
-        values["momentum_imbalance"] = float(np.linalg.norm(imbalance, axis=1).max() / weight)
-        support = _balance({}, contact[-window:], weight, up)
-        values.update(support_error=support["error"], support_lateral=support["lateral"])
-        return values
+        weight = masses.sum() * magnitude
+        values["support_depth_m"] = support_depth(scene["recipe"], triangles, x)
+        values.update(contact_balance(momentum, contact, weight, up, dt))
+        heavier = contact_balance((1 + MISMATCH) * momentum, contact, (1 + MISMATCH) * weight, up, dt)
+        return values, {gate: heavier[gate] for gate in probes}
     # The two corners of the acceptance configuration, whether or not the run held both of them.
-    cells, reference = scene["cells"], reference.astype(float)
+    cells = scene["cells"]
     held = [cells, len(reference) - 1]
-    x, v = states["x"].astype(float), states["v"].astype(float)
     masses[held] = 0.0
     weight = masses.sum() * magnitude
-    material = scene["recipe"]["material"]
     coefficients = [
         material[k] for k in ("membrane_lambda_N_m", "membrane_mu_N_m", "bending_alpha_N_m", "bending_beta_N_m")
     ]
     values["held_drift_m"] = float(np.linalg.norm(x[:, held] - reference[held], axis=2).max())
     stencils = stencils_of(triangles, len(reference))
     momentum = np.vstack([np.zeros(3), np.einsum("i,tij->tj", masses, v)])  # released at rest
-    frames = np.arange(0, published, CORNER_STRIDE)
-    forces = corner_forces(reference, stencils, held, coefficients, x[frames])
-    imbalance = (momentum[frames + 1] - momentum[frames]) / dt - forces.sum(axis=1) + weight * up
-    values["corner_imbalance"] = float(np.linalg.norm(imbalance, axis=1).max() / weight)
-    values["corner_share"] = float(np.abs((forces[:, 0] - forces[:, 1]) @ up).max() / weight)
-    frames = np.unique(np.append(np.arange(0, published, ENERGY_STRIDE), published - 1))
-    energy = shell_energies(reference, stencils, coefficients, x[frames])
-    energy += 0.5 * np.einsum("i,tij,tij->t", masses, v[frames], v[frames])
-    energy += magnitude * np.einsum("i,tij,j->t", masses, x[frames] - reference, up)
-    scale = weight * scene["recipe"]["cloth"]["width_m"]
-    # The released sheet starts with zero energy.
-    values["energy_increase"] = float(np.diff(np.append(0.0, energy)).max() / scale)
-    return values
+    try:
+        forces = corner_forces(reference, stencils, held, coefficients, x)
+        values.update(corner_balance(momentum, forces, weight, up, dt))
+        # The shell force is proportional to the stiffness.
+        stiffer = corner_balance(momentum, (1 + MISMATCH) * forces, weight, up, dt)
+        probes = {gate: stiffer[gate] for gate in probes}
+        energy = shell_energies(reference, stencils, coefficients, x)
+        energy += 0.5 * np.einsum("i,tij,tij->t", masses, v, v)
+        energy += magnitude * np.einsum("i,tij,j->t", masses, x - reference, up)
+        # The released sheet starts with zero energy.
+        rise = np.diff(np.append(0.0, energy)).max() / (weight * scene["recipe"]["cloth"]["width_m"])
+        values["energy_increase"] = float(rise)
+    except (ValueError, FloatingPointError):
+        pass  # a collapsed or fully folded triangle has no shell force; the gates without a value fail
+    return values, probes
 
 
 def judge_values(values, item, gates):
@@ -452,20 +544,33 @@ def judge_values(values, item, gates):
     result = {}
     for name in (*HARD[item.kind], *(n for n in limits if n not in HARD[item.kind])):
         value, limit = values.get(name), limits.get(name)
+        side = "min" if name in LOWER else "max"
         ok = None
-        if not isinstance(limit, dict) or not limit or set(limit) - {"min", "max"}:
-            limit = None
-        elif isinstance(value, (int, float)) and math.isfinite(value):
-            ok = limit.get("min", -math.inf) <= value <= limit.get("max", math.inf)
+        if limit is not None:
+            bound = limit.get(side) if isinstance(limit, dict) and len(limit) == 1 else None
+            if isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(bound):
+                raise Refused(f"the limit of {name} is {limit!r}, not one finite {side!r}")
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                ok = value >= bound if side == "min" else value <= bound
         result[name] = {"pass": ok, "value": value, "limit": limit}
     return result
+
+
+def judge_probes(probes, item, limits, gates):
+    """Every balance gate that the run passes must fail on a sheet whose weight or stiffness is wrong by
+    ``MISMATCH``."""
+    judged = {name: entry for name, entry in judge_values(probes, item, limits).items() if name in probes}
+    blind = [name for name, entry in judged.items() if entry["pass"] is not False and gates[name]["pass"] is True]
+    if blind:
+        raise Refused(f"{blind} pass on a sheet that is wrong by {MISMATCH:.0%}: these gates do not see the forces")
+    return {"mismatch": MISMATCH, "gates": judged}
 
 
 # ---------------------------------------------------------------- verdict
 
 
 def read_run(folder, item):
-    """Check a record and measure it; returns (manifest, identity, differences, summary, values)."""
+    """Check a record and measure it; returns (manifest, identity, differences, summary, values, probes)."""
     folder = Path(folder)
     try:
         manifest = json.loads((folder / "manifest.json").read_text())
@@ -484,34 +589,33 @@ def read_run(folder, item):
                 raise Refused(f"truncated run: {published} of {item.steps} steps")
         if counts["HARD_FAILURE"] == 0 and summary.get("error"):
             raise Refused(f"the run ended on a recording error: {summary['error']}")
-        values = measure(folder, manifest, item, rows, quality, counts, published)
+        values, probes = measure(folder, manifest, item, rows, quality, counts, published)
     except (OSError, KeyError, TypeError, IndexError, json.JSONDecodeError) as error:
         raise Refused(f"unreadable record {folder}: {type(error).__name__}: {error}") from error
-    return manifest, identity, different, summary, values
+    return manifest, identity, different, summary, values, probes
 
 
 def judge_control(folder, item, limits):
-    """The negative control ran at this commit, differs only as planned, and fails a gate it must fail."""
+    """The negative control ran at this commit, differs only as planned, and fails every gate it must fail."""
     if not item.control:
         raise Refused("the item defines no negative control")
     changes, expected = item.control
-    manifest, identity, different, _, values = read_run(folder, item)
+    manifest, identity, different, _, values, _ = read_run(folder, item)
     seen = {name: recorded for name, (recorded, _) in different.items()}
     # The method file goes with the method: configuration() checked that the two agree.
     wanted = {name: value for name, value in changes.items() if name != "method_config"}
     if seen != wanted:
         raise Refused(f"the control differs from the acceptance configuration by {seen}, not by {wanted}")
     gates = judge_values(values, item, limits)
-    failed = [name for name in expected if gates.get(name, {}).get("pass") is False]
-    if not failed:
-        raise Refused(f"the negative control passes {list(expected)}: these gates do not see the change")
+    blind = [name for name in expected if gates.get(name, {}).get("pass") is not False]
+    if blind:
+        raise Refused(f"the negative control does not fail {blind}: these gates do not see the change")
     return {
         "path": str(Path(folder).resolve()),
         "manifest_sha256": digest(Path(folder) / "manifest.json"),
         "source_sha": identity["source_sha"],
         "changes": wanted,
-        "shows": f"without {sorted(wanted)} the run fails {failed}",
-        "failed": failed,
+        "shows": f"with {wanted} the run fails {list(expected)}",
         "gates": {name: gates[name] for name in expected},
         "steps": manifest["planned_steps"],
     }
@@ -529,6 +633,7 @@ def judge(name, folder, control=None):
         "run": {"path": str(Path(folder).resolve())},
         "gates": {},
         "values": {},
+        "probes": None,
         "control": None,
     }
     try:
@@ -537,7 +642,7 @@ def judge(name, folder, control=None):
         limits = (gates.get("items") or {}).get(name)
         if limits is None:
             raise Refused(f"{path.name} has no limits for {name}")
-        manifest, identity, different, summary, values = read_run(folder, item)
+        manifest, identity, different, summary, values, probes = read_run(folder, item)
         record["run"].update(
             source_sha=identity["source_sha"],
             tree=identity["tree"],
@@ -550,6 +655,7 @@ def judge(name, folder, control=None):
         )
         record["values"] = values
         record["gates"] = judge_values(values, item, limits)
+        record["probes"] = judge_probes(probes, item, limits, record["gates"])
         if control is not None:
             record["control"] = judge_control(control, item, limits)
     except Refused as error:
@@ -583,11 +689,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "measure":
         try:
-            _, identity, different, _, values = read_run(args.run, ITEMS[args.item])
+            _, identity, different, _, values, probes = read_run(args.run, ITEMS[args.item])
         except Refused as error:
             print(f"REFUSED: {error}", file=sys.stderr)
             return 1
-        record = {"item": args.item, "source_sha": identity["source_sha"], "different": different, "values": values}
+        record = {"item": args.item, "source_sha": identity["source_sha"], "different": different}
+        record.update(values=values, probes=probes)
     else:
         record = judge(args.item, args.run, args.control)
     text = json.dumps(record, indent=2, allow_nan=False)

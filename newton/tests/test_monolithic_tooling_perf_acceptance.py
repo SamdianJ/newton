@@ -1051,7 +1051,7 @@ class TestPerfTrace(unittest.TestCase):
         return report
 
     def test_contact_pairs_and_pool_counts_are_compared(self):
-        """Published contact pairs must match; only declared evaluation counters of the pool may change."""
+        """Published contact pairs must match; only declared evaluation counters of the pool may change, downwards."""
         self.parent = self.write("parent.json", self.with_contacts(trace(["s1", "s2"], [3, 4]), "p"))
         perturbed = self.with_contacts(trace(["s1", "sX"], [3, 4]), "p")
         perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
@@ -1069,13 +1069,17 @@ class TestPerfTrace(unittest.TestCase):
         data = json.loads(self.declarations.read_text())
         data["prs"]["PR-01"]["pool"] = ["evaluation_generation"]
         self.declarations.write_text(json.dumps(data))
-        self.assertEqual(child(evaluation_generation=6)["verdict"], "IDENTICAL")
+        result = child(evaluation_generation=6)
+        self.assertEqual(result["verdict"], "IDENTICAL")
+        self.assertEqual(result["configurations"][CONFIG]["pool"], {"evaluation_generation": [9, 6]})
+        self.assertEqual(child(evaluation_generation=10)["verdict"], "DIFFERENT")
         self.assertEqual(child(evaluation_generation=6, admitted=5)["verdict"], "DIFFERENT")
-        data["prs"]["PR-01"]["pool"] = ["admitted"]
-        self.declarations.write_text(json.dumps(data))
-        result = child(admitted=5)
-        self.assertEqual(result["verdict"], "REFUSED")
-        self.assertIn("contact pool counts other than", json.dumps(result["findings"]))
+        for name in ("admitted", "candidate_generation"):
+            data["prs"]["PR-01"]["pool"] = [name]
+            self.declarations.write_text(json.dumps(data))
+            result = child(**{name: 5})
+            self.assertEqual(result["verdict"], "REFUSED")
+            self.assertIn("contact pool counts other than", json.dumps(result["findings"]))
 
     def test_declared_delta_must_hold_exactly(self):
         result = self.judge(trace(["s1", "s2"], [1, 3], head=CHILD))
