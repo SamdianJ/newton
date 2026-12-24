@@ -481,7 +481,7 @@ class _PointCloudContact:
         )
         self.flags = wp.zeros(1, dtype=int, device=self.device)
         self.query_flags = wp.zeros(1, dtype=int, device=self.device)
-        self.summary = wp.zeros(6, dtype=self.dtype, device=self.device)
+        self._summary = wp.zeros(6, dtype=self.dtype, device=self.device)
         # Inter/self diagnostics: integer counts, and compressive loads reduced in
         # candidate identity order so the sums do not depend on slot order.
         self._summary_counts = wp.zeros(4, dtype=int, device=self.device)
@@ -494,7 +494,8 @@ class _PointCloudContact:
         self._load_sums._validate_inputs(
             self._load_rows, self.pool.candidates.identities, self._load_locals, self._loads, self._load_count
         )
-        self.summary_flags = self._load_sums.flags
+        self._load_span = 0
+        self._summary_generation = 0
         self._append_base = wp.zeros(1, dtype=int, device=self.device)
         self.graphs = _SegmentGraphCache(self.device, enabled=use_cuda_graph and self.device.is_cuda)
         self.evaluation_generation = 0
@@ -513,6 +514,36 @@ class _PointCloudContact:
     @property
     def absolute_energy(self):
         return self.pool.energy.result[2:]
+
+    def _finish_loads(self):
+        """Sum the loads of the last evaluation if it left them out (the pool's ``lazy_force``)."""
+        if self._summary_generation != self.evaluation_generation:
+            span = self._load_span
+            buffers = (
+                self._load_rows,
+                self.pool.candidates.identities,
+                self._load_locals,
+                self._loads,
+                self._load_count,
+                self.flags,
+                self._summary_counts,
+                self._summary,
+                *self._load_sums.buffers(),
+            )
+            self.graphs.run("point_cloud_loads", (span,), buffers, lambda: self._sum_loads(span), warmup=False)
+            self._summary_generation = self.evaluation_generation
+
+    @property
+    def summary(self):
+        """Pairs, loaded pairs and compressive load [N] of the last evaluation, between cloths and within them."""
+        self._finish_loads()
+        return self._summary
+
+    @property
+    def summary_flags(self):
+        """Errors of the load sums in ``summary``."""
+        self._finish_loads()
+        return self._load_sums.flags
 
     def begin_step(self, state):
         wp.copy(self.start, state.particle_q)
@@ -629,23 +660,33 @@ class _PointCloudContact:
             self.query_flags,
             self._summary_counts,
             self._load_rows,
+            self._load_locals,
             self._loads,
             self._load_count,
-            self.summary,
+            self._summary,
             *self._load_sums.buffers(),
             *self.pool.buffers(),
         )
         # Bound the diagnostic sort by the frozen candidate count, as the pool does.
         count, capacity = self._candidate_count, self.pairs.size
         span = capacity if count is None else min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0
+        lazy = self.pool.lazy_force
         self.graphs.run(
-            "point_cloud_response", (float(dt), span), buffers, lambda: self._evaluate(steps, dt, span), warmup=False
+            "point_cloud_response",
+            (float(dt), span, lazy),
+            buffers,
+            lambda: self._evaluate(steps, dt, None if lazy else span),
+            warmup=False,
         )
         self.pool.evaluate(candidate_count=self._candidate_count)
         self.evaluation_generation += 1
+        self._load_span = span
+        if not lazy:
+            self._summary_generation = self.evaluation_generation
         self.assembled_generation = -1
 
-    def _evaluate(self, steps, dt, span):
+    def _evaluate(self, steps, dt, load_span):
+        """Respond to the pairs, and sum their loads over ``load_span`` slots unless it is None."""
         wp.copy(self.flags, self.query_flags)
         self._summary_counts.zero_()
         wp.launch(
@@ -678,12 +719,16 @@ class _PointCloudContact:
             device=self.device,
         )
         wp.launch(_summary_count, 1, [self.flags, self.pool.candidates.count, self._load_count], device=self.device)
+        if load_span is not None:
+            self._sum_loads(load_span)
+
+    def _sum_loads(self, span):
         loads = self._load_sums
         loads._reduce(
             self._load_rows, self.pool.candidates.identities, self._load_locals, self._loads, self._load_count, span
         )
         wp.launch(
-            _finish_summary, 1, [self.flags, self._summary_counts, loads.result, self.summary], device=self.device
+            _finish_summary, 1, [self.flags, self._summary_counts, loads.result, self._summary], device=self.device
         )
 
     def assemble(self, assembly):

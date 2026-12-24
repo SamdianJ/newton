@@ -665,6 +665,10 @@ class SolverMonolithic(SolverBase):
                 ),
             )
         )
+        # The gauge of a cable reads the contact forces at every evaluation; every other scene sums them once a step.
+        for contact in (self._contact, self._cloth_contact):
+            if contact is not None:
+                contact.pool.lazy_force = not self._cables
         if friction is not None:
             friction.check_overrides()
         # Torsional and rolling friction of rigid and link pairs: built only when a pair has an angular coefficient,
@@ -2028,6 +2032,9 @@ class SolverMonolithic(SolverBase):
         for array in arrays:
             array.zero_()
         self._problem.publish(state)
+        if self._cloths and self._contact.pool.lazy_force:
+            # The publication added the contact forces to the material rows the evaluation had checked.
+            arrays.append(self._cloth_batch.raw)
         if self._connections is not None:
             self._connections.publish(self, state)
             arrays.append(history.connection_force)

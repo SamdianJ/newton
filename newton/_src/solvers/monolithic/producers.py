@@ -302,6 +302,16 @@ def _judge_pool(solver, pool, incomplete, invalid, tally=None):
     solver._checks.add(pool.status, judge)
 
 
+def _judge_deferred(solver, flags, message):
+    """Judge the flags of sums an evaluation left to the publication (``_ContactPool.lazy_force``)."""
+
+    def judge(values):
+        if values[0]:
+            raise _StepFailure(solver.Status.NONFINITE, message)
+
+    solver._checks.add(flags, judge)
+
+
 class _Producer:
     """Name, owned rows and declared policies; concrete types supply their phases."""
 
@@ -319,6 +329,17 @@ class _Producer:
 
     def scale(self, solver, diagonal, coordinate):
         """Write coordinate-policy unit scales for this producer's rows."""
+
+    def _add_reactions(self, solver, forces):
+        """Add a contact's particle forces to the ``raw`` rows of the materials, fixed vertices included."""
+        if self._materials:
+            reactions = self._reactions.bind(self._reaction_views())
+            wp.launch(
+                _contact_reaction,
+                self._reactions.jobs.size,
+                [reactions, self._reactions.jobs, forces, forces, False],
+                device=solver.model.device,
+            )
 
     def accept(self, solver):
         """The trial became the accepted iterate (line search or restart); host side, outside every graph."""
@@ -1188,22 +1209,27 @@ class ContactProducer(_Producer):
 
             contact.evaluation_diagnostics(solver._checks, judge)
 
-        reactions = self._reactions.bind(self._reaction_views())
+        # The reference mode reads the residual rows, whatever the pool sums.
+        react = bool(self._materials) and (reference_mode or not contact.pool.lazy_force)
+        buffers = [contact.residual, residual]
+        if react:
+            forces = contact.residual if reference_mode else contact.pool.force.result
+            reactions = self._reactions.bind(self._reaction_views())
+            buffers.extend((forces, *self._reactions.buffers()))
 
         def accumulate():
             wp.launch(_add_values, residual.size, [contact.residual, residual], device=solver.model.device)
             # Include fixed-point reactions as well as free-row contact residuals.
-            if self._materials:
+            if react:
                 wp.launch(
                     _contact_reaction,
                     self._reactions.jobs.size,
-                    [reactions, self._reactions.jobs, contact.residual, contact.pool.force.result, reference_mode],
+                    [reactions, self._reactions.jobs, contact.residual, forces, reference_mode],
                     device=solver.model.device,
                 )
 
-        buffers = [contact.residual, contact.pool.force.result, residual, *self._reactions.buffers()]
         # This adds to the freshly overwritten owner residuals exactly once.
-        solver._graphs.run("problem_interaction_rows", (reference_mode,), buffers, accumulate, warmup=False)
+        solver._graphs.run("problem_interaction_rows", (reference_mode, react), buffers, accumulate, warmup=False)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Contact uses the candidate geometry supplied by its state owners."""
@@ -1240,6 +1266,11 @@ class ContactProducer(_Producer):
         def pairs(published):
             solver._variational["actor_contact_pairs"] = published
 
+        pool = solver._contact.pool
+        if pool.lazy_force:
+            force = pool.force
+            _judge_deferred(solver, force.flags, "Invalid contact force sums")
+            self._add_reactions(solver, force.result)
         # The pair wrenches are read with the publication's checks and recorded when they are judged.
         solver._contact.publish(state, solver._checks, pairs)
         # The friction slip history belongs to this step's iterates: an evaluation after the step (an oracle, a
@@ -1258,10 +1289,9 @@ class _ClothContactProducer(_Producer):
         super().__init__("cloth_contact", np.empty(0, dtype=np.int32))
         self.contact = contact = solver._cloth_contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = (
-            (contact, "flags", {}, "Invalid cloth contact geometry"),
-            (contact, "summary_flags", {}, "Invalid cloth contact diagnostics"),
-        )
+        self.checks = ((contact, "flags", {}, "Invalid cloth contact geometry"),)
+        if not contact.pool.lazy_force:
+            self.checks += ((contact, "summary_flags", {}, "Invalid cloth contact diagnostics"),)
         self.assembly_checks = ((contact.pool.records, "flags", {}, "Invalid cloth contact assembly"),)
         self._materials = tuple(solver._cloths)
         self._reactions = _DeviceRecords(
@@ -1292,13 +1322,8 @@ class _ClothContactProducer(_Producer):
             solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records", tally=tally
         )
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
-        reactions = self._reactions.bind(self._reaction_views())
-        wp.launch(
-            _contact_reaction,
-            self._reactions.jobs.size,
-            [reactions, self._reactions.jobs, contact.pool.residual.result, contact.pool.force.result, False],
-            device=solver.model.device,
-        )
+        if not contact.pool.lazy_force:
+            self._add_reactions(solver, contact.pool.force.result)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by cloth owners."""
@@ -1329,6 +1354,11 @@ class _ClothContactProducer(_Producer):
         contact, history = self.contact, state._monolithic_coupled
         if contact.assembled_generation != contact.evaluation_generation:
             raise ValueError("Cloth forces require the final assembled evaluation")
+        if contact.pool.lazy_force:
+            force = contact.pool.force
+            _judge_deferred(solver, force.flags, "Invalid cloth contact records")
+            _judge_deferred(solver, contact.summary_flags, "Invalid cloth contact diagnostics")
+            self._add_reactions(solver, force.result)
         wp.copy(scalar_view(history.cloth_contact_particle_force), contact.pool.force.result)
         wp.copy(history.cloth_contact_summary, contact.summary)
         wp.launch(
@@ -1377,13 +1407,7 @@ class _CableContactProducer(_Producer):
         contact.evaluate(solver._displacement(state), dt, build_tangent)
         _judge_pool(solver, contact.pool, "Incomplete cable contact evaluation", "Invalid cable contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
-        reactions = self._reactions.bind(self._reaction_views())
-        wp.launch(
-            _contact_reaction,
-            self._reactions.jobs.size,
-            [reactions, self._reactions.jobs, contact.pool.residual.result, contact.pool.force.result, False],
-            device=solver.model.device,
-        )
+        self._add_reactions(solver, contact.pool.force.result)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by the cable owners."""

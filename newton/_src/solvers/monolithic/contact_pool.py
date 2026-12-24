@@ -1136,7 +1136,13 @@ class _ContactPool:
         # evaluation reports the overflow staged with its last batch: producers that stage
         # overflow per batch must carry earlier batches' overflow into it.
         self.status = wp.zeros(3, dtype=wp.int32, device=self.device)
-        self.force = _ContactRows(force_row_count, f * n, identity_count, f, dtype, self.device)
+        self._force = _ContactRows(force_row_count, f * n, identity_count, f, dtype, self.device)
+        # Only the publication of a step needs the force sums of most scenes: with ``lazy_force`` an evaluation leaves
+        # them to the first read of ``force``. Their overflow is then not among the evaluation's record flags; the
+        # reader judges ``force.flags``.
+        self.lazy_force = False
+        self._evaluations = self._force_evaluation = 0
+        self._force_span = None
         self.graphs = _SegmentGraphCache(self.device, enabled=use_cuda_graph and self.device.is_cuda)
         self.payload_bytes = byte_count
         self._finish_counts = wp.zeros(6, dtype=int, device=self.device) if batch_capacity is not None else None
@@ -1151,6 +1157,31 @@ class _ContactPool:
                 wp.zeros(b, dtype=int, device=self.device),
             )
 
+    @property
+    def force(self):
+        """The particle and body force rows of the last evaluation."""
+        if self._force_evaluation != self._evaluations:
+            if self._stream_started:
+                raise ValueError("Contact forces require a finished evaluation")
+            out, span = self.records, self._force_span
+            rows = [getattr(out, f"f_{name}") for name in ("rows", "ids", "local", "values")]
+            self.graphs.run(
+                "contact_pool_force",
+                (span,),
+                (*rows, out.force_count, *self._force.buffers()),
+                lambda: self._force._reduce(*rows, out.force_count, span=span),
+                warmup=False,
+            )
+            self._force_evaluation = self._evaluations
+        return self._force
+
+    def _evaluated(self, spans):
+        """Count an evaluation, whose force sums are still to come with ``lazy_force``."""
+        self._evaluations += 1
+        self._force_span = None if spans is None else spans[3]
+        if not self.lazy_force:
+            self._force_evaluation = self._evaluations
+
     def buffers(self):
         buffers = [
             getattr(struct, name)
@@ -1159,7 +1190,7 @@ class _ContactPool:
         ]
         buffers.extend((self._active, self._selected, self._demands, self._prefix, self._zero_rows, self._zero_values))
         buffers.extend((self.magnitude, self.rounding_magnitude, self.status))
-        for owner in (self._identity, self.energy, self.residual, self.force):
+        for owner in (self._identity, self.energy, self.residual, self._force):
             buffers.extend(owner.buffers())
         if self._stream is not None:
             buffers.extend((*self._stream, self._finish_counts))
@@ -1195,7 +1226,7 @@ class _ContactPool:
         for array, (size, dtype) in zip(scratch, self._scratch_spec, strict=True):
             if array.shape != (size,) or array.dtype != dtype or array.device != self.device or not array.is_contiguous:
                 raise ValueError("Invalid contact pool scratch storage")
-        for owner in (self._identity, self.energy, self.residual, self.force):
+        for owner in (self._identity, self.energy, self.residual, self._force):
             owner._validate_storage()
         if self._stream is not None:
             for array, (size, dtype) in zip(
@@ -1240,7 +1271,7 @@ class _ContactPool:
                 (candidate_count, self.candidate_capacity),
                 (4 * contacts, self.energy.capacity),
                 (support, self.residual.capacity),
-                (self.force_terms * contacts, self.force.capacity),
+                (self.force_terms * contacts, self._force.capacity),
                 (contacts, self.contact_capacity),
                 (
                     (4 if self.frame_rotation or self.pair_curvature else 3) * self.max_support * support,
@@ -1263,10 +1294,12 @@ class _ContactPool:
                 self.dtype,
                 self.energy.BLOCK_SIZE,
                 spans,
+                self.lazy_force,
             ),
             buffers,
             lambda: self._evaluate(spans),
         )
+        self._evaluated(spans)
 
     def _evaluate(self, spans=None):
         a, out = self.candidates, self.records
@@ -1324,13 +1357,10 @@ class _ContactPool:
         if self.triplet_capacity:
             workers = min(self.triplet_capacity if spans is None else spans[5], _CONTACT_WORKERS)
             wp.launch(_write_contact_triplets, workers, [out, workers], device=self.device)
-        for index, (owner, prefix, count) in enumerate(
-            (
-                (self.energy, "e", out.energy_count),
-                (self.residual, "r", out.support_count),
-                (self.force, "f", out.force_count),
-            )
-        ):
+        owners = [(self.energy, "e", out.energy_count), (self.residual, "r", out.support_count)]
+        if not self.lazy_force:
+            owners.append((self._force, "f", out.force_count))
+        for index, (owner, prefix, count) in enumerate(owners):
             owner._reduce(
                 *(getattr(out, f"{prefix}_{name}") for name in ("rows", "ids", "local", "values")),
                 count,
@@ -1342,9 +1372,9 @@ class _ContactPool:
         self.residual._reduce_values(
             out.g_values, self.residual.capacity if spans is None else spans[2], self.rounding_magnitude
         )
-        wp.launch(
-            _pool_row_flags, 1, [out, self.energy.flags, self.residual.flags, self.force.flags], device=self.device
-        )
+        # Force sums left for later have no flags yet.
+        force = self.residual if self.lazy_force else self._force
+        wp.launch(_pool_row_flags, 1, [out, self.energy.flags, self.residual.flags, force.flags], device=self.device)
         if indices is None:
             if self.contact_capacity:
                 wp.launch(
@@ -1358,7 +1388,7 @@ class _ContactPool:
         # A row-sum overflow is a hard error for the complete evaluation, not a
         # capacity warning or a partially usable force/B record.
         outputs = [getattr(out, name) for name in self._specs[1] if name not in ("flags", "requested")]
-        for owner in (self.energy, self.residual, self.force):
+        for owner, _, _ in owners:
             outputs.extend((owner.result, owner.offsets))
         outputs.extend((self.magnitude, self.rounding_magnitude))
         for values in outputs:
@@ -1465,7 +1495,7 @@ class _ContactPool:
             self.candidate_capacity,
             self.energy.capacity,
             self.residual.capacity,
-            self.force.capacity,
+            self._force.capacity,
             self.contact_capacity,
             self.triplet_capacity,
         )
@@ -1483,11 +1513,13 @@ class _ContactPool:
                 self.dtype,
                 spans,
                 _ordered_identities,
+                self.lazy_force,
             ),
             buffers,
             lambda: self._finish_stream(spans, _ordered_identities),
         )
         self._stream_started = False
+        self._evaluated(spans)
 
     def _finish_stream(self, spans, ordered_identities):
         identities, count, _, _ = self._stream
