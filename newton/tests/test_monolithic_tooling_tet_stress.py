@@ -779,6 +779,31 @@ class TestTetStressControls(_JudgeCase):
         self.assertEqual(criteria["controls"][0]["source_sha"], self.repo.sha)
         self.assertEqual(criteria["controls"][1]["waived"], "synthetic fold covered by the unit test")
 
+    def test_command_line_controls_match_the_file(self):
+        runs = self.e1_runs()
+        control, waiver = self.e1_controls(runs)
+        dirs = [str(run.directory) for run in runs]
+        out = {}
+        for name, extra in (
+            ("cli", ["--control", control["gate"], control["run"], "--waive", waiver["gate"], waiver["waived"]]),
+            ("file", ["--controls", str(self.work / "controls.json")]),
+        ):
+            (self.work / "controls.json").write_text(json.dumps({"controls": [control, waiver]}))
+            path = self.work / f"{name}.json"
+            with mock.patch("builtins.print"):
+                C.main(["E1", *dirs, "--gates", str(self.repo.gates("gates")), *extra, "--output", str(path)])
+            out[name] = json.loads(path.read_text())
+        self.assertEqual(out["cli"]["verdict"], "PASS", out["cli"]["refusals"])
+        strip = [{k: v for k, v in c.items() if k != "proves"} for c in out["cli"]["controls"]]
+        self.assertEqual(strip, [{k: v for k, v in c.items() if k != "proves"} for c in out["file"]["controls"]])
+        self.assertEqual(out["cli"]["command_line_controls"][1], waiver)
+        self.assertEqual(
+            C.command_line_controls([["recovery", "a", "b"]], None),
+            [{"run": "a", "gate": "recovery", "proves": "--control recovery on the command line", "reference": "b"}],
+        )
+        with self.assertRaisesRegex(ValueError, "--control takes GATE RUN"):
+            C.command_line_controls([["twist_tracking"]], None)
+
     def test_control_that_passes_is_an_error(self):
         runs = self.e1_runs()
         criteria = self.judge("E1", runs, controls=[self.static_control(runs, follow=True)])
@@ -1345,31 +1370,45 @@ class TestTetStressRunnerContract(unittest.TestCase):
         schedule = {"phases": [{"name": "a", "steps": 4, "end_angle_rad": 1.0}]}
         self.assertEqual(C.scheduled_value(schedule, "end_angle_rad", 1), 0.25)
 
-    def test_draft_fixtures_are_understood(self):
+    def test_committed_fixtures_are_frozen(self):
         fixtures = Path(run_tet_stress.__file__).with_name("fixtures")
-        C.check_gates(json.loads((fixtures / "tet_stress_gates_draft_v1.json").read_text()))
-        gates = json.loads((fixtures / "tet_stress_gates_draft_v1.json").read_text())
+        gates_path = fixtures / "tet_stress_gates_frozen_v1.json"
+        gates = json.loads(gates_path.read_text())
+        C.check_gates(gates)
+        self.assertEqual(gates["status"], "frozen")
+        self.assertTrue(C.CANONICAL_GATES.fullmatch(f"scripts/monolithic_reference/fixtures/{gates_path.name}"))
         for scene in ("E1", "E2"):
             self.assertLessEqual(set(C.REQUIRED_GATES[scene]), set(gates["hard_gates"][scene]))
-        for name in ("e1_twist", "e2_armadillo"):
-            recipe = json.loads((fixtures / f"tet_stress_{name}_draft_v1.json").read_text())
-            names = {phase for phase, *_ in C.phase_windows(recipe)}
-            for listed in gates["energy"]["phases"][recipe["scene"]]:
-                self.assertIn(listed, names)
+        recipes = {}
+        for name in ("e1_twist", "e2_armadillo", "e1_overtwist", "e2_noreturn", "e1_short"):
+            path = fixtures / f"tet_stress_{name}_frozen_v1.json"
+            recipes[name] = json.loads(path.read_text())
+            with self.subTest(recipe=name):
+                self.assertEqual(recipes[name]["status"], "frozen")
+                self.assertTrue(C.CANONICAL_RECIPE.fullmatch(f"scripts/monolithic_reference/fixtures/{path.name}"))
+                run_tet_stress.solver_settings(recipes[name])
+                names = {phase for phase, *_ in C.phase_windows(recipes[name])}
+                for listed in gates["energy"]["phases"][recipes[name]["scene"]]:
+                    self.assertIn(listed, names)
+                if recipes[name]["scene"] == "E1":
+                    self.assertLessEqual(set(gates["reaction_balance"]["phases"]), names)
+        self.assertFalse(list(fixtures.glob("tet_stress_e[12]_*_draft_v*.json")))
         for scene, waivable in gates["waivable_controls"].items():
             self.assertLessEqual(set(waivable), set(gates["required_controls"][scene]))
             self.assertFalse(set(waivable) & C.TARGET_CONTROLS)
-        e1 = json.loads((fixtures / "tet_stress_e1_twist_draft_v1.json").read_text())
-        self.assertLessEqual(set(gates["reaction_balance"]["phases"]), {p for p, *_ in C.phase_windows(e1)})
         # The negative-control variants differ from their tested recipe only where a variant may.
         for variant, tested in (("e1_overtwist", "e1_twist"), ("e2_noreturn", "e2_armadillo")):
             with self.subTest(variant=variant):
-                a = json.loads((fixtures / f"tet_stress_{variant}_draft_v1.json").read_text())
-                b = json.loads((fixtures / f"tet_stress_{tested}_draft_v1.json").read_text())
+                a, b = recipes[variant], recipes[tested]
                 differing = {key for key in set(a) | set(b) if a.get(key) != b.get(key)}
                 self.assertLessEqual(differing, C.VARIANT_FIELDS | {"description"})
                 self.assertIn("phases", differing)
-                run_tet_stress.solver_settings(a)
+        # The pr short case is the tested E1 recipe on one mesh with its own phases.
+        a, b = recipes["e1_short"], recipes["e1_twist"]
+        self.assertLessEqual(
+            {key for key in set(a) | set(b) if a.get(key) != b.get(key)}, {"cells", "phases", "description"}
+        )
+        self.assertIn(a["cells"][0], b["cells"])
 
     def test_smoothstep_schedule(self):
         recipe = {

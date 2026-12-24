@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "status": "draft",
-  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Draft: PR1 freezes the values on its BJ baseline evidence as tet_stress_gates_frozen_v1.json (Claude decision, pending user review); a draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); twist and hand tracking controls rerun the tested recipe with --target static, the others (over-twist, hands not returned) run a variant recipe that differs from the tested one only in its phases (and status, description); waivable_controls lists the controls a recorded waiver with its reason may replace (plan section 2 allows it only for the over-twist self-intersection control).",
+  "status": "frozen",
+  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Frozen at P10d PR1 on the block-Jacobi baseline of P10d PR-01 section 4 (Claude decision, pending user review; plan section 7): a change is a new version. The draft values are kept: every E1 and E2 block-Jacobi FP32 run passes them with margin and every required control fails its gate (or is waived). A draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); twist and hand tracking controls rerun the tested recipe with --target static, the others (over-twist, hands not returned) run a variant recipe that differs from the tested one only in its phases (and status, description); waivable_controls lists the controls a recorded waiver with its reason may replace (plan section 2 allows it only for the over-twist self-intersection control).",
   "hard_gates": {
     "E1": [
       "hard_failures",

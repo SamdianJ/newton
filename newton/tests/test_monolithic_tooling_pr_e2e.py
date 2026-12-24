@@ -357,6 +357,29 @@ class TestFeatureSwitches(unittest.TestCase):
         self.assertGreater(moved["admittance"], 0.0)
         self.assertEqual(moved["off"], 0.0)
 
+    def test_tet_stress_case_follows_the_twist_and_its_control_does_not(self):
+        """The tet-stress family on a few CPU steps of the short twist recipe: the twist is followed, the
+        --target static control fails the tracking gate, a recipe of several meshes is refused."""
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        gates = "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json"
+        case = {"id": "tet-twist", "precision": "fp32", "steps": 7, "scene": "E1", "recipe": recipe}
+        case["gates_file"] = gates
+        values = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, off in (("on", {}), ("off", {"target": "static"})):
+                with mock.patch("builtins.print"):
+                    published, values[name], details = run_pr_e2e._tet_stress(case, Path(tmp) / name, "cpu", off)
+                self.assertEqual(published, 7, details)
+            with self.assertRaisesRegex(ValueError, "an E1 or E2 recipe of one mesh"):
+                twist = "scripts/monolithic_reference/fixtures/tet_stress_e1_twist_frozen_v1.json"
+                run_pr_e2e._tet_stress({**case, "recipe": twist}, Path(tmp) / "many", "cpu", {})
+        self.assertEqual((values["on"]["hard_failures"], values["on"]["stopped_steps"]), (0, 0))
+        self.assertLess(values["on"]["twist_tracking"], 1.0e-3)
+        self.assertGreater(values["on"]["min_det_f"], 0.9)
+        self.assertEqual(values["on"]["self_intersection"], 0)
+        # The end face stays at rest while the schedule holds 0.05 rad.
+        self.assertGreater(values["off"]["twist_tracking"], 0.04)
+
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415
         from scripts.monolithic_reference import floating_hand_scenes as fhs  # noqa: PLC0415

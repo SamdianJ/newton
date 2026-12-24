@@ -4,7 +4,8 @@
 """Judge recorded P10d tet stress runs offline in FP64 NumPy (P10d plan section 5).
 
     python -m scripts.monolithic_reference.tet_stress_criteria E1|E2|B RUN [RUN ...] --gates <json>
-        [--reference <E2-ref run>] [--controls <json>] [--output <json>]
+        [--reference <E2-ref run>] [--controls <json>] [--control GATE RUN [REFERENCE]] [--waive GATE REASON]
+        [--output <json>]
 
 A RUN directory without ``manifest.json`` stands for its immediate subdirectories that have one. E1 takes
 the three mesh runs of its recipe, E2 one run plus its reference settle run, B any number of benchmark runs
@@ -56,7 +57,8 @@ runs a variant recipe that differs from the tested one only in its phases, a rec
 reference run. The gates file may list a required control as waivable only if it is not a tracking control.
 ``{"gate", "waived"}`` records why a control could not be produced, only for the gates the gates file lists as
 ``waivable_controls``. A control that passes, one of another commit without a recorded reason, one not bound
-this way, or a waiver the gates file does not allow, is REFUSED.
+this way, or a waiver the gates file does not allow, is REFUSED. ``--control`` and ``--waive`` (repeatable)
+add the same entries from the command line, for a CI job that has no controls file.
 """
 
 import argparse
@@ -1445,6 +1447,20 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
     return criteria, series
 
 
+def command_line_controls(controls, waivers):
+    """Control entries of ``--control GATE RUN [REFERENCE]`` and ``--waive GATE REASON``; a malformed option raises
+    naming it."""
+    entries = []
+    for item in controls or []:
+        if len(item) not in (2, 3):
+            raise ValueError(f"--control takes GATE RUN [REFERENCE], got {item}")
+        entry = {"run": item[1], "gate": item[0], "proves": f"--control {item[0]} on the command line"}
+        if len(item) == 3:
+            entry["reference"] = item[2]
+        entries.append(entry)
+    return entries + [{"gate": gate, "waived": reason} for gate, reason in waivers or []]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scene", choices=JUDGED_SCENES)
@@ -1452,6 +1468,10 @@ def main(argv=None):
     parser.add_argument("--gates", type=Path, required=True)
     parser.add_argument("--reference", type=Path, help="E2: the reference settle run (scene E2-ref)")
     parser.add_argument("--controls", type=Path, help='JSON {"controls": [{"run", "gate", "proves", "reason"}]}')
+    parser.add_argument(
+        "--control", nargs="+", action="append", metavar="ARG", help="negative control GATE RUN [REFERENCE]"
+    )
+    parser.add_argument("--waive", nargs=2, action="append", metavar=("GATE", "REASON"), help="waived control")
     parser.add_argument("--output", type=Path, help="criteria path; defaults to criteria-<scene>.json beside the runs")
     args = parser.parse_args(argv)
     runs = [load_run(path) for path in run_directories(args.runs)]
@@ -1461,9 +1481,14 @@ def main(argv=None):
     controls = None
     if args.controls is not None:
         controls = json.loads(args.controls.read_text())["controls"]
+    extra = command_line_controls(args.control, args.waive)
+    if extra:
+        controls = (controls or []) + extra
     criteria, series = evaluate(args.scene, runs, args.gates, reference=reference, controls=controls)
     if args.controls is not None:
         criteria["controls_file"] = {"path": str(args.controls), "sha256": _sha256(args.controls)}
+    if extra:
+        criteria["command_line_controls"] = extra
     output = args.output or runs[0].directory.parent / f"criteria-{args.scene}.json"
     write_json(output, criteria)
     if series:

@@ -237,6 +237,37 @@ def _tet_contact(case, run_dir, device, off):
     return published, values, details
 
 
+def _tet_stress(case, run_dir, device, off):
+    """Tet stress scenes (P10d): run_tet_stress on the recipe's one mesh with the tet moving boundary, judged by
+    the per-run gates of tet_stress_criteria (FP64 det F and self-intersection, twist or hand tracking, reaction
+    balance, energy) on every published frame; det F also takes the solver's value of every published step."""
+    from scripts.monolithic_reference import run_tet_stress, tet_stress_criteria  # noqa: PLC0415
+
+    recipe = json.loads((ROOT / case["recipe"]).read_text())
+    shapes = recipe.get("cells") if case["scene"] == "E1" else sorted(recipe.get("meshes") or {})
+    if case["scene"] not in ("E1", "E2") or not isinstance(shapes, list) or len(shapes) != 1:
+        raise ValueError(f"tet-stress case {case['id']}: scene {case['scene']} needs an E1 or E2 recipe of one mesh")
+    argv = [case["scene"], "--recipe", str(ROOT / case["recipe"]), "--precision", case["precision"]]
+    argv += ["--cells", *(str(c) for c in shapes[0])] if case["scene"] == "E1" else ["--mesh", shapes[0]]
+    argv += ["--device", device] + (["--graph"] if device.startswith("cuda") else [])
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir), *_runner_args(off)]
+    code = run_tet_stress.main(argv)
+    run = tet_stress_criteria.load_run(run_dir)
+    counts = run.summary["publication_counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    values = _counts(counts)
+    details = {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
+    if published:
+        gates = json.loads((ROOT / case["gates_file"]).read_text())
+        result, diagnostics, missing, _series = tet_stress_criteria.evaluate_run(run, gates, case["scene"])
+        values.update({name: gate["value"] for name, gate in result.items() if name not in values})
+        solver_det = solver_min_det_f([r for r in run.steps if "nonlinear_iterations" in r], published)
+        if solver_det is not None and _number(values.get("min_det_f")):
+            values["min_det_f"] = min(values["min_det_f"], solver_det)
+        details.update(missing=missing, min_det_f_solver=solver_det, stopped=diagnostics.get("stopped_steps"))
+    return published, values, details
+
+
 def _cloth_stack(case, run_dir, device, off):
     """Point-cloud cloth stack (P9b): run_cloth_stack; the layer separation and observer geometry are measured here."""
     from scripts.monolithic_reference import cloth_contact_run, run_cloth_stack  # noqa: PLC0415
@@ -398,6 +429,7 @@ def _rigid_stack(case, run_dir, device, off):
 FAMILIES = {
     "floating-hand": _floating_hand,
     "tet-contact": _tet_contact,
+    "tet-stress": _tet_stress,
     "cloth-stack": _cloth_stack,
     "cable-contact": _cable_contact,
     "admittance-gripper": _admittance_gripper,
