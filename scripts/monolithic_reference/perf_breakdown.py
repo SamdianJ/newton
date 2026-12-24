@@ -8,9 +8,10 @@
 
 1. Uninstrumented: the checkout's ``benchmark_robot_windows.run`` (a whole warm-up window, then the timed window).
 2. Instrumented: a fresh window, one warm-up pass, then the same window under ``SolverProfiler`` plus the
-   protocol's ``breakdown_scopes`` (owner, method, label; ``evaluate`` is split by ``build_tangent``). A scope
-   whose owner has no such method raises: a renamed function is never skipped silently. Blocking reads
-   (``wp.array.numpy`` of a device array) are counted per innermost scope while a step runs.
+   protocol's ``breakdown_scopes`` (owner, method, label; ``evaluate`` is split into the evaluations of iterates,
+   ``evaluate.tangent``, and all others, also those of trials that build tangents). A scope whose owner has no such
+   method raises: a renamed function is never skipped silently. Blocking reads (``wp.array.numpy`` of a device
+   array) are counted per innermost scope while a step runs.
 
 Instrumented times attribute cost and are not the timing result: a scope's host self time includes waiting for
 GPU work queued before it, because the profiler does not synchronize at scope boundaries.

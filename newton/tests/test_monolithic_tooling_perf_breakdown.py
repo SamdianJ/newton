@@ -32,7 +32,7 @@ class FakeProfiler:
 
 
 class FakeProblem:
-    def evaluate(self, state, dt, *, build_tangent):
+    def evaluate(self, state, dt, *, build_tangent, iterate=None):
         return build_tangent
 
     def refresh(self):
@@ -45,7 +45,8 @@ class TestPerfBreakdown(unittest.TestCase):
         with self.assertRaisesRegex(AttributeError, "problem.assess does not exist"):
             perf_breakdown.scope_patches(solver, [["problem", "assess", "assess"]], FakeProfiler(), Counter())
 
-    def test_evaluate_is_split_by_tangent(self):
+    def test_evaluate_is_split_by_iterate(self):
+        """The evaluation of an iterate builds tangents; one of a trial may, and still counts as a trial's."""
         problem, profiler, calls = FakeProblem(), FakeProfiler(), Counter()
         solver = types.SimpleNamespace(_problem=problem)
         scopes = [["problem", "evaluate", "evaluate.tangent|evaluate.residual"], ["problem", "refresh", "refresh"]]
@@ -55,12 +56,15 @@ class TestPerfBreakdown(unittest.TestCase):
         try:
             self.assertTrue(problem.evaluate(None, 0.1, build_tangent=True))
             self.assertFalse(problem.evaluate(None, 0.1, build_tangent=False))
+            self.assertTrue(problem.evaluate(None, 0.1, build_tangent=True, iterate=False))
+            self.assertTrue(problem.evaluate(None, 0.1, build_tangent=True, iterate=True))
             self.assertEqual(problem.refresh(), "refreshed")
         finally:
             for p in patches:
                 p.stop()
-        self.assertEqual(calls, Counter({"evaluate.tangent": 1, "evaluate.residual": 1, "refresh": 1}))
-        self.assertEqual(profiler.names, ["evaluate.tangent", "evaluate.residual", "refresh"])
+        self.assertEqual(calls, Counter({"evaluate.tangent": 2, "evaluate.residual": 2, "refresh": 1}))
+        residual, tangent = "evaluate.residual", "evaluate.tangent"
+        self.assertEqual(profiler.names, [tangent, residual, residual, tangent, "refresh"])
 
     def test_reads_counted_per_scope_on_device_arrays_only(self):
         profiler, reads = FakeProfiler(), Counter()
