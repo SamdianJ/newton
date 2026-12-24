@@ -175,6 +175,20 @@ def test_failed_builds(test, device):
         reduction.build(buffer, active_count=2)
         test.assertEqual(int(buffer.status.numpy()[0]), int(MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW))
         np.testing.assert_array_equal(reduction.matrix.offsets.numpy(), 0)
+        # The device count above the caller's while a wide matrix leaves older keys out of order: no write past ``live``.
+        wide = _MergedScalarBsrReduction(300, 8, [0], [0], device, use_cuda_graph=True, dtype=dtype)
+        guard = wp.zeros(9, dtype=int, device=device)
+        wide.live = guard[:8]
+        older = [(0, 5, 1.0), (218, 142, 1.0), (0, 7, 1.0), (0, 8, 1.0)]
+        wide.build(triplets(older, 8, dtype, device), active_count=4)
+        buffer = triplets([*older, *older], 8, dtype, device)
+        wide.build(buffer, active_count=2)
+        test.assertEqual(int(buffer.status.numpy()[0]), int(MonolithicLinearStatus.GLOBAL_TRIPLET_OVERFLOW))
+        test.assertEqual(int(guard.numpy()[8]), 0)
+        buffer = triplets([(0, 1, 2.0)], 8, dtype, device)
+        wide.build(buffer, active_count=1)
+        test.assertEqual(int(buffer.status.numpy()[0]), 0)
+        test.assertEqual(float(wide.matrix.values.numpy()[1]), 2.0)
         # A failure before the build stays reported.
         buffer = triplets(good, 8, dtype, device)
         buffer.status.fill_(int(MonolithicLinearStatus.CONTACT_FACTOR_OVERFLOW))
