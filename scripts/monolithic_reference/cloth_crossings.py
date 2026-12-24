@@ -9,6 +9,16 @@ straight line, and a vertex that meets a triangle of another layer, or a triangl
 belong to, is counted with the side it came from. The count returns to zero when the vertex passes back. A layer that
 ends on the wrong side therefore stays visible in every later frame, whatever the inspection stride.
 
+What the counts are not:
+
+- They are a history, not the side a vertex is on now: a vertex that passes through and comes back around the free edge
+  stays counted, so look at the final order of the layers before calling a settled count a defect.
+- Only vertices through triangles are followed. Two ridges can cross edge through edge without a vertex passing; that
+  shows as intersecting triangles, on the inspected frames only.
+- A vertex that passes both leaves of a fold in one step has a net count of zero; ``passages`` counts it twice.
+- When a frame leaves a vertex within rounding of the plane of an edge or corner of the other mesh, the triangles there
+  can disagree about its side, and single vertices of aligned meshes are then missed or stay counted.
+
 NumPy and SciPy only; independent of the solver's contact code.
 """
 
@@ -97,7 +107,8 @@ class Crossings:
         self.net = np.zeros((len(self.x), int(self.owners.max()) + 1), dtype=int)
 
     def advance(self, positions):
-        """Move to the next frame; returns (vertices through another layer, vertices through their own layer)."""
+        """Move to the next frame; returns the vertices that are through another layer, those through their own layer,
+        and the passages of this step in either direction."""
         from scipy.spatial import cKDTree
 
         before, after = self.x, np.asarray(positions, dtype=float)
@@ -105,6 +116,8 @@ class Crossings:
         reach = np.linalg.norm(before[self.triangles] - centers[:, None], axis=2).max()
         # A vertex can only meet a triangle whose center it is within reach of, plus what the two move in the step.
         motion = np.linalg.norm(after - before, axis=1).max()
+        # A vertex that meets the edge between two triangles meets both, but passes the layer once.
+        forth, back = (np.zeros(self.net.shape, dtype=bool) for _ in range(2))
         if motion:
             near = cKDTree(before).sparse_distance_matrix(
                 cKDTree(centers), (reach + 2 * motion) * (1 + 1e-9), output_type="ndarray"
@@ -113,21 +126,21 @@ class Crossings:
             keep = (self.layer[vertices] >= 0) & (self.triangles[faces] != vertices[:, None]).all(axis=1)
             vertices, faces = vertices[keep], faces[keep]
             pairs, directions = passages(before, after, self.triangles, vertices, faces)
-            step = np.zeros_like(self.net)
-            np.add.at(step, (vertices[pairs], self.owners[faces[pairs]]), directions)
-            # A vertex that meets the edge between two triangles meets both, but passes the layer once.
-            self.net += np.sign(step)
+            for passed, sign in ((forth, 1), (back, -1)):
+                chosen = pairs[directions == sign]
+                passed[vertices[chosen], self.owners[faces[chosen]]] = True
+            self.net += forth.astype(int) - back
         self.x = after
         through = self.net != 0
         own = np.zeros(len(self.x), dtype=bool)
         cloth = np.flatnonzero(self.layer >= 0)
         own[cloth] = through[cloth, self.layer[cloth]]
         through[cloth, self.layer[cloth]] = False
-        return int(through.any(axis=1).sum()), int(own.sum())
+        return int(through.any(axis=1).sum()), int(own.sum()), int(forth.sum() + back.sum())
 
 
 def follow(triangles, owners, first, frames):
-    """Number of vertices beyond another layer, and beyond their own, in each of ``frames`` (frames, 2) when none is
-    in ``first``."""
+    """Vertices that are through another layer, vertices through their own, and passages since the frame before, for
+    each of ``frames`` (frames, 3) when no vertex is through a layer in ``first``."""
     state = Crossings(triangles, owners, first)
-    return np.array([state.advance(x) for x in frames]).reshape(-1, 2)
+    return np.array([state.advance(x) for x in frames]).reshape(-1, 3)

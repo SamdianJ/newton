@@ -26,10 +26,14 @@ Measured values:
 - ``inter_events_max``, ``self_events_max``: largest number of intersecting triangle pairs between layers and
   within a layer in one inspected frame, and ``settled_*`` over the inspected frames of the settled window;
   ``uncertain_frames``: inspected frames with a pair the inspection could not decide;
-- ``inter_crossed_max``, ``self_crossed_max``: largest number of vertices that are beyond another layer, or beyond a
-  part of their own, in any published frame (``cloth_crossings``), and ``settled_crossed`` over the settled window.
-  Two flat sheets that exchanged places intersect nowhere; only this sees them;
-- ``support_depth_m``: largest depth of a vertex or triangle center of the mid-surface below the support's surface;
+- ``inter_crossed_max``, ``self_crossed_max``: largest number of vertices that have passed through another layer, or
+  through a part of their own, and not returned the same way, in any published frame (``cloth_crossings``);
+  ``settled_crossed`` the same over the settled window and ``passages`` every passage of the run in either direction.
+  Two flat sheets that exchanged places intersect nowhere; only these see them;
+- ``support_depth_m``: largest depth of a vertex of the mid-surface below the support's surface, and
+  ``settled_support_depth_m`` over the settled window. The contact samples lie inside the triangles, so a vertex can
+  sink several thicknesses (P9b-CONTACT-02); ``support_center_depth_m`` is the depth of the triangle centers, which
+  the contact holds;
 - ``area_ratio_min``, ``area_ratio_max``: triangle area over its rest area, every published step;
 - ``settled_kinetic_energy_J``: mean over the settled window;
 - ``momentum_imbalance``: largest \\|d(sum m v)/dt - contact force - weight\\| over the weight (free sheets), and
@@ -118,6 +122,9 @@ class Item:
 
 POINT_CLOUD = "cloth_stack_point_cloud_v1.json"
 _LAYERS = ("inter_events_max", "inter_crossed_max", "settled_crossed")
+#: Without cloth contact the two aligned sheets lie on the table in one plane: they still intersect at the end, but
+#: which vertices count as passed is then rounding.
+_COINCIDENT = ("inter_events_max", "settled_inter_events", "inter_crossed_max")
 _OFF = {"method": "off", "method_config": None}
 ITEMS = {
     "E1": Item("stack", "cloth_stack_sphere_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)),
@@ -137,7 +144,7 @@ ITEMS = {
         arguments={"cells": 64, "held_corners": 2},
         control=({"held_corners": 1}, ("corner_share",)),
     ),
-    "E3-table": Item("stack", "cloth_stack_table_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)),
+    "E3-table": Item("stack", "cloth_stack_table_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _COINCIDENT)),
     "E3-sphere-mesh": Item(
         "stack", "cloth_stack_sphere_mesh_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)
     ),
@@ -168,6 +175,7 @@ _GEOMETRY = (
     "inter_crossed_max",
     "self_crossed_max",
     "settled_crossed",
+    "passages",
     "area_ratio_min",
     "area_ratio_max",
 )
@@ -183,6 +191,8 @@ HARD = {
         "settled_inter_events",
         "settled_self_events",
         "support_depth_m",
+        "support_center_depth_m",
+        "settled_support_depth_m",
         "settled_kinetic_energy_J",
         "momentum_imbalance",
         "momentum_imbalance_median",
@@ -429,17 +439,18 @@ def shell_energies(reference, stencils, material, frames):
 
 
 def support_depth(recipe, triangles, frames):
-    """Largest depth [m] of the vertices and triangle centers below the surface of the fixed sphere or box."""
-    depth = 0.0
-    for x in frames:
-        points = np.vstack([x, x[triangles].mean(axis=1)])
-        if "sphere" in recipe:
-            distance = np.linalg.norm(points - recipe["sphere"]["center_m"], axis=1)
-            inside = recipe["sphere"]["radius_m"] - distance
-        else:
-            offset = np.abs(points - recipe["table"]["center_m"])
-            inside = (np.asarray(recipe["table"]["half_extents_m"]) - offset).min(axis=1)
-        depth = max(depth, float(inside.max()))
+    """Depth [m] of the deepest vertex and of the deepest triangle center below the surface of the fixed sphere or box
+    in each frame (frames, 2)."""
+    depth = np.zeros((len(frames), 2))
+    for frame, x in enumerate(frames):
+        for column, points in enumerate((x, x[triangles].mean(axis=1))):
+            if "sphere" in recipe:
+                distance = np.linalg.norm(points - recipe["sphere"]["center_m"], axis=1)
+                inside = recipe["sphere"]["radius_m"] - distance
+            else:
+                offset = np.abs(points - recipe["table"]["center_m"])
+                inside = (np.asarray(recipe["table"]["half_extents_m"]) - offset).min(axis=1)
+            depth[frame, column] = max(0.0, inside.max())
     return depth
 
 
@@ -492,8 +503,9 @@ def measure(folder, manifest, item, rows, quality, counts, published):
         reference, triangles, owners = mesh["reference"].astype(float), mesh["triangles"], mesh["owners"]
     # A driven sheet starts from its own shape, which the record keeps from the first published step on.
     crossed = follow(triangles, owners, x[0] if item.kind == "driven" else reference, x)
-    values["inter_crossed_max"], values["self_crossed_max"] = (int(n) for n in crossed.max(axis=0))
-    values["settled_crossed"] = int(crossed[-window:].sum(axis=1).max())
+    values["inter_crossed_max"], values["self_crossed_max"] = (int(n) for n in crossed[:, :2].max(axis=0))
+    values["settled_crossed"] = int(crossed[-window:, :2].sum(axis=1).max())
+    values["passages"] = int(crossed[:, 2].sum())
     if item.kind == "driven":
         return values, probes
     scene, dt = manifest["scene"], manifest["dt_s"]
@@ -506,7 +518,9 @@ def measure(folder, manifest, item, rows, quality, counts, published):
         momentum = np.vstack([np.zeros(3), np.einsum("i,tij->tj", masses, v)])  # every layer is released at rest
         contact = states["particle_force"].astype(float).sum(axis=1)
         weight = masses.sum() * magnitude
-        values["support_depth_m"] = support_depth(scene["recipe"], triangles, x)
+        depth = support_depth(scene["recipe"], triangles, x)
+        values["support_depth_m"], values["support_center_depth_m"] = (float(d) for d in depth.max(axis=0))
+        values["settled_support_depth_m"] = float(depth[-window:, 0].max())
         values.update(contact_balance(momentum, contact, weight, up, dt))
         heavier = contact_balance((1 + MISMATCH) * momentum, contact, (1 + MISMATCH) * weight, up, dt)
         return values, {gate: heavier[gate] for gate in probes}

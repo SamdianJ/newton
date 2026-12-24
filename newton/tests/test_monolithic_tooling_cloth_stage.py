@@ -38,6 +38,7 @@ GEOMETRY_LIMITS = {
     "inter_crossed_max": {"max": 0},
     "self_crossed_max": {"max": 0},
     "settled_crossed": {"max": 0},
+    "passages": {"max": 0},
 }
 STACK_LIMITS = {
     "hard_failures": {"max": 0},
@@ -50,6 +51,8 @@ STACK_LIMITS = {
     "area_ratio_max": {"max": 1.1},
     "settled_kinetic_energy_J": {"max": 1e-6},
     "support_depth_m": {"max": 1e-4},
+    "support_center_depth_m": {"max": 1e-4},
+    "settled_support_depth_m": {"max": 1e-4},
     "momentum_imbalance": {"max": 0.01},
     "momentum_imbalance_median": {"max": 0.01},
     "support_error": {"max": 0.01},
@@ -416,7 +419,7 @@ class TestClothStageCriteria(unittest.TestCase):
         self.assertEqual(record["values"]["inter_crossed_max"], 2 * 16)  # every vertex of both layers
         self.assertEqual(record["values"]["settled_crossed"], 2 * 16)
         failed = {name for name, gate in record["gates"].items() if not gate["pass"]}
-        self.assertEqual(failed, {"inter_crossed_max", "settled_crossed"})
+        self.assertEqual(failed, {"inter_crossed_max", "settled_crossed", "passages"})
 
     def test_sheet_inside_the_support_is_detected(self):
         self.assertEqual(self.judge()["values"]["support_depth_m"], 0.0)
@@ -424,9 +427,19 @@ class TestClothStageCriteria(unittest.TestCase):
         write_stack(self.run_dir, lift=0.29)
         record = self.judge()
         self.assertEqual(record["verdict"], "FAIL")
-        # The center of the lower layer's middle triangles lies closest to the sphere's axis.
-        self.assertGreater(record["values"]["support_depth_m"], 0.005)
-        self.assertLess(record["values"]["support_depth_m"], 0.01)
+        # The centers of the lower layer's middle triangles lie closest to the sphere's axis; its vertices are outside.
+        self.assertGreater(record["values"]["support_center_depth_m"], 0.005)
+        self.assertLess(record["values"]["support_center_depth_m"], 0.01)
+        self.assertEqual(record["values"]["support_depth_m"], 0.0)
+
+    def test_support_depth_tells_vertices_from_centers(self):
+        """A vertex that hangs below the surface between the contact samples leaves the centers outside."""
+        recipe = {"table": {"center_m": [0, 0, 0], "half_extents_m": [1, 1, 0.1]}}
+        lying = np.array([[0, 0, 0.1], [0.3, 0, 0.1], [0, 0.3, 0.1]])
+        poking = lying - [[0, 0, 0.003], [0, 0, -0.002], [0, 0, -0.002]]
+        sunk = lying - [0, 0, 0.004]
+        depth = criteria.support_depth(recipe, np.array([[0, 1, 2]]), [lying, poking, sunk])
+        np.testing.assert_allclose(depth, [[0, 0], [0.003, 0], [0.004, 0.004]], atol=1e-15)
 
     def test_balance_gate_that_misses_a_wrong_weight_is_refused(self):
         """A limit above the 2 % error of the probe accepts wrong contact forces."""
@@ -514,6 +527,7 @@ class TestClothCrossings(unittest.TestCase):
                 self.assertEqual(counts[:, 1].tolist(), [0] * 6)
                 self.assertEqual((counts[0, 0], counts[-1, 0]), (0, 0))
                 self.assertEqual(counts[2:5, 0].tolist(), [through] * 3)
+                self.assertEqual(counts[:, 2].sum(), 2 * through)
 
     def test_motion_that_passes_nothing_counts_nothing(self):
         """Sheets that turn together, approach without contact, or pass beside each other."""
@@ -536,9 +550,20 @@ class TestClothCrossings(unittest.TestCase):
             x[row] = np.c_[np.full(row.sum(), 0.13), x[row, 1], np.full(row.sum(), height)]
             frames.append(x)
         counts = follow(self.faces, np.zeros(len(self.faces), int), frames[0], frames[1:])
-        self.assertEqual(counts[0].tolist(), [0, 0])
+        self.assertEqual(counts[0].tolist(), [0, 0, 0])
         self.assertEqual(counts[1, 0], 0)
         self.assertGreaterEqual(counts[1, 1], 5)
+
+    def test_both_leaves_of_a_fold_in_one_step_show_as_passages(self):
+        """A small patch passes a folded layer between two frames: no vertex ends beyond it, but each passed twice."""
+        sheet, faces = _grid(8, 4, 0.8, 0.4)
+        back = sheet[:, 0] > 0.41
+        sheet[back] = np.c_[0.8 - sheet[back, 0], sheet[back, 1], np.full(back.sum(), 0.02)]
+        patch = np.array([[0.13, 0.14, 0], [0.16, 0.14, 0], [0.14, 0.17, 0]])
+        frames = [np.vstack([sheet, patch + np.array([0, 0, z])]) for z in (0.05, -0.03, 0.01)]
+        triangles = np.vstack([faces, np.arange(3) + len(sheet)])
+        owners = np.r_[np.zeros(len(faces), int), 1]
+        self.assertEqual(follow(triangles, owners, frames[0], frames[1:]).tolist(), [[0, 0, 6], [3, 0, 3]])
 
 
 LOAD_GATES = criteria.load_gates
