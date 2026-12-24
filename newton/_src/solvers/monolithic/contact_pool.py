@@ -443,40 +443,38 @@ def _begin_pool(candidates: Any, records: Any, identity_flags: wp.array[int]):
         wp.atomic_or(records.flags, 0, 1)
 
 
-@wp.kernel
-def _validate_contacts(candidates: Any, records: Any, row_count: int, force_row_count: int, active: wp.array[int]):
-    i = wp.tid()
-    active[i] = 0
-    if i >= candidates.count[0]:
-        return
+@wp.func
+def _contact_state(candidates: Any, i: int, row_count: int, force_row_count: int):
+    """Bit 1 when a staged candidate contributes anything, with the record flags of what is invalid in it: 2 an index
+    outside its range, 4 a nonfinite value or a weight or magnitude of the wrong sign."""
     k, f = candidates.support_counts[i], candidates.force_counts[i]
     if k < 0 or k > candidates.columns.shape[1] or f < 0 or f > candidates.force_rows.shape[1]:
-        wp.atomic_or(records.flags, 0, 2)
-        return
+        return 2
+    invalid = int(0)
     nonzero = False
     for j in range(2):
         energy_value = candidates.energy[i, j] + candidates.energy.dtype(0)
         if not wp.isfinite(energy_value):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         magnitude = candidates.energy_magnitude[i, j]
         if not wp.isfinite(magnitude) or magnitude < type(magnitude)(0):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         nonzero = nonzero or energy_value != type(energy_value)(0) or magnitude > type(magnitude)(0)
         for axis in range(6):
             force = candidates.pairs[i, j, axis]
             if not wp.isfinite(force):
-                wp.atomic_or(records.flags, 0, 4)
+                invalid = invalid | 4
             nonzero = nonzero or force != type(force)(0)
     for j in range(k):
         residual_row = candidates.columns[i, j] + 0
         residual_value = candidates.residual[i, j] + candidates.residual.dtype(0)
         if residual_row < 0 or residual_row >= row_count:
-            wp.atomic_or(records.flags, 0, 2)
+            invalid = invalid | 2
         if not wp.isfinite(residual_value):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         magnitude = candidates.magnitude[i, j]
         if not wp.isfinite(magnitude) or magnitude < type(magnitude)(0):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         nonzero = nonzero or residual_value != type(residual_value)(0) or magnitude > type(magnitude)(0)
     zero = candidates.weights.dtype(0)
     for component in range(3):
@@ -484,29 +482,42 @@ def _validate_contacts(candidates: Any, records: Any, row_count: int, force_row_
         # Only the normal curvature is a square; a curved target makes the
         # tangential weights signed.
         if not wp.isfinite(weight) or (component == 0 and weight < zero):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         maximum = candidates.weights.dtype(0)
         for j in range(k):
             factor_value = candidates.factors[i, component, j] + zero
             if not wp.isfinite(factor_value):
-                wp.atomic_or(records.flags, 0, 4)
+                invalid = invalid | 4
             maximum = wp.max(maximum, wp.abs(factor_value))
         # Monotonic absolute products bound every (weight*gi)*gj without
         # quadratic validation. Keep the original left-associated arithmetic.
         bound = (weight * maximum) * maximum
         if not wp.isfinite(bound):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         nonzero = nonzero or (weight != zero and maximum != zero)
     for j in range(f):
         force_row = candidates.force_rows[i, j] + 0
         force_value = candidates.forces[i, j] + candidates.forces.dtype(0)
         if force_row < 0 or force_row >= force_row_count:
-            wp.atomic_or(records.flags, 0, 2)
+            invalid = invalid | 2
         if not wp.isfinite(force_value):
-            wp.atomic_or(records.flags, 0, 4)
+            invalid = invalid | 4
         nonzero = nonzero or force_value != type(force_value)(0)
     if nonzero:
-        active[i] = 1
+        invalid = invalid | 1
+    return invalid
+
+
+@wp.kernel
+def _validate_contacts(candidates: Any, records: Any, row_count: int, force_row_count: int, active: wp.array[int]):
+    i = wp.tid()
+    active[i] = 0
+    if i >= candidates.count[0]:
+        return
+    state = _contact_state(candidates, i, row_count, force_row_count)
+    active[i] = state & 1
+    if (state & 6) != 0:
+        wp.atomic_or(records.flags, 0, state & 6)
 
 
 @wp.kernel
@@ -901,6 +912,71 @@ def _clear_published_contacts(records: Any, workers: int):
 
 
 @wp.kernel
+def _match_batch(candidates: Any, records: Any, match: wp.array[int]):
+    """Place a staged batch after the earlier ones: ``match`` holds the mismatches, the matched contacts, this batch's
+    first slot and the slots staged so far."""
+    n = candidates.count[0]
+    match[2] = match[3]
+    if n < 0 or n > candidates.identities.shape[0] or match[3] > records.accepted.shape[0] - n:
+        match[0] = 1
+    else:
+        match[3] += n
+    if candidates.overflow[0] != 0:
+        match[0] = 1
+
+
+@wp.kernel
+def _match_contacts(
+    candidates: Any,
+    records: Any,
+    row_count: int,
+    force_row_count: int,
+    match: wp.array[int],
+    slots: wp.array[int],
+):
+    """Find each contributing candidate among the records by identity. The records of one evaluation lie in identity
+    order; ``slots`` takes each record's candidate slot plus one."""
+    i = wp.tid()
+    if i >= candidates.count[0] or match[0] != 0:
+        return
+    state = _contact_state(candidates, i, row_count, force_row_count)
+    if state == 0:
+        return
+    identity = candidates.identities[i]
+    lo, hi = int(0), records.count[0] + 0
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if records.identities[mid] < identity:
+            lo = mid + 1
+        else:
+            hi = mid
+    if state != 1 or lo >= records.count[0] or records.identities[lo] != identity:
+        wp.atomic_max(match, 0, 1)
+    elif wp.atomic_cas(slots, lo, 0, match[2] + i + 1) != 0:
+        wp.atomic_max(match, 0, 1)
+    else:
+        wp.atomic_add(match, 1, 1)
+
+
+@wp.kernel
+def _finish_match(records: Any, match: wp.array[int]):
+    if match[1] != records.count[0] or records.flags[0] != 0:
+        match[0] = 1
+
+
+@wp.kernel
+def _publish_match(records: Any, match: wp.array[int], slots: wp.array[int], withdraw: bool):
+    """Move the published slots to the matched candidates, once every record has one."""
+    i = wp.tid()
+    if match[0] == 0 and i < records.count[0]:
+        if withdraw:
+            records.accepted[records.source_slots[i]] = 0
+        else:
+            records.source_slots[i] = slots[i] - 1
+            records.accepted[slots[i] - 1] = 1
+
+
+@wp.kernel
 def _contact_finish_counts(records: Any, count: wp.array[int], packet: wp.array[int]):
     packet[0] = count[0]
     packet[1] = records.energy_count[0]
@@ -1141,6 +1217,8 @@ class _ContactPool:
         # them to the first read of ``force``. Their overflow is then not among the evaluation's record flags; the
         # reader judges ``force.flags``.
         self.lazy_force = False
+        # Storage of ``match``, allocated by ``enable_matching``.
+        self._match = self._match_slots = None
         self._evaluations = self._force_evaluation = 0
         self._force_span = None
         self.graphs = _SegmentGraphCache(self.device, enabled=use_cuda_graph and self.device.is_cuda)
@@ -1397,6 +1475,54 @@ class _ContactPool:
                 wp.launch(_clear_failed_pool, workers, [values.flatten(), out.flags, workers], device=self.device)
         wp.launch(_pack_status, 1, [self.candidates, out, self.status], device=self.device)
 
+    def enable_matching(self):
+        """Allocate the storage of ``match``."""
+        self._match = wp.zeros(4, dtype=int, device=self.device)
+        self._match_slots = wp.zeros(self.contact_capacity, dtype=int, device=self.device)
+
+    def match(self, candidate_count):
+        """Whether the staged candidates contribute exactly the contacts of the last evaluation, by identity.
+
+        ``match_buffers()[0][0]`` is then 0 and the records name the staged candidates as their sources. The caller
+        knows that the candidates were staged at the state of that evaluation, so a contact found in both has the same
+        values. Nonzero (another set, a flag, an overflow) leaves the records to the next evaluation."""
+        span = min(self.candidate_capacity, 1 << (max(1, candidate_count) - 1).bit_length()) if candidate_count else 0
+
+        def execute():
+            self._begin_match()
+            self._match_batch(span)
+            self._finish_match()
+
+        self.graphs.run("contact_pool_match", (span,), (*self._validate_storage(), *self.match_buffers()), execute)
+
+    def match_buffers(self):
+        return self._match, self._match_slots
+
+    def _begin_match(self):
+        self._match.zero_()
+        self._match_slots.zero_()
+
+    def _match_batch(self, workers):
+        a, out, match = self.candidates, self.records, self._match
+        wp.launch(_match_batch, 1, [a, out, match], device=self.device)
+        wp.launch(
+            _match_contacts,
+            workers,
+            [a, out, self.row_count, self.force_row_count, match, self._match_slots],
+            device=self.device,
+        )
+
+    def _finish_match(self):
+        out, match = self.records, self._match
+        wp.launch(_finish_match, 1, [out, match], device=self.device)
+        for withdraw in (True, False):
+            wp.launch(
+                _publish_match,
+                self.contact_capacity,
+                [out, match, self._match_slots, withdraw],
+                device=self.device,
+            )
+
     def begin(self):
         """Reset one evaluation; retain only bounded batch x support staging."""
         if self._stream is None:
@@ -1566,6 +1692,10 @@ def _declare_overloads():
         wp.overload(_contact_stream_flags, {"records": records})
         wp.overload(_publish_contact_stream, {"records": records})
         wp.overload(_clear_published_contacts, {"records": records})
+        wp.overload(_match_batch, {"candidates": candidates, "records": records})
+        wp.overload(_match_contacts, {"candidates": candidates, "records": records})
+        wp.overload(_finish_match, {"records": records})
+        wp.overload(_publish_match, {"records": records})
         wp.overload(_contact_finish_counts, {"records": records})
         # A failed evaluation clears every published array: counts, identities, values and frame vectors.
         vector = wp.vec3d if dtype == wp.float64 else wp.vec3f

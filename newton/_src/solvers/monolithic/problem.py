@@ -17,6 +17,7 @@ from .linear_types import MonolithicPcgConfig
 from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
+from .trial_reuse import _TrialReuse
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
@@ -170,6 +171,8 @@ class _MonolithicProblem:
         )
         self._physical_bound = solver._dtype == wp.float32
         self.meets_physical_bound = False
+        #: Whether the current evaluation is of a line-search trial that builds its tangents (``_TrialReuse``).
+        self.evaluating_trial = False
         self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
         # Cable-only FP32 CUDA graph scenes add the assembled operator terms to the physical bound, only in the
         # evaluations that ask for the check (these work arrays select that mode).
@@ -216,6 +219,7 @@ class _MonolithicProblem:
                         self._owner_bindings.append((owner, name, self._storage_layout(value)))
         self._state_fields = None
         self._bind_groups()
+        self._reuse = _TrialReuse(self) if _TrialReuse.supports(self) else None
 
     @property
     def solver(self):
@@ -258,6 +262,8 @@ class _MonolithicProblem:
     def predict(self, state_in):
         solver = self.solver
         self._set_timestep(solver._dt)
+        if self._reuse is not None:
+            self._reuse.clear()
         for producer in self.interactions:
             producer.begin_step(self.solver, state_in)
 
@@ -402,6 +408,11 @@ class _MonolithicProblem:
 
     def evaluate_accepted(self, dt, *, check_physical_bound=False):
         solver = self.solver
+        kept = None if self._reuse is None else self._reuse.take(self, dt)
+        if kept is not None:
+            energy, absolute, self.meets_physical_bound = kept
+            wp.copy(solver._accepted_r, solver._complete_r)
+            return energy, solver._accepted_r, absolute
         energy, residual, absolute = self.evaluate(
             solver._accepted, dt, build_tangent=True, check_physical_bound=check_physical_bound
         )
@@ -613,9 +624,14 @@ class _MonolithicProblem:
             solver._connections.trial(solver._accepted, solver._trial, alpha)
 
     def evaluate_trial(self, dt):
-        solver = self.solver
+        solver, reuse = self.solver, self._reuse
         try:
-            return self.evaluate(solver._trial, dt, build_tangent=False)
+            if reuse is None:
+                return self.evaluate(solver._trial, dt, build_tangent=False)
+            reuse.clear()
+            energy, residual, absolute = self.evaluate(solver._trial, dt, build_tangent=True, iterate=False)
+            reuse.keep(self, dt, energy, absolute)
+            return energy, residual, absolute
         except _StepFailure as error:
             if error.status == solver.Status.CONTACT_OVERFLOW:
                 raise
@@ -781,8 +797,23 @@ class _MonolithicProblem:
             buffers.append(value)
         return buffers
 
-    def evaluate(self, state, dt, *, build_tangent, check_physical_bound=False):
+    def _judge_rows(self, flags, slot):
+        """Raise ``flags[slot]`` when a row of the residual lies outside its physical bound."""
+        solver, criterion = self.solver, self.solver._criterion
+        wp.launch(
+            _outside_physical_bound,
+            solver._complete_r.size,
+            [solver._complete_r, solver._complete_a, criterion.physical, criterion.noise, flags, slot],
+            device=solver.model.device,
+        )
+
+    def evaluate(self, state, dt, *, build_tangent, iterate=None, check_physical_bound=False):
+        """Evaluate the energy, residual and, with ``build_tangent``, tangents of ``state``. ``iterate`` tells a
+        Newton iterate from a line-search trial (by default, whether tangents are built): only an iterate enters the
+        friction history and is judged on its physical bound."""
         solver = self.solver
+        iterate = build_tangent if iterate is None else iterate
+        self.evaluating_trial = build_tangent and not iterate
         # Holds only for the evaluation that set it; a failed evaluation leaves it False.
         self.meets_physical_bound = False
         # Every evaluation changes the solver's last-evaluation identity (``_iterate_token``).
@@ -797,7 +828,7 @@ class _MonolithicProblem:
                 producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
         reference = solver._contact_spatial and solver._contact._reference_mode
-        parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
+        parameters = (self.layout.identity, solver.precision.value, build_tangent, iterate, reference)
         solver._graphs.run("problem_owners", parameters, buffers, owners)
         # One read after the contact pool counts: each contact producer's status, the evaluation packet, the cable
         # gauge summary and (FP32 with cables) the physical bound judged after the gauges, judged in that order (as
@@ -805,13 +836,12 @@ class _MonolithicProblem:
         checks = solver._checks
         with checks.batch():
             for producer in self.interactions:
-                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
+                # Contact always forms its tangent; the flag tells it an iterate from a trial.
+                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=iterate)
 
             if solver._connections is not None:
                 solver._connections.prepare_residual(state)
-            check_physical_bound = (
-                self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
-            )
+            check_physical_bound = self._physical_bound and iterate and (check_physical_bound or not self._bound_work)
             operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
             # The cable gauges remove a pinned common spin's mean from the residual after the summary: the bound then
             # judges the residual the criterion assesses, after the gauges.

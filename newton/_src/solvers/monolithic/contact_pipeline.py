@@ -511,6 +511,13 @@ class _PooledContactObjective(ContactObjective):
         self.evaluation_generation += 1
         self._evaluated = True
 
+    def reuse(self):
+        """Count the last evaluation again, as that of the same state with the refreshed candidates (``match``
+        succeeded), and return its diagnostics."""
+        self.evaluation_generation += 1
+        self._evaluated = True
+        return self._diagnostics(self._counts)
+
     def evaluation_diagnostics(self, checks=None, judge=None):
         """The pool counts of the last evaluation and whether an evaluation of the step was incomplete: returned at
         once, or with ``checks`` (``state_checks.Checks``) handed to ``judge`` when they are judged."""
@@ -521,6 +528,7 @@ class _PooledContactObjective(ContactObjective):
         return None
 
     def _diagnostics(self, counts):
+        self._counts = tuple(map(int, counts))
         self._tainted |= bool(counts[3])
         if counts[3] and not self._warned:
             warnings.warn(
@@ -836,6 +844,11 @@ class _SpatialContactObjective(_PooledContactObjective):
         # Out-of-envelope trials can miss contacts. Do not requery, reject or
         # repair them here; a later Newton refresh cannot guarantee recovery.
         super().evaluate(*state, selection=self._spatial, **options)
+
+    def match(self, *state, **options):
+        """Respond to the refreshed candidates at the state of the last evaluation and compare their contacts with
+        its records on the device (``_ContactPool.match``). ``reuse`` reports candidates the query dropped."""
+        self._batch.evaluate(*state, selection=self._spatial, match=True, **options)
 
     @property
     def spatial_count(self):

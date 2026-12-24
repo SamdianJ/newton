@@ -289,13 +289,15 @@ class ClothBatch:
         ):
             wp.launch(_gather, self.ids.size, [source, self.ids, target], device=self.device)
 
-    def evaluate(self, step, gravity, dt, complete, *, build_tangent, dt_buffer=None):
+    def evaluate(self, step, gravity, dt, complete, *, build_tangent, defer_tangent=False, dt_buffer=None):
         """Combine exact internal forces, external work and positional inertia.
 
-        ``step`` is the state's particle displacement from the step start.
+        ``step`` is the state's particle displacement from the step start; ``defer_tangent`` is ``ClothObjective``'s.
         """
         wp.launch(_gather, self.ids.size, [step, self.ids, self.step], device=self.device)
-        self.objective.evaluate(self.original_x, build_tangent=build_tangent, step=self.step)
+        self.objective.evaluate(
+            self.original_x, build_tangent=build_tangent, defer_tangent=defer_tangent, step=self.step
+        )
         wp.launch(
             _residual,
             self.raw.size,

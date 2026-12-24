@@ -1031,6 +1031,8 @@ class ClothProducer(_MaterialProducer):
             dt,
             residual,
             build_tangent=build_tangent,
+            # A trial needs its tangent only once it is accepted: a failed projection must not reject it.
+            defer_tangent=solver._problem.evaluating_trial,
             dt_buffer=solver._problem.dt,
         )
 
@@ -1117,7 +1119,7 @@ class ContactProducer(_Producer):
 
     def __init__(self, solver):
         super().__init__("contact", np.empty(0, dtype=np.int32))
-        contact = solver._contact
+        self.contact = contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
         self.checks = ((contact, "flags", {}, _contact_geometry_message),)
         self.assembly_checks = (
@@ -1167,9 +1169,8 @@ class ContactProducer(_Producer):
         )
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
-        contact, k = solver._contact, solver._kinematics
+        contact, _k = solver._contact, solver._kinematics
         reference_mode = solver._contact_spatial and contact._reference_mode
-        history = state._monolithic_coupled
         surface = contact._batch.material_surface
         if surface is not None:
             try:
@@ -1181,33 +1182,10 @@ class ContactProducer(_Producer):
             evaluate = partial(contact.evaluate_newton, state, not build_tangent)
         # A trial's friction tangent compares its slips with the current iterate's, an iterate's with the previous.
         contact.evaluating_trial(not build_tangent)
-        evaluate(
-            state.particle_q,
-            k.poses,
-            k.com,
-            k.jt,
-            k.jw,
-            dt=dt,
-            rigid_com=history.rigid_com,
-            rigid_rotation=history.rigid_rotation,
-            steps=solver._contact_steps(state),
-        )
+        arguments, options = self._contact_state(solver, state)
+        evaluate(*arguments, dt=dt, **options)
         if not reference_mode:
-
-            def judge(diagnostics):
-                solver._variational["contact_pool"] = diagnostics
-                if solver._cloth_contact is not None:
-                    # A later evaluation replaces contact_pool. Retain rejected trial counts too.
-                    counts = solver._variational.setdefault(
-                        "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
-                    )
-                    counts["evaluations"] += 1
-                    counts["dropped"] += diagnostics["dropped"]
-                    counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
-                if diagnostics["tainted"]:
-                    raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
-
-            contact.evaluation_diagnostics(solver._checks, judge)
+            contact.evaluation_diagnostics(solver._checks, partial(self._record, solver))
 
         # The reference mode reads the residual rows, whatever the pool sums.
         react = bool(self._materials) and (reference_mode or not contact.pool.lazy_force)
@@ -1230,6 +1208,40 @@ class ContactProducer(_Producer):
 
         # This adds to the freshly overwritten owner residuals exactly once.
         solver._graphs.run("problem_interaction_rows", (reference_mode, react), buffers, accumulate, warmup=False)
+
+    @staticmethod
+    def _contact_state(solver, state):
+        k, history = solver._kinematics, state._monolithic_coupled
+        options = {
+            "rigid_com": history.rigid_com,
+            "rigid_rotation": history.rigid_rotation,
+            "steps": solver._contact_steps(state),
+        }
+        return (state.particle_q, k.poses, k.com, k.jt, k.jw), options
+
+    @staticmethod
+    def _record(solver, diagnostics):
+        solver._variational["contact_pool"] = diagnostics
+        if solver._cloth_contact is not None:
+            # A later evaluation replaces contact_pool. Retain rejected trial counts too.
+            counts = solver._variational.setdefault(
+                "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
+            )
+            counts["evaluations"] += 1
+            counts["dropped"] += diagnostics["dropped"]
+            counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
+        if diagnostics["tainted"]:
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
+
+    def match(self, solver, state, dt):
+        """Compare the refreshed candidates' contacts at ``state`` with the last evaluation's (``_TrialReuse``)."""
+        self.contact.evaluating_trial(False)
+        arguments, options = self._contact_state(solver, state)
+        self.contact.match(*arguments, dt=dt, **options)
+
+    def reuse(self, solver):
+        """Count and record the last evaluation as that of the refreshed candidates."""
+        self._record(solver, self.contact.reuse())
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Contact uses the candidate geometry supplied by its state owners."""
@@ -1310,20 +1322,33 @@ class _ClothContactProducer(_Producer):
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
         contact.evaluate(solver._displacement(state), dt, build_tangent)
-        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
-
-        def tally(overflow, dropped):
-            # Count every evaluation, rejected trials included, before the judge may fail the step.
-            counts["evaluations"] += 1
-            counts["dropped"] += dropped
-            counts["overflow"] += overflow
-
         _judge_pool(
-            solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records", tally=tally
+            solver,
+            contact.pool,
+            "Incomplete cloth contact evaluation",
+            "Invalid cloth contact records",
+            # Every evaluation counts, rejected trials included, before the judge may fail the step.
+            tally=partial(self._tally, solver),
         )
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
         if not contact.pool.lazy_force:
             self._add_reactions(solver, contact.pool.force.result)
+
+    @staticmethod
+    def _tally(solver, overflow, dropped):
+        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
+        counts["evaluations"] += 1
+        counts["dropped"] += dropped
+        counts["overflow"] += overflow
+
+    def match(self, solver, state, dt):
+        """Compare the refreshed pairs' contacts at ``state`` with the last evaluation's (``_TrialReuse``)."""
+        self.contact.match(solver._displacement(state), dt)
+
+    def reuse(self, solver):
+        """Count and record the last evaluation as that of the refreshed pairs."""
+        self.contact.reuse()
+        self._tally(solver, 0, 0)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by cloth owners."""

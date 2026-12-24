@@ -1319,7 +1319,23 @@ class _ContactBatch:
                 device=self.device,
             )
 
-    def evaluate(self, x, poses, com, jt, jw, *, dt, rigid_com=None, rigid_rotation=None, steps=None, selection=None):
+    def evaluate(
+        self,
+        x,
+        poses,
+        com,
+        jt,
+        jw,
+        *,
+        dt,
+        rigid_com=None,
+        rigid_rotation=None,
+        steps=None,
+        selection=None,
+        match=False,
+    ):
+        """Evaluate the contacts of a state into the pool. With ``match``, only respond to the candidates and compare
+        their contacts with the pool's (``_ContactPool.match``)."""
         if not self._started or not math.isfinite(dt) or dt <= 0:
             raise ValueError("Freeze a physical step and use positive finite dt")
         dt = self.contact.numpy_dtype(dt)
@@ -1348,19 +1364,25 @@ class _ContactBatch:
             )
         self.pool._validate_storage()
         self.graphs.run(
-            "contact_batch_eval",
+            "contact_batch_match" if match else "contact_batch_eval",
             (chunks,),
-            (*self.buffers(), *state, *bindings),
-            partial(self._evaluate_batches, state, dt, selection),
+            (*self.buffers(), *state, *bindings, *(self.pool.match_buffers() if match else ())),
+            partial(self._evaluate_batches, state, dt, selection, match),
         )
+        if match:
+            return
         self.pool._stream_started = True
         self.pool.finish(_ordered_identities=True)
         wp.launch(_contact_pool_failure, 1, [self.flags, self.pool.records], device=self.device)
 
-    def _evaluate_batches(self, state, dt, selection):
+    def _evaluate_batches(self, state, dt, selection, match=False):
         self.response.max_condition.zero_()
         # Reset the entire stream inside the graph before any additive append.
-        self.pool._begin_stream()
+        if match:
+            # A complete evaluation precedes: its record flags are zero, and whatever sets them below is a mismatch.
+            self.pool._begin_match()
+        else:
+            self.pool._begin_stream()
         wp.copy(self.flags, self.start_flags)
         wp.launch(_contact_pool_start_flags, 1, [self.pool.records, self.start_flags], device=self.device)
         if selection is not None:
@@ -1388,7 +1410,12 @@ class _ContactBatch:
                 [self.flags, self._flags, self.pool.candidates.identities, self.pool.records],
                 device=self.device,
             )
-            self.pool._append_stream()
+            if match:
+                self.pool._match_batch(self.batch_capacity)
+            else:
+                self.pool._append_stream()
+        if match:
+            self.pool._finish_match()
 
 
 def _declare_overloads():

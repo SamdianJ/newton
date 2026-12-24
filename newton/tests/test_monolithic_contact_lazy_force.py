@@ -51,6 +51,8 @@ def layers(device, precision, *, lazy=True):
     test_pools = (solver._contact.pool, solver._cloth_contact.pool)
     assert all(pool.lazy_force for pool in test_pools)
     if not lazy:
+        # Nor does it keep the evaluation of an accepted trial (test_monolithic_solver_trial_reuse).
+        solver._problem._reuse = None
         for pool in test_pools:
             pool.lazy_force = False
     return solver, solver.create_state(dt=DT)

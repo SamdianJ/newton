@@ -636,16 +636,45 @@ class _PointCloudContact:
             )
         wp.launch(_finish_query, 1, [self._query_count, c.count, c.overflow, self.pairs.size], device=self.device)
 
-    def evaluate(self, steps, dt, build_tangent=True):
-        """Write the pairs' responses into the pool. ``build_tangent`` marks an evaluation of the current Newton
-        iterate rather than of a line-search trial and records ``steps`` as that iterate; the friction tangent
-        compares with the previous iterate's, which only ``accept_iterate`` advances."""
-        if build_tangent and self.iterate_steps.shape[0]:
+    def evaluate(self, steps, dt, iterate=True):
+        """Write the pairs' responses into the pool. ``iterate`` marks an evaluation of the current Newton iterate
+        rather than of a line-search trial and records ``steps`` as that iterate. The friction tangent of an iterate
+        compares with the previous iterate's steps, which only ``accept_iterate`` advances, and that of a trial with
+        the current iterate's: the previous ones once the trial is accepted."""
+        self._respond(steps, dt, iterate)
+        self.pool.evaluate(candidate_count=self._candidate_count)
+        self._count_evaluation()
+
+    def match(self, steps, dt):
+        """Respond to the refreshed pairs at the iterate ``steps``, the last trial, and compare their contacts with the
+        pool's (``_ContactPool.match``)."""
+        self._respond(steps, dt, True)
+        self.pool.match(self._candidate_count)
+
+    def reuse(self):
+        """Count the last evaluation again, as that of the same steps with the refreshed pairs (``match`` succeeded)."""
+        self._count_evaluation()
+
+    def _count_evaluation(self):
+        self.evaluation_generation += 1
+        self._load_span = self._pair_span()
+        if not self.pool.lazy_force:
+            self._summary_generation = self.evaluation_generation
+        self.assembled_generation = -1
+
+    def _pair_span(self):
+        """The sort span of the loads: bounded by the frozen candidate count, as the pool's."""
+        count, capacity = self._candidate_count, self.pairs.size
+        return capacity if count is None else min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0
+
+    def _respond(self, steps, dt, iterate):
+        if iterate and self.iterate_steps.shape[0]:
             wp.copy(self.iterate_steps, steps)
+        before = self.previous_steps if iterate else self.iterate_steps
         buffers = (
             self.start,
             steps,
-            self.previous_steps,
+            before,
             self.triangles,
             self.triangle_owners,
             self.sample_area,
@@ -667,25 +696,16 @@ class _PointCloudContact:
             *self._load_sums.buffers(),
             *self.pool.buffers(),
         )
-        # Bound the diagnostic sort by the frozen candidate count, as the pool does.
-        count, capacity = self._candidate_count, self.pairs.size
-        span = capacity if count is None else min(capacity, 1 << (max(1, count) - 1).bit_length()) if count else 0
-        lazy = self.pool.lazy_force
+        span, lazy = self._pair_span(), self.pool.lazy_force
         self.graphs.run(
             "point_cloud_response",
             (float(dt), span, lazy),
             buffers,
-            lambda: self._evaluate(steps, dt, None if lazy else span),
+            lambda: self._evaluate(steps, before, dt, None if lazy else span),
             warmup=False,
         )
-        self.pool.evaluate(candidate_count=self._candidate_count)
-        self.evaluation_generation += 1
-        self._load_span = span
-        if not lazy:
-            self._summary_generation = self.evaluation_generation
-        self.assembled_generation = -1
 
-    def _evaluate(self, steps, dt, load_span):
+    def _evaluate(self, steps, before, dt, load_span):
         """Respond to the pairs, and sum their loads over ``load_span`` slots unless it is None."""
         wp.copy(self.flags, self.query_flags)
         self._summary_counts.zero_()
@@ -695,7 +715,7 @@ class _PointCloudContact:
             [
                 self.start,
                 steps,
-                self.previous_steps,
+                before,
                 self.triangles,
                 self.triangle_owners,
                 self.sample_area,

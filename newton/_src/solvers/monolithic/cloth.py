@@ -109,11 +109,13 @@ def _kernels(dtype):
         materials: wp.array2d[dtype],
         owners: wp.array[int],
         build_tangent: bool,
+        defer_tangent: bool,
         energy: wp.array2d[dtype],
         residual: wp.array2d[dtype],
         rounding: wp.array2d[dtype],
         tangent: wp.array3d[dtype],
         flags: wp.array[int],
+        tangent_flags: wp.array[int],
     ):
         face = wp.tid()
         # The energy is translation invariant; place the stencil relative to its
@@ -208,6 +210,7 @@ def _kernels(dtype):
             dj[a] = wp.dot(n, dn[a])
         h = mat6()
         vectors = mat6()
+        projected = build_tangent
         if build_tangent:
             for a in range(6):
                 vectors[a, a] = dtype(1.0)
@@ -258,8 +261,12 @@ def _kernels(dtype):
                 for b in range(a + 1, 6):
                     off_max = wp.max(off_max, wp.abs(h[a, b]))
             if not wp.isfinite(diagonal_scale) or off_max > dtype(1e-6) * diagonal_scale:
-                wp.atomic_max(flags, owners[face], 2)
-                return
+                if not defer_tangent:
+                    wp.atomic_max(flags, owners[face], 2)
+                    return
+                # Energy and residual need no tangent: they are still written, and the face keeps its old tangent.
+                wp.atomic_max(tangent_flags, owners[face], 1)
+                projected = False
         curvature_value, _unused = curvature(p, points_type())
         s = strain(curvature_value - reference_curvature[face], transform)
         stress = beta * s + alpha * (s[0] + s[1]) * vec(dtype(1.0), dtype(1.0), dtype(0.0))
@@ -308,7 +315,7 @@ def _kernels(dtype):
                     mapping[k + 3, column] = dg[k]
             residual[face, column] = area * value
             rounding[face, column] = area * (wp.abs(value) + bending_bound)
-        if build_tangent:
+        if projected:
             for a in range(18):
                 for bcol in range(a, 18):
                     value = alpha * (jac[0, a] + jac[1, a]) * (jac[0, bcol] + jac[1, bcol])
@@ -331,7 +338,7 @@ class ClothObjective:
     """Own per-face native residuals and full shell tangents.
 
     ``owners`` names the sheet of each face when one objective holds several; each sheet has its own entry of
-    ``flags``.
+    ``flags`` and ``tangent_flags`` (a failed projection that ``evaluate`` was asked to defer).
     """
 
     def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device, owners=None):
@@ -369,21 +376,25 @@ class ClothObjective:
         self.rounding = wp.zeros((count, 18), dtype=dtype, device=device)
         self.tangent = wp.zeros((count, 18, 18), dtype=dtype, device=device)
         self.flags = wp.zeros(int(owners.max(initial=0)) + 1, dtype=int, device=device)
+        self.tangent_flags = wp.zeros_like(self.flags)
         self.kernel = _kernels(dtype)
         self._no_step = None
 
-    def evaluate(self, positions, *, build_tangent=True, step=None):
+    def evaluate(self, positions, *, build_tangent=True, defer_tangent=False, step=None):
         """Overwrite element data without changing any reference quantity.
 
         With ``step``, the configuration is ``positions + step``: the step-start
         positions and the exact step displacement are combined only in
-        stencil-relative differences.
+        stencil-relative differences. With ``defer_tangent`` a tangent whose
+        projection fails sets ``tangent_flags`` instead of failing the
+        evaluation.
         """
         if step is None:
             if self._no_step is None or self._no_step.size != positions.size:
                 self._no_step = wp.zeros_like(positions)
             step = self._no_step
         self.flags.zero_()
+        self.tangent_flags.zero_()
         wp.launch(
             self.kernel,
             self.stencils.shape[0],
@@ -397,11 +408,13 @@ class ClothObjective:
                 self.materials,
                 self.owners,
                 build_tangent,
+                defer_tangent,
                 self.energy,
                 self.residual,
                 self.rounding,
                 self.tangent,
                 self.flags,
+                self.tangent_flags,
             ],
             device=self.device,
         )

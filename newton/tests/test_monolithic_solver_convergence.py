@@ -201,22 +201,37 @@ def _bound_within_tolerance(test, name, build, device):
     assessed; returns whether the cable operator's terms joined a bound."""
     run, state, control, dt, steps = build(device, "fp32")[:5]
     problem, criterion = run._problem, run._criterion
-    evaluate, update, freeze, assess = problem.evaluate, criterion.update, criterion.freeze_reference, problem.assess
+    evaluate, accepted, assess = problem.evaluate, problem.evaluate_accepted, problem.assess
+    update, freeze = criterion.update, criterion.freeze_reference
     pending, compared, operator = {}, [0], [False]
 
-    def judged_evaluate(state_, dt_, *, build_tangent, check_physical_bound=False):
-        result = evaluate(state_, dt_, build_tangent=build_tangent, check_physical_bound=check_physical_bound)
+    def compare(work):
+        operator[0] |= bool(work)
+        magnitude = (work[1] if work else run._complete_a).numpy().copy()
+        physical, residual = criterion.physical.numpy().copy(), run._complete_r.numpy().copy()
+        # The bound's verdict is the host's judgement of the residual the evaluation returns.
+        allowance = criterion.noise.numpy() * magnitude
+        inside = bool((np.isfinite(allowance) & (np.abs(residual) <= np.maximum(physical, allowance))).all())
+        test.assertIs(problem.meets_physical_bound, inside, name)
+        pending.update(count=run._evaluation_count, magnitude=magnitude, physical=physical, residual=residual)
+
+    def judged_evaluate(state_, dt_, *, build_tangent, iterate=None, check_physical_bound=False):
+        result = evaluate(
+            state_, dt_, build_tangent=build_tangent, iterate=iterate, check_physical_bound=check_physical_bound
+        )
         pending.clear()
         work = problem._bound_work
-        if problem._physical_bound and build_tangent and (check_physical_bound or not work):
-            operator[0] |= bool(work)
-            magnitude = (work[1] if work else run._complete_a).numpy().copy()
-            physical, residual = criterion.physical.numpy().copy(), run._complete_r.numpy().copy()
-            # The bound's verdict is the host's judgement of the residual the evaluation returns.
-            allowance = criterion.noise.numpy() * magnitude
-            inside = bool((np.isfinite(allowance) & (np.abs(residual) <= np.maximum(physical, allowance))).all())
-            test.assertIs(problem.meets_physical_bound, inside, name)
-            pending.update(count=run._evaluation_count, magnitude=magnitude, physical=physical, residual=residual)
+        iterate = build_tangent if iterate is None else iterate
+        if problem._physical_bound and iterate and (check_physical_bound or not work):
+            compare(work)
+        return result
+
+    def judged_accepted(dt_, **options):
+        result = accepted(dt_, **options)
+        if problem._physical_bound and pending.get("count") != run._evaluation_count and not problem._bound_work:
+            # The evaluation of an accepted trial was kept (cloth scenes): its bound is judged now.
+            pending.clear()
+            compare(())
         return result
 
     def assessed(residual, reference):
@@ -249,6 +264,7 @@ def _bound_within_tolerance(test, name, build, device):
 
     with (
         patch.object(problem, "evaluate", judged_evaluate),
+        patch.object(problem, "evaluate_accepted", judged_accepted),
         patch.object(problem, "assess", assessed),
         patch.object(criterion, "update", judged_update),
         patch.object(criterion, "freeze_reference", frozen),

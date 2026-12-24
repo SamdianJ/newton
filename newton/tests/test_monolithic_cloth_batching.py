@@ -235,13 +235,25 @@ def test_state_geometry_limits(test, device):
         fixed = states._fixed_positions.numpy()
         # A flat sheet whose first triangle has two sides of 0.1: the sine of its narrow angle and its area over the
         # reference area are both height / 0.1, against the limit 1e-8.
-        for height, error in ((2e-9, None), (0.5e-9, 1)):
+        cases = [
+            (f"height {height}", [[0, 0, 0], [0.1, -height, 0], [0, 0.1, 0], [0.1, 0, 0]], error)
+            for height, error in ((2e-9, None), (0.5e-9, 1))
+        ]
+        # Every coordinate is exact in FP32 and the sine is 1.19e-8, but the two products of the triangle's area round
+        # to one FP32 value: only FP64 tells it from a collapsed one.
+        one = 2**23
+        b_, d_ = (np.array(v) * 2.0**-26 for v in ((one + 1, one, 0), (1.25 * one + 1, 1.25 * one, 0)))
+        narrow, wide = np.float32(b_), np.float32(d_)
+        test.assertEqual(narrow[0] * wide[1], narrow[1] * wide[0])
+        test.assertGreater((b_[0] * d_[1] - b_[1] * d_[0]) / np.linalg.norm(b_) / np.linalg.norm(d_), 1e-8)
+        cases.append(("FP32 cannot resolve", [[0, 0, 0], b_, [0, 0.1, 0], d_], None))
+        for name, corners, error in cases:
             positions = reference.copy()
-            positions[[a, b, c, d]] = [[0, 0, 0], [0.1, -height, 0], [0, 0.1, 0], [0.1, 0, 0]]
+            positions[[a, b, c, d]] = corners
             state.particle_q.assign(positions)
             state._monolithic_coupled.bound_x.assign(positions)
             states._fixed_positions.assign(positions[states._fixed_ids.numpy()])
-            with test.subTest(precision=precision, height=height):
+            with test.subTest(precision=precision, name=name):
                 if error is None:
                     states.validate(state)
                 else:
