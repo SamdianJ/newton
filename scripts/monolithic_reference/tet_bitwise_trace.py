@@ -697,6 +697,7 @@ PR_FAMILY_MODULES = {
     "cable-contact": ("run_cable_contact", "cable_contact_criteria"),
     "admittance-gripper": ("run_admittance_gripper",),
     "rigid-stack": ("run_rigid_stack", "rigid_stack_scene"),
+    "tet-stress": ("run_tet_stress", "tet_stress_criteria", "tet_stress_scenes"),
 }
 _FLOATING_MODULES = ("floating_hand_scenes", "retained_assets", "floating_hand_criteria")
 SCENE_MODULES = {
