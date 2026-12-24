@@ -46,7 +46,7 @@ wp.set_module_options(
     {"enable_backward": False} | {k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS}
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -271,6 +271,23 @@ _FIELDS = {
         "tet number k of each element (the tet actor's source_index; tet bodies are numbered by their smallest particle id)",
         "solver._actors.element_tet",
         "a tet is present",
+    ),
+    "tet_fixed_particles": (
+        "static",
+        "1",
+        "particle",
+        "particle ids of the fixed tet vertices (inv_mass 0), which follow the tet control's targets",
+        "solver._tet_prescribed",
+        "a fixed tet vertex is present",
+    ),
+    "tet_target_position": (
+        "last_evaluation",
+        "m",
+        "world",
+        "targets of the fixed tet vertices in the last step, in solver precision and the order of "
+        "tet_fixed_particles; the Model positions in a step without a tet control",
+        "solver._particle_target_x",
+        "role == published and a fixed tet vertex is present",
     ),
     "contact_identity": (
         "last_evaluation",
@@ -700,6 +717,19 @@ def capture(solver, state, fields=None):
             absent["tet_element_tet"] = "no tet actor"
         else:
             arrays["tet_element_tet"] = np.array(solver._actors.element_tet, dtype=np.int32)
+    fixed_tet = np.flatnonzero(solver._tet_prescribed_host).astype(np.int32)
+    if want("tet_fixed_particles"):
+        if not fixed_tet.size:
+            absent["tet_fixed_particles"] = "no fixed tet vertex"
+        else:
+            arrays["tet_fixed_particles"] = fixed_tet
+    if want("tet_target_position"):
+        if not fixed_tet.size:
+            absent["tet_target_position"] = "no fixed tet vertex"
+        elif not evaluated:
+            absent["tet_target_position"] = unevaluated
+        else:
+            arrays["tet_target_position"] = read("solver._particle_target_x", solver._particle_target_x)[fixed_tet]
 
     contact_names = (
         "contact_identity",

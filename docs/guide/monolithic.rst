@@ -305,7 +305,7 @@ path, or when its first evaluation fails only the shape-contact geometry checks
 evaluation finite), the step restarts once from its start ``x_n``. The restart
 point is each actor's zero step: free coordinates return to their step-start
 values with zero increments and zero rates, prescribed coordinates (fixed cable
-vertices and angles) stay on their control targets, as in every trial, and
+vertices and angles, fixed tet vertices) stay on their control targets, as in every trial, and
 particles that no actor owns keep their step-start velocity. The relative
 tolerances of that step then refer to the residual at the restart point, which
 still carries the momentum that the prediction cancels, so they are looser than
@@ -711,6 +711,37 @@ uses the legacy sample path and produces no pair record, so a scene of tets and
 static shapes only (such as a stack or a bin) has none.
 Without ``tet_contact`` different tet bodies do not touch each other and
 overlapping bodies pass through each other (see `Contact between tet bodies`_).
+
+Moving boundaries of tet bodies
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fixed tet vertices (``particle_inv_mass`` 0) can follow per-step targets. With
+at least one fixed tet vertex, ``solver.create_control()`` adds
+``control._monolithic_tet.target_position``: one position [m] per particle, in
+the solver precision, initially the Model positions. Each step puts every fixed
+tet vertex exactly on its entry, in the inertial prediction, in every trial and
+after a restart from the step start, with the implicit Euler velocity
+``(target - x_n) / dt``. Their motion enters the elastic terms and, with
+``mass_mode="consistent"``, the inertia of the neighbouring free vertices. A
+step without the namespace targets the Model positions, so a scene without a tet
+control behaves as before. Every other entry must keep its Model position: a
+target off it, or a nonfinite target, makes the step raise ``ValueError``
+naming the lowest such particle, before the state changes.
+
+Like fixed cable vertices, fixed tet vertices are authenticated by the state's
+committed history (``bound_x``, ``bound_v``), not by their Model positions, so a
+checkpoint taken after the boundary moved loads and resumes bit for bit, and
+``reset_state`` accepts them wherever the state puts them; the next step moves
+them to that step's targets. ``inspection.capture`` exports the fixed vertices
+(``tet_fixed_particles``) and the last step's targets (``tet_target_position``).
+
+.. code-block:: python
+
+    control = solver.create_control()
+    target = model.particle_q.numpy()
+    target[tip] = turned_tip_positions  # tip: ids of fixed tet vertices
+    control._monolithic_tet.target_position.assign(target)
+    solver.step(state, state, control, dt=dt)
 
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

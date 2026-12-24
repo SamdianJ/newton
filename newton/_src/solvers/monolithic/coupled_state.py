@@ -31,6 +31,7 @@ class CoupledState(ArticulationState):
         floating=None,
         mimic=None,
         connections=None,
+        prescribed=None,
     ):
         self.mimic = mimic
         self.connections = connections
@@ -160,6 +161,9 @@ class CoupledState(ArticulationState):
         if materials is not None:
             for obj in materials.cable:
                 self.fixed[obj["particle_ids"]] = False
+        # Fixed tet vertices follow per-step targets (``control._monolithic_tet``) in the same way.
+        if prescribed is not None:
+            self.fixed[np.asarray(prescribed, dtype=bool)] = False
         self.fixed_positions = self.model.particle_q.numpy().astype(kinematics.numpy_dtype)[self.fixed].copy()
         self._fixed_ids = wp.array(np.flatnonzero(self.fixed), dtype=int, device=self.device)
         self._fixed_positions = wp.array(self.fixed_positions, dtype=self.vector, device=self.device)

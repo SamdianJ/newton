@@ -63,6 +63,39 @@ def freeze_step_forces(
         force[i] = external + mass[i] * acceleration
 
 
+@wp.func
+def _place_on_target(
+    i: int,
+    xn: wp.array[Any],
+    target: wp.array[Any],
+    dt: Any,
+    out: wp.array[Any],
+    velocity: wp.array[Any],
+    displacement: wp.array[Any],
+):
+    """Put a fixed tet vertex exactly on its target, with the implicit Euler velocity (target - x_n) / dt."""
+    step = target[i] - xn[i]
+    displacement[i] = step
+    out[i] = target[i]
+    velocity[i] = step / dt
+
+
+@wp.kernel
+def place_prescribed(
+    xn: wp.array[Any],
+    target: wp.array[Any],
+    prescribed: wp.array[int],
+    dt_arg: Any,
+    out: wp.array[Any],
+    velocity: wp.array[Any],
+    displacement: wp.array[Any],
+):
+    """Put the fixed tet vertices on their targets and leave every other particle unchanged."""
+    i = wp.tid()
+    if prescribed[i] != 0:
+        _place_on_target(i, xn, target, scalar_value(dt_arg), out, velocity, displacement)
+
+
 @wp.kernel
 def particle_trial(
     accepted: wp.array[Any],
@@ -72,11 +105,15 @@ def particle_trial(
     x_start: int,
     alpha_arg: Any,
     dt_arg: Any,
+    target: wp.array[Any],
+    prescribed: wp.array[int],
     out: wp.array[Any],
     velocity: wp.array[Any],
     displacement: wp.array[Any],
 ):
-    """Advance the step displacement of dynamic tet particles; positions are formed once from it."""
+    """Advance the step displacement of dynamic tet particles; positions are formed once from it.
+
+    Fixed tet vertices (``prescribed``) sit on their targets in every trial."""
     alpha = scalar_value(alpha_arg)
     dt = scalar_value(dt_arg)
     i = wp.tid()
@@ -84,7 +121,9 @@ def particle_trial(
     out[i] = xn[i]
     velocity[i] = type(xn[0])(0.0)
     displacement[i] = type(xn[0])(0.0)
-    if j >= 0:
+    if prescribed[i] != 0:
+        _place_on_target(i, xn, target, dt, out, velocity, displacement)
+    elif j >= 0:
         delta = type(xn[0])(
             type(dt)(direction[x_start + 3 * j]),
             type(dt)(direction[x_start + 3 * j + 1]),
@@ -108,17 +147,21 @@ def particle_predict(
     vn: wp.array[Any],
     mapping: wp.array[int],
     dt_arg: Any,
+    target: wp.array[Any],
+    prescribed: wp.array[int],
     out: wp.array[Any],
     velocity: wp.array[Any],
     displacement: wp.array[Any],
 ):
-    """Predict the step displacement dt v_n of dynamic tet particles."""
+    """Predict the step displacement dt v_n of dynamic tet particles; fixed tet vertices go to their targets."""
     dt = scalar_value(dt_arg)
     i = wp.tid()
     out[i] = xn[i]
     velocity[i] = type(xn[0])(0.0)
     displacement[i] = type(xn[0])(0.0)
-    if mapping[i] >= 0:
+    if prescribed[i] != 0:
+        _place_on_target(i, xn, target, dt, out, velocity, displacement)
+    elif mapping[i] >= 0:
         step = dt * vn[i]
         displacement[i] = step
         out[i] = xn[i] + step
@@ -370,6 +413,7 @@ def _declare_overloads():
                 "direction": scalars,
                 "alpha_arg": scalars,
                 "dt_arg": scalars,
+                "target": vectors,
                 "out": vectors,
                 "velocity": vectors,
                 "displacement": vectors,
@@ -380,6 +424,18 @@ def _declare_overloads():
             {
                 "xn": vectors,
                 "vn": vectors,
+                "dt_arg": scalars,
+                "target": vectors,
+                "out": vectors,
+                "velocity": vectors,
+                "displacement": vectors,
+            },
+        )
+        wp.overload(
+            place_prescribed,
+            {
+                "xn": vectors,
+                "target": vectors,
                 "dt_arg": scalars,
                 "out": vectors,
                 "velocity": vectors,

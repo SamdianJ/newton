@@ -756,6 +756,20 @@ class TetProducer(_Producer):
             wp.copy(accepted.particle_q, state_in.particle_q)
             accepted.particle_qd.zero_()
             solver._displacement(accepted).zero_()
+            wp.launch(
+                kernels.place_prescribed,
+                solver.model.particle_count,
+                [
+                    state_in.particle_q,
+                    solver._particle_target_x,
+                    solver._tet_prescribed,
+                    solver._problem.dt,
+                    accepted.particle_q,
+                    accepted.particle_qd,
+                    solver._displacement(accepted),
+                ],
+                device=solver.model.device,
+            )
             return
         wp.launch(
             kernels.particle_predict,
@@ -765,6 +779,8 @@ class TetProducer(_Producer):
                 state_in.particle_qd,
                 solver._tet.mapping,
                 solver._problem.dt,
+                solver._particle_target_x,
+                solver._tet_prescribed,
                 accepted.particle_q,
                 accepted.particle_qd,
                 solver._displacement(accepted),
@@ -785,6 +801,7 @@ class TetProducer(_Producer):
                     model.tet_indices,
                     model.tet_poses,
                     solver._dtype(solver._guard),
+                    solver._tet_prescribed,
                     self.rejected_seeds,
                 ],
                 device=model.device,
@@ -792,7 +809,14 @@ class TetProducer(_Producer):
             wp.launch(
                 _limit_tet_seed,
                 model.particle_count,
-                [state_in.particle_q, dx, accepted.particle_q, accepted.particle_qd, self.rejected_seeds],
+                [
+                    state_in.particle_q,
+                    dx,
+                    accepted.particle_q,
+                    accepted.particle_qd,
+                    solver._tet_prescribed,
+                    self.rejected_seeds,
+                ],
                 device=model.device,
             )
 
@@ -808,6 +832,8 @@ class TetProducer(_Producer):
                 solver._layout.x_scalar_offset,
                 solver._problem.alpha,
                 solver._problem.dt,
+                solver._particle_target_x,
+                solver._tet_prescribed,
                 trial.particle_q,
                 trial.particle_qd,
                 solver._displacement(trial),
@@ -827,6 +853,7 @@ class TetProducer(_Producer):
             min_det_f_guard=solver._guard,
             displacement=solver._displacement(state),
             dt_buffer=solver._problem.dt,
+            fixed_target=solver._particle_target_x,
         )
         wp.launch(
             _scatter_values,
@@ -865,6 +892,7 @@ class TetProducer(_Producer):
             particle_q_n=solver._original.particle_q,
             particle_qd_n=solver._original.particle_qd,
             frozen_particle_f=solver._frozen_force,
+            fixed_target=solver._particle_target_x,
             dynamic_particle_ids=solver._tet.ids,
             particle_to_dynamic=solver._tet.mapping,
             residual_x=solver._tet_assembly_residual,
@@ -1028,7 +1056,7 @@ class CableProducer(_MaterialProducer):
             solver._accepted,
             self.steps(solver, solver._accepted),
             solver._delta,
-            solver._cable_target_x,
+            solver._particle_target_x,
             solver._cable_target_theta,
             0.0,
             solver._dt,
@@ -1043,7 +1071,7 @@ class CableProducer(_MaterialProducer):
             trial,
             self.steps(solver, trial),
             direction,
-            solver._cable_target_x,
+            solver._particle_target_x,
             solver._cable_target_theta,
             alpha,
             dt,

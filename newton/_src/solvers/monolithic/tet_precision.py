@@ -73,6 +73,14 @@ def _particles(
     parts[1, i] = external
 
 
+@wp.func
+def _seed_step(displacement: wp.array[Any], prescribed: wp.array[int], i: int, scale: Any):
+    """Displacement of vertex ``i`` in a seed shortened by ``scale``: fixed tet vertices keep their full step."""
+    if prescribed[i] != 0:
+        return displacement[i]
+    return scale * displacement[i]
+
+
 @wp.kernel
 def _reject_tet_seeds(
     xn: wp.array[Any],
@@ -80,23 +88,29 @@ def _reject_tet_seeds(
     indices: wp.array2d[int],
     poses: wp.array[wp.mat33],
     guard: Any,
+    prescribed: wp.array[int],
     rejected: wp.array[int],
 ):
-    """Reject a shared inertial seed if any element violates the objective's determinant guard."""
+    """Reject a shared inertial seed if any element violates the objective's determinant guard.
+
+    A shortened seed scales the free vertices' displacement only; fixed tet vertices stay on their targets."""
     e = wp.tid()
     a, b, c, d = indices[e, 0], indices[e, 1], indices[e, 2], indices[e, 3]
     rest = wp.matrix(poses[e], shape=(3, 3), dtype=type(guard))
     start = wp.matrix_from_cols(xn[b] - xn[a], xn[c] - xn[a], xn[d] - xn[a]) * rest
-    delta = (
-        wp.matrix_from_cols(
-            displacement[b] - displacement[a], displacement[c] - displacement[a], displacement[d] - displacement[a]
-        )
-        * rest
-    )
     mask = int(0)
     for level in range(4):
         scale = type(guard)(1.0) / type(guard)(1 << level)
-        det = wp.determinant(start + scale * delta)
+        da = _seed_step(displacement, prescribed, a, scale)
+        delta = (
+            wp.matrix_from_cols(
+                _seed_step(displacement, prescribed, b, scale) - da,
+                _seed_step(displacement, prescribed, c, scale) - da,
+                _seed_step(displacement, prescribed, d, scale) - da,
+            )
+            * rest
+        )
+        det = wp.determinant(start + delta)
         if not wp.isfinite(det) or det < guard:
             mask = mask | (1 << level)
     if mask:
@@ -109,11 +123,12 @@ def _limit_tet_seed(
     displacement: wp.array[Any],
     position: wp.array[Any],
     velocity: wp.array[Any],
+    prescribed: wp.array[int],
     rejected: wp.array[int],
 ):
     i = wp.tid()
     mask = rejected[0]
-    if mask == 0 or (mask & 1) == 0:
+    if mask == 0 or (mask & 1) == 0 or prescribed[i] != 0:
         return
     scale = type(xn[0][0])(0.0)
     for level in range(1, 4):
@@ -339,12 +354,28 @@ class TetObjective:
                     stacklevel=2,
                 )
 
-    def evaluate(self, x, xn, vn, forces, gravity, *, dt, min_det_f_guard=0.2, displacement=None, dt_buffer=None):
+    def evaluate(
+        self,
+        x,
+        xn,
+        vn,
+        forces,
+        gravity,
+        *,
+        dt,
+        min_det_f_guard=0.2,
+        displacement=None,
+        dt_buffer=None,
+        fixed_target=None,
+    ):
         """Evaluate directly in the selected dtype, without promoting a rounded residual.
 
         Inertia and element edges use the step displacement ``x - xn``. A caller
         that tracks it exactly passes ``displacement``; otherwise it is formed
-        from the rounded candidate positions ``x``.
+        from the rounded candidate positions ``x``. Fixed nodes must hold their
+        step-start position at rest; with ``fixed_target`` (one position per
+        particle) they must instead sit on their target, with any step-start
+        velocity, and their motion enters the inertia and the element edges.
         """
         if not math.isfinite(dt) or dt <= 0 or not math.isfinite(min_det_f_guard) or min_det_f_guard <= 0:
             raise ValueError("dt and detF guard must be finite and positive")
@@ -361,6 +392,7 @@ class TetObjective:
             (vn, self.vector, (self.model.particle_count,)),
             (forces, wp.vec3, (self.model.particle_count,)),
             (gravity, wp.vec3, self.model.gravity.shape),
+            *(() if fixed_target is None else ((fixed_target, self.vector, (self.model.particle_count,)),)),
         ):
             if not isinstance(value, wp.array) or (value.dtype, value.shape, value.device) != (
                 dtype,
@@ -380,7 +412,17 @@ class TetObjective:
         wp.launch(
             _validate_candidate_particles,
             (self.model.tet_count, 4),
-            [x, xn, vn, forces, physics.indices, self.mapping, self.flags],
+            [
+                x,
+                xn,
+                vn,
+                forces,
+                physics.indices,
+                self.mapping,
+                xn if fixed_target is None else fixed_target,
+                int(fixed_target is not None),
+                self.flags,
+            ],
             device=self.model.device,
         )
         wp.launch(
