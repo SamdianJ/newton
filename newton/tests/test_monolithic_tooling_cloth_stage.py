@@ -97,7 +97,7 @@ def write_stack(folder, *, crossing=(), support=1.0, method="point-cloud", devic
     recipe = json.loads((fixtures / "cloth_stack_sphere_v1.json").read_text())
     config = json.loads((fixtures / criteria.POINT_CLOUD).read_text()) if method != "off" else None
     sheet, faces = _grid(3, 3, 0.4, 0.4)
-    reference = np.vstack([sheet, sheet + [0, 0, 0.01]])
+    reference = np.vstack([sheet, sheet + np.array([0, 0, 0.01])])
     triangles = np.vstack([faces, faces + len(sheet)])
     owners, thickness = np.repeat([0, 1], len(faces)), np.full(len(triangles), 5e-4)
     masses = criteria.vertex_masses(reference, triangles, recipe["material"]["surface_density_kg_m2"])
