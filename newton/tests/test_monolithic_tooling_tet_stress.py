@@ -1371,6 +1371,25 @@ class TestTetStressRunnerContract(unittest.TestCase):
                 self.assertIn("phases", differing)
                 run_tet_stress.solver_settings(a)
 
+    def test_smoothstep_schedule(self):
+        recipe = {
+            "phases": [
+                {"name": "ramp", "steps": 4, "x": 2.0, "profile": "smoothstep"},
+                {"name": "hold", "steps": 2, "x": 2.0},
+            ]
+        }
+        values = [C.scheduled_value(recipe, "x", step) for step in range(0, 7)]
+        np.testing.assert_allclose(values, [0.0, 0.3125, 1.0, 1.6875, 2.0, 2.0, 2.0])
+        # The steps of a smoothstep ramp start and end below the linear rate 0.5 and peak above it.
+        steps = np.diff(values[:5])
+        self.assertLess(steps[0], 0.5)
+        self.assertLess(steps[-1], 0.5)
+        self.assertAlmostEqual(max(steps), 0.6875)
+        linear = {"phases": [{"name": "ramp", "steps": 4, "x": 2.0}]}
+        self.assertEqual([C.scheduled_value(linear, "x", s) for s in range(5)], [0.0, 0.5, 1.0, 1.5, 2.0])
+        with self.assertRaisesRegex(ValueError, "profile 'cubic'"):
+            C.scheduled_value({"phases": [{"name": "ramp", "steps": 2, "x": 1.0, "profile": "cubic"}]}, "x", 1)
+
     def test_recipe_solver_block(self):
         settings = run_tet_stress.solver_settings(
             {"solver": {"newton_max_iterations": 30, "tet_initial_guess": "feasible_velocity"}}

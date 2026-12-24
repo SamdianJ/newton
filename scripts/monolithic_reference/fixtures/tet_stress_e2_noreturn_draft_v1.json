@@ -2,7 +2,7 @@
   "schema_version": 1,
   "status": "draft",
   "scene": "E2",
-  "description": "P10d E2 negative control for the recovery gate (plan section 2): the E2 armadillo recipe with the hands kept at 1.5 x the arm span through the return and settle phases. Differs from tet_stress_e2_armadillo_draft_v1.json only in its phases (and status, description); judged against the tested E2-ref run. Draft until PR1 freezes it.",
+  "description": "P10d E2 negative control for the recovery gate (plan section 2): the E2 armadillo recipe with the hands kept at 1.5 x the arm span through the return and settle phases. Differs from tet_stress_e2_armadillo_draft_v1.json only in its phases (and status, description); judged against the tested E2-ref run. Draft until PR1 freezes it. The stretch and return follow a smoothstep profile, as in the tested recipe.",
   "height_m": 0.5,
   "material": {
     "model": "smith_log_stabilized",
@@ -44,7 +44,8 @@
     {
       "name": "stretch",
       "steps": 100,
-      "span_factor": 1.5
+      "span_factor": 1.5,
+      "profile": "smoothstep"
     },
     {
       "name": "hold",
@@ -54,7 +55,8 @@
     {
       "name": "return",
       "steps": 100,
-      "span_factor": 1.5
+      "span_factor": 1.5,
+      "profile": "smoothstep"
     },
     {
       "name": "settle",

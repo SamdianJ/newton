@@ -345,13 +345,29 @@ def phase_windows(recipe):
     return windows
 
 
+PROFILES = ("linear", "smoothstep")
+
+
+def phase_fraction(phase, u):
+    """Fraction of a phase's change reached at ``u`` in [0, 1] of the phase: ``linear`` (the default) or
+    ``smoothstep`` 3u^2 - 2u^3, whose rate vanishes at both ends (no velocity jump of the targets)."""
+    profile = phase.get("profile", "linear")
+    if profile == "linear":
+        return u
+    if profile == "smoothstep":
+        return u * u * (3.0 - 2.0 * u)
+    raise ValueError(f"Phase {phase.get('name')!r} has profile {profile!r}; known: {list(PROFILES)}")
+
+
 def scheduled_value(recipe, key, step, initial=0.0):
-    """Piecewise-linear recipe schedule of ``key`` (each phase ramps from the previous end to its own end)."""
+    """Recipe schedule of ``key``: each phase moves from the previous end to its own end along its profile."""
     value = initial
     for _name, first, last, phase in phase_windows(recipe):
         end = float(phase[key])
         if step <= last:
-            return value + (end - value) * (step - first + 1) / (last - first + 1) if step >= first else value
+            if step < first:
+                return value
+            return value + (end - value) * phase_fraction(phase, (step - first + 1) / (last - first + 1))
         value = end
     return value
 
