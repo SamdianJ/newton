@@ -1,16 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Record a P10d tet stress run: a benchmark case (B) now, the twisting beam (E1) and armadillo (E2) with PR1.
+"""Record a P10d tet stress run: the twisting beam (E1), the armadillo (E2, E2-ref) or a benchmark case (B).
 
-    python -m scripts.monolithic_reference.run_tet_stress B --recipe <json> --case <id> \\
-        --precision fp32|fp64 --device <dev> [--graph] [--pcg-mode production|diagnostic] [--timing] \\
-        [--max-steps N] --output <new dir>
+    python -m scripts.monolithic_reference.run_tet_stress E1 --recipe <json> --cells NX NY NZ ...
+    python -m scripts.monolithic_reference.run_tet_stress E2|E2-ref --recipe <json> --mesh <key> ...
+    python -m scripts.monolithic_reference.run_tet_stress B --recipe <json> --case <id> ...
+        ... --precision fp32|fp64 --device <dev> [--graph] [--pcg-mode production|diagnostic] [--timing] \\
+        [--target recipe|static] [--max-steps N] --output <new dir>
 
-A B case holds its fixed vertices at the Model positions (a static pose such as a twisted beam end
-or displaced armadillo hands) and settles. Frames of the recipe's stride (and every phase end and the
-last step) store particle positions and velocities; every attempted step writes one row of Stats
-counters to ``steps.jsonl``. ``tet_stress_criteria`` reads this record; the runner judges nothing.
+E1 and E2 move their fixed vertices through the solver's tet control: before step s the runner sets the
+targets of the recipe schedule at s (``tet_stress_criteria.scheduled_value``): E1 turns the x = L end face
+to ``end_angle_rad`` about the beam axis, E2 shifts each hand rigidly outward to ``span_factor`` x the arm
+span. E2-ref runs the E2 recipe with the hands held at rest (the recovery reference); ``--target static``
+holds every fixed vertex at its Model position (the tracking negative control). A B case holds its fixed
+vertices at the Model positions (a static pose such as a twisted beam end or displaced armadillo hands)
+and settles. Frames of the recipe's stride (and every phase end and the last step) store particle
+positions and velocities; every attempted step writes one row of Stats counters and its target to
+``steps.jsonl``. ``tet_stress_criteria`` reads this record; the runner judges nothing.
 
 The manifest binds the run: ``feature_verdict.run_identity`` at the start and at the end (source,
 tree, code and input hashes), ``git status``, ``dirty.patch``, untracked file hashes, the recipe path
@@ -37,14 +44,52 @@ import newton
 from . import feature_verdict
 from .cloth_contact_run import _memory, _plain, publication, write_json
 from .run_tet_contact import step_row
-from .tet_stress_criteria import DEFAULT_PRECONDITIONER, frame_steps, parse_preconditioner, phase_windows
-from .tet_stress_scenes import BEAM_SIZE, armadillo, incompressible_cube, stiffness_contrast_cube, twisting_beam
+from .tet_stress_criteria import (
+    DEFAULT_PRECONDITIONER,
+    frame_steps,
+    parse_preconditioner,
+    phase_windows,
+    recipe_material,
+    scheduled_value,
+)
+from .tet_stress_scenes import (
+    BEAM_SIZE,
+    armadillo,
+    armadillo_targets,
+    beam_targets,
+    incompressible_cube,
+    stiffness_contrast_cube,
+    twisting_beam,
+)
 
 SOURCE = Path(__file__).resolve().parents[2]
 ASSET_ROOT = SOURCE / "asset/monolithic"
+# Optional scene parameters of a case specification, by builder: specification key -> builder argument.
+SCENE_PARAMETERS = {
+    "twisting_beam": {"mu_pa": "mu", "lambda_pa": "lam", "particle_radius_m": "particle_radius"},
+    "armadillo": {
+        "height_m": "height",
+        "young_pa": "young",
+        "poisson": "poisson",
+        "gravity_z_m_s2": "gravity",
+        "feet_fraction": "feet_fraction",
+        "hand_fraction": "hand_fraction",
+        "shoulder": "shoulder",
+    },
+}
+
+
+def _parameters(builder, spec):
+    return {name: float(spec[key]) for key, name in SCENE_PARAMETERS.get(builder, {}).items() if key in spec}
+
+
 BUILDERS = {
     "twisting_beam": lambda spec, options: twisting_beam(
-        spec["cells"], angle=float(spec.get("angle_rad", 0.0)), size=tuple(spec.get("size_m", BEAM_SIZE)), **options
+        spec["cells"],
+        angle=float(spec.get("angle_rad", 0.0)),
+        size=tuple(spec.get("size_m", BEAM_SIZE)),
+        **_parameters("twisting_beam", spec),
+        **options,
     ),
     "stiffness_contrast_cube": lambda spec, options: stiffness_contrast_cube(
         spec["cells"], ratio=float(spec["ratio"]), **options
@@ -53,7 +98,10 @@ BUILDERS = {
         spec["cells"], poisson=float(spec["poisson"]), **options
     ),
     "armadillo": lambda spec, options: armadillo(
-        ASSET_ROOT / spec["mesh_path"], span_factor=float(spec.get("span_factor", 1.0)), **options
+        ASSET_ROOT / spec["mesh_path"],
+        span_factor=float(spec.get("span_factor", 1.0)),
+        **_parameters("armadillo", spec),
+        **options,
     ),
 }
 
@@ -181,14 +229,64 @@ def finite_publication(label, frame):
     return "HARD_FAILURE", f"Nonfinite particle state after a {label} step"
 
 
+def _scene_spec(recipe, args):
+    """The builder specification of an E1 or E2 run: the recipe geometry, material, sets and step size."""
+    model, mu, lam = recipe_material(recipe)
+    if (recipe.get("solver") or {}).get("material_model", model) != model:
+        raise ValueError(f"Recipe {args.recipe} solves with another material model than its material {model}")
+    gravity = [float(g) for g in recipe.get("gravity_m_s2", (0.0, 0.0, 0.0))]
+    spec = {"density": float(recipe["material"]["density_kg_m3"]), "dt": float(recipe["dt_s"])}
+    if args.scene == "E1":
+        if args.mesh is not None or args.cells is None:
+            raise ValueError("E1 takes --cells and no --mesh")
+        cells = [int(c) for c in args.cells]
+        if cells not in [[int(c) for c in listed] for listed in recipe.get("cells") or []]:
+            raise ValueError(f"Recipe {args.recipe} has no beam cells {cells}; cells: {recipe.get('cells')}")
+        if gravity != [0.0, 0.0, 0.0]:
+            raise ValueError(f"The twisting beam has no gravity; recipe {args.recipe} sets {gravity}")
+        spec.update(
+            builder="twisting_beam",
+            cells=cells,
+            size_m=[float(v) for v in recipe["size_m"]],
+            mu_pa=mu,
+            lambda_pa=lam,
+            particle_radius_m=float(recipe.get("particle_radius_m", 0.001)),
+        )
+        return spec
+    if args.cells is not None or args.mesh not in (recipe.get("meshes") or {}):
+        raise ValueError(f"{args.scene} takes --mesh, one of {sorted(recipe.get('meshes') or {})}, and no --cells")
+    if gravity[:2] != [0.0, 0.0]:
+        raise ValueError(f"The armadillo takes gravity along z only; recipe {args.recipe} sets {gravity}")
+    material, sets = recipe["material"], recipe.get("sets") or {}
+    if "young_pa" not in material:
+        raise ValueError(f"Recipe {args.recipe} must give the armadillo material as young_pa and poisson")
+    if float(recipe.get("particle_radius_m", 0.001)) != 0.001:
+        raise ValueError("The armadillo mesh builder uses a particle radius of 0.001 m")
+    mesh = recipe["meshes"][args.mesh]
+    spec.update(
+        builder="armadillo",
+        mesh=args.mesh,
+        mesh_path=mesh["path"],
+        mesh_sha256=mesh["sha256"],
+        height_m=float(recipe["height_m"]),
+        young_pa=float(material["young_pa"]),
+        poisson=float(material["poisson"]),
+        gravity_z_m_s2=gravity[2],
+        **{key: float(sets[key]) for key in ("feet_fraction", "hand_fraction", "shoulder") if key in sets},
+    )
+    return spec
+
+
 def resolve_case(recipe, args):
     """The scene builder's specification and the planned steps of this run."""
+    expected = "E2" if args.scene == "E2-ref" else args.scene
+    if recipe.get("scene") != expected:
+        raise ValueError(f"Recipe {args.recipe} is for scene {recipe.get('scene')!r}, not {expected}")
     if args.scene != "B":
-        raise NotImplementedError(
-            f"{args.scene} needs the tet moving boundary (P10d PR1); this runner records B cases only"
-        )
-    if recipe.get("scene") != "B":
-        raise ValueError(f"Recipe {args.recipe} is for scene {recipe.get('scene')!r}, not B")
+        windows = phase_windows(recipe)
+        if not windows:
+            raise ValueError(f"Recipe {args.recipe} has no phases")
+        return _scene_spec(recipe, args), windows[-1][2]
     if args.case not in (recipe.get("cases") or {}):
         raise ValueError(f"Recipe {args.recipe} has no case {args.case!r}; cases: {sorted(recipe.get('cases') or {})}")
     spec = dict(recipe["cases"][args.case])
@@ -200,13 +298,33 @@ def resolve_case(recipe, args):
     return spec, int(spec["steps"])
 
 
+def target_schedule(scene, recipe, args):
+    """Return ``(targets, value)`` for this run: ``targets(step)`` gives the step's per-particle targets [m] (None
+    keeps the Model positions of a B case) and ``value(step)`` the scheduled quantity recorded with the step."""
+    if args.scene == "B":
+        return (lambda _step: None), (lambda _step: None)
+    if args.scene == "E1":
+        key, place, initial = "end_angle_rad", beam_targets, 0.0
+    else:
+        key, place, initial = "span_factor", armadillo_targets, 1.0
+    held = args.target == "static" or args.scene == "E2-ref"
+    still = scene.model_positions()
+
+    def value(step):
+        return {key: initial if held else scheduled_value(recipe, key, step, initial=initial)}
+
+    if args.target == "static":
+        return (lambda _step: still), value
+    return (lambda step: place(scene, value(step)[key])), value
+
+
 def execute(args):
     """Run one case, keeping every attempt, publication and failure."""
     if args.max_steps is not None and args.max_steps < 1:
         raise ValueError("Requested steps must be positive")
     if args.graph and not str(args.device).startswith("cuda"):
         raise ValueError("--graph requires a CUDA device")
-    if args.target != "recipe" and args.scene == "B":
+    if args.target != "recipe" and args.scene not in ("E1", "E2"):
         raise ValueError("--target static applies to E1 and E2 only")
     preconditioner = parse_preconditioner(args.preconditioner)
     if preconditioner != DEFAULT_PRECONDITIONER:
@@ -262,6 +380,13 @@ def execute(args):
             "newton": newton.__file__,
         },
         "frames": "particle_q, particle_qd at step 0, every multiple of frame_stride, every phase end, last step",
+        "targets": {
+            "B": "fixed vertices at their Model positions",
+            "E1": "x = L face at the scheduled end_angle_rad about the beam axis, x = 0 face at rest",
+            "E2": "hands shifted rigidly along x to the scheduled span_factor, feet at rest",
+            "E2-ref": "hands and feet at rest",
+        }[args.scene]
+        + ("; --target static: every fixed vertex at its Model position" if args.target == "static" else ""),
     }
     write_json(args.output / "manifest.json", manifest)
     solver = recipe.get("solver") or {}
@@ -323,6 +448,7 @@ def execute(args):
             write_json(args.output / "manifest.json", manifest)
             np.savez_compressed(args.output / "topology.npz", **_topology(scene, spec))
             np.savez_compressed(args.output / "initial.npz", **_frame(scene, 0))
+            targets, scheduled = target_schedule(scene, recipe, args)
             stop = min(args.max_steps or planned, planned)
             wp.synchronize_device(scene.model.device)
             rollout_start, stage = time.perf_counter(), "rollout"
@@ -332,6 +458,9 @@ def execute(args):
                     previous = scene.solver.last_stats.step_generation
                     before = scene.steps
                     step_error = None
+                    goal = targets(before + 1)
+                    if goal is not None:
+                        scene.set_targets(goal)
                     start = time.perf_counter()
                     try:
                         scene.step()
@@ -347,6 +476,7 @@ def execute(args):
                         "status": stats.status,
                         "failure_reason": stats.failure_reason,
                         "step_seconds": elapsed,
+                        "target": scheduled(before + 1),
                     }
                     if timer is not None:
                         row.update(timer.take())

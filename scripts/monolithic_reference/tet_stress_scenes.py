@@ -6,7 +6,9 @@
 Each builder returns a :class:`TetStressScene` that owns one Model, one ``SolverMonolithic`` and its
 state. Fixed vertices have zero mass; the solver holds them at their Model positions. A static pose
 (a twisted beam end, displaced armadillo hands) is therefore set through the Model positions while the
-rest shape stays in the tet poses. Moving targets are not part of this module.
+rest shape stays in the tet poses. A moving boundary (E1, E2) is driven through the solver's tet control
+``control._monolithic_tet.target_position``, which the scene creates; ``beam_targets`` and
+``armadillo_targets`` give the scheduled positions.
 """
 
 from pathlib import Path
@@ -46,8 +48,9 @@ def twist_about_x(points, angles, center):
 class TetStressScene:
     """Own one tet scene: Model, solver, state and control.
 
-    ``start`` gives the Model positions (fixed vertices stay there); the builder's tet poses keep the
-    rest shape. Masses are the consistent-mass row sums, as in ``tet_benchmarks.TetBenchmark``.
+    ``start`` gives the Model positions (fixed vertices stay there unless the tet control moves them); the
+    builder's tet poses keep the rest shape. Masses are the consistent-mass row sums, as in
+    ``tet_benchmarks.TetBenchmark``.
     """
 
     def __init__(
@@ -103,6 +106,15 @@ class TetStressScene:
         self.control = self.solver.create_control()
         self.steps = 0
 
+    def set_targets(self, targets):
+        """Set the end positions [m] of the fixed vertices for the following steps.
+
+        ``targets`` holds one position per particle; every entry of a free vertex must equal its Model
+        position (the solver refuses the step otherwise).
+        """
+        native = np.float64 if self.solver.precision.value == "fp64" else np.float32
+        self.control._monolithic_tet.target_position.assign(np.asarray(targets, dtype=native))
+
     def step(self):
         """Advance one step and return the solver's step statistics."""
         self.solver.step(self.state, self.state, self.control, dt=self.dt)
@@ -112,6 +124,10 @@ class TetStressScene:
     def positions(self):
         """Return native-precision particle positions [m]."""
         return self.state.particle_q.numpy().astype(float)
+
+    def model_positions(self):
+        """Return the Model particle positions [m] (the targets of a step that moves nothing)."""
+        return self.model.particle_q.numpy().astype(float)
 
 
 def twisting_beam(
@@ -157,6 +173,15 @@ def twisting_beam(
     scene = TetStressScene(builder, start, root | tip, density=density, dt=dt, **scene_options)
     scene.root, scene.tip, scene.size, scene.angle = root, tip, tuple(size), float(angle)
     return scene
+
+
+def beam_targets(scene, angle):
+    """Targets [m] of a twisting beam: the x = L face turned by ``angle`` [rad] about the beam axis, every other
+    particle at its Model position."""
+    out = scene.model_positions()
+    center = (0.5 * scene.size[1], 0.5 * scene.size[2])
+    out[scene.tip] = twist_about_x(out[scene.tip], np.full(int(scene.tip.sum()), float(angle)), center)
+    return out
 
 
 def load_tet_mesh(path):
@@ -296,6 +321,16 @@ def armadillo_stretch(rest, left, right, span_factor, *, shoulder=0.35):
     return p
 
 
+def armadillo_targets(scene, span_factor):
+    """Targets [m] of the armadillo: each hand shifted rigidly outward along x by (``span_factor`` - 1) x half
+    the rest arm span, every other particle at its Model position."""
+    out = scene.model_positions()
+    shift = (float(span_factor) - 1.0) * 0.5 * (scene.rest[:, 0].max() - scene.rest[:, 0].min())
+    out[scene.left, 0] -= shift
+    out[scene.right, 0] += shift
+    return out
+
+
 def armadillo(
     mesh,
     *,
@@ -306,20 +341,24 @@ def armadillo(
     poisson=0.3,
     dt=0.01,
     gravity=-9.81,
+    feet_fraction=0.04,
+    hand_fraction=0.08,
+    shoulder=0.35,
     **scene_options,
 ):
     """Build the armadillo with fixed feet and hands; the hands are held at ``span_factor`` x the arm span.
 
     ``mesh`` is a frozen ``.npz`` tet mesh. Each hand moves rigidly along x by half the span increase;
-    the arms between shoulder and hand start on a smooth blend of that shift (``armadillo_stretch``).
+    the arms between ``shoulder`` x the half span and the hand start on a smooth blend of that shift
+    (``armadillo_stretch``). The fractions select the vertex sets (``armadillo_sets``).
     """
     vertices, tets = load_tet_mesh(mesh)
     points = armadillo_frame(vertices, height=height)
-    feet, left, right = armadillo_sets(points)
+    feet, left, right = armadillo_sets(points, feet_fraction=feet_fraction, hand_fraction=hand_fraction)
     mu, lam = lame(young, poisson)
     builder = soft_mesh_builder(points, tets, density=density, mu=mu, lam=lam, gravity=(0.0, 0.0, gravity))
     rest = np.asarray(builder.particle_q, dtype=float)
-    start = armadillo_stretch(rest, left, right, span_factor)
+    start = armadillo_stretch(rest, left, right, span_factor, shoulder=shoulder)
     scene = TetStressScene(builder, start, feet | left | right, density=density, dt=dt, **scene_options)
     scene.feet, scene.left, scene.right, scene.span_factor = feet, left, right, float(span_factor)
     return scene

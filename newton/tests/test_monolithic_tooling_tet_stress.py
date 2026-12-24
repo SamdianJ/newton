@@ -5,6 +5,7 @@
 
 import copy
 import hashlib
+import importlib.util
 import itertools
 import json
 import subprocess
@@ -19,7 +20,7 @@ import warp as wp
 
 import newton
 from newton.solvers.experimental.monolithic import SolverMonolithic
-from scripts.monolithic_reference import feature_verdict, run_tet_stress, tet_benchmarks
+from scripts.monolithic_reference import feature_verdict, render_tet_stress, run_tet_stress, tet_benchmarks
 from scripts.monolithic_reference import tet_stress_criteria as C
 from scripts.monolithic_reference.tet_oracle import material
 from scripts.monolithic_reference.tet_stress_scenes import TetStressScene, twist_about_x
@@ -1327,11 +1328,6 @@ class TestTetStressRunnerContract(unittest.TestCase):
         args = run_tet_stress.parse_arguments(["B", "--recipe", "r.json", "--precision", "fp64", "--output", "o"])
         self.assertEqual(set(vars(args)), C.ARGUMENTS)
 
-    def test_runner_refuses_scenes_without_moving_boundary(self):
-        args = run_tet_stress.parse_arguments(["E1", "--recipe", "r.json", "--precision", "fp64", "--output", "o"])
-        with self.assertRaisesRegex(NotImplementedError, "moving boundary"):
-            run_tet_stress.resolve_case({"scene": "E1"}, args)
-
     def test_nonfinite_step_is_a_hard_failure(self):
         finite = {"x": np.zeros((2, 3)), "v": np.zeros((2, 3))}
         for label in ("CONVERGED", "STOPPED_ACCEPTED"):
@@ -1389,6 +1385,177 @@ class TestTetStressRunnerContract(unittest.TestCase):
                 )
                 record = feature_verdict.verdict("tet-stress", path, {"source_sha": "a", "precision": "fp32"})
                 self.assertEqual(record["status"], status, verdict)
+
+
+class TestTetStressRunner(unittest.TestCase):
+    """The runner drives E1 and E2 through the solver's tet control (CPU FP64, a few steps of small meshes)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.e1_recipe = root / "e1.json"
+        cls.e1_recipe.write_text(json.dumps({**E1_RECIPE, "phases": E1_RECIPE["phases"][:3]}))
+        # A box standing z up in the armadillo frame (raw y up): the end columns of its upper half are the hands.
+        builder = newton.ModelBuilder()
+        builder.add_soft_grid(
+            pos=wp.vec3(0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=4,
+            dim_y=4,
+            dim_z=1,
+            cell_x=0.025,
+            cell_y=0.025,
+            cell_z=0.025,
+            density=1000.0,
+            k_mu=1.0,
+            k_lambda=1.0,
+            k_damp=0.0,
+            add_surface_mesh_edges=False,
+        )
+        mesh = root / "box.npz"
+        np.savez(
+            mesh, vertices=np.asarray(builder.particle_q, float), tets=np.asarray(builder.tet_indices).reshape(-1, 4)
+        )
+        e2 = copy.deepcopy(E2_RECIPE)
+        e2["meshes"] = {"box": {"path": str(mesh), "sha256": hashlib.sha256(mesh.read_bytes()).hexdigest()}}
+        e2["phases"] = E2_RECIPE["phases"][:3]
+        cls.e2_recipe = root / "e2.json"
+        cls.e2_recipe.write_text(json.dumps(e2))
+        cls.runs = {}
+        for name, argv in (
+            ("e1", ["E1", "--recipe", str(cls.e1_recipe), "--cells", "4", "1", "1"]),
+            ("e1-static", ["E1", "--recipe", str(cls.e1_recipe), "--cells", "4", "1", "1", "--target", "static"]),
+            ("e2", ["E2", "--recipe", str(cls.e2_recipe), "--mesh", "box"]),
+            ("e2-ref", ["E2-ref", "--recipe", str(cls.e2_recipe), "--mesh", "box"]),
+        ):
+            output = root / name
+            arguments = [*argv, "--precision", "fp64", "--device", "cpu", "--output", str(output)]
+            with mock.patch("builtins.print"):
+                code = run_tet_stress.main(arguments)
+            cls.runs[name] = (code, C.load_run(output))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_of(self, name):
+        code, run = self.runs[name]
+        self.assertEqual(code, 0, run.summary)
+        self.assertEqual(run.summary["status"], "COMPLETE", run.summary)
+        self.assertEqual(run.summary["published_steps"], 6)
+        return run
+
+    def test_beam_end_follows_the_schedule(self):
+        run = self.run_of("e1")
+        recipe = json.loads(self.e1_recipe.read_text())
+        tip = np.asarray(run.topology["rest_positions"])[:, 0] > SIZE[0] - 1e-6
+        root = np.asarray(run.topology["rest_positions"])[:, 0] < 1e-6
+        start = run.frames["x"][0]
+        for step, x in zip(run.frames["step"][1:], run.frames["x"][1:], strict=True):
+            angle = C.scheduled_value(recipe, "end_angle_rad", int(step))
+            expected = twist_about_x(start[tip], np.full(int(tip.sum()), angle), CENTER)
+            np.testing.assert_array_equal(x[tip], expected)
+            np.testing.assert_array_equal(x[root], start[root])
+            row = run.steps[int(step) - 1]
+            self.assertEqual(row["target"], {"end_angle_rad": angle})
+        # The interior turns with the end: the mid-span section turned by a part of the end's angle.
+        rest = np.asarray(run.topology["rest_positions"], dtype=float)
+        middle = np.abs(rest[:, 0] - 0.5 * SIZE[0]) < 1e-6
+        x = run.frames["x"][-1]
+        turned = np.arctan2(x[middle, 2] - CENTER[1], x[middle, 1] - CENTER[0]) - np.arctan2(
+            rest[middle, 2] - CENTER[1], rest[middle, 1] - CENTER[0]
+        )
+        angle = C.scheduled_value(recipe, "end_angle_rad", 6)
+        self.assertTrue(np.all((turned > 0.2 * angle) & (turned < 0.8 * angle)), turned)
+
+    def test_static_target_holds_the_beam(self):
+        run = self.run_of("e1-static")
+        fixed = np.asarray(run.topology["fixed"], bool)
+        for x in run.frames["x"]:
+            np.testing.assert_array_equal(x[fixed], run.frames["x"][0][fixed])
+            # The free vertices stay at rest up to the Model's FP32 rounding of the rest shape.
+            np.testing.assert_allclose(x, run.frames["x"][0], rtol=0, atol=1.0e-8)
+        self.assertEqual({json.dumps(r["target"]) for r in run.steps}, {json.dumps({"end_angle_rad": 0.0})})
+        self.assertEqual(run.manifest["arguments"]["target"], "static")
+
+    def test_hands_follow_the_schedule(self):
+        recipe = json.loads(self.e2_recipe.read_text())
+        for name, held in (("e2", False), ("e2-ref", True)):
+            with self.subTest(run=name):
+                run = self.run_of(name)
+                rest = np.asarray(run.topology["rest_positions"], dtype=float)
+                left, right = (np.asarray(run.topology[k], bool) for k in ("left", "right"))
+                feet = np.asarray(run.topology["feet"], bool)
+                self.assertTrue(left.any() and right.any() and feet.any())
+                half = 0.5 * (rest[:, 0].max() - rest[:, 0].min())
+                start = run.frames["x"][0]
+                for step, x in zip(run.frames["step"][1:], run.frames["x"][1:], strict=True):
+                    factor = 1.0 if held else C.scheduled_value(recipe, "span_factor", int(step), initial=1.0)
+                    expected = start.copy()
+                    expected[left, 0] -= (factor - 1.0) * half
+                    expected[right, 0] += (factor - 1.0) * half
+                    hands = left | right
+                    np.testing.assert_array_equal(x[hands | feet], expected[hands | feet])
+                # The judge measures from the FP64 rest shape; the Model positions round it to FP32.
+                self.assertLess(C.hand_tracking(run, recipe, constant=1.0 if held else None), 1.0e-7)
+
+    def test_targets_need_a_moving_scene(self):
+        for argv, message in (
+            (["B", "--recipe", "r.json", "--target", "static"], "E1 and E2 only"),
+            (["E2-ref", "--recipe", "r.json", "--target", "static"], "E1 and E2 only"),
+        ):
+            args = run_tet_stress.parse_arguments([*argv, "--precision", "fp64", "--output", "o"])
+            with self.assertRaisesRegex(ValueError, message):
+                run_tet_stress.execute(args)
+
+    def test_cases_follow_the_recipe(self):
+        e1 = json.loads(self.e1_recipe.read_text())
+        args = run_tet_stress.parse_arguments(
+            ["E1", "--recipe", "r.json", "--cells", "4", "1", "1", "--precision", "fp64", "--output", "o"]
+        )
+        spec, planned = run_tet_stress.resolve_case(e1, args)
+        self.assertEqual(planned, 6)
+        self.assertEqual(
+            (spec["builder"], spec["cells"], spec["mu_pa"], spec["lambda_pa"], spec["dt"]),
+            ("twisting_beam", [4, 1, 1], 1.0e6, 0.0, 0.1),
+        )
+        for argv, recipe, message in (
+            (["E1", "--cells", "5", "1", "1"], e1, "no beam cells"),
+            (["E1", "--mesh", "box"], e1, "takes --cells"),
+            (["E2", "--mesh", "box"], e1, "not E2"),
+            (["E2", "--mesh", "other"], json.loads(self.e2_recipe.read_text()), "takes --mesh"),
+            (["E1", "--cells", "4", "1", "1"], {**e1, "gravity_m_s2": [0.0, 0.0, -9.81]}, "no gravity"),
+        ):
+            with self.subTest(argv=argv):
+                args = run_tet_stress.parse_arguments(
+                    [*argv, "--recipe", "r.json", "--precision", "fp64", "--output", "o"]
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    run_tet_stress.resolve_case(recipe, args)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def test_render_draws_the_recorded_frames(self):
+        run = self.run_of("e1")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "render"
+            index = render_tet_stress.render(
+                render_tet_stress.parse_arguments([str(run.directory), "--output", str(output), "--every", "4"])
+            )
+            self.assertEqual([image["step"] for image in index["images"]], [0, 4, 6])
+            for image in index["images"]:
+                data = (output / image["file"]).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(hashlib.sha256(data).hexdigest(), image["sha256"])
+            self.assertEqual(index["record_digests"], C.record_digests(run.directory))
+            self.assertLess(index["color_range"][0], index["color_range"][1])
+            with self.assertRaisesRegex(ValueError, "no recorded frame"):
+                render_tet_stress.render(
+                    render_tet_stress.parse_arguments(
+                        [str(run.directory), "--output", str(output / "x"), "--steps", "9"]
+                    )
+                )
 
 
 if __name__ == "__main__":
