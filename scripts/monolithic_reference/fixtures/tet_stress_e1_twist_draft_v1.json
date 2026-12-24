@@ -2,7 +2,7 @@
   "schema_version": 1,
   "status": "draft",
   "scene": "E1",
-  "description": "P10d E1 twisting beam (PRD section 5, plan D3-D5). Square 0.5 x 0.05 x 0.05 m beam, the frozen cantilever material; the x = 0 end face is held at rest and the x = L end face rigidly at the scheduled angle about the beam axis (y, z) = (b/2, c/2). small: ramp to 0.05 rad; small-hold: Saint-Venant torque at the end of the phase; ramp: two turns at about 2 degrees per step; hold. Draft until PR1 freezes it (plan section 7).",
+  "description": "P10d E1 twisting beam (PRD section 5, plan D3-D5). Square 0.5 x 0.05 x 0.05 m beam, the frozen cantilever material; the x = 0 end face is held at rest and the x = L end face rigidly at the scheduled angle about the beam axis (y, z) = (b/2, c/2). small: ramp to 0.05 rad; small-hold: Saint-Venant torque at the end of the phase; ramp: 1.25 turns (2.5 pi) at about 1.24 degrees per step; hold. The end angle stays below the twist buckling of every mesh: a bending perturbation decays at 8.5 rad on 20x2x2, 11.8 rad on 40x4x4 and 4 pi on 80x8x8, and grows at 4 pi on 40x4x4, where the 20x2x2 beam buckles near 9-10 rad (P10d PR-01 section 4). The feasible_velocity seed shortens an inverting inertial seed. Draft until PR1 freezes it (plan section 7).",
   "size_m": [
     0.5,
     0.05,
@@ -43,7 +43,8 @@
     "newton_max_iterations": 50,
     "linear_max_iterations": 1000,
     "publish_policy": "current_iterate",
-    "material_model": "smith_log_stabilized"
+    "material_model": "smith_log_stabilized",
+    "tet_initial_guess": "feasible_velocity"
   },
   "phases": [
     {
@@ -59,12 +60,12 @@
     {
       "name": "ramp",
       "steps": 360,
-      "end_angle_rad": 12.566370614359172
+      "end_angle_rad": 7.853981633974483
     },
     {
       "name": "hold",
       "steps": 100,
-      "end_angle_rad": 12.566370614359172
+      "end_angle_rad": 7.853981633974483
     }
   ]
 }

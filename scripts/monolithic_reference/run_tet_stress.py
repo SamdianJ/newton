@@ -298,6 +298,28 @@ def resolve_case(recipe, args):
     return spec, int(spec["steps"])
 
 
+SOLVER_KEYS = frozenset(
+    {"newton_max_iterations", "linear_max_iterations", "material_model", "publish_policy", "tet_initial_guess"}
+)
+
+
+def solver_settings(recipe):
+    """The scene's solver options from the recipe's ``solver`` block; an unknown key is an error."""
+    solver = recipe.get("solver") or {}
+    unknown = sorted(set(solver) - SOLVER_KEYS)
+    if unknown:
+        raise ValueError(f"Recipe solver block has unknown keys {unknown}; known: {sorted(SOLVER_KEYS)}")
+    settings = {
+        "newton_max_iterations": int(solver.get("newton_max_iterations", 50)),
+        "linear_max_iterations": int(solver.get("linear_max_iterations", 1000)),
+        "material_model": solver.get("material_model", "smith_log_stabilized"),
+        "publish_policy": solver.get("publish_policy", "current_iterate"),
+    }
+    if "tet_initial_guess" in solver:
+        settings["solver_options"] = {"tet_initial_guess": str(solver["tet_initial_guess"])}
+    return settings
+
+
 def target_schedule(scene, recipe, args):
     """Return ``(targets, value)`` for this run: ``targets(step)`` gives the step's per-particle targets [m] (None
     keeps the Model positions of a B case) and ``value(step)`` the scheduled quantity recorded with the step."""
@@ -389,16 +411,12 @@ def execute(args):
         + ("; --target static: every fixed vertex at its Model position" if args.target == "static" else ""),
     }
     write_json(args.output / "manifest.json", manifest)
-    solver = recipe.get("solver") or {}
     options = {
         "device": args.device,
         "precision": args.precision,
         "use_cuda_graph": args.graph,
         "pcg_mode": args.pcg_mode,
-        "newton_max_iterations": int(solver.get("newton_max_iterations", 50)),
-        "linear_max_iterations": int(solver.get("linear_max_iterations", 1000)),
-        "material_model": solver.get("material_model", "smith_log_stabilized"),
-        "publish_policy": solver.get("publish_policy", "current_iterate"),
+        **solver_settings(recipe),
     }
     for key in ("dt", "density"):
         if key in spec:
@@ -437,6 +455,7 @@ def execute(args):
                 device=str(scene.model.device),
                 solver_precision=scene.solver._precision.value,
                 solver_material_model=options["material_model"],
+                solver_tet_initial_guess=scene.solver._options.tet_initial_guess,
                 # The solver reports its preconditioner from P10d PR2 on; block Jacobi is the only one before.
                 solver_preconditioner=getattr(scene.solver, "preconditioner_config", None),
                 particle_count=int(scene.model.particle_count),

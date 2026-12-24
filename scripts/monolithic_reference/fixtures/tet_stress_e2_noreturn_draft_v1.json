@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "scene": "E2",
+  "description": "P10d E2 negative control for the recovery gate (plan section 2): the E2 armadillo recipe with the hands kept at 1.5 x the arm span through the return and settle phases. Differs from tet_stress_e2_armadillo_draft_v1.json only in its phases (and status, description); judged against the tested E2-ref run. Draft until PR1 freezes it.",
+  "height_m": 0.5,
+  "material": {
+    "model": "smith_log_stabilized",
+    "young_pa": 1000000.0,
+    "poisson": 0.3,
+    "density_kg_m3": 1000.0
+  },
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    -9.81
+  ],
+  "dt_s": 0.01,
+  "particle_radius_m": 0.001,
+  "frame_stride": 1,
+  "meshes": {
+    "10k": {
+      "path": "data/tet/armadillo/10k.npz",
+      "sha256": "ffc741ea978798d8e61a4a886e39fc30901d6712f803ffc56d012d82b778bf35"
+    },
+    "20k": {
+      "path": "data/tet/armadillo/20k.npz",
+      "sha256": "f6f78bb202fe6d8ee965b3d34a6de0f202b3d51a7aa9a3e5b0eed2a6066bf6e8"
+    }
+  },
+  "sets": {
+    "feet_fraction": 0.04,
+    "hand_fraction": 0.08,
+    "shoulder": 0.35
+  },
+  "solver": {
+    "newton_max_iterations": 50,
+    "linear_max_iterations": 1000,
+    "publish_policy": "current_iterate",
+    "material_model": "smith_log_stabilized",
+    "tet_initial_guess": "feasible_velocity"
+  },
+  "phases": [
+    {
+      "name": "stretch",
+      "steps": 100,
+      "span_factor": 1.5
+    },
+    {
+      "name": "hold",
+      "steps": 100,
+      "span_factor": 1.5
+    },
+    {
+      "name": "return",
+      "steps": 100,
+      "span_factor": 1.5
+    },
+    {
+      "name": "settle",
+      "steps": 200,
+      "span_factor": 1.5
+    }
+  ]
+}

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "status": "draft",
   "scene": "E2",
-  "description": "P10d E2 armadillo stretch and return (PRD section 5, plan D6). The armadillo stands z up with its feet (lowest 4 % of the height) fixed; both hands (upper-half vertices within 8 % of the span from each side) are pulled outward to 1.5 x the arm span, held, returned to rest and left to settle, under gravity. Recovery is judged against the E2-ref run of the same recipe whose hand targets stay at rest. Draft until PR1 freezes it.",
+  "description": "P10d E2 armadillo stretch and return (PRD section 5, plan D6). The armadillo stands z up with its feet (lowest 4 % of the height) fixed; both hands (upper-half vertices within 8 % of the span from each side) are pulled outward to 1.5 x the arm span, held, returned to rest and left to settle, under gravity. Recovery is judged against the E2-ref run of the same recipe whose hand targets stay at rest. The feasible_velocity seed shortens an inverting inertial seed (the 20k hands stop at the end of the stretch). Draft until PR1 freezes it.",
   "height_m": 0.5,
   "material": {
     "model": "smith_log_stabilized",
@@ -37,7 +37,8 @@
     "newton_max_iterations": 50,
     "linear_max_iterations": 1000,
     "publish_policy": "current_iterate",
-    "material_model": "smith_log_stabilized"
+    "material_model": "smith_log_stabilized",
+    "tet_initial_guess": "feasible_velocity"
   },
   "phases": [
     {

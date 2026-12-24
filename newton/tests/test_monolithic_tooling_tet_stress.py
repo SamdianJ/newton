@@ -1361,6 +1361,25 @@ class TestTetStressRunnerContract(unittest.TestCase):
             self.assertFalse(set(waivable) & C.TARGET_CONTROLS)
         e1 = json.loads((fixtures / "tet_stress_e1_twist_draft_v1.json").read_text())
         self.assertLessEqual(set(gates["reaction_balance"]["phases"]), {p for p, *_ in C.phase_windows(e1)})
+        # The negative-control variants differ from their tested recipe only where a variant may.
+        for variant, tested in (("e1_overtwist", "e1_twist"), ("e2_noreturn", "e2_armadillo")):
+            with self.subTest(variant=variant):
+                a = json.loads((fixtures / f"tet_stress_{variant}_draft_v1.json").read_text())
+                b = json.loads((fixtures / f"tet_stress_{tested}_draft_v1.json").read_text())
+                differing = {key for key in set(a) | set(b) if a.get(key) != b.get(key)}
+                self.assertLessEqual(differing, C.VARIANT_FIELDS | {"description"})
+                self.assertIn("phases", differing)
+                run_tet_stress.solver_settings(a)
+
+    def test_recipe_solver_block(self):
+        settings = run_tet_stress.solver_settings(
+            {"solver": {"newton_max_iterations": 30, "tet_initial_guess": "feasible_velocity"}}
+        )
+        self.assertEqual(settings["newton_max_iterations"], 30)
+        self.assertEqual(settings["solver_options"], {"tet_initial_guess": "feasible_velocity"})
+        self.assertNotIn("solver_options", run_tet_stress.solver_settings({}))
+        with self.assertRaisesRegex(ValueError, r"unknown keys \['newton_iterations'\]"):
+            run_tet_stress.solver_settings({"solver": {"newton_iterations": 30}})
 
     def test_feature_verdict_reads_tet_stress_criteria(self):
         with tempfile.TemporaryDirectory() as tmp:
