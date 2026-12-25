@@ -596,13 +596,14 @@ def _pcg_config(**kwargs):
     )
 
 
-def _ready_system(device, *, contact=True, heterogeneous=False, pcg_mode="diagnostic"):
+def _ready_system(device, *, contact=True, heterogeneous=False, pcg_mode="diagnostic", **workspace_options):
     workspace = MonolithicLinearWorkspace(
         MonolithicLinearLayout(2, 3),
         MonolithicLinearCapacities(256, 8, 2, 100, 102),
         wp.array([0, 1, 2], dtype=int, device=device),
         device=device,
         pcg_mode=pcg_mode,
+        **workspace_options,
     )
     generation = MonolithicLinearGeneration(1, 0, 1, 1)
     assembly = workspace.begin_assembly(generation)

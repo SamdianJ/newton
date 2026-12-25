@@ -45,6 +45,7 @@ from .linear_types import (
 )
 from .material_inputs import _MaterialInputs
 from .mimic import ScalarMimic, scalar_relations
+from .preconditioner_api import check_scene as check_preconditioner_scene
 from .problem import _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
@@ -386,6 +387,7 @@ class SolverMonolithic(SolverBase):
         pcg_initial_guess="zero",
         use_cuda_graph=False,
         precision=Precision.FP64,
+        preconditioner="block_jacobi",
         cloth_inputs=(),
         cloth_contact=None,
         cable_inputs=(),
@@ -421,6 +423,7 @@ class SolverMonolithic(SolverBase):
             pcg_initial_guess=pcg_initial_guess,
             use_cuda_graph=use_cuda_graph,
             precision=precision,
+            preconditioner=preconditioner,
         )
         policy = convergence.ConvergencePolicy()
         if residual_tolerances is not None:
@@ -445,6 +448,7 @@ class SolverMonolithic(SolverBase):
         )
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
+        check_preconditioner_scene(options.preconditioner, tet_count=model.tet_count, world_count=layout.world_count)
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
         self._articulation_actor = articulation_view(self._articulation_actors)
         # Every tet actor (one per connected tet body, contiguous rows in k order) shares one tet objective.
@@ -872,6 +876,7 @@ class SolverMonolithic(SolverBase):
             dtype=self._dtype,
             # Mimic leader rows take their rounding |B| |u| from per-triplet absolute values (P11).
             absolute_tangent=self._mimic is not None,
+            preconditioner=self._options.preconditioner,
         )
         self._linear._set_fixed_triplet_pattern(
             global_rows=global_rows,
@@ -1563,6 +1568,9 @@ class SolverMonolithic(SolverBase):
             "linear_iterations": 0,
             "linear_scheduled_slots": 0,
             "line_search_iterations": 0,
+            "factor_setup_count": 0,
+            "factor_failure_count": 0,
+            "preconditioner_applications": 0,
         }
         self._variational = {
             "globalization": self._globalization,
@@ -1645,7 +1653,7 @@ class SolverMonolithic(SolverBase):
                 converged=status == self.Status.SUCCESS and published,
                 rolled_back=not published,
                 step_generation=self._step_generation,
-                preconditioner_kind="actor_block",
+                preconditioner_kind=self._options.preconditioner.method,
                 q_block_count=k.tree_count,
                 variational=MappingProxyType(self._variational.copy()),
                 **self._metrics,
@@ -2298,3 +2306,8 @@ class SolverMonolithic(SolverBase):
     def pcg_mode(self) -> PCGMode:
         """Return the immutable experimental PCG observation policy."""
         return self._pcg_mode
+
+    @property
+    def preconditioner_config(self) -> dict:
+        """The particle block preconditioner, as ``{"method": ..., **parameters}`` (a copy)."""
+        return self._options.preconditioner.as_dict()

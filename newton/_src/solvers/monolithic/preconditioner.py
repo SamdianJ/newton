@@ -311,13 +311,7 @@ def _monolithic_preconditioner_matvec(workspace, x, y, z, alpha, beta) -> None:
         [workspace._rigid_cholesky, workspace.rigid_rows, x, workspace._preconditioned],
         device=workspace.device,
     )
-    if workspace.layout.dynamic_particle_count:
-        wp.launch(
-            _apply_x_preconditioner,
-            workspace.layout.dynamic_particle_count,
-            [workspace._x_cholesky, workspace.layout.x_scalar_offset, x, workspace._preconditioned],
-            device=workspace.device,
-        )
+    workspace._particle_preconditioner.apply(x, workspace._preconditioned)
     if workspace._cloth_preconditioner is not None:
         workspace._cloth_preconditioner.apply(x, workspace._preconditioned)
     if workspace._cable_preconditioner is not None:
@@ -369,7 +363,8 @@ def factor_actor_preconditioner(
                 matrix.values,
             )
             + (() if self._cable_preconditioner is None else self._cable_preconditioner.buffers())
-            + (() if self._cloth_preconditioner is None else self._cloth_preconditioner.buffers()),
+            + (() if self._cloth_preconditioner is None else self._cloth_preconditioner.buffers())
+            + self._particle_preconditioner.buffers(),
             lambda: self._factor_actor_device(pivot_tolerance),
         )
     status = self._read_status()
@@ -450,6 +445,8 @@ def _factor_actor_device(self, pivot_tolerance):
             [self._x_preconditioner, self._x_cholesky, tolerance, self._status],
             device=self.device,
         )
+    # After the particle Cholesky factors, which a particle preconditioner may build on.
+    self._particle_preconditioner.factor(self, pivot_tolerance)
 
 
 def _declare_overloads():

@@ -453,7 +453,7 @@ native root COM and rotation fields. Tet-tet contact adds 200 (see
 `Contact between tet bodies`_). Cross-layout and cross-precision
 checkpoint loads are rejected. The configuration identity covers every option
 that changes the solution, the resolved contact resources and the physical,
-material and SDF digests; PCG mode and CUDA graph use are excluded. CPU and
+material and SDF digests; PCG mode, CUDA graph use and the PCG preconditioner are excluded. CPU and
 CUDA resolve the same contact batch size, so checkpoints move between devices.
 Only the current schema loads: older schemas are not migrated, and checkpoints
 written before the current configuration version are rejected; start a new
@@ -711,6 +711,29 @@ uses the legacy sample path and produces no pair record, so a scene of tets and
 static shapes only (such as a stack or a bin) has none.
 Without ``tet_contact`` different tet bodies do not touch each other and
 overlapping bodies pass through each other (see `Contact between tet bodies`_).
+
+PCG preconditioner
+~~~~~~~~~~~~~~~~~~
+
+The experimental constructor parameter ``preconditioner`` selects how PCG
+preconditions the rows of the dynamic tet particles. It takes a method name or a
+dict with a ``"method"`` key and the method's parameters. ``"block_jacobi"``,
+the default and for now the only method, solves each particle's 3x3 diagonal
+block with its Cholesky factor. Articulation, FREE rigid, cloth and cable rows
+keep their own block factors under every method. An unknown method or parameter
+raises ``ValueError`` naming it at construction. Methods other than block Jacobi
+act on tetrahedra in one world, so a model without tetrahedra rejects them.
+
+``solver.preconditioner_config`` returns the option as a dict (a copy) and
+``Stats.preconditioner_kind`` names the method. ``Stats.factor_setup_count`` and
+``Stats.factor_failure_count`` count the step's factorizations and the failed
+ones (a nonpositive pivot raises the regularization, as before), and
+``Stats.preconditioner_applications`` counts the preconditioner applications
+that ran in the step's PCG solves, including the extra solves of constraint
+rows. Each entry of ``Stats.variational["linear_direction_attempts"]`` carries
+its own count. Like the PCG mode, the preconditioner changes how a direction is
+solved, not the problem: it is not part of the checkpoint identity, and a
+checkpoint loads into a solver with another method.
 
 Moving boundaries of tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

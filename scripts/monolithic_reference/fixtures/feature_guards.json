@@ -4610,6 +4610,51 @@
      "open_items": []
     }
    ]
+  },
+  {
+   "id": "linear-preconditioner-option",
+   "stage": "P10d",
+   "unit": {
+    "cpu": [
+     "TestPreconditionerInterface.test_applications_are_not_iterations_cpu",
+     "TestPreconditionerInterface.test_applications_count_what_ran_cpu",
+     "TestPreconditionerInterface.test_block_jacobi_meets_the_contract_cpu",
+     "TestPreconditionerInterface.test_checkpoint_restores_into_another_method_cpu",
+     "TestPreconditionerInterface.test_default_paths_launch_block_jacobi_cpu",
+     "TestPreconditionerInterface.test_invalid_options_are_refused",
+     "TestPreconditionerInterface.test_option_forms",
+     "TestPreconditionerInterface.test_option_forms_solve_alike_cpu",
+     "TestPreconditionerInterface.test_option_is_not_checkpoint_identity",
+     "TestPreconditionerInterface.test_scene_checks",
+     "TestPreconditionerInterface.test_solver_reports_the_option_cpu",
+     "TestPreconditionerInterface.test_stats_count_factors_and_applications_cpu",
+     "TestQuickRunner.test_preconditioner_runs_are_diagnostic",
+     "TestTetMatrix.test_matrix_requires_every_case_from_one_source",
+     "TestTetStressRunner.test_runner_passes_the_preconditioner"
+    ],
+    "cuda": [
+     "TestPreconditionerInterface.test_applications_are_not_iterations_cuda_0",
+     "TestPreconditionerInterface.test_applications_count_what_ran_cuda_0",
+     "TestPreconditionerInterface.test_block_jacobi_meets_the_contract_cuda_0",
+     "TestPreconditionerInterface.test_checkpoint_restores_into_another_method_cuda_0",
+     "TestPreconditionerInterface.test_default_paths_launch_block_jacobi_cuda_0",
+     "TestPreconditionerInterface.test_option_forms_solve_alike_cuda_0",
+     "TestPreconditionerInterface.test_solver_reports_the_option_cuda_0",
+     "TestPreconditionerInterface.test_stats_count_factors_and_applications_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "the default block Jacobi is the path every pr-e2e case and quick window runs; the option-form, operator and masked-PCG bitwise tests and the trunk bitwise trace pin it; each non-default method registers its own pr case",
+     "approved": "Claude 决定，待用户复核 2026-12-25 (P10d plan section 3)"
+    },
+    "daily": {
+     "reason": "no E2E of its own: every daily job runs the default block Jacobi; each non-default method registers its own daily job",
+     "approved": "Claude 决定，待用户复核 2026-12-25 (P10d plan section 3)"
+    }
+   }
   }
  ]
 }

@@ -59,6 +59,7 @@ class _DeviceResult:
     failure_slot: int
     residual_current: int
     output_valid: int
+    applications: int  # Preconditioner applications that ran (the solve was enabled).
     ratios: wp.vec3
     drifts: wp.vec3
 
@@ -464,6 +465,8 @@ def _gamma_and_beta_guard(
         slot = s.cursor
     if s.enabled == 0:
         return
+    # Every direction applies the preconditioner just before this guard; it ran while the solve was enabled.
+    s.applications += 1
     value = products[0]
     if error[0] != 0:
         s = _failed(s, error[0], slot)

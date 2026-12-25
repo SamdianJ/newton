@@ -439,6 +439,8 @@ class MonolithicLinearSolveResult:
     prepare_seconds: float = 0.0
     capture_seconds: float = 0.0
     graph_rebuilt: bool = False
+    preconditioner_applications: int = 0
+    """Preconditioner applications that ran in this solve (the initial direction and one per continued iteration)."""
 
 
 @dataclass(frozen=True, slots=True)

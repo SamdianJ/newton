@@ -67,7 +67,6 @@ from .pcg_production_kernels import (
     _masked_scaled_abs_mv,
     _masked_scaled_csr_mv,
     _masked_update,
-    _masked_x_solve,
     _Parameters,
     _phase_mask,
     _publish_delta,
@@ -77,6 +76,7 @@ from .pcg_production_kernels import (
     _sum_products,
 )
 from .pcg_sparse_seed import SparseSeed
+from .preconditioner_api import ParticleBlockJacobi
 
 PCG_POLICY = "masked_smart_restart_v3"
 
@@ -160,6 +160,7 @@ class MaskedPcgResult:
     output_valid: bool
     ratios: tuple[float, float, float]
     current_drifts: tuple[float, float, float]
+    preconditioner_applications: int = 0
 
 
 # The absolute tolerance is uploaded at each solve. Every other field specializes the schedule.
@@ -222,6 +223,7 @@ class MaskedPcgPlan:
         cable_preconditioner=None,
         cloth_preconditioner=None,
         material_operator=None,
+        particle_preconditioner=None,
     ):
         self.config = MaskedPcgConfig() if config is None else config
         if not isinstance(self.config, MaskedPcgConfig):
@@ -309,6 +311,13 @@ class MaskedPcgPlan:
             raise ValueError("columns and values must have equal storage capacities")
         self.offsets, self.columns, self.values = offsets, columns, values
         self.scale, self.q_cholesky, self.x_cholesky = scale, q_cholesky, x_cholesky
+        # The particle rows' preconditioner; a standalone plan applies block Jacobi with its particle factors.
+        self._particle_preconditioner = (
+            ParticleBlockJacobi(x_cholesky, self.layout.x_scalar_offset)
+            if particle_preconditioner is None
+            else particle_preconditioner
+        )
+        self._particle_signature = self._particle_preconditioner.signature()
         self.rhs, self.y = rhs_hat, y
         self.delta = wp.zeros(self.n, dtype=self.dtype, device=self.device) if delta is None else delta
         if (
@@ -429,6 +438,7 @@ class MaskedPcgPlan:
             cable_preconditioner=workspace._cable_preconditioner,
             cloth_preconditioner=workspace._cloth_preconditioner,
             material_operator=workspace._material_operator,
+            particle_preconditioner=workspace._particle_preconditioner,
         )
         plan._workspace_ref = weakref.ref(workspace)
         plan._generation = workspace._generation
@@ -464,6 +474,8 @@ class MaskedPcgPlan:
             raise ValueError("Cable factor storage changed; construct a new PCG plan")
         if self._material_operator is not None and self._material_signature != self._material_operator.signature():
             raise ValueError("Material operator storage changed; construct a new PCG plan")
+        if self._particle_signature != self._particle_preconditioner.signature():
+            raise ValueError("Particle preconditioner storage changed; construct a new PCG plan")
         arrays = tuple(getattr(self, name) for name in self._storage_names)
         if (
             self._stream_id() != self._stream
@@ -511,6 +523,8 @@ class MaskedPcgPlan:
             and (self._cable_preconditioner is None or self._cable_signature == self._cable_preconditioner.signature())
             and self._material_operator is workspace._material_operator
             and (self._material_operator is None or self._material_signature == self._material_operator.signature())
+            and self._particle_preconditioner is workspace._particle_preconditioner
+            and self._particle_signature == self._particle_preconditioner.signature()
             and self._stream == self._stream_id()
             and self.layout == workspace.layout
             and _plan_identity(config) == _plan_identity(self.config)
@@ -645,12 +659,7 @@ class MaskedPcgPlan:
                 self.q_blocks.size,
                 [self.q_cholesky.flatten(), self.q_blocks, self.r, self.temporary, self.z, self.state, self.error],
             )
-        if self.nx:
-            self._launch(
-                _masked_x_solve,
-                self.nx,
-                [self.x_cholesky, self.layout.x_scalar_offset, self.r, self.z, self.state, self.error],
-            )
+        self._particle_preconditioner.apply(self.r, self.z, state=self.state, error=self.error)
         self._emit_products(self.r, self.z)
         self._launch(_gamma_and_beta_guard, 1, [self.products, self.scalars, self.state, self.error, self.params, slot])
         self._launch(_masked_direction, self.n, [self.z, self.p, self.scalars, self.state, self.error])
@@ -871,6 +880,7 @@ class MaskedPcgPlan:
                 output_valid=bool(item["output_valid"]),
                 ratios=tuple(map(float, item["ratios"])),
                 current_drifts=tuple(map(float, item["drifts"])),
+                preconditioner_applications=int(item["applications"]),
             )
         except Exception:
             self._abort_solve(submitted=True)
@@ -1034,4 +1044,5 @@ def solve_pcg_production(
         prepare_seconds=prepare_seconds,
         capture_seconds=capture_seconds,
         graph_rebuilt=graph_rebuilt,
+        preconditioner_applications=result.preconditioner_applications,
     )

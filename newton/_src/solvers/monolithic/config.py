@@ -5,9 +5,11 @@
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
+from .preconditioner_api import DEFAULT_METHOD, parse_preconditioner
 from .solver_types import MassMode, MaterialModel, PCGMode, Precision
 
 # The single supported contact law and trial acceptance (P8 production combination).
@@ -59,8 +61,11 @@ class MonolithicConfig:
     tet_initial_guess: str = "velocity"
     joint_initial_guess: str = "velocity"
     contact_search_tangent: str = "signed"
+    preconditioner: Any = DEFAULT_METHOD
+    """Particle block preconditioner, a ``PreconditionerOption`` after validation (``preconditioner_api``)."""
 
     def __post_init__(self):
+        object.__setattr__(self, "preconditioner", parse_preconditioner(self.preconditioner))
         if self.contact_search_tangent not in ("signed", "positive_semidefinite"):
             raise ValueError("Unknown contact search tangent")
         if self.joint_initial_guess not in ("velocity", "implicit_drive", "contact_balanced_drive"):
@@ -118,7 +123,7 @@ class MonolithicConfig:
     def identity_fields(self):
         """Return the option part of checkpoint identity.
 
-        Execution mode (PCG observation level and graph capture) is excluded.
+        Execution mode (PCG observation level, graph capture and the preconditioner) is excluded.
         Capacity options are excluded because their resolved values, including
         the device-independent contact batch size, belong to the contact
         resource identity.

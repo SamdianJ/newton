@@ -749,6 +749,7 @@ class PointConnections:
             )
             solver._metrics["linear_iterations"] += result.iterations
             solver._metrics["linear_scheduled_slots"] += result.scheduled_slots
+            solver._metrics["preconditioner_applications"] += result.preconditioner_applications
             if not result.output_valid or result.status.value != 0:
                 self.failure = f"constraint_column_pcg: {result.status.name} on constraint row {i} ({self.sources()})"
                 return False

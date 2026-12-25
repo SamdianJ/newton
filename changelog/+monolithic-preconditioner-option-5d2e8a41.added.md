@@ -1,0 +1,1 @@
+Add the experimental `preconditioner` option of the Monolithic solver (default `"block_jacobi"`, numerically unchanged) with `SolverMonolithic.preconditioner_config`, and fill the per-step factorization and preconditioner application counts of its `Stats`.
