@@ -264,6 +264,8 @@ def export_materials_usd(path: str | Path, model: Model, *, cloth_inputs: tuple 
 
     materials = _MaterialInputs(model, cloth_inputs, cable_inputs)
     for item in materials.cloth:
+        if "warp" in item:
+            raise ValueError("Material USD has no attributes for orthotropic cloth")
         if not np.all(item["membrane"] == item["membrane"][0]):
             raise ValueError("Material USD version 1 requires uniform cloth membrane")
     stage = Usd.Stage.CreateInMemory()

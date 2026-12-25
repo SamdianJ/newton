@@ -767,6 +767,7 @@ PR_FAMILY_MODULES = {
     "floating-hand": ("run_floating_hand", "floating_hand_criteria", "floating_hand_scenes"),
     "tet-contact": ("run_tet_contact", "tet_contact_criteria", "tet_contact_scenes"),
     "cloth-stack": ("cloth_contact_run", "run_cloth_stack"),
+    "cloth-strips": ("cloth_contact_run", "run_cloth_strips", "cloth_oracle"),
     "cable-contact": ("run_cable_contact", "cable_contact_criteria"),
     "admittance-gripper": ("run_admittance_gripper",),
     "rigid-stack": ("run_rigid_stack", "rigid_stack_scene"),

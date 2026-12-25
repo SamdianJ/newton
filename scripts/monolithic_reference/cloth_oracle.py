@@ -205,3 +205,108 @@ def shell_bending_tangent(reference, positions, material, *, boundary=(False, Fa
     alpha, beta = material[2:]
     constitutive = beta * np.eye(3) + alpha * np.outer([1, 1, 0], [1, 1, 0])
     return area * jacobian.T @ constitutive @ jacobian
+
+
+def orthotropic_energy(reference, positions, membrane, bending, warp, *, boundary=(False, False, False)):
+    """Return the membrane and bending energies [J] of an orthotropic triangle.
+
+    Written from the four stiffnesses of each response in the warp frame, not from the solver's added stiffnesses;
+    ``positions`` may be complex for differentiation.
+
+    Args:
+        reference: Six rest positions [m], as in :func:`shell_energy`.
+        positions: Six current positions [m].
+        membrane: C11, C22, C12, C66 [N/m].
+        bending: B11, B22, B12, B66 [N m].
+        warp: Warp direction at rest; its part in the rest plane counts.
+        boundary: Missing-neighbor flags.
+    """
+    reference = _extrapolate(np.asarray(reference, dtype=float), boundary)
+    points = _extrapolate(np.asarray(positions), boundary)
+    rest = (reference[1:3] - reference[0]).T
+    normal = np.cross(rest[:, 0], rest[:, 1])
+    area = np.linalg.norm(normal) / 2
+    normal /= 2 * area
+    first = np.asarray(warp, dtype=float) - (np.asarray(warp, dtype=float) @ normal) * normal
+    first /= np.linalg.norm(first)
+    # Columns: the warp and weft axes in the basis of the two rest edges.
+    axes = np.linalg.solve(rest.T @ rest, rest.T @ np.stack([first, np.cross(normal, first)], axis=1))
+    gradient = (points[1:3] - points[0]).T @ axes
+    metric = gradient.T @ gradient
+    jacobian = np.sqrt(metric[0, 0] * metric[1, 1] - metric[0, 1] ** 2)
+    c11, c22, c12, c66 = membrane
+    mu = min(c66, (min(c11, c22) - c12) / 2)
+    isotropic = mu / 2 * (np.trace(metric) - 2 * jacobian) + (c12 + mu) / 2 * (jacobian - 1) ** 2
+    e11, e22, shear = (metric[0, 0] - 1) / 2, (metric[1, 1] - 1) / 2, metric[0, 1]
+    added = (c11 - c12 - 2 * mu) * e11**2 + (c22 - c12 - 2 * mu) * e22**2 + (c66 - mu) * shear**2
+    curvature = axes.T @ (_curvature(points) - _curvature(reference)) @ axes
+    b11, b22, b12, b66 = bending
+    k1, k2, twist = curvature[0, 0], curvature[1, 1], curvature[0, 1] + curvature[1, 0]
+    bent = b11 * k1**2 + b22 * k2**2 + 2 * b12 * k1 * k2 + b66 * twist**2
+    return area * np.array([isotropic + added / 2, bent / 2])
+
+
+def orthotropic_residual(reference, positions, membrane, bending, warp, *, boundary=(False, False, False)):
+    """Differentiate :func:`orthotropic_energy` in all 18 coordinates by complex steps; return dE/dx [N]."""
+    result = np.empty((6, 3))
+    for index in range(18):
+        trial = np.asarray(positions, dtype=float).astype(np.complex128)
+        trial.flat[index] += 1e-30j
+        energy = orthotropic_energy(reference, trial, membrane, bending, warp, boundary=boundary)
+        result.flat[index] = energy.sum().imag / 1e-30
+    return result
+
+
+def orthotropic_modulus(membrane, angle):
+    """The small-strain modulus [N/m] of a strip pulled at ``angle`` [rad] from the warp, free to contract and shear."""
+    c11, c22, c12, c66 = membrane
+    first, ratio = c11 - c12**2 / c22, c12 / c22
+    second = c22 - c12**2 / c11
+    c, s = np.cos(angle), np.sin(angle)
+    return 1 / (c**4 / first + s**4 / second + (1 / c66 - 2 * ratio / first) * s**2 * c**2)
+
+
+def orthotropic_rigidity(bending, angle):
+    """The bending stiffness [N m] of a sheet bent to a cylinder whose curved direction is at ``angle`` from the warp."""
+    b11, b22, b12, b66 = bending
+    c, s = np.cos(angle), np.sin(angle)
+    return b11 * c**4 + b22 * s**4 + 2 * (b12 + 2 * b66) * s**2 * c**2
+
+
+def orthotropic_pull(membrane, angle, tension):
+    """The homogeneous state of a free strip under end loads of ``tension`` [N/m] along its length, at any strain.
+
+    The loads keep their direction and their line of action, so the length of the strip stays along them.
+
+    Args:
+        membrane: C11, C22, C12, C66 [N/m].
+        angle: Angle of the length from the warp [rad].
+        tension: End load per rest width [N/m].
+
+    Returns:
+        The stretch along the length, the stretch across and the shear: ``x' = a x + s y``, ``y' = b y``.
+    """
+    rest = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    warp = np.array([np.cos(angle), -np.sin(angle), 0.0])
+    boundary = (True, True, True)
+
+    def gradient(state):
+        result = np.empty(3)
+        for index in range(3):
+            a, b, s = state + 1e-30j * np.eye(3)[index]
+            points = np.vstack([np.array([[0, 0, 0], [a, 0, 0], [s, b, 0]]), np.zeros((3, 3))])
+            energy = orthotropic_energy(
+                np.vstack([rest, np.zeros((3, 3))]), points, membrane, (1.0, 1.0, 0.0, 1.0), warp, boundary=boundary
+            )
+            result[index] = energy[0].imag / 1e-30 / 0.5
+        return result - [tension, 0.0, 0.0]
+
+    state = np.array([1.0, 1.0, 0.0])
+    for _ in range(50):
+        residual = gradient(state)
+        if np.abs(residual).max() <= 1e-12 * max(membrane):
+            return state
+        tangent = np.stack([(gradient(state + h) - gradient(state - h)) / 2e-6 for h in 1e-6 * np.eye(3)], axis=1)
+        change = np.linalg.solve(tangent, -residual)
+        state = state + change * min(1.0, 0.05 / np.abs(change).max())
+    raise ValueError(f"No equilibrium of the strip at {tension} N/m")

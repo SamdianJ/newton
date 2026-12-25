@@ -4409,6 +4409,76 @@
      "approved": "Claude 2026-12-25 (P13 PR-04b, pending user review)"
     }
    }
+  },
+  {
+   "id": "cloth-orthotropic",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothOrthotropic.test_element_matches_the_stiffnesses_cpu",
+     "TestClothOrthotropic.test_rounding_covers_the_response_in_float32_cpu",
+     "TestClothOrthotropic.test_off_axis_moduli_cpu",
+     "TestClothOrthotropic.test_cylindrical_bending_cpu",
+     "TestClothOrthotropic.test_twist_depends_on_the_mesh_cpu",
+     "TestClothOrthotropic.test_inputs_reach_the_elements_cpu",
+     "TestClothOrthotropic.test_isotropic_numbers_give_the_isotropic_sheet_cpu",
+     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cpu",
+     "TestClothOrthotropic.test_inputs",
+     "TestClothOrthotropic.test_one_response_and_identity",
+     "TestClothOrthotropic.test_usd_export_is_refused",
+     "TestClothStrips.test_woven_strips_meet_the_gates",
+     "TestClothStrips.test_only_the_acceptance_run_passes",
+     "TestClothStrips.test_an_isotropic_sheet_fails",
+     "TestClothStrips.test_a_failed_step_ends_the_run",
+     "TestClothStrips.test_exact_pull_balances_the_membrane"
+    ],
+    "cuda": [
+     "TestClothOrthotropic.test_element_matches_the_stiffnesses_cuda_0",
+     "TestClothOrthotropic.test_rounding_covers_the_response_in_float32_cuda_0",
+     "TestClothOrthotropic.test_off_axis_moduli_cuda_0",
+     "TestClothOrthotropic.test_cylindrical_bending_cuda_0",
+     "TestClothOrthotropic.test_twist_depends_on_the_mesh_cuda_0",
+     "TestClothOrthotropic.test_inputs_reach_the_elements_cuda_0",
+     "TestClothOrthotropic.test_isotropic_numbers_give_the_isotropic_sheet_cuda_0",
+     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-orthotropic/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-orthotropic",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_strips_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_strips",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_strips_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-strips",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

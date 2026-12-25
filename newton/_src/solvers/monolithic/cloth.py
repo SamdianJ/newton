@@ -9,6 +9,9 @@ bending geometry (bending stress times the second derivative of the curvature). 
 part of the membrane term and leaves the bending geometry out, so it is positive semidefinite; the exact form is the
 derivative of the residual.
 
+An orthotropic face adds stiffness to the isotropic energies in the warp (1) and weft (2) axes of its reference frame:
+a E11^2 / 2 + b E22^2 / 2 + d (2 E12)^2 / 2 in the Green strain E, and p k11^2 / 2 + q k22^2 / 2 in the curvature k.
+
 The six-node curvature convention follows Mochi's fem_shell element. Missing
 neighbors are eliminated by affine extrapolation before differentiation.
 """
@@ -21,8 +24,11 @@ import warp as wp
 wp.set_module_options({"enable_backward": False})
 
 
-@lru_cache(maxsize=2)
-def _kernels(dtype):
+@lru_cache(maxsize=4)
+def _kernels(dtype, orthotropic):
+    """The element kernel. ``orthotropic`` is resolved at code generation: a branch at run time would change how the
+    CUDA compiler contracts the isotropic arithmetic, and with it the rounding of every isotropic sheet."""
+
     vec = wp.types.vector(3, dtype)
     points_type = wp.types.matrix((6, 3), dtype)
     normals_type = wp.types.matrix((4, 3), dtype)
@@ -185,6 +191,7 @@ def _kernels(dtype):
         reference_curvature: wp.array[vec],
         areas: wp.array2d[dtype],
         materials: wp.array2d[dtype],
+        added: wp.array2d[dtype],
         owners: wp.array[int],
         build_tangent: bool,
         exact_tangent: bool,
@@ -289,6 +296,22 @@ def _kernels(dtype):
         n11 = dtype(0.5) * (wp.abs(mu) * (sm + s00) + wp.abs(bulk) * (sm * wp.abs(c00) + wp.abs(jm1_n) * s00))
         n00, n11 = (n00 + wp.abs(w00_n) * sm) / j, (n11 + wp.abs(w11_n) * sm) / j
         n01 = (wp.abs(bulk) * sm * wp.abs(c01) + wp.abs(pressure_n) * s01 + wp.abs(w01_n) * sm) / j
+        if orthotropic:
+            # The added stiffnesses are nonnegative in the membrane and of any sign in bending. E11 = e00 / 2 and
+            # 2 E12 = c01.
+            warp, weft, shear = added[face, 0], added[face, 1], added[face, 2]
+            warp_bending, weft_bending = added[face, 3], added[face, 4]
+            stretched = dtype(0.125) * (warp * e00 * e00 + weft * e11 * e11) + dtype(0.5) * shear * c01 * c01
+            energy[face, 0] = energy[face, 0] + area * stretched
+            w00_n += dtype(0.25) * warp * e00_n
+            w11_n += dtype(0.25) * weft * e11_n
+            w01_n += shear * c01_n
+            dw00 += dtype(0.25) * warp * de00
+            dw11 += dtype(0.25) * weft * de11
+            dw01 += shear * dc01
+            n00 += dtype(0.25) * warp * s00
+            n11 += dtype(0.25) * weft * s11
+            n01 += shear * s01
         # The forces per rest edge normal, 2 w00 f + w01 g and 2 w11 g + w01 f, in the same way: the parts of a force
         # across the pull cancel inside the step-start value, which is the same at every iterate.
         two = dtype(2.0)
@@ -325,6 +348,12 @@ def _kernels(dtype):
                     h[a, b] = (lam + mu) * dj[a] * dj[b] + pressure * d2j
                     if a == b:
                         h[a, b] += mu
+                    if orthotropic:
+                        second = warp * (wp.dot(f, df) * wp.dot(f, ef) + dtype(0.5) * e00 * wp.dot(df, ef))
+                        second += weft * (wp.dot(g, dg) * wp.dot(g, eg) + dtype(0.5) * e11 * wp.dot(dg, eg))
+                        second += shear * (wp.dot(f, dg) + wp.dot(g, df)) * (wp.dot(f, eg) + wp.dot(g, ef))
+                        second += shear * c01 * (wp.dot(df, eg) + wp.dot(dg, ef))
+                        h[a, b] += second
         if build_tangent and not exact_tangent:
             # Cyclic Jacobi diagonalizes the entire symmetric material Hessian.
             for _sweep in range(16):
@@ -368,6 +397,8 @@ def _kernels(dtype):
         curvature_value, _unused = curvature(p, points_type())
         s = strain(curvature_value - reference_curvature[face], transform)
         stress = beta * s + alpha * (s[0] + s[1]) * vec(dtype(1.0), dtype(1.0), dtype(0.0))
+        if orthotropic:
+            stress += vec(warp_bending * s[0], weft_bending * s[1], dtype(0.0))
         energy[face, 1] = area * dtype(0.5) * wp.dot(s, stress)
         # Near rest the curvature difference cancels: its rounding follows the operand
         # sizes, not the small difference, so bound the bending stress from them.
@@ -385,6 +416,8 @@ def _kernels(dtype):
         root = stress[2] / wp.sqrt(dtype(2.0))
         moment = transform * mat2(stress[0], root, root, stress[1]) * wp.transpose(transform)
         weights = vec(moment[0, 0], moment[1, 1], dtype(2.0) * moment[0, 1])
+        if orthotropic:
+            stress_bound += vec(wp.abs(warp_bending) * s_bound[0], wp.abs(weft_bending) * s_bound[1], dtype(0.0))
         jac = jac_type()
         mapping = map_type()
         for column in range(18):
@@ -437,6 +470,8 @@ def _kernels(dtype):
                     value = alpha * (jac[0, a] + jac[1, a]) * (jac[0, bcol] + jac[1, bcol])
                     for k in range(3):
                         value += beta * jac[k, a] * jac[k, bcol]
+                    if orthotropic:
+                        value += warp_bending * jac[0, a] * jac[0, bcol] + weft_bending * jac[1, a] * jac[1, bcol]
                     if exact_tangent:
                         value += tangent[face, a, bcol]
                         if bcol < 9:
@@ -463,12 +498,14 @@ class ClothObjective:
     ``flags`` and ``tangent_flags`` (a failed projection that ``evaluate`` was asked to defer).
     """
 
-    def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device, owners=None):
+    def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device, owners=None, warp=None, added=None):
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         stencils = np.asarray(stencils, dtype=np.int32)
+        # ``warp`` holds a unit direction per face in its rest plane, zero for the frame of an isotropic face.
+        warp = np.zeros((len(stencils), 3)) if warp is None else np.asarray(warp, dtype=float)
         transforms, curvature, areas = [], [], []
-        for stencil in stencils:
+        for stencil, direction in zip(stencils, warp, strict=True):
             p = np.asarray(positions, dtype=float)[np.maximum(stencil, 0)].copy()
             for i in range(3):
                 if stencil[3 + i] < 0:
@@ -482,7 +519,12 @@ class ClothObjective:
             e, f = p[1] - p[0], p[0] - p[2]
             curvature.append(2 * np.array([(means[1] - means[0]) @ e, (means[0] - means[2]) @ f, means[0] @ f]))
             edges = (p[1:3] - p[0]).T
-            transforms.append(np.linalg.cholesky(np.linalg.inv(edges.T @ edges)))
+            transform = np.linalg.cholesky(np.linalg.inv(edges.T @ edges))
+            if direction.any():
+                # The columns of ``edges @ transform`` are an orthonormal frame: turn its first axis to the warp.
+                c, s = direction @ (edges @ transform)
+                transform = transform @ (np.array([[c, -s], [s, c]]) / np.hypot(c, s))
+            transforms.append(transform)
             areas.append(sizes)
         count = len(stencils)
         owners = np.zeros(count, dtype=np.int32) if owners is None else np.asarray(owners, dtype=np.int32)
@@ -492,6 +534,9 @@ class ClothObjective:
         self.curvature0 = wp.array(curvature, dtype=self.vector, device=device)
         self.areas = wp.array(areas, dtype=dtype, device=device)
         self.materials = wp.array(materials, dtype=dtype, device=device)
+        # Added stiffnesses (warp, weft, shear; warp, weft bending) per face; none in a batch of isotropic sheets.
+        self.orthotropic = added is not None
+        self.added = wp.array(added if self.orthotropic else np.zeros((1, 5)), dtype=dtype, device=device)
         self.energy = wp.zeros((count, 2), dtype=dtype, device=device)
         self.residual = wp.zeros((count, 18), dtype=dtype, device=device)
         # Per-entry operand magnitude whose eps multiple bounds the residual rounding.
@@ -499,7 +544,7 @@ class ClothObjective:
         self.tangent = wp.zeros((count, 18, 18), dtype=dtype, device=device)
         self.flags = wp.zeros(int(owners.max(initial=0)) + 1, dtype=int, device=device)
         self.tangent_flags = wp.zeros_like(self.flags)
-        self.kernel = _kernels(dtype)
+        self.kernel = _kernels(dtype, self.orthotropic)
         self.exact_tangent = False
         self._no_step = None
 
@@ -529,6 +574,7 @@ class ClothObjective:
                 self.curvature0,
                 self.areas,
                 self.materials,
+                self.added,
                 self.owners,
                 build_tangent,
                 self.exact_tangent if exact_tangent is None else exact_tangent,
@@ -554,6 +600,7 @@ class ClothObjective:
         return arrays
 
 
-# Create both precisions' kernels at import; a kernel first added at a launch would rebuild the module.
-_kernels(wp.float32)
-_kernels(wp.float64)
+# Create every kernel at import; a kernel first added at a launch would rebuild the module.
+for _dtype in (wp.float32, wp.float64):
+    for _orthotropic in (False, True):
+        _kernels(_dtype, _orthotropic)

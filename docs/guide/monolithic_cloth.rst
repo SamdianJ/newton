@@ -24,6 +24,55 @@ For an isotropic plane-stress material, a convenient small-strain mapping is
 ``mu=E*h/(2*(1+nu))``, ``lambda=E*h*nu/(1-nu**2)``,
 ``alpha=lambda*h**2/12`` and ``beta=2*mu*h**2/12``.
 
+Woven and knitted sheets
+------------------------
+
+A sheet that is stiffer along its warp takes four stiffnesses for its membrane, its
+bending or both, and the warp direction::
+
+    SolverMonolithic.ClothInput(
+        triangle_ids=triangles,
+        membrane_stiffness=(C11, C22, C12, C66),  # [N/m]
+        bending=(B11, B22, B12, B66),  # [N m]
+        warp=(1.0, 0.0, 0.0),  # in the coordinates of Model.particle_q
+        thickness=5e-4,
+        surface_density=0.15,
+    )
+
+Axis 1 is the warp and axis 2 the weft. The four numbers are the small-strain
+stiffnesses that standard tests measure one or two at a time: a strip along the
+warp has the modulus ``C11 - C12**2/C22``, one along the weft
+``C22 - C12**2/C11``, and ``C66`` acts against the change of the angle between
+them. Bending is the same with curvatures; the twist is ``2*kappa_12``. An
+isotropic sheet has ``C11=C22=lambda+2*mu``, ``C12=lambda``, ``C66=mu``,
+``B11=B22=alpha+beta``, ``B12=alpha`` and ``B66=beta/2``.
+
+``membrane_stiffness`` replaces ``tri_ke`` and ``tri_ka``, which must be zero.
+``warp`` is one direction for the sheet or one per triangle, projected onto the
+triangles; one normal to its triangle is rejected. On a sheet that is curved at rest
+the projection of one direction is not the warp of the cloth: give one per triangle.
+The direction does not turn with a sheet that is placed in another orientation.
+
+The membrane energy per rest area is that of an isotropic sheet with
+``mu = min(C66, (min(C11, C22) - C12)/2)`` and ``lambda = C12``, plus
+``((C11-C12-2*mu)*E11**2 + (C22-C12-2*mu)*E22**2 + (C66-mu)*(2*E12)**2)/2`` of the
+Green strains ``E`` along the warp, the weft and in shear. The strip moduli above
+hold for small strains only; at 5 % the secant modulus of a woven strip can already be
+6 % higher. Fit measured strips with the energy, not with the formulas.
+It needs ``C66 > 0``, ``C12 < min(C11, C22)`` and ``C12 > -mu``. This is stricter
+than a positive definite matrix: a sheet with ``C12`` above ``C22``, as some knits
+have, is refused although it is a valid small-strain material. Bending needs a
+positive definite matrix. USD export does not describe such sheets and refuses them.
+
+The bending of a triangle is read from the normals of its three neighbors, which
+depends on the mesh and does not converge with refinement. A regular grid with parallel
+diagonals (``ModelBuilder.add_cloth_grid``) bends and twists by the given
+stiffnesses. With alternating diagonals the twist acts with ``B66 + (B11+B22+2*B12)/4``
+instead of ``B66``: ``2/(1-nu)`` times too stiff for an isotropic sheet and more than
+ten times for a strongly orthotropic one. Irregular meshes lie between, and add a few tens
+of percent to the bending along the soft direction. Calibrate bending on a grid with
+parallel diagonals, and do not carry the numbers to another kind of mesh.
+
 Reference positions define both the natural metric and natural curvature.
 Dynamic Model masses must equal one third of each adjacent reference triangle's
 area times surface density. Fixed particles use zero inverse mass; they keep

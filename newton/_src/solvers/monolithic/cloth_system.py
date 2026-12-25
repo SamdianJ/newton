@@ -272,6 +272,16 @@ class ClothBatch:
                                 values.append(face * 324 + a * 18 + b)
         counts = np.diff(vertex_starts)
         rows = np.concatenate(row_maps)
+        warp = added = None
+        if any("warp" in obj for obj in objects):
+            sizes = [len(obj["stencils"]) for obj in objects]
+            warp = np.concatenate([obj.get("warp", np.zeros((n, 3))) for obj, n in zip(objects, sizes, strict=True)])
+            added = np.concatenate(
+                [
+                    np.tile(obj.get("added_stiffness", np.zeros(5)), (n, 1))
+                    for obj, n in zip(objects, sizes, strict=True)
+                ]
+            )
         self.objective = ClothObjective(
             np.concatenate([obj["positions"] for obj in objects]),
             np.concatenate(stencils),
@@ -279,6 +289,8 @@ class ClothBatch:
             dtype=dtype,
             device=device,
             owners=np.repeat(np.arange(len(objects)), np.diff(face_starts)),
+            warp=warp,
+            added=added,
         )
         self.rows = wp.array(rows, dtype=int, device=device)
         self.ids = wp.array(np.concatenate([obj["particle_ids"] for obj in objects]), dtype=int, device=device)
