@@ -149,7 +149,8 @@ def activity(run):
     if pool is not None:
         contacts["shape_contacts"] = int(pool["admitted"])
         detail = solver.get_cloth_contact_diagnostics(run.state)
-        contacts["cloth_contacts"] = int(detail["inter"]["active"] + detail["self"]["active"])
+        if detail["enabled"]:
+            contacts["cloth_contacts"] = int(detail["inter"]["active"] + detail["self"]["active"])
     return {
         **contacts,
         "stopped_steps": int(not stats.converged),

@@ -741,6 +741,15 @@ class TestClothTraceScenes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unknown cloth case 'x'"):
                 call("x")
 
+    def test_activity_of_a_sheet_without_contact(self):
+        """A hanging sheet has no cloth contact to ask for its counts."""
+        recipe = json.loads((criteria.FIXTURES / cloth_perf_cases.HANG_RECIPE).read_text())
+        run = cloth_perf_cases.ClothRun(run_cloth_hang.ClothHangScene(recipe, cells=2), 1)
+        run.step()
+        activity = cloth_perf_cases.activity(run)
+        self.assertEqual((activity["cloth_contacts"], activity["shape_contacts"]), (0, 0))
+        self.assertEqual(activity["stopped_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
