@@ -29,7 +29,6 @@ from newton.tests import monolithic_preconditioner_contract as contract
 from newton.tests import test_monolithic_linear_assembly as fixtures
 from newton.tests.test_monolithic_linear_preconditioner_interface import (
     PRECISION_AGREEMENT,
-    SYMMETRY,
     _meets_the_contract,
     _residual,
 )
@@ -38,6 +37,8 @@ from scripts.monolithic_reference.tet_stress_scenes import twisting_beam
 
 PRECISIONS = ("fp64", "fp32")
 SWEEPS = (1, 2)
+FAN_RING = 40
+"""Ring vertices of the fan mesh: its center has 42 neighbors, so the 32 lanes of a CUDA warp loop twice."""
 REFERENCE = {"fp64": 1e-12, "fp32": 2e-5}
 """Application against the dense FP64 SGS of the same matrix, relative to its largest entry."""
 DT = 1e-3
@@ -135,6 +136,51 @@ def _mixed(device, precision, preconditioner):
     solver.step(state, state, solver.create_control(), dt=DT)
     if not solver.last_stats.converged:
         raise AssertionError(f"the mixed scene did not converge: {solver.last_stats.status}")
+    return solver
+
+
+def _fan(device, precision, preconditioner, ring=FAN_RING):
+    """A bipyramid of 2 * ``ring`` tets around one center vertex: the center neighbors the ring and both apexes
+    (``ring`` + 2 particles, more than one warp), every ring vertex five. One step of free fall from rest."""
+    angles = 2.0 * np.pi * np.arange(ring) / ring
+    vertices = [(0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.0, 0.0, -0.02)]
+    vertices += [(0.05 * np.cos(a), 0.05 * np.sin(a), 0.0) for a in angles]
+    tets = []
+    for k in range(ring):
+        a, b = 3 + k, 3 + (k + 1) % ring
+        tets += [(0, a, b, 1), (0, b, a, 2)]
+    points = np.asarray(vertices)
+    for t in tets:  # positive rest volumes
+        e = points[list(t[1:])] - points[t[0]]
+        if np.linalg.det(e) <= 0.0:
+            raise AssertionError(f"fan tet {t} is not positively oriented")
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=[wp.vec3(*v) for v in vertices],
+        indices=[i for t in tets for i in t],
+        density=1000.0,
+        k_mu=1.0e6,
+        k_lambda=1.0e6,
+        k_damp=0.0,
+        add_surface_mesh_edges=False,
+        particle_radius=0.0,
+    )
+    solver = SolverMonolithic(
+        builder.finalize(device=device),
+        friction_velocity_scale=0.01,
+        mass_mode="lumped",
+        precision=SolverMonolithic.Precision(precision),
+        pcg_mode=SolverMonolithic.PCGMode.PRODUCTION,
+        preconditioner=preconditioner,
+    )
+    state = solver.create_state(dt=DT)
+    solver.step(state, state, solver.create_control(), dt=DT)
+    if not solver.last_stats.converged:
+        raise AssertionError(f"the fan did not converge: {solver.last_stats.status}")
     return solver
 
 
@@ -268,18 +314,38 @@ def test_neighbor_lists_follow_the_mesh(test, device):
 
 
 def test_application_matches_the_dense_sgs(test, device):
-    """One and two sweeps equal the dense FP64 SGS of the assembled matrix, in both precisions."""
+    """One and two sweeps equal the dense FP64 SGS of the assembled matrix, in both precisions: on the beam, on the
+    beam with lambda > 0 (lambda enters D only, the neighbor blocks stay S K S), and on the fan mesh, whose center
+    has more neighbors than a CUDA warp has lanes."""
     for precision in PRECISIONS:
         for sweeps in SWEEPS:
-            with test.subTest(precision=precision, sweeps=sweeps):
-                workspace = contract.current_workspace(_stepped_beam(device, precision, sweeps).solver)
-                r = _residual(workspace)
-                expected = _dense_sgs(workspace, r, sweeps)[0]
-                z = contract.apply(workspace, r)[0][contract.particle_rows(workspace)].astype(np.float64)
-                np.testing.assert_allclose(z, expected, rtol=0, atol=REFERENCE[precision] * np.abs(expected).max())
-                masked, error = contract.apply(workspace, r, enabled=True)
-                np.testing.assert_array_equal(masked[contract.particle_rows(workspace)], z.astype(masked.dtype))
-                test.assertEqual(error, 0)
+            for scene in ("beam", "beam-lambda", "fan"):
+                with test.subTest(precision=precision, sweeps=sweeps, scene=scene):
+                    if scene == "fan":
+                        workspace = contract.current_workspace(_fan(device, precision, _option(sweeps)))
+                        neighbors = np.diff(workspace._particle_preconditioner.lower_starts.numpy()) + np.diff(
+                            workspace._particle_preconditioner.upper_starts.numpy()
+                        )
+                        test.assertEqual(neighbors.max(), FAN_RING + 2)
+                    else:
+                        workspace = contract.current_workspace(_stepped_beam(device, precision, sweeps).solver)
+                    regularization = workspace._lambda
+                    r = _residual(workspace)
+                    try:
+                        if scene == "beam-lambda":
+                            unregularized = contract.apply(workspace, r)[0]
+                            contract.refactor(workspace, regularization + 0.5)
+                        expected = _dense_sgs(workspace, r, sweeps)[0]
+                        z = contract.apply(workspace, r)[0][contract.particle_rows(workspace)].astype(np.float64)
+                        atol = REFERENCE[precision] * np.abs(expected).max()
+                        np.testing.assert_allclose(z, expected, rtol=0, atol=atol)
+                        if scene == "beam-lambda":
+                            test.assertFalse(np.allclose(unregularized[contract.particle_rows(workspace)], z))
+                        masked, error = contract.apply(workspace, r, enabled=True)
+                        np.testing.assert_array_equal(masked[contract.particle_rows(workspace)], z.astype(masked.dtype))
+                        test.assertEqual(error, 0)
+                    finally:
+                        contract.refactor(workspace, regularization)
 
 
 def test_sgs_meets_the_contract(test, device):
@@ -303,7 +369,7 @@ def test_sgs_meets_the_contract(test, device):
 
 def test_forward_and_backward_blocks_are_transposes(test, device):
     """The upper block (j, i) used by the backward sweep is the transpose of the lower block (i, j) of the forward
-    sweep, to the rounding of the scaling."""
+    sweep bit for bit: the assembled matrix is, and S_i S_j is one product."""
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             particle = contract.current_workspace(_stepped_beam(device, precision, 1).solver)._particle_preconditioner
@@ -319,7 +385,7 @@ def test_forward_and_backward_blocks_are_transposes(test, device):
                     f = lists["upper_starts"][q] + int(np.flatnonzero(row == i)[0])
                     lower = lists["lower_blocks"][9 * e : 9 * e + 9].reshape(3, 3)
                     upper = lists["upper_blocks"][9 * f : 9 * f + 9].reshape(3, 3)
-                    np.testing.assert_allclose(upper, lower.T, rtol=SYMMETRY[precision], atol=0)
+                    np.testing.assert_array_equal(upper, lower.T)
                     pairs += 1
             test.assertGreater(pairs, 0)
 
@@ -382,7 +448,7 @@ def test_sweeps_stay_definite_on_an_indefinite_mesh_block(test, device):
                 coupling = np.linalg.eigvalsh(root @ (mesh - diagonal) @ root.T).min()
                 test.assertLess(coupling, -1e-3)
                 f = 1.5 / -coupling
-                test.assertGreater(f, 1.0)  # The assembled mesh block itself is definite.
+                test.assertGreater(np.linalg.eigvalsh(mesh).min(), 0.0)  # The assembled mesh block is definite.
                 matrix = workspace.k_global_scalar_bsr
                 offsets, columns = matrix.offsets.numpy(), matrix.columns.numpy()
                 saved = matrix.values.numpy().copy()
@@ -411,6 +477,41 @@ def test_sweeps_stay_definite_on_an_indefinite_mesh_block(test, device):
                 finally:
                     matrix.values.assign(saved)
                     contract.refactor(workspace)
+
+
+def test_nonfinite_neighbor_block_fails_the_factor(test, device):
+    """A non-finite mesh coupling fails the SGS factorization with NONFINITE_ITERATION and leaves no current factor;
+    block Jacobi, which never reads that entry, factors the same matrix, and SGS stays the particle method."""
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            workspace = contract.current_workspace(_stepped_beam(device, precision, 1).solver)
+            particle = workspace._particle_preconditioner
+            lists = _lists(particle)
+            position = int(np.flatnonzero(np.diff(lists["lower_starts"]) > 0)[0])
+            i, j = int(lists["order"][position]), int(lists["lower_neighbors"][lists["lower_starts"][position]])
+            matrix = workspace.k_global_scalar_bsr
+            offsets, columns = matrix.offsets.numpy(), matrix.columns.numpy()
+            start = workspace.layout.x_scalar_offset
+            row, column = start + 3 * i, start + 3 * j
+            entry = offsets[row] + int(np.flatnonzero(columns[offsets[row] : offsets[row + 1]] == column)[0])
+            saved = matrix.values.numpy().copy()
+            broken = saved.copy()
+            broken[entry] = np.inf
+            block_jacobi = api.ParticleBlockJacobi(workspace._x_cholesky, workspace.layout.x_scalar_offset)
+            try:
+                matrix.values.assign(broken)
+                status = workspace.factor_actor_preconditioner(generation=workspace._generation, pivot_tolerance=0.0)
+                test.assertEqual(status, MonolithicLinearStatus.NONFINITE_ITERATION)
+                test.assertFalse(workspace._factor_is_current())
+                test.assertIs(workspace._particle_preconditioner, particle)
+                with mock.patch.object(workspace, "_particle_preconditioner", block_jacobi):
+                    status = workspace.factor_actor_preconditioner(
+                        generation=workspace._generation, pivot_tolerance=0.0
+                    )
+                    test.assertEqual(status, MonolithicLinearStatus.SUCCESS)
+            finally:
+                matrix.values.assign(saved)
+                contract.refactor(workspace)
 
 
 def test_failed_pivot_climbs_the_ladder(test, device):
@@ -512,6 +613,7 @@ for _test in (
     test_without_neighbors_it_is_block_jacobi,
     test_other_actor_blocks_are_unchanged,
     test_sweeps_stay_definite_on_an_indefinite_mesh_block,
+    test_nonfinite_neighbor_block_fails_the_factor,
     test_failed_pivot_climbs_the_ladder,
     test_checkpoints_cross_methods,
     test_storage_bindings,

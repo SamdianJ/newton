@@ -402,6 +402,12 @@ class TestFeatureSwitches(unittest.TestCase):
             bad.write_text(json.dumps({"schema_version": 1, "status": "draft"}))
             with self.assertRaisesRegex(ValueError, "has no preconditioner object"):
                 run_pr_e2e._tet_stress({**case, "method": str(bad)}, Path(tmp) / "bad", "cpu", {})
+            # A method file the solver normalizes to another option (the default sweeps spelled out) ran something
+            # else than the file says: the case is an error, not a pass.
+            bare = Path(tmp) / "bare-method.json"
+            bare.write_text(json.dumps({"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs"}}))
+            with mock.patch("builtins.print"), self.assertRaisesRegex(ValueError, "is not the case's"):
+                run_pr_e2e._tet_stress({**case, "method": str(bare), "steps": 1}, Path(tmp) / "bare", "cpu", {})
         self.assertEqual((manifests["on"]["preconditioner"], details["on"]["preconditioner"]), (option, option))
         self.assertEqual(manifests["on"]["method_path"], method)
         self.assertEqual(manifests["on"]["method"]["preconditioner"], option)
@@ -415,6 +421,10 @@ class TestFeatureSwitches(unittest.TestCase):
                 counters["linear_iterations"] / counters["nonlinear_iterations"],
             )
             self.assertEqual((values[name]["hard_failures"], values[name]["stopped_steps"]), (0, 0))
+            # Every step converged, so the ratio over the CONVERGED steps is the run's.
+            self.assertEqual(
+                details[name]["pcg_iterations_per_newton_converged"], values[name]["pcg_iterations_per_newton"]
+            )
         self.assertLess(values["on"]["pcg_iterations_per_newton"], values["off"]["pcg_iterations_per_newton"])
 
     def test_hand_root_drive_and_object_collision_switches(self):

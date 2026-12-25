@@ -149,6 +149,8 @@ GATES_FILES = {
     "late-recovery": ("tet_stress_gates_frozen_v5", {**GATES, "recovery": {**GATES["recovery"], "phase": "Settle"}}),
 }
 METHOD = {"schema_version": 1, "status": "frozen", "preconditioner": {"method": "sgs", "sweeps": 1}}
+# The committed method files of the fixture repository: canonical frozen, canonical draft, frozen at another path.
+FROZEN_METHOD, DRAFT_METHOD = "tet_preconditioner_method_frozen_v1", "tet_preconditioner_method_draft_v1"
 CLEAN_JUDGE = {
     "file": "judge",
     "sha256": "0",
@@ -263,8 +265,9 @@ class _Repo:
             self.write(f"{FIXTURES}/{RECIPE_FILES[key]}.json", recipe)
         for name, gates in GATES_FILES.values():
             self.write(f"{FIXTURES}/{name}.json", gates)
+        self.write(f"{FIXTURES}/{FROZEN_METHOD}.json", METHOD)
+        self.write(f"{FIXTURES}/{DRAFT_METHOD}.json", {**METHOD, "status": "draft"})
         self.write(f"{FIXTURES}/method.json", METHOD)
-        self.write(f"{FIXTURES}/method-draft.json", {**METHOD, "status": "draft"})
         self.git("init", "-q")
         self.git("add", "-A")
         self.commit("fixtures")
@@ -461,6 +464,21 @@ class _JudgeCase(unittest.TestCase):
         waiver = {"gate": "self_intersection", "waived": "synthetic fold covered by the unit test"}
         return [self.static_control(runs), waiver]
 
+    def method_edit(self, name=FROZEN_METHOD, per_cells=None):
+        """An ``e1_runs`` edit binding the committed method file ``name`` (or ``per_cells[cells[0]]``) to a run."""
+
+        def edit(manifest, _topology, cells):
+            chosen = (per_cells or {}).get(cells[0], name)
+            method_bytes = (self.repo.root / FIXTURES / f"{chosen}.json").read_bytes()
+            manifest.update(
+                method=json.loads(method_bytes),
+                method_path=f"{FIXTURES}/{chosen}.json",
+                method_sha256=_sha(method_bytes),
+                solver_preconditioner=manifest["arguments"]["preconditioner"],
+            )
+
+        return edit
+
     def judge(self, scene, runs, gates="gates", controls="default", **kwargs):
         if controls == "default":
             controls = self.e1_controls(runs) if scene == "E1" else None
@@ -620,11 +638,13 @@ class TestTetStressBinding(_JudgeCase):
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "MISSING_METHOD"))
 
     def test_preconditioner_mismatch_with_method_is_refused(self):
-        method_bytes = (self.repo.root / FIXTURES / "method.json").read_bytes()
+        method_bytes = (self.repo.root / FIXTURES / f"{FROZEN_METHOD}.json").read_bytes()
 
         def edit(manifest, _topology, _cells, reported=True):
             manifest.update(
-                method=json.loads(method_bytes), method_path=f"{FIXTURES}/method.json", method_sha256=_sha(method_bytes)
+                method=json.loads(method_bytes),
+                method_path=f"{FIXTURES}/{FROZEN_METHOD}.json",
+                method_sha256=_sha(method_bytes),
             )
             if reported:
                 manifest["solver_preconditioner"] = manifest["arguments"]["preconditioner"]
@@ -656,30 +676,31 @@ class TestTetStressBinding(_JudgeCase):
             any("is not the requested" in r["detail"] for r in contradicting["refusals"]), contradicting["refusals"]
         )
 
-    def method_edit(self, name="method", per_cells=None):
-        """An ``e1_runs`` edit binding the committed method file ``name`` (or ``per_cells[cells[0]]``) to a run."""
-
-        def edit(manifest, _topology, cells):
-            chosen = (per_cells or {}).get(cells[0], name)
-            method_bytes = (self.repo.root / FIXTURES / f"{chosen}.json").read_bytes()
-            manifest.update(
-                method=json.loads(method_bytes),
-                method_path=f"{FIXTURES}/{chosen}.json",
-                method_sha256=_sha(method_bytes),
-                solver_preconditioner=manifest["arguments"]["preconditioner"],
-            )
-
-        return edit
-
     def test_draft_method_never_passes(self):
         sgs = '{"method": "sgs", "sweeps": 1}'
-        criteria = self.judge("E1", self.e1_runs(edit=self.method_edit("method-draft"), preconditioner=sgs))
+        criteria = self.judge("E1", self.e1_runs(edit=self.method_edit(DRAFT_METHOD), preconditioner=sgs))
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC", criteria["refusals"])
-        self.assertEqual(criteria["diagnostic_reasons"], ["method status 'draft'"])
+        self.assertEqual(
+            criteria["diagnostic_reasons"],
+            [
+                "method status 'draft'",
+                f"method path {FIXTURES}/{DRAFT_METHOD}.json is not a canonical frozen method file",
+            ],
+        )
+
+    def test_noncanonical_method_never_passes(self):
+        """A method file marked frozen at a path the frozen-file hook does not watch gives no PASS."""
+        sgs = '{"method": "sgs", "sweeps": 1}'
+        criteria = self.judge("E1", self.e1_runs(edit=self.method_edit("method"), preconditioner=sgs))
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC", criteria["refusals"])
+        self.assertEqual(
+            criteria["diagnostic_reasons"],
+            [f"method path {FIXTURES}/method.json is not a canonical frozen method file"],
+        )
 
     def test_runs_of_another_method_file_are_refused(self):
         """Runs judged together bind one method file, even when the files give the same preconditioner."""
-        edit = self.method_edit(per_cells={4: "method-draft"})
+        edit = self.method_edit(per_cells={4: DRAFT_METHOD})
         criteria = self.judge("E1", self.e1_runs(edit=edit, preconditioner='{"method": "sgs", "sweeps": 1}'))
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "MIXED_RUNS"))
         self.assertTrue(any("another method file" in r["detail"] for r in criteria["refusals"]), criteria["refusals"])
@@ -1013,6 +1034,20 @@ class TestTetStressControls(_JudgeCase):
         manifest_path.write_text(json.dumps(manifest))
         criteria = self.judge("E1", runs, controls=[control])
         self.assertEqual(criteria["refusal"], "CONTROL_NOT_BOUND")
+
+    def test_control_of_another_method_file_is_refused(self):
+        """A control run of the tested preconditioner from another method file is not bound to the tested runs."""
+        sgs = '{"method": "sgs", "sweeps": 1}'
+        runs = self.e1_runs(edit=self.method_edit(), preconditioner=sgs)
+        self.assertEqual(self.judge("E1", runs)["verdict"], "PASS")
+        control = self.static_control(runs)
+        manifest_path = Path(control["run"]) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        self.method_edit(DRAFT_METHOD)(manifest, None, manifest["arguments"]["cells"])
+        manifest_path.write_text(json.dumps(manifest))
+        criteria = self.judge("E1", runs, controls=[control, self.e1_controls(runs)[1]])
+        self.assertEqual(criteria["refusal"], "CONTROL_NOT_BOUND")
+        self.assertTrue(any("another method file" in r["detail"] for r in criteria["refusals"]), criteria["refusals"])
 
 
 class TestTetStressE2(_JudgeCase):

@@ -185,7 +185,8 @@ def _gather_blocks(
         if local >= 0 and local < 3 * particle_count:
             particle = local // 3
             b = local - 3 * particle
-            value = values[k] * scale[row] * scale[column]
+            # S_i S_j as one product: the (j, i) entry rounds to the transpose of the (i, j) entry bit for bit.
+            value = values[k] * (scale[row] * scale[column])
             if not wp.isfinite(value):
                 wp.atomic_max(status, 0, _NONFINITE)
             while lower < lower_end and lower_neighbors[lower] < particle:

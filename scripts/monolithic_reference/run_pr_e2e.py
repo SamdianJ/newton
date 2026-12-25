@@ -243,9 +243,10 @@ def _tet_stress(case, run_dir, device, off):
     balance, energy) on every published frame; det F also takes the solver's value of every published step.
 
     A case with a ``method`` file runs the file's ``preconditioner`` and binds the file to the run; a ``preconditioner``
-    switch of the negative control replaces both. ``pcg_iterations_total`` is the run's PCG iteration count and
-    ``pcg_iterations_per_newton`` that count over the run's Newton iterations (None without one): the mean linear
-    solve, which does not grow with the steps the FP32 floor stops at 50 Newton iterations (P10d-NUM-01)."""
+    switch of the negative control replaces both; a run of another preconditioner than the case names is an error.
+    ``pcg_iterations_total`` is the run's PCG iteration count and ``pcg_iterations_per_newton`` that count over the
+    run's Newton iterations (None without one); unlike the total it does not grow in proportion to the steps the FP32
+    floor stops at 50 Newton iterations (P10d-NUM-01). The details add the ratio over the CONVERGED steps."""
     from scripts.monolithic_reference import run_tet_stress, tet_stress_criteria  # noqa: PLC0415
 
     recipe = json.loads((ROOT / case["recipe"]).read_text())
@@ -253,17 +254,22 @@ def _tet_stress(case, run_dir, device, off):
     if case["scene"] not in ("E1", "E2") or not isinstance(shapes, list) or len(shapes) != 1:
         raise ValueError(f"tet-stress case {case['id']}: scene {case['scene']} needs an E1 or E2 recipe of one mesh")
     argv = [case["scene"], "--recipe", str(ROOT / case["recipe"]), "--precision", case["precision"]]
+    expected = {"method": off.get("preconditioner", "block_jacobi")}
     if case.get("method") and "preconditioner" not in off:
         method = ROOT / case["method"]
-        preconditioner = json.loads(method.read_text()).get("preconditioner")
-        if not isinstance(preconditioner, dict):
+        expected = json.loads(method.read_text()).get("preconditioner")
+        if not isinstance(expected, dict):
             raise ValueError(f"tet-stress case {case['id']}: method {case['method']} has no preconditioner object")
-        argv += ["--preconditioner", json.dumps(preconditioner), "--method", str(method)]
+        argv += ["--preconditioner", json.dumps(expected), "--method", str(method)]
     argv += ["--cells", *(str(c) for c in shapes[0])] if case["scene"] == "E1" else ["--mesh", shapes[0]]
     argv += ["--device", device] + (["--graph"] if device.startswith("cuda") else [])
     argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir), *_runner_args(off)]
     code = run_tet_stress.main(argv)
     run = tet_stress_criteria.load_run(run_dir)
+    ran = run.summary["preconditioner"]
+    # The method file's object as written (the judge binds it to the normalized option); a control, its method.
+    if (ran if case.get("method") and "preconditioner" not in off else {"method": ran.get("method")}) != expected:
+        raise ValueError(f"tet-stress case {case['id']}: the run's preconditioner {ran} is not the case's {expected}")
     counts = run.summary["publication_counts"]
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
     values = _counts(counts)
@@ -271,8 +277,13 @@ def _tet_stress(case, run_dir, device, off):
     newton = int(counters["nonlinear_iterations"])
     values["pcg_iterations_total"] = int(counters["linear_iterations"])
     values["pcg_iterations_per_newton"] = values["pcg_iterations_total"] / newton if newton else None
+    converged = [r for r in run.steps if r.get("publication_status") == "CONVERGED"]
+    converged_newton = sum(int(r.get("nonlinear_iterations") or 0) for r in converged)
     details = {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
-    details.update(preconditioner=run.summary["preconditioner"], counters=counters)
+    details.update(preconditioner=ran, counters=counters)
+    details["pcg_iterations_per_newton_converged"] = (
+        sum(int(r.get("linear_iterations") or 0) for r in converged) / converged_newton if converged_newton else None
+    )
     if published:
         gates = json.loads((ROOT / case["gates_file"]).read_text())
         result, diagnostics, missing, _series = tet_stress_criteria.evaluate_run(run, gates, case["scene"])
