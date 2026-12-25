@@ -924,6 +924,12 @@ def compare_traces(a, b, rules, required, pool=()):
             # Information only: the wrapped segments' counts at the child's last step.
             last = _value(y["records"][-1]["stats"].get("graph_captures"))
             verdict["wrapped"] = {k: list(v) for k, v in (last or {}).items() if k in wrapped}
+        fewer = {k for r in rules if r["field"] == "graph_captures" for k in r.get("fewer_captures", ())}
+        if fewer:
+            # Both sides' last counts, to be read next to the wrapped segments: work moved from one of these segments
+            # into a wrapped one would pass, and shows here as captures that never come.
+            last = [_value(r["records"][-1]["stats"].get("graph_captures")) or {} for r in (x, y)]
+            verdict["fewer_captures"] = {k: [list(c[k]) if k in c else None for c in last] for k in sorted(fewer)}
         verdicts[key] = verdict
     return verdicts, problems
 

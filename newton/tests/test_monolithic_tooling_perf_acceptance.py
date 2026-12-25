@@ -1210,6 +1210,9 @@ class TestPerfTrace(unittest.TestCase):
             child = self.with_graphs(trace(["s1", "s2"], [3, 4], head=CHILD), graphs)
             verdicts, _ = pa.compare_traces(parent, child, [rule], {CONFIG: 2})
             self.assertEqual(verdicts[CONFIG]["verdict"], verdict, graphs)
+            # The last counts of both sides show how much of the segment is left.
+            counts = [[4, 7], list(graphs["owners"]) if "owners" in graphs else None]
+            self.assertEqual(verdicts[CONFIG]["fewer_captures"], {"owners": counts})
         eager = self.with_graphs(trace(["s1", "s2"], [3, 4]), {})  # On the CPU: no graphs.
         self.assertEqual(pa.compare_traces(eager, eager, [rule], {CONFIG: 2})[0][CONFIG]["verdict"], "IDENTICAL")
         unknown = {**rule, "fewer_captures": ["other"]}
