@@ -78,6 +78,7 @@ from .pcg_production_kernels import (
     _sum_products,
 )
 from .pcg_sparse_seed import SparseSeed
+from .segment_graph import capture_graph
 
 PCG_POLICY = "masked_smart_restart_v3"
 
@@ -815,7 +816,7 @@ class MaskedPcgPlan:
         if self._products_kernel is not None:
             wp.load_module(module=self._products_kernel.module, device=self.device, block_dim=128)
         try:
-            with wp.ScopedCapture(device=self.device) as capture:
+            with capture_graph(device=self.device) as capture:
                 self.enqueue_solve()
         except Exception:
             self._abort_solve(submitted=False)
