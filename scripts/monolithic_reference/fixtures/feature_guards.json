@@ -3555,6 +3555,7 @@
      "TestSolverInitialGuess.test_contact_balanced_seed_arrests_motion_into_contact_cpu",
      "TestSolverInitialGuess.test_tet_initial_guesses_publish_the_same_steps_cpu",
      "TestSolverInitialGuess.test_feasible_velocity_limits_an_inverting_seed_cpu",
+     "TestSolverInitialGuess.test_feasible_velocity_mask_restarts_each_step_cpu",
      "TestSolverInitialGuess.test_positive_semidefinite_search_tangent_cpu"
     ],
     "cuda": [
@@ -3564,6 +3565,7 @@
      "TestSolverInitialGuess.test_contact_balanced_seed_arrests_motion_into_contact_cuda_0",
      "TestSolverInitialGuess.test_tet_initial_guesses_publish_the_same_steps_cuda_0",
      "TestSolverInitialGuess.test_feasible_velocity_limits_an_inverting_seed_cuda_0",
+     "TestSolverInitialGuess.test_feasible_velocity_mask_restarts_each_step_cuda_0",
      "TestSolverInitialGuess.test_positive_semidefinite_search_tangent_cuda_0"
     ]
    },
@@ -4345,6 +4347,7 @@
      "TestTetStressRunner.test_hands_follow_the_schedule",
      "TestTetStressRunner.test_render_draws_the_recorded_frames",
      "TestTetStressRunner.test_seed_record_follows_the_policy",
+     "TestTetStressRunner.test_seed_record_must_agree",
      "TestTetStressRunner.test_static_target_holds_the_beam",
      "TestTetStressRunner.test_targets_need_a_moving_scene",
      "TestTetStressRunnerContract.test_committed_fixtures_are_frozen",

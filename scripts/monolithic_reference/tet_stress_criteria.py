@@ -674,6 +674,40 @@ def record_problems(run):
             problems.append(f"recorded frame steps differ from the stride's {len(expected)} frames")
         if not (np.isfinite(run.frames["x"]).all() and np.isfinite(run.frames["v"]).all()):
             problems.append("a recorded frame has non-finite positions or velocities")
+    return problems + seed_problems(run)
+
+
+def seed_problems(run):
+    """The seed record agrees with itself: the seed policy, each solved row's mask and the summary's shortened steps.
+
+    A record made before the runner reported seeds has neither the summary list nor row masks."""
+    summary, rows = run.summary, run.steps
+    policy = run.manifest.get("solver_tet_initial_guess")
+    masked = [r for r in rows if "seed_rejections" in r]
+    if "seed_shortened_steps" not in summary:
+        return [f"{len(masked)} rows record seed masks, the summary lists no shortened steps"] if masked else []
+    listed = summary["seed_shortened_steps"]
+    if listed is None:
+        if policy == "feasible_velocity":
+            return ["a feasible_velocity run records no shortened steps"]
+        return [f"seed policy {policy!r} records {len(masked)} seed masks"] if masked else []
+    if not isinstance(listed, list):
+        return [f"the summary's shortened seed steps are {type(listed).__name__}, not a list"]
+    if policy != "feasible_velocity":
+        return [f"seed policy {policy!r} lists shortened steps {listed[:5]}"]
+    problems = []
+    unmasked = [r.get("step") for r in rows if "nonlinear_iterations" in r and "seed_rejections" not in r]
+    if unmasked:
+        problems.append(f"solved steps {unmasked[:5]} have no seed mask")
+    invalid = [
+        r.get("step") for r in masked if type(r["seed_rejections"]) is not int or not 0 <= r["seed_rejections"] <= 15
+    ]
+    if invalid:
+        problems.append(f"steps {invalid[:5]} record a seed mask outside 0..15")
+        return problems
+    shortened = [r.get("step") for r in masked if r["seed_rejections"] & 1]
+    if listed != shortened:
+        problems.append(f"the summary lists shortened steps {listed[:5]}, the row masks {shortened[:5]}")
     return problems
 
 

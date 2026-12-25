@@ -1502,6 +1502,19 @@ class TestTetStressRunnerContract(unittest.TestCase):
                 self.assertEqual(record["status"], status, verdict)
 
 
+SEED_MASKS = (0, 2, 1, 3, 15, 0)
+
+
+class _StepMasks:
+    """Stands in for the device seed mask: each read (one per solved step) returns the next step's mask."""
+
+    def __init__(self, masks):
+        self._masks = iter(masks)
+
+    def numpy(self):
+        return np.array([next(self._masks)])
+
+
 class TestTetStressRunner(unittest.TestCase):
     """The runner drives E1 and E2 through the solver's tet control (CPU FP64, a few steps of small meshes)."""
 
@@ -1558,9 +1571,9 @@ class TestTetStressRunner(unittest.TestCase):
             with ExitStack() as stack:
                 stack.enter_context(mock.patch("builtins.print"))
                 if name == "e1-shortened":
-                    # Every step reports the full and the halved seed rejected: a quarter-length seed started it.
-                    mask = wp.array([3], dtype=int, device="cpu")
-                    stack.enter_context(mock.patch.object(run_tet_stress, "seed_rejections", return_value=mask))
+                    # Per-step masks: bit 0 is set on steps 3 (half length), 4 (quarter) and 5 (every length).
+                    masks = _StepMasks(SEED_MASKS)
+                    stack.enter_context(mock.patch.object(run_tet_stress, "seed_rejections", return_value=masks))
                 code = run_tet_stress.main(arguments)
             cls.runs[name] = (code, C.load_run(output))
 
@@ -1583,12 +1596,36 @@ class TestTetStressRunner(unittest.TestCase):
         self.assertEqual(feasible.manifest["solver_tet_initial_guess"], "feasible_velocity")
         self.assertEqual(feasible.summary["seed_shortened_steps"], [])
         self.assertEqual([row["seed_rejections"] for row in feasible.steps], [0] * 6)
-        self.assertEqual(shortened.summary["seed_shortened_steps"], [1, 2, 3, 4, 5, 6])
-        self.assertEqual([row["seed_rejections"] for row in shortened.steps], [3] * 6)
+        self.assertEqual(shortened.summary["seed_shortened_steps"], [3, 4, 5])
+        self.assertEqual(
+            [(row["step"], row["seed_rejections"]) for row in shortened.steps], list(enumerate(SEED_MASKS, 1))
+        )
         gates = json.loads(Path(FIXTURES, "tet_stress_gates_frozen_v1.json").read_text())
-        for run, expected in ((velocity, None), (feasible, []), (shortened, [1, 2, 3, 4, 5, 6])):
+        for run, expected in ((velocity, None), (feasible, []), (shortened, [3, 4, 5])):
+            self.assertEqual(C.record_problems(run), [])
             diagnostics = C.evaluate_run(run, gates, "E1")[1]
             self.assertEqual(diagnostics["seed"]["shortened_steps"], expected)
+
+    def test_seed_record_must_agree(self):
+        """A summary, row mask or policy that disagrees with the rest of the seed record is a broken record."""
+        cases = {
+            "summary": lambda run: run.summary.update(seed_shortened_steps=[3, 4]),
+            "row": lambda run: run.steps[1].update(seed_rejections=1),
+            "range": lambda run: run.steps[1].update(seed_rejections=16),
+            "unmasked": lambda run: run.steps[1].pop("seed_rejections"),
+            "policy": lambda run: run.manifest.update(solver_tet_initial_guess="velocity"),
+            "unlisted": lambda run: run.summary.update(seed_shortened_steps=None),
+            "summary dropped": lambda run: run.summary.pop("seed_shortened_steps"),
+        }
+        for name, tamper in cases.items():
+            with self.subTest(name):
+                run = copy.deepcopy(self.run_of("e1-shortened"))
+                tamper(run)
+                self.assertNotEqual(C.seed_problems(run), [])
+                self.assertNotEqual(C.record_problems(run), [])
+        velocity = copy.deepcopy(self.run_of("e1"))
+        velocity.steps[0]["seed_rejections"] = 0
+        self.assertNotEqual(C.seed_problems(velocity), [])
 
     def test_beam_end_follows_the_schedule(self):
         run = self.run_of("e1")

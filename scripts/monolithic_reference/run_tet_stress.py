@@ -203,8 +203,10 @@ def _repository_path(path):
 def seed_rejections(solver):
     """The device mask of the tet seed lengths a ``feasible_velocity`` step rejects, else None.
 
-    The solver keeps it per step (``TetProducer.rejected_seeds``, zeroed when the step begins) without reporting it;
-    the runner reads it once a step so a record shows whether a shortened seed started a step's Newton solve."""
+    Bit k is set when the seed scaled to 2^-k of the inertial step puts a tet below the determinant guard (or makes
+    its determinant non-finite); bit 0 set means the seed was shortened. The solver keeps the mask per step
+    (``TetProducer.rejected_seeds``, zeroed when the step begins) without reporting it; the runner reads it once a
+    step. A row whose ``predictor_fallbacks`` is set restarted from x_n, which discards the (shortened) seed."""
     producer = next((p for p in solver._producers if isinstance(p, TetProducer)), None)
     return None if producer is None else producer.rejected_seeds
 
@@ -518,8 +520,8 @@ def execute(args):
                         for key in totals:
                             totals[key] += int(row.get(key) or 0)
                         if seed_mask is not None:
-                            # Read after the step's sync, outside step_seconds: bit k set = the seed shortened to
-                            # 2^-k of the inertial step inverts a tet; bit 0 set = the seed was shortened.
+                            # Read after the step's sync, outside step_seconds (bits as in seed_rejections). A
+                            # predictor fallback in the same row takes precedence: that step restarted from x_n.
                             row["seed_rejections"] = int(seed_mask.numpy()[0])
                             if row["seed_rejections"] & 1:
                                 shortened.append(before + 1)

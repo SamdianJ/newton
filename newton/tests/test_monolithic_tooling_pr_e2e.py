@@ -370,6 +370,8 @@ class TestFeatureSwitches(unittest.TestCase):
                 with mock.patch("builtins.print"):
                     published, values[name], details = run_pr_e2e._tet_stress(case, Path(tmp) / name, "cpu", off)
                 self.assertEqual(published, 7, details)
+                # The receipt carries the seed record; these small twist increments never shorten the seed.
+                self.assertEqual(details["seed"], {"policy": "feasible_velocity", "shortened_steps": []})
             with self.assertRaisesRegex(ValueError, "an E1 or E2 recipe of one mesh"):
                 twist = "scripts/monolithic_reference/fixtures/tet_stress_e1_twist_frozen_v1.json"
                 run_pr_e2e._tet_stress({**case, "recipe": twist}, Path(tmp) / "many", "cpu", {})

@@ -264,7 +264,12 @@ def _tet_stress(case, run_dir, device, off):
         solver_det = solver_min_det_f([r for r in run.steps if "nonlinear_iterations" in r], published)
         if solver_det is not None and _number(values.get("min_det_f")):
             values["min_det_f"] = min(values["min_det_f"], solver_det)
-        details.update(missing=missing, min_det_f_solver=solver_det, stopped=diagnostics.get("stopped_steps"))
+        details.update(
+            missing=missing,
+            min_det_f_solver=solver_det,
+            stopped=diagnostics.get("stopped_steps"),
+            seed=diagnostics.get("seed"),
+        )
     return published, values, details
 
 

@@ -486,6 +486,52 @@ def test_feasible_velocity_limits_an_inverting_seed(test, device):
         np.testing.assert_allclose(published["feasible_velocity"], published["previous_position"], rtol=0, atol=atol)
 
 
+def test_feasible_velocity_mask_restarts_each_step(test, device):
+    """The rejected-seed mask belongs to one step: the apex of the stiff tet starts three steps from rest at
+    -40, -5 and -20 m/s, so the masks read after the steps are 3, 0 and 1 (the mask is zeroed when a step
+    begins; an atomic OR carried over would read 3, 3, 3). With CUDA production graphs the masks are the
+    same and every published state is bit-identical to the eager production run (graphs captured once and
+    replayed).
+    """
+    model = _stiff_tet(device)
+    xn = model.particle_q.numpy()
+    speeds, expected = (40.0, 5.0, 20.0), [3, 0, 1]
+    modes = (False, True) if device.is_cuda else (False,)
+    for precision in PRECISIONS:
+        runs = {}
+        for graph in modes:
+            with test.subTest(precision=precision, graph=graph):
+                run = _tet_solver(
+                    model,
+                    precision,
+                    "feasible_velocity",
+                    newton_max_iterations=30,
+                    min_det_f_guard=0.2,
+                    pcg_mode="production",
+                    use_cuda_graph=graph,
+                )
+                producer = next(p for p in run._producers if p.name == "tet")
+                state, control = run.create_state(dt=H), run.create_control()
+                masks, published = [], []
+                for speed in speeds:
+                    velocity = np.zeros((4, 3), dtype=np.float32)
+                    velocity[3, 2] = -speed
+                    state.particle_q.assign(xn)
+                    state.particle_qd.assign(velocity)
+                    run.reset_state(state, dt=H)
+                    run.step(state, state, control, dt=H)
+                    masks.append(int(producer.rejected_seeds.numpy()[0]))
+                    published.append(state.particle_q.numpy().copy())
+                test.assertEqual(masks, expected)
+                if graph:
+                    segments = run._graphs.summary()["segments"].values()
+                    test.assertGreater(sum(s["captures"] for s in segments), 0)
+                    test.assertGreater(sum(s["replays"] - s["captures"] for s in segments), 0)
+                runs[graph] = np.array(published)
+        if len(runs) == 2:
+            np.testing.assert_array_equal(runs[True], runs[False])
+
+
 # Contact search tangent ----------------------------------------------------------------------------------------
 
 
@@ -596,6 +642,7 @@ for _test in (
     test_contact_balanced_seed_arrests_motion_into_contact,
     test_tet_initial_guesses_publish_the_same_steps,
     test_feasible_velocity_limits_an_inverting_seed,
+    test_feasible_velocity_mask_restarts_each_step,
     test_positive_semidefinite_search_tangent,
 ):
     add_function_test(TestSolverInitialGuess, _test.__name__, _test, devices=get_test_devices())
