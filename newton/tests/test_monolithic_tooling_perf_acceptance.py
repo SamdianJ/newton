@@ -1195,6 +1195,30 @@ class TestPerfTrace(unittest.TestCase):
         self.perturbed = self.write("perturbed.json", perturbed)
         self.assertEqual(self.judge(child(had))["verdict"], "DIFFERENT")
 
+    def test_declared_fewer_captures(self):
+        # A variant of a segment is first needed later: fewer captures of the named segments only, never more.
+        parent = self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (4, 7), "rows": (2, 7)})
+        rule = {"field": "graph_captures", "replays_not_more": True, "fewer_captures": ["owners"], "wrapped": ["reuse"]}
+        for graphs, verdict in (
+            ({"owners": (3, 4), "rows": (2, 4), "reuse": (1, 3)}, "IDENTICAL"),
+            ({"owners": (4, 7), "rows": (2, 7)}, "IDENTICAL"),
+            ({"owners": (5, 4), "rows": (2, 4)}, "DIFFERENT"),
+            ({"owners": (3, 8), "rows": (2, 4)}, "DIFFERENT"),
+            ({"owners": (3, 4), "rows": (1, 4)}, "DIFFERENT"),
+            ({"rows": (2, 4)}, "DIFFERENT"),
+        ):
+            child = self.with_graphs(trace(["s1", "s2"], [3, 4], head=CHILD), graphs)
+            verdicts, _ = pa.compare_traces(parent, child, [rule], {CONFIG: 2})
+            self.assertEqual(verdicts[CONFIG]["verdict"], verdict, graphs)
+        eager = self.with_graphs(trace(["s1", "s2"], [3, 4]), {})  # On the CPU: no graphs.
+        self.assertEqual(pa.compare_traces(eager, eager, [rule], {CONFIG: 2})[0][CONFIG]["verdict"], "IDENTICAL")
+        unknown = {**rule, "fewer_captures": ["other"]}
+        self.assertEqual(pa.compare_traces(parent, parent, [unknown], {CONFIG: 2})[0][CONFIG]["verdict"], "DIFFERENT")
+        self.graph_rule(fewer_captures=["owners"], removed=["trial"], added=["metrics"])
+        result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("fewer captures in a restructuring", json.dumps(result["findings"]))
+
     def test_wrapped_with_removed_segments_is_refused(self):
         # A renamed segment declared removed and wrapped would escape the totals of a restructuring.
         self.graph_rule(removed=["owners"], wrapped=["owners_x"])

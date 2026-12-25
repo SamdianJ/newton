@@ -828,14 +828,15 @@ def _applies(rule, stats, scene):
     )
 
 
-def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
+def _fewer_replays(a, b, removed=(), added=(), wrapped=(), fewer_captures=()):
     """``graph_captures`` ({segment: (captures, replays)}): the same segments with equal captures and replays not
     more. A PR that restructures segments declares ``removed`` ones (absent from the child) and ``added`` ones
     (absent from the parent); then the remaining segments keep captures and replays not more each (a segment that
     loses some of its uses also loses bindings), and the child's captures and replays over all segments are not
     more (an added segment cannot recapture more than the work it replaces). A PR that runs work the parent launched
     outside graphs as new segments declares them ``wrapped`` (absent from the parent): they are left out, since the
-    parent's counts never included that work, and every other segment is compared as above."""
+    parent's counts never included that work, and every other segment is compared as above. A PR that evaluates less
+    may bind a variant of a segment later, or never: it names the segments whose captures may be ``fewer_captures``."""
     x, y = _value(a), _value(b)
     if not isinstance(x, dict) or not isinstance(y, dict):
         return False
@@ -851,7 +852,10 @@ def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
         return False
     kept = set(x) - removed
     if not (removed or added):
-        return all(x[k][0] == y[k][0] and y[k][1] <= x[k][1] for k in kept)
+        fewer = set(fewer_captures)
+        if kept and fewer - kept:  # A scene without graphs has no segment to name.
+            return False
+        return all((y[k][0] <= x[k][0] if k in fewer else y[k][0] == x[k][0]) and y[k][1] <= x[k][1] for k in kept)
     if not all(y[k][0] <= x[k][0] and y[k][1] <= x[k][1] for k in kept):
         return False
     return all(sum(v[i] for v in y.values()) <= sum(v[i] for v in x.values()) for i in (0, 1))
@@ -901,7 +905,8 @@ def compare_traces(a, b, rules, required, pool=()):
                     removed = [k for r in replay_rules for k in r.get("removed", ())]
                     added = [k for r in replay_rules for k in r.get("added", ())]
                     wrapped = [k for r in replay_rules for k in r.get("wrapped", ())]
-                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added, wrapped):
+                    fewer = [k for r in replay_rules for k in r.get("fewer_captures", ())]
+                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added, wrapped, fewer):
                         fields.append(f"stats.{name}: graph captures differ or replays grew")
                     continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
@@ -961,7 +966,7 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         findings.add("REFUSED", f"{pr} declares a Stats rule without an exact relation")
         rules = []
     for rule in rules:
-        for key in ("removed", "added", "wrapped"):
+        for key in ("removed", "added", "wrapped", "fewer_captures"):
             names = rule.get(key, [])
             if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
                 findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")
@@ -973,6 +978,10 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
     if any(r.get("removed") for r in rules) and any(r.get("wrapped") for r in rules):
         # A removed segment renamed and declared wrapped would escape the totals of the restructuring.
         findings.add("REFUSED", f"{pr} declares both removed and wrapped graph segments")
+        rules = []
+    if any(r.get("fewer_captures") for r in rules) and any(r.get("removed") or r.get("added") for r in rules):
+        # A restructuring already allows fewer captures per segment and bounds them in total.
+        findings.add("REFUSED", f"{pr} declares fewer captures in a restructuring of the graph segments")
         rules = []
     pool = entry.get("pool", [])
     if not isinstance(pool, list) or not set(pool) <= POOL_COUNTERS:
