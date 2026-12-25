@@ -1104,6 +1104,39 @@ class SolverMonolithic(SolverBase):
             "protection": {"strategy": "DCD", "continuous_path_checked": False},
         }
 
+    def get_cloth_dissipation(self, state):
+        """Return the energy that material damping and air drag took from each cloth in the last step [J].
+
+        .. experimental::
+
+            This method may change without notice.
+
+        The membrane and bending parts are the viscous stress times the change
+        of the strain and of the curvature. A sheet also loses energy to the
+        implicit time step: what the mechanical energy balance of the step
+        misses beyond these numbers is numerical and vanishes with the step.
+
+        A step that was rolled back leaves the state it started from, so this
+        returns the work of the step before it again: add up only steps whose
+        ``last_stats.rolled_back`` is false.
+
+        Args:
+            state: The state the step published; one that no step has
+                published is refused.
+
+        Returns:
+            One dictionary per cloth input with the keys ``membrane``,
+            ``bending`` and ``drag``, all nonnegative.
+        """
+        self._states.validate(state)
+        if self._cloth_batch is None:
+            return ()
+        history = state._monolithic_coupled
+        if not history.force_valid.numpy()[0]:
+            raise ValueError("No step has published this state, so it has no cloth dissipation")
+        work = self._cloth_batch.dissipated_work(state.particle_q, state.particle_qd, float(history.last_dt.numpy()[0]))
+        return tuple(dict(zip(("membrane", "bending", "drag"), map(float, row), strict=True)) for row in work)
+
     def get_cable_contact_diagnostics(self, state):
         """Return experimental cable contact counts, compressive loads [N] and deepest overlaps [m].
 

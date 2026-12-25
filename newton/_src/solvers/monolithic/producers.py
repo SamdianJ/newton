@@ -992,6 +992,9 @@ class ClothProducer(_MaterialProducer):
     def __init__(self, solver, block):
         super().__init__(solver, "cloth", block)
         self.energies = ((block.objective, "energy", None), (block, "external_energy", None))
+        if block.batch.objective.dissipation is not None:
+            self.energy_fields = (*self.energy_fields, "dissipation")
+            self.energies += ((block.objective, "dissipation", None),)
         self.launches = block.index == 0
         self.batch = batch = block.batch
         self.owners = (batch, batch.objective) if self.launches else ()

@@ -1805,6 +1805,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-admittance-hold",
                 "pr-rigid-stack-short",
                 "pr-cloth-orthotropic",
+                "pr-cloth-swing-short",
                 "cloth-stack-small",
                 "cloth-stack-sphere",
                 "cloth-stack-table",

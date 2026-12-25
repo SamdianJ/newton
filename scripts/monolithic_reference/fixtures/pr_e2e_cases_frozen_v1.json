@@ -428,6 +428,42 @@
      "op": "le"
     }
    }
+  },
+  {
+   "id": "cloth-swing-short",
+   "precision": "fp32",
+   "steps": 220,
+   "family": "cloth-swing",
+   "scene": "swing",
+   "recipe": "scripts/monolithic_reference/fixtures/cloth_swing_v1.json",
+   "feature_off": {
+    "damping": "off"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/cloth_swing_v1.json": "ad7f190626bf43dea23d02f0ab6752d026a3736986603e2f5dac08ca97a116fe"
+   },
+   "gates": {
+    "relaxation_time_error": {
+     "limit": 0.03,
+     "op": "le"
+    },
+    "frequency_error": {
+     "limit": 0.03,
+     "op": "le"
+    },
+    "drag_error": {
+     "limit": 0.01,
+     "op": "le"
+    },
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 0,
+     "op": "le"
+    }
+   }
   }
  ]
 }

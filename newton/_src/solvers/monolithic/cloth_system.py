@@ -206,6 +206,7 @@ class _ClothFaces:
     areas = property(lambda self: _part(self, "areas", self.faces))
     materials = property(lambda self: _part(self, "materials", self.faces))
     energy = property(lambda self: _part(self, "energy", self.faces))
+    dissipation = property(lambda self: _part(self, "dissipation", self.faces))
     residual = property(lambda self: _part(self, "residual", self.faces))
     rounding = property(lambda self: _part(self, "rounding", self.faces))
     tangent = property(lambda self: _part(self, "tangent", self.faces))
@@ -282,6 +283,11 @@ class ClothBatch:
                     for obj, n in zip(objects, sizes, strict=True)
                 ]
             )
+        damping = None
+        if any("damping" in obj for obj in objects):
+            damping = np.concatenate(
+                [np.tile(obj.get("damping", np.zeros(4)), (len(obj["stencils"]), 1)) for obj in objects]
+            )
         self.objective = ClothObjective(
             np.concatenate([obj["positions"] for obj in objects]),
             np.concatenate(stencils),
@@ -291,7 +297,9 @@ class ClothBatch:
             owners=np.repeat(np.arange(len(objects)), np.diff(face_starts)),
             warp=warp,
             added=added,
+            damping=damping,
         )
+        self._time_step = None
         self.rows = wp.array(rows, dtype=int, device=device)
         self.ids = wp.array(np.concatenate([obj["particle_ids"] for obj in objects]), dtype=int, device=device)
         self.mass = wp.array(np.concatenate([obj["mass"] for obj in objects]), dtype=dtype, device=device)
@@ -373,8 +381,15 @@ class ClothBatch:
         ``step`` is the state's particle displacement from the step start; ``defer_tangent`` is ``ClothObjective``'s.
         """
         wp.launch(_gather, self.ids.size, [step, self.ids, self.step], device=self.device)
+        self._time_step = dt_buffer
+        if dt_buffer is None and self.objective.damping is not None:
+            self._time_step = wp.array([dt], dtype=self.dtype, device=self.device)
         self.objective.evaluate(
-            self.original_x, build_tangent=build_tangent, defer_tangent=defer_tangent, step=self.step
+            self.original_x,
+            build_tangent=build_tangent,
+            defer_tangent=defer_tangent,
+            step=self.step,
+            dt=self._time_step,
         )
         wp.launch(
             _residual,
@@ -401,9 +416,51 @@ class ClothBatch:
             device=self.device,
         )
 
+    def dissipated_work(self, positions, velocities, dt):
+        """The work [J] that damping and drag took out in the step of ``dt`` that ended with these particle positions
+        and velocities, per sheet: membrane, bending and drag."""
+        source, sheets = self.objective, len(self._parts)
+        if source.damping is None:
+            return np.zeros((sheets, 3))
+        end, velocity = (wp.zeros_like(self.step) for _ in range(2))
+        for particles, vertices in ((positions, end), (velocities, velocity)):
+            wp.launch(_gather, self.ids.size, [particles, self.ids, vertices], device=self.device)
+        step = velocity.numpy().astype(float) * dt
+        start = end.numpy().astype(float) - step
+        values, flags = wp.zeros_like(source.dissipation), wp.zeros_like(source.flags)
+        wp.launch(
+            source.damping_kernel,
+            source.stencils.shape[0],
+            [
+                wp.array(start, dtype=self.step.dtype, device=self.device),
+                wp.array(step, dtype=self.step.dtype, device=self.device),
+                source.stencils,
+                source.transforms,
+                source.areas,
+                source.materials,
+                source.added,
+                source.damping,
+                wp.array([dt], dtype=self.dtype, device=self.device),
+                source.owners,
+                False,
+                False,
+                values,
+                wp.zeros_like(source.residual),
+                wp.zeros_like(source.rounding),
+                source.tangent,
+                flags,
+                flags,
+            ],
+            device=self.device,
+        )
+        work = np.zeros((sheets, 3))
+        # The potentials are quadratic and, for the drag, cubic in the rates.
+        np.add.at(work, source.owners.numpy(), values.numpy().astype(float) * (2.0, 2.0, 3.0))
+        return work
+
     def rebuild_tangent(self, exact):
         """Form the element tangents of the last evaluated configuration again, in the given form."""
-        self.objective.evaluate(self.original_x, exact_tangent=exact, step=self.step)
+        self.objective.evaluate(self.original_x, exact_tangent=exact, step=self.step, dt=self._time_step)
 
     def assemble(self, assembly, dt, *, dt_buffer=None):
         """Retain every free-coordinate shell block and inertia entry."""

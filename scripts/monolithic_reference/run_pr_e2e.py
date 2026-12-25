@@ -305,6 +305,23 @@ def _cloth_strips(case, run_dir, device, off):
     return scene.steps, run_cloth_strips.values(scene, rows), {"error": error}
 
 
+def _cloth_swing(case, run_dir, device, off):
+    """Strips released from a strained and a bent mode and a sheet stopped by drag (P13): run_cloth_swing."""
+    from scripts.monolithic_reference import run_cloth_swing  # noqa: PLC0415
+
+    run_dir.mkdir(parents=True)
+    scene = run_cloth_swing.ClothSwingScene(
+        json.loads((ROOT / case["recipe"]).read_text()),
+        damping=off.get("damping", "on"),
+        device=device,
+        precision=case["precision"],
+        use_cuda_graph=device.startswith("cuda"),
+    )
+    error, values = run_cloth_swing.run(scene, case["steps"]), run_cloth_swing.values(scene)
+    (run_dir / "rows.json").write_text(json.dumps(scene.records) + "\n")
+    return scene.steps, values, {"error": error}
+
+
 def _cable_contact(case, run_dir, device, off):
     """Cable self and inter contact scenes (P9c): run_cable_contact, judged by cable_contact_criteria."""
     from scripts.monolithic_reference import cable_contact_criteria, run_cable_contact  # noqa: PLC0415
@@ -417,6 +434,7 @@ FAMILIES = {
     "tet-contact": _tet_contact,
     "cloth-stack": _cloth_stack,
     "cloth-strips": _cloth_strips,
+    "cloth-swing": _cloth_swing,
     "cable-contact": _cable_contact,
     "admittance-gripper": _admittance_gripper,
     "rigid-stack": _rigid_stack,

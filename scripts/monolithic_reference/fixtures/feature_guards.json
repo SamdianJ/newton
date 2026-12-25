@@ -4479,6 +4479,77 @@
     "assets": [],
     "expected_s": null
    }
+  },
+  {
+   "id": "cloth-damping",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothDamping.test_element_matches_the_potential_cpu",
+     "TestClothDamping.test_rest_tangent_is_the_scaled_stiffness_cpu",
+     "TestClothDamping.test_rigid_steps_are_not_damped_cpu",
+     "TestClothDamping.test_rounding_covers_the_damping_in_float32_cpu",
+     "TestClothDamping.test_oscillator_follows_the_damped_recurrence_cpu",
+     "TestClothDamping.test_time_step_may_change_cpu",
+     "TestClothDamping.test_falling_sheet_reaches_its_terminal_speed_cpu",
+     "TestClothDamping.test_zero_coefficients_change_nothing_cpu",
+     "TestClothDamping.test_undamped_sheet_beside_a_damped_one_cpu",
+     "TestClothDamping.test_energy_balance_with_both_tangents_cpu",
+     "TestClothDamping.test_bad_inputs_are_named",
+     "TestClothSwing.test_short_run_finds_the_coefficients",
+     "TestClothSwing.test_undamped_run_fails",
+     "TestClothSwing.test_identify_recovers_the_recurrence",
+     "TestClothSwing.test_free_beam_mode"
+    ],
+    "cuda": [
+     "TestClothDamping.test_element_matches_the_potential_cuda_0",
+     "TestClothDamping.test_rest_tangent_is_the_scaled_stiffness_cuda_0",
+     "TestClothDamping.test_rigid_steps_are_not_damped_cuda_0",
+     "TestClothDamping.test_rounding_covers_the_damping_in_float32_cuda_0",
+     "TestClothDamping.test_oscillator_follows_the_damped_recurrence_cuda_0",
+     "TestClothDamping.test_time_step_may_change_cuda_0",
+     "TestClothDamping.test_falling_sheet_reaches_its_terminal_speed_cuda_0",
+     "TestClothDamping.test_zero_coefficients_change_nothing_cuda_0",
+     "TestClothDamping.test_undamped_sheet_beside_a_damped_one_cuda_0",
+     "TestClothDamping.test_energy_balance_with_both_tangents_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-swing-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-damping",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_swing_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_swing",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_swing_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-swing",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

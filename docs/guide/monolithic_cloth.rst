@@ -83,6 +83,42 @@ Create state/control through the solver. Reset and checkpoint restore preserve
 reference shape; failure leaves published coordinates, velocities and force
 history unchanged.
 
+Damping and air drag
+--------------------
+
+``ClothInput`` takes three optional damping inputs, all zero by default::
+
+    SolverMonolithic.ClothInput(
+        ...,
+        membrane_damping=1e-4,  # [s]
+        bending_damping=1e-2,  # [s]
+        air_drag=(0.8, 0.05),  # normal and tangential [kg/m^3]
+    )
+
+The two times make the sheet viscous: it resists the rate of its Green strain and of
+its curvature with the time times its small-strain stiffness, warp and weft included. A
+mode of angular frequency ``w`` that the elasticity of the sheet drives then has the
+damping ratio ``w*time/2``. Gravity and tension are not damped: in a pendulum swing of a
+hanging sheet, or a transverse mode of a stretched one, only the elastic share of the
+mode's stiffness is damped, and the ratio is that share of ``w*time/2``. Turning or moving
+the sheet as a whole is not damped. Air drag pushes a triangle of rest area ``A``
+back with ``A*k*v**2``, separately for the velocity ``v`` of its center along the normal
+and in its plane; ``k`` is half the air density times the drag coefficient of both sides
+together, about 0.6 to 1.2 along the normal in air at rest. Wind and lift are not modeled.
+
+An implicit time step ``dt`` damps every motion by itself, with a ratio of about
+``w*dt/2``. Material damping comes on top, so a time fitted by matching a decay at one
+time step contains the numerical part. Two ways keep them apart: fit the recurrence of the
+implicit step, as ``scripts/monolithic_reference/run_cloth_swing.py`` does for a released
+strip, or compare energies. ``solver.get_cloth_dissipation(state)`` returns the energy
+[J] that membrane damping, bending damping and drag took from each cloth in the last
+step: the viscous stress times the change of the strain, and the work of the drag. What
+the mechanical energy lost beyond it is numerical, vanishes with the time step and can
+have either sign in one step.
+
+Bending damping reads the same curvature as the bending stiffness and depends on the mesh
+in the same way. USD export has no attributes for these inputs and refuses them.
+
 Material contact
 ----------------
 

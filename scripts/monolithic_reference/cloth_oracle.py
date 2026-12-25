@@ -9,7 +9,7 @@ and fem_shell.cpp in the workspace's superdex-reference-54ae749a checkout.
 This small oracle imports no Newton/Warp code. Complex-step differentiation
 provides an independent residual reference, not a production solver kernel.
 PSD tangents below are independent references for the production approximation;
-inertia, damping, contact and Warp assembly are outside this module.
+inertia, contact and Warp assembly are outside this module.
 """
 
 import numpy as np
@@ -254,6 +254,71 @@ def orthotropic_residual(reference, positions, membrane, bending, warp, *, bound
         trial.flat[index] += 1e-30j
         energy = orthotropic_energy(reference, trial, membrane, bending, warp, boundary=boundary)
         result.flat[index] = energy.sum().imag / 1e-30
+    return result
+
+
+def damping_potential(reference, start, end, membrane, bending, warp, times, drag, dt, *, boundary=(False,) * 3):
+    """Return the step potentials [J] of membrane damping, bending damping and air drag of one triangle.
+
+    The first two are the time over ``dt`` times the small-strain energy of the change of the Green strain and of the
+    curvature; the third is a third of the drag's work. ``end`` may be complex for differentiation.
+
+    Args:
+        reference: Six rest positions [m], as in :func:`shell_energy`.
+        start: Six positions at the step start [m].
+        end: Six positions at the step end [m].
+        membrane: C11, C22, C12, C66 [N/m].
+        bending: B11, B22, B12, B66 [N m].
+        warp: Warp direction at rest.
+        times: Relaxation times of the membrane and the bending [s].
+        drag: Normal and tangential drag [kg/m^3].
+        dt: Time step [s].
+        boundary: Missing-neighbor flags.
+    """
+    reference, start, end = (_extrapolate(np.asarray(p), boundary) for p in (reference, start, end))
+    rest = (reference[1:3] - reference[0]).T
+    normal = np.cross(rest[:, 0], rest[:, 1])
+    area = np.linalg.norm(normal) / 2
+    normal = normal / (2 * area)
+    first = np.asarray(warp, dtype=float) - (np.asarray(warp, dtype=float) @ normal) * normal
+    first /= np.linalg.norm(first)
+    axes = np.linalg.solve(rest.T @ rest, rest.T @ np.stack([first, np.cross(normal, first)], axis=1))
+
+    def changes(measure):
+        change = axes.T @ (measure(end) - measure(start)) @ axes
+        return change[0, 0], change[1, 1], change[0, 1] + change[1, 0]
+
+    def green(points):
+        edges = (points[1:3] - points[0]).T
+        return edges.T @ edges / 2
+
+    def quadratic(stiffness, strain):
+        c11, c22, c12, c66 = stiffness
+        return c11 * strain[0] ** 2 + c22 * strain[1] ** 2 + 2 * c12 * strain[0] * strain[1] + c66 * strain[2] ** 2
+
+    velocity = (end[:3] - start[:3]).sum(axis=0) / (3 * dt)
+    face = np.cross(start[1] - start[0], start[2] - start[0])
+    face = face / np.linalg.norm(face)
+    along = velocity @ face
+    across = velocity - along * face
+    speed, slip = along * np.sign(along.real), np.sqrt(across @ across)
+    return np.array(
+        [
+            times[0] / dt * area / 2 * quadratic(membrane, changes(green)),
+            times[1] / dt * area / 2 * quadratic(bending, changes(_curvature)),
+            dt * area / 3 * (drag[0] * speed**3 + drag[1] * slip**3),
+        ]
+    )
+
+
+def damping_residual(reference, start, end, *args, **kwargs):
+    """Differentiate :func:`damping_potential` in the 18 end coordinates by complex steps; return a (3, 6, 3) array [N]."""
+    result = np.empty((3, 6, 3))
+    for index in range(18):
+        trial = np.asarray(end, dtype=float).astype(np.complex128)
+        trial.flat[index] += 1e-30j
+        potential = damping_potential(reference, start, trial, *args, **kwargs)
+        result.reshape(3, 18)[:, index] = potential.imag / 1e-30
     return result
 
 

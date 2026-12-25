@@ -189,17 +189,33 @@ def values(scene, rows):
     return result
 
 
-def judge(measured, gates, *, complete, configuration, recipe, identity, identity_end):
-    """The verdict of a run, its gates and what keeps it from being an acceptance run."""
+def judge(
+    measured,
+    gates,
+    *,
+    complete,
+    configuration,
+    recipe,
+    identity,
+    identity_end,
+    frozen=RECIPE,
+    required=GATES,
+    acceptance=ACCEPTANCE,
+):
+    """The verdict of a run, its gates and what keeps it from being an acceptance run.
+
+    ``frozen``, ``required`` and ``acceptance`` are the committed recipe, the gates it must have and the configuration
+    that can pass; ``run_cloth_swing`` gives its own.
+    """
     results = {}
-    for name in sorted({*GATES, *gates}):
+    for name in sorted({*required, *gates}):
         value, gate = measured.get(name), gates.get(name)
         passed = gate is not None and value is not None and np.isfinite(value)
         passed = passed and COMPARE[gate["op"]](value, gate["limit"])
         results[name] = {"pass": bool(passed), "value": value, "limit": None if gate is None else gate["limit"]}
-    deviations = [f"{k} {configuration[k]!r}, not {v!r}" for k, v in ACCEPTANCE.items() if configuration[k] != v]
-    if recipe != RECIPE.read_bytes():
-        deviations.append(f"not the recipe {RECIPE.name}")
+    deviations = [f"{k} {configuration[k]!r}, not {v!r}" for k, v in acceptance.items() if configuration[k] != v]
+    if recipe != frozen.read_bytes():
+        deviations.append(f"not the recipe {frozen.name}")
     if identity.get("clean") is not True:
         deviations.append("a checkout with uncommitted changes")
     if identity_end != identity:
@@ -212,34 +228,20 @@ def judge(measured, gates, *, complete, configuration, recipe, identity, identit
     return verdict, results, deviations
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--recipe", type=Path, required=True)
-    parser.add_argument("--material", choices=("woven", "isotropic"), default="woven")
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64")
-    parser.add_argument("--use-cuda-graph", action="store_true")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
-    identity, content = run_identity(newton.__file__, args.recipe), args.recipe.read_bytes()
-    recipe = json.loads(content)
-    args.output.mkdir(parents=True, exist_ok=False)
-    configuration = {k: getattr(args, k) for k in ACCEPTANCE}
-    scene = ClothStripsScene(recipe, **configuration)
-    rows, error = run(scene)
+def report(output, schema, content, scene, measured, error, identity, configuration, **frozen):
+    """Judge a finished run of ``scene`` (its steps and counts), write ``criteria.json`` and return the exit code."""
     complete = scene.steps == scene.total_steps
-    configuration["device"] = str(scene.solver.model.device)
     verdict, gates, deviations = judge(
-        values(scene, rows),
-        recipe["gates"],
+        measured,
+        json.loads(content)["gates"],
         complete=complete,
         configuration=configuration,
         recipe=content,
         identity=identity,
-        identity_end=end_identity(newton.__file__, args.recipe),
+        **frozen,
     )
     criteria = {
-        "schema": "cloth-strips/2",
+        "schema": schema,
         "verdict": verdict,
         "deviations": deviations,
         "run_status": "COMPLETE" if complete else "HARD_FAILURE",
@@ -250,10 +252,32 @@ def main(argv=None):
         "source_sha": identity["source_sha"],
         "identity": identity,
     }
-    (args.output / "rows.json").write_text(json.dumps(rows, indent=1) + "\n")
-    (args.output / "criteria.json").write_text(json.dumps(criteria, indent=1, default=str) + "\n")
+    (output / "criteria.json").write_text(json.dumps(criteria, indent=1, default=str) + "\n")
     print(json.dumps({k: criteria[k] for k in ("verdict", "deviations", "gates", "error")}))
     return 0 if verdict == "PASS" else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--recipe", type=Path, required=True)
+    parser.add_argument("--material", choices=("woven", "isotropic"), default="woven")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64")
+    parser.add_argument("--use-cuda-graph", action="store_true")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    identity, content = run_identity(newton.__file__, args.recipe), args.recipe.read_bytes()
+    args.output.mkdir(parents=True, exist_ok=False)
+    configuration = {k: getattr(args, k) for k in ACCEPTANCE}
+    scene = ClothStripsScene(json.loads(content), **configuration)
+    rows, error = run(scene)
+    (args.output / "rows.json").write_text(json.dumps(rows, indent=1) + "\n")
+    configuration["device"] = str(scene.solver.model.device)
+    end = end_identity(newton.__file__, args.recipe)
+    measured = values(scene, rows)
+    return report(
+        args.output, "cloth-strips/2", content, scene, measured, error, identity, configuration, identity_end=end
+    )
 
 
 if __name__ == "__main__":

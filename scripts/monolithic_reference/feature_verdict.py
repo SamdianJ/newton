@@ -26,7 +26,8 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
   (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; ``complete`` from ``run_status``; tet ``missing_gates``
   fail, as the judge counts them);
-- ``cloth-strips``: ``criteria.json`` of ``run_cloth_strips`` (the same layout; a run that is not the acceptance run is ERROR);
+- ``cloth-strips``, ``cloth-swing``: ``criteria.json`` of ``run_cloth_strips`` / ``run_cloth_swing`` (the same layout;
+  a run that is not the acceptance run is ERROR);
 - ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
   ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
@@ -117,6 +118,17 @@ def _number(value):
 
 def _gate(passed, value=None, limit=None):
     return {"passed": passed if passed is None else bool(passed), "value": _number(value), "limit": _number(limit)}
+
+
+def _own_criteria(schema):
+    """``_criteria`` of a runner that names its layout: a result of another runner is an error, whatever it says."""
+
+    def read(data):
+        if data.get("schema") != schema:
+            return "ERROR", f"the result is of schema {data.get('schema')!r}, not {schema!r}", {}
+        return _criteria(data)
+
+    return read
 
 
 def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
@@ -261,7 +273,8 @@ def _run_identity(data, path):
 FAMILIES = {
     "tet-criteria": _criteria,
     "cable-criteria": _criteria,
-    "cloth-strips": _criteria,  # run_cloth_strips judges its own run in the same layout
+    "cloth-strips": _own_criteria("cloth-strips/2"),
+    "cloth-swing": _own_criteria("cloth-swing/1"),
     "floating-verdict": _floating,
     "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,

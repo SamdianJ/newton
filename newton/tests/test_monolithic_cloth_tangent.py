@@ -97,9 +97,9 @@ def test_projection_removes_negative_curvature(test, device):
             np.testing.assert_allclose(exact, projected, rtol=0, atol=eps * np.abs(projected).max())
 
 
-def strip(device, precision, *, dt=0.005, form="exact", ground=False, **options):
+def strip(device, precision, *, dt=0.005, form="exact", ground=False, damping=None, **options):
     """A stiff thin strip held along one edge and squeezed by 5% along its length: flat, it must buckle. ``ground``
-    lays it on the ground."""
+    lays it on the ground; ``damping`` holds the damping inputs of the sheet."""
     builder = newton.ModelBuilder(gravity=(0, 0, -9.81))
     if ground:
         builder.add_ground_plane()
@@ -119,7 +119,11 @@ def strip(device, precision, *, dt=0.005, form="exact", ground=False, **options)
         builder.finalize(device=device),
         cloth_inputs=[
             SolverMonolithic.ClothInput(
-                triangle_ids=tuple(range(len(faces))), bending=(1e-4, 1e-4), thickness=1e-3, surface_density=density
+                triangle_ids=tuple(range(len(faces))),
+                bending=(1e-4, 1e-4),
+                thickness=1e-3,
+                surface_density=density,
+                **(damping or {}),
             )
         ],
         friction_velocity_scale=0.1,
@@ -182,23 +186,28 @@ def test_shell_form_follows_the_assembly(test, device):
 def test_every_assembly_has_the_shells_of_its_iterate(test, device, precision):
     """In contact, with kept trials, each assembly reads the shell tangent of the accepted iterate in the form it asks
     for: up to convergence, and at a published stop, a rollback and the steps after them. The stops follow a
-    projected round."""
-    fresh = strip(device, precision)[0]._cloth_batch.objective
-    for steps, limit, policy, outcome in (
-        (1, 40, "strict", (True, False)),
-        (3, 5, "current_iterate", (False, False)),
-        (2, 5, "strict", (False, True)),
+    projected round. Damping stays part of both forms and of the reused trials."""
+    damping = {"membrane_damping": 5e-5, "bending_damping": 5e-5, "air_drag": (1.0, 0.1)}
+    for steps, limit, policy, outcome, inputs in (
+        (1, 40, "strict", (True, False), None),
+        (1, 40, "strict", (True, False), damping),
+        (3, 5, "current_iterate", (False, False), damping),
+        (2, 5, "strict", (False, True), damping),
     ):
-        with test.subTest(limit=limit, policy=policy):
+        with test.subTest(limit=limit, policy=policy, damped=inputs is not None):
+            fresh = strip(device, precision, damping=inputs)[0]._cloth_batch.objective
             solver, state, dt = strip(
-                device, precision, ground=True, newton_max_iterations=limit, publish_policy=policy
+                device, precision, ground=True, damping=inputs, newton_max_iterations=limit, publish_policy=policy
             )
+            time_step = wp.array([dt], dtype=fresh.dtype, device=device)
             assemble, forms, results = solver._assemble, [], []
 
-            def checked(*args, solver=solver, assemble=assemble, forms=forms, **kwargs):
+            def checked(
+                *args, solver=solver, assemble=assemble, forms=forms, fresh=fresh, time_step=time_step, **kwargs
+            ):
                 batch, projected = solver._cloth_batch, kwargs["project_contact"]
                 step = solver._displacement(solver._accepted)
-                fresh.evaluate(batch.original_x, exact_tangent=not projected, step=step)
+                fresh.evaluate(batch.original_x, exact_tangent=not projected, step=step, dt=time_step)
                 np.testing.assert_array_equal(batch.objective.tangent.numpy(), fresh.tangent.numpy())
                 forms.append(projected)
                 return assemble(*args, **kwargs)

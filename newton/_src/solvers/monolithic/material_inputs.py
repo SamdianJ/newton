@@ -165,6 +165,22 @@ def _stiffness(value, name):
     return result
 
 
+def _damping(item, label):
+    """The relaxation times of the membrane and the bending [s] and the normal and tangential drag [kg/m^3]."""
+    values = []
+    for name, count in (("membrane_damping", 1), ("bending_damping", 1), ("air_drag", 2)):
+        value = getattr(item, name)
+        try:
+            numbers = np.asarray(value, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            numbers = np.empty(0)
+        if len(numbers) != count or np.ndim(value) != count - 1 or not np.isfinite(numbers).all() or min(numbers) < 0:
+            wanted = "one finite nonnegative time [s]" if count == 1 else "two finite nonnegative numbers [kg/m^3]"
+            raise ValueError(f"{label} {name} requires {wanted}, got {value!r}")
+        values.extend(numbers)
+    return np.asarray(values)
+
+
 def orthotropic_membrane(stiffness, name):
     """Split (C11, C22, C12, C66) into the isotropic ``(mu, lambda)`` and the added ``(warp, weft, shear)``.
 
@@ -344,6 +360,9 @@ class _MaterialInputs:
                     warp=_warp_directions(item.warp, faces, positions, f"{label} warp"),
                     added_stiffness=np.r_[membrane_added, bending_added],
                 )
+            damping = _damping(item, label)
+            if damping.any():
+                fields["damping"] = damping
             mu = input_coefficient(item.friction_coefficient, f"cloth_inputs[{len(self.cloth)}] friction_coefficient")
             if mu is not None:
                 fields["friction_coefficient"] = mu

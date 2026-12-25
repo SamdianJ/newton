@@ -12,6 +12,10 @@ derivative of the residual.
 An orthotropic face adds stiffness to the isotropic energies in the warp (1) and weft (2) axes of its reference frame:
 a E11^2 / 2 + b E22^2 / 2 + d (2 E12)^2 / 2 in the Green strain E, and p k11^2 / 2 + q k22^2 / 2 in the curvature k.
 
+Damping and drag are added by a second kernel, launched only for a batch that has them. They are potentials of the
+step: the internal ones quadratic in the change of the strain and of the curvature since the step start, scaled by a
+relaxation time over the time step; the drag cubic in the velocity.
+
 The six-node curvature convention follows Mochi's fem_shell element. Missing
 neighbors are eliminated by affine extrapolation before differentiation.
 """
@@ -27,7 +31,7 @@ wp.set_module_options({"enable_backward": False})
 @lru_cache(maxsize=4)
 def _kernels(dtype, orthotropic):
     """The element kernel. ``orthotropic`` is resolved at code generation: a branch at run time would change how the
-    CUDA compiler contracts the isotropic arithmetic, and with it the rounding of every isotropic sheet."""
+    CUDA compiler contracts the isotropic arithmetic, and with it the rounding of every batch of isotropic sheets."""
 
     vec = wp.types.vector(3, dtype)
     points_type = wp.types.matrix((6, 3), dtype)
@@ -487,7 +491,212 @@ def _kernels(dtype, orthotropic):
                     tangent[face, a, bcol] = area * value
                     tangent[face, bcol, a] = area * value
 
-    return evaluate
+    @wp.kernel
+    def dissipate(
+        origin: wp.array[vec],
+        step: wp.array[vec],
+        stencils: wp.array2d[int],
+        transforms: wp.array[mat2],
+        areas: wp.array2d[dtype],
+        materials: wp.array2d[dtype],
+        added: wp.array2d[dtype],
+        damping: wp.array2d[dtype],
+        time_step: wp.array[dtype],
+        owners: wp.array[int],
+        build_tangent: bool,
+        exact_tangent: bool,
+        dissipation: wp.array2d[dtype],
+        residual: wp.array2d[dtype],
+        rounding: wp.array2d[dtype],
+        tangent: wp.array3d[dtype],
+        flags: wp.array[int],
+        tangent_flags: wp.array[int],
+    ):
+        """Add the damping and drag terms to what ``evaluate`` wrote for a valid face."""
+        face = wp.tid()
+        for k in range(3):
+            dissipation[face, k] = dtype(0.0)
+        if flags[owners[face]] != 0:
+            return
+        written = build_tangent and tangent_flags[owners[face]] == 0
+        zero, half, two = dtype(0.0), dtype(0.5), dtype(2.0)
+        dt = time_step[0]
+        area = areas[face, 0] * half
+        transform = transforms[face]
+        lam, mu = materials[face, 0], materials[face, 1]
+        alpha, beta = materials[face, 2], materials[face, 3]
+        source = face if orthotropic else 0
+        first = stencils[face, 0]
+        # The first three nodes: rest-frame weights of the edge vectors, start edges and step.
+        a0 = vec(-transform[0, 0] - transform[1, 0], transform[0, 0], transform[1, 0])
+        a1 = vec(-transform[0, 1] - transform[1, 1], transform[0, 1], transform[1, 1])
+        edge_n, other_n = origin[stencils[face, 1]] - origin[first], origin[stencils[face, 2]] - origin[first]
+        edge_d, other_d = step[stencils[face, 1]] - step[first], step[stencils[face, 2]] - step[first]
+
+        rate = damping[face, 0] / dt
+        if rate > zero:
+            # Potential of the step: rate * dE : C : dE / 2 for the change dE of the Green strain and the stiffness C
+            # of small strains. Its force vanishes under any rigid motion, since that leaves E unchanged.
+            fn = edge_n * a0[1] + other_n * a0[2]
+            gn = edge_n * a1[1] + other_n * a1[2]
+            df_step, dg_step = edge_d * a0[1] + other_d * a0[2], edge_d * a1[1] + other_d * a1[2]
+            f, g = fn + df_step, gn + dg_step
+            d00 = wp.dot(fn, df_step) + half * wp.dot(df_step, df_step)
+            d11 = wp.dot(gn, dg_step) + half * wp.dot(dg_step, dg_step)
+            d01 = wp.dot(fn, dg_step) + wp.dot(df_step, g)
+            c00 = rate * (lam + two * mu + added[source, 0])
+            c11 = rate * (lam + two * mu + added[source, 1])
+            c01, c66 = rate * lam, rate * (mu + added[source, 2])
+            s00, s11, s01 = c00 * d00 + c01 * d11, c01 * d00 + c11 * d11, c66 * d01
+            dissipation[face, 0] = area * half * (s00 * d00 + s11 * d11 + s01 * d01)
+            b00 = absolute_dot(fn, df_step) + half * absolute_dot(df_step, df_step)
+            b11 = absolute_dot(gn, dg_step) + half * absolute_dot(dg_step, dg_step)
+            b01 = c66 * (absolute_dot(fn, dg_step) + absolute_dot(df_step, g))
+            n00, n11 = c00 * b00 + wp.abs(c01) * b11, wp.abs(c01) * b00 + c11 * b11
+            for i in range(3):
+                for axis in range(3):
+                    column = 3 * i + axis
+                    value = a0[i] * (s00 * f[axis] + s01 * g[axis]) + a1[i] * (s11 * g[axis] + s01 * f[axis])
+                    bound = wp.abs(a0[i]) * (n00 * wp.abs(f[axis]) + b01 * wp.abs(g[axis]))
+                    bound += wp.abs(a1[i]) * (n11 * wp.abs(g[axis]) + b01 * wp.abs(f[axis]))
+                    residual[face, column] = residual[face, column] + area * value
+                    rounding[face, column] = rounding[face, column] + area * bound
+            if written:
+                # The second derivative of E carries the stress S: the exact form keeps it, the projected form its
+                # positive part.
+                t00, t11, t01 = s00, s11, s01
+                if not exact_tangent:
+                    mean, spread = half * (s00 + s11), wp.length(wp.vector(half * (s00 - s11), s01))
+                    if mean + spread <= zero:
+                        t00, t11, t01 = zero, zero, zero
+                    elif mean - spread < zero:
+                        scale, lower = half * (mean + spread) / spread, mean - spread
+                        t00, t11, t01 = scale * (s00 - lower), scale * (s11 - lower), scale * s01
+                unit = mat3(dtype(1.0), zero, zero, zero, dtype(1.0), zero, zero, zero, dtype(1.0))
+                ff, gg, fg = wp.outer(f, f), wp.outer(g, g), wp.outer(f, g)
+                hff = c00 * ff + c66 * gg + t00 * unit
+                hgg = c11 * gg + c66 * ff + t11 * unit
+                hfg = c01 * fg + c66 * wp.transpose(fg) + t01 * unit
+                hgf = wp.transpose(hfg)
+                for i in range(3):
+                    for k in range(i, 3):
+                        block = a0[i] * a0[k] * hff + a1[i] * a1[k] * hgg + a0[i] * a1[k] * hfg + a1[i] * a0[k] * hgf
+                        for axis in range(3):
+                            for other in range(3):
+                                row, column = 3 * i + axis, 3 * k + other
+                                if row <= column:
+                                    tangent[face, row, column] = tangent[face, row, column] + area * block[axis, other]
+                                    if row < column:
+                                        tangent[face, column, row] = (
+                                            tangent[face, column, row] + area * block[axis, other]
+                                        )
+
+        normal_drag, tangential_drag = damping[face, 2], damping[face, 3]
+        if normal_drag > zero or tangential_drag > zero:
+            # Force per rest area k |v| v of the centroid velocity, apart along the normal and in the plane of the
+            # step start, which makes it the gradient of a convex potential of the step.
+            velocity = (step[first] + step[stencils[face, 1]] + step[stencils[face, 2]]) / (dtype(3.0) * dt)
+            normal = wp.normalize(wp.cross(edge_n, other_n))
+            along = wp.dot(velocity, normal)
+            across = velocity - along * normal
+            speed, slip = wp.abs(along), wp.length(across)
+            dissipation[face, 2] = (
+                dt * area * (normal_drag * speed * speed * speed + tangential_drag * slip * slip * slip) / dtype(3.0)
+            )
+            push = normal_drag * speed * along * normal + tangential_drag * slip * across
+            along_bound = absolute_dot(velocity, normal)
+            for i in range(3):
+                for axis in range(3):
+                    bound = two * normal_drag * speed * along_bound * wp.abs(normal[axis])
+                    bound += (
+                        two * tangential_drag * slip * (wp.abs(velocity[axis]) + along_bound * wp.abs(normal[axis]))
+                    )
+                    residual[face, 3 * i + axis] = residual[face, 3 * i + axis] + area * push[axis] / dtype(3.0)
+                    rounding[face, 3 * i + axis] = rounding[face, 3 * i + axis] + area * bound / dtype(3.0)
+            if written:
+                nn = wp.outer(normal, normal)
+                block = (two * normal_drag * speed - tangential_drag * slip) * nn
+                for axis in range(3):
+                    block[axis, axis] += tangential_drag * slip
+                if slip > zero:
+                    block += (tangential_drag / slip) * wp.outer(across, across)
+                block *= area / (dtype(9.0) * dt)
+                for i in range(9):
+                    for k in range(9):
+                        tangent[face, i, k] = tangent[face, i, k] + block[i % 3, k % 3]
+
+        rate = damping[face, 1] / dt
+        if rate > zero:
+            p, start = points_type(), points_type()
+            for i in range(6):
+                node = stencils[face, i]
+                if node >= 0:
+                    start[i] = origin[node] - origin[first]
+                    p[i] = start[i] + (step[node] - step[first])
+            for i in range(3):
+                if stencils[face, i + 3] < 0:
+                    p[i + 3] = p[(i + 1) % 3] + p[(i + 2) % 3] - p[i]
+                    start[i + 3] = start[(i + 1) % 3] + start[(i + 2) % 3] - start[i]
+            curvature_n, _unused = curvature(start, points_type())
+            curvature_value, _unused_b = curvature(p, points_type())
+            s = strain(curvature_value - curvature_n, transform)
+            shape = vec(dtype(1.0), dtype(1.0), zero)
+            stiffness = vec(beta + added[source, 3], beta + added[source, 4], beta)
+            stress = rate * (wp.cw_mul(stiffness, s) + alpha * (s[0] + s[1]) * shape)
+            dissipation[face, 1] = area * half * wp.dot(s, stress)
+            operands = curvature_magnitude(p)
+            magnitude = mat2(operands[0], operands[2], operands[2], operands[1])
+            absolute = mat2(
+                wp.abs(transform[0, 0]), wp.abs(transform[0, 1]), wp.abs(transform[1, 0]), wp.abs(transform[1, 1])
+            )
+            mapped = wp.transpose(absolute) * magnitude * absolute
+            s_bound = vec(mapped[0, 0], mapped[1, 1], wp.sqrt(two) * mapped[0, 1])
+            size = vec(wp.abs(stiffness[0]), wp.abs(stiffness[1]), beta)
+            stress_bound = rate * (wp.cw_mul(size, s_bound) + wp.abs(alpha) * (s_bound[0] + s_bound[1]) * shape)
+            root = stress[2] / wp.sqrt(two)
+            moment = transform * mat2(stress[0], root, root, stress[1]) * wp.transpose(transform)
+            weights = vec(moment[0, 0], moment[1, 1], two * moment[0, 1])
+            jac, moments = jac_type(), jac_type()
+            for column in range(18):
+                dp = points_type()
+                vertex, axis = column // 3, column % 3
+                if stencils[face, vertex] >= 0:
+                    dp[vertex, axis] = dtype(1.0)
+                for i in range(3):
+                    if stencils[face, i + 3] < 0:
+                        dp[i + 3] = dp[(i + 1) % 3] + dp[(i + 2) % 3] - dp[i]
+                _unused_c, db = curvature(p, dp)
+                ds = strain(db, transform)
+                dm = rate * (wp.cw_mul(stiffness, ds) + alpha * (ds[0] + ds[1]) * shape)
+                for k in range(3):
+                    jac[k, column] = ds[k]
+                    moments[k, column] = dm[k]
+                residual[face, column] = residual[face, column] + area * wp.dot(ds, stress)
+                rounding[face, column] = rounding[face, column] + area * absolute_dot(ds, stress_bound)
+                if written and exact_tangent:
+                    change = bending_gradient_change(p, dp, weights)
+                    for i in range(3):
+                        if stencils[face, i + 3] < 0:
+                            change[(i + 1) % 3] = change[(i + 1) % 3] + change[i + 3]
+                            change[(i + 2) % 3] = change[(i + 2) % 3] + change[i + 3]
+                            change[i] = change[i] - change[i + 3]
+                            change[i + 3] = vec()
+                    for row in range(18):
+                        # Both halves, so that the element tangent stays symmetric to the last bit.
+                        value = area * half * change[row // 3, row % 3]
+                        tangent[face, row, column] = tangent[face, row, column] + value
+                        tangent[face, column, row] = tangent[face, column, row] + value
+            if written:
+                for i in range(18):
+                    for k in range(i, 18):
+                        value = zero
+                        for m in range(3):
+                            value += jac[m, i] * moments[m, k]
+                        tangent[face, i, k] = tangent[face, i, k] + area * value
+                        if i < k:
+                            tangent[face, k, i] = tangent[face, k, i] + area * value
+
+    return evaluate, dissipate
 
 
 class ClothObjective:
@@ -496,9 +705,24 @@ class ClothObjective:
     ``exact_tangent`` is the form of the tangents (see the module) unless an evaluation asks for another.
     ``owners`` names the sheet of each face when one objective holds several; each sheet has its own entry of
     ``flags`` and ``tangent_flags`` (a failed projection that ``evaluate`` was asked to defer).
+    ``damping`` holds per face the relaxation times [s] of the membrane and the bending and the normal and tangential
+    drag [kg/m^3]. With it an evaluation needs the time step and also writes ``dissipation``, the potentials of the
+    step of these three terms [J]: half the work of the two internal ones and a third of the drag's.
     """
 
-    def __init__(self, positions, stencils, materials, *, dtype=wp.float64, device, owners=None, warp=None, added=None):
+    def __init__(
+        self,
+        positions,
+        stencils,
+        materials,
+        *,
+        dtype=wp.float64,
+        device,
+        owners=None,
+        warp=None,
+        added=None,
+        damping=None,
+    ):
         self.dtype, self.device = dtype, wp.get_device(device)
         self.vector = wp.vec3d if dtype == wp.float64 else wp.vec3
         stencils = np.asarray(stencils, dtype=np.int32)
@@ -538,29 +762,35 @@ class ClothObjective:
         self.orthotropic = added is not None
         self.added = wp.array(added if self.orthotropic else np.zeros((1, 5)), dtype=dtype, device=device)
         self.energy = wp.zeros((count, 2), dtype=dtype, device=device)
+        self.damping = None if damping is None else wp.array(damping, dtype=dtype, ndim=2, device=device)
+        self.dissipation = None if damping is None else wp.zeros((count, 3), dtype=dtype, device=device)
         self.residual = wp.zeros((count, 18), dtype=dtype, device=device)
         # Per-entry operand magnitude whose eps multiple bounds the residual rounding.
         self.rounding = wp.zeros((count, 18), dtype=dtype, device=device)
         self.tangent = wp.zeros((count, 18, 18), dtype=dtype, device=device)
         self.flags = wp.zeros(int(owners.max(initial=0)) + 1, dtype=int, device=device)
         self.tangent_flags = wp.zeros_like(self.flags)
-        self.kernel = _kernels(dtype, self.orthotropic)
+        self.kernel, self.damping_kernel = _kernels(dtype, self.orthotropic)
         self.exact_tangent = False
         self._no_step = None
 
-    def evaluate(self, positions, *, build_tangent=True, exact_tangent=None, defer_tangent=False, step=None):
+    def evaluate(self, positions, *, build_tangent=True, exact_tangent=None, defer_tangent=False, step=None, dt=None):
         """Overwrite element data without changing any reference quantity.
 
         With ``step``, the configuration is ``positions + step``: the step-start
         positions and the exact step displacement are combined only in
         stencil-relative differences. With ``defer_tangent`` a tangent whose
         projection fails sets ``tangent_flags`` instead of failing the
-        evaluation.
+        evaluation. ``dt`` is the time step [s] as a one-element array; only
+        a batch with damping or drag reads it.
         """
+        if self.damping is not None and dt is None:
+            raise ValueError("A batch with damping or drag needs the time step")
         if step is None:
             if self._no_step is None or self._no_step.size != positions.size:
                 self._no_step = wp.zeros_like(positions)
             step = self._no_step
+        exact_tangent = self.exact_tangent if exact_tangent is None else exact_tangent
         self.flags.zero_()
         self.tangent_flags.zero_()
         wp.launch(
@@ -577,7 +807,7 @@ class ClothObjective:
                 self.added,
                 self.owners,
                 build_tangent,
-                self.exact_tangent if exact_tangent is None else exact_tangent,
+                exact_tangent,
                 defer_tangent,
                 self.energy,
                 self.residual,
@@ -588,12 +818,40 @@ class ClothObjective:
             ],
             device=self.device,
         )
+        if self.damping is not None:
+            wp.launch(
+                self.damping_kernel,
+                self.stencils.shape[0],
+                [
+                    positions,
+                    step,
+                    self.stencils,
+                    self.transforms,
+                    self.areas,
+                    self.materials,
+                    self.added,
+                    self.damping,
+                    dt,
+                    self.owners,
+                    build_tangent,
+                    exact_tangent,
+                    self.dissipation,
+                    self.residual,
+                    self.rounding,
+                    self.tangent,
+                    self.flags,
+                    self.tangent_flags,
+                ],
+                device=self.device,
+            )
 
-    def evaluate_host(self, positions, step=None):
+    def evaluate_host(self, positions, step=None, dt=None):
         """Return local element E/r/B for mathematical validation only."""
         if step is not None:
             step = wp.array(step, dtype=self.vector, device=self.device)
-        self.evaluate(wp.array(positions, dtype=self.vector, device=self.device), step=step)
+        if dt is not None:
+            dt = wp.array([dt], dtype=self.dtype, device=self.device)
+        self.evaluate(wp.array(positions, dtype=self.vector, device=self.device), step=step, dt=dt)
         arrays = self.energy.numpy(), self.residual.numpy(), self.tangent.numpy()
         if self.flags.numpy().any() or not all(np.isfinite(a).all() for a in arrays):
             raise ValueError("Invalid shell geometry, projection or element values")

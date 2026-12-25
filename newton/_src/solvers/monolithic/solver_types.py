@@ -42,6 +42,18 @@ class ClothInput:
     on the mesh: only a grid with parallel diagonals twists by B66 (see the
     guide on monolithic cloth).
 
+    ``membrane_damping`` and ``bending_damping`` are relaxation times [s]: the
+    sheet resists the rate of its strain and curvature with that time times its
+    small-strain stiffness, so a mode of angular frequency w has the damping
+    ratio w / 2 times it if the sheet's own stiffness drives the mode, less by
+    the share of gravity and tension otherwise, and no rigid motion is damped.
+    ``air_drag`` is
+    (normal, tangential) [kg/m^3]: still air pushes a rest area A that moves at
+    the speed v along its normal back with A k v^2, and likewise along its plane;
+    k is half the air density times the drag coefficient of both sides together.
+    Implicit time steps damp motion on their own, about w dt / 2; see
+    ``SolverMonolithic.get_cloth_dissipation`` for the part of these inputs.
+
     Shells share the global solve
     with other supported actors. Shape contact and optional experimental
     weighted point-cloud inter/self contact use the same solve.
@@ -56,6 +68,9 @@ class ClothInput:
     friction_coefficient: float | None = None
     membrane_stiffness: tuple[float, float, float, float] | None = None
     warp: tuple[float, float, float] | tuple[tuple[float, float, float], ...] | None = None
+    membrane_damping: float = 0.0
+    bending_damping: float = 0.0
+    air_drag: tuple[float, float] = (0.0, 0.0)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
