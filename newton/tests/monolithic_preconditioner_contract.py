@@ -10,11 +10,13 @@ Every particle block preconditioner (``preconditioner_api``) must pass these on 
   (``assert_particle_rows_only``, which needs a system with other rows) and does not depend on their
   previous content (``assert_independent_of_initial_z``); it is linear (``assert_linear``);
 - the masked application changes nothing while the solve is disabled, equals the unmasked one while it is
-  enabled (``assert_respects_mask``) and raises the error flag on a non-finite result
-  (``assert_flags_nonfinite``);
+  enabled (``assert_respects_mask``) and raises the error flag to ``NONFINITE_ITERATION`` on a non-finite
+  result (``assert_flags_nonfinite``);
 - two applications, and two factorizations, of the same input are bit-identical (``assert_repeatable``,
-  ``assert_factor_repeatable``); on CUDA a captured factorization and a captured application replay to the
-  eager result, also after the input and the regularization changed (``assert_graph_matches_eager``).
+  ``assert_factor_repeatable``); on CUDA the captured factorization (the actor factors with the particle
+  factor, as the solver's factor graph holds them) replays to the eager result, also after the assembled
+  values changed, and a captured application replays to the eager result, also after its input and the
+  regularization changed (``assert_graph_matches_eager``).
 
 A check takes a linear workspace whose actor factors are current, so the preconditioner is the one built from
 its ``preconditioner`` option (``workspace._particle_preconditioner``). The mixed system of
@@ -26,6 +28,10 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.monolithic import pcg_production as production
+from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
+
+NONFINITE = int(MonolithicLinearStatus.NONFINITE_ITERATION.value)
+"""The error code of a non-finite application, which the production PCG reports as a non-finite solve."""
 
 
 @wp.kernel
@@ -173,7 +179,7 @@ def assert_flags_nonfinite(test, workspace, r):
     """A non-finite particle entry of r raises the error flag while the solve is enabled, not while disabled."""
     bad = np.array(r, dtype=np.float64)
     bad[particle_rows(workspace)[0]] = np.nan
-    test.assertNotEqual(apply(workspace, bad, enabled=True)[1], 0, "a non-finite result left the error flag clear")
+    test.assertEqual(apply(workspace, bad, enabled=True)[1], NONFINITE, "a non-finite result did not flag NONFINITE")
     test.assertEqual(apply(workspace, bad, enabled=False)[1], 0)
 
 
@@ -196,39 +202,57 @@ def assert_factor_repeatable(test, workspace, r):
     np.testing.assert_array_equal(apply(workspace, r)[0], z)
 
 
+def _assert_owned_equal(left, right):
+    for a, b in zip(left, right, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
 def assert_graph_matches_eager(test, workspace, r):
-    """On CUDA: a captured factorization equals the eager one, and a captured masked application replays to the
-    eager result, also after its input and the regularization (so every factor) changed."""
+    """On CUDA: the captured factorization replays to the eager one, also after the assembled values changed (the
+    solver replays its factor graph after every assembly); a captured masked application replays to the eager
+    result, also after its input and the regularization (so every factor) changed."""
     device = workspace.device
     if not device.is_cuda:
         return
     particle = workspace._particle_preconditioner
-    eager, _ = apply(workspace, r, enabled=True)  # Also loads every kernel module before the captures.
-    owned = _owned(workspace)
-    with wp.ScopedCapture(device=device) as capture:
-        particle.factor(workspace, 0.0)
-    wp.capture_launch(capture.graph)
-    for left, right in zip(owned, _owned(workspace), strict=True):
-        np.testing.assert_array_equal(left, right)
+    eager_owned, eager = _owned(workspace), apply(workspace, r, enabled=True)[0]  # Also loads every kernel module.
+    with wp.ScopedCapture(device=device) as factor_graph:
+        workspace._factor_actor_device(0.0)
+    wp.capture_launch(factor_graph.graph)
+    test.assertEqual(int(workspace._status.numpy()[0]), 0)
+    _assert_owned_equal(eager_owned, _owned(workspace))
+    np.testing.assert_array_equal(apply(workspace, r, enabled=True)[0], eager)
     native = workspace._native
     vector = wp.array(np.asarray(r, dtype=native), dtype=workspace.dtype, device=device)
     z = wp.zeros_like(vector)
     state, error = device_state(device, enabled=True)
-    with wp.ScopedCapture(device=device) as capture:
+    with wp.ScopedCapture(device=device) as apply_graph:
         particle.apply(vector, z, state=state, error=error)
-    wp.capture_launch(capture.graph)
+    wp.capture_launch(apply_graph.graph)
     np.testing.assert_array_equal(z.numpy(), eager)
-    # New input and new factors under the same graph.
-    regularization = workspace._lambda
-    other = np.random.default_rng(11).normal(size=len(r))
-    refactor(workspace, regularization + 0.5)
+    values = workspace.k_global_scalar_bsr.values
+    saved, regularization = values.numpy().copy(), workspace._lambda
     try:
+        # A new assembly under the same factor graph.
+        values.assign(saved * 1.5)
+        wp.capture_launch(factor_graph.graph)
+        test.assertEqual(int(workspace._status.numpy()[0]), 0)
+        replayed_owned, replayed = _owned(workspace), apply(workspace, r, enabled=True)[0]
+        test.assertFalse(np.array_equal(replayed, eager), "the new assembly left the application unchanged")
+        refactor(workspace)
+        _assert_owned_equal(replayed_owned, _owned(workspace))
+        np.testing.assert_array_equal(apply(workspace, r, enabled=True)[0], replayed)
+        values.assign(saved)
+        # New input and new factors under the same application graph.
+        other = np.random.default_rng(11).normal(size=len(r))
+        refactor(workspace, regularization + 0.5)
         expected, _ = apply(workspace, other, enabled=True)
         vector.assign(np.asarray(other, dtype=native))
         z.zero_()
         scalars = wp.zeros(3, dtype=float, device=device)
         wp.launch(production._initialize_state, 1, [state, error, scalars, 1], device=device)
-        wp.capture_launch(capture.graph)
+        wp.capture_launch(apply_graph.graph)
         np.testing.assert_array_equal(z.numpy(), expected)
     finally:
+        values.assign(saved)
         refactor(workspace, regularization)

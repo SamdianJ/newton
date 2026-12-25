@@ -26,7 +26,8 @@ the diagonal. A particle block preconditioner provides
 - ``apply(r, z, *, state=None, error=None)``: ``z = M^-1 r`` on the particle rows. It reads only the particle
   rows of ``r``, writes only the particle rows of ``z`` and does not depend on their previous content. With
   ``state`` it runs inside the masked production PCG: it does nothing while ``state[0].enabled`` is zero and
-  raises ``error`` (``wp.atomic_max``) on a non-finite result;
+  raises ``error`` to ``NONFINITE_ITERATION`` (``wp.atomic_max``) on a non-finite result, which the PCG reports
+  as a non-finite solve;
 - ``buffers()`` and ``signature()``: the storage it owns, which factor graph keys and PCG plan bindings
   include.
 

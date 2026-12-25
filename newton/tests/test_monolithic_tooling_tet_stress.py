@@ -334,6 +334,7 @@ class _Repo:
             "device": args["device"],
             "solver_precision": args["precision"],
             "solver_material_model": "smith_log_stabilized",
+            "preconditioner": C.parse_preconditioner(args["preconditioner"]),
             "solver_preconditioner": None,
         }
 
@@ -653,6 +654,27 @@ class TestTetStressBinding(_JudgeCase):
         self.assertTrue(
             any("is not the requested" in r["detail"] for r in contradicting["refusals"]), contradicting["refusals"]
         )
+
+    def test_preconditioner_must_be_recorded(self):
+        """A manifest without the recorded preconditioner never binds, nor does a run of a solver with the option
+        (a tree with preconditioner_api.py) that records no report, even for the default method."""
+        unrecorded = self.judge("E1", self.e1_runs(edit=lambda m, t, c: m.pop("preconditioner")))
+        self.assertEqual(unrecorded["refusal"], "PRECONDITIONER_MISMATCH")
+        self.assertTrue(any("records no preconditioner" in r["detail"] for r in unrecorded["refusals"]))
+        committed = C.committed_bytes
+
+        def with_option(source, sha, path):
+            return b"" if path == C.PRECONDITIONER_API else committed(source, sha, path)
+
+        def reported(manifest, _topology, _cells):
+            manifest["solver_preconditioner"] = {"method": "block_jacobi"}
+
+        with mock.patch.object(C, "committed_bytes", with_option):
+            unreported = self.judge("E1", self.e1_runs())
+            bound = self.judge("E1", self.e1_runs(edit=reported))
+        self.assertEqual(unreported["refusal"], "PRECONDITIONER_MISMATCH")
+        self.assertTrue(any("reports no preconditioner" in r["detail"] for r in unreported["refusals"]))
+        self.assertEqual(bound["verdict"], "PASS", bound["refusals"])
 
     def test_material_mismatch_is_refused(self):
         def edit(_manifest, topology, _cells):

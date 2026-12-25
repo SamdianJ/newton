@@ -74,7 +74,7 @@ class _CountingBlockJacobi(api.ParticleBlockJacobi):
 
 
 # Negative controls: block Jacobi with one contract property broken, to show each contract check can fail.
-_READS_ANOTHER_ROW, _KEEPS_INITIAL_Z, _NONLINEAR, _SCALED = 0, 1, 2, 3
+_READS_ANOTHER_ROW, _KEEPS_INITIAL_Z, _NONLINEAR, _SCALED, _WEIGHTED = 0, 1, 2, 3, 4
 
 
 @wp.kernel
@@ -85,10 +85,11 @@ def _perturb(
     before: wp.array[Any],
     x_start: int,
     factor: float,
+    weight: wp.array[Any],
     state: wp.array[production._DeviceResult],
     masked: int,
 ):
-    row = x_start + wp.tid()
+    row = x_start + wp.tid()  # One thread per particle row.
     if masked != 0 and state[0].enabled == 0:
         return
     if kind == _READS_ANOTHER_ROW:
@@ -97,15 +98,17 @@ def _perturb(
         z[row] = z[row] + z.dtype(0.5) * before[row]
     elif kind == _NONLINEAR:
         z[row] = z[row] + z.dtype(0.01) * r[row] * r[row]
-    else:
+    elif kind == _SCALED:
         z[row] = z[row] * z.dtype(factor)
+    else:
+        z[row] = z[row] * weight[0]
 
 
 @wp.kernel
 def _copy_particle_rows(
     source: wp.array[Any], z: wp.array[Any], x_start: int, state: wp.array[production._DeviceResult], test_status: int
 ):
-    row = x_start + wp.tid()
+    row = x_start + wp.tid()  # One thread per particle row.
     if test_status != 0:
         if state[0].status != -1:  # Running, whether or not the solve is still enabled.
             return
@@ -114,42 +117,119 @@ def _copy_particle_rows(
     z[row] = source[row]  # No non-finite check.
 
 
-class _Violation(api.ParticleBlockJacobi):
-    """Block Jacobi with one broken property: ``ignores_mask``, ``reads_status``, ``hides_nonfinite``,
-    ``reads_another_row``, ``keeps_initial_z``, ``nonlinear`` or ``bakes_regularization``."""
+@wp.kernel
+def _set_weight(weight: wp.array[Any], value: float):
+    weight[0] = weight.dtype(value)
+
+
+class _Owning(api.ParticleBlockJacobi):
+    """Block Jacobi on its own copy of the particle factors, made in ``factor``: a method that owns storage."""
+
+    method = "owning"
+
+    def __init__(self, workspace):
+        super().__init__(wp.zeros_like(workspace._x_cholesky), workspace.layout.x_scalar_offset)
+        self.source = workspace._x_cholesky
+
+    def factor(self, workspace, tolerance):
+        wp.copy(self.factors, self.source)
+
+    def buffers(self):
+        return (self.factors,)
+
+    def signature(self):
+        return (self.factors.ptr, self.factors.size)
+
+
+class _Violation(_Owning):
+    """``_Owning`` with one broken property:
+
+    - ``ignores_mask``: applies unmasked, so it writes z and never raises the error flag while disabled;
+    - ``reads_status``: copies its result while the solve is running, also after it was disabled;
+    - ``hides_nonfinite``: honours the mask but never raises the error flag;
+    - ``reads_another_row``: adds a non-particle entry of r to every particle row;
+    - ``keeps_initial_z``: adds half of the previous z;
+    - ``nonlinear``: adds a quadratic term;
+    - ``bakes_regularization``: scales by 1/(1 + lambda) passed as a host scalar to the application kernel;
+    - ``bakes_factor``: its factor writes a weight from a host counter of its factorizations.
+    """
 
     def __init__(self, workspace, kind):
-        super().__init__(workspace._x_cholesky, workspace.layout.x_scalar_offset)
-        self.workspace, self.kind = workspace, kind
+        super().__init__(workspace)
+        self.workspace, self.kind, self.calls = workspace, kind, 0
+        rows, device = workspace.layout.scalar_dof_count, workspace.device
+        self.temporary = wp.zeros(rows, dtype=workspace.dtype, device=device)
+        self.before = wp.zeros_like(self.temporary)
+        self.weight = wp.ones(1, dtype=workspace.dtype, device=device)
+        self.unmasked = wp.zeros(1, dtype=production._DeviceResult, device=device)
+
+    def factor(self, workspace, tolerance):
+        super().factor(workspace, tolerance)
+        if self.kind == "bakes_factor":
+            self.calls += 1
+            wp.launch(_set_weight, 1, [self.weight, 1.0 / (1.0 + 0.25 * self.calls)], device=workspace.device)
+
+    def buffers(self):
+        return (*super().buffers(), self.weight)
 
     def apply(self, r, z, *, state=None, error=None):
-        n, device = self.factors.size, r.device
-        if self.kind in ("ignores_mask", "reads_status", "hides_nonfinite"):
-            if state is None or self.kind == "ignores_mask":
-                super().apply(r, z)
-                return
-            temporary = wp.zeros_like(z)
-            super().apply(r, temporary)
+        rows, device = 3 * self.factors.size, r.device
+        if self.kind == "ignores_mask" or (self.kind in ("reads_status", "hides_nonfinite") and state is None):
+            super().apply(r, z)
+            return
+        if self.kind in ("reads_status", "hides_nonfinite"):
+            if self.kind == "reads_status":
+                super().apply(r, self.temporary, state=state, error=error)
+            else:
+                super().apply(r, self.temporary)
             wp.launch(
                 _copy_particle_rows,
-                n,
-                [temporary, z, self.x_start, state, int(self.kind == "reads_status")],
+                rows,
+                [self.temporary, z, self.x_start, state, int(self.kind == "reads_status")],
                 device=device,
             )
             return
-        before = wp.clone(z)
+        wp.copy(self.before, z)
         super().apply(r, z, state=state, error=error)
-        kind = {"reads_another_row": _READS_ANOTHER_ROW, "keeps_initial_z": _KEEPS_INITIAL_Z, "nonlinear": _NONLINEAR}
-        # A host scalar of the current regularization: a captured graph keeps the value of its capture.
-        factor = 1.0 / (1.0 + self.workspace._lambda)
+        kind = {
+            "reads_another_row": _READS_ANOTHER_ROW,
+            "keeps_initial_z": _KEEPS_INITIAL_Z,
+            "nonlinear": _NONLINEAR,
+            "bakes_regularization": _SCALED,
+            "bakes_factor": _WEIGHTED,
+        }[self.kind]
+        factor = 1.0 / (1.0 + self.workspace._lambda)  # A captured graph keeps the value of its capture.
         masked = state is not None
-        state = state if masked else wp.zeros(1, dtype=production._DeviceResult, device=device)
         wp.launch(
             _perturb,
-            n,
-            [kind.get(self.kind, _SCALED), r, z, before, self.x_start, factor, state, int(masked)],
+            rows,
+            [
+                kind,
+                r,
+                z,
+                self.before,
+                self.x_start,
+                factor,
+                self.weight,
+                state if masked else self.unmasked,
+                int(masked),
+            ],
             device=device,
         )
+
+
+VIOLATIONS = {
+    "owning": set(),
+    "ignores_mask": {"mask", "nonfinite"},
+    "reads_status": {"mask"},
+    "hides_nonfinite": {"nonfinite"},
+    "reads_another_row": {"spd"},
+    "keeps_initial_z": {"initial_z"},
+    "nonlinear": {"linear"},
+    "bakes_regularization": {"graph"},
+    "bakes_factor": {"factor_repeatable", "graph"},
+}
+"""The contract checks each control fails; ``owning`` breaks nothing (its factor checks compare owned storage)."""
 
 
 def _probe(*, keys=(), validate=dict, build=None, tets_only=True, single_world=True):
@@ -508,24 +588,35 @@ def test_block_jacobi_meets_the_contract(test, device):
 
 
 def test_contract_detects_violations(test, device):
-    """Each contract check fails on a method that breaks its property (the CUDA graph check on CUDA only)."""
-    cases = [
-        ("ignores_mask", contract.assert_respects_mask),
-        ("reads_status", contract.assert_respects_mask),
-        ("hides_nonfinite", contract.assert_flags_nonfinite),
-        ("reads_another_row", lambda t, w, r: contract.assert_symmetric_positive_definite(t, w, rtol=1e-5)),
-        ("keeps_initial_z", contract.assert_independent_of_initial_z),
-        ("nonlinear", lambda t, w, r: contract.assert_linear(t, w, r, rtol=1e-5)),
-    ]
+    """Every contract check runs on every control: a control fails exactly the checks of the property it breaks
+    (``VIOLATIONS``; the CUDA graph check on CUDA only), and a method that owns storage passes all of them."""
+    checks = {
+        "spd": lambda t, w, r: contract.assert_symmetric_positive_definite(t, w, rtol=SYMMETRY["fp32"]),
+        "particle_rows": contract.assert_particle_rows_only,
+        "initial_z": contract.assert_independent_of_initial_z,
+        "linear": lambda t, w, r: contract.assert_linear(t, w, r, rtol=SYMMETRY["fp32"]),
+        "mask": contract.assert_respects_mask,
+        "nonfinite": contract.assert_flags_nonfinite,
+        "repeatable": contract.assert_repeatable,
+        "factor_repeatable": contract.assert_factor_repeatable,
+    }
     if wp.get_device(device).is_cuda:
-        cases.append(("bakes_regularization", contract.assert_graph_matches_eager))
-    for kind, check in cases:
+        checks["graph"] = contract.assert_graph_matches_eager
+    for kind, expected in VIOLATIONS.items():
         with test.subTest(kind=kind):
-            method = _probe(build=lambda option, w, kind=kind: _Violation(w, kind), tets_only=False, single_world=False)
-            with mock.patch.dict(api.METHODS, {"violation": method}):
-                workspace, _generation = fixtures._ready_system(device, heterogeneous=True, preconditioner="violation")
-            with test.assertRaises(AssertionError):
-                check(test, workspace, _residual(workspace))
+
+            def build(option, workspace, kind=kind):
+                return _Owning(workspace) if kind == "owning" else _Violation(workspace, kind)
+
+            with mock.patch.dict(api.METHODS, {"control": _probe(build=build, tets_only=False, single_world=False)}):
+                workspace, _generation = fixtures._ready_system(device, heterogeneous=True, preconditioner="control")
+            r, failed = _residual(workspace), set()
+            for name, check in checks.items():
+                try:
+                    check(test, workspace, r)
+                except AssertionError:
+                    failed.add(name)
+            test.assertEqual(failed, expected & set(checks))
 
 
 def test_solver_prepares_the_preconditioner(test, device):

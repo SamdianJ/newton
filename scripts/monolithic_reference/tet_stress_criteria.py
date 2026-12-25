@@ -102,6 +102,8 @@ ARGUMENTS = frozenset(
     }
 )
 DEFAULT_PRECONDITIONER = {"method": "block_jacobi"}
+PRECONDITIONER_API = "newton/_src/solvers/monolithic/preconditioner_api.py"
+"""The solver's preconditioner option (P10d PR2): a run whose tree has it records the solver's report."""
 MATERIAL_MODELS = ("smith_log_stabilized", "kim_stable_no_log")
 # Hard gates the judge requires of every scene (the gates file must list at least these).
 REQUIRED_GATES = {
@@ -559,13 +561,15 @@ def binding_problems(run, gates_path, gates):
     gates_bytes = committed_bytes(source, sha, relative) if relative else None
     if gates_bytes is None or gates_bytes != Path(gates_path).read_bytes():
         problems.append(("MODIFIED_GATES", f"gates {gates_path} differ from the file at {sha}"))
-    # Preconditioner and its method file. The run's preconditioner is the option the runner recorded after the
-    # solver normalized it (every parameter, defaults included); runs before the option record none and use the
-    # parsed argument. The method file and the solver report must equal it exactly.
+    # Preconditioner and its method file. The run's preconditioner is the option the runner recorded (every runner
+    # records it; since the solver option it is the normalized option, every parameter with its default). The
+    # requested parameters, the method file and the solver report must agree with it.
     try:
         requested = parse_preconditioner(arguments.get("preconditioner"))
         recorded = manifest.get("preconditioner")
-        preconditioner = requested if recorded is None else parse_preconditioner(recorded)
+        if recorded is None:
+            raise ValueError("the manifest records no preconditioner")
+        preconditioner = parse_preconditioner(recorded)
     except ValueError as error:
         problems.append(("PRECONDITIONER_MISMATCH", str(error)))
         preconditioner = None
@@ -587,7 +591,9 @@ def binding_problems(run, gates_path, gates):
             )
     if preconditioner is not None:
         reported = manifest.get("solver_preconditioner")
-        if reported is None and preconditioner != DEFAULT_PRECONDITIONER:
+        # Only a solver without the option (a tree without preconditioner_api.py) reports none, and it ran the default.
+        has_option = bool(source and sha) and committed_bytes(source, sha, PRECONDITIONER_API) is not None
+        if reported is None and (has_option or preconditioner != DEFAULT_PRECONDITIONER):
             problems.append(("PRECONDITIONER_MISMATCH", f"the solver reports no preconditioner for {preconditioner}"))
         elif reported is not None and parse_preconditioner(reported) != preconditioner:
             problems.append(("PRECONDITIONER_MISMATCH", "the solver reports another preconditioner than requested"))

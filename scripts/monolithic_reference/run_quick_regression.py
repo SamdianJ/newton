@@ -9,8 +9,8 @@ Comparison with earlier runs is diagnostic only and not part of this verdict.
 A run with a preconditioner other than the default block Jacobi is diagnostic: its
 summary status is DIAGNOSTIC, the gate verdict moves to ``gate_status`` and the run
 exits nonzero like a failure. Each receipt records the requested preconditioner and
-the one the window's solver reports; a window whose solver reports another one is an
-error of its case.
+the one the window's solver reports; a window whose solver reports another one, or
+none, is an error of its case.
 """
 
 import argparse
@@ -63,8 +63,8 @@ def run_case(case, precision, *, device, asset_root, windows, preconditioner=DEF
             precision, device, **({"solver_options": {"preconditioner": preconditioner}} if diagnostic else {})
         )
         solver = getattr(window, "solver", None)
-        reported = receipt["solver_preconditioner"] = None if solver is None else solver.preconditioner_config
-        if reported != preconditioner and (diagnostic or reported is not None):
+        reported = receipt["solver_preconditioner"] = getattr(solver, "preconditioner_config", None)
+        if reported != preconditioner:
             raise ValueError(
                 f"The {case['scene']} window's solver reports preconditioner {reported}, not {preconditioner}"
             )

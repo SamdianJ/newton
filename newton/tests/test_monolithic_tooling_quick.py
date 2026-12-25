@@ -127,6 +127,7 @@ class _FakeWindow:
 
     def __init__(self, precision, device):
         self.weight, self.scene_checks, self.import_report = 1.0, ["particle_mass"], {}
+        self.solver = SimpleNamespace(preconditioner_config={"method": "block_jacobi"})
 
     def start(self, values, model_values, step):
         self.steps = step
@@ -168,6 +169,14 @@ class _IgnoringWindow(_OptionWindow):
     @staticmethod
     def reported(option):
         return {"method": "block_jacobi"}
+
+
+class _SolverlessWindow(_FakeWindow):
+    """A window that exposes no solver, so no preconditioner report."""
+
+    def __init__(self, precision, device):
+        super().__init__(precision, device)
+        del self.solver
 
 
 class _BrokenWindow(_FakeWindow):
@@ -269,6 +278,10 @@ class TestQuickRunner(unittest.TestCase):
                 self.assertNotIn("diagnostic", summary)
                 self.assertEqual(received, [{}])
                 self.assertEqual((receipt["preconditioner"], receipt["solver_preconditioner"]), (default, default))
+            # The default run also needs the window's report.
+            summary, _received, receipt = run("solverless", None, window=_SolverlessWindow)
+            self.assertEqual((summary["status"], receipt["status"]), ("FAIL", "ERROR"))
+            self.assertIn("reports preconditioner None", receipt["error"])
             probe = replace(preconditioner_api.METHODS["block_jacobi"], tets_only=True, single_world=True)
             with mock.patch.dict(preconditioner_api.METHODS, {"probe": probe}):
                 summary, received, receipt = run("probe", "probe")

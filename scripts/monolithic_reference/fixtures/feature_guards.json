@@ -4637,6 +4637,7 @@
      "TestRobotContacts.test_recipe_takes_only_the_preconditioner_option",
      "TestTetMatrix.test_matrix_requires_every_case_from_one_source",
      "TestTetStressBinding.test_preconditioner_mismatch_with_method_is_refused",
+     "TestTetStressBinding.test_preconditioner_must_be_recorded",
      "TestTetStressRunner.test_runner_passes_the_preconditioner"
     ],
     "cuda": [
