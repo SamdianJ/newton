@@ -4386,11 +4386,13 @@
    "unit": {
     "cpu": [
      "TestClothObjective.test_steady_pull_keeps_the_free_direction_quiet_cpu",
+     "TestClothObjective.test_compressed_face_bounds_its_rounding_cpu",
      "TestClothObjective.test_step_from_a_crushed_face_cpu",
      "TestClothObjective.test_steady_pull_converges_in_float32_cpu"
     ],
     "cuda": [
      "TestClothObjective.test_steady_pull_keeps_the_free_direction_quiet_cuda_0",
+     "TestClothObjective.test_compressed_face_bounds_its_rounding_cuda_0",
      "TestClothObjective.test_step_from_a_crushed_face_cuda_0",
      "TestClothObjective.test_steady_pull_converges_in_float32_cuda_0"
     ]

@@ -194,11 +194,50 @@ def test_steady_pull_keeps_the_free_direction_quiet(test, device):
                     test.assertLess(beyond_force.max(), 20.0 * material[1] * np.abs(step[:3]).max())
 
 
+def test_compressed_face_bounds_its_rounding(test, device):
+    """The rounding bound of a face that starts the step compressed covers its FP32 error, and stays below the forces
+    a step can change by a factor that grows with the compression and not with the start stress."""
+    material, eps = (30.0, 40.0, 1e-9, 2e-9), np.finfo(np.float32).eps
+    # Area ratios from 0.9 to 0.15, all above the ratio at which the changes count from the rest shape. The largest
+    # bound beyond the force was 14, 17, 30, 95 and 95 times the shear stiffness times the step.
+    for squeeze, reach in (
+        ((0.95, 0.95), 30),
+        ((0.9, 1.0), 35),
+        ((0.71, 0.71), 60),
+        ((0.5, 1.0), 190),
+        ((0.39, 0.39), 190),
+    ):
+        for angle in (0.0, 0.6):
+            c, s = np.cos(angle), np.sin(angle)
+            rest = flat_stencil() @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
+            start = (rest * [*squeeze, 1.0]).astype(np.float32).astype(float)
+            shell = ClothObjective(rest, np.arange(6)[None, :], [material], dtype=wp.float32, device=device)
+
+            def error(step, rest=rest, start=start, shell=shell):
+                residual = shell.evaluate_host(start, step)[1][0].astype(float)
+                rounding = shell.rounding.numpy()[0].astype(float)
+                exact = shell_residual(rest, start + step, material).ravel()
+                return [a.reshape(6, 3)[:3] for a in (residual - exact, rounding, rounding - np.abs(residual))]
+
+            offset, rng = error(np.zeros((6, 3)))[0], np.random.default_rng(7)
+            for scale in (1e-6, 1e-4, 1e-3):
+                with test.subTest(squeeze=squeeze, angle=angle, scale=scale):
+                    for _ in range(10):
+                        step = (scale * rng.standard_normal((6, 3))).astype(np.float32).astype(float)
+                        change, bound, beyond_force = error(step)
+                        # At most 3.4 was measured; the convergence criterion allows 32 times the bound.
+                        test.assertLess((np.abs(change - offset) / eps / bound).max(), 8.0)
+                        test.assertLess(beyond_force.max(), reach * material[1] * np.abs(step[:3]).max())
+
+
 def test_step_from_a_crushed_face(test, device):
-    """A step that opens a face crushed almost to a line leaves the forces of the open face."""
+    """A step that opens a face crushed almost to a line leaves the forces of the open face. Just above the area ratio
+    at which the changes count from the rest shape, the start stress still rounds into them."""
     rest, material, opened = flat_stencil(), (30.0, 40.0, 0.02, 0.07), flat_stencil() * [0.9, 1.02, 1.0]
     shell = ClothObjective(rest, np.arange(6)[None, :], [material], dtype=wp.float32, device=device)
-    for squash in (3e-5, 1e-4, 1e-2, 0.09):
+    # Measured above the ratio: 1.3e-5, 7.8e-6, 3.0e-6 and 1.3e-6.
+    limits = {3e-5: 2e-6, 1e-4: 2e-6, 1e-2: 2e-6, 0.09: 2e-6, 0.1005: 2e-5, 0.15: 1.2e-5, 0.3: 5e-6, 0.5: 2e-6}
+    for squash, limit in limits.items():
         for turn in (0.0, 0.6):
             with test.subTest(squash=squash, turn=turn):
                 c, s = np.cos(turn), np.sin(turn)
@@ -206,7 +245,7 @@ def test_step_from_a_crushed_face(test, device):
                 step = (opened - start).astype(np.float32).astype(float)
                 residual = shell.evaluate_host(start.astype(float), step)[1][0]
                 exact = shell_residual(rest, start + step, material).ravel()
-                test.assertLess(np.linalg.norm(residual - exact), 2e-6 * np.linalg.norm(exact))
+                test.assertLess(np.linalg.norm(residual - exact), limit * np.linalg.norm(exact))
 
 
 def test_steady_pull_converges_in_float32(test, device):
@@ -252,6 +291,7 @@ def test_steady_pull_converges_in_float32(test, device):
 for device in get_test_devices():
     for function in (
         test_steady_pull_keeps_the_free_direction_quiet,
+        test_compressed_face_bounds_its_rounding,
         test_step_from_a_crushed_face,
         test_steady_pull_converges_in_float32,
     ):

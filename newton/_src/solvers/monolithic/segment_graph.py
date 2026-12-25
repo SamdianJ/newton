@@ -14,7 +14,8 @@ import warp as wp
 @contextlib.contextmanager
 def capture_graph(**where):
     """``wp.ScopedCapture`` without Python's cyclic garbage collection. A collection can free another solver's pinned
-    host arrays, and freeing pinned memory invalidates a capture on any stream (CUDA error 901)."""
+    host arrays, and freeing pinned memory invalidates a capture on any stream (CUDA error 901). The collector is process-wide:
+    the first of two threads that capture at the same time would switch it on for the other."""
     collecting = gc.isenabled()
     gc.disable()
     try:
