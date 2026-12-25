@@ -249,14 +249,20 @@ def _kernels(dtype):
         # value, fixed within the step, plus the step's terms, so iterates differ by
         # rounding of the step's size rather than of the strain's.
         j2m1_n = e00_n + e11_n + e00_n * e11_n - c01_n * c01_n
-        j2m1 = j2m1_n + (de00 + de11 + de00 * e11_n + e00_n * de11 + de00 * de11 - (dtype(2.0) * c01_n + dc01) * dc01)
+        dj2m1 = de00 + de11 + de00 * e11_n + e00_n * de11 + de00 * de11 - (dtype(2.0) * c01_n + dc01) * dc01
+        j2m1 = j2m1_n + dj2m1
+        if dtype(1.0) + j2m1_n < dtype(0.01):
+            # A face that starts the step crushed to a tenth of its area is no base: its stress dwarfs what the step
+            # leaves, and its area ratio may round to nothing. The changes then count from the rest shape.
+            e00_n, e11_n, c01_n, j2m1_n = dtype(0.0), dtype(0.0), dtype(0.0), dtype(0.0)
+            de00, de11, dc01, dj2m1 = e00, e11, c01, j2m1
         # Operand sizes of the step-dependent parts, which bound their rounding.
         s00 = dtype(2.0) * absolute_dot(fn, df_step) + absolute_dot(df_step, df_step)
         s11 = dtype(2.0) * absolute_dot(gn, dg_step) + absolute_dot(dg_step, dg_step)
         s01 = absolute_dot(fn, dg_step) + absolute_dot(df_step, g)
         sj = s00 + s11 + s00 * wp.abs(e11) + wp.abs(e00) * s11 + dtype(2.0) * wp.abs(c01) * s01
-        j = wp.sqrt(dtype(1.0) + j2m1)
-        jm1 = j2m1 / (j + dtype(1.0))
+        j_n, j = wp.sqrt(dtype(1.0) + j2m1_n), wp.sqrt(dtype(1.0) + j2m1)
+        jm1_n, jm1, dj_step = j2m1_n / (j_n + dtype(1.0)), j2m1 / (j + dtype(1.0)), dj2m1 / (j + j_n)
         cross = wp.cross(f, g)
         n = cross / wp.length(cross)
         lam, mu = materials[face, 0], materials[face, 1]
@@ -266,16 +272,28 @@ def _kernels(dtype):
         # c00 + c11 - 2 j = ((c00 - c11)^2 + 4 c01^2) / (c00 + c11 + 2 j).
         distortion = ((e00 - e11) * (e00 - e11) + dtype(4.0) * c01 * c01) / (c00 + c11 + dtype(2.0) * j)
         energy[face, 0] = area * dtype(0.5) * (mu * distortion + (lam + mu) * jm1 * jm1)
-        # dW/dC from small quantities: 1 - c11 / j = (jm1 - e11) / j.
-        w00 = dtype(0.5) * (mu * (jm1 - e11) + (lam + mu) * jm1 * c11) / j
-        w11 = dtype(0.5) * (mu * (jm1 - e00) + (lam + mu) * jm1 * c00) / j
-        w01 = (mu - (lam + mu) * jm1) * c01 / j
-        pressure = (lam + mu) * jm1 - mu
-        # Membrane stress rounding from those step operands; j - 1 rounds with sj / (j + 1).
-        sm = sj / (j + dtype(1.0))
-        n00 = dtype(0.5) * (wp.abs(mu) * (sm + s11) + wp.abs(lam + mu) * (sm * wp.abs(c11) + wp.abs(jm1) * s11)) / j
-        n11 = dtype(0.5) * (wp.abs(mu) * (sm + s00) + wp.abs(lam + mu) * (sm * wp.abs(c00) + wp.abs(jm1) * s00)) / j
-        n01 = (wp.abs(lam + mu) * sm * wp.abs(c01) + wp.abs(mu - (lam + mu) * jm1) * s01) / j
+        # dW/dC from small quantities: 1 - c11 / j = (jm1 - e11) / j. Like the strain, the stress is its step-start
+        # value plus the change in the step. Formed from the full strain, it would round with the strain's size at
+        # every iterate: far above the stress across a steady pull, which nearly vanishes.
+        bulk, pressure = lam + mu, (lam + mu) * jm1 - mu
+        pressure_n = bulk * jm1_n - mu
+        w00_n = dtype(0.5) * (mu * (jm1_n - e11_n) + bulk * jm1_n * (dtype(1.0) + e11_n)) / j_n
+        w11_n = dtype(0.5) * (mu * (jm1_n - e00_n) + bulk * jm1_n * (dtype(1.0) + e00_n)) / j_n
+        w01_n = -pressure_n * c01_n / j_n
+        dw00 = (dtype(0.5) * (mu * (dj_step - de11) + bulk * (dj_step * c11 + jm1_n * de11)) - w00_n * dj_step) / j
+        dw11 = (dtype(0.5) * (mu * (dj_step - de00) + bulk * (dj_step * c00 + jm1_n * de00)) - w11_n * dj_step) / j
+        dw01 = -(bulk * dj_step * c01 + pressure_n * dc01 + w01_n * dj_step) / j
+        # The rounding of the changes follows their operands; dj_step rounds with sj / (j + j_n).
+        sm = sj / (j + j_n)
+        n00 = dtype(0.5) * (wp.abs(mu) * (sm + s11) + wp.abs(bulk) * (sm * wp.abs(c11) + wp.abs(jm1_n) * s11))
+        n11 = dtype(0.5) * (wp.abs(mu) * (sm + s00) + wp.abs(bulk) * (sm * wp.abs(c00) + wp.abs(jm1_n) * s00))
+        n00, n11 = (n00 + wp.abs(w00_n) * sm) / j, (n11 + wp.abs(w11_n) * sm) / j
+        n01 = (wp.abs(bulk) * sm * wp.abs(c01) + wp.abs(pressure_n) * s01 + wp.abs(w01_n) * sm) / j
+        # The forces per rest edge normal, 2 w00 f + w01 g and 2 w11 g + w01 f, in the same way: the parts of a force
+        # across the pull cancel inside the step-start value, which is the same at every iterate.
+        two = dtype(2.0)
+        pull0 = (two * w00_n * fn + w01_n * gn) + (two * (dw00 * f + w00_n * df_step) + dw01 * g + w01_n * dg_step)
+        pull1 = (two * w11_n * gn + w01_n * fn) + (two * (dw11 * g + w11_n * dg_step) + dw01 * f + w01_n * df_step)
         # Exact six-dimensional material derivatives, independent of the nodal map.
         dn = points_type()
         dj = vec6()
@@ -388,12 +406,13 @@ def _kernels(dtype):
                 de, dg_edge = dp[1] - dp[0], dp[2] - dp[0]
                 df = de * transform[0, 0] + dg_edge * transform[1, 0]
                 dg = de * transform[0, 1] + dg_edge * transform[1, 1]
-                value += dtype(2.0) * (w00 * wp.dot(f, df) + w11 * wp.dot(g, dg)) + w01 * (
-                    wp.dot(f, dg) + wp.dot(g, df)
-                )
-                bending_bound += dtype(2.0) * (n00 * absolute_dot(f, df) + n11 * absolute_dot(g, dg)) + n01 * (
+                value += wp.dot(pull0, df) + wp.dot(pull1, dg)
+                bending_bound += two * (n00 * absolute_dot(f, df) + n11 * absolute_dot(g, dg)) + n01 * (
                     absolute_dot(f, dg) + absolute_dot(g, df)
                 )
+                bending_bound += two * wp.abs(w00_n) * absolute_dot(df_step, df)
+                bending_bound += two * wp.abs(w11_n) * absolute_dot(dg_step, dg)
+                bending_bound += wp.abs(w01_n) * (absolute_dot(df_step, dg) + absolute_dot(dg_step, df))
                 for k in range(3):
                     mapping[k, column] = df[k]
                     mapping[k + 3, column] = dg[k]
