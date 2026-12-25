@@ -1,4 +1,15 @@
 {
-  "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. Empty at the P13 baseline (protocol v4, baseline_sha 2212dbb41); the pins against the earlier baselines are in the file's history.",
-  "pins": {}
+  "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. The baseline is that of P13 (protocol v4, baseline_sha 2212dbb41); the pins against the earlier baselines are in the file's history.",
+  "pins": {
+    "scripts/monolithic_reference/cloth_perf_cases.py": {
+      "A": "d2884316be10334af62f6e3047676129536f3455eefdf9725393902cc8c06167",
+      "B": "02f9e0ceeae1de2d81dfe017cbe48501b1feef4f84fe94ecb985e91de07b43e2",
+      "reason": "P13 PR0: activity() skips the cloth contact diagnostics of a sheet without cloth contact. Only the bitwise trace calls it; the timed scenes and their steps are unchanged."
+    },
+    "scripts/monolithic_reference/contact_system_audit.py": {
+      "A": "c1b8cba8ec0c0d946ebd0f50aa4d4ec8c0b43d70a8fb94a7a1438c27b784c463",
+      "B": "999e35215e8c7fe9ad40e2f3f559ea822524f5e88058790aee2764c51dafa3c5",
+      "reason": "P13 PR1: the audit evaluates the cloths through the solver's batch, which replaced the list of cloths. A timed run imports the module and makes no audit."
+    }
+  }
 }
