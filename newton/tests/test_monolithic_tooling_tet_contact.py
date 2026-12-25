@@ -1778,6 +1778,20 @@ class TestBitwiseTrace(unittest.TestCase):
         self.assertEqual(changed[key]["verdict"], "DIFFERENT")
         self.assertEqual(changed[key]["first_step"], 2)
         self.assertEqual(changed[key]["fields"], ["state", "forces"])
+        # An acknowledged Stats change is listed, not compared; the state still is.
+        renamed = copy.deepcopy(b)
+        for record in renamed["scenes"][key]["records"]:
+            record["stats"]["preconditioner_kind"] = repr("renamed")
+        self.assertEqual(tet_bitwise_trace.compare(a, renamed)[key]["verdict"], "DIFFERENT")
+        listed = tet_bitwise_trace.compare(a, renamed, ["preconditioner_kind"])[key]
+        self.assertEqual(listed["verdict"], "IDENTICAL")
+        old = a["scenes"][key]["records"][0]["stats"]["preconditioner_kind"]
+        self.assertEqual(
+            listed["stats_allowed_to_differ"]["preconditioner_kind"], {"steps_differ": 2, "pairs": [[old, "'renamed'"]]}
+        )
+        listed = tet_bitwise_trace.compare(velocity, renamed, ["preconditioner_kind"])[key]
+        self.assertEqual(listed["verdict"], "DIFFERENT")
+        self.assertIn("state", listed["fields"])
         quick = tet_bitwise_trace.trace(["quick-franka-grasp"], 1, ["cpu"])
         self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
 

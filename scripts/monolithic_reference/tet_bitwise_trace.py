@@ -957,10 +957,16 @@ def _step_generation(solver):
     return getattr(solver, "_step_generation", None)
 
 
-def compare(a, b):
+def compare(a, b, allowed_stats=()):
     """Per configuration: IDENTICAL, DIFFERENT (first step and fields), ERRORS, ERROR, INACTIVE, MISSING, NOT_RUN or
     NOT_APPLICABLE. NOT_RUN (device not requested on both sides) and NOT_APPLICABLE are the only non-traced
-    verdicts that ``main`` accepts."""
+    verdicts that ``main`` accepts.
+
+    ``allowed_stats`` names Stats fields whose acknowledged change (a renamed report, a counter that was never
+    filled) is listed under ``stats_allowed_to_differ`` with the steps it differs on and its distinct value pairs,
+    and not compared; every other record field still is.
+    """
+    allowed_stats = set(allowed_stats)
     result = {}
     for key in sorted(set(a["scenes"]) | set(b["scenes"])):
         x, y = a["scenes"].get(key), b["scenes"].get(key)
@@ -1000,7 +1006,16 @@ def compare(a, b):
         if fields_a != fields_b:
             # A Stats field added or removed between checkouts is not a numeric difference.
             verdict["stats_fields"] = {"only_a": sorted(fields_a - fields_b), "only_b": sorted(fields_b - fields_a)}
-        shared = fields_a & fields_b
+        shared = (fields_a & fields_b) - allowed_stats
+        listed_stats = {}
+        for name in sorted((fields_a & fields_b) & allowed_stats):
+            pairs = [(ra["stats"][name], rb["stats"][name]) for ra, rb in zip(x["records"], y["records"], strict=True)]
+            listed_stats[name] = {
+                "steps_differ": sum(1 for u, v in pairs if u != v),
+                "pairs": [list(pair) for pair in sorted(set(pairs))],
+            }
+        if listed_stats:
+            verdict["stats_allowed_to_differ"] = listed_stats
         for i, (ra, rb) in enumerate(zip(x["records"], y["records"], strict=True)):
             p = dict(ra, stats={k: v for k, v in ra["stats"].items() if k in shared})
             q = dict(rb, stats={k: v for k, v in rb["stats"].items() if k in shared})
@@ -1008,6 +1023,8 @@ def compare(a, b):
             if fields:
                 stats = sorted(k for k in shared if p["stats"][k] != q["stats"][k]) if "stats" in fields else []
                 verdict = {"verdict": "DIFFERENT", "first_step": i + 1, "fields": fields, "stats_fields": stats}
+                if listed_stats:
+                    verdict["stats_allowed_to_differ"] = listed_stats
                 break
         listed = candidate_listing(x["records"]), candidate_listing(y["records"])
         if any(listed):
@@ -1135,6 +1152,13 @@ def main(argv=None):
         metavar="MODULE",
         help="scene-builder modules whose acknowledged difference does not fail the comparison",
     )
+    c.add_argument(
+        "--allow-stats-diff",
+        nargs="+",
+        default=[],
+        metavar="FIELD",
+        help="Stats fields whose acknowledged change is listed per configuration and not compared",
+    )
     args = parser.parse_args(argv)
     if args.command == "trace":
         if args.steps is not None and args.steps < 1:
@@ -1180,7 +1204,8 @@ def main(argv=None):
         "inputs_differ": inputs_differ(a, b),
         "modules_differ": modules_differ(a, b),
         "modules_allowed_to_differ": sorted(args.allow_module_diff),
-        "scenes": compare(a, b),
+        "stats_allowed_to_differ": sorted(args.allow_stats_diff),
+        "scenes": compare(a, b, args.allow_stats_diff),
     }
     verdicts = {v["verdict"] for v in result["scenes"].values()}
     # Any requested configuration that was not traced on either side (ERROR, MISSING) fails the comparison.
