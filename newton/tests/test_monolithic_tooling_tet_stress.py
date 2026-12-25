@@ -639,6 +639,21 @@ class TestTetStressBinding(_JudgeCase):
         )
         self.assertEqual(unreported["refusal"], "PRECONDITIONER_MISMATCH")
 
+        def normalized(manifest, topology, cells, recorded=None):
+            edit(manifest, topology, cells)
+            manifest["preconditioner"] = manifest["solver_preconditioner"] = recorded or {"method": "sgs", "sweeps": 1}
+
+        # The run's preconditioner is the option the solver normalized: a bare name whose defaults the solver
+        # spelled out matches the method file of the normalized option.
+        bare = self.judge("E1", self.e1_runs(edit=normalized, preconditioner="sgs"))
+        self.assertEqual(bare["verdict"], "PASS", bare["refusals"])
+        # A recorded option that contradicts a requested parameter is refused.
+        contradicting = self.judge("E1", self.e1_runs(edit=normalized, preconditioner='{"method": "sgs", "sweeps": 2}'))
+        self.assertEqual(contradicting["refusal"], "PRECONDITIONER_MISMATCH")
+        self.assertTrue(
+            any("is not the requested" in r["detail"] for r in contradicting["refusals"]), contradicting["refusals"]
+        )
+
     def test_material_mismatch_is_refused(self):
         def edit(_manifest, topology, _cells):
             topology["tet_mu"] = topology["tet_mu"] * 1.1
@@ -1608,10 +1623,19 @@ class TestTetStressRunner(unittest.TestCase):
         self.assertEqual(probe.manifest["solver_preconditioner"], {"method": "probe"})
         for key in ("x", "v"):
             np.testing.assert_array_equal(probe.frames[key], default.frames[key])
+        # A non-default method without a committed method file never binds.
+        gates_path = Path(FIXTURES, "tet_stress_gates_frozen_v1.json")
+        gates = json.loads(gates_path.read_text())
+        default_labels, probe_labels = (
+            {label for label, _ in C.binding_problems(run, gates_path, gates)[0]} for run in (default, probe)
+        )
+        self.assertIn("MISSING_METHOD", probe_labels)
+        self.assertNotIn("MISSING_METHOD", default_labels)
+        self.assertNotIn("PRECONDITIONER_MISMATCH", probe_labels | default_labels)
         output = Path(self.tmp.name) / "refused"
         arguments = ["E1", "--recipe", str(self.e1_recipe), "--cells", "4", "1", "1", "--precision", "fp64"]
-        with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'sgs'"):
-            run_tet_stress.main([*arguments, "--preconditioner", "sgs", "--output", str(output)])
+        with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'no_such_method'"):
+            run_tet_stress.main([*arguments, "--preconditioner", "no_such_method", "--output", str(output)])
         self.assertFalse(output.exists())
 
     def test_seed_record_follows_the_policy(self):

@@ -18,6 +18,7 @@ probe that applies block Jacobi under another name, so no test depends on a late
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -27,18 +28,28 @@ import newton
 from newton._src.solvers.monolithic import pcg_production as production
 from newton._src.solvers.monolithic import preconditioner_api as api
 from newton._src.solvers.monolithic.config import MonolithicConfig
-from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus, MonolithicPcgWarmStart
+from newton._src.solvers.monolithic.linear import MonolithicLinearWorkspace
+from newton._src.solvers.monolithic.linear_types import (
+    MonolithicLinearCapacities,
+    MonolithicLinearLayout,
+    MonolithicLinearStatus,
+    MonolithicPcgWarmStart,
+)
 from newton._src.solvers.monolithic.pcg_production_kernels import _masked_x_solve
 from newton._src.solvers.monolithic.preconditioner import _apply_x_preconditioner
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from newton.tests import monolithic_preconditioner_contract as contract
 from newton.tests import test_monolithic_linear_assembly as fixtures
+from newton.tests.test_monolithic_joint_floating_base import make_solver
+from newton.tests.test_monolithic_joint_loop import pair_model
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_stress_scenes import twisting_beam
 
 PRECISIONS = ("fp64", "fp32")
 SYMMETRY = {"fp64": 1e-12, "fp32": 1e-5}
-"""Asymmetry of M^-1 allowed by rounding, relative to its largest entry."""
+"""Asymmetry of M^-1 (and departure from linearity) allowed by rounding, relative to its largest entry."""
+UNKNOWN = "no_such_method"
+"""A method name no stage will register."""
 
 
 @wp.kernel
@@ -60,6 +71,85 @@ class _CountingBlockJacobi(api.ParticleBlockJacobi):
         super().apply(r, z, state=state, error=error)
         if state is not None:
             wp.launch(_count_enabled, 1, [state, self.count], device=r.device)
+
+
+# Negative controls: block Jacobi with one contract property broken, to show each contract check can fail.
+_READS_ANOTHER_ROW, _KEEPS_INITIAL_Z, _NONLINEAR, _SCALED = 0, 1, 2, 3
+
+
+@wp.kernel
+def _perturb(
+    kind: int,
+    r: wp.array[Any],
+    z: wp.array[Any],
+    before: wp.array[Any],
+    x_start: int,
+    factor: float,
+    state: wp.array[production._DeviceResult],
+    masked: int,
+):
+    row = x_start + wp.tid()
+    if masked != 0 and state[0].enabled == 0:
+        return
+    if kind == _READS_ANOTHER_ROW:
+        z[row] = z[row] + z.dtype(0.25) * r[0]
+    elif kind == _KEEPS_INITIAL_Z:
+        z[row] = z[row] + z.dtype(0.5) * before[row]
+    elif kind == _NONLINEAR:
+        z[row] = z[row] + z.dtype(0.01) * r[row] * r[row]
+    else:
+        z[row] = z[row] * z.dtype(factor)
+
+
+@wp.kernel
+def _copy_particle_rows(
+    source: wp.array[Any], z: wp.array[Any], x_start: int, state: wp.array[production._DeviceResult], test_status: int
+):
+    row = x_start + wp.tid()
+    if test_status != 0:
+        if state[0].status != -1:  # Running, whether or not the solve is still enabled.
+            return
+    elif state[0].enabled == 0:
+        return
+    z[row] = source[row]  # No non-finite check.
+
+
+class _Violation(api.ParticleBlockJacobi):
+    """Block Jacobi with one broken property: ``ignores_mask``, ``reads_status``, ``hides_nonfinite``,
+    ``reads_another_row``, ``keeps_initial_z``, ``nonlinear`` or ``bakes_regularization``."""
+
+    def __init__(self, workspace, kind):
+        super().__init__(workspace._x_cholesky, workspace.layout.x_scalar_offset)
+        self.workspace, self.kind = workspace, kind
+
+    def apply(self, r, z, *, state=None, error=None):
+        n, device = self.factors.size, r.device
+        if self.kind in ("ignores_mask", "reads_status", "hides_nonfinite"):
+            if state is None or self.kind == "ignores_mask":
+                super().apply(r, z)
+                return
+            temporary = wp.zeros_like(z)
+            super().apply(r, temporary)
+            wp.launch(
+                _copy_particle_rows,
+                n,
+                [temporary, z, self.x_start, state, int(self.kind == "reads_status")],
+                device=device,
+            )
+            return
+        before = wp.clone(z)
+        super().apply(r, z, state=state, error=error)
+        kind = {"reads_another_row": _READS_ANOTHER_ROW, "keeps_initial_z": _KEEPS_INITIAL_Z, "nonlinear": _NONLINEAR}
+        # A host scalar of the current regularization: a captured graph keeps the value of its capture.
+        factor = 1.0 / (1.0 + self.workspace._lambda)
+        masked = state is not None
+        state = state if masked else wp.zeros(1, dtype=production._DeviceResult, device=device)
+        wp.launch(
+            _perturb,
+            n,
+            [kind.get(self.kind, _SCALED), r, z, before, self.x_start, factor, state, int(masked)],
+            device=device,
+        )
 
 
 def _probe(*, keys=(), validate=dict, build=None, tets_only=True, single_world=True):
@@ -135,7 +225,7 @@ class TestPreconditionerInterface(unittest.TestCase):
             ({"method": "block_jacobi", 1: 2}, r"preconditioner keys must be strings"),
             ({"sweeps": 1}, r"needs a method name under 'method', got None"),
             ({"method": 7}, r"needs a method name under 'method', got 7"),
-            ("sgs", r"Unknown preconditioner method 'sgs'; known methods: block_jacobi"),
+            (UNKNOWN, rf"Unknown preconditioner method '{UNKNOWN}'; known methods: block_jacobi"),
             (
                 {"method": "block_jacobi", "sweeps": 1},
                 r"Unknown block_jacobi preconditioner keys \['sweeps'\]; allowed keys: none",
@@ -163,17 +253,20 @@ class TestPreconditionerInterface(unittest.TestCase):
         self.assertFalse(any("precondition" in key for key in default))
 
     def test_scene_checks(self):
-        """A tets-only method refuses a model without tetrahedra, a single-world method several worlds."""
+        """A tets-only method refuses a linear system without dynamic particles, a single-world method several
+        worlds."""
         block_jacobi = api.parse_preconditioner("block_jacobi")
-        api.check_scene(block_jacobi, tet_count=0, world_count=1)
-        api.check_scene(block_jacobi, tet_count=8, world_count=3)
+        api.check_scene(block_jacobi, dynamic_particle_count=0, world_count=1)
+        api.check_scene(block_jacobi, dynamic_particle_count=8, world_count=3)
         with mock.patch.dict(api.METHODS, {"probe": _probe()}):
             probe = api.parse_preconditioner("probe")
-            api.check_scene(probe, tet_count=8, world_count=1)
-            with self.assertRaisesRegex(ValueError, r"The probe preconditioner acts on tetrahedra; the model has none"):
-                api.check_scene(probe, tet_count=0, world_count=1)
+            api.check_scene(probe, dynamic_particle_count=8, world_count=1)
+            with self.assertRaisesRegex(
+                ValueError, r"The probe preconditioner acts on dynamic tet particles; the linear system has none"
+            ):
+                api.check_scene(probe, dynamic_particle_count=0, world_count=1)
             with self.assertRaisesRegex(ValueError, r"The probe preconditioner supports one world; .* has 2 worlds"):
-                api.check_scene(probe, tet_count=8, world_count=2)
+                api.check_scene(probe, dynamic_particle_count=8, world_count=2)
 
 
 def test_solver_reports_the_option(test, device):
@@ -190,11 +283,20 @@ def test_solver_reports_the_option(test, device):
             test.assertEqual(stats.preconditioner_kind, "block_jacobi")
     hinge = _hinge(device)
     SolverMonolithic(hinge, friction_velocity_scale=0.01)  # Block Jacobi needs no tetrahedra.
-    with test.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'sgs'"):
-        SolverMonolithic(hinge, friction_velocity_scale=0.01, preconditioner="sgs")
+    with test.assertRaisesRegex(ValueError, rf"Unknown preconditioner method '{UNKNOWN}'"):
+        SolverMonolithic(hinge, friction_velocity_scale=0.01, preconditioner=UNKNOWN)
     with mock.patch.dict(api.METHODS, {"probe": _probe()}):
-        with test.assertRaisesRegex(ValueError, r"The probe preconditioner acts on tetrahedra; the model has none"):
+        with test.assertRaisesRegex(ValueError, r"The probe preconditioner acts on dynamic tet particles; .* none"):
             SolverMonolithic(hinge, friction_velocity_scale=0.01, preconditioner="probe")
+        # The workspace checks its own layout, so a workspace built without a solver is checked too.
+        with test.assertRaisesRegex(ValueError, r"The probe preconditioner acts on dynamic tet particles; .* none"):
+            MonolithicLinearWorkspace(
+                MonolithicLinearLayout(2, 0),
+                MonolithicLinearCapacities(16, 0, 0, 10, 12),
+                wp.zeros(0, dtype=int, device=device),
+                device=device,
+                preconditioner="probe",
+            )
 
 
 def test_option_forms_solve_alike(test, device):
@@ -379,19 +481,130 @@ def test_checkpoint_restores_into_another_method(test, device):
                     test.assertEqual(_snapshot(second), expected)
 
 
+def _meets_the_contract(test, workspace, precision, *, mixed):
+    r = _residual(workspace)
+    contract.assert_symmetric_positive_definite(test, workspace, rtol=SYMMETRY[precision])
+    if mixed:
+        contract.assert_particle_rows_only(test, workspace, r)
+    contract.assert_independent_of_initial_z(test, workspace, r)
+    contract.assert_linear(test, workspace, r, rtol=SYMMETRY[precision])
+    contract.assert_respects_mask(test, workspace, r)
+    contract.assert_flags_nonfinite(test, workspace, r)
+    contract.assert_repeatable(test, workspace, r)
+    contract.assert_factor_repeatable(test, workspace, r)
+    contract.assert_graph_matches_eager(test, workspace, r)
+
+
 def test_block_jacobi_meets_the_contract(test, device):
-    """Block Jacobi on the beam passes the particle preconditioner contract in both precisions."""
+    """Block Jacobi passes the particle preconditioner contract on the mixed articulation and particle system
+    (FP32) and on the beam (particle rows only) in both precisions."""
+    workspace, _generation = fixtures._ready_system(device, heterogeneous=True)
+    _meets_the_contract(test, workspace, "fp32", mixed=True)
     for precision in PRECISIONS:
         with test.subTest(precision=precision):
             beam = _beam(device, precision)
             beam.step()
-            workspace = contract.current_workspace(beam.solver)
-            r = _residual(workspace)
-            contract.assert_symmetric_positive_definite(test, workspace, rtol=SYMMETRY[precision])
-            contract.assert_particle_rows_only(test, workspace, r)
-            contract.assert_respects_mask(test, workspace, r)
-            contract.assert_repeatable(test, workspace, r)
-            contract.assert_graph_matches_eager(test, workspace, r)
+            _meets_the_contract(test, contract.current_workspace(beam.solver), precision, mixed=False)
+
+
+def test_contract_detects_violations(test, device):
+    """Each contract check fails on a method that breaks its property (the CUDA graph check on CUDA only)."""
+    cases = [
+        ("ignores_mask", contract.assert_respects_mask),
+        ("reads_status", contract.assert_respects_mask),
+        ("hides_nonfinite", contract.assert_flags_nonfinite),
+        ("reads_another_row", lambda t, w, r: contract.assert_symmetric_positive_definite(t, w, rtol=1e-5)),
+        ("keeps_initial_z", contract.assert_independent_of_initial_z),
+        ("nonlinear", lambda t, w, r: contract.assert_linear(t, w, r, rtol=1e-5)),
+    ]
+    if wp.get_device(device).is_cuda:
+        cases.append(("bakes_regularization", contract.assert_graph_matches_eager))
+    for kind, check in cases:
+        with test.subTest(kind=kind):
+            method = _probe(build=lambda option, w, kind=kind: _Violation(w, kind), tets_only=False, single_world=False)
+            with mock.patch.dict(api.METHODS, {"violation": method}):
+                workspace, _generation = fixtures._ready_system(device, heterogeneous=True, preconditioner="violation")
+            with test.assertRaises(AssertionError):
+                check(test, workspace, _residual(workspace))
+
+
+def test_solver_prepares_the_preconditioner(test, device):
+    """The solver prepares the particle preconditioner once, after the fixed BSR storage and before the first
+    assembly, with the tet topology; factorizations follow."""
+    calls = []
+
+    class Recording(api.ParticleBlockJacobi):
+        def prepare(self, workspace, topology):
+            calls.append(("prepare", workspace._fixed_bsr is not None, workspace._generation is None, topology))
+
+        def factor(self, workspace, tolerance):
+            calls.append(("factor",))
+
+    def build(option, workspace):
+        return Recording(workspace._x_cholesky, workspace.layout.x_scalar_offset)
+
+    with mock.patch.dict(api.METHODS, {"recording": _probe(build=build)}):
+        beam = _beam(device, "fp32", preconditioner="recording")
+    test.assertEqual(len(calls), 1)
+    name, fixed, unassembled, topology = calls[0]
+    test.assertEqual((name, fixed, unassembled), ("prepare", True, True))
+    np.testing.assert_array_equal(topology.tet_indices, beam.model.tet_indices.numpy().reshape(-1, 4))
+    np.testing.assert_array_equal(topology.particle_to_dynamic, beam.solver._particle_mapping.numpy())
+    test.assertEqual(int((topology.particle_to_dynamic >= 0).sum()), beam.solver._layout.dynamic_particle_count)
+    stats = beam.step()
+    test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+    test.assertEqual(sum(1 for c in calls if c[0] == "factor"), stats.factor_setup_count)
+    with test.assertRaisesRegex(ValueError, "prepared once"):
+        beam.solver._linear.prepare_particle_preconditioner(topology)
+
+
+@wp.kernel
+def _flag_status(status: wp.array[int], code: int):
+    wp.atomic_max(status, 0, code)
+
+
+def test_factor_failure_climbs_the_ladder(test, device):
+    """A method whose factor flags a non-positive pivot fails that attempt: the step climbs the regularization
+    ladder and solves on the next value, and its Stats count the failed attempt."""
+
+    class FailingOnce(api.ParticleBlockJacobi):
+        calls = 0
+
+        def factor(self, workspace, tolerance):
+            FailingOnce.calls += 1
+            if FailingOnce.calls == 1:  # Host test logic: the beam runs eager.
+                code = int(MonolithicLinearStatus.NON_POSITIVE_PIVOT.value)
+                wp.launch(_flag_status, 1, [workspace._status, code], device=workspace.device)
+
+    def build(option, workspace):
+        return FailingOnce(workspace._x_cholesky, workspace.layout.x_scalar_offset)
+
+    for precision in PRECISIONS:
+        with test.subTest(precision=precision):
+            FailingOnce.calls = 0
+            with mock.patch.dict(api.METHODS, {"failing": _probe(build=build)}):
+                beam = _beam(device, precision, preconditioner="failing")
+            stats = beam.step()
+            test.assertEqual(stats.status, beam.solver.Status.SUCCESS, stats.failure_reason)
+            attempts = stats.variational["linear_direction_attempts"]
+            test.assertEqual(stats.factor_failure_count, 1)
+            test.assertEqual(stats.factor_setup_count, len(attempts) + 1)
+            test.assertEqual(FailingOnce.calls, stats.factor_setup_count)
+            test.assertGreaterEqual(stats.regularization_retries, 1)
+
+
+def test_stats_count_constraint_solves(test, device):
+    """The extra PCG solves of constraint rows count in the step's applications, not in its direction attempts."""
+    model, _anchors, _axis, _travel = pair_model(device, newton.JointType.REVOLUTE)
+    solver = make_solver(model)
+    state = solver.create_state(dt=0.001)
+    state.body_f.assign(np.array([[1.2, -0.83, 0.61, 0.27, 0.47, -0.31], [-0.19, 0.62, 0.33, -0.12, 0.23, 0.17]]))
+    solver.step(state, state, model.control(), dt=0.001)
+    stats = solver.last_stats
+    test.assertTrue(stats.converged, (stats.status, stats.failure_reason))
+    attempts = sum(a["preconditioner_applications"] for a in stats.variational["linear_direction_attempts"])
+    test.assertGreater(attempts, 0)
+    test.assertGreater(stats.preconditioner_applications, attempts)
 
 
 devices = get_test_devices()
@@ -404,6 +617,10 @@ for _test in (
     test_stats_count_factors_and_applications,
     test_checkpoint_restores_into_another_method,
     test_block_jacobi_meets_the_contract,
+    test_contract_detects_violations,
+    test_solver_prepares_the_preconditioner,
+    test_factor_failure_climbs_the_ladder,
+    test_stats_count_constraint_solves,
 ):
     add_function_test(TestPreconditionerInterface, _test.__name__, _test, devices=devices)
 

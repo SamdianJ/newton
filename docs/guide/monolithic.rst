@@ -722,7 +722,8 @@ the default and for now the only method, solves each particle's 3x3 diagonal
 block with its Cholesky factor. Articulation, FREE rigid, cloth and cable rows
 keep their own block factors under every method. An unknown method or parameter
 raises ``ValueError`` naming it at construction. Methods other than block Jacobi
-act on tetrahedra in one world, so a model without tetrahedra rejects them.
+act on the dynamic tet particles of one world, so a scene without free tet
+vertices rejects them.
 
 ``solver.preconditioner_config`` returns the option as a dict (a copy) and
 ``Stats.preconditioner_kind`` names the method. ``Stats.factor_setup_count`` and

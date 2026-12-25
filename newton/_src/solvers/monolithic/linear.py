@@ -264,6 +264,7 @@ class MonolithicLinearWorkspace:
         # The particle rows' preconditioner, selected by the ``preconditioner`` option (``preconditioner_api``).
         self.preconditioner_option = parse_preconditioner(preconditioner)
         self._particle_preconditioner = build_particle_preconditioner(self.preconditioner_option, self)
+        self._particle_prepared = False
         self._scaling_valid = False
         self._factor_valid = False
         self._factor_binding = None
@@ -346,6 +347,15 @@ class MonolithicLinearWorkspace:
         )
         self._fixed_bsr = scalar, internal
         self.k_global_scalar_bsr, self.ax_internal_bsr3 = scalar.matrix, internal.matrix
+
+    def prepare_particle_preconditioner(self, topology) -> None:
+        """Let the particle preconditioner build its static tables, once, after the fixed BSR storage exists."""
+        if self._fixed_bsr is None or self._generation is not None or self._particle_prepared:
+            raise ValueError(
+                "The particle preconditioner is prepared once, after fixed BSR storage and before assembly"
+            )
+        self._particle_preconditioner.prepare(self, topology)
+        self._particle_prepared = True
 
     @property
     def k_global_scalar_absolute(self):

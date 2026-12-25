@@ -1792,6 +1792,9 @@ class TestBitwiseTrace(unittest.TestCase):
         listed = tet_bitwise_trace.compare(velocity, renamed, ["preconditioner_kind"])[key]
         self.assertEqual(listed["verdict"], "DIFFERENT")
         self.assertIn("state", listed["fields"])
+        # Only an acknowledged report change may be listed: a numeric Stats field is refused.
+        with self.assertRaisesRegex(ValueError, r"\['linear_iterations'\] are not acknowledged"):
+            tet_bitwise_trace.compare(a, renamed, ["preconditioner_kind", "linear_iterations"])
         quick = tet_bitwise_trace.trace(["quick-franka-grasp"], 1, ["cpu"])
         self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
 

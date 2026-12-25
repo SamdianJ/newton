@@ -11,6 +11,7 @@ import unittest
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
@@ -146,13 +147,27 @@ class _RestartingWindow(_FakeWindow):
 
 
 class _OptionWindow(_FakeWindow):
-    """Record the solver options a diagnostic run hands to its windows."""
+    """Record the solver options a diagnostic run hands to its windows; its solver reports the preconditioner."""
 
     received: ClassVar[list] = []
 
     def __init__(self, precision, device, **options):
         super().__init__(precision, device)
         _OptionWindow.received.append(options)
+        option = options.get("solver_options", {}).get("preconditioner", {"method": "block_jacobi"})
+        self.solver = SimpleNamespace(preconditioner_config=self.reported(option))
+
+    @staticmethod
+    def reported(option):
+        return option
+
+
+class _IgnoringWindow(_OptionWindow):
+    """A window that drops the solver options: its solver keeps block Jacobi."""
+
+    @staticmethod
+    def reported(option):
+        return {"method": "block_jacobi"}
 
 
 class _BrokenWindow(_FakeWindow):
@@ -233,7 +248,7 @@ class TestQuickRunner(unittest.TestCase):
                 folder, {"version": 1, "cases": [{**CASE, "id": "good", "snapshot": snapshot, "steps": 3}]}
             )
 
-            def run(name, preconditioner):
+            def run(name, preconditioner, window=_OptionWindow):
                 _OptionWindow.received = []
                 summary = run_quick_regression.run(
                     manifest,
@@ -241,25 +256,48 @@ class TestQuickRunner(unittest.TestCase):
                     precisions=("fp64",),
                     device="cpu",
                     asset_root=folder / "assets",
-                    windows={"sharpa": _OptionWindow},
+                    windows={"sharpa": window},
                     preconditioner=preconditioner,
                 )
-                return summary, _OptionWindow.received
+                receipt = json.loads(Path(summary["cases"][0]["receipt"]).read_text())
+                return summary, _OptionWindow.received, receipt
 
+            default = {"method": "block_jacobi"}
             for value in (None, "block_jacobi", '{"method": "block_jacobi"}'):
-                summary, received = run(f"default-{len(str(value))}", value)
-                self.assertEqual((summary["status"], summary["preconditioner"]), ("PASS", {"method": "block_jacobi"}))
+                summary, received, receipt = run(f"default-{len(str(value))}", value)
+                self.assertEqual((summary["status"], summary["preconditioner"]), ("PASS", default))
                 self.assertNotIn("diagnostic", summary)
                 self.assertEqual(received, [{}])
+                self.assertEqual((receipt["preconditioner"], receipt["solver_preconditioner"]), (default, default))
             probe = replace(preconditioner_api.METHODS["block_jacobi"], tets_only=True, single_world=True)
             with mock.patch.dict(preconditioner_api.METHODS, {"probe": probe}):
-                summary, received = run("probe", "probe")
-            self.assertEqual((summary["status"], summary["gate_status"]), ("DIAGNOSTIC", "PASS"))
-            self.assertTrue(summary["diagnostic"])
-            self.assertEqual(received, [{"solver_options": {"preconditioner": {"method": "probe"}}}])
-            with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'sgs'"):
-                run("refused", "sgs")
+                summary, received, receipt = run("probe", "probe")
+                self.assertEqual((summary["status"], summary["gate_status"]), ("DIAGNOSTIC", "PASS"))
+                self.assertTrue(summary["diagnostic"])
+                self.assertEqual(received, [{"solver_options": {"preconditioner": {"method": "probe"}}}])
+                self.assertEqual(receipt["solver_preconditioner"], {"method": "probe"})
+                # A window whose solver ignores the option is an error of its case, never a diagnostic pass.
+                summary, _received, receipt = run("ignored", "probe", window=_IgnoringWindow)
+                self.assertEqual((summary["status"], summary["gate_status"]), ("DIAGNOSTIC", "FAIL"))
+                self.assertEqual(receipt["status"], "ERROR")
+                self.assertIn(
+                    "reports preconditioner {'method': 'block_jacobi'}, not {'method': 'probe'}", receipt["error"]
+                )
+            with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'no_such_method'"):
+                run("refused", "no_such_method")
             self.assertFalse((folder / "refused").exists())
+
+    def test_only_a_pass_exits_zero(self):
+        """The exit status is 0 for PASS only: a diagnostic run exits 1 whatever its gates gave."""
+        for status, gate_status, code in (("PASS", None, 0), ("FAIL", None, 1), ("DIAGNOSTIC", "PASS", 1)):
+            with self.subTest(status=status):
+                summary = {"status": status, "cases": [], **({"gate_status": gate_status} if gate_status else {})}
+                with (
+                    mock.patch.object(run_quick_regression, "run", return_value=summary),
+                    mock.patch("sys.argv", ["run_quick_regression", "--output", "unused"]),
+                    mock.patch("builtins.print"),
+                ):
+                    self.assertEqual(run_quick_regression.main(), code)
 
     def test_gate_failure(self):
         """A window over its Stopped limit fails with the measured value in the summary."""

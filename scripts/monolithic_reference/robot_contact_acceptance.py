@@ -122,8 +122,12 @@ class FrozenRobotFactory:
         if scene not in ("franka-cube", "sharpa-recorded-10mm") or dataflow not in ("spatial", "default"):
             raise ValueError("Unsupported frozen robot recipe")
         self.scene, self.dataflow = scene, dataflow
-        # Execution modes a diagnostic run adds to the recipe's solver options (e.g. the preconditioner).
+        # The execution mode a diagnostic run adds to the recipe's solver options: only the preconditioner.
         self.solver_options = dict(solver_options or {})
+        if set(self.solver_options) - {"preconditioner"}:
+            raise ValueError(
+                f"A frozen robot recipe takes only the preconditioner option, not {sorted(self.solver_options)}"
+            )
         self.precision = solver_monolithic.SolverMonolithic.Precision(precision)
         self.fields, self.run, self.recorder = None, None, None
 

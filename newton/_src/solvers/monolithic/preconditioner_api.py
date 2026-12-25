@@ -9,25 +9,37 @@ their own block factors. The option selects how the dynamic-particle (tetrahedra
 Like ``pcg_mode``, the option is an execution mode: it changes the PCG path, not the problem solved, so it
 is not part of the checkpoint identity.
 
-A particle block preconditioner provides
+M approximates the particle rows of the matrix the workspace PCG solves, Khat = S K S + lambda I: the values
+of ``workspace.k_global_scalar_bsr`` scaled by ``workspace.scale`` on both sides, plus ``workspace._lambda`` on
+the diagonal. A particle block preconditioner provides
 
-- ``factor(workspace, tolerance)``: device work run after the actor factors, inside the factor graph
-  segment, so without host reads or allocation. A failure (a nonpositive pivot) sets the workspace status
-  that the regularization ladder reads; it never falls back to block Jacobi;
-- ``apply(r, z, *, state=None, error=None)``: ``z = M^-1 r`` on the particle rows only. With ``state`` it
-  runs inside the masked production PCG: it does nothing while ``state[0].enabled`` is zero and raises
-  ``error`` on a non-finite result;
+- ``prepare(workspace, topology)``: host work, called once by the solver after the fixed triplet pattern and
+  the fixed BSR storage exist (``workspace._fixed_patterns``, ``workspace.ax_internal_bsr3``) and before the
+  first assembly, with the tet topology (``ParticleTopology``). Static tables (colorings, index maps) are
+  built here; a workspace used without a solver is never prepared;
+- ``factor(workspace, tolerance)``: device work run after the actor factors (the particle 3x3 Cholesky
+  factors ``workspace._x_cholesky`` are current), eagerly or inside the factor graph segment, so without host
+  reads, allocation or host scalars that change between factorizations. The same input gives the same
+  factors bit for bit. A failure sets ``workspace._status`` with ``wp.atomic_max`` to ``NON_POSITIVE_PIVOT``
+  or ``NONFINITE_ITERATION`` (``MonolithicLinearStatus``), which the regularization ladder reads; it never
+  falls back to block Jacobi;
+- ``apply(r, z, *, state=None, error=None)``: ``z = M^-1 r`` on the particle rows. It reads only the particle
+  rows of ``r``, writes only the particle rows of ``z`` and does not depend on their previous content. With
+  ``state`` it runs inside the masked production PCG: it does nothing while ``state[0].enabled`` is zero and
+  raises ``error`` (``wp.atomic_max``) on a non-finite result;
 - ``buffers()`` and ``signature()``: the storage it owns, which factor graph keys and PCG plan bindings
   include.
 
-M must be symmetric positive definite and fixed during one solve, reduce in a fixed order (two runs of the
-same input are bit-identical), and support FP32 and FP64.
+M must be symmetric positive definite and fixed (linear, the same operator) during one solve, reduce in a
+fixed order (two runs of the same input are bit-identical), and support FP32 and FP64. The checks of
+``newton/tests/monolithic_preconditioner_contract.py`` test these properties on an assembled system.
 """
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 from .pcg_production_kernels import _masked_x_solve
@@ -46,6 +58,18 @@ class PreconditionerOption:
     def as_dict(self) -> dict:
         """The option as ``{"method": ..., **parameters}``, the form run records use."""
         return {"method": self.method, **dict(self.parameters)}
+
+
+@dataclass(frozen=True)
+class ParticleTopology:
+    """The tet topology a particle block preconditioner prepares from (host arrays).
+
+    ``tet_indices`` holds the four Model particle ids of every tet, ``particle_to_dynamic`` the dynamic particle
+    index (its particle block) of every Model particle, -1 for particles without a block (fixed vertices).
+    """
+
+    tet_indices: np.ndarray
+    particle_to_dynamic: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -76,6 +100,9 @@ class ParticleBlockJacobi:
     def __init__(self, factors: wp.array, x_start: int):
         self.factors = factors
         self.x_start = int(x_start)
+
+    def prepare(self, workspace, topology) -> None:
+        """Nothing to prepare."""
 
     def factor(self, workspace, tolerance) -> None:
         """Nothing to build: the actor factorization holds the particle factors."""
@@ -109,7 +136,7 @@ METHODS: dict[str, PreconditionerMethod] = {
         keys=(), validate=dict, build=_block_jacobi, tets_only=False, single_world=False
     ),
 }
-"""The accepted methods. Every method except block Jacobi acts on tetrahedra in one world."""
+"""The accepted methods. Every method except block Jacobi acts on the dynamic tet particles of one world."""
 
 
 def parse_preconditioner(value) -> PreconditionerOption:
@@ -140,11 +167,13 @@ def parse_preconditioner(value) -> PreconditionerOption:
     return PreconditionerOption(method, tuple(sorted(parameters.items())))
 
 
-def check_scene(option: PreconditionerOption, *, tet_count: int, world_count: int) -> None:
-    """Reject a method the scene cannot use (no tetrahedra, more than one world)."""
+def check_scene(option: PreconditionerOption, *, dynamic_particle_count: int, world_count: int) -> None:
+    """Reject a method the linear system cannot use (no dynamic particles, more than one world)."""
     spec = METHODS[option.method]
-    if spec.tets_only and tet_count == 0:
-        raise ValueError(f"The {option.method} preconditioner acts on tetrahedra; the model has none")
+    if spec.tets_only and dynamic_particle_count == 0:
+        raise ValueError(
+            f"The {option.method} preconditioner acts on dynamic tet particles; the linear system has none"
+        )
     if spec.single_world and world_count > 1:
         raise ValueError(
             f"The {option.method} preconditioner supports one world; the linear system has {world_count} worlds"
@@ -152,5 +181,7 @@ def check_scene(option: PreconditionerOption, *, tet_count: int, world_count: in
 
 
 def build_particle_preconditioner(option: PreconditionerOption, workspace):
-    """The particle block preconditioner of ``option`` for a linear workspace."""
+    """The particle block preconditioner of ``option`` for a linear workspace, after the scene checks."""
+    layout = workspace.layout
+    check_scene(option, dynamic_particle_count=layout.dynamic_particle_count, world_count=layout.world_count)
     return METHODS[option.method].build(option, workspace)

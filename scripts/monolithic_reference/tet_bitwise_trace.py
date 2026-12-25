@@ -957,6 +957,15 @@ def _step_generation(solver):
     return getattr(solver, "_step_generation", None)
 
 
+ACKNOWLEDGED_STATS = {
+    "preconditioner_kind": "names the particle preconditioner method; the actor_block label before the option",
+    "factor_setup_count": "counts the factor attempts of a step; always 0 before the preconditioner option",
+    "factor_failure_count": "counts the failed factor attempts of a step; always 0 before the preconditioner option",
+}
+"""The Stats fields a comparison may list instead of comparing (``--allow-stats-diff``), with the change each
+stands for: reports whose meaning changed, not numerics."""
+
+
 def compare(a, b, allowed_stats=()):
     """Per configuration: IDENTICAL, DIFFERENT (first step and fields), ERRORS, ERROR, INACTIVE, MISSING, NOT_RUN or
     NOT_APPLICABLE. NOT_RUN (device not requested on both sides) and NOT_APPLICABLE are the only non-traced
@@ -964,9 +973,14 @@ def compare(a, b, allowed_stats=()):
 
     ``allowed_stats`` names Stats fields whose acknowledged change (a renamed report, a counter that was never
     filled) is listed under ``stats_allowed_to_differ`` with the steps it differs on and its distinct value pairs,
-    and not compared; every other record field still is.
+    and not compared; every other record field still is. Only the fields of ``ACKNOWLEDGED_STATS`` may be listed.
     """
     allowed_stats = set(allowed_stats)
+    if allowed_stats - set(ACKNOWLEDGED_STATS):
+        raise ValueError(
+            f"Stats fields {sorted(allowed_stats - set(ACKNOWLEDGED_STATS))} are not acknowledged changes; "
+            f"--allow-stats-diff takes {sorted(ACKNOWLEDGED_STATS)}"
+        )
     result = {}
     for key in sorted(set(a["scenes"]) | set(b["scenes"])):
         x, y = a["scenes"].get(key), b["scenes"].get(key)
@@ -1156,8 +1170,10 @@ def main(argv=None):
         "--allow-stats-diff",
         nargs="+",
         default=[],
+        choices=sorted(ACKNOWLEDGED_STATS),
         metavar="FIELD",
-        help="Stats fields whose acknowledged change is listed per configuration and not compared",
+        help=f"Stats fields whose acknowledged change is listed per configuration and not compared: "
+        f"{', '.join(sorted(ACKNOWLEDGED_STATS))}",
     )
     args = parser.parse_args(argv)
     if args.command == "trace":
@@ -1204,7 +1220,7 @@ def main(argv=None):
         "inputs_differ": inputs_differ(a, b),
         "modules_differ": modules_differ(a, b),
         "modules_allowed_to_differ": sorted(args.allow_module_diff),
-        "stats_allowed_to_differ": sorted(args.allow_stats_diff),
+        "stats_allowed_to_differ": {name: ACKNOWLEDGED_STATS[name] for name in sorted(args.allow_stats_diff)},
         "scenes": compare(a, b, args.allow_stats_diff),
     }
     verdicts = {v["verdict"] for v in result["scenes"].values()}

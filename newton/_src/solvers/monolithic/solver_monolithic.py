@@ -45,7 +45,7 @@ from .linear_types import (
 )
 from .material_inputs import _MaterialInputs
 from .mimic import ScalarMimic, scalar_relations
-from .preconditioner_api import check_scene as check_preconditioner_scene
+from .preconditioner_api import ParticleTopology
 from .problem import _MonolithicProblem
 from .producers import build_producers
 from .rigid import RigidObjective
@@ -448,7 +448,6 @@ class SolverMonolithic(SolverBase):
         )
         layout = MonolithicLinearLayout.from_actors(self._actors)
         self._layout = layout
-        check_preconditioner_scene(options.preconditioner, tet_count=model.tet_count, world_count=layout.world_count)
         self._articulation_actors = tuple(actor for actor in self._actors.actors if actor.kind == "articulation")
         self._articulation_actor = articulation_view(self._articulation_actors)
         # Every tet actor (one per connected tet body, contiguous rows in k order) shares one tet objective.
@@ -885,6 +884,14 @@ class SolverMonolithic(SolverBase):
             internal_columns=internal_columns,
         )
         self._linear._enable_fixed_bsr_storage()
+        self._linear.prepare_particle_preconditioner(
+            ParticleTopology(
+                tet_indices=model.tet_indices.numpy().reshape(-1, 4).astype(np.int32)
+                if model.tet_count
+                else np.empty((0, 4), dtype=np.int32),
+                particle_to_dynamic=self._particle_mapping.numpy().astype(np.int32),
+            )
+        )
         if self._graphs.enabled:
             # Assembly initialization, scaling, preconditioner factorization and FP32 value checks run as segments.
             self._linear._segment_graphs = self._graphs

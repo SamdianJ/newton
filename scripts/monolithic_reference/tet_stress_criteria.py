@@ -559,12 +559,20 @@ def binding_problems(run, gates_path, gates):
     gates_bytes = committed_bytes(source, sha, relative) if relative else None
     if gates_bytes is None or gates_bytes != Path(gates_path).read_bytes():
         problems.append(("MODIFIED_GATES", f"gates {gates_path} differ from the file at {sha}"))
-    # Preconditioner and its method file.
+    # Preconditioner and its method file. The run's preconditioner is the option the runner recorded after the
+    # solver normalized it (every parameter, defaults included); runs before the option record none and use the
+    # parsed argument. The method file and the solver report must equal it exactly.
     try:
-        preconditioner = parse_preconditioner(arguments.get("preconditioner"))
+        requested = parse_preconditioner(arguments.get("preconditioner"))
+        recorded = manifest.get("preconditioner")
+        preconditioner = requested if recorded is None else parse_preconditioner(recorded)
     except ValueError as error:
         problems.append(("PRECONDITIONER_MISMATCH", str(error)))
         preconditioner = None
+    if preconditioner is not None and any(preconditioner.get(k, object()) != v for k, v in requested.items()):
+        problems.append(
+            ("PRECONDITIONER_MISMATCH", f"recorded preconditioner {preconditioner} is not the requested {requested}")
+        )
     method_path = manifest.get("method_path")
     if preconditioner is not None and preconditioner != DEFAULT_PRECONDITIONER:
         method = manifest.get("method")
