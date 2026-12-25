@@ -382,6 +382,41 @@ class TestFeatureSwitches(unittest.TestCase):
         # The end face stays at rest while the schedule holds 0.05 rad.
         self.assertGreater(values["off"]["twist_tracking"], 0.04)
 
+    def test_tet_stress_case_runs_its_method_and_its_control_does_not(self):
+        """A tet-stress case with a method file runs and binds the file's preconditioner and reports PCG iterations
+        per Newton iteration; the preconditioner switch of its control runs block Jacobi without the file; a method
+        file without a preconditioner object is refused."""
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        method = "scripts/monolithic_reference/fixtures/tet_preconditioner_method_draft_v1.json"
+        case = {"id": "tet-twist-method", "precision": "fp32", "steps": 4, "scene": "E1", "recipe": recipe}
+        case.update(gates_file="scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json", method=method)
+        option = json.loads((run_pr_e2e.ROOT / method).read_text())["preconditioner"]
+        values, details, manifests = {}, {}, {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, off in (("on", {}), ("off", {"preconditioner": "block_jacobi"})):
+                with mock.patch("builtins.print"):
+                    published, values[name], details[name] = run_pr_e2e._tet_stress(case, Path(tmp) / name, "cpu", off)
+                self.assertEqual(published, 4, details[name])
+                manifests[name] = json.loads((Path(tmp) / name / "manifest.json").read_text())
+            bad = Path(tmp) / "bad-method.json"
+            bad.write_text(json.dumps({"schema_version": 1, "status": "draft"}))
+            with self.assertRaisesRegex(ValueError, "has no preconditioner object"):
+                run_pr_e2e._tet_stress({**case, "method": str(bad)}, Path(tmp) / "bad", "cpu", {})
+        self.assertEqual((manifests["on"]["preconditioner"], details["on"]["preconditioner"]), (option, option))
+        self.assertEqual(manifests["on"]["method_path"], method)
+        self.assertEqual(manifests["on"]["method"]["preconditioner"], option)
+        self.assertEqual(details["off"]["preconditioner"], {"method": "block_jacobi"})
+        self.assertIsNone(manifests["off"]["method"])
+        for name in ("on", "off"):
+            counters = details[name]["counters"]
+            self.assertEqual(values[name]["pcg_iterations_total"], counters["linear_iterations"])
+            self.assertEqual(
+                values[name]["pcg_iterations_per_newton"],
+                counters["linear_iterations"] / counters["nonlinear_iterations"],
+            )
+            self.assertEqual((values[name]["hard_failures"], values[name]["stopped_steps"]), (0, 0))
+        self.assertLess(values["on"]["pcg_iterations_per_newton"], values["off"]["pcg_iterations_per_newton"])
+
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415
         from scripts.monolithic_reference import floating_hand_scenes as fhs  # noqa: PLC0415

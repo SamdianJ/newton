@@ -148,7 +148,7 @@ GATES_FILES = {
     ),
     "late-recovery": ("tet_stress_gates_frozen_v5", {**GATES, "recovery": {**GATES["recovery"], "phase": "Settle"}}),
 }
-METHOD = {"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs", "sweeps": 1}}
+METHOD = {"schema_version": 1, "status": "frozen", "preconditioner": {"method": "sgs", "sweeps": 1}}
 CLEAN_JUDGE = {
     "file": "judge",
     "sha256": "0",
@@ -264,6 +264,7 @@ class _Repo:
         for name, gates in GATES_FILES.values():
             self.write(f"{FIXTURES}/{name}.json", gates)
         self.write(f"{FIXTURES}/method.json", METHOD)
+        self.write(f"{FIXTURES}/method-draft.json", {**METHOD, "status": "draft"})
         self.git("init", "-q")
         self.git("add", "-A")
         self.commit("fixtures")
@@ -654,6 +655,34 @@ class TestTetStressBinding(_JudgeCase):
         self.assertTrue(
             any("is not the requested" in r["detail"] for r in contradicting["refusals"]), contradicting["refusals"]
         )
+
+    def method_edit(self, name="method", per_cells=None):
+        """An ``e1_runs`` edit binding the committed method file ``name`` (or ``per_cells[cells[0]]``) to a run."""
+
+        def edit(manifest, _topology, cells):
+            chosen = (per_cells or {}).get(cells[0], name)
+            method_bytes = (self.repo.root / FIXTURES / f"{chosen}.json").read_bytes()
+            manifest.update(
+                method=json.loads(method_bytes),
+                method_path=f"{FIXTURES}/{chosen}.json",
+                method_sha256=_sha(method_bytes),
+                solver_preconditioner=manifest["arguments"]["preconditioner"],
+            )
+
+        return edit
+
+    def test_draft_method_never_passes(self):
+        sgs = '{"method": "sgs", "sweeps": 1}'
+        criteria = self.judge("E1", self.e1_runs(edit=self.method_edit("method-draft"), preconditioner=sgs))
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC", criteria["refusals"])
+        self.assertEqual(criteria["diagnostic_reasons"], ["method status 'draft'"])
+
+    def test_runs_of_another_method_file_are_refused(self):
+        """Runs judged together bind one method file, even when the files give the same preconditioner."""
+        edit = self.method_edit(per_cells={4: "method-draft"})
+        criteria = self.judge("E1", self.e1_runs(edit=edit, preconditioner='{"method": "sgs", "sweeps": 1}'))
+        self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "MIXED_RUNS"))
+        self.assertTrue(any("another method file" in r["detail"] for r in criteria["refusals"]), criteria["refusals"])
 
     def test_preconditioner_must_be_recorded(self):
         """A manifest without the recorded preconditioner never binds, nor does a run of a solver with the option
@@ -1457,7 +1486,7 @@ class TestTetStressRunnerContract(unittest.TestCase):
         for scene in ("E1", "E2"):
             self.assertLessEqual(set(C.REQUIRED_GATES[scene]), set(gates["hard_gates"][scene]))
         recipes = {}
-        for name in ("e1_twist", "e2_armadillo", "e1_overtwist", "e2_noreturn", "e1_short"):
+        for name in ("e1_twist", "e2_armadillo", "e1_overtwist", "e2_noreturn", "e1_short", "e1_short40"):
             path = fixtures / f"tet_stress_{name}_frozen_v1.json"
             recipes[name] = json.loads(path.read_text())
             with self.subTest(recipe=name):
@@ -1480,12 +1509,15 @@ class TestTetStressRunnerContract(unittest.TestCase):
                 differing = {key for key in set(a) | set(b) if a.get(key) != b.get(key)}
                 self.assertLessEqual(differing, C.VARIANT_FIELDS | {"description"})
                 self.assertIn("phases", differing)
-        # The pr short case is the tested E1 recipe on one mesh with its own phases.
-        a, b = recipes["e1_short"], recipes["e1_twist"]
-        self.assertLessEqual(
-            {key for key in set(a) | set(b) if a.get(key) != b.get(key)}, {"cells", "phases", "description"}
-        )
-        self.assertIn(a["cells"][0], b["cells"])
+        # The pr short cases are the tested E1 recipe on one mesh with their own phases; both take one schedule.
+        for short in ("e1_short", "e1_short40"):
+            with self.subTest(short=short):
+                a, b = recipes[short], recipes["e1_twist"]
+                self.assertLessEqual(
+                    {key for key in set(a) | set(b) if a.get(key) != b.get(key)}, {"cells", "phases", "description"}
+                )
+                self.assertIn(a["cells"][0], b["cells"])
+                self.assertEqual(a["phases"], recipes["e1_short"]["phases"])
 
     def test_smoothstep_schedule(self):
         recipe = {

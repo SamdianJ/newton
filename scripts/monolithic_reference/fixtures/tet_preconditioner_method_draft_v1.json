@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "status": "draft",
+  "description": "P10d PR3 tet preconditioner method (plan section 1, PR3 row): the linearized colored block SGS on the tet particle rows, with the sweep count only. The acceptance configuration is chosen from the whole-trajectory timing of both sweep counts on E1-80 and E2-20k (P10d PR-03) and is frozen by renaming this file to tet_preconditioner_method_frozen_v1.json. The runner passes only the preconditioner object to SolverMonolithic, as the --preconditioner option.",
+  "preconditioner": {
+    "method": "sgs",
+    "sweeps": 1
+  }
+}

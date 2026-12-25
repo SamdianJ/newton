@@ -46,8 +46,8 @@ recipe, exactly the runner's arguments recorded, one step row per request and ev
 The Model's consistent-mass coefficients and free-vertex masses must follow from the recorded density and rest
 volumes, frames must be finite, E1/E2 need every published frame (stride 1), and the step rows' HARD_FAILURE
 count must equal the summary's. A broken binding gives REFUSED with the first failed condition. A draft or
-non-canonical recipe or gates file (PASS needs ``fixtures/tet_stress_*_frozen_v<N>.json``), a missing
-required negative control, a negative-control target, or a run outside the acceptance configuration (FP32,
+non-canonical recipe or gates file (PASS needs ``fixtures/tet_stress_*_frozen_v<N>.json``), a draft method file of
+a non-default preconditioner, a missing required negative control, a negative-control target, or a run outside the acceptance configuration (FP32,
 CUDA, production PCG, CUDA graphs replayed) gives at most PASS_DIAGNOSTIC. A phase name the recipe lacks,
 or a hard gate of the scene that is not evaluated, is FAIL. E2 judges one mesh per call with its reference.
 Negative controls (``--controls``) name a run, the gate it must fail and what it proves. A control is bound to
@@ -1147,12 +1147,14 @@ def recovery(run, reference, gates):
 
 
 def same_configuration(runs, keys=("precision", "device", "graph", "pcg_mode", "preconditioner", "recipe")):
-    """The runs share source, recipe bytes and configuration (they differ only in cells or mesh)."""
+    """The runs share source, recipe and method bytes and configuration (they differ only in cells or mesh)."""
     first = runs[0].manifest
     for run in runs[1:]:
         m = run.manifest
         if m.get("source_sha") != first.get("source_sha") or m.get("recipe_sha256") != first.get("recipe_sha256"):
             return f"{run.directory} has another source or recipe than {runs[0].directory}"
+        if m.get("method_sha256") != first.get("method_sha256"):
+            return f"{run.directory} has another method file than {runs[0].directory}"
         for key in keys:
             if m["arguments"].get(key) != first["arguments"].get(key):
                 return f"{run.directory} differs in {key}"
@@ -1393,6 +1395,10 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         diagnostic_reasons.append(f"recipe status {recipe.get('status')!r}")
     if gates.get("status") != "frozen":
         diagnostic_reasons.append(f"gates status {gates.get('status')!r}")
+    if criteria["preconditioner"] not in (None, DEFAULT_PRECONDITIONER):
+        method = first.get("method") or {}
+        if method.get("status") != "frozen":
+            diagnostic_reasons.append(f"method status {method.get('status')!r}")
     if criteria["evaluator"]["file_status"] != "":
         diagnostic_reasons.append("the judge's files are modified")
     if scene in REQUIRED_GATES:
