@@ -343,6 +343,7 @@ def test_initial_guesses_follow_targets(test, device):
     for guess in ("velocity", "feasible_velocity", "previous_position"):
         with test.subTest(guess=guess):
             beam = scene(device, "fp64", solver_options={"tet_initial_guess": guess})
+            producer = next(p for p in beam.solver._producers if type(p).__name__ == "TetProducer")
             previous = beam.model.particle_q.numpy()
             for step in (1, 2):
                 stats = drive(beam, step)
@@ -350,6 +351,11 @@ def test_initial_guesses_follow_targets(test, device):
                 test.assertEqual(stats.predictor_fallbacks, 0)
                 assert_on_targets(test, beam, step, previous)
                 previous = snapshot(beam)[0]
+                if guess == "feasible_velocity":
+                    # A feasible velocity seed is not shortened: no seed length is rejected.
+                    test.assertEqual(int(producer.rejected_seeds.numpy()[0]), 0)
+                else:
+                    test.assertIsNone(producer.rejected_seeds)
 
 
 def test_shortened_seed_keeps_targets(test, device):

@@ -11,6 +11,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -507,6 +508,26 @@ class TestTetStressBinding(_JudgeCase):
         self.assertEqual(checked, 6)
         # The synthetic reaction imbalance grows with the mesh, so the first run is not the worst one.
         self.assertEqual(criteria["gates"]["reaction_balance"]["run"], "16")
+
+    def test_worst_run_prefers_failures_and_nan(self):
+        """The worst run is a failure before any pass, a NaN before a number, else the smaller margin to the bound."""
+        failed, passed, nan = C._gate(False, 0.5, 1.0), C._gate(True, 0.9, 1.0), C._gate(True, float("nan"), 1.0)
+        self.assertTrue(C._worse(failed, passed))
+        self.assertFalse(C._worse(passed, failed))
+        self.assertTrue(C._worse(nan, passed))
+        self.assertFalse(C._worse(passed, nan))
+        low, high = (C._gate(True, value, 0.2, bound="min") for value in (0.3, 0.8))
+        self.assertTrue(C._worse(low, high))
+        self.assertFalse(C._worse(high, low))
+        with self.assertRaises(ValueError):
+            C._gate(True, 1.0, 1.0, bound="above")
+        with self.assertRaises(ValueError):
+            C._worse(C._gate(True, 1.0, 1.0, bound=None), passed)
+        # Each gate records its bound, so the aggregate needs no list of lower-bounded gates.
+        criteria = self.judge("E1", self.e1_runs())
+        self.assertEqual(criteria["gates"]["min_det_f"]["bound"], "min")
+        self.assertEqual(criteria["gates"]["saint_venant_order"]["bound"], "min")
+        self.assertEqual(criteria["gates"]["reaction_balance"]["bound"], "max")
 
     def test_missing_required_control_never_passes(self):
         criteria = self.judge("E1", self.e1_runs(), controls=None)
@@ -1490,6 +1511,12 @@ class TestTetStressRunner(unittest.TestCase):
         root = Path(cls.tmp.name)
         cls.e1_recipe = root / "e1.json"
         cls.e1_recipe.write_text(json.dumps({**E1_RECIPE, "phases": E1_RECIPE["phases"][:3]}))
+        cls.e1_feasible = root / "e1-feasible.json"
+        cls.e1_feasible.write_text(
+            json.dumps(
+                {**E1_RECIPE, "phases": E1_RECIPE["phases"][:3], "solver": {"tet_initial_guess": "feasible_velocity"}}
+            )
+        )
         # A box standing z up in the armadillo frame (raw y up): the end columns of its upper half are the hands.
         builder = newton.ModelBuilder()
         builder.add_soft_grid(
@@ -1523,10 +1550,17 @@ class TestTetStressRunner(unittest.TestCase):
             ("e1-static", ["E1", "--recipe", str(cls.e1_recipe), "--cells", "4", "1", "1", "--target", "static"]),
             ("e2", ["E2", "--recipe", str(cls.e2_recipe), "--mesh", "box"]),
             ("e2-ref", ["E2-ref", "--recipe", str(cls.e2_recipe), "--mesh", "box"]),
+            ("e1-feasible", ["E1", "--recipe", str(cls.e1_feasible), "--cells", "4", "1", "1"]),
+            ("e1-shortened", ["E1", "--recipe", str(cls.e1_feasible), "--cells", "4", "1", "1"]),
         ):
             output = root / name
             arguments = [*argv, "--precision", "fp64", "--device", "cpu", "--output", str(output)]
-            with mock.patch("builtins.print"):
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch("builtins.print"))
+                if name == "e1-shortened":
+                    # Every step reports the full and the halved seed rejected: a quarter-length seed started it.
+                    mask = wp.array([3], dtype=int, device="cpu")
+                    stack.enter_context(mock.patch.object(run_tet_stress, "seed_rejections", return_value=mask))
                 code = run_tet_stress.main(arguments)
             cls.runs[name] = (code, C.load_run(output))
 
@@ -1540,6 +1574,21 @@ class TestTetStressRunner(unittest.TestCase):
         self.assertEqual(run.summary["status"], "COMPLETE", run.summary)
         self.assertEqual(run.summary["published_steps"], 6)
         return run
+
+    def test_seed_record_follows_the_policy(self):
+        """A feasible-velocity run records each step's rejected seed lengths and lists the shortened steps."""
+        velocity, feasible, shortened = (self.run_of(n) for n in ("e1", "e1-feasible", "e1-shortened"))
+        self.assertIsNone(velocity.summary["seed_shortened_steps"])
+        self.assertTrue(all("seed_rejections" not in row for row in velocity.steps))
+        self.assertEqual(feasible.manifest["solver_tet_initial_guess"], "feasible_velocity")
+        self.assertEqual(feasible.summary["seed_shortened_steps"], [])
+        self.assertEqual([row["seed_rejections"] for row in feasible.steps], [0] * 6)
+        self.assertEqual(shortened.summary["seed_shortened_steps"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([row["seed_rejections"] for row in shortened.steps], [3] * 6)
+        gates = json.loads(Path(FIXTURES, "tet_stress_gates_frozen_v1.json").read_text())
+        for run, expected in ((velocity, None), (feasible, []), (shortened, [1, 2, 3, 4, 5, 6])):
+            diagnostics = C.evaluate_run(run, gates, "E1")[1]
+            self.assertEqual(diagnostics["seed"]["shortened_steps"], expected)
 
     def test_beam_end_follows_the_schedule(self):
         run = self.run_of("e1")

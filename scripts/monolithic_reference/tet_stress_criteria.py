@@ -711,22 +711,26 @@ def acceptance_problems(run, preconditioner):
 # ---- evaluation -----------------------------------------------------------------------------
 
 
-def _gate(passed, value, limit, **extra):
-    return {"pass": bool(passed), "value": value, "limit": limit, **extra}
+def _gate(passed, value, limit, *, bound="max", **extra):
+    """A gate result; ``bound`` says whether ``limit`` is the largest (``max``) or smallest (``min``) value passing,
+    or is None for a gate without a scalar value."""
+    if bound not in ("max", "min", None):
+        raise ValueError(f"gate bound must be 'max', 'min' or None, got {bound!r}")
+    return {"pass": bool(passed), "value": value, "limit": limit, "bound": bound, **extra}
 
 
-_LOWER_IS_WORSE = frozenset({"min_det_f"})
-"""Per-run gates bounded from below; every other per-run gate is bounded from above."""
+def _worse(gate, previous):
+    """Whether per-run ``gate`` is worse than ``previous``: a failure first, else the smaller margin to its bound.
 
-
-def _worse(key, gate, previous):
-    """Whether ``gate`` is a worse result of per-run gate ``key`` than ``previous``: a failure, else the value."""
+    A NaN value counts as worse than any number."""
     if gate["pass"] != previous["pass"]:
         return not gate["pass"]
+    if gate["bound"] is None:
+        raise ValueError(f"gate {gate} has no bound to compare runs by")
     value, other = float(gate["value"]), float(previous["value"])
     if math.isnan(value) or math.isnan(other):
         return math.isnan(value) and not math.isnan(other)
-    return value < other if key in _LOWER_IS_WORSE else value > other
+    return value < other if gate["bound"] == "min" else value > other
 
 
 def _phase_frames(run, recipe, names):
@@ -876,6 +880,11 @@ def evaluate_run(run, gates, scene):
         result["hard_failures"] = _gate(hard <= limit, hard, limit)
     diagnostics["publication_counts"] = counts
     diagnostics["stopped_steps"] = summary.get("stopped_steps")
+    diagnostics["seed"] = {
+        "policy": manifest.get("solver_tet_initial_guess"),
+        # None for another policy; absent from records made before the runner reported it.
+        "shortened_steps": summary.get("seed_shortened_steps", "not recorded"),
+    }
     diagnostics["counters"] = summary.get("counters")
     if run.topology is None or run.frames is None:
         return result, diagnostics, {**missing, "record": "no topology or frames"}, series
@@ -885,7 +894,9 @@ def evaluate_run(run, gates, scene):
     mech = Mechanics(run.topology, model)
     det = float(min(mech.det_f(xi).min() for xi in run.frames["x"]))
     if "min_det_f" in gates:
-        result["min_det_f"] = _gate(det >= float(gates["min_det_f"]["min"]), det, gates["min_det_f"]["min"])
+        result["min_det_f"] = _gate(
+            det >= float(gates["min_det_f"]["min"]), det, gates["min_det_f"]["min"], bound="min"
+        )
     else:
         missing["min_det_f"] = "the gates file has no min_det_f"
     if "self_intersection" in gates:
@@ -1361,7 +1372,7 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
         for key, gate in result.items():
             # Report the worst run of each gate, so the value shows the smallest margin over all meshes.
             previous = gate_results.get(key)
-            if previous is None or _worse(key, gate, previous):
+            if previous is None or _worse(gate, previous):
                 gate_results[key] = {**gate, "run": name}
         for key, reason in absent.items():
             missing.setdefault(key, f"{name}: {reason}")
@@ -1384,7 +1395,10 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
                 criteria["saint_venant"] = sv
                 main = sv["mid_span"]
                 gate_results["saint_venant_order"] = _gate(
-                    main["order_pass"], main["minimum_observed_order"], gates["saint_venant"]["minimum_observed_order"]
+                    main["order_pass"],
+                    main["minimum_observed_order"],
+                    gates["saint_venant"]["minimum_observed_order"],
+                    bound="min",
                 )
                 gate_results["saint_venant_extrapolation"] = _gate(
                     main["extrapolated_pass"],
@@ -1404,6 +1418,7 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
                     bool(scaled) and not any(scaled.values()),
                     scaled,
                     "every scaled shear modulus fails the extrapolation gate",
+                    bound=None,
                     effective_window=window,
                 )
     if scene == "E2" and reference is not None and runs[0].frames is not None and reference.frames is not None:

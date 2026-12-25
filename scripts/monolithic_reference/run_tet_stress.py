@@ -17,7 +17,9 @@ holds every fixed vertex at its Model position (the tracking negative control). 
 vertices at the Model positions (a static pose such as a twisted beam end or displaced armadillo hands)
 and settles. Frames of the recipe's stride (and every phase end and the last step) store particle
 positions and velocities; every attempted step writes one row of Stats counters and its target to
-``steps.jsonl``. ``tet_stress_criteria`` reads this record; the runner judges nothing.
+``steps.jsonl``. With the ``feasible_velocity`` seed a row also has ``seed_rejections``, the mask of the
+rejected seed lengths, and the summary lists the steps whose seed was shortened. ``tet_stress_criteria``
+reads this record; the runner judges nothing.
 
 The manifest binds the run: ``feature_verdict.run_identity`` at the start and at the end (source,
 tree, code and input hashes), ``git status``, ``dirty.patch``, untracked file hashes, the recipe path
@@ -40,6 +42,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.producers import TetProducer
 
 from . import feature_verdict
 from .cloth_contact_run import _memory, _plain, publication, write_json
@@ -195,6 +198,15 @@ def _repository_path(path):
     """``path`` relative to the tested checkout (the judge reads it at the run's commit), else absolute."""
     resolved = Path(path).resolve()
     return str(resolved.relative_to(SOURCE)) if resolved.is_relative_to(SOURCE) else str(resolved)
+
+
+def seed_rejections(solver):
+    """The device mask of the tet seed lengths a ``feasible_velocity`` step rejects, else None.
+
+    The solver keeps it per step (``TetProducer.rejected_seeds``, zeroed when the step begins) without reporting it;
+    the runner reads it once a step so a record shows whether a shortened seed started a step's Newton solve."""
+    producer = next((p for p in solver._producers if isinstance(p, TetProducer)), None)
+    return None if producer is None else producer.rejected_seeds
 
 
 def _frame(scene, step):
@@ -424,6 +436,7 @@ def execute(args):
     scene, error, stage = None, None, "construction"
     counts = dict.fromkeys(("CONVERGED", "STOPPED_ACCEPTED", "HARD_FAILURE"), 0)
     frames, chunks, stopped, published, attempted = [], [], [], 0, 0
+    seed_mask, shortened = None, []
     totals = dict.fromkeys(
         ("linear_iterations", "nonlinear_iterations", "non_positive_curvature", "regularization_retries"), 0
     )
@@ -468,6 +481,7 @@ def execute(args):
             np.savez_compressed(args.output / "topology.npz", **_topology(scene, spec))
             np.savez_compressed(args.output / "initial.npz", **_frame(scene, 0))
             targets, scheduled = target_schedule(scene, recipe, args)
+            seed_mask = seed_rejections(scene.solver)
             stop = min(args.max_steps or planned, planned)
             wp.synchronize_device(scene.model.device)
             rollout_start, stage = time.perf_counter(), "rollout"
@@ -503,6 +517,12 @@ def execute(args):
                         row.update(step_row(stats))
                         for key in totals:
                             totals[key] += int(row.get(key) or 0)
+                        if seed_mask is not None:
+                            # Read after the step's sync, outside step_seconds: bit k set = the seed shortened to
+                            # 2^-k of the inertial step inverts a tet; bit 0 set = the seed was shortened.
+                            row["seed_rejections"] = int(seed_mask.numpy()[0])
+                            if row["seed_rejections"] & 1:
+                                shortened.append(before + 1)
                     try:
                         forces = scene.solver.get_contact_forces(scene.state)
                         label = publication(stats, forces, previous_generation=previous)
@@ -578,6 +598,8 @@ def execute(args):
         "publication_counts": counts,
         "stopped_steps": stopped,
         "stopped_fraction": counts["STOPPED_ACCEPTED"] / max(1, published),
+        # Steps whose feasible-velocity seed was shortened (None: another seed policy, nothing to shorten).
+        "seed_shortened_steps": None if seed_mask is None else shortened,
         "counters": totals,
         "step_seconds": None
         if not len(times)
