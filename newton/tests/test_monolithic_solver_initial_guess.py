@@ -490,8 +490,9 @@ def test_feasible_velocity_mask_restarts_each_step(test, device):
     """The rejected-seed mask belongs to one step: the apex of the stiff tet starts three steps from rest at
     -40, -5 and -20 m/s, so the masks read after the steps are 3, 0 and 1 (the mask is zeroed when a step
     begins; an atomic OR carried over would read 3, 3, 3). With CUDA production graphs the masks are the
-    same and every published state is bit-identical to the eager production run (graphs captured once and
-    replayed).
+    same and every published state is bit-identical to the eager production run. The predict segment, which
+    zeroes the mask, is captured once for each of the two accepted-state buffers (steps 1 and 2), so only
+    step 3 replays it, after a step whose mask is 0.
     """
     model = _stiff_tet(device)
     xn = model.particle_q.numpy()
