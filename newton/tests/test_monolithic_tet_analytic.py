@@ -185,6 +185,13 @@ class TestTetMatrix(unittest.TestCase):
         self.assertEqual(qualify_matrix("patch", rows[1:], recipe_status="FROZEN")["status"], "INCOMPLETE")
         mixed = [{**rows[0], "precision": "fp32"}, *rows[1:]]
         self.assertEqual(qualify_matrix("patch", mixed, recipe_status="FROZEN")["failures"], ["mixed_precision"])
+        probe = [{**row, "preconditioner": {"method": "probe"}} for row in rows]
+        diagnostic = qualify_matrix("patch", probe, recipe_status="FROZEN")
+        self.assertEqual((diagnostic["status"], diagnostic["gate_status"]), ("DIAGNOSTIC", "PASS"))
+        explicit = [{**row, "preconditioner": {"method": "block_jacobi"}} for row in rows]
+        self.assertEqual(qualify_matrix("patch", explicit, recipe_status="FROZEN")["status"], "PASS")
+        mixed = [probe[0], *rows[1:]]
+        self.assertEqual(qualify_matrix("patch", mixed, recipe_status="FROZEN")["failures"], ["mixed_preconditioner"])
         rows[0] = {**rows[0], "sha256": {"a": "2"}}
         self.assertEqual(qualify_matrix("patch", rows, recipe_status="FROZEN")["status"], "FAIL")
 

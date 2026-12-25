@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +21,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic import preconditioner_api
 from newton.solvers.experimental.monolithic import SolverMonolithic
 from scripts.monolithic_reference import feature_verdict, render_tet_stress, run_tet_stress, tet_benchmarks
 from scripts.monolithic_reference import tet_stress_criteria as C
@@ -1505,6 +1507,11 @@ class TestTetStressRunnerContract(unittest.TestCase):
 SEED_MASKS = (0, 2, 1, 3, 15, 0)
 
 
+def _block_jacobi_probe():
+    """A tets-only method that applies block Jacobi under another name."""
+    return replace(preconditioner_api.METHODS["block_jacobi"], tets_only=True, single_world=True)
+
+
 class _StepMasks:
     """Stands in for the device seed mask: each read (one per solved step) returns the next step's mask."""
 
@@ -1565,6 +1572,7 @@ class TestTetStressRunner(unittest.TestCase):
             ("e2-ref", ["E2-ref", "--recipe", str(cls.e2_recipe), "--mesh", "box"]),
             ("e1-feasible", ["E1", "--recipe", str(cls.e1_feasible), "--cells", "4", "1", "1"]),
             ("e1-shortened", ["E1", "--recipe", str(cls.e1_feasible), "--cells", "4", "1", "1"]),
+            ("e1-probe", ["E1", "--recipe", str(cls.e1_recipe), "--cells", "4", "1", "1", "--preconditioner", "probe"]),
         ):
             output = root / name
             arguments = [*argv, "--precision", "fp64", "--device", "cpu", "--output", str(output)]
@@ -1574,6 +1582,9 @@ class TestTetStressRunner(unittest.TestCase):
                     # Per-step masks: bit 0 is set on steps 3 (half length), 4 (quarter) and 5 (every length).
                     masks = _StepMasks(SEED_MASKS)
                     stack.enter_context(mock.patch.object(run_tet_stress, "seed_rejections", return_value=masks))
+                if name == "e1-probe":
+                    # Block Jacobi under another method name: the option must reach the solver unchanged.
+                    stack.enter_context(mock.patch.dict(preconditioner_api.METHODS, {"probe": _block_jacobi_probe()}))
                 code = run_tet_stress.main(arguments)
             cls.runs[name] = (code, C.load_run(output))
 
@@ -1587,6 +1598,21 @@ class TestTetStressRunner(unittest.TestCase):
         self.assertEqual(run.summary["status"], "COMPLETE", run.summary)
         self.assertEqual(run.summary["published_steps"], 6)
         return run
+
+    def test_runner_passes_the_preconditioner(self):
+        """The requested preconditioner reaches the solver and its report; a refused one writes nothing."""
+        default, probe = self.run_of("e1"), self.run_of("e1-probe")
+        self.assertEqual(default.manifest["preconditioner"], {"method": "block_jacobi"})
+        self.assertEqual(default.manifest["solver_preconditioner"], {"method": "block_jacobi"})
+        self.assertEqual(probe.manifest["preconditioner"], {"method": "probe"})
+        self.assertEqual(probe.manifest["solver_preconditioner"], {"method": "probe"})
+        for key in ("x", "v"):
+            np.testing.assert_array_equal(probe.frames[key], default.frames[key])
+        output = Path(self.tmp.name) / "refused"
+        arguments = ["E1", "--recipe", str(self.e1_recipe), "--cells", "4", "1", "1", "--precision", "fp64"]
+        with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'sgs'"):
+            run_tet_stress.main([*arguments, "--preconditioner", "sgs", "--output", str(output)])
+        self.assertFalse(output.exists())
 
     def test_seed_record_follows_the_policy(self):
         """A feasible-velocity run records each step's rejected seed lengths and lists the shortened steps."""

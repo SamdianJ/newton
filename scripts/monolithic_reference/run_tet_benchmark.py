@@ -19,8 +19,10 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.preconditioner_api import parse_preconditioner as solver_preconditioner
 
-from .tet_benchmarks import KINDS, RECIPES, TetBenchmark, qualify_matrix
+from .tet_benchmarks import DEFAULT_PRECONDITIONER, KINDS, RECIPES, TetBenchmark, qualify_matrix
+from .tet_stress_criteria import parse_preconditioner
 
 SOURCE = Path(__file__).resolve().parents[2]
 
@@ -35,7 +37,11 @@ def source_hashes():
 
 
 def run_case(args):
-    """Advance one experiment through the public solver and record the single-case gates."""
+    """Advance one experiment through the public solver and record the single-case gates.
+
+    A preconditioner other than block Jacobi marks the receipt diagnostic; its matrix never passes.
+    """
+    preconditioner = solver_preconditioner(parse_preconditioner(args.preconditioner)).as_dict()
     args.output.mkdir(parents=True, exist_ok=False)
     if Path(newton.__file__).resolve() != SOURCE / "newton/__init__.py":
         raise RuntimeError("Benchmark imported Newton outside the tested checkout")
@@ -54,6 +60,8 @@ def run_case(args):
             "newton": newton.__file__,
         },
         "sha256": source_hashes(),
+        "preconditioner": preconditioner,
+        "diagnostic": preconditioner != DEFAULT_PRECONDITIONER,
         "status": "INCOMPLETE",
     }
     start, case = time.perf_counter(), None
@@ -68,7 +76,10 @@ def run_case(args):
             pcg_mode=args.pcg_mode,
             use_cuda_graph=args.use_cuda_graph,
             precision=args.precision,
+            preconditioner=None if preconditioner == DEFAULT_PRECONDITIONER else preconditioner,
         )
+        if case.solver.preconditioner_config != preconditioner:
+            raise RuntimeError(f"The solver reports {case.solver.preconditioner_config}, not {preconditioner}")
         receipt["cells"] = list(case.cells)
         receipt["precision"] = case.solver.precision.value
         for _ in range(min(args.max_steps or case.total_steps, case.total_steps)):
@@ -116,6 +127,10 @@ def main():
     case.add_argument("--pcg-mode", choices=("diagnostic", "production"), default="diagnostic")
     case.add_argument("--use-cuda-graph", action="store_true")
     case.add_argument("--precision", choices=("fp64", "fp32"), default="fp64")
+    case.add_argument(
+        "--preconditioner",
+        help='method name or JSON, e.g. \'{"method": "block_jacobi"}\' (the default); others are diagnostic',
+    )
     case.add_argument("--max-steps", type=int)
     case.add_argument("--output", type=Path, required=True)
     case.set_defaults(func=run_case)

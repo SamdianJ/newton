@@ -6,6 +6,8 @@
 Each case imports a snapshot, publishes its window with the recorded controls and
 applies frozen gates. A failing or broken case never stops the other cases.
 Comparison with earlier runs is diagnostic only and not part of this verdict.
+A run with a preconditioner other than the default block Jacobi is diagnostic: its
+summary status is DIAGNOSTIC and the gate verdict moves to ``gate_status``.
 """
 
 import argparse
@@ -16,9 +18,12 @@ import subprocess
 import traceback
 from pathlib import Path
 
+from newton._src.solvers.monolithic.preconditioner_api import DEFAULT_METHOD
+from newton._src.solvers.monolithic.preconditioner_api import parse_preconditioner as solver_preconditioner
 from scripts.monolithic_reference.quick_gates import evaluate
 from scripts.monolithic_reference.quick_manifest import PRECISIONS, load_manifest
 from scripts.monolithic_reference.retained_assets import ASSET_ROOT
+from scripts.monolithic_reference.tet_stress_criteria import parse_preconditioner
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path(__file__).with_name("fixtures") / "quick_cases_v1.json"
@@ -36,8 +41,8 @@ def _commit():
         return None
 
 
-def run_case(case, precision, *, device, asset_root, windows):
-    """Return the receipt of one case at one precision."""
+def run_case(case, precision, *, device, asset_root, windows, solver_options=None):
+    """Return the receipt of one case at one precision; ``solver_options`` go to a diagnostic window."""
     from scripts.monolithic_reference.state_snapshots import load_snapshot  # noqa: PLC0415
 
     receipt = {"id": case["id"], "precision": precision, "scene": case["scene"], "snapshot": case["snapshot"]}
@@ -45,7 +50,9 @@ def run_case(case, precision, *, device, asset_root, windows):
         return {**receipt, "status": "NOT_APPLICABLE"}
     try:
         values, model_values = load_snapshot(asset_root / case["snapshot"]["path"], case["snapshot"]["sha256"])
-        window = windows[case["scene"]](precision, device)
+        window = windows[case["scene"]](
+            precision, device, **({"solver_options": solver_options} if solver_options else {})
+        )
         window.start(values, model_values, case["snapshot"]["step"])
         rows = []
         for _ in range(case["steps"]):
@@ -75,10 +82,19 @@ def run_case(case, precision, *, device, asset_root, windows):
         }
 
 
-def run(manifest_path, output, *, precisions, device, asset_root=SNAPSHOT_ROOT, windows=None, only=()):
-    """Run every selected case and precision; return the summary written to ``output``/summary.json."""
+def run(
+    manifest_path, output, *, precisions, device, asset_root=SNAPSHOT_ROOT, windows=None, only=(), preconditioner=None
+):
+    """Run every selected case and precision; return the summary written to ``output``/summary.json.
+
+    ``preconditioner`` is the solver option (a method name or a mapping); the default block Jacobi leaves the
+    windows' solvers as the frozen recipes build them.
+    """
     if windows is None:
         from scripts.monolithic_reference.quick_scenes import WINDOWS as windows  # noqa: PLC0415
+    option = solver_preconditioner(parse_preconditioner(preconditioner)).as_dict()
+    diagnostic = option != {"method": DEFAULT_METHOD}
+    solver_options = {"preconditioner": option} if diagnostic else None
     manifest = load_manifest(manifest_path)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
@@ -87,7 +103,14 @@ def run(manifest_path, output, *, precisions, device, asset_root=SNAPSHOT_ROOT, 
         if only and case["id"] not in only:
             continue
         for precision in precisions:
-            receipt = run_case(case, precision, device=device, asset_root=Path(asset_root), windows=windows)
+            receipt = run_case(
+                case,
+                precision,
+                device=device,
+                asset_root=Path(asset_root),
+                windows=windows,
+                solver_options=solver_options,
+            )
             path = output / case["id"] / precision / "receipt.json"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(receipt, indent=2) + "\n")
@@ -102,8 +125,11 @@ def run(manifest_path, output, *, precisions, device, asset_root=SNAPSHOT_ROOT, 
         "python": platform.python_version(),
         "precisions": list(precisions),
         "cases": cases,
+        "preconditioner": option,
         "status": "PASS" if all(case["status"] in ("PASS", "NOT_APPLICABLE") for case in cases) else "FAIL",
     }
+    if diagnostic:
+        summary.update(diagnostic=True, gate_status=summary["status"], status="DIAGNOSTIC")
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
@@ -115,17 +141,28 @@ def main():
     parser.add_argument("--case", action="append", default=[], help="Run only these case ids")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--preconditioner",
+        help='method name or JSON, e.g. \'{"method": "block_jacobi"}\' (the default); others are diagnostic',
+    )
     args = parser.parse_args()
     precisions = tuple(p for p in args.precision.split(",") if p)
     if not precisions or set(precisions) - set(PRECISIONS):
         parser.error("--precision takes fp64, fp32 or both")
-    summary = run(args.manifest, args.output, precisions=precisions, device=args.device, only=set(args.case))
+    summary = run(
+        args.manifest,
+        args.output,
+        precisions=precisions,
+        device=args.device,
+        only=set(args.case),
+        preconditioner=args.preconditioner,
+    )
     print(
         json.dumps(
             {"status": summary["status"], "cases": [[c["id"], c["precision"], c["status"]] for c in summary["cases"]]}
         )
     )
-    return int(summary["status"] != "PASS")
+    return int(summary.get("gate_status", summary["status"]) != "PASS")
 
 
 if __name__ == "__main__":

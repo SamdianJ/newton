@@ -9,11 +9,15 @@ import json
 import tempfile
 import unittest
 import weakref
+from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.monolithic import preconditioner_api
 from scripts.monolithic_reference import run_quick_regression
 from scripts.monolithic_reference.quick_gates import evaluate
 from scripts.monolithic_reference.quick_manifest import load_manifest
@@ -141,6 +145,16 @@ class _RestartingWindow(_FakeWindow):
         return row
 
 
+class _OptionWindow(_FakeWindow):
+    """Record the solver options a diagnostic run hands to its windows."""
+
+    received: ClassVar[list] = []
+
+    def __init__(self, precision, device, **options):
+        super().__init__(precision, device)
+        _OptionWindow.received.append(options)
+
+
 class _BrokenWindow(_FakeWindow):
     def advance(self):
         raise RuntimeError("solver crashed")
@@ -206,6 +220,46 @@ class TestQuickRunner(unittest.TestCase):
         self.assertEqual((entry["predictor_fallbacks"], entry["predictor_fallback_steps"]), (2, [2, 5]))
         self.assertEqual((receipt["predictor_fallbacks"], receipt["predictor_fallback_steps"]), (2, [2, 5]))
         self.assertEqual([row["predictor_fallbacks"] for row in receipt["rows"]], [0, 1, 0, 0, 1, 0])
+
+    def test_preconditioner_runs_are_diagnostic(self):
+        """The default leaves the windows as built; another method reaches them and makes the summary diagnostic."""
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "assets/snapshots").mkdir(parents=True)
+            good = folder / "assets/snapshots/good.npz"
+            np.savez(good, particle_q=np.zeros(1), **{"model.particle_mass": np.ones(1)})
+            snapshot = {"path": "snapshots/good.npz", "sha256": run_quick_regression.sha256(good), "step": 0}
+            manifest = _write(
+                folder, {"version": 1, "cases": [{**CASE, "id": "good", "snapshot": snapshot, "steps": 3}]}
+            )
+
+            def run(name, preconditioner):
+                _OptionWindow.received = []
+                summary = run_quick_regression.run(
+                    manifest,
+                    folder / name,
+                    precisions=("fp64",),
+                    device="cpu",
+                    asset_root=folder / "assets",
+                    windows={"sharpa": _OptionWindow},
+                    preconditioner=preconditioner,
+                )
+                return summary, _OptionWindow.received
+
+            for value in (None, "block_jacobi", '{"method": "block_jacobi"}'):
+                summary, received = run(f"default-{len(str(value))}", value)
+                self.assertEqual((summary["status"], summary["preconditioner"]), ("PASS", {"method": "block_jacobi"}))
+                self.assertNotIn("diagnostic", summary)
+                self.assertEqual(received, [{}])
+            probe = replace(preconditioner_api.METHODS["block_jacobi"], tets_only=True, single_world=True)
+            with mock.patch.dict(preconditioner_api.METHODS, {"probe": probe}):
+                summary, received = run("probe", "probe")
+            self.assertEqual((summary["status"], summary["gate_status"]), ("DIAGNOSTIC", "PASS"))
+            self.assertTrue(summary["diagnostic"])
+            self.assertEqual(received, [{"solver_options": {"preconditioner": {"method": "probe"}}}])
+            with self.assertRaisesRegex(ValueError, r"Unknown preconditioner method 'sgs'"):
+                run("refused", "sgs")
+            self.assertFalse((folder / "refused").exists())
 
     def test_gate_failure(self):
         """A window over its Stopped limit fails with the measured value in the summary."""

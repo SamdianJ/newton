@@ -479,10 +479,13 @@ def listed_assets(source, sha):
 
 
 def parse_preconditioner(value):
-    """The preconditioner configuration of a run: None or "" is the default block Jacobi."""
+    """The preconditioner configuration of a run: None or "" is the default block Jacobi; a string is JSON or a
+    bare method name."""
     if value in (None, ""):
         return dict(DEFAULT_PRECONDITIONER)
-    parsed = json.loads(value) if isinstance(value, str) else value
+    parsed = (
+        (json.loads(value) if value.strip()[:1] in ("{", '"') else value.strip()) if isinstance(value, str) else value
+    )
     if isinstance(parsed, str):
         parsed = {"method": parsed}
     if not isinstance(parsed, dict) or "method" not in parsed:

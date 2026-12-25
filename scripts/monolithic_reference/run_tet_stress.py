@@ -42,13 +42,13 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.preconditioner_api import parse_preconditioner as solver_preconditioner
 from newton._src.solvers.monolithic.producers import TetProducer
 
 from . import feature_verdict
 from .cloth_contact_run import _memory, _plain, publication, write_json
 from .run_tet_contact import step_row
 from .tet_stress_criteria import (
-    DEFAULT_PRECONDITIONER,
     frame_steps,
     parse_preconditioner,
     phase_windows,
@@ -120,7 +120,9 @@ def parse_arguments(argv=None):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--graph", action="store_true", help="CUDA production graphs (CUDA devices only)")
     parser.add_argument("--pcg-mode", choices=("production", "diagnostic"), default="production")
-    parser.add_argument("--preconditioner", help='JSON, e.g. \'{"method": "block_jacobi"}\' (the default)')
+    parser.add_argument(
+        "--preconditioner", help='method name or JSON, e.g. \'{"method": "block_jacobi"}\' (the default)'
+    )
     parser.add_argument("--method", type=Path, help="preconditioner method file of a non-default preconditioner")
     parser.add_argument("--target", choices=("recipe", "static"), default="recipe", help="E1/E2 negative control")
     parser.add_argument("--max-steps", type=int)
@@ -363,9 +365,8 @@ def execute(args):
     if args.target != "recipe" and args.scene not in ("E1", "E2"):
         raise ValueError("--target static applies to E1 and E2 only")
     preconditioner = parse_preconditioner(args.preconditioner)
-    if preconditioner != DEFAULT_PRECONDITIONER:
-        # The solver gets the preconditioner option in P10d PR2; never record a run it did not take.
-        raise NotImplementedError(f"Preconditioner {preconditioner} needs the P10d PR2 option")
+    # Refuse an option the solver would refuse before anything is written.
+    preconditioner = solver_preconditioner(preconditioner).as_dict()
     recipe_bytes = args.recipe.read_bytes()
     recipe = json.loads(recipe_bytes)
     spec, planned = resolve_case(recipe, args)
@@ -432,6 +433,7 @@ def execute(args):
         "pcg_mode": args.pcg_mode,
         **solver_settings(recipe),
     }
+    options["solver_options"] = {**options.get("solver_options", {}), "preconditioner": preconditioner}
     for key in ("dt", "density"):
         if key in spec:
             options[key] = float(spec[key])
@@ -471,8 +473,7 @@ def execute(args):
                 solver_precision=scene.solver._precision.value,
                 solver_material_model=options["material_model"],
                 solver_tet_initial_guess=scene.solver._options.tet_initial_guess,
-                # The solver reports its preconditioner from P10d PR2 on; block Jacobi is the only one before.
-                solver_preconditioner=getattr(scene.solver, "preconditioner_config", None),
+                solver_preconditioner=scene.solver.preconditioner_config,
                 particle_count=int(scene.model.particle_count),
                 tet_count=int(scene.model.tet_count),
                 timing_scope="cold construction and rollout; lazy JIT and graph capture included; step_seconds is "
