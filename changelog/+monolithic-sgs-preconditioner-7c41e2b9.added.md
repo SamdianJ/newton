@@ -1,0 +1,1 @@
+Add the experimental `"sgs"` method of the Monolithic solver's `preconditioner` option: a colored symmetric block Gauss-Seidel over the tet mesh couplings of the dynamic tet particles, with one or two sweeps.

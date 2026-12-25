@@ -718,12 +718,19 @@ PCG preconditioner
 The experimental constructor parameter ``preconditioner`` selects how PCG
 preconditions the rows of the dynamic tet particles. It takes a method name or a
 dict with a ``"method"`` key and the method's parameters. ``"block_jacobi"``,
-the default and for now the only method, solves each particle's 3x3 diagonal
-block with its Cholesky factor. Articulation, FREE rigid, cloth and cable rows
-keep their own block factors under every method. An unknown method or parameter
-raises ``ValueError`` naming it at construction. Methods other than block Jacobi
-act on the dynamic tet particles of one world, so a scene without free tet
-vertices rejects them.
+the default, solves each particle's 3x3 diagonal block with its Cholesky
+factor. ``{"method": "sgs", "sweeps": 1}`` (``"sgs"`` alone takes one sweep)
+applies a symmetric block Gauss-Seidel over the tet mesh: the strictly lower
+blocks are the assembled couplings of tet-mesh neighbours, so contact and the
+couplings to other actors stay out of it, and the vertices are colored once at
+construction so that each color is one parallel solve. ``"sweeps": 2`` runs two
+symmetric sweeps. Both stay symmetric positive definite whenever the diagonal
+blocks are, so a nonpositive pivot raises the regularization as with block
+Jacobi. Articulation, FREE rigid, cloth and cable rows keep their own block
+factors under every method. An unknown method or parameter raises
+``ValueError`` naming it at construction. Methods other than block Jacobi act on
+the dynamic tet particles of one world, so a scene without free tet vertices
+rejects them.
 
 ``solver.preconditioner_config`` returns the option as a dict (a copy) and
 ``Stats.preconditioner_kind`` names the method. ``Stats.factor_setup_count`` and

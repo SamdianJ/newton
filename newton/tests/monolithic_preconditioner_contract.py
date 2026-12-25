@@ -16,12 +16,17 @@ Every particle block preconditioner (``preconditioner_api``) must pass these on 
   ``assert_factor_repeatable``); on CUDA the captured factorization (the actor factors with the particle
   factor, as the solver's factor graph holds them) replays to the eager result, also after the assembled
   values changed, and a captured application replays to the eager result, also after its input and the
-  regularization changed (``assert_graph_matches_eager``).
+  regularization changed (``assert_graph_matches_eager``);
+- a particle block that is not positive definite fails the factorization with ``NON_POSITIVE_PIVOT``, and the
+  workspace then refuses to apply the preconditioner instead of falling back (``assert_reports_factor_failure``);
+- on the same assembled system an FP32 application agrees with the FP64 one to the rounding of FP32
+  (``assert_precisions_agree``, which takes one workspace of each precision with the same matrix pattern).
 
 A check takes a linear workspace whose actor factors are current, so the preconditioner is the one built from
 its ``preconditioner`` option (``workspace._particle_preconditioner``). The mixed system of
-``test_monolithic_linear_assembly._ready_system`` has articulation rows before the particle rows; a pure tet
-solver has particle rows only.
+``test_monolithic_linear_assembly._ready_system`` has articulation rows before the particle rows but no tet
+topology, so a method that prepares tables from it (``prepare``) is checked on a solver's workspace
+(``current_workspace``); a pure tet solver has particle rows only.
 """
 
 import numpy as np
@@ -256,3 +261,65 @@ def assert_graph_matches_eager(test, workspace, r):
     finally:
         values.assign(saved)
         refactor(workspace, regularization)
+
+
+def _diagonal_entry(workspace, row):
+    matrix = workspace.k_global_scalar_bsr
+    offsets, columns = matrix.offsets.numpy(), matrix.columns.numpy()
+    hits = np.flatnonzero(columns[offsets[row] : offsets[row + 1]] == row)
+    if hits.size != 1:
+        raise AssertionError(f"row {row} has no diagonal entry")
+    return int(offsets[row] + hits[0])
+
+
+def assert_reports_factor_failure(test, workspace):
+    """A first particle row with a negative diagonal fails the unregularized factorization with
+    ``NON_POSITIVE_PIVOT``; the workspace then refuses to apply the actor preconditioner (no fallback)."""
+    values = workspace.k_global_scalar_bsr.values
+    saved, regularization = values.numpy().copy(), workspace._lambda
+    entry = _diagonal_entry(workspace, int(particle_rows(workspace)[0]))
+    try:
+        broken = saved.copy()
+        broken[entry] = -1.0 - abs(float(saved[entry]))
+        values.assign(broken)
+        test.assertEqual(
+            workspace.set_regularization(0.0, generation=workspace._generation).name, "SUCCESS", "lambda = 0 refused"
+        )
+        status = workspace.factor_actor_preconditioner(generation=workspace._generation, pivot_tolerance=0.0)
+        test.assertEqual(status, MonolithicLinearStatus.NON_POSITIVE_PIVOT, "a non-positive pivot was not reported")
+        test.assertFalse(workspace._factor_is_current())
+        x = wp.zeros(workspace.layout.scalar_dof_count, dtype=workspace.dtype, device=workspace.device)
+        with test.assertRaisesRegex(ValueError, "refactored"):
+            workspace.preconditioner.matvec(x, x, x, 1.0, 0.0)
+    finally:
+        values.assign(saved)
+        refactor(workspace, regularization)
+
+
+def assert_precisions_agree(test, single, double, r, *, rtol):
+    """On the same system, the FP32 application agrees with the FP64 one to ``rtol`` of its largest entry. The FP64
+    workspace's matrix, scaling and regularization are copied into the FP32 one (same layout and matrix pattern),
+    which is refactored; its own values are restored afterwards."""
+    test.assertEqual((single.dtype, double.dtype), (wp.float32, wp.float64))
+    test.assertEqual(single.layout, double.layout)
+    left, right = single.k_global_scalar_bsr, double.k_global_scalar_bsr
+    for name in ("offsets", "columns"):
+        end = int(right.offsets.numpy()[-1])
+        np.testing.assert_array_equal(
+            getattr(left, name).numpy()[: end if name == "columns" else None],
+            getattr(right, name).numpy()[: end if name == "columns" else None],
+            err_msg="the two workspaces hold different matrix patterns",
+        )
+    saved_values, saved_scale, regularization = left.values.numpy().copy(), single.scale.numpy().copy(), single._lambda
+    try:
+        left.values.assign(right.values.numpy().astype(np.float32))
+        single.scale.assign(double.scale.numpy().astype(np.float32))
+        refactor(single, double._lambda)
+        rows = particle_rows(double)
+        expected = apply(double, r)[0][rows]
+        result = apply(single, r)[0][rows].astype(np.float64)
+        np.testing.assert_allclose(result, expected, rtol=0, atol=rtol * np.abs(expected).max())
+    finally:
+        left.values.assign(saved_values)
+        single.scale.assign(saved_scale)
+        refactor(single, regularization)

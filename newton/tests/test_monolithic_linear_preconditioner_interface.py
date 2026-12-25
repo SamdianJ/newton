@@ -48,6 +48,8 @@ from scripts.monolithic_reference.tet_stress_scenes import twisting_beam
 PRECISIONS = ("fp64", "fp32")
 SYMMETRY = {"fp64": 1e-12, "fp32": 1e-5}
 """Asymmetry of M^-1 (and departure from linearity) allowed by rounding, relative to its largest entry."""
+PRECISION_AGREEMENT = 1e-4
+"""FP32 application against FP64 on the same system, relative to its largest entry."""
 UNKNOWN = "no_such_method"
 """A method name no stage will register."""
 
@@ -122,6 +124,15 @@ def _set_weight(weight: wp.array[Any], value: float):
     weight[0] = weight.dtype(value)
 
 
+_PIVOT = wp.constant(int(MonolithicLinearStatus.NON_POSITIVE_PIVOT.value))
+
+
+@wp.kernel
+def _recode(error: wp.array[int]):
+    if error[0] != 0:
+        error[0] = _PIVOT
+
+
 class _Owning(api.ParticleBlockJacobi):
     """Block Jacobi on its own copy of the particle factors, made in ``factor``: a method that owns storage."""
 
@@ -151,7 +162,12 @@ class _Violation(_Owning):
     - ``keeps_initial_z``: adds half of the previous z;
     - ``nonlinear``: adds a quadratic term;
     - ``bakes_regularization``: scales by 1/(1 + lambda) passed as a host scalar to the application kernel;
-    - ``bakes_factor``: its factor writes a weight from a host counter of its factorizations.
+    - ``bakes_factor``: its factor writes a weight from a host counter of its factorizations;
+    - ``stale_factor_graph``: its factor copies the particle factors through the host, which a capture skips, so
+      a replayed factor graph keeps the factors of the last eager factorization;
+    - ``wrong_code``: raises the error flag to ``NON_POSITIVE_PIVOT`` instead of ``NONFINITE_ITERATION``;
+    - ``hides_factor_failure``: its factor clears the status after the actor factors, hiding a failed pivot;
+    - ``fp32_drift``: scales its FP32 application by 1.01 (FP64 unchanged).
     """
 
     def __init__(self, workspace, kind):
@@ -164,7 +180,13 @@ class _Violation(_Owning):
         self.unmasked = wp.zeros(1, dtype=production._DeviceResult, device=device)
 
     def factor(self, workspace, tolerance):
+        if self.kind == "stale_factor_graph":
+            if not workspace.device.is_capturing:
+                self.factors.assign(self.source.numpy())
+            return
         super().factor(workspace, tolerance)
+        if self.kind == "hides_factor_failure":
+            workspace._status.zero_()
         if self.kind == "bakes_factor":
             self.calls += 1
             wp.launch(_set_weight, 1, [self.weight, 1.0 / (1.0 + 0.25 * self.calls)], device=workspace.device)
@@ -189,6 +211,11 @@ class _Violation(_Owning):
                 device=device,
             )
             return
+        if self.kind in ("stale_factor_graph", "hides_factor_failure", "wrong_code"):
+            super().apply(r, z, state=state, error=error)
+            if self.kind == "wrong_code" and state is not None:
+                wp.launch(_recode, 1, [error], device=device)
+            return
         wp.copy(self.before, z)
         super().apply(r, z, state=state, error=error)
         kind = {
@@ -196,9 +223,12 @@ class _Violation(_Owning):
             "keeps_initial_z": _KEEPS_INITIAL_Z,
             "nonlinear": _NONLINEAR,
             "bakes_regularization": _SCALED,
+            "fp32_drift": _SCALED,
             "bakes_factor": _WEIGHTED,
         }[self.kind]
         factor = 1.0 / (1.0 + self.workspace._lambda)  # A captured graph keeps the value of its capture.
+        if self.kind == "fp32_drift":
+            factor = 1.01 if self.workspace.dtype == wp.float32 else 1.0
         masked = state is not None
         wp.launch(
             _perturb,
@@ -228,6 +258,9 @@ VIOLATIONS = {
     "nonlinear": {"linear"},
     "bakes_regularization": {"graph"},
     "bakes_factor": {"factor_repeatable", "graph"},
+    "stale_factor_graph": {"graph"},
+    "wrong_code": {"nonfinite"},
+    "hides_factor_failure": {"factor_failure"},
 }
 """The contract checks each control fails; ``owning`` breaks nothing (its factor checks compare owned storage)."""
 
@@ -572,6 +605,7 @@ def _meets_the_contract(test, workspace, precision, *, mixed):
     contract.assert_flags_nonfinite(test, workspace, r)
     contract.assert_repeatable(test, workspace, r)
     contract.assert_factor_repeatable(test, workspace, r)
+    contract.assert_reports_factor_failure(test, workspace)
     contract.assert_graph_matches_eager(test, workspace, r)
 
 
@@ -599,6 +633,7 @@ def test_contract_detects_violations(test, device):
         "nonfinite": contract.assert_flags_nonfinite,
         "repeatable": contract.assert_repeatable,
         "factor_repeatable": contract.assert_factor_repeatable,
+        "factor_failure": lambda t, w, r: contract.assert_reports_factor_failure(t, w),
     }
     if wp.get_device(device).is_cuda:
         checks["graph"] = contract.assert_graph_matches_eager
@@ -617,6 +652,30 @@ def test_contract_detects_violations(test, device):
                 except AssertionError:
                     failed.add(name)
             test.assertEqual(failed, expected & set(checks))
+
+
+def test_precision_check_detects_a_drift(test, device):
+    """The FP32-against-FP64 check passes block Jacobi on the beam (the FP64 system copied into the FP32 workspace)
+    and fails a method whose FP32 application is 1 % off."""
+    r = np.random.default_rng(2).normal(size=_beam(device, "fp64").solver._linear.layout.scalar_dof_count)
+
+    def workspaces(preconditioner=None):
+        pair = []
+        for precision in ("fp32", "fp64"):
+            beam = _beam(device, precision, preconditioner=preconditioner)
+            beam.step()
+            pair.append(contract.current_workspace(beam.solver))
+        return pair
+
+    contract.assert_precisions_agree(test, *workspaces(), r, rtol=PRECISION_AGREEMENT)
+
+    def build(option, workspace):
+        return _Violation(workspace, "fp32_drift")
+
+    with mock.patch.dict(api.METHODS, {"control": _probe(build=build)}):
+        single, double = workspaces("control")
+    with test.assertRaises(AssertionError):
+        contract.assert_precisions_agree(test, single, double, r, rtol=PRECISION_AGREEMENT)
 
 
 def test_solver_prepares_the_preconditioner(test, device):
@@ -709,6 +768,7 @@ for _test in (
     test_checkpoint_restores_into_another_method,
     test_block_jacobi_meets_the_contract,
     test_contract_detects_violations,
+    test_precision_check_detects_a_drift,
     test_solver_prepares_the_preconditioner,
     test_factor_failure_climbs_the_ladder,
     test_stats_count_constraint_solves,

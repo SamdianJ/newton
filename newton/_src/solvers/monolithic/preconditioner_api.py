@@ -5,7 +5,9 @@
 
 The actor preconditioner of the Monolithic PCG solves the articulation, rigid, cloth and cable rows with
 their own block factors. The option selects how the dynamic-particle (tetrahedral) rows are preconditioned.
-``"block_jacobi"``, the default, solves each particle's 3x3 Cholesky factor, as the solver always has.
+``"block_jacobi"``, the default, solves each particle's 3x3 Cholesky factor, as the solver always has;
+``{"method": "sgs", "sweeps": 1 or 2}`` applies colored block symmetric Gauss-Seidel over the tet-mesh couplings
+(``tet_sgs_preconditioner``).
 Like ``pcg_mode``, the option is an execution mode: it changes the PCG path, not the problem solved, so it
 is not part of the checkpoint identity.
 
@@ -45,6 +47,8 @@ import warp as wp
 
 from .pcg_production_kernels import _masked_x_solve
 from .preconditioner import _apply_x_preconditioner
+from .tet_sgs_preconditioner import SWEEPS as SGS_SWEEPS
+from .tet_sgs_preconditioner import ParticleSgs
 
 DEFAULT_METHOD = "block_jacobi"
 
@@ -132,10 +136,22 @@ def _block_jacobi(option, workspace):
     return ParticleBlockJacobi(workspace._x_cholesky, workspace.layout.x_scalar_offset)
 
 
+def _sgs_parameters(given: dict) -> dict:
+    sweeps = given.get("sweeps", 1)
+    if isinstance(sweeps, bool) or not isinstance(sweeps, (int, np.integer)) or int(sweeps) not in SGS_SWEEPS:
+        raise ValueError(f"sgs sweeps must be one of {SGS_SWEEPS}, not {sweeps!r}")
+    return {"sweeps": int(sweeps)}
+
+
+def _sgs(option, workspace):
+    return ParticleSgs(workspace, **dict(option.parameters))
+
+
 METHODS: dict[str, PreconditionerMethod] = {
     DEFAULT_METHOD: PreconditionerMethod(
         keys=(), validate=dict, build=_block_jacobi, tets_only=False, single_world=False
     ),
+    "sgs": PreconditionerMethod(keys=("sweeps",), validate=_sgs_parameters, build=_sgs),
 }
 """The accepted methods. Every method except block Jacobi acts on the dynamic tet particles of one world."""
 
