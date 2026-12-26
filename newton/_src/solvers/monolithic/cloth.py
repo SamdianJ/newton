@@ -728,33 +728,32 @@ class ClothObjective:
         stencils = np.asarray(stencils, dtype=np.int32)
         # ``warp`` holds a unit direction per face in its rest plane, zero for the frame of an isotropic face.
         warp = np.zeros((len(stencils), 3)) if warp is None else np.asarray(warp, dtype=float)
-        transforms, curvature, areas = [], [], []
-        for stencil, direction in zip(stencils, warp, strict=True):
-            p = np.asarray(positions, dtype=float)[np.maximum(stencil, 0)].copy()
-            for i in range(3):
-                if stencil[3 + i] < 0:
-                    p[3 + i] = p[(i + 1) % 3] + p[(i + 2) % 3] - p[i]
-            triangles = p[[[0, 1, 2], [3, 2, 1], [4, 0, 2], [5, 1, 0]]]
-            normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-            sizes = np.linalg.norm(normals, axis=1)
-            normals /= sizes[:, None]
-            means = (normals[0] + normals[1:]) / 2
-            means /= np.sum(means * means, axis=1)[:, None]
-            e, f = p[1] - p[0], p[0] - p[2]
-            curvature.append(2 * np.array([(means[1] - means[0]) @ e, (means[0] - means[2]) @ f, means[0] @ f]))
-            edges = (p[1:3] - p[0]).T
-            transform = np.linalg.cholesky(np.linalg.inv(edges.T @ edges))
-            if direction.any():
-                # The columns of ``edges @ transform`` are an orthonormal frame: turn its first axis to the warp.
-                c, s = direction @ (edges @ transform)
-                transform = transform @ (np.array([[c, -s], [s, c]]) / np.hypot(c, s))
-            transforms.append(transform)
-            areas.append(sizes)
+        p = np.asarray(positions, dtype=float)[np.maximum(stencils, 0)]
+        for i in range(3):
+            free = stencils[:, 3 + i] < 0
+            p[free, 3 + i] = p[free, (i + 1) % 3] + p[free, (i + 2) % 3] - p[free, i]
+        triangles = p[:, [[0, 1, 2], [3, 2, 1], [4, 0, 2], [5, 1, 0]]]
+        normals = np.cross(triangles[:, :, 1] - triangles[:, :, 0], triangles[:, :, 2] - triangles[:, :, 0])
+        areas = np.linalg.norm(normals, axis=2)
+        normals /= areas[:, :, None]
+        means = (normals[:, :1] + normals[:, 1:]) / 2
+        means /= np.sum(means * means, axis=2)[:, :, None]
+        e, f = p[:, 1] - p[:, 0], p[:, 0] - p[:, 2]
+        pairs = ((means[:, 1] - means[:, 0], e), (means[:, 0] - means[:, 2], f), (means[:, 0], f))
+        curvature = 2 * np.stack([(a[:, None] @ b[:, :, None])[:, 0, 0] for a, b in pairs], axis=1)
+        edges = (p[:, 1:3] - p[:, :1]).transpose(0, 2, 1)
+        transforms = np.linalg.cholesky(np.linalg.inv(edges.transpose(0, 2, 1) @ edges))
+        turned = warp.any(axis=1)
+        if turned.any():
+            # The columns of ``edges @ transform`` are an orthonormal frame: turn its first axis to the warp.
+            c, s = (warp[turned, None] @ (edges[turned] @ transforms[turned]))[:, 0].T
+            turn = np.stack([np.stack([c, -s], axis=1), np.stack([s, c], axis=1)], axis=1)
+            transforms[turned] = transforms[turned] @ (turn / np.hypot(c, s)[:, None, None])
         count = len(stencils)
         owners = np.zeros(count, dtype=np.int32) if owners is None else np.asarray(owners, dtype=np.int32)
         self.owners = wp.array(owners, dtype=int, device=device)
         self.stencils = wp.array(stencils, dtype=int, device=device)
-        self.transforms = wp.array(np.asarray(transforms), dtype=wp.types.matrix((2, 2), dtype), device=device)
+        self.transforms = wp.array(transforms, dtype=wp.types.matrix((2, 2), dtype), device=device)
         self.curvature0 = wp.array(curvature, dtype=self.vector, device=device)
         self.areas = wp.array(areas, dtype=dtype, device=device)
         self.materials = wp.array(materials, dtype=dtype, device=device)

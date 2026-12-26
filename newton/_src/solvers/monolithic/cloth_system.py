@@ -230,6 +230,12 @@ class ClothBlock:
     external_energy = property(lambda self: _part(self, "external_energy", self.coordinates))
 
 
+def _coordinates(stencils, first=0):
+    """The 18 coordinates of each stencil, counted from vertex ``first``; -1 where a vertex is missing."""
+    vertices = np.repeat(stencils, 3, axis=1).astype(np.int64)
+    return np.where(vertices >= 0, 3 * (vertices - first) + np.tile(np.arange(3), stencils.shape[1]), -1)
+
+
 class ClothBatch:
     """Own the immutable maps and local buffers of all sheets, without an inner solve.
 
@@ -243,7 +249,7 @@ class ClothBatch:
         vertex_starts = np.cumsum([0, *(len(obj["particle_ids"]) for obj in objects)])
         face_starts = np.cumsum([0, *(len(obj["stencils"]) for obj in objects)])
         stencils, materials, row_maps = [], [], []
-        contributions, rr, cc, values = [], [], [], []
+        triplets = []
         for obj, actor, vertex_start, face_start in zip(objects, actors, vertex_starts, face_starts, strict=False):
             lookup = {p: int(vertex_start) + i for i, p in enumerate(obj["particle_ids"])}
             faces = np.array([[lookup[p] if p >= 0 else -1 for p in face] for face in obj["stencils"]], dtype=np.int32)
@@ -254,25 +260,20 @@ class ClothBatch:
                 local = lookup[p] - int(vertex_start)
                 rows[3 * local : 3 * local + 3] = actor.dof_start + 3 * i + np.arange(3)
             row_maps.append(rows)
-            first = 3 * int(vertex_start)
-            contributions += [[] for _ in rows]
-            for row, global_row in enumerate(rows):
-                if global_row >= 0:
-                    rr.append(global_row)
-                    cc.append(global_row)
-                    values.append(-((first + row) // 3) - 1)
-            for face, stencil in enumerate(faces, int(face_start)):
-                local_rows = np.array([3 * p + axis if p >= 0 else -1 for p in stencil for axis in range(3)])
-                for a, row in enumerate(local_rows):
-                    if row >= 0:
-                        contributions[row].append(18 * face + a)
-                        for b, column in enumerate(local_rows):
-                            if column >= 0 and rows[row - first] >= 0 and rows[column - first] >= 0:
-                                rr.append(rows[row - first])
-                                cc.append(rows[column - first])
-                                values.append(face * 324 + a * 18 + b)
+            # The diagonal of the inertia, then the 18 x 18 entries of each face between free coordinates.
+            free = np.flatnonzero(rows >= 0)
+            triplets.append((rows[free], rows[free], -(int(vertex_start) + free // 3) - 1))
+            local = _coordinates(faces, int(vertex_start))
+            dofs = np.where(local >= 0, rows[local], -1)
+            face, a, b = np.nonzero((dofs[:, :, None] >= 0) & (dofs[:, None, :] >= 0))
+            triplets.append((dofs[face, a], dofs[face, b], (int(face_start) + face) * 324 + a * 18 + b))
         counts = np.diff(vertex_starts)
         rows = np.concatenate(row_maps)
+        # The places in the residuals of the faces that add to each coordinate, in the order of the faces.
+        coordinates = _coordinates(np.concatenate(stencils)).ravel()
+        places = np.flatnonzero(coordinates >= 0)
+        entries = places[np.argsort(coordinates[places], kind="stable")]
+        shares = np.bincount(coordinates[places], minlength=rows.size)
         warp = added = None
         if any("warp" in obj for obj in objects):
             sizes = [len(obj["stencils"]) for obj in objects]
@@ -313,9 +314,11 @@ class ClothBatch:
         self.raw = wp.zeros(rows.size, dtype=dtype, device=device)
         self.absolute = wp.zeros(rows.size, dtype=dtype, device=device)
         self.external_energy = wp.zeros_like(self.raw)
-        self.offsets = wp.array(np.r_[0, np.cumsum([len(v) for v in contributions])], dtype=int, device=device)
-        self.entries = wp.array([v for group in contributions for v in group], dtype=int, device=device)
-        self.triplet_rows, self.triplet_columns = np.asarray(rr, dtype=np.int32), np.asarray(cc, dtype=np.int32)
+        self.offsets = wp.array(np.r_[0, np.cumsum(shares)], dtype=int, device=device)
+        self.entries = wp.array(entries, dtype=int, device=device)
+        self.triplet_rows, self.triplet_columns, values = (
+            np.concatenate(part).astype(np.int32) for part in zip(*triplets, strict=True)
+        )
         self.tangent_entries = wp.array(values, dtype=int, device=device)
         self.triplet_offset = 0
         self._blocks = None

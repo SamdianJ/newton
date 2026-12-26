@@ -4260,6 +4260,7 @@
    "unit": {
     "cpu": [
      "TestClothBatching.test_batch_is_each_cloth_alone_cpu",
+     "TestClothBatching.test_maps_say_which_entry_goes_where",
      "TestClothBatching.test_dropped_solver_frees_the_batch",
      "TestClothBatching.test_failure_names_its_cloth_cpu",
      "TestClothBatching.test_only_the_collapsing_cloth_falls_back_cpu",

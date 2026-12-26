@@ -120,8 +120,11 @@ def _shell_adjacency(triangles, positions):
     if len(reached) != len(triangles):
         raise ValueError("Each cloth input must be edge-connected")
     # Reject pinched vertex fans even when the mesh is connected elsewhere.
-    for vertex in np.unique(triangles):
-        incident = set(np.flatnonzero(np.any(triangles == vertex, axis=1)))
+    around = {}
+    for face, tri in enumerate(np.asarray(triangles).tolist()):
+        for vertex in tri:
+            around.setdefault(vertex, set()).add(face)
+    for incident in around.values():
         fan, pending = set(), [next(iter(incident))]
         while pending:
             face = pending.pop()

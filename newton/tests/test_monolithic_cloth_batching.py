@@ -285,6 +285,35 @@ class TestClothBatching(unittest.TestCase):
             self.assertEqual(sorted(producer.rows), sorted(block.rows_host[block.rows_host >= 0]))
             self.assertIs(producer.energies[0][0], block.objective)
 
+    def test_maps_say_which_entry_goes_where(self):
+        """Each coordinate gathers its places in the faces in their order; each entry of a face or an inertia between
+        free coordinates has its place in the matrix."""
+        solver, _ = sheets("cpu", "fp64")
+        batch = solver._cloth_batch
+        rows, offsets, entries = (a.numpy() for a in (batch.rows, batch.offsets, batch.entries))
+        stencils = batch.objective.stencils.numpy()
+        corners = [(f, k, vertex) for f, stencil in enumerate(stencils) for k, vertex in enumerate(stencil)]
+        self.assertTrue((stencils < 0).any() and (rows < 0).any())
+        self.assertEqual(len(offsets), len(rows) + 1)
+        for row in range(len(rows)):
+            places = [18 * f + 3 * k + row % 3 for f, k, vertex in corners if vertex == row // 3]
+            self.assertEqual(entries[offsets[row] : offsets[row + 1]].tolist(), places)
+        wanted = {(int(row), int(row), -(i // 3) - 1) for i, row in enumerate(rows) if row >= 0}
+        for f, stencil in enumerate(stencils):
+            local = [int(rows[3 * v + axis]) if v >= 0 else -1 for v in stencil for axis in range(3)]
+            wanted |= {
+                (r, c, 324 * f + 18 * a + b) for a, r in enumerate(local) for b, c in enumerate(local) if min(r, c) >= 0
+            }
+        found = list(
+            zip(
+                *(np.asarray(a).tolist() for a in (batch.triplet_rows, batch.triplet_columns)),
+                batch.tangent_entries.numpy().tolist(),
+                strict=True,
+            )
+        )
+        self.assertEqual(len(found), len(wanted))
+        self.assertEqual(set(found), wanted)
+
     def test_dropped_solver_frees_the_batch(self):
         """The sheets refer to the batch, not the batch to them: no cycle keeps the arrays alive."""
         solver, state = sheets("cpu", "fp64")
