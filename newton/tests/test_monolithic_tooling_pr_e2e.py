@@ -55,7 +55,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 11)
+        self.assertEqual(len(manifest["cases"]), 12)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
