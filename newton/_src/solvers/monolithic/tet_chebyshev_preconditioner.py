@@ -22,7 +22,8 @@ about twice lambda_max on the E1 and E2 systems, at 30-50 % more PCG iterations 
 estimates lmax: POWER_STEPS power steps of D^-1 A from a fixed unit start vector, ||D^-1 A v|| of the last unit v,
 times SAFETY (the P10d PR0 screening). Each norm sums in a fixed order in one thread block, so the estimate and the
 coefficients are bit-identical for the same input; they stay on the device, fixed during a solve. A non-finite
-estimate fails the factor with NONFINITE_ITERATION, a non-positive one with NON_POSITIVE_PIVOT. An application is
+estimate fails the factor with NONFINITE_ITERATION, a non-positive one with NON_POSITIVE_PIVOT; a factorization that
+has already failed keeps its status and gets no coefficients. An application is
 ``degree`` kernels with one thread per particle: the first z = c_0 D^-1 r, each further one fuses the residual update
 with A, the next direction and its addition to z. D^-1 is applied with the block Jacobi factors in the arithmetic of
 block Jacobi, and D v as L (L^T v).

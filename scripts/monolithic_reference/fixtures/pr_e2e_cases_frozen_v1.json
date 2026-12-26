@@ -513,7 +513,7 @@
    },
    "inputs": {
     "scripts/monolithic_reference/fixtures/tet_stress_e1_short40_frozen_v1.json": "8503d094cf804f7bffb18abfa7dc88f31f1b30a5ce1c54431f506befe961aa7f",
-    "scripts/monolithic_reference/fixtures/tet_preconditioner_method_frozen_v2.json": "b73fb64c94fd7b35cde1d65d71e53f592fcbf2f375575bd882ad35285c0a0ab8",
+    "scripts/monolithic_reference/fixtures/tet_preconditioner_method_frozen_v2.json": "e1dd8c3969155a2a720347528900f72420c95d416969d7ba737afcb0ba7f46e6",
     "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json": "c541831ea2c65e221aa2f9a735935745815ada7035ddfd7d867d0607a9497a5e"
    },
    "gates": {

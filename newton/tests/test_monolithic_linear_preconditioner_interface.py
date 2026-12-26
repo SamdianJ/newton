@@ -125,6 +125,14 @@ def _set_weight(weight: wp.array[Any], value: float):
 
 
 _PIVOT = wp.constant(int(MonolithicLinearStatus.NON_POSITIVE_PIVOT.value))
+_NONFINITE = wp.constant(int(MonolithicLinearStatus.NONFINITE_ITERATION.value))
+
+
+@wp.kernel
+def _escalate_unfactored(factors: wp.array[Any], status: wp.array[int]):
+    lower = factors[wp.tid()]  # One thread per particle.
+    if lower[0, 0] == type(lower[0, 0])(0.0):
+        wp.atomic_max(status, 0, _NONFINITE)
 
 
 @wp.kernel
@@ -167,6 +175,8 @@ class _Violation(_Owning):
       a replayed factor graph keeps the factors of the last eager factorization;
     - ``wrong_code``: raises the error flag to ``NON_POSITIVE_PIVOT`` instead of ``NONFINITE_ITERATION``;
     - ``hides_factor_failure``: its factor clears the status after the actor factors, hiding a failed pivot;
+    - ``escalates_unfactored``: its factor raises the status to ``NONFINITE_ITERATION`` where a particle factor is
+      still zero, so a pivot that never factored reports another code than one with an older factor;
     - ``fp32_drift``: scales its FP32 application by 1.01 (FP64 unchanged).
     """
 
@@ -187,6 +197,10 @@ class _Violation(_Owning):
         super().factor(workspace, tolerance)
         if self.kind == "hides_factor_failure":
             workspace._status.zero_()
+        if self.kind == "escalates_unfactored":
+            wp.launch(
+                _escalate_unfactored, self.factors.size, [self.factors, workspace._status], device=workspace.device
+            )
         if self.kind == "bakes_factor":
             self.calls += 1
             wp.launch(_set_weight, 1, [self.weight, 1.0 / (1.0 + 0.25 * self.calls)], device=workspace.device)
@@ -211,7 +225,7 @@ class _Violation(_Owning):
                 device=device,
             )
             return
-        if self.kind in ("stale_factor_graph", "hides_factor_failure", "wrong_code"):
+        if self.kind in ("stale_factor_graph", "hides_factor_failure", "escalates_unfactored", "wrong_code"):
             super().apply(r, z, state=state, error=error)
             if self.kind == "wrong_code" and state is not None:
                 wp.launch(_recode, 1, [error], device=device)
@@ -261,6 +275,7 @@ VIOLATIONS = {
     "stale_factor_graph": {"graph"},
     "wrong_code": {"nonfinite"},
     "hides_factor_failure": {"factor_failure"},
+    "escalates_unfactored": {"factor_failure"},
 }
 """The contract checks each control fails; ``owning`` breaks nothing (its factor checks compare owned storage)."""
 

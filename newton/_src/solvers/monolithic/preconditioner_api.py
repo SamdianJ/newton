@@ -25,7 +25,9 @@ the diagonal. A particle block preconditioner provides
   reads, allocation or host scalars that change between factorizations. The same input gives the same
   factors bit for bit. A failure sets ``workspace._status`` with ``wp.atomic_max`` to ``NON_POSITIVE_PIVOT``
   or ``NONFINITE_ITERATION`` (``MonolithicLinearStatus``), which the regularization ladder reads; it never
-  falls back to block Jacobi;
+  falls back to block Jacobi. A factorization that has already failed (``workspace._status`` nonzero on entry,
+  for example a particle pivot whose factor was never written and is still zero) keeps its status: the method
+  may skip its work but does not change the code, so the report does not depend on the factor history;
 - ``apply(r, z, *, state=None, error=None)``: ``z = M^-1 r`` on the particle rows. It reads only the particle
   rows of ``r``, writes only the particle rows of ``z`` and does not depend on their previous content. With
   ``state`` it runs inside the masked production PCG: it does nothing while ``state[0].enabled`` is zero and
