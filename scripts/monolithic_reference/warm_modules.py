@@ -27,7 +27,9 @@ import time
 # Modules some of whose CUDA launches use another block size than wp.launch's default; Warp builds a module once per
 # block size, so each of these sizes is loaded too (module name -> extra block sizes).
 EXTRA_CUDA_BLOCK_DIMS = {
+    "newton._src.solvers.monolithic.cable_preconditioner": (128,),  # the apply kernels: APPLY_THREADS
     "newton._src.solvers.monolithic.preconditioner": (32,),  # _factor_q_columns: one warp per q column
+    "newton._src.solvers.monolithic.tet_projection": (32,),  # project_smith_elements: one warp per element
     "newton._src.solvers.monolithic.tet_sgs_preconditioner": (32,),  # _sweep_color: one warp per particle
 }
 

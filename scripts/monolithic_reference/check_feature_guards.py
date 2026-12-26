@@ -64,6 +64,7 @@ TOP_KEYS = {"version", "note", "features"}
 FEATURE_KEYS = {"id", "stage", "unit", "pr", "daily", "weekly", "extra", "exempt", "known_failures"}
 JOB_KEYS = {"job", "inputs", "command", "assets", "expected_s", "default_inputs", "gate_binding", "pending_assets"}
 EXTRA_KEYS = JOB_KEYS | {"role", "open_items"}
+METHOD_RUNNERS = ("run_tet_stress",)  # the runners that take --preconditioner and --method
 VERDICT = "{output}/verdict.json"  # the feature_verdict record every feature job writes; the CI reads only it
 OPEN_ITEM = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)+")
 
@@ -238,12 +239,61 @@ def _job_problems(label, tier, job, tracked, asset_paths):
     return found
 
 
-def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_tier=None):
+def _method_problems(label, job, methods):
+    """Problems of a feature job against the method files its pr cases run ({path: preconditioner object}): every
+    runner step runs the method and the verdict checks the preconditioner, so the job cannot run block Jacobi under
+    the feature's name (P10d PR3 review 2: the daily job of an SGS feature had no iteration gate, and its verdict
+    bound source, precision and device only)."""
+    found, name = [], job.get("job")
+    command = job.get("command") if isinstance(job.get("command"), list) else []
+    steps = [s for s in command if isinstance(s, list) and s and all(isinstance(a, str) for a in s)]
+    inputs = job.get("inputs") if isinstance(job.get("inputs"), list) else []
+
+    def value(step, flag):
+        return step[step.index(flag) + 1] if flag in step[:-1] else None
+
+    def same(text, option):
+        try:
+            return text is not None and json.loads(text) == option
+        except ValueError:
+            return False
+
+    for path, option in methods.items():
+        spelled = json.dumps(option)
+        if path not in inputs:
+            found.append(f"{label}: job {name} does not list its pr method {path} as an input")
+        runs = [i for i, s in enumerate(steps) if s[0] in METHOD_RUNNERS]
+        if not runs:
+            found.append(f"{label}: job {name} has no {'/'.join(METHOD_RUNNERS)} step running its pr method {path}")
+        for index in runs:
+            if value(steps[index], "--method") != path or not same(value(steps[index], "--preconditioner"), option):
+                found.append(f"{label}: job {name} step {index} must pass --preconditioner {spelled} --method {path}")
+        verdicts = [s for s in steps if s[0] == "feature_verdict"]
+        if verdicts and not same(value(verdicts[-1], "--expect-preconditioner"), option):
+            found.append(f"{label}: job {name} feature_verdict must pass --expect-preconditioner {spelled}")
+    return found
+
+
+def pr_case_methods(manifest):
+    """{case key: {"path", "preconditioner"}} of the pr-e2e manifest's cases whose method file names a particle
+    preconditioner (the tet-stress cases; the contact and cloth method files configure other things)."""
+    methods = {}
+    for case in manifest.get("cases", []):
+        if case.get("method"):
+            option = json.loads((ROOT / case["method"]).read_text()).get("preconditioner")
+            if isinstance(option, dict):
+                methods[f"{case['id']}/{case['precision']}"] = {"path": case["method"], "preconditioner": option}
+    return methods
+
+
+def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_tier=None, pr_methods=None):
     """(per-feature summary lines, problem lines) of a registry against the collected test ids ({device: ids}; a
     device absent from ``collected`` is not checked), the pr-e2e manifest keys, the tracked repository paths, the
-    paths of the asset manifest and the ids the unit tier does not run ({device: ids}: slow or expected skips)."""
+    paths of the asset manifest, the ids the unit tier does not run ({device: ids}: slow or expected skips) and the
+    method files of the pr cases that run one (``pr_case_methods``)."""
     summary, found = [], []
     not_in_unit_tier = not_in_unit_tier or {}
+    pr_methods = pr_methods or {}
     features = registry.get("features") if isinstance(registry, dict) else None
     if not isinstance(registry, dict) or registry.get("version") != 1 or not isinstance(features, list) or not features:
         return summary, ["the registry needs version 1 and a non-empty features list"]
@@ -329,6 +379,14 @@ def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_ti
                 found.append(f"{label}: extra {job.get('job')} open_items must be open-item ids")
             elif job.get("role") == "diagnostic" and not items:
                 found.append(f"{label}: extra {job.get('job')} is diagnostic without an open item saying why")
+        methods = {
+            pr_methods[c]["path"]: pr_methods[c]["preconditioner"]
+            for c in cases
+            if isinstance(c, str) and c in pr_methods
+        }
+        for job in [feature.get("daily"), feature.get("weekly"), *extras]:
+            if methods and isinstance(job, dict):
+                found += _method_problems(label, job, methods)
         guarded["daily"] = feature.get("daily") is not None
         for tier in TIERS:
             if not guarded[tier] and tier not in exempt:
@@ -397,12 +455,13 @@ def main(argv=None):
         before = base_registry(args.base) if args.base else None
         asset_paths = asset_manifest_paths()
         collected, excluded = collected_ids(), not_in_unit_tier()
+        methods = pr_case_methods(manifest)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"check_feature_guards: {error}", file=sys.stderr)
         return 2
     pr_cases = {f"{c['id']}/{c['precision']}" for c in manifest.get("cases", [])}
     tracked = set(_git("ls-files").stdout.splitlines())
-    summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded)
+    summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded, methods)
     slow_found, unchecked = test_tiers.guard_problems(test_tiers.slow_tests(), collected)
     found += slow_found
     for line in summary:

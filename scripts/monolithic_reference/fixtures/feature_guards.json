@@ -4839,6 +4839,8 @@
       "fp32",
       "--expect-device",
       "cuda:0",
+      "--expect-preconditioner",
+      "{\"method\": \"sgs\", \"sweeps\": 1}",
       "--output",
       "{output}/verdict.json"
      ]
@@ -4979,6 +4981,8 @@
        "fp32",
        "--expect-device",
        "cuda:0",
+       "--expect-preconditioner",
+       "{\"method\": \"sgs\", \"sweeps\": 1}",
        "--output",
        "{output}/verdict.json"
       ]

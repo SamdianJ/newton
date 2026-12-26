@@ -3,9 +3,13 @@
 
 """warm_modules loads every Monolithic kernel module once and names any module that fails to load."""
 
+import ast
+import importlib
 import inspect
+import pkgutil
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import warp as wp
@@ -14,6 +18,47 @@ from scripts.monolithic_reference import warm_modules
 
 
 class TestWarmModules(unittest.TestCase):
+    def test_every_launch_at_another_block_size_is_warmed(self):
+        """Every launch in the Monolithic package that names a block size other than wp.launch's default has its
+        kernel's module at that size in EXTRA_CUDA_BLOCK_DIMS (P10d PR3 review 2: tet_projection and
+        cable_preconditioner were missing). Only the PCG tile products kernel, created per tile size at run time
+        and documented as not warmed, cannot be resolved from the source."""
+        from warp._src.context import Kernel  # noqa: PLC0415
+
+        import newton._src.solvers.monolithic as package  # noqa: PLC0415
+
+        default = inspect.signature(wp.launch).parameters["block_dim"].default
+        missing, unresolved, checked = [], [], 0
+        for info in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
+            module = importlib.import_module(info.name)
+
+            def resolve(node, module=module):
+                if isinstance(node, ast.Constant):
+                    return node.value
+                return getattr(module, node.id, None) if isinstance(node, ast.Name) else None
+
+            for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
+                if not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("launch", "launch_tiled")
+                ):
+                    continue
+                keywords = {k.arg: k.value for k in node.keywords}
+                if "block_dim" not in keywords:
+                    continue
+                kernel = resolve(node.args[0] if node.args else keywords.get("kernel"))
+                size = resolve(keywords["block_dim"])
+                if not isinstance(kernel, Kernel) or not isinstance(size, int):
+                    unresolved.append(info.name)
+                    continue
+                checked += 1
+                if size != default and size not in warm_modules.EXTRA_CUDA_BLOCK_DIMS.get(kernel.module.name, ()):
+                    missing.append(f"{info.name}:{node.lineno} {kernel.module.name} block_dim {size}")
+        self.assertEqual(missing, [])
+        self.assertEqual(unresolved, [f"{package.__name__}.pcg_production"])
+        self.assertGreaterEqual(checked, 5)
+
     def test_modules_are_loaded_with_their_final_hash(self):
         """Every module is loaded after all imports, so its hash at load is the one solver runs build."""
         hashes = {}

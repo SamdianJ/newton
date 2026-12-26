@@ -13,6 +13,7 @@ from unittest import mock
 
 import numpy as np
 
+from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic
 from scripts.monolithic_reference import run_pr_e2e, tt_acceptance
 
 RECIPE = "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json"
@@ -408,6 +409,15 @@ class TestFeatureSwitches(unittest.TestCase):
             bare.write_text(json.dumps({"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs"}}))
             with mock.patch("builtins.print"), self.assertRaisesRegex(ValueError, "is not the case's"):
                 run_pr_e2e._tet_stress({**case, "method": str(bare), "steps": 1}, Path(tmp) / "bare", "cpu", {})
+            # A solver that ignored the option ran block Jacobi under the method's name (P10d PR3 review 2).
+            ignored = mock.patch.object(
+                SolverMonolithic,
+                "preconditioner_config",
+                new_callable=mock.PropertyMock,
+                return_value={"method": "block_jacobi"},
+            )
+            with mock.patch("builtins.print"), ignored, self.assertRaisesRegex(ValueError, "the solver reports"):
+                run_pr_e2e._tet_stress({**case, "steps": 1}, Path(tmp) / "ignored", "cpu", {})
         self.assertEqual((manifests["on"]["preconditioner"], details["on"]["preconditioner"]), (option, option))
         self.assertEqual(manifests["on"]["method_path"], method)
         self.assertEqual(manifests["on"]["method"]["preconditioner"], option)

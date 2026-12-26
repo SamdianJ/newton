@@ -1534,6 +1534,18 @@ class TestTetStressRunnerContract(unittest.TestCase):
                 if recipes[name]["scene"] == "E1":
                     self.assertLessEqual(set(gates["reaction_balance"]["phases"]), names)
         self.assertFalse(list(fixtures.glob("tet_stress_e[12]_*_draft_v*.json")))
+        # The method files the pr cases and daily jobs run: frozen, canonical, spelled as the solver normalizes
+        # them (a file the solver reads differently is an ERROR only when the pr tier runs; P10d PR3 review 2).
+        self.assertFalse(list(fixtures.glob("tet_preconditioner_method_draft_v*.json")))
+        methods = sorted(fixtures.glob("tet_preconditioner_method_frozen_v*.json"))
+        self.assertTrue(methods)
+        for path in methods:
+            with self.subTest(method=path.name):
+                method = json.loads(path.read_text())
+                self.assertEqual(method["status"], "frozen")
+                self.assertTrue(C.CANONICAL_METHOD.fullmatch(f"scripts/monolithic_reference/fixtures/{path.name}"))
+                option = method["preconditioner"]
+                self.assertEqual(preconditioner_api.parse_preconditioner(option).as_dict(), option)
         for scene, waivable in gates["waivable_controls"].items():
             self.assertLessEqual(set(waivable), set(gates["required_controls"][scene]))
             self.assertFalse(set(waivable) & C.TARGET_CONTROLS)
