@@ -1822,6 +1822,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-admittance-hold",
                 "pr-rigid-stack-short",
                 "pr-tet-twist-short",
+                "pr-tet-twist-sgs",
             ),
         )
         self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))

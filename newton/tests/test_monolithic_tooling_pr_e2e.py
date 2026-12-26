@@ -54,7 +54,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 10)
+        self.assertEqual(len(manifest["cases"]), 11)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
@@ -387,7 +387,7 @@ class TestFeatureSwitches(unittest.TestCase):
         per Newton iteration; the preconditioner switch of its control runs block Jacobi without the file; a method
         file without a preconditioner object is refused."""
         recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
-        method = "scripts/monolithic_reference/fixtures/tet_preconditioner_method_draft_v1.json"
+        method = "scripts/monolithic_reference/fixtures/tet_preconditioner_method_frozen_v1.json"
         case = {"id": "tet-twist-method", "precision": "fp32", "steps": 4, "scene": "E1", "recipe": recipe}
         case.update(gates_file="scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json", method=method)
         option = json.loads((run_pr_e2e.ROOT / method).read_text())["preconditioner"]

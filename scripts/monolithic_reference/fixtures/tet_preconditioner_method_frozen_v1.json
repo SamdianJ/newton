@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "description": "P10d PR3 tet preconditioner method (plan section 1, PR3 row): the linearized colored block SGS on the tet particle rows with one sweep. Frozen at P10d PR3 (Claude decision, pending user review; P10d PR-03 section 4.4): on robofinals-005 at 05716e30e (FP32 graph, two repetitions) one sweep has the smaller median step time on E1-80 (30.8 against 31.1 ms; block Jacobi 35.1 ms) and on E2-20k (66.3 against 67.7 ms; block Jacobi 78.4 ms). A change is a new version. The runner passes only the preconditioner object to SolverMonolithic, as the --preconditioner option.",
+  "preconditioner": {
+    "method": "sgs",
+    "sweeps": 1
+  }
+}
