@@ -32,7 +32,7 @@ class ClothInput:
     twist. Either response can stay isotropic: lambda + 2 mu, lambda and mu
     are C11, C12 and C66; alpha + beta, alpha and beta / 2 are B11, B12 and
     B66. ``warp`` is the warp direction at rest, in the coordinates of
-    Model.particle_q: one vector, or one per triangle in the order of
+    the rest shape: one vector, or one per triangle in the order of
     ``triangle_ids``. It is projected onto each triangle, needs no unit
     length, and only the axis matters, not the sign. A strip cut along the
     warp has the small-strain modulus C11 - C12^2 / C22 in N/m. Large strains
@@ -54,6 +54,13 @@ class ClothInput:
     Implicit time steps damp motion on their own, about w dt / 2; see
     ``SolverMonolithic.get_cloth_dissipation`` for the part of these inputs.
 
+    ``rest_positions`` is the stress-free shape [m], one position per vertex of
+    the sheet in the order of their Model indices; ``None`` takes
+    Model.particle_q. With it Model.particle_q is only where the sheet starts
+    and where its fixed vertices are held, so a sheet can start stretched
+    between clamps, folded or draped. Area, mass, contact weights, curvature
+    and ``warp`` belong to the rest shape. Its place in space does not matter.
+
     Shells share the global solve
     with other supported actors. Shape contact and optional experimental
     weighted point-cloud inter/self contact use the same solve.
@@ -71,6 +78,7 @@ class ClothInput:
     membrane_damping: float = 0.0
     bending_damping: float = 0.0
     air_drag: tuple[float, float] = (0.0, 0.0)
+    rest_positions: tuple[tuple[float, float, float], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

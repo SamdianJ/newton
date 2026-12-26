@@ -24,9 +24,9 @@ def scalar_view(array):
 
 #: Errors of one sheet's current geometry, in the order they are reported.
 CLOTH_ERRORS = (
-    "Cloth requires finite nondegenerate reference triangles",
-    "Cloth reference triangle is ill-conditioned",
-    "Cloth reference normals are antiparallel",
+    "Cloth state requires finite nondegenerate triangles",
+    "Cloth state has an ill-conditioned triangle",
+    "Cloth state has an edge folded flat: its normals are antiparallel",
     "Cloth state has collapsed triangles",
 )
 

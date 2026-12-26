@@ -231,6 +231,19 @@ def _warp_directions(value, faces, positions, name):
     return inside / size[:, None]
 
 
+def _rest_shape(value, ids, positions, name):
+    """All positions, with those of the vertices ``ids`` taken from ``value``."""
+    try:
+        rest = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} requires one 3D position per vertex of the sheet") from error
+    if rest.shape != (len(ids), 3) or not np.isfinite(rest).all():
+        raise ValueError(f"{name} requires one finite 3D position for each of the {len(ids)} vertices of the sheet")
+    result = positions.copy()
+    result[ids] = rest
+    return result
+
+
 class _MaterialInputs:
     """Validate once and freeze all material-owned Model data without device work."""
 
@@ -249,7 +262,7 @@ class _MaterialInputs:
         occupied = set() if model.tet_indices is None else set(model.tet_indices.numpy().ravel())
         triangles = np.empty((0, 3), dtype=np.int32) if model.tri_indices is None else model.tri_indices.numpy()
 
-        def common(ids, mass):
+        def common(ids, mass, rest=positions):
             if occupied.intersection(ids):
                 raise ValueError("Tet, cloth and cable particle ownership must be disjoint")
             occupied.update(ids)
@@ -285,7 +298,7 @@ class _MaterialInputs:
                     raise ValueError("Material native hinge stiffness and damping must be zero")
             return {
                 "particle_ids": ids,
-                "positions": positions[ids],
+                "positions": rest[ids],
                 "mass": mass,
                 "fixed": ~dynamic,
                 "world": world[0],
@@ -298,8 +311,11 @@ class _MaterialInputs:
             faces = triangles[face_ids]
             if faces.shape != (len(face_ids), 3) or np.any(faces < 0) or np.any(faces >= len(positions)):
                 raise ValueError("Invalid cloth triangle vertices")
-            stencils, areas = _shell_adjacency(faces, positions)
             label = f"cloth_inputs[{len(self.cloth)}]"
+            rest = positions
+            if item.rest_positions is not None:
+                rest = _rest_shape(item.rest_positions, np.unique(faces), positions, f"{label} rest_positions")
+            stencils, areas = _shell_adjacency(faces, rest)
             orthotropic = {}
             if item.membrane_stiffness is not None:
                 orthotropic["membrane_stiffness"] = _stiffness(item.membrane_stiffness, f"{label} membrane_stiffness")
@@ -342,7 +358,7 @@ class _MaterialInputs:
             ids, local = np.unique(faces, return_inverse=True)
             mass = np.zeros(len(ids))
             np.add.at(mass, local.ravel(), np.repeat(areas * density / 3, 3))
-            fields = common(ids, mass)
+            fields = common(ids, mass, rest)
             fields.update(
                 triangle_ids=face_ids,
                 triangles=faces,
@@ -357,9 +373,11 @@ class _MaterialInputs:
             if orthotropic:
                 fields.update(
                     orthotropic,
-                    warp=_warp_directions(item.warp, faces, positions, f"{label} warp"),
+                    warp=_warp_directions(item.warp, faces, rest, f"{label} warp"),
                     added_stiffness=np.r_[membrane_added, bending_added],
                 )
+            if item.rest_positions is not None:
+                fields["start"] = positions[ids]
             damping = _damping(item, label)
             if damping.any():
                 fields["damping"] = damping

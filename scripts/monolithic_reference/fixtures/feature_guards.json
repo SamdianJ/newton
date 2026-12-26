@@ -4632,6 +4632,42 @@
      "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
     }
    }
+  },
+  {
+   "id": "cloth-rest-shape",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothRestShape.test_same_shape_changes_nothing",
+     "TestClothRestShape.test_contact_weights_follow_the_rest_shape",
+     "TestClothRestShape.test_inputs",
+     "TestClothRestShape.test_usd_names_the_rest_shape",
+     "TestClothRestShape.test_self_contact_exclusion_follows_the_rest_shape",
+     "TestClothRestShape.test_reading_the_forces_changes_no_solution",
+     "TestClothRestShape.test_errors_name_the_start",
+     "TestClothRestShape.test_a_degenerate_triangle_has_no_forces",
+     "TestClothRestShape.test_stretched_start_cpu",
+     "TestClothRestShape.test_moved_start_is_at_rest_cpu",
+     "TestClothRestShape.test_clamps_balance_the_sheet_cpu"
+    ],
+    "cuda": [
+     "TestClothRestShape.test_stretched_start_cuda_0",
+     "TestClothRestShape.test_moved_start_is_at_rest_cuda_0",
+     "TestClothRestShape.test_clamps_balance_the_sheet_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "an input that changes the reference data of the elements; the kernels are those of the pr cases cloth-orthotropic-short and cloth-swing-short",
+     "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
+    },
+    "daily": {
+     "reason": "its E2E is the tensile tests of cloth-calibration (P13 PR8b), which start stretched and read the clamp forces",
+     "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
+    }
+   }
   }
  ]
 }

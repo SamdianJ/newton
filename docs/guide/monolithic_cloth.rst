@@ -24,6 +24,30 @@ For an isotropic plane-stress material, a convenient small-strain mapping is
 ``mu=E*h/(2*(1+nu))``, ``lambda=E*h*nu/(1-nu**2)``,
 ``alpha=lambda*h**2/12`` and ``beta=2*mu*h**2/12``.
 
+Rest shape and clamps
+---------------------
+
+``Model.particle_q`` is the shape without stress unless the input has its own::
+
+    SolverMonolithic.ClothInput(
+        ...,
+        rest_positions=flat,  # [m], one per vertex, in the order of the Model indices
+    )
+
+The sheet then starts at ``Model.particle_q`` and pulls toward ``flat``: stretched between
+clamps, folded or draped. Set the particle masses from the areas of the rest shape. Its
+place and orientation do not matter, but ``warp`` refers to its coordinates. The start may
+have no collapsed triangle and no edge folded flat, and one with much strain needs small
+first steps.
+
+A vertex without mass is held at its place in ``Model.particle_q``.
+``solver.get_cloth_clamp_forces(state)`` returns the force [N] that holds each of them in
+the last step, including the weight and the contact forces that act on the vertex itself.
+The sum over one end of a strip is what the load cell of a tensile test reads. In single
+precision its noise is at worst about the membrane stiffness times the rounding of the
+positions: 3e-5 N per vertex for 1 kN/m within 0.5 m of the origin. Read the forces before
+you change ``Model.gravity``, and not after a step with ``last_stats.rolled_back``.
+
 Woven and knitted sheets
 ------------------------
 
@@ -34,7 +58,7 @@ bending or both, and the warp direction::
         triangle_ids=triangles,
         membrane_stiffness=(C11, C22, C12, C66),  # [N/m]
         bending=(B11, B22, B12, B66),  # [N m]
-        warp=(1.0, 0.0, 0.0),  # in the coordinates of Model.particle_q
+        warp=(1.0, 0.0, 0.0),  # in the coordinates of the rest shape
         thickness=5e-4,
         surface_density=0.15,
     )

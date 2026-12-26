@@ -168,7 +168,7 @@ def test_failure_names_its_cloth(test, device):
 
 
 def host_error(solver, positions):
-    """The error of the host geometry check that validates the inputs, on one sheet after the other."""
+    """The state error for what the host geometry check of the inputs finds, on one sheet after the other."""
     for obj in solver._materials.cloth:
         faces = {tuple(sorted(face)): index for index, face in enumerate(obj["triangles"])}
         pairs = [
@@ -181,7 +181,8 @@ def host_error(solver, positions):
             with np.errstate(all="ignore"):
                 areas = _shell_geometry(obj["triangles"], positions.astype(float), np.array(pairs).reshape(-1, 2))
         except ValueError as error:
-            return str(error)
+            words = ("nondegenerate", "ill-conditioned", "antiparallel")
+            return CLOTH_ERRORS[next(i for i, word in enumerate(words) if word in str(error))]
         if np.any(areas / obj["areas"] <= 1e-8):
             return "Cloth state has collapsed triangles"
     return None

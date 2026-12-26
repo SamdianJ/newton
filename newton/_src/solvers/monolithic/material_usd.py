@@ -268,6 +268,8 @@ def export_materials_usd(path: str | Path, model: Model, *, cloth_inputs: tuple 
             raise ValueError("Material USD has no attributes for orthotropic cloth")
         if "damping" in item:
             raise ValueError("Material USD has no attributes for cloth damping or air drag")
+        if "start" in item:
+            raise ValueError("Material USD has no attributes for a cloth rest shape apart from its start")
         if not np.all(item["membrane"] == item["membrane"][0]):
             raise ValueError("Material USD version 1 requires uniform cloth membrane")
     stage = Usd.Stage.CreateInMemory()

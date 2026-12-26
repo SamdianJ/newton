@@ -27,6 +27,8 @@ def _append_material_samples(samples, materials, support, append):
         (model.tri_indices.numpy() if model.tri_indices is not None else np.empty((0, 3), dtype=np.int32)),
         model.particle_q.numpy().astype(float),
     )
+    for obj in materials.cloth:
+        rest[obj["particle_ids"]] = obj["positions"]
     particles, angles = actors.maps["particle_to_global"], actors.maps["theta_to_global"]
     used = set()
     edges, coordinates, normals = [], [], []

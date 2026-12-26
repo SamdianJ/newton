@@ -726,7 +726,7 @@ class ContactObjective:
         points = v["particle_q"].astype(self.numpy_dtype)[triangles]
         areas = np.linalg.norm(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1) / 2
         if not np.isfinite(areas).all() or np.any(areas <= 0):
-            raise ValueError("Surface faces must have positive finite rest area")
+            raise ValueError("Surface faces must have a positive finite area in Model.particle_q")
         if np.any(v["shape_body"][shapes] < -1) or np.any(v["shape_body"][shapes] >= model.body_count):
             raise ValueError("Invalid shape body")
         count = len(triangles) * 3 * len(shapes)

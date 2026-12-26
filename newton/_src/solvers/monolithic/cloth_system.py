@@ -416,47 +416,87 @@ class ClothBatch:
             device=self.device,
         )
 
-    def dissipated_work(self, positions, velocities, dt):
-        """The work [J] that damping and drag took out in the step of ``dt`` that ended with these particle positions
-        and velocities, per sheet: membrane, bending and drag."""
-        source, sheets = self.objective, len(self._parts)
-        if source.damping is None:
-            return np.zeros((sheets, 3))
+    def _of_step(self, positions, velocities, dt, *, elastic):
+        """The dissipation potentials and the residuals per face, elastic terms included or not, of the step of ``dt``
+        that ended with these particle positions and velocities. The arrays of the solve stay as they are."""
+        source = self.objective
         end, velocity = (wp.zeros_like(self.step) for _ in range(2))
         for particles, vertices in ((positions, end), (velocities, velocity)):
             wp.launch(_gather, self.ids.size, [particles, self.ids, vertices], device=self.device)
         step = velocity.numpy().astype(float) * dt
         start = end.numpy().astype(float) - step
-        values, flags = wp.zeros_like(source.dissipation), wp.zeros_like(source.flags)
-        wp.launch(
-            source.damping_kernel,
-            source.stencils.shape[0],
-            [
-                wp.array(start, dtype=self.step.dtype, device=self.device),
-                wp.array(step, dtype=self.step.dtype, device=self.device),
-                source.stencils,
-                source.transforms,
-                source.areas,
-                source.materials,
-                source.added,
-                source.damping,
-                wp.array([dt], dtype=self.dtype, device=self.device),
-                source.owners,
-                False,
-                False,
-                values,
-                wp.zeros_like(source.residual),
-                wp.zeros_like(source.rounding),
-                source.tangent,
-                flags,
-                flags,
-            ],
-            device=self.device,
-        )
-        work = np.zeros((sheets, 3))
-        # The potentials are quadratic and, for the drag, cubic in the rates.
-        np.add.at(work, source.owners.numpy(), values.numpy().astype(float) * (2.0, 2.0, 3.0))
+        start, step = (wp.array(a, dtype=self.step.dtype, device=self.device) for a in (start, step))
+        residual, rounding = wp.zeros_like(source.residual), wp.zeros_like(source.rounding)
+        flags, values = wp.zeros_like(source.flags), None
+        geometry = [start, step, source.stencils, source.transforms]
+        if elastic:
+            outputs = [wp.zeros_like(source.energy), residual, rounding, source.tangent, flags, flags]
+            wp.launch(
+                source.kernel,
+                source.stencils.shape[0],
+                [
+                    *geometry,
+                    source.curvature0,
+                    source.areas,
+                    source.materials,
+                    source.added,
+                    source.owners,
+                    False,
+                    False,
+                    False,
+                    *outputs,
+                ],
+                device=self.device,
+            )
+        if source.damping is not None:
+            values = wp.zeros_like(source.dissipation)
+            wp.launch(
+                source.damping_kernel,
+                source.stencils.shape[0],
+                [
+                    *geometry,
+                    source.areas,
+                    source.materials,
+                    source.added,
+                    source.damping,
+                    wp.array([dt], dtype=self.dtype, device=self.device),
+                    source.owners,
+                    False,
+                    False,
+                    values,
+                    residual,
+                    rounding,
+                    source.tangent,
+                    flags,
+                    flags,
+                ],
+                device=self.device,
+            )
+        broken = np.flatnonzero(flags.numpy())
+        if len(broken):
+            raise ValueError(f"cloth_inputs[{broken[0]}] has a degenerate triangle in this step")
+        return values, residual
+
+    def dissipated_work(self, positions, velocities, dt):
+        """The work [J] that damping and drag took out in the step of ``dt`` that ended with these particle positions
+        and velocities, per sheet: membrane, bending and drag."""
+        work = np.zeros((len(self._parts), 3))
+        if self.objective.damping is not None:
+            values, _ = self._of_step(positions, velocities, dt, elastic=False)
+            # The potentials are quadratic and, for the drag, cubic in the rates.
+            np.add.at(work, self.objective.owners.numpy(), values.numpy().astype(float) * (2.0, 2.0, 3.0))
         return work
+
+    def held_forces(self, positions, velocities, dt, gravity, contact):
+        """The particles that are fixed and the forces [N] that hold them against the sheet, its weight and the forces
+        ``contact`` on all particles, in the step of ``dt`` that ended with these positions and velocities."""
+        _, residual = self._of_step(positions, velocities, dt, elastic=True)
+        ids, held = self.ids.numpy(), self.fixed.numpy() != 0
+        stencils = self.objective.stencils.numpy()
+        inside, present = np.zeros((len(ids), 3)), stencils >= 0
+        np.add.at(inside, stencils[present], residual.numpy().astype(float).reshape(-1, 6, 3)[present])
+        weight = self.mass.numpy().astype(float)[:, None] * np.asarray(gravity, dtype=float)[self.worlds.numpy()]
+        return ids[held], (inside - weight - np.asarray(contact, dtype=float)[ids])[held]
 
     def rebuild_tangent(self, exact):
         """Form the element tangents of the last evaluated configuration again, in the given form."""

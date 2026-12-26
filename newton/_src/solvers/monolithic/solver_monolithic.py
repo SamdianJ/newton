@@ -1116,8 +1116,8 @@ class SolverMonolithic(SolverBase):
         implicit time step: what the mechanical energy balance of the step
         misses beyond these numbers is numerical and vanishes with the step.
 
-        A step that was rolled back leaves the state it started from, so this
-        returns the work of the step before it again: add up only steps whose
+        A step that was rolled back leaves the output state as it was, so this
+        returns the work of an earlier step again: add up only steps whose
         ``last_stats.rolled_back`` is false.
 
         Args:
@@ -1136,6 +1136,51 @@ class SolverMonolithic(SolverBase):
             raise ValueError("No step has published this state, so it has no cloth dissipation")
         work = self._cloth_batch.dissipated_work(state.particle_q, state.particle_qd, float(history.last_dt.numpy()[0]))
         return tuple(dict(zip(("membrane", "bending", "drag"), map(float, row), strict=True)) for row in work)
+
+    def get_cloth_clamp_forces(self, state):
+        """Return the forces that hold the fixed cloth vertices in the last step [N].
+
+        .. experimental::
+
+            This method may change without notice.
+
+        The clamp balances the elastic and viscous forces of the sheet, its
+        air drag, the weight of the vertex and the contact forces on it. The
+        forces that the state's ``particle_f`` applies to fixed vertices are
+        not included. Together with the weight and the contact forces, the
+        clamp forces of a sheet at rest add up to zero. Single precision
+        resolves a force only down to the membrane stiffness times the
+        rounding of the positions, at worst about 3e-5 N for 1 kN/m within
+        0.5 m of the origin.
+
+        The weight is that in ``Model.gravity`` now: read the forces before
+        gravity changes. A step that was rolled back leaves the output state
+        as it was, so this returns the forces of an earlier step again; see
+        ``last_stats.rolled_back``.
+
+        Args:
+            state: The state the step published; one that no step has
+                published is refused.
+
+        Returns:
+            An array of shape (particle_count, 3), zero for all particles that
+            are not fixed vertices of a cloth input.
+        """
+        history = self._states.validate(state)
+        forces = np.zeros((self.model.particle_count, 3))
+        if self._cloth_batch is None:
+            return forces
+        if not history.force_valid.numpy()[0]:
+            raise ValueError("No step has published this state, so it has no clamp forces")
+        ids, held = self._cloth_batch.held_forces(
+            state.particle_q,
+            state.particle_qd,
+            float(history.last_dt.numpy()[0]),
+            self.model.gravity.numpy(),
+            history.contact_particle_force.numpy(),
+        )
+        forces[ids] = held
+        return forces
 
     def get_cable_contact_diagnostics(self, state):
         """Return experimental cable contact counts, compressive loads [N] and deepest overlaps [m].
