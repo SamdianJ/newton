@@ -14,7 +14,7 @@ from unittest import mock
 import numpy as np
 
 from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic
-from scripts.monolithic_reference import run_pr_e2e, tt_acceptance
+from scripts.monolithic_reference import run_pr_e2e, run_tet_stress, tt_acceptance
 
 RECIPE = "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json"
 CLEAN = {
@@ -418,6 +418,17 @@ class TestFeatureSwitches(unittest.TestCase):
             )
             with mock.patch("builtins.print"), ignored, self.assertRaisesRegex(ValueError, "the solver reports"):
                 run_pr_e2e._tet_stress({**case, "steps": 1}, Path(tmp) / "ignored", "cpu", {})
+
+            # A scene that fails to build has no solver report: the case fails with the builder's error, not as a
+            # mismatch (review 3).
+            def broken(*args, **kwargs):
+                raise RuntimeError("the builder broke")
+
+            builders = dict.fromkeys(run_tet_stress.BUILDERS, broken)
+            with mock.patch("builtins.print"), mock.patch.dict(run_tet_stress.BUILDERS, builders):
+                published, _, failed = run_pr_e2e._tet_stress({**case, "steps": 1}, Path(tmp) / "broken", "cpu", {})
+            self.assertEqual(published, 0)
+            self.assertIn("the builder broke", failed["error"])
         self.assertEqual((manifests["on"]["preconditioner"], details["on"]["preconditioner"]), (option, option))
         self.assertEqual(manifests["on"]["method_path"], method)
         self.assertEqual(manifests["on"]["method"]["preconditioner"], option)

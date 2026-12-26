@@ -281,8 +281,48 @@ class TestRegistryCheck(unittest.TestCase):
             with self.subTest(message=message, command=len(command)):
                 found = problems(command, inputs)
                 self.assertTrue(any(message in p for p in found), found)
-        # A feature whose pr cases run no method file is not checked for one.
+        # A repeated or abbreviated flag is read as argparse reads it: the last one wins (review 3: a second
+        # --preconditioner block_jacobi after the method passed the check and ran block Jacobi).
+        bj = json.dumps({"method": "block_jacobi"})
+        doubled = [*with_method[:-2], "--preconditioner", bj, *with_method[-2:]]
+        abbreviated = [*with_method[:-2], "--precon", bj, *with_method[-2:]]
+        expect_twice = [*verdict[:-2], "--expect-preconditioner", bj, *verdict[-2:]]
+        precision_twice = [*verdict[:-2], "--expect-precision", "fp64", *verdict[-2:]]
+        for command, message in (
+            ([doubled, verdict], "step 0 must pass --preconditioner"),
+            ([abbreviated, verdict], "step 0 must pass --preconditioner"),
+            ([with_method, expect_twice], "--expect-preconditioner"),
+            ([with_method, precision_twice], "--expect-precision fp32 once"),
+        ):
+            with self.subTest(message=message, repeated=command):
+                found = problems(command)
+                self.assertTrue(any(message in p for p in found), found)
+        # A feature whose pr cases run no method file guards the default block Jacobi: its runner steps may name block
+        # Jacobi but no other method (review 3: an SGS switch in a block Jacobi job checked clean).
         self.assertEqual(problems([run, VERDICT_STEP], ("fixtures/g.json",), given={}), [])
+        named = [*run[:4], "--preconditioner", "block_jacobi", *run[4:]]
+        self.assertEqual(problems([named, VERDICT_STEP], ("fixtures/g.json",), given={}), [])
+        for spelled in ("sgs", text, "--preconditioner=sgs"):
+            switched = [
+                *run[:4],
+                *(["--preconditioner", spelled] if not spelled.startswith("--") else [spelled]),
+                *run[4:],
+            ]
+            with self.subTest(switched=spelled):
+                found = problems([switched, VERDICT_STEP], ("fixtures/g.json",), given={})
+                self.assertTrue(any("guard the default block Jacobi" in p for p in found), found)
+        two = {**methods, "case-b/fp32": {"path": "fixtures/n.json", "preconditioner": {"method": "sgs", "sweeps": 2}}}
+        data = registry(
+            **daily(
+                job="stage::fp32::feature/a",
+                inputs=["fixtures/g.json", method],
+                command=[with_method, verdict],
+                assets=[],
+            )
+        )
+        data["features"][0]["pr"] = ["case-a/fp32", "case-b/fp32"]
+        found = cfg.problems(data, COLLECTED, CASES | {"case-b/fp32"}, tracked, ASSETS, SLOW, two)[1]
+        self.assertTrue(any("more than one method file" in p for p in found), found)
 
     def test_extra_jobs(self):
         """Extra jobs (a feature's other stage E2Es) are named under the feature, carry a role and open items, and are

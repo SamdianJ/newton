@@ -271,7 +271,9 @@ def _tet_stress(case, run_dir, device, off):
     if (ran if case.get("method") and "preconditioner" not in off else {"method": ran.get("method")}) != expected:
         raise ValueError(f"tet-stress case {case['id']}: the run's preconditioner {ran} is not the case's {expected}")
     reported = run.manifest.get("solver_preconditioner")
-    if reported != ran:  # the runner's option is what it asked for; the solver's report is what ran
+    # The runner's option is what it asked for; the solver's report is what ran. A scene that failed to build has
+    # no solver to report: its run is a failure with its own error, not a mismatch.
+    if (reported is not None or run.summary["status"] == "COMPLETE") and reported != ran:
         raise ValueError(f"tet-stress case {case['id']}: the solver reports preconditioner {reported}, not {ran}")
     counts = run.summary["publication_counts"]
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
