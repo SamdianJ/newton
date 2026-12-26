@@ -131,7 +131,11 @@ def _coefficients(
     status: wp.array[int],
 ):
     """The Chebyshev coefficients of [lmax / kappa, lmax], lmax = safety * norms[step]: c_0 = 1 / theta, then
-    (rho_j rho_{j-1}, 2 rho_j / delta) for the steps j = 1 .. degree - 1; lmax last."""
+    (rho_j rho_{j-1}, 2 rho_j / delta) for the steps j = 1 .. degree - 1; lmax last. A factorization that already
+    failed keeps its status: a particle pivot that never factored leaves a zero Cholesky factor, whose power steps
+    are not finite, and NONFINITE would replace NON_POSITIVE_PIVOT."""
+    if status[0] != 0:
+        return
     estimate = norms[step]
     if not wp.isfinite(estimate):
         wp.atomic_max(status, 0, _NONFINITE)

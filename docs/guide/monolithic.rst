@@ -731,8 +731,9 @@ degree 5; ``3`` is also accepted) runs a fixed number of Chebyshev steps on the
 same tet-mesh block, preconditioned by its block Jacobi diagonal, from zero. The
 interval of the polynomial ends at 1.05 times a 30-step power estimate of the
 largest eigenvalue, recomputed after every assembly. The degree is odd because
-an odd polynomial stays positive on every eigenvalue, so the preconditioner
-remains symmetric positive definite even when the estimate falls short.
+with an odd degree the polynomial stays positive on every real eigenvalue, so
+the preconditioner remains symmetric positive definite even when the estimate
+falls short or the mesh block is indefinite.
 Articulation, FREE rigid, cloth and cable rows keep their own block
 factors under every method. An unknown method or parameter raises
 ``ValueError`` naming it at construction. Methods other than block Jacobi act on

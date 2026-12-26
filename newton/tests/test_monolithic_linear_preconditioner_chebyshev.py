@@ -145,6 +145,14 @@ class TestTetChebyshevPreconditioner(unittest.TestCase):
         for degree in (*DEGREES, 4):
             with self.subTest(degree=degree):
                 p = _polynomial(mu, cheb.coefficients_reference(lmax, degree), degree)
+                # The recurrence is the Chebyshev residual polynomial, against numpy's T_k (an independent oracle).
+                lmin = lmax / cheb.KAPPA
+                theta, delta = 0.5 * (lmax + lmin), 0.5 * (lmax - lmin)
+                t_k = [0.0] * degree + [1.0]
+                residual = np.polynomial.chebyshev.chebval((theta - mu) / delta, t_k) / np.polynomial.chebyshev.chebval(
+                    theta / delta, t_k
+                )
+                np.testing.assert_allclose(1.0 - mu * p, residual, rtol=1e-10, atol=1e-12)
                 if degree % 2:
                     self.assertGreater(p.min(), 0.0)
                 else:
@@ -360,6 +368,21 @@ def test_factor_failures(test, device):
                 )
                 test.assertEqual(int(status.numpy()[0]), int(expected))
                 np.testing.assert_array_equal(coefficients.numpy(), 7.0)
+        # A factorization that already failed (a pivot that never factored, so the power steps were not finite)
+        # keeps its status and writes no coefficients (P10d PR4 review 1).
+        with test.subTest(precision=precision, estimate="after a failed pivot"):
+            norms = wp.array(np.full(cheb.POWER_STEPS + 1, np.nan), dtype=dtype, device=device)
+            coefficients = wp.full(2 * 5 + 1, 7.0, dtype=dtype, device=device)
+            pivot = int(MonolithicLinearStatus.NON_POSITIVE_PIVOT)
+            status = wp.full(1, pivot, dtype=int, device=device)
+            wp.launch(
+                cheb._coefficients,
+                1,
+                [norms, cheb.POWER_STEPS, 5, dtype(cheb.SAFETY), dtype(cheb.KAPPA), coefficients, status],
+                device=device,
+            )
+            test.assertEqual(int(status.numpy()[0]), pivot)
+            np.testing.assert_array_equal(coefficients.numpy(), 7.0)
 
 
 def test_failed_pivot_climbs_the_ladder(test, device):

@@ -274,9 +274,13 @@ def _diagonal_entry(workspace, row):
 
 def assert_reports_factor_failure(test, workspace):
     """A first particle row with a negative diagonal fails the unregularized factorization with
-    ``NON_POSITIVE_PIVOT``; the workspace then refuses to apply the actor preconditioner (no fallback)."""
+    ``NON_POSITIVE_PIVOT``; the workspace then refuses to apply the actor preconditioner (no fallback). The report
+    does not depend on the factor history: it is the same when the particle Cholesky factors are still the zeros of a
+    new workspace, as for a pivot that never factored (P10d PR4 review 1)."""
     values = workspace.k_global_scalar_bsr.values
     saved, regularization = values.numpy().copy(), workspace._lambda
+    factors = workspace._x_cholesky
+    saved_factors = factors.numpy().copy()
     entry = _diagonal_entry(workspace, int(particle_rows(workspace)[0]))
     try:
         broken = saved.copy()
@@ -285,14 +289,20 @@ def assert_reports_factor_failure(test, workspace):
         test.assertEqual(
             workspace.set_regularization(0.0, generation=workspace._generation).name, "SUCCESS", "lambda = 0 refused"
         )
-        status = workspace.factor_actor_preconditioner(generation=workspace._generation, pivot_tolerance=0.0)
-        test.assertEqual(status, MonolithicLinearStatus.NON_POSITIVE_PIVOT, "a non-positive pivot was not reported")
-        test.assertFalse(workspace._factor_is_current())
-        x = wp.zeros(workspace.layout.scalar_dof_count, dtype=workspace.dtype, device=workspace.device)
-        with test.assertRaisesRegex(ValueError, "refactored"):
-            workspace.preconditioner.matvec(x, x, x, 1.0, 0.0)
+        for history in ("factored", "never factored"):
+            if history == "never factored":
+                factors.zero_()
+            status = workspace.factor_actor_preconditioner(generation=workspace._generation, pivot_tolerance=0.0)
+            test.assertEqual(
+                status, MonolithicLinearStatus.NON_POSITIVE_PIVOT, f"a non-positive pivot was not reported ({history})"
+            )
+            test.assertFalse(workspace._factor_is_current())
+            x = wp.zeros(workspace.layout.scalar_dof_count, dtype=workspace.dtype, device=workspace.device)
+            with test.assertRaisesRegex(ValueError, "refactored"):
+                workspace.preconditioner.matvec(x, x, x, 1.0, 0.0)
     finally:
         values.assign(saved)
+        factors.assign(saved_factors)
         refactor(workspace, regularization)
 
 
