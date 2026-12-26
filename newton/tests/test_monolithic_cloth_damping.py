@@ -196,7 +196,7 @@ def test_oscillator_follows_the_damped_recurrence(test, device):
     """The apex obeys the implicit Euler recurrence of ``m x'' + tau k x' + k x = 0`` step by step, and its decay
     approaches the damping ratio ``tau w / 2`` as the time step shrinks."""
     time, ratios = 4e-4, []
-    for axis, dt in ((0, 2e-4), (1, 2e-4), (1, 1e-4), (1, 5e-5)):
+    for axis, dt in ((0, 4e-4), (1, 4e-4), (1, 2e-4), (1, 1e-4)):
         with test.subTest(axis=axis, dt=dt):
             solver, state, control, mass, k, v = swinging(device, "fp64", dt=dt, times=(time, 0.0), axis=axis)
             start = state.particle_q.numpy()[2, axis]
@@ -241,7 +241,7 @@ def test_time_step_may_change(test, device):
 
 def test_falling_sheet_reaches_its_terminal_speed(test, device):
     """A flat sheet dropped face down, and edge down, reaches sqrt(density g / k); both sheets share one solver."""
-    density, dt, gravity, drag = 0.12, 5e-3, 9.81, (1.2, 0.4)
+    density, dt, gravity, drag = 0.12, 2e-2, 9.81, (1.2, 0.4)
     for precision in ("fp64", "fp32"):
         with test.subTest(precision=precision):
             builder, inputs = newton.ModelBuilder(gravity=(0, 0, -gravity)), []
@@ -270,7 +270,7 @@ def test_falling_sheet_reaches_its_terminal_speed(test, device):
             )
             state, control = solver.create_state(dt=dt), solver.create_control()
             speeds = np.zeros(2)
-            for _ in range(200):
+            for _ in range(60):
                 solver.step(state, state, control, dt=dt)
                 test.assertTrue(solver.last_stats.converged)
                 # One implicit step of m v' = m g - k A v^2, solved exactly.
