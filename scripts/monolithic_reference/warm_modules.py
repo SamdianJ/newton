@@ -29,6 +29,7 @@ import time
 EXTRA_CUDA_BLOCK_DIMS = {
     "newton._src.solvers.monolithic.cable_preconditioner": (128,),  # the apply kernels: APPLY_THREADS
     "newton._src.solvers.monolithic.preconditioner": (32,),  # _factor_q_columns: one warp per q column
+    "newton._src.solvers.monolithic.tet_chebyshev_preconditioner": (256,),  # _norm: one block of NORM_THREADS
     "newton._src.solvers.monolithic.tet_projection": (32,),  # project_smith_elements: one warp per element
     "newton._src.solvers.monolithic.tet_sgs_preconditioner": (32,),  # _sweep_color: one warp per particle
 }

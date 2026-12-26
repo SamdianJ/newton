@@ -726,7 +726,14 @@ couplings to other actors stay out of it, and the vertices are colored once at
 construction so that each color is one parallel solve. ``"sweeps": 2`` runs two
 symmetric sweeps. Both stay symmetric positive definite whenever the diagonal
 blocks are, so a nonpositive pivot raises the regularization as with block
-Jacobi. Articulation, FREE rigid, cloth and cable rows keep their own block
+Jacobi. ``{"method": "chebyshev", "degree": 5}`` (``"chebyshev"`` alone takes
+degree 5; ``3`` is also accepted) runs a fixed number of Chebyshev steps on the
+same tet-mesh block, preconditioned by its block Jacobi diagonal, from zero. The
+interval of the polynomial ends at 1.05 times a 30-step power estimate of the
+largest eigenvalue, recomputed after every assembly. The degree is odd because
+an odd polynomial stays positive on every eigenvalue, so the preconditioner
+remains symmetric positive definite even when the estimate falls short.
+Articulation, FREE rigid, cloth and cable rows keep their own block
 factors under every method. An unknown method or parameter raises
 ``ValueError`` naming it at construction. Methods other than block Jacobi act on
 the dynamic tet particles of one world, so a scene without free tet vertices
