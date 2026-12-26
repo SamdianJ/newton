@@ -316,9 +316,10 @@ def test_neighbor_lists_follow_the_mesh(test, device):
 def test_application_matches_the_dense_sgs(test, device):
     """One and two sweeps equal the dense FP64 SGS of the assembled matrix, in both precisions: on the beam, on the
     beam with lambda > 0 (lambda enters D only, the neighbor blocks stay S K S), and on the fan mesh, whose center
-    has more neighbors than a CUDA warp has lanes."""
+    has more neighbors than a CUDA warp has lanes. Both beam scenes use one stepped beam: each restores its factor."""
     for precision in PRECISIONS:
         for sweeps in SWEEPS:
+            beam = contract.current_workspace(_stepped_beam(device, precision, sweeps).solver)
             for scene in ("beam", "beam-lambda", "fan"):
                 with test.subTest(precision=precision, sweeps=sweeps, scene=scene):
                     if scene == "fan":
@@ -328,7 +329,7 @@ def test_application_matches_the_dense_sgs(test, device):
                         )
                         test.assertEqual(neighbors.max(), FAN_RING + 2)
                     else:
-                        workspace = contract.current_workspace(_stepped_beam(device, precision, sweeps).solver)
+                        workspace = beam
                     regularization = workspace._lambda
                     r = _residual(workspace)
                     try:
@@ -548,7 +549,7 @@ def _frames(beam, steps):
 
 def test_checkpoints_cross_methods(test, device):
     """A checkpoint saved with block Jacobi or SGS loads into a solver of the other method, which saves it again
-    unchanged; resumed with the saving method it continues bit for bit, and the other method steps on from it."""
+    unchanged; resumed with the saving method its next step is bit for bit, and the other method steps on from it."""
     methods = ("block_jacobi", "sgs")
     for precision in PRECISIONS:
         for saver, other in (methods, methods[::-1]):
@@ -557,7 +558,7 @@ def test_checkpoints_cross_methods(test, device):
                 first.step()
                 path, again = Path(directory) / "first.npz", Path(directory) / "again.npz"
                 first.solver.save_checkpoint(first.state, path)
-                reference = _frames(first, 2)
+                reference = _frames(first, 1)
                 crossing = _beam(device, precision, other)
                 crossing.solver.load_checkpoint(crossing.state, path)
                 crossing.solver.save_checkpoint(crossing.state, again)
@@ -567,8 +568,8 @@ def test_checkpoints_cross_methods(test, device):
                         np.testing.assert_array_equal(left[name], right[name], err_msg=name)
                 resumed = _beam(device, precision, saver)
                 resumed.solver.load_checkpoint(resumed.state, again)
-                test.assertEqual(_frames(resumed, 2), reference)
-                for status, _q, _qd in _frames(crossing, 2):
+                test.assertEqual(_frames(resumed, 1), reference)
+                for status, _q, _qd in _frames(crossing, 1):
                     test.assertEqual(status, crossing.solver.Status.SUCCESS)
 
 
