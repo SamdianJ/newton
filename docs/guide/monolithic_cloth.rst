@@ -119,6 +119,37 @@ have either sign in one step.
 Bending damping reads the same curvature as the bending stiffness and depends on the mesh
 in the same way. USD export has no attributes for these inputs and refuses them.
 
+Finding the inputs from tests
+-----------------------------
+
+``scripts/monolithic_reference/cloth_calibration.py`` finds bending stiffnesses, bending
+damping and air drag from strips of the cloth clamped level at one end: the reach and the
+drop of the free end at rest, and its track after the strip was held straight and let go.
+Its docstring describes the problem file. What to expect:
+
+- Three strips at rest, cut along the warp, along the weft and at 45 degrees, fix the warp,
+  weft and twist stiffnesses. They do not fix the coupling ``B12``: give it, usually as 0.
+  The strip on the bias measures ``B12 + 2*B66``, so half of what ``B12`` is wrong by ends
+  in the twist stiffness.
+- One released strip fixes the damping time and the normal drag. The tangential drag stays
+  open. The tool refuses with an error to return a parameter that the readings leave open.
+- The solver does not know the mass of the air that moves with a sheet: at most about 0.02
+  kg/m^2 for a strip 25 mm wide, a sixth of a light cloth. Without it the release alone
+  gives 40 % too little stiffness and half the damping time. A measured release has to
+  state it as ``air_mass_kg_m2``. A material that misses the readings by three times their
+  error is refused.
+- The standard errors contain the reading errors and the misfit, not the errors of what is
+  given. A free length given 0.5 mm wrong in 80 mm changes the stiffness by 4 % and the
+  damping time by 8 %, and nothing shows it.
+- A drape coefficient checks the result and takes no part in the search.
+
+Clamp such a strip midway between two fixed vertex columns. With the clamp line on the last
+fixed column itself, the free part is half a cell too long and bends too easily, and a
+stiffness fitted on that mesh comes out too large to make up for it: with 20 cells along the
+strip by 10 % for a small drop and by 24 % where the strip hangs down steeply. Midway the
+error is 2 % at most. The stiffnesses found are those of the cloth, not of a mesh: a coarse or
+irregular mesh adds its own error (see above) when it uses them.
+
 Material contact
 ----------------
 

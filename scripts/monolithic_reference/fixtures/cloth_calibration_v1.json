@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 PR8: a light woven cloth found again from three cantilevers and one release.",
+  "gravity_m_s2": 9.81,
+  "truth": {
+    "surface_density_kg_m2": 0.15,
+    "thickness_m": 0.0005,
+    "membrane_N_m": [600.0, 450.0, 60.0, 40.0],
+    "bending_N_m": [1.6e-5, 9e-6, 0.0, 5e-6],
+    "membrane_damping_s": 0.0,
+    "bending_damping_s": 0.01,
+    "air_drag_kg_m3": [0.9, 0.05]
+  },
+  "fit": ["bending.warp", "bending.weft", "bending.twist", "bending_damping", "air_drag.normal"],
+  "start_factors": [[2.0, 2.0, 2.0, 2.0, 2.0], [0.5, 0.5, 0.5, 0.5, 0.5], [3.0, 0.33, 3.0, 0.33, 2.0]],
+  "tests": [
+    {"name": "warp", "kind": "cantilever", "angle_deg": 0, "length_m": 0.05, "width_m": 0.025, "sigma_m": 0.0005, "data": "beam"},
+    {"name": "weft", "kind": "cantilever", "angle_deg": 90, "length_m": 0.045, "width_m": 0.025, "sigma_m": 0.0005, "data": "beam"},
+    {"name": "bias", "kind": "cantilever", "angle_deg": 45, "length_m": 0.045, "width_m": 0.025, "sigma_m": 0.0005, "data": "mesh"},
+    {"name": "warp release", "kind": "release", "angle_deg": 0, "length_m": 0.08, "width_m": 0.025, "sigma_m": 0.0005, "duration_s": 0.4, "rate_hz": 100, "data": "beam"},
+    {"name": "drape", "kind": "drape", "angle_deg": 0, "side_m": 0.3, "support_m": 0.18, "data": "mesh"}
+  ],
+  "data_numerics": {"cells": 40, "drape_cells": 20},
+  "numerics": {
+    "cells": 20,
+    "drape_cells": 10,
+    "drape_starts": 4,
+    "settling_step": 0.05,
+    "release_dt_s": 0.001,
+    "solver": {
+      "friction_velocity_scale": 0.001,
+      "newton_max_iterations": 40,
+      "linear_max_iterations": 3000,
+      "linear_tolerance": 0.001,
+      "publish_policy": "current_iterate"
+    }
+  },
+  "gates": {
+    "bending_error": {"limit": 0.05, "op": "le"},
+    "damping_error": {"limit": 0.1, "op": "le"},
+    "drag_error": {"limit": 0.05, "op": "le"},
+    "start_spread": {"limit": 0.02, "op": "le"},
+    "drape_error": {"limit": 0.03, "op": "le"},
+    "hard_failures": {"limit": 0, "op": "le"},
+    "stopped_steps": {"limit": 0, "op": "le"}
+  }
+}

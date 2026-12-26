@@ -4550,6 +4550,88 @@
     "assets": [],
     "expected_s": null
    }
+  },
+  {
+   "id": "cloth-calibration",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothCalibrationSearch.test_every_start_finds_the_parameters",
+     "TestClothCalibrationSearch.test_standard_error_covers_the_noise",
+     "TestClothCalibrationSearch.test_open_parameters_are_named",
+     "TestClothCalibrationSearch.test_a_search_that_runs_away_is_an_error",
+     "TestClothCalibrationSearch.test_no_start_ends_far_from_the_minimum",
+     "TestClothCalibrationSearch.test_a_worse_minimum_is_told_apart",
+     "TestClothStripReference.test_plate_bends_like_a_beam",
+     "TestClothCalibration.test_a_run_without_a_result_is_told_apart",
+     "TestClothCalibration.test_outcomes_of_the_tool",
+     "TestClothStripReference.test_small_loads_give_the_linear_beam",
+     "TestClothStripReference.test_released_strip_swings_like_a_cantilever",
+     "TestClothStripReference.test_released_strip_comes_to_rest_on_the_elastica",
+     "TestClothCalibration.test_closure_finds_the_truth",
+     "TestClothCalibration.test_wrong_data_fail_only_the_damping",
+     "TestClothCalibration.test_drape_mesh",
+     "TestClothCalibration.test_bad_problems_are_named",
+     "TestClothCalibration.test_values_are_set_in_a_copy",
+     "TestClothCalibrationSearch.test_a_search_that_does_not_end_is_an_error",
+     "TestClothStripReference.test_chain_keeps_its_energy",
+     "TestClothStripReference.test_released_strip_does_not_depend_on_the_cells",
+     "TestClothCalibration.test_only_the_acceptance_configuration_passes",
+     "TestClothCalibration.test_gates_take_the_worst_of_their_group",
+     "TestClothCalibration.test_beam_readings",
+     "TestClothCalibration.test_cells_and_time_steps_are_extrapolated",
+     "TestClothCalibration.test_stopped_steps_and_rest",
+     "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cpu",
+     "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cpu",
+     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cpu"
+    ],
+    "cuda": [
+     "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cuda_0",
+     "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cuda_0",
+     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cuda_0",
+     "TestClothCalibrationRuns.test_drape_depends_on_the_stiffness_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-calibration",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_calibration_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_calibration",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_calibration_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-calibration",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   },
+   "exempt": {
+    "pr": {
+     "reason": "an offline tool; the solver paths it runs are in the pr cases cloth-orthotropic-short and cloth-swing-short, and a search takes too long for the pr tier",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    }
+   }
   }
  ]
 }
