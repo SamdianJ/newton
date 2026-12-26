@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Find the bending stiffnesses, bending damping and air drag of a cloth from strips clamped level at one end (P13).
+"""Find the stiffnesses, the bending damping and the air drag of a cloth from tests on strips cut from it (P13).
 
     python -m scripts.monolithic_reference.cloth_calibration PROBLEM.json --device cuda:0 --precision fp32 \\
         --use-cuda-graph --output NEW_DIR
 
-Two tests, both with a strip cut at ``angle_deg`` from the warp and clamped with its free length level:
+Three tests, each with a strip cut at ``angle_deg`` from the warp. In the first two it is clamped at one end, with its
+free length level:
 
 - ``cantilever``: the reach and the drop of the free end at rest, ``tip_m = [reach, drop]``;
 - ``release``: the strip is held straight and let go at time 0; the reach and the drop of its free end at ``times_s``,
@@ -14,9 +15,21 @@ Two tests, both with a strip cut at ``angle_deg`` from the warp and clamped with
   air that moves with the strip, per area. A strip of width b that moves broadside in free air carries about
   pi / 4 * 1.2 kg/m^3 * b, a porous one less: 0.02 kg/m^2 at 25 mm, a sixth of a light cloth, and leaving that out
   makes the stiffness found from the release alone 40 % too small. Half of it already costs 18 % and shows in no
-  misfit, so a measured release must give the number, 0 if that is meant.
+  misfit, so a measured release must give the number, 0 if that is meant;
+- ``tension``: the strip is pulled flat between two clamps; ``force_N`` for each of ``strains``, the distance of the
+  clamps over ``length_m``, less one. The strip stays flat here; a real one may wrinkle. The clamps keep it from
+  narrowing, so on the bias it takes a fifth more force than a free one at 0.1 m by 0.04 m. The strains count from
+  the length without force: a strip that hung slack by 0.0005 seems 3 % too soft at strains of 0.005, 0.01 and 0.02,
+  and a misfit shows it only where the forces are read to better than half a percent.
 
-A third one checks the result and takes no part in the search, because a soft sheet can fold in more than one way:
+Pulled strips along the warp, the weft and the bias fix the membrane stiffnesses but for ``membrane.coupling``: a strip
+longer than wide narrows, and what it shows is C11 - C12^2 / C22. One more strip, twice as wide as long, shows C11
+itself and with it the coupling, as well as the forces are read: at C12^2 = 0.04 C11 C22 the standard error of C12 is
+7 % with 1 mN and 21 % with half a percent of the force; at 0.01, as in a stiff weave, 25 % and 64 %, and the second is
+refused. A strip four times as wide as long about halves these. Without one the coupling has to be given. Twice the
+right value makes C11 and C22 3 % too large at 0.01 and 20 % at 0.09; no misfit shows it.
+
+One more checks the result and takes no part in the search, because a soft sheet can fold in more than one way:
 
 - ``drape``: a square sheet of ``side_m`` lies on a square support of ``support_m`` in its middle, with its sides at
   ``angle_deg`` from the warp and the weft. ``coefficient`` is the drape coefficient: the part of the overhang that
@@ -25,23 +38,25 @@ A third one checks the result and takes no part in the search, because a soft sh
   overhang differ by 0.02, as much as 10 % of stiffness.
 
 The problem file (schema ``cloth-calibration/1``, SI) holds the ``tests``, each with ``length_m``, ``width_m``, the
-reading error ``sigma_m`` and its ``source``; the ``material``, whose values are the start of the search for the
-parameters named in ``fit`` and are taken as given for the rest; and the ``numerics``. ``PARAMETERS`` lists the names;
-``fixtures/cloth_calibration_v1.json`` has an example of each. The time step that brings a sheet to rest,
-``settling_step`` in swing times sqrt(L / g) of the overhang L, does not change where that is, but whether the linear
-solve gets there: on 20 cells 0.05 takes a tenth of the work of 0.5.
+reading error ``sigma_m``, or ``sigma_N`` of a force, and its ``source``; the ``material``, whose values are the start
+of the search for the parameters named in ``fit`` and are taken as given for the rest; and the ``numerics``.
+``PARAMETERS`` lists the names; ``fixtures/cloth_calibration_v1.json`` and ``cloth_tension_v1.json`` have an example of
+each. The time step that brings a sheet to rest, ``settling_step`` in swing times sqrt(L / g) of the overhang L, does
+not change where that is, but whether the linear solve gets there: on 20 cells 0.05 takes a tenth of the work of 0.5.
 
 The solver runs every candidate material as its own strips in one model. The search is Levenberg-Marquardt in the
-logarithms of the parameters, from several starts at once. The result is refused
+logarithms of the parameters, with parts of the undamped step beside the damped ones, from several starts at once. The
+result is refused
 
 - with ``NotIdentifiable`` when the reading errors alone leave a parameter uncertain by more than ``MAX_ERROR``;
 - with ``PoorFit`` when the best material misses a test by more than ``MAX_MISFIT`` reading errors: then the cloth does
-  something the model does not, a given value is wrong or ``sigma_m`` is too small;
+  something the model does not, a given value is wrong or the reading error is too small;
+- with ``CoarseMesh`` when the two meshes of a pulled strip differ by more than ``MAX_MESH_CHANGE`` of its force;
 - with ``SearchFailed`` when a start does not end at a minimum.
 
-The standard errors follow from the reading errors and the misfit. They do not know of errors in what is given: a free
-length 0.5 mm off in 80 mm moves the stiffness by 4 % and the damping by 8 % without a visible misfit, and a wrong
-``bending.coupling`` moves the twist stiffness by half its error the other way.
+The standard errors follow from the reading errors and the misfit. They do not know of the error of the cells, nor of
+errors in what is given: a free length 0.5 mm off in 80 mm moves the stiffness by 4 % and the damping by 8 % without a
+visible misfit, and a wrong ``bending.coupling`` moves the twist stiffness by half its error the other way.
 
 A source ``{"kind": "simulation", "cell_m": h}`` must have cells well below those of the calibration, or the search
 would only find the errors of its own mesh again. ``cell_m`` is the finer one if it was extrapolated from two meshes.
@@ -54,6 +69,14 @@ What the discretization would otherwise put into the parameters:
   with the second;
 - strips run on two meshes, ``cells`` along the strip and half as many, and are extrapolated to vanishing cells. On the
   bias the error falls more slowly than with the square, which leaves up to 0.2 % of the drop;
+- pulled strips have ``tension_cells``, each of four triangles: with two, the yarns of a strip on the bias cannot turn,
+  which on 10 cells makes it 40 % stiffer. The stress is singular at the corners of the clamps, so the error falls with
+  the first power of the cell. After the extrapolation 20 cells leave 0.1 % of the force along the warp and the weft and
+  up to 1 % on the bias. Cut between them, a cloth with C66 = C11 / 60 is off by 2 % and one with C11 / 450 by 25 %. The
+  error was below the change from one mesh to the other in every case tried. ``mesh_change`` of a test is that change;
+- the coupling comes from the small difference of two strips and gets fifty times the error of each at
+  C12^2 = 0.04 C11 C22: together 1.5 % on 20 cells and 0.6 % on 40. ``mesh_change`` does not see that, so run once more
+  with twice the cells to know it;
 - releases run with three time steps, ``release_dt_s``, twice and four times that, and are extrapolated to a vanishing
   one: a step h damps about as much as a relaxation time of h.
 
@@ -68,7 +91,6 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-import warp as wp
 from newton.solvers.experimental.monolithic import SolverMonolithic
 
 import newton
@@ -94,7 +116,13 @@ PARAMETERS = {
 }
 #: The largest root mean square of what a test misses by, in reading errors.
 MAX_MISFIT = 3.0
-KINDS = ("cantilever", "release", "drape")
+#: The largest change of the force of a pulled strip from one mesh to the other, as a part of it.
+MAX_MESH_CHANGE = 0.05
+#: The largest strain of a pulled strip: the law is one for small strains, and percents are a likely mistake.
+MAX_STRAIN = 0.2
+#: The first three are strips.
+KINDS = ("cantilever", "release", "tension", "drape")
+STRIPS = KINDS[:3]
 #: What a step can end as. One that stops on the way to rest does not enter a reading: the rest takes converged steps.
 LABELS = ("CONVERGED", "STOPPED_ACCEPTED", "STOPPED_SETTLING")
 #: The largest standard error of the logarithm of a parameter that counts as found.
@@ -110,6 +138,8 @@ CLOSE = 1e-2
 SETTLING_TIME = 1.0
 #: A simulated source needs cells this many times smaller than those of the calibration.
 FINER = 1.5
+#: The time step that brings a pulled strip to rest at once, in the times a wave of its least stiffness needs along it.
+PULL_STEP = 100.0
 
 
 class NotIdentifiable(ValueError):
@@ -127,9 +157,17 @@ class SearchFailed(RuntimeError):
 class PoorFit(ValueError):
     """The best material does not reproduce the tests; ``result`` holds what was found."""
 
+    status = "POOR_FIT"
+
     def __init__(self, message, result):
         super().__init__(message)
         self.result = result
+
+
+class CoarseMesh(PoorFit):
+    """The forces of the material found still change with the cells."""
+
+    status = "COARSE_MESH"
 
 
 def cell_size(length, cells):
@@ -149,6 +187,21 @@ def strip_mesh(length, width, cells):
     points = np.array([(a, b, 0.0) for b in np.linspace(-width / 2, width / 2, across + 1) for a in x])
     corners = np.array([j * len(x) + i for j in range(across) for i in range(cells + 1)])
     return points, _split(corners, len(x)), points[:, 0] < cell
+
+
+def tension_mesh(length, width, cells, finer=1):
+    """Rest points [m] and triangles of a strip between two clamps, and which of its vertices are fixed: the columns
+    at both ends. Four triangles meet in the middle of each cell. ``finer`` cells take the place of each, in both
+    directions."""
+    across, cells = finer * max(1, round(width / length * cells)), finer * cells
+    x = np.linspace(0, length, cells + 1)
+    points = np.array([(a, b, 0.0) for b in np.linspace(-width / 2, width / 2, across + 1) for a in x])
+    a = np.array([j * len(x) + i for j in range(across) for i in range(cells)])
+    corners = np.stack([a, a + 1, a + 1 + len(x), a + len(x)], axis=1)
+    middle = len(points) + np.arange(len(corners))
+    faces = np.stack([np.stack([corners[:, k], corners[:, k - 3], middle], axis=1) for k in range(4)], axis=1)
+    points = np.concatenate([points, points[corners].mean(axis=1)])
+    return points, faces.reshape(-1, 3), (points[:, 0] == 0) | (points[:, 0] == length)
 
 
 def drape_mesh(side, support, cells):
@@ -180,36 +233,41 @@ def _split(corners, stride):
 
 
 class ClampedScene:
-    """Sheets in one solver, each held level by its fixed vertices, flat and at rest at the start.
+    """Sheets in one solver, each held level by its fixed vertices, flat and still at the start.
 
     They share the place at the origin, where single precision is best; without cloth contact none feels another.
     """
 
     def __init__(self, sheets, *, cells, gravity, solver, device="cpu", precision="fp64", use_cuda_graph=False):
-        """``sheets``: a test, a material and a seed of the dents in the sheet at the start (None: flat) for each."""
-        builder, inputs, self.reads, starts = newton.ModelBuilder(gravity=(0, 0, -gravity)), [], [], []
-        for test, material, seed in sheets:
+        """``sheets``: for each a test, a material and how it starts: a drape with the seed of its dents (None: flat),
+        a pulled strip with its strain. Pulled strips take ``cells`` as the last two arguments of
+        :func:`tension_mesh`."""
+        builder, inputs, self.reads = newton.ModelBuilder(gravity=(0, 0, -gravity)), [], []
+        starts, places, masses, corners, first, triangle = [], [], [], [], 0, 0
+        for test, material, at in sheets:
             if test["kind"] == "drape":
                 points, faces, fixed, reads = drape_mesh(test["side_m"], test["support_m"], cells)
+            elif test["kind"] == "tension":
+                points, faces, fixed = tension_mesh(test["length_m"], test["width_m"], *cells)
+                reads = np.flatnonzero(points[:, 0] == test["length_m"])
             else:
                 points, faces, fixed = strip_mesh(test["length_m"], test["width_m"], cells)
                 reads = np.flatnonzero(np.isclose(points[:, 0], test["length_m"], atol=1e-6))
             # The solver compares the masses with those of the rest positions it holds, in single precision.
             points = points.astype(np.float32).astype(float)
-            density, first, triangle = material["surface_density_kg_m2"], builder.particle_count, builder.tri_count
+            density = material["surface_density_kg_m2"]
             edges = points[faces[:, 1:]] - points[faces[:, :1]]
             area = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1) / 2
             mass = np.where(fixed, 0.0, np.bincount(faces.ravel(), np.repeat(area * density / 3, 3)))
-            for point, value in zip(points, mass, strict=True):
-                builder.add_particle(wp.vec3(*point), wp.vec3(), float(value))
-            for face in faces:
-                builder.add_triangle(
-                    *(int(first + n) for n in face), tri_ke=0, tri_ka=0, tri_kd=0, tri_drag=0, tri_lift=0
-                )
-            start = points.copy()
-            if seed is not None:
-                dents = np.random.default_rng(seed).standard_normal(len(points))
+            start, rest = points.copy(), None
+            if test["kind"] == "tension":
+                rest, start[:, 0] = points, points[:, 0] * (1 + at)
+            elif at is not None:
+                dents = np.random.default_rng(at).standard_normal(len(points))
                 start[~fixed, 2] += 0.2 * np.sqrt(area.mean()) * dents[~fixed]
+            places.append(points if rest is None else start)
+            masses.append(mass)
+            corners.append(first + faces)
             starts.append(start)
             self.reads.append(first + reads)
             angle = np.radians(test["angle_deg"])
@@ -224,8 +282,13 @@ class ClampedScene:
                     membrane_damping=material["membrane_damping_s"],
                     bending_damping=material["bending_damping_s"],
                     air_drag=tuple(material["air_drag_kg_m3"]),
+                    rest_positions=rest,
                 )
             )
+            first, triangle = first + len(points), triangle + len(faces)
+        places, corners, none = np.concatenate(places), np.concatenate(corners), [0.0] * triangle
+        builder.add_particles(places.tolist(), np.zeros_like(places).tolist(), np.concatenate(masses).tolist())
+        builder.add_triangles(*corners.T, tri_ke=none, tri_ka=none, tri_kd=none, tri_drag=none, tri_lift=none)
         self.solver = SolverMonolithic(
             builder.finalize(device=device),
             cloth_inputs=inputs,
@@ -274,6 +337,20 @@ class ClampedScene:
                 return q
         raise RuntimeError(f"The sheets did not come to rest in {steps} steps")
 
+    def pull(self, dt, *, close=1e-4, steps=20):
+        """The force [N] on the far clamp of every strip along it, once a step changes none by more than ``close`` of
+        it."""
+        state, last = self.solver.create_state(dt=dt, source=self.source), None
+        for _ in range(steps):
+            self._step(state, dt, "STOPPED_SETTLING")
+            held = self.solver.get_cloth_clamp_forces(state)[:, 0]
+            force = np.array([held[end].sum() for end in self.reads])
+            settled = last is not None and np.all(abs(force - last) <= close * abs(force))
+            if settled and self.solver.last_stats.converged:
+                return force
+            last = force
+        raise RuntimeError(f"The pulled strips did not come to rest in {steps} steps")
+
     def release(self, duration, dt):
         """Times [s] and, per time and strip, the reach and the drop [m]."""
         steps = int(np.ceil(duration / dt - 1e-9))
@@ -296,6 +373,22 @@ def _with_air(material, slower):
         "bending_damping_s": material["bending_damping_s"] / slower,
         "air_drag_kg_m3": [k / slower**2 for k in material["air_drag_kg_m3"]],
     }
+
+
+def _pull(tests, materials, numerics, cells, counts, options):
+    """Per test an array (materials, strains) of the force [N], without extrapolation of the cells."""
+    # The rest does not depend on what damps the motion.
+    still = {"membrane_damping_s": 0.0, "bending_damping_s": 0.0, "air_drag_kg_m3": [0.0, 0.0]}
+    sheets = [(test, {**m, **still}, strain) for test in tests for m in materials for strain in test["strains"]]
+    crossing = max(
+        t["length_m"] * np.sqrt(m["surface_density_kg_m2"] / min(m["membrane_N_m"][i] for i in (0, 1, 3)))
+        for t, m, _ in sheets
+    )
+    scene = ClampedScene(sheets, cells=cells, gravity=0.0, solver=numerics["solver"], **options)
+    force = scene.pull(PULL_STEP * crossing)
+    _add(counts, scene.counts)
+    ends = np.cumsum([len(materials) * len(test["strains"]) for test in tests])
+    return [part.reshape(len(materials), -1) for part in np.split(force, ends[:-1])]
 
 
 def _run_kind(kind, tests, materials, numerics, cells, gravity, counts, options):
@@ -340,21 +433,28 @@ def _add(counts, more):
         counts[label] = counts.get(label, 0) + count
 
 
-def run_tests(tests, materials, numerics, gravity=9.81, **options):
+def run_tests(tests, materials, numerics, gravity=9.81, *, changes=None, **options):
     """What the solver gives for each test, and the step counts.
 
     A list with an array per test: (materials, readings) for strips, the drape coefficients (materials, starts) for
-    sheets.
+    sheets. ``changes``: a list that is set to the largest change of a force from one mesh to the other, as a part of
+    it, for each pulled strip.
     """
     results, counts = [None] * len(tests), dict.fromkeys(LABELS, 0)
     for kind in KINDS:
         chosen = [i for i, test in enumerate(tests) if test["kind"] == kind]
         if not chosen:
             continue
-        cells = numerics["drape_cells" if kind == "drape" else "cells"]
+        cells = numerics[{"drape": "drape_cells", "tension": "tension_cells"}.get(kind, "cells")]
         arguments = (kind, [tests[i] for i in chosen], materials, numerics)
-        found = _run_kind(*arguments, cells, gravity, counts, options)
-        if kind != "drape":
+        if kind == "tension":
+            coarse, fine = (_pull(*arguments[1:], (cells // 2, finer), counts, options) for finer in (1, 2))
+            found = [2 * a - b for a, b in zip(fine, coarse, strict=True)]
+            if changes is not None:
+                changes[:] = [float(np.abs(b / a - 1).max()) for a, b in zip(fine, coarse, strict=True)]
+        else:
+            found = _run_kind(*arguments, cells, gravity, counts, options)
+        if kind in ("cantilever", "release"):
             coarse = _run_kind(*arguments, cells // 2, gravity, counts, options)
             ratio = (cell_size(1, cells // 2) / cell_size(1, cells)) ** 2
             found = [a + (a - b) / (ratio - 1) for a, b in zip(found, coarse, strict=True)]
@@ -384,7 +484,8 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
 
     Raises:
         NotIdentifiable: If the readings leave a parameter uncertain by more than ``MAX_ERROR``.
-        SearchFailed: If a start has not converged or ran away.
+        SearchFailed: If a start has not converged or ran away, or a reading is not a number. The search does not step
+            to where ``predict`` gives infinite readings.
     """
     x = np.log(np.asarray(starts, dtype=float))
     origin = x.copy()
@@ -394,7 +495,11 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
     offsets = np.concatenate([np.zeros((1, size)), DIFFERENCE * np.eye(size), -DIFFERENCE * np.eye(size)])
 
     def residuals(points):
-        return (np.asarray(predict(np.exp(points))) - values) / errors
+        r = (np.asarray(predict(np.exp(points))) - values) / errors
+        if np.isnan(r).any():
+            listed = ", ".join(f"{v:.4g}" for v in np.exp(points[np.isnan(r).any(axis=1)][0]))
+            raise SearchFailed(f"A reading is not a number at {', '.join(names)} = {listed}")
+        return r
 
     weight, information = np.full(count, 1e-3), np.zeros((count, size, size))
     cost, open_, stuck = np.full(count, np.inf), np.ones(count, dtype=bool), np.zeros(count, dtype=bool)
@@ -402,7 +507,14 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
     while open_.any() and done < iterations:
         done, active = done + 1, np.flatnonzero(open_)
         r = residuals((x[active, None] + offsets).reshape(-1, size)).reshape(len(active), len(offsets), -1)
-        jacobian = (r[:, 1 : size + 1] - r[:, size + 1 :]) / (2 * DIFFERENCE)
+        # Where one side of a parameter has no readings, the difference is that from the middle to the other.
+        known = np.isfinite(r).all(axis=2)
+        up, down = known[:, 1 : size + 1], known[:, size + 1 :]
+        if not (known[:, :1] & (up | down)).all():
+            raise SearchFailed("The search is at the edge of the materials the solver takes and cannot go on")
+        above = np.where(up[..., None], r[:, 1 : size + 1], r[:, :1])
+        below = np.where(down[..., None], r[:, size + 1 :], r[:, :1])
+        jacobian = (above - below) / (DIFFERENCE * (up.astype(int) + down)[..., None])
         cost[active] = np.sum(r[:, 0] ** 2, axis=1)
         information[active] = np.einsum("kin,kjn->kij", jacobian, jacobian)
         # Less than this and not even a factor of e^10 in the parameter shows in the readings.
@@ -411,28 +523,32 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
             raise NotIdentifiable(f"No test depends on {', '.join(n for n, b in zip(names, blind, strict=True) if b)}")
         gradient = np.einsum("kin,kn->ki", jacobian, r[:, 0])
         # Judge by the undamped step: a damped one is short wherever the damping is heavy.
+        whole = np.zeros((len(active), size))
         for k, start in enumerate(active):
-            newton = np.linalg.lstsq(information[start], gradient[k], rcond=1e-12)[0]
-            open_[start] = gradient[k] @ newton > CLOSE and np.abs(newton).max() > tolerance
+            whole[k] = -np.linalg.lstsq(information[start], gradient[k], rcond=1e-12)[0]
+            open_[start] = -gradient[k] @ whole[k] > CLOSE and np.abs(whole[k]).max() > tolerance
         waiting = open_[active]
-        for _ in range(4):
+        for attempt in range(4):
             if not waiting.any():
                 break
-            # Three damping weights at once; the smallest cost wins.
+            # Three damping weights and two parts of the undamped step at once; the smallest cost wins. Damping turns
+            # the step out of a narrow valley, such as that of the membrane coupling, where a shorter one stays in it.
             todo, trials = np.flatnonzero(waiting), []
             for k in todo:
                 scale = max(np.trace(information[active[k]]), 1e-300)
                 for factor in (1e-2, 1.0, 1e2):
                     damped = information[active[k]] + weight[active[k]] * factor * scale * np.eye(size)
                     trials.append(np.clip(-np.linalg.solve(damped, gradient[k]), -LONGEST_STEP, LONGEST_STEP))
-            trials = np.array(trials).reshape(len(todo), 3, size)
-            found = np.sum(residuals((x[active[todo], None] + trials).reshape(-1, size)) ** 2, axis=1).reshape(-1, 3)
+                longest = max(np.abs(whole[k]).max() / LONGEST_STEP, 1.0)
+                trials += [whole[k] / longest * part * 0.25**attempt for part in (0.5, 0.25)]
+            trials = np.array(trials).reshape(len(todo), 5, size)
+            found = np.sum(residuals((x[active[todo], None] + trials).reshape(-1, size)) ** 2, axis=1).reshape(-1, 5)
             for k, steps, costs in zip(todo, trials, found, strict=True):
                 start, best = active[k], np.argmin(costs)
                 step = steps[best]
                 if costs[best] < cost[start]:
                     x[start] += step
-                    weight[start] = np.clip(weight[start] * (1e-2, 1.0, 1e2)[best], 1e-9, 1e3)
+                    weight[start] = np.clip(weight[start] * (1e-2, 1.0, 1e2, 1e-2, 1e-2)[best], 1e-9, 1e3)
                     cost[start], waiting[k] = costs[best], False
                 else:
                     weight[start] *= 1e4
@@ -486,12 +602,16 @@ def _positive(value, what):
     return float(value)
 
 
+def sigma_key(test):
+    return "sigma_N" if test["kind"] == "tension" else "sigma_m"
+
+
 def check_test(test, cells):
-    """The readings of a test as a flat array [m] with NaN for ``null``; a problem with the test is named."""
+    """The readings of a test as a flat array [m or N] with NaN for ``null``; a problem with the test is named."""
     name = f"test {test.get('name', '?')!r}"
-    if test.get("kind") not in KINDS[:2]:
-        raise ValueError(f"{name}: kind {test.get('kind')!r} is none of {', '.join(KINDS[:2])}")
-    for key in ("length_m", "width_m", "sigma_m"):
+    if test.get("kind") not in STRIPS:
+        raise ValueError(f"{name}: kind {test.get('kind')!r} is none of {', '.join(STRIPS)}")
+    for key in ("length_m", "width_m", sigma_key(test)):
         _positive(test.get(key), f"{name}: {key}")
     if not np.isfinite(test.get("angle_deg", np.nan)):
         raise ValueError(f"{name}: angle_deg must be a number")
@@ -506,6 +626,16 @@ def check_test(test, cells):
         raise ValueError(
             f"{name}: a measured release needs air_mass_kg_m2, 0 if the air that moves with it is left out"
         )
+    if test["kind"] == "tension":
+        strains, force = (np.asarray(test.get(key), dtype=float) for key in ("strains", "force_N"))
+        if strains.ndim != 1 or not len(strains) or not np.all(np.diff(strains, prepend=0.0) > 0):
+            raise ValueError(f"{name}: strains must rise from above 0")
+        if not strains[-1] <= MAX_STRAIN:
+            raise ValueError(f"{name}: strains are fractions of the length, at most {MAX_STRAIN}, got {strains[-1]:g}")
+        if force.shape != strains.shape:
+            raise ValueError(f"{name}: force_N needs a force for each of the {len(strains)} strains")
+        check_source(test, test["length_m"] / cells)
+        return force
     tip = np.array(test.get("tip_m"), dtype=float)
     if test["kind"] == "release":
         times = np.asarray(test.get("times_s"), dtype=float)
@@ -560,14 +690,24 @@ def with_values(material, names, values):
     return result
 
 
+def is_allowed(material):
+    """Whether the solver takes the stiffnesses; ``SolverMonolithic.ClothInput`` states the conditions."""
+    (c11, c22, c12, c66), (b11, b22, b12, b66) = material["membrane_N_m"], material["bending_N_m"]
+    shear = min(c66, (min(c11, c22) - c12) / 2)
+    return shear > 0 and c12 > -shear and min(b11, b66) > 0 and b11 * b22 > b12**2
+
+
 def check_numerics(numerics, kinds):
     """Name a numerical setting that cannot work for tests of these ``kinds``."""
-    whole = [("cells", 2)] if set(kinds) & set(KINDS[:2]) else []
+    whole = [("cells", 2)] if {"cantilever", "release"} & set(kinds) else []
     whole += [("drape_cells", 1), ("drape_starts", 1)] if "drape" in kinds else []
     for key, least in whole:
         if type(numerics.get(key)) is not int or numerics[key] < least:
             raise ValueError(f"numerics: {key} must be a whole number from {least}, got {numerics.get(key)!r}")
-    for key in ["settling_step"] * (set(kinds) != {"release"}) + ["release_dt_s"] * ("release" in kinds):
+    if "tension" in kinds and (type(pulled := numerics.get("tension_cells")) is not int or pulled < 2 or pulled % 2):
+        raise ValueError(f"numerics: tension_cells must be an even number from 2, got {pulled!r}")
+    settling = {"cantilever", "drape"} & set(kinds)
+    for key in ["settling_step"] * bool(settling) + ["release_dt_s"] * ("release" in kinds):
         _positive(numerics.get(key), f"numerics: {key}")
 
 
@@ -578,39 +718,55 @@ def calibrate(problem, *, log=None, counts=None, **options):
     they come, so that a failed run has them too. ``options``: the device, precision and use_cuda_graph of the solver.
     ``stopped_at_result`` is the number of steps that did not converge in the releases of the material found.
     """
-    counts = {} if counts is None else counts
+    counts, changes = {} if counts is None else counts, []
     if problem.get("schema") != SCHEMA or problem.get("units") != "SI":
         raise ValueError(f"Require schema {SCHEMA} and units SI")
     names, material, numerics = (problem[k] for k in ("fit", "material", "numerics"))
-    tests, drapes = ([t for t in problem["tests"] if (t.get("kind") == "drape") == d] for d in (False, True))
+    named = [{"name": str(i), **test} for i, test in enumerate(problem["tests"])]
+    labels = [test["name"] for test in named]
+    twice = sorted({label for label in labels if labels.count(label) > 1})
+    if twice:
+        listed = ", ".join(map(repr, twice))
+        raise ValueError(f"tests: more than one is named {listed}; the results go by name")
+    tests, drapes = ([t for t in named if (t.get("kind") == "drape") == d] for d in (False, True))
     unknown = [name for name in names if name not in PARAMETERS]
     if unknown or not names or len(set(names)) != len(names):
         raise ValueError(f"fit must name each parameter once; unknown: {unknown}; known: {', '.join(PARAMETERS)}")
+    for key in ("membrane_N_m", "bending_N_m"):
+        if len(material[key]) != 4:
+            raise ValueError(f"material: {key} needs four stiffnesses: warp, weft, coupling and shear or twist")
     start = []
     for name in names:
         key, index = PARAMETERS[name]
         value = material[key] if index is None else material[key][index]
         start.append(_positive(value, f"material: the start of {name}"))
     check_numerics(numerics, [test.get("kind") for test in problem["tests"]])
-    readings = [check_test(test, numerics["cells"]) for test in tests]
+    readings = [check_test(t, numerics.get("tension_cells" if t.get("kind") == "tension" else "cells")) for t in tests]
     draped = [check_drape(test, numerics["drape_cells"]) for test in drapes]
     values = np.concatenate(readings)
-    errors = np.concatenate([np.full(len(r), t["sigma_m"]) for r, t in zip(readings, tests, strict=True)])
+    errors = np.concatenate([np.full(len(r), t[sigma_key(t)]) for r, t in zip(readings, tests, strict=True)])
     read = np.isfinite(values)
-    # The rest position does not depend on damping or drag: solve it once for the candidates that differ only there.
-    static = [i for i, name in enumerate(names) if name.startswith(("membrane.", "bending."))]
-    split = {"cantilever": static, "release": list(range(len(names)))}
+    # Solve each test once for the candidates that differ only in what it does not depend on.
+    acts = {"cantilever": ("membrane.", "bending."), "release": "", "tension": "membrane."}
+    split = {kind: [i for i, name in enumerate(names) if name.startswith(parts)] for kind, parts in acts.items()}
     columns = {kind: [i for i, test in enumerate(tests) if test["kind"] == kind] for kind in split}
 
     def predict(vectors):
+        """The readings of each material, infinite for one that the solver does not take."""
+        allowed = np.array([is_allowed(with_values(material, names, v)) for v in vectors])
+        readings = np.full((len(vectors), len(values)), np.inf)
+        if allowed.any():
+            readings[allowed] = run(vectors[allowed])
+        return readings
+
+    def run(vectors):
         parts = [None] * len(tests)
         for kind, chosen in columns.items():
             if chosen:
                 _, first, back = np.unique(vectors[:, split[kind]], axis=0, return_index=True, return_inverse=True)
                 materials = [with_values(material, names, vectors[i]) for i in first]
-                found, steps = run_tests(
-                    [tests[i] for i in chosen], materials, numerics, problem.get("gravity_m_s2", 9.81), **options
-                )
+                gravity, more = problem.get("gravity_m_s2", 9.81), {"changes": changes} if kind == "tension" else {}
+                found, steps = run_tests([tests[i] for i in chosen], materials, numerics, gravity, **more, **options)
                 for i, part in zip(chosen, found, strict=True):
                     parts[i] = part[back.ravel()]
                 _add(counts, steps)
@@ -618,6 +774,10 @@ def calibrate(problem, *, log=None, counts=None, **options):
 
     factors = problem.get("start_factors", [1.0])
     starts = [np.multiply(start, factor) for factor in factors]
+    for vector in starts:
+        if not is_allowed(with_values(material, names, vector)):
+            listed = ", ".join(f"{name} {value:.4g}" for name, value in zip(names, vector, strict=True))
+            raise ValueError(f"The solver does not take the material of the start {listed}")
     result = fit(lambda v: predict(v)[:, read], values[read], errors[read], starts, names, log=log)
     result["parameters"] = {
         name: {"value": v, "standard_error": e, "spread": s}
@@ -631,10 +791,22 @@ def calibrate(problem, *, log=None, counts=None, **options):
     result["stopped_at_result"] = counts.get("STOPPED_ACCEPTED", 0) - before
     bounds = list(itertools.accumulate((len(r) for r in readings), initial=0))
     result["tests"] = {
-        test.get("name", str(i)): {"rms_in_reading_errors": float(np.sqrt(np.nanmean(left[a:b] ** 2)))}
-        for i, (test, (a, b)) in enumerate(zip(tests, itertools.pairwise(bounds), strict=True))
+        test["name"]: {"rms_in_reading_errors": float(np.sqrt(np.nanmean(left[a:b] ** 2)))}
+        for test, (a, b) in zip(tests, itertools.pairwise(bounds), strict=True)
     }
     result["publication_counts"] = counts
+    # The last run was that of the material found.
+    for i, change in zip(columns["tension"], changes, strict=True):
+        result["tests"][tests[i]["name"]]["mesh_change"] = change
+    rough = {n: t["mesh_change"] for n, t in result["tests"].items() if t.get("mesh_change", 0) > MAX_MESH_CHANGE}
+    if rough:
+        listed = ", ".join(f"{n} ({100 * v:.3g} %)" for n, v in rough.items())
+        raise CoarseMesh(
+            f"The cells are too large for {listed}: in brackets the change of the force from one mesh to the other, "
+            f"above {100 * MAX_MESH_CHANGE:g} %. Use more tension_cells, or strips cut along the warp, the weft and "
+            "the bias",
+            result,
+        )
     poor = {
         n: t["rms_in_reading_errors"] for n, t in result["tests"].items() if t["rms_in_reading_errors"] > MAX_MISFIT
     }
@@ -642,8 +814,8 @@ def calibrate(problem, *, log=None, counts=None, **options):
         listed = ", ".join(f"{n} ({v:.3g})" for n, v in poor.items())
         raise PoorFit(
             f"The best material misses {listed}: in brackets the root mean square in reading errors, above "
-            f"{MAX_MISFIT:g}. The cloth does something the model does not, a given value is wrong, or sigma_m is "
-            "too small",
+            f"{MAX_MISFIT:g}. The cloth does something the model does not, a given value is wrong, or the reading "
+            "error is too small",
             result,
         )
     if drapes:
@@ -651,7 +823,7 @@ def calibrate(problem, *, log=None, counts=None, **options):
         _add(counts, steps)
         for test, coefficients, given in zip(drapes, found, draped, strict=True):
             mean = float(coefficients.mean())
-            result["tests"][test.get("name", "drape")] = {
+            result["tests"][test["name"]] = {
                 "coefficient": mean,
                 "scatter": float(np.ptp(coefficients)),
                 "difference": None if given is None else mean - given,
@@ -680,7 +852,7 @@ def main(argv=None):
     except NotIdentifiable as refusal:
         record |= {"status": "NOT_IDENTIFIABLE", "error": str(refusal)}
     except PoorFit as refusal:
-        record |= {"status": "POOR_FIT", "error": str(refusal), **refusal.result}
+        record |= {"status": refusal.status, "error": str(refusal), **refusal.result}
     except (RuntimeError, ValueError) as failure:
         # ValueError: a problem that cannot work, or a material of the search that the solver refuses.
         record |= {"status": "FAILED", "error": f"{type(failure).__name__}: {failure}"}

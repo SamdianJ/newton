@@ -6,20 +6,28 @@
     python -m scripts.monolithic_reference.run_cloth_calibration --recipe fixtures/cloth_calibration_v1.json \\
         --device cuda:0 --precision fp32 --use-cuda-graph --output NEW_DIR
 
+``cloth_calibration_v1.json`` finds the bending, the damping and the drag, ``cloth_tension_v1.json`` the membrane.
 The readings of the recipe's ``truth`` come from where its tests say: ``beam`` is the plane beam of
 ``cloth_strip_reference``, which shares no code, element or time integration with the solver; ``mesh`` is the solver on
 a finer mesh and in double precision, for what has no beam solution: the strip cut on the bias, which twists, and the
-drape. That the twist itself is right does not follow from this but from ``cloth_strip_reference.plate_drop``. The
+drape. That the twist itself is right does not follow from this but from ``cloth_strip_reference.plate_drop``.
+``membrane`` is the pulled strip of ``cloth_strip_reference``, with the solver's law but without its triangles. The
 search starts from the truth times each of ``start_factors``.
 
-``bending_error``, ``damping_error`` and ``drag_error`` are the largest errors of the logarithms of those parameters,
-``start_spread`` the largest difference between the ends of all starts. ``drape_error`` is the drape coefficient of the
-material found on the mesh of the calibration less that of the truth on the finer one: with a good material it is the
-error of the coarser mesh. ``stopped_steps`` counts the steps of released strips that did not converge; those on the way
-to a rest are only reported (``STOPPED_SETTLING``), since no reading contains them. ``--data wrong-damping`` doubles the
-bending damping of the truth when the readings are made: the negative control, which must fail ``damping_error`` and
-nothing else. ``hard_failures`` counts steps the solver gave up; a run that ends without a result for another reason
-fails the gates that need one.
+``membrane_error``, ``coupling_error``, ``bending_error``, ``damping_error`` and ``drag_error`` are the largest errors
+of the logarithms of those parameters, ``start_spread`` the largest difference between the ends of all starts and
+``coupling_spread`` that of the membrane coupling, which the tests fix less well: a start may end a tenth of a standard
+error from the minimum.
+``drape_error`` is the drape coefficient of the material found on the mesh of the calibration less that of the truth on
+the finer one: with a good material it is the error of the coarser mesh. ``stopped_steps`` counts the steps of released
+strips that did not converge; those on the way to a rest are only reported (``STOPPED_SETTLING``), since no reading
+contains them. ``hard_failures`` counts steps the solver gave up; a run that ends without a result for another reason
+fails the gates that need one. A result that the tool refuses, for its misfit or its cells, is no pass whatever its
+gates say.
+
+``--data`` makes the readings of a changed truth, for the negative controls: ``wrong-damping`` with twice the bending
+damping, which must fail ``damping_error`` and nothing else, ``wrong-shear`` with twice the shear stiffness of the
+membrane, which must fail ``membrane_error`` and nothing else.
 
 Writes ``rows.json`` (the readings and the calibration) and ``criteria.json`` as ``run_cloth_strips`` does.
 """
@@ -34,15 +42,45 @@ import numpy as np
 
 import newton
 
-from .cloth_calibration import LABELS, PARAMETERS, SCHEMA, PoorFit, StepFailed, calibrate, cell_size, run_tests
-from .cloth_strip_reference import cantilever_tip, released_tip
+from .cloth_calibration import (
+    LABELS,
+    PARAMETERS,
+    SCHEMA,
+    PoorFit,
+    StepFailed,
+    calibrate,
+    cell_size,
+    run_tests,
+    with_values,
+)
+from .cloth_strip_reference import cantilever_tip, clamped_pull, released_tip
 from .feature_verdict import end_identity, run_identity
 from .run_cloth_strips import report
 
-RECIPE = Path(__file__).with_name("fixtures") / "cloth_calibration_v1.json"
-#: The parameters each error gate is about.
-GROUPS = {"bending_error": "bending.", "damping_error": "bending_damping", "drag_error": "air_drag."}
-GATES = (*GROUPS, "start_spread", "drape_error", "hard_failures", "stopped_steps")
+#: What the names of the parameters that each error gate is about begin with.
+GROUPS = {
+    "membrane_error": ("membrane.warp", "membrane.weft", "membrane.shear"),
+    "coupling_error": ("membrane.coupling",),
+    "bending_error": ("bending.",),
+    "damping_error": ("bending_damping",),
+    "drag_error": ("air_drag.",),
+}
+COMMON = ("start_spread", "hard_failures")
+#: The committed recipes and the gates each must have.
+RECIPES = {
+    "cloth_calibration_v1.json": (
+        "bending_error",
+        "damping_error",
+        "drag_error",
+        "drape_error",
+        "stopped_steps",
+        *COMMON,
+    ),
+    "cloth_tension_v1.json": ("membrane_error", "coupling_error", "coupling_spread", *COMMON),
+}
+RECIPE = Path(__file__).with_name("fixtures") / next(iter(RECIPES))
+#: The parameter of the truth that the readings of a negative control have twice.
+DOUBLED = {"wrong-damping": "bending_damping", "wrong-shear": "membrane.shear"}
 #: The only configuration that can pass; the wrong data are the negative control.
 ACCEPTANCE = {"data": "true", "device": "cuda:0", "precision": "fp32", "use_cuda_graph": True}
 
@@ -67,12 +105,18 @@ def beam_reading(test, material, gravity):
     )
 
 
+def value_of(material, name):
+    key, index = PARAMETERS[name]
+    return material[key] if index is None else material[key][index]
+
+
 def make_problem(recipe, *, data="true", counts=None, **options):
     """The calibration problem of a recipe, with the readings of its truth. ``counts`` receives the step counts."""
-    if recipe.get("units") != "SI" or data not in ("true", "wrong-damping"):
-        raise ValueError("Require an SI recipe and data true or wrong-damping")
+    if recipe.get("units") != "SI" or data not in ("true", *DOUBLED):
+        raise ValueError(f"Require an SI recipe and data true, {' or '.join(DOUBLED)}")
     truth, gravity, tests = recipe["truth"], recipe["gravity_m_s2"], []
-    material = {**truth, "bending_damping_s": truth["bending_damping_s"] * (2 if data == "wrong-damping" else 1)}
+    doubled = [DOUBLED[data]] if data in DOUBLED else []
+    material = with_values(truth, doubled, [2 * value_of(truth, name) for name in doubled])
     counts = {} if counts is None else counts
     for entry in recipe["tests"]:
         test = {k: v for k, v in entry.items() if k not in ("data", "duration_s", "rate_hz")}
@@ -81,6 +125,13 @@ def make_problem(recipe, *, data="true", counts=None, **options):
             test["times_s"] = (np.arange(1, readings + 1) / entry["rate_hz"]).tolist()
         if entry["data"] == "beam":
             test["tip_m"], test["source"] = beam_reading(test, material, gravity).tolist(), {"kind": "analytic"}
+        elif entry["data"] == "membrane":
+            size = {"length": test["length_m"], "width": test["width_m"]}
+            pulls = [
+                clamped_pull(material["membrane_N_m"], np.radians(test["angle_deg"]), strain, **size)
+                for strain in test["strains"]
+            ]
+            test["force_N"], test["source"] = [float(force) for force, _ in pulls], {"kind": "analytic"}
         else:
             numerics, drape = {**recipe["numerics"], **recipe["data_numerics"]}, test["kind"] == "drape"
             (found,), steps = run_tests([test], [material], numerics, gravity, **{**options, "precision": "fp64"})
@@ -103,16 +154,16 @@ def values(recipe, result, counts):
     measured = {"stopped_steps": counts["STOPPED_ACCEPTED"], "hard_failures": counts["HARD_FAILURE"]}
     if result:
         found = result["parameters"]
-        truth = {}
-        for name in found:
-            key, index = PARAMETERS[name]
-            truth[name] = recipe["truth"][key] if index is None else recipe["truth"][key][index]
+        truth = {name: value_of(recipe["truth"], name) for name in found}
         for gate, prefix in GROUPS.items():
             errors = [abs(np.log(found[n]["value"] / truth[n])) for n in found if n.startswith(prefix)]
             if errors:
                 measured[gate] = float(max(errors))
-        ends = np.log([start["value"] for start in result["per_start"]])
-        measured["start_spread"] = float(np.ptp(ends, axis=0).max())
+        ends = np.ptp(np.log([start["value"] for start in result["per_start"]]), axis=0)
+        spread = dict(zip(recipe["fit"], ends.tolist(), strict=True))
+        if "membrane.coupling" in spread:
+            measured["coupling_spread"] = spread.pop("membrane.coupling")
+        measured["start_spread"] = max(spread.values(), default=0.0)
         drapes = [abs(t["difference"]) for t in result["tests"].values() if t.get("difference") is not None]
         if drapes:
             measured["drape_error"] = max(drapes)
@@ -122,7 +173,7 @@ def values(recipe, result, counts):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--recipe", type=Path, required=True)
-    parser.add_argument("--data", choices=("true", "wrong-damping"), default="true")
+    parser.add_argument("--data", choices=("true", *DOUBLED), default="true")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--precision", choices=("fp64", "fp32"), default="fp64")
     parser.add_argument("--use-cuda-graph", action="store_true")
@@ -152,14 +203,14 @@ def main(argv=None):
         args.output,
         "cloth-calibration/1",
         content,
-        SimpleNamespace(steps=int(result is not None), total_steps=1, counts=counts),
+        SimpleNamespace(steps=int(error is None), total_steps=1, counts=counts),
         values(recipe, result, counts),
         error,
         identity,
         configuration,
         identity_end=end_identity(newton.__file__, args.recipe),
-        frozen=RECIPE,
-        required=GATES,
+        frozen=RECIPE.with_name(args.recipe.name) if args.recipe.name in RECIPES else RECIPE,
+        required=RECIPES.get(args.recipe.name, COMMON),
         acceptance=ACCEPTANCE,
     )
 

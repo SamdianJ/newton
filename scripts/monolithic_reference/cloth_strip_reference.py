@@ -1,15 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""A clamped strip under its own weight as a plane inextensible beam: the shape at rest and the motion after a release.
+"""References for strip tests: a strip under its own weight as a plane beam, and one pulled between two clamps.
 
-The beam is the thin-strip limit of the solver's sheet bent about its width, written without any of its code: no width,
-no stretch, no shell element and another time integration. ``run_cloth_calibration`` draws its test data from it. For a
-strip cut off the axes, which twists, there is an orthotropic plate, for small drops only.
+The beam is inextensible, for the shape at rest and the motion after a release. It is the thin-strip limit of the
+solver's sheet bent about its width, written without any of its code: no width, no stretch, no shell element and
+another time integration. ``run_cloth_calibration`` draws its test data from it. For a strip cut off the axes, which
+twists, there is an orthotropic plate, for small drops only. The pulled strip stays flat; its law is the solver's, but
+polynomials over the whole strip take the place of the triangles.
 Imports no Newton or Warp code.
 """
 
+import contextlib
+
 import numpy as np
+
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:
+    # Newton does not ask for it; without it the solves below are only slower.
+    def threadpool_limits(_):
+        return contextlib.nullcontext()
 
 
 def cantilever_tip(load):
@@ -77,6 +88,78 @@ def plate_drop(length, width, angle, bending, pressure, *, order=(8, 5)):
     size = work.size
     shape = np.linalg.solve(energy.reshape(size, size), work.ravel()).reshape(work.shape)
     return float(np.einsum("q,pqmn,mn->", b, field(0, 0, np.ones(1)), shape))
+
+
+def clamped_pull(membrane, angle, strain, *, length, width, degree=24):
+    """The force [N] that holds a flat strip stretched between two clamps, and its width [m] in the middle.
+
+    Ritz's method on the membrane energy of ``cloth_oracle.orthotropic_energy``, at any strain. The stress is singular
+    at the corners of the clamps, so the error falls with the square of the degree only; what two degrees give is
+    extrapolated.
+
+    Args:
+        membrane: C11, C22, C12 and C66 [N/m].
+        angle: Angle from the warp to the strip [rad].
+        strain: The distance of the clamps over that without force, less one.
+        length: Free length without force [m].
+        width: Width [m].
+        degree: The higher degree of the polynomials, in either direction.
+    """
+    # A thread per core makes these solves a hundred times slower where the cores have other work.
+    with threadpool_limits(4):
+        coarse, fine = (_pull(membrane, angle, strain, length, width, d) for d in (degree // 2, degree))
+    return fine + (fine - coarse) / ((degree / (degree // 2)) ** 2 - 1)
+
+
+def _pull(membrane, angle, strain, length, width, degree):
+    legendre = np.polynomial.legendre
+    (x, a), (y, b) = (legendre.leggauss(degree + 6) for _ in range(2))
+    slopes = legendre.legder(np.eye(degree + 1))
+    p, q = legendre.legvander(x, degree), legendre.legvander(y, degree)
+    dp, dq = legendre.legval(x, slopes).T, legendre.legval(y, slopes).T
+    # Displacements beyond the uniform stretch: they vanish at the clamps and change sign with x and y together.
+    i, j = np.array([(i, j) for i in range(degree + 1) for j in range(degree + 1) if (i + j) % 2]).T
+    hold = 1 - x[:, None] ** 2
+    along = ((hold * dp - 2 * x[:, None] * p)[:, None, i] * q[None, :, j]).reshape(-1, len(i)) * 2 / length
+    across = ((hold * p)[:, None, i] * dq[None, :, j]).reshape(-1, len(i)) * 2 / width
+    slope, area = np.stack([along, across], axis=1), np.outer(a, b).ravel() * length * width / 4
+    # The energy per area is a sum of c / 2 (f A f / 2 - rest)^2 and a quadratic one, in the deformation gradient f.
+    c11, c22, c12, c66 = membrane
+    shear = min(c66, (min(c11, c22) - c12) / 2)
+    warp, weft = np.array([np.cos(angle), -np.sin(angle)]), np.array([np.sin(angle), np.cos(angle)])
+    determinant = np.fliplr(np.diag([1.0, -1.0, -1.0, 1.0]))
+    plain = shear * (np.eye(4) - determinant)
+    parts = (
+        (c12 + shear, determinant, 1.0),
+        (c11 - c12 - 2 * shear, np.kron(np.eye(2), np.outer(warp, warp)), 0.5),
+        (c22 - c12 - 2 * shear, np.kron(np.eye(2), np.outer(weft, weft)), 0.5),
+        (c66 - shear, np.kron(np.eye(2), np.outer(warp, weft) + np.outer(weft, warp)), 0.0),
+    )
+    unknown = np.zeros((2, len(i)))
+    for _ in range(40):
+        f = np.array([1 + strain, 0, 0, 1]) + np.einsum("im,njm->nij", unknown, slope).reshape(-1, 4)
+        stress, tangent = f @ plain, np.broadcast_to(plain, (len(f), 4, 4)).copy()
+        for stiffness, form, rest in parts:
+            part = f @ form
+            value = np.sum(f * part, axis=1) / 2 - rest
+            stress += stiffness * value[:, None] * part
+            tangent += stiffness * (value[:, None, None] * form + part[:, :, None] * part[:, None, :])
+        residual = np.einsum("n,nij,njm->im", area, stress.reshape(-1, 2, 2), slope).ravel()
+        weighted = area[:, None, None] * tangent
+
+        def block(k, n, weighted=weighted):
+            pairs = [(u, v) for u in range(2) for v in range(2)]
+            return sum(slope[:, u].T @ (weighted[:, 2 * k + u, 2 * n + v, None] * slope[:, v]) for u, v in pairs)
+
+        change = np.linalg.solve(np.block([[block(k, n) for n in range(2)] for k in range(2)]), -residual)
+        if np.abs(change).max() <= 1e-10 * length:
+            break
+        unknown = unknown + change.reshape(2, -1)
+    else:
+        raise ValueError(f"No equilibrium of the strip at a strain of {strain}")
+    ends = legendre.legvander([1.0], degree)[0] - legendre.legvander([-1.0], degree)[0]
+    middle = (legendre.legvander([0.0], degree)[0][i] * ends[j]) @ unknown[1]
+    return np.array([area @ stress[:, 0] / length, width + middle])
 
 
 def released_tip(times, *, length, density, bending, relaxation, drag, gravity=9.81, cells=20):

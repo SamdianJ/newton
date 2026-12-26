@@ -4565,6 +4565,7 @@
      "TestClothCalibrationSearch.test_a_worse_minimum_is_told_apart",
      "TestClothStripReference.test_plate_bends_like_a_beam",
      "TestClothCalibration.test_a_run_without_a_result_is_told_apart",
+     "TestClothCalibration.test_a_refused_result_does_not_pass",
      "TestClothCalibration.test_outcomes_of_the_tool",
      "TestClothStripReference.test_small_loads_give_the_linear_beam",
      "TestClothStripReference.test_released_strip_swings_like_a_cantilever",
@@ -4584,13 +4585,28 @@
      "TestClothCalibration.test_stopped_steps_and_rest",
      "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cpu",
      "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cpu",
-     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cpu"
+     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cpu",
+     "TestClothStripReference.test_long_pulled_strips_forget_their_clamps",
+     "TestClothStripReference.test_pulled_strip_does_not_depend_on_the_degree",
+     "TestClothCalibration.test_closure_finds_the_membrane",
+     "TestClothCalibration.test_a_recipe_by_another_name_does_not_pass",
+     "TestClothCalibration.test_long_strips_do_not_fix_the_coupling",
+     "TestClothCalibration.test_cells_too_large_for_a_pulled_strip_are_an_error",
+     "TestClothCalibration.test_the_search_stays_with_materials_the_solver_takes",
+     "TestClothCalibrationSearch.test_a_search_goes_around_what_has_no_readings",
+     "TestClothCalibrationSearch.test_a_reading_that_is_not_a_number_is_an_error",
+     "TestClothCalibrationSearch.test_a_search_follows_a_narrow_valley",
+     "TestClothCalibration.test_tests_are_solved_once_for_materials_they_cannot_tell_apart",
+     "TestClothCalibration.test_a_pulled_strip_is_read_at_rest",
+     "TestClothCalibration.test_tension_mesh",
+     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cpu"
     ],
     "cuda": [
      "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cuda_0",
      "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cuda_0",
      "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cuda_0",
-     "TestClothCalibrationRuns.test_drape_depends_on_the_stiffness_cuda_0"
+     "TestClothCalibrationRuns.test_drape_depends_on_the_stiffness_cuda_0",
+     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cuda_0"
     ]
    },
    "pr": [],
@@ -4658,14 +4674,42 @@
     ]
    },
    "pr": [],
-   "daily": null,
+   "daily": {
+    "job": "stage::fp32::feature/cloth-rest-shape",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_tension_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_calibration",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_tension_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-calibration",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   },
    "exempt": {
     "pr": {
      "reason": "an input that changes the reference data of the elements; the kernels are those of the pr cases cloth-orthotropic-short and cloth-swing-short",
-     "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
-    },
-    "daily": {
-     "reason": "its E2E is the tensile tests of cloth-calibration (P13 PR8b), which start stretched and read the clamp forces",
      "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
     }
    }

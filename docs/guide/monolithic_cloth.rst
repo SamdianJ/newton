@@ -149,8 +149,27 @@ Finding the inputs from tests
 ``scripts/monolithic_reference/cloth_calibration.py`` finds bending stiffnesses, bending
 damping and air drag from strips of the cloth clamped level at one end: the reach and the
 drop of the free end at rest, and its track after the strip was held straight and let go.
+It finds membrane stiffnesses from the forces of strips pulled between two clamps.
 Its docstring describes the problem file. What to expect:
 
+- Three pulled strips, cut along the warp, along the weft and at 45 degrees, fix ``C11``,
+  ``C22`` and ``C66`` if the coupling ``C12`` is given. A wrong ``C12`` shows nowhere: twice
+  the right value makes ``C11`` and ``C22`` 3 % too large where ``C12**2`` is 0.01 of their
+  product, as in a stiff weave, and 20 % at 0.09. A fourth strip, twice as wide as long,
+  can find ``C12`` as well, because the clamps keep it from narrowing. That takes precise
+  forces: read to 0.5 % they give ``C12`` to 21 % where that ratio is 0.04, and leave it open
+  at 0.01. The tool then refuses; give ``C12``, or pull a strip four times as wide as long.
+  What the cells do to the forces counts fifty times in ``C12`` at 0.04 and more below, and
+  the check of two meshes does not see that: run again with twice the cells and compare.
+- Cut strips along the warp, the weft and at 45 degrees. Between these the triangles need far
+  smaller cells, the more so the softer the cloth is in shear: 20 cells make a strip at 30
+  degrees 2 % too soft where ``C66`` is ``C11 / 60`` and 25 % at ``C11 / 450``. The tool
+  compares two meshes and refuses a strip where they differ by more than 5 %.
+- Do not divide force by strain for the strip on the bias: at 100 mm by 40 mm it takes a
+  fifth more force than a strip that is free to narrow.
+- Strain counts from the length without force. Slack of 0.05 % of the length makes the cloth
+  seem 3 % too soft at strains up to 2 %. Only forces read to better than half a percent
+  show it, as a misfit.
 - Three strips at rest, cut along the warp, along the weft and at 45 degrees, fix the warp,
   weft and twist stiffnesses. They do not fix the coupling ``B12``: give it, usually as 0.
   The strip on the bias measures ``B12 + 2*B66``, so half of what ``B12`` is wrong by ends
@@ -162,9 +181,9 @@ Its docstring describes the problem file. What to expect:
   gives 40 % too little stiffness and half the damping time. A measured release has to
   state it as ``air_mass_kg_m2``. A material that misses the readings by three times their
   error is refused.
-- The standard errors contain the reading errors and the misfit, not the errors of what is
-  given. A free length given 0.5 mm wrong in 80 mm changes the stiffness by 4 % and the
-  damping time by 8 %, and nothing shows it.
+- The standard errors contain the reading errors and the misfit, not the error of the cells
+  and not the errors of what is given. A free length given 0.5 mm wrong in 80 mm changes the
+  stiffness by 4 % and the damping time by 8 %, and nothing shows it.
 - A drape coefficient checks the result and takes no part in the search.
 
 Clamp such a strip midway between two fixed vertex columns. With the clamp line on the last

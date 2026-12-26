@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""cloth_calibration: the search finds known parameters and refuses what the readings do not fix, the beam reference
-matches closed solutions, and the strips of the solver match the beam."""
+"""cloth_calibration: the search finds known parameters and refuses what the readings do not fix, the references match
+closed solutions, and the strips of the solver match the references."""
 
 import contextlib
 import io
@@ -15,10 +15,27 @@ from unittest import mock
 
 import numpy as np
 
+from newton._src.solvers.monolithic.material_inputs import orthotropic_bending, orthotropic_membrane
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import cloth_calibration, feature_verdict, run_cloth_calibration
-from scripts.monolithic_reference.cloth_calibration import NotIdentifiable, PoorFit, SearchFailed, StepFailed, fit
-from scripts.monolithic_reference.cloth_strip_reference import cantilever_tip, chain_motion, plate_drop, released_tip
+from scripts.monolithic_reference.cloth_calibration import (
+    CoarseMesh,
+    NotIdentifiable,
+    PoorFit,
+    SearchFailed,
+    StepFailed,
+    fit,
+)
+from scripts.monolithic_reference.cloth_oracle import orthotropic_pull
+from scripts.monolithic_reference.cloth_strip_reference import (
+    cantilever_tip,
+    chain_motion,
+    clamped_pull,
+    plate_drop,
+    released_tip,
+)
+
+TENSION = run_cloth_calibration.RECIPE.with_name("cloth_tension_v1.json")
 
 
 def oscillator(vectors):
@@ -109,6 +126,58 @@ class TestClothCalibrationSearch(unittest.TestCase):
         with self.assertRaisesRegex(SearchFailed, "1 of 1 starts in 1 iterations; 1 found no step that helps"):
             fit(rough, np.zeros(3), np.ones(3), [[1.0]], ["one"])
 
+    def test_a_search_goes_around_what_has_no_readings(self):
+        """A trial step to where there are none is not taken, nor a difference from there; a minimum beyond the edge is
+        an error."""
+
+        def lines(edge, top=np.inf):
+            def predict(vectors):
+                x = np.log(vectors[:, 0])
+                # Steep at first, so that the first step goes too far.
+                readings = np.stack([np.arctan(3 * x), 0 * x, 0 * x], axis=1)
+                return np.where(((x < edge) | (x > top))[:, None], np.inf, readings)
+
+            return predict
+
+        result = fit(lines(-1.0), np.zeros(3), np.full(3, 1e-2), [np.exp([0.8])], ["one"])
+        self.assertAlmostEqual(np.log(result["value"][0]), 0.0, delta=1e-3)
+        result = fit(lines(-0.02), np.zeros(3), np.full(3, 1e-2), [np.exp([0.8])], ["one"])
+        self.assertAlmostEqual(np.log(result["value"][0]), 0.0, delta=1e-3)
+        # The slope there is 3, also from the readings of one side.
+        self.assertAlmostEqual(result["standard_error"][0], 1e-2 / 3, delta=1e-4)
+        with self.assertRaisesRegex(SearchFailed, "No convergence from 1 of 1 starts"):
+            fit(lines(0.2), np.zeros(3), np.full(3, 1e-2), [np.exp([0.8])], ["one"], iterations=60)
+        # None at all, none but above the start and none but at it.
+        for edges in ((np.inf,), (0.82,), (0.79, 0.81)):
+            with self.subTest(edges), self.assertRaisesRegex(SearchFailed, "at the edge of the materials"):
+                fit(lines(*edges), np.zeros(3), np.full(3, 1e-2), [np.exp([0.8])], ["one"])
+
+    def test_a_search_follows_a_narrow_valley(self):
+        """Long strips see C11 - C12^2 / C22 and the wide one little more, so the coupling may move with the others and
+        shows with its square: a whole step goes too far and a damped one leaves the valley."""
+
+        def forces(vectors):
+            c11, c22, c12, c66 = vectors.T
+            wide = 0.25 * (c11 - 0.5 * c12**2 / c22)
+            readings = [0.1 * (c11 - 0.85 * c12**2 / c22), 0.1 * (c22 - 0.85 * c12**2 / c11), 0.5 * c66, wide]
+            return np.concatenate([np.outer(r, (0.002, 0.004, 0.008)) for r in readings], axis=1)
+
+        truth, names = np.array([900.0, 400.0, 120.0, 15.0]), ["warp", "weft", "coupling", "shear"]
+        for factors in ((1.0, 1.0, 0.3, 1.0), (1.0, 1.0, 3.0, 1.0), (0.5, 0.5, 0.5, 0.5), (2.0, 2.0, 2.0, 2.0)):
+            with self.subTest(factors):
+                result = fit(forces, forces(truth[None])[0], np.full(12, 1e-3), [truth * factors], names)
+                np.testing.assert_allclose(result["value"], truth, rtol=5e-3)
+                self.assertLessEqual(result["iterations"], 12)
+
+    def test_a_reading_that_is_not_a_number_is_an_error(self):
+        """It is no material that the solver does not take."""
+
+        def predict(vectors):
+            return np.where(vectors[:, :1] < 1.99, np.nan, vectors[:, :1] * np.ones(3))
+
+        with self.assertRaisesRegex(SearchFailed, "A reading is not a number at one = 1.9"):
+            fit(predict, np.zeros(3), np.ones(3), [[2.0]], ["one"])
+
     def test_a_search_that_runs_away_is_an_error(self):
         with self.assertRaisesRegex(SearchFailed, "factor of 1000 in one"):
             fit(lambda v: np.log(v) * np.ones(3), np.full(3, 50.0), np.ones(3), [[1.0]], ["one"])
@@ -183,6 +252,28 @@ class TestClothStripReference(unittest.TestCase):
         ):
             self.assertAlmostEqual(plate_drop(0.05, 0.02, angle, bending, 1.5) / (1.5 * 0.05**4 / (8 * along)), 1.0)
 
+    def test_long_pulled_strips_forget_their_clamps(self):
+        """What the clamps add to the force falls with the length; without them it is the uniform state of the oracle,
+        which knows the energy of a triangle and nothing of polynomials."""
+        woven, film = (900.0, 400.0, 60.0, 15.0), (400.0, 500.0, 200.0, 250.0)
+        for membrane, angle, tension in (
+            (woven, 0.0, 18.0),
+            (woven, np.pi / 2, 8.0),
+            (woven, np.pi / 4, 1.2),
+            (film, np.pi / 4, 9.0),
+        ):
+            stretch, narrow, _ = orthotropic_pull(membrane, angle, tension)
+            short, long = (
+                clamped_pull(membrane, angle, stretch - 1, length=k * 0.02, width=0.02, degree=16) for k in (10, 20)
+            )
+            self.assertGreater(short[0], long[0])
+            np.testing.assert_allclose((2 * long - short) / 0.02, [tension, narrow], rtol=3e-3)
+
+    def test_pulled_strip_does_not_depend_on_the_degree(self):
+        size = {"length": 0.1, "width": 0.04}
+        coarse, fine = (clamped_pull((900.0, 400.0, 60.0, 15.0), 0.8, 0.02, **size, degree=n) for n in (16, 24))
+        np.testing.assert_allclose(coarse, fine, rtol=1e-3)
+
 
 MATERIAL = {
     "surface_density_kg_m2": 0.15,
@@ -203,8 +294,23 @@ def small_numerics(**changes):
     return {**numerics, "settling_step": 0.5, **changes}
 
 
+def stand_in_pull(membrane, angle, strain, *, length, width):
+    """The force and the width at small strains: of a free strip if it is longer than wide, else of one that cannot
+    narrow."""
+    c11, c22, c12, c66 = membrane
+    if width > length:
+        assert angle == 0
+        return width * strain * c11, width
+    c, s = np.cos(angle), np.sin(angle)
+    soft = (c22 * c**4 + c11 * s**4 - 2 * c12 * s**2 * c**2) / (c11 * c22 - c12**2) + s**2 * c**2 / c66
+    return width * strain / soft, width
+
+
 def stand_in(test, material):
     """Readings that depend on the material roughly as those of the solver do, for free."""
+    if test["kind"] == "tension":
+        angle, size = np.radians(test["angle_deg"]), {"length": test["length_m"], "width": test["width_m"]}
+        return np.array([stand_in_pull(material["membrane_N_m"], angle, e, **size)[0] for e in test["strains"]])
     b11, b22, b12, b66 = material["bending_N_m"]
     c, s = np.cos(np.radians(test["angle_deg"])), np.sin(np.radians(test["angle_deg"]))
     length = test["length_m"] if "length_m" in test else (test["side_m"] - test["support_m"]) / 2
@@ -227,8 +333,10 @@ def stand_in_beam(test, material, _):
 
 def stand_in_runs(tests, materials, *_, **options):
     # The readings of the finer mesh need the double precision, in which its steps converge.
-    if len(materials) == 1 and "tip_m" not in tests[0] and "coefficient" not in tests[0]:
+    if len(materials) == 1 and not {"tip_m", "coefficient", "force_N"} & set(tests[0]):
         assert options["precision"] == "fp64", options
+    if tests[0]["kind"] == "tension":
+        options["changes"][:] = [4e-4 * (1 + test["angle_deg"]) for test in tests]
     return [np.array([stand_in(test, m) for m in materials]) for test in tests], {
         "CONVERGED": 7,
         "STOPPED_ACCEPTED": 0,
@@ -237,18 +345,18 @@ def stand_in_runs(tests, materials, *_, **options):
 
 
 class TestClothCalibration(unittest.TestCase):
-    def close(self, *arguments):
-        """The runner with the committed recipe and ``stand_in`` for the solver and the beam."""
+    def close(self, *arguments, recipe=run_cloth_calibration.RECIPE):
+        """The runner with a committed recipe and ``stand_in`` for the solver and the references."""
         quiet = contextlib.redirect_stderr(io.StringIO())
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), quiet:
             with (
                 mock.patch.object(run_cloth_calibration, "beam_reading", stand_in_beam),
+                mock.patch.object(run_cloth_calibration, "clamped_pull", stand_in_pull),
                 mock.patch.object(run_cloth_calibration, "run_tests", stand_in_runs),
                 mock.patch.object(cloth_calibration, "run_tests", stand_in_runs),
             ):
                 output = Path(folder) / "run"
-                recipe = str(run_cloth_calibration.RECIPE)
-                code = run_cloth_calibration.main(["--recipe", recipe, "--output", str(output), *arguments])
+                code = run_cloth_calibration.main(["--recipe", str(recipe), "--output", str(output), *arguments])
             criteria = json.loads((output / "criteria.json").read_text())
             expect = {"precision": criteria["precision"], "device": criteria["device"]}
             record = feature_verdict.verdict("cloth-calibration", output / "criteria.json", expect)
@@ -258,7 +366,7 @@ class TestClothCalibration(unittest.TestCase):
         """Every gate holds from every start; on the CPU it is no acceptance run and no PASS."""
         code, criteria, rows, record = self.close()
         self.assertEqual((code, criteria["verdict"], record["status"]), (1, "DIAGNOSTIC", "ERROR"), criteria)
-        self.assertEqual(set(criteria["gates"]), set(run_cloth_calibration.GATES))
+        self.assertEqual(set(criteria["gates"]), set(run_cloth_calibration.RECIPES["cloth_calibration_v1.json"]))
         self.assertTrue(all(gate["pass"] for gate in criteria["gates"].values()), criteria["gates"])
         for name in ("bending_error", "damping_error", "drag_error", "start_spread", "drape_error"):
             self.assertLess(criteria["gates"][name]["value"], 5e-3, name)
@@ -268,6 +376,35 @@ class TestClothCalibration(unittest.TestCase):
         )
         self.assertEqual(rows["result"]["material"]["air_drag_kg_m3"][1], 0.05)
         self.check_starts(rows)
+
+    def test_closure_finds_the_membrane(self):
+        code, criteria, rows, record = self.close(recipe=TENSION)
+        self.assertEqual((code, criteria["verdict"], record["status"]), (1, "DIAGNOSTIC", "ERROR"), criteria)
+        self.assertEqual(set(criteria["gates"]), set(run_cloth_calibration.RECIPES[TENSION.name]))
+        self.assertTrue(all(gate["pass"] for gate in criteria["gates"].values()), criteria["gates"])
+        self.assertFalse([d for d in criteria["deviations"] if "recipe" in d])
+        for gate in ("membrane_error", "coupling_error", "start_spread", "coupling_spread"):
+            self.assertLess(criteria["gates"][gate]["value"], 2e-3)
+        changes = {name: test["mesh_change"] for name, test in rows["result"]["tests"].items()}
+        self.assertEqual(changes, {"warp": 4e-4, "weft": 4e-4 * 91, "bias": 4e-4 * 46, "wide": 4e-4})
+        self.assertEqual(rows["result"]["material"]["bending_N_m"], [1.6e-5, 9e-6, 0.0, 5e-6])
+        code, criteria, rows, record = self.close("--data", "wrong-shear", recipe=TENSION)
+        self.assertEqual((code, criteria["verdict"], record["status"]), (1, "FAIL", "FAIL"))
+        self.assertEqual([k for k, gate in criteria["gates"].items() if not gate["pass"]], ["membrane_error"])
+        self.assertAlmostEqual(criteria["gates"]["membrane_error"]["value"], np.log(2), places=2)
+        np.testing.assert_allclose(rows["result"]["material"]["membrane_N_m"], [900, 400, 120, 30], rtol=2e-3)
+
+    def test_a_recipe_by_another_name_does_not_pass(self):
+        """Neither one without gates nor a changed copy under the committed name."""
+        recipe = json.loads(TENSION.read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            loose = {name: {"limit": 9.0, "op": "le"} for name in recipe["gates"]}
+            for name, gates in (("own.json", {}), (TENSION.name, loose)):
+                (Path(folder) / name).write_text(json.dumps({**recipe, "gates": gates}))
+                full = ["--device", "cuda:0", "--precision", "fp32", "--use-cuda-graph"]
+                _, criteria, *_ = self.close(*full, recipe=Path(folder) / name)
+                self.assertEqual(criteria["verdict"], "FAIL" if name == "own.json" else "DIAGNOSTIC")
+                self.assertTrue([d for d in criteria["deviations"] if d.startswith("not the recipe cloth_")])
 
     def check_starts(self, rows):
         """Every search began at the truth of the recipe times its factors, whatever the data."""
@@ -312,13 +449,28 @@ class TestClothCalibration(unittest.TestCase):
                 self.assertEqual(criteria["gates"]["stopped_steps"]["value"], 3)
                 self.assertIn(type(failure).__name__, criteria["error"])
 
-    def find(self, change=lambda problem: None, runs=stand_in_runs):
+    def test_a_refused_result_does_not_pass(self):
+        """What the tool refuses fails the closure, even with every parameter within its gate."""
+        for kind in (PoorFit, CoarseMesh):
+
+            def refuse(*arguments, kind=kind, **options):
+                raise kind("refused", cloth_calibration.calibrate(*arguments, **options))
+
+            with self.subTest(kind), mock.patch.object(run_cloth_calibration, "calibrate", refuse):
+                code, criteria, rows, record = self.close(recipe=TENSION)
+                self.assertTrue(all(gate["pass"] for gate in criteria["gates"].values()), criteria["gates"])
+                self.assertEqual((code, criteria["verdict"], record["status"]), (1, "FAIL", "FAIL"))
+                self.assertEqual(criteria["error"], f"{kind.__name__}: refused")
+                self.assertIn("membrane.warp", rows["result"]["parameters"])
+
+    def find(self, change=lambda problem: None, runs=stand_in_runs, recipe=run_cloth_calibration.RECIPE):
         """The outcome of the tool for the problem of the recipe after ``change``, with ``stand_in`` for the solver."""
         with (
             mock.patch.object(run_cloth_calibration, "beam_reading", stand_in_beam),
+            mock.patch.object(run_cloth_calibration, "clamped_pull", stand_in_pull),
             mock.patch.object(run_cloth_calibration, "run_tests", stand_in_runs),
         ):
-            problem = run_cloth_calibration.make_problem(json.loads(run_cloth_calibration.RECIPE.read_text()))
+            problem = run_cloth_calibration.make_problem(json.loads(recipe.read_text()))
         change(problem)
         quiet = contextlib.redirect_stderr(io.StringIO())
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), quiet:
@@ -355,13 +507,124 @@ class TestClothCalibration(unittest.TestCase):
         self.assertEqual((code, record["status"]), (1, "NOT_IDENTIFIABLE"))
         self.assertGreater(record["publication_counts"]["CONVERGED"], 0)
 
+    def test_cells_too_large_for_a_pulled_strip_are_an_error(self):
+        """Judged for the material found, not for those on the way there."""
+
+        def runs(limit):
+            def run(tests, materials, *arguments, changes, **options):
+                result = stand_in_runs(tests, materials, *arguments, changes=changes, **options)
+                changes[2] = limit if len(materials) == 1 else 0.5
+                return result
+
+            return run
+
+        code, record = self.find(runs=runs(0.049), recipe=TENSION)
+        self.assertEqual((code, record["status"]), (0, "FOUND"), record.get("error"))
+        self.assertEqual(record["tests"]["bias"]["mesh_change"], 0.049)
+        code, record = self.find(runs=runs(0.06), recipe=TENSION)
+        self.assertEqual((code, record["status"]), (1, "COARSE_MESH"))
+        self.assertIn("The cells are too large for bias (6 %): ", record["error"])
+        self.assertIn("membrane.warp", record["parameters"])
+
+    def test_long_strips_do_not_fix_the_coupling(self):
+        """Without the wide strip it has to be given, and a wrong value moves the others without a misfit."""
+
+        def narrow(problem):
+            problem["tests"] = [test for test in problem["tests"] if test["name"] != "wide"]
+
+        code, record = self.find(narrow, recipe=TENSION)
+        self.assertEqual((code, record["status"]), (1, "NOT_IDENTIFIABLE"))
+        self.assertIn("membrane.coupling", record["error"])
+
+        def give(problem):
+            narrow(problem)
+            problem["material"]["membrane_N_m"][2] *= 2
+            problem["fit"].remove("membrane.coupling")
+            problem["start_factors"] = [[1.5, 1.0, 0.5]]
+
+        code, record = self.find(give, recipe=TENSION)
+        self.assertEqual((code, record["status"]), (0, "FOUND"))
+        self.assertLess(record["misfit"], 1e-3)
+        found = [record["parameters"][f"membrane.{name}"]["value"] for name in ("warp", "weft")]
+        # C11 - C12^2 / C22 and C22 - C12^2 / C11 are kept.
+        moduli = np.array([900.0, 400.0]) * (1 - 120.0**2 / (900 * 400))
+        np.testing.assert_allclose(np.array(found) * (1 - 240.0**2 / (found[0] * found[1])), moduli, rtol=1e-3)
+        self.assertGreater(found[0], 1.1 * 900)
+
+    def test_the_search_stays_with_materials_the_solver_takes(self):
+        """Its own rule for them is that of the solver, and it goes around the others."""
+        rng = np.random.default_rng(0)
+        counts = [0, 0]
+        for _ in range(400):
+            membrane, bending = (rng.uniform([-0.1, -0.1, -0.7, -0.1], 1.0) * [1, 1, 0.6, 0.5] for _ in range(2))
+            try:
+                orthotropic_membrane(membrane, "membrane")
+                orthotropic_bending(bending, "bending")
+                taken = True
+            except ValueError:
+                taken = False
+            counts[taken] += 1
+            material = {"membrane_N_m": membrane, "bending_N_m": bending}
+            self.assertEqual(cloth_calibration.is_allowed(material), taken, material)
+        self.assertGreater(min(counts), 40)
+        starts = {"start_factors": [[1.0, 1.0, 4.0, 1.0]]}
+        code, record = self.find(lambda problem: problem.update(starts), recipe=TENSION)
+        self.assertEqual((code, record["status"]), (1, "FAILED"))
+        self.assertIn("does not take the material of the start membrane.warp 900,", record["error"])
+
+        refused = []
+
+        def soft(material):
+            refused.append(material["membrane_N_m"][3] > 15.9)
+            return not refused[-1]
+
+        def runs(tests, materials, *arguments, **options):
+            self.assertTrue(all(material["membrane_N_m"][3] <= 15.9 for material in materials))
+            return stand_in_runs(tests, materials, *arguments, **options)
+
+        # The first step from a third of the shear stiffness goes to four times that, beyond the edge set here.
+        starts = {"start_factors": [[1.0, 1.0, 1.0, 0.3]]}
+        with mock.patch.object(cloth_calibration, "is_allowed", soft):
+            code, record = self.find(lambda problem: problem.update(starts), runs=runs, recipe=TENSION)
+        self.assertEqual((code, record["status"]), (0, "FOUND"), record.get("error"))
+        self.assertTrue(any(refused))
+        self.assertAlmostEqual(record["parameters"]["membrane.shear"]["value"], 15.0, delta=0.05)
+
+    def test_tests_are_solved_once_for_materials_they_cannot_tell_apart(self):
+        """A pulled strip knows only the membrane, one at rest no damping."""
+        first = {}
+
+        def runs(tests, materials, *arguments, **options):
+            first.setdefault(tests[0]["kind"], len(materials))
+            return stand_in_runs(tests, materials, *arguments, **options)
+
+        pulled = json.loads(TENSION.read_text())["tests"][0]
+        force = stand_in_pull(
+            json.loads(TENSION.read_text())["truth"]["membrane_N_m"], 0.0, 0.01, length=0.1, width=0.04
+        )
+
+        def change(problem):
+            problem["material"]["membrane_N_m"] = [900.0, 400.0, 60.0, 15.0]
+            problem["fit"].append("membrane.warp")
+            problem["start_factors"] = [[*factors, 1.0] for factors in problem["start_factors"][:1]]
+            problem["numerics"]["tension_cells"] = 4
+            entry = {**pulled, "strains": [0.01], "force_N": [float(force[0])], "source": {"kind": "measured"}}
+            problem["tests"].append({k: v for k, v in entry.items() if k not in ("data", "name")})
+
+        _, record = self.find(change, runs=runs)
+        self.assertEqual(record["status"], "FOUND", record.get("error"))
+        # The differences around one start with six parameters: two sides of each and the middle.
+        self.assertEqual((first["release"], first["cantilever"], first["tension"]), (13, 9, 3))
+        # A test without a name goes by its number.
+        self.assertIn("mesh_change", record["tests"]["5"])
+
     def test_gates_take_the_worst_of_their_group(self):
         """Each parameter, start and drape that is off shows in its gate."""
         recipe = json.loads(run_cloth_calibration.RECIPE.read_text())
         exact = dict(zip(recipe["fit"], [1.6e-5, 9e-6, 5e-6, 0.01, 0.9], strict=True))
         counts = {"CONVERGED": 9, "STOPPED_ACCEPTED": 2, "STOPPED_SETTLING": 5, "HARD_FAILURE": 1}
 
-        def gates(off=None, spread=None, difference=0.0):
+        def gates(off=None, spread=None, difference=0.0, recipe=recipe, exact=exact):
             # The spread of the parameters does not count the starts that ended elsewhere; the gate does.
             found = {n: {"value": v * (1.5 if n == off else 1), "spread": 0.0} for n, v in exact.items()}
             ends = [{"value": [v * np.exp(0.3 * k * (n == spread)) for n, v in exact.items()]} for k in (0, 1)]
@@ -375,8 +638,15 @@ class TestClothCalibration(unittest.TestCase):
         for name in exact:
             wrong = next(g for g, prefix in run_cloth_calibration.GROUPS.items() if name.startswith(prefix))
             self.assertAlmostEqual(gates(spread=name)["start_spread"], 0.3)
-            for gate in run_cloth_calibration.GROUPS:
+            for gate in ("bending_error", "damping_error", "drag_error"):
                 self.assertAlmostEqual(gates(off=name)[gate], np.log(1.5) if gate == wrong else 0.0, msg=(name, gate))
+            self.assertNotIn("coupling_spread", gates())
+        recipe = json.loads(TENSION.read_text())
+        exact = dict(zip(recipe["fit"], recipe["truth"]["membrane_N_m"], strict=True))
+        for name in exact:
+            found = gates(spread=name, recipe=recipe, exact=exact)
+            apart = [0.3, 0.0] if name == "membrane.coupling" else [0.0, 0.3]
+            np.testing.assert_allclose([found["coupling_spread"], found["start_spread"]], apart, atol=1e-12)
 
     def test_beam_readings(self):
         """A strip along the weft bends with the weft stiffness; there is no beam for one on the bias."""
@@ -416,6 +686,16 @@ class TestClothCalibration(unittest.TestCase):
                 clock = dt * np.arange(round(duration / dt) + 2)
                 return clock, np.sin(5 * clock)[:, None, None] * self.tips(None) + 2 * dt - 40 * dt**2
 
+        class Pulled:
+            def __init__(self, sheets, *, cells, gravity, **_):
+                assert gravity == 0
+                self.counts = {"CONVERGED": 1, "STOPPED_ACCEPTED": 0, "STOPPED_SETTLING": 0}
+                self.force = np.array([t["width_m"] * m["surface_density_kg_m2"] * e for t, m, e in sheets])
+                self.force += 0.3 / np.prod(cells)
+
+            def pull(self, _):
+                return self.force
+
         def tests(kind, lengths, **extra):
             return [{"kind": kind, "angle_deg": 0, "length_m": x, "width_m": 0.01, **extra} for x in lengths]
 
@@ -429,6 +709,15 @@ class TestClothCalibration(unittest.TestCase):
             swing = np.sin(5 * np.array(times)) if entry["kind"] == "release" else np.ones(1)
             exact = [np.outer(swing, (entry["length_m"], m["surface_density_kg_m2"])).ravel() for m in materials]
             np.testing.assert_allclose(part, exact, atol=1e-6)
+        entries = [{**tests("tension", (0.1,))[0], "width_m": w, "strains": e} for w, e in ((2.0, [3, 4]), (5.0, [6]))]
+        with mock.patch.object(cloth_calibration, "ClampedScene", Pulled):
+            changes = ["old"]
+            numerics = small_numerics(tension_cells=6)
+            found, _ = cloth_calibration.run_tests(entries, materials, numerics, changes=changes)
+        # The least force changes most: 0.6 and 3 without cells get 0.1 from the larger ones and 0.05 from the others.
+        np.testing.assert_allclose(changes, [0.7 / 0.65 - 1, 3.1 / 3.05 - 1])
+        for part, exact in zip(found, ([[0.6, 0.8], [1.2, 1.6], [1.8, 2.4]], [[3.0], [6.0], [9.0]]), strict=True):
+            np.testing.assert_allclose(part, exact)
 
     def scene(self, steps):
         """A scene without a solver: each entry of ``steps`` is how far the only vertex moves, or None for a stop."""
@@ -469,6 +758,39 @@ class TestClothCalibration(unittest.TestCase):
             scene.release(0.3, 0.1)
             self.assertEqual(scene.counts, {"CONVERGED": 2, "STOPPED_ACCEPTED": 1, "STOPPED_SETTLING": 0})
 
+    def test_a_pulled_strip_is_read_at_rest(self):
+        """The force counts after a converged step that changed it by less than a ten thousandth."""
+
+        def label(stats, *_, **__):
+            return "CONVERGED" if stats.converged else "STOPPED_ACCEPTED"
+
+        with mock.patch.object(cloth_calibration, "publication", label):
+            # The force is the place of the only vertex, times two for the second direction that must not count.
+            scene, left = self.scene([1.0, 1e-3, None, 5e-5, 9.0])
+            scene.solver.get_cloth_clamp_forces = lambda state: state.particle_q.numpy() * [1, 0, 0] + [0, 5, 7]
+            self.assertAlmostEqual(scene.pull(1.0)[0], 1.00105, places=6)
+            self.assertEqual(list(left), [9.0])
+            self.assertEqual(scene.counts, {"CONVERGED": 3, "STOPPED_ACCEPTED": 0, "STOPPED_SETTLING": 1})
+            scene, _ = self.scene([1.0] * 4)
+            scene.solver.get_cloth_clamp_forces = lambda state: state.particle_q.numpy()
+            with self.assertRaisesRegex(RuntimeError, "pulled strips did not come to rest in 4 steps"):
+                scene.pull(1.0, steps=4)
+
+    def test_tension_mesh(self):
+        """Both ends are held, the cells are nearly square and the finer mesh splits each into four."""
+        coarse, fine = (cloth_calibration.tension_mesh(0.1, 0.025, 5, finer) for finer in (1, 2))
+        for (points, faces, fixed), rows in ((coarse, 1), (fine, 2)):
+            edges = points[faces[:, 1:]] - points[faces[:, :1]]
+            area = np.cross(edges[:, 0], edges[:, 1])[:, 2] / 2
+            np.testing.assert_allclose(area, area.mean())
+            self.assertAlmostEqual(area.sum(), 0.1 * 0.025)
+            self.assertEqual(len(faces), 4 * 5 * rows * rows)
+            self.assertEqual(sorted(set(points[fixed][:, 0])), [0.0, 0.1])
+            self.assertEqual(fixed.sum(), 2 * (rows + 1))
+            self.assertEqual(sorted(set(faces.ravel())), list(range(len(points))))
+        grid = {tuple(p) for p in fine[0].round(9)}
+        self.assertTrue({tuple(p) for p in coarse[0].round(9)} <= grid)
+
     def test_wrong_data_fail_only_the_damping(self):
         code, criteria, rows, record = self.close("--data", "wrong-damping")
         self.check_starts(rows)
@@ -506,8 +828,17 @@ class TestClothCalibration(unittest.TestCase):
         release = {**test, **track, "kind": "release", "air_mass_kg_m2": 0}
         np.testing.assert_array_equal(np.isnan(cloth_calibration.check_test(release, 10)), [False, False, True, False])
         same = {"kind": "simulation", "cell_m": 0.05 / 10.5}
+        pulled = {"kind": "tension", "strains": [0.01, 0.02], "force_N": [0.1, None], "sigma_N": 1e-3}
+        np.testing.assert_array_equal(np.isnan(cloth_calibration.check_test({**test, **pulled}, 10)), [False, True])
         for change, message in (
-            ({"kind": "tension"}, "kind 'tension'"),
+            ({"kind": "shear"}, "kind 'shear' is none of cantilever, release, tension"),
+            ({"kind": "tension"}, "sigma_N must be a positive"),
+            ({**pulled, "strains": [0.02, 0.01]}, "strains must rise from above 0"),
+            ({**pulled, "strains": [0.0, 0.01]}, "strains must rise from above 0"),
+            ({**pulled, "strains": [0.5, 1.0]}, "strains are fractions of the length, at most 0.2, got 1"),
+            ({**pulled, "strains": [0.01, np.inf]}, "strains are fractions of the length, at most 0.2, got inf"),
+            ({**pulled, "force_N": [0.1]}, "a force for each of the 2 strains"),
+            ({**pulled, "source": {"kind": "simulation", "cell_m": 0.05 / 14}}, "same mesh only return its own"),
             ({"length_m": 0}, "length_m must be a positive"),
             ({"sigma_m": None}, "sigma_m must be a positive"),
             ({"tip_m": [0.05, 0.05]}, "farther from the clamp"),
@@ -539,12 +870,20 @@ class TestClothCalibration(unittest.TestCase):
             ("cantilever", {"cells": 1}, "cells must be a whole number from 2, got 1"),
             ("cantilever", {"settling_step": 0}, "settling_step must be a positive"),
             ("release", {}, "release_dt_s must be a positive"),
+            ("tension", {"tension_cells": 7}, "tension_cells must be an even number from 2, got 7"),
+            ("tension", {}, "tension_cells must be an even number from 2, got None"),
             ("drape", {"drape_cells": 10.5}, "drape_cells must be a whole number from 1, got 10.5"),
             ("drape", {"drape_cells": 10}, "drape_starts must be a whole number from 1, got None"),
         ):
             with self.subTest(change), self.assertRaisesRegex(ValueError, "numerics: " + message):
                 cloth_calibration.check_numerics({**numerics, **change}, [kind])
         problem["numerics"] = numerics
+        with self.assertRaisesRegex(ValueError, "material: membrane_N_m needs four stiffnesses"):
+            isotropic = {**MATERIAL, "membrane_N_m": [50.0, 20.0]}
+            cloth_calibration.calibrate({**problem, "material": isotropic, "fit": ["bending.warp"]})
+        with self.assertRaisesRegex(ValueError, "tests: more than one is named 'a', 'b'; the results go by name"):
+            again = [{**test, "name": name} for name in "bacab"]
+            cloth_calibration.calibrate({**problem, "tests": again, "fit": ["bending.warp"]})
         for names, message in ((["bending.wrap"], "unknown: .'bending.wrap'."), (["bending.coupling"], "the start of")):
             with self.subTest(names), self.assertRaisesRegex(ValueError, message):
                 cloth_calibration.calibrate({**problem, "fit": names})
@@ -595,6 +934,27 @@ def test_released_strip_follows_the_beam(test, device):
         np.testing.assert_allclose(track[0].reshape(-1, 2), beam, atol=2.5e-4)
 
 
+def test_pulled_strip_follows_the_membrane(test, device):
+    """The forces of a woven cloth and of one that is stiffer in shear than an isotropic one, along and off the axes; on
+    the bias the clamps alone take a fifth of the first. A mistake in the order of the strips, materials and strains
+    would show."""
+    cloths = [[900.0, 400.0, 60.0, 15.0], [400.0, 500.0, 200.0, 250.0]]
+    strip = {"kind": "tension", "length_m": 0.1, "width_m": 0.04}
+    tests = [{**strip, "angle_deg": a, "strains": e} for a, e in ((0, [0.005, 0.02]), (90, [0.01]), (45, [0.01]))]
+    tests.append({**strip, "angle_deg": 0, "strains": [0.01], "length_m": 0.05, "width_m": 0.1})
+    numerics = small_numerics(tension_cells=4)
+    numerics["solver"]["linear_max_iterations"] = 2000
+    materials = [{**MATERIAL, "membrane_N_m": cloth} for cloth in cloths]
+    found, counts = cloth_calibration.run_tests(tests, materials, numerics, **options_on(device))
+    test.assertEqual((counts["STOPPED_ACCEPTED"], counts["STOPPED_SETTLING"]), (0, 0))
+    for entry, forces in zip(tests, found, strict=True):
+        for cloth, row in zip(cloths, forces, strict=True):
+            angle = np.radians(entry["angle_deg"])
+            size = {"length": entry["length_m"], "width": entry["width_m"], "degree": 16}
+            exact = [clamped_pull(cloth, angle, e, **size)[0] for e in entry["strains"]]
+            np.testing.assert_allclose(row, exact, rtol=0.01)
+
+
 def test_drape_depends_on_the_stiffness(test, device):
     """A stiff sheet covers nearly all of the floor under its overhang and a soft one much less."""
     numerics = small_numerics(drape_cells=2, drape_starts=2, settling_step=0.1)
@@ -617,6 +977,7 @@ for device in get_test_devices():
         test_strips_rest_on_the_elastica,
         test_strip_on_the_bias_bends_like_a_plate,
         test_released_strip_follows_the_beam,
+        test_pulled_strip_follows_the_membrane,
     ]
     if device.is_cuda:
         functions.append(test_drape_depends_on_the_stiffness)
