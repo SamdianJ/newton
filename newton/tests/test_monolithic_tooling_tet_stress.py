@@ -436,7 +436,8 @@ class _JudgeCase(unittest.TestCase):
 
     def setUp(self):
         self.work = Path(tempfile.mkdtemp(dir=self._tmp.name))
-        patcher = mock.patch.object(C, "evaluator_identity", return_value=dict(CLEAN_JUDGE))
+        # A clean judge of the synthetic runs' commit.
+        patcher = mock.patch.object(C, "evaluator_identity", return_value={**CLEAN_JUDGE, "source_sha": self.repo.sha})
         self.identity = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -456,14 +457,17 @@ class _JudgeCase(unittest.TestCase):
             runs.append(write_run(batch / f"{cells[0]}", manifest, topology, frames))
         return [C.load_run(r) for r in runs]
 
-    def static_control(self, tested, *, follow=False, name="control"):
-        """A copy of the tested coarse E1 run with ``--target static``: the tip stays at rest."""
+    def static_control(self, tested, *, follow=False, name="control", published=None, rows=None):
+        """A copy of the tested coarse E1 run with ``--target static``: the tip stays at rest. ``published`` keeps
+        only the first steps, ``rows`` replaces the step rows."""
         rest, tets, fixed = self.beams[(4, 1, 1)]
         manifest = copy.deepcopy(next(r for r in tested if r.manifest["arguments"]["cells"][0] == 4).manifest)
         manifest["arguments"]["target"] = "static"
         frames = beam_frames(E1_RECIPE, rest, angle_scale=1.0 if follow else 0.0)
+        if published is not None:
+            frames = frames[: published + 1]
         directory = Path(tempfile.mkdtemp(dir=self.work)) / name
-        write_run(directory, manifest, _topology(rest, tets, fixed, mu=1.0e6, lam=0.0), frames)
+        write_run(directory, manifest, _topology(rest, tets, fixed, mu=1.0e6, lam=0.0), frames, rows=rows)
         return {"run": str(directory), "gate": "twist_tracking", "proves": "the angle gate sees a static tip"}
 
     def e1_controls(self, runs):
@@ -684,8 +688,17 @@ class TestTetStressBinding(_JudgeCase):
         criteria = self.judge("E1", self.e1_runs())
         self.assertEqual(criteria["evaluator"]["sha256"], identity["sha256"])
 
+    def test_judge_of_another_commit_never_passes(self):
+        """The judge's own gate logic is bound to the runs it judges: a judge of another commit gives a diagnostic."""
+        self.identity.return_value = {**CLEAN_JUDGE, "source_sha": "f" * 40}
+        criteria = self.judge("E1", self.e1_runs())
+        self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
+        self.assertIn(
+            f"the judge's commit {'f' * 40} is not the runs' commit {self.repo.sha}", criteria["diagnostic_reasons"]
+        )
+
     def test_modified_judge_never_passes(self):
-        self.identity.return_value = {**CLEAN_JUDGE, "file_status": " M scripts/monolithic_reference/x.py"}
+        self.identity.return_value = {**CLEAN_JUDGE, "source_sha": self.repo.sha, "file_status": " M x.py"}
         criteria = self.judge("E1", self.e1_runs())
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
         self.assertIn("the judge's files are modified", criteria["diagnostic_reasons"])
@@ -1035,6 +1048,24 @@ class TestTetStressControls(_JudgeCase):
         runs = self.e1_runs()
         criteria = self.judge("E1", runs, controls=[self.static_control(runs, follow=True)])
         self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "CONTROL_PASSED"))
+
+    def test_incomplete_control_is_refused(self):
+        """A control proves that its gate can tell only as a complete run: one stopped after its first step, or one
+        that failed hard there, fails the angle gate on the first step's schedule alone and is not bound."""
+        runs = self.e1_runs()
+        waiver = {"gate": "self_intersection", "waived": "x"}
+        failed = [
+            {"request": 0, "step": 1, "publication_status": "CONVERGED", "graph_captures": 2, "graph_replays": 5},
+            {"request": 1, "step": 2, "publication_status": "HARD_FAILURE", "error": "x"},
+        ]
+        for name, options in (("stopped", {}), ("failed", {"rows": failed})):
+            control = self.static_control(runs, name=name, published=1, **options)
+            criteria = self.judge("E1", runs, controls=[control, waiver])
+            self.assertEqual((criteria["verdict"], criteria["refusal"]), ("REFUSED", "CONTROL_NOT_BOUND"), name)
+            self.assertTrue(
+                any("not a complete run" in r["detail"] for r in criteria["refusals"]), criteria["refusals"]
+            )
+            self.assertFalse(criteria["controls"][0]["gate_result"]["pass"], name)
 
     def test_control_from_unrecorded_commit_is_refused(self):
         runs = self.e1_runs()
@@ -1966,6 +1997,36 @@ class TestTetStressRunner(unittest.TestCase):
                     np.testing.assert_array_equal(x[hands | feet], expected[hands | feet])
                 # The judge measures from the FP64 rest shape; the Model positions round it to FP32.
                 self.assertLess(C.hand_tracking(run, recipe, constant=1.0 if held else None), 1.0e-7)
+
+    def test_compressed_cube_holds_its_top_face(self):
+        """A near-incompressible cube with a ``height_factor`` below 1 (plan D10) starts homogeneously compressed
+        along z with its base and top faces fixed there; its rest shape is the cube. The B recipe runs it at 0.9
+        for every Poisson ratio of the uncompressed cubes; a factor outside (0, 1] is an error."""
+        recipe = json.loads(
+            (Path(run_tet_stress.__file__).with_name("fixtures") / f"{RECIPE_FILES['B']}.json").read_text()
+        )
+        cubes = [c for c in recipe["cases"].values() if c["builder"] == "incompressible_cube"]
+        pressed = [c for c in cubes if "height_factor" in c]
+        self.assertEqual(
+            sorted(c["poisson"] for c in pressed), sorted(c["poisson"] for c in cubes if "height_factor" not in c)
+        )
+        self.assertEqual({c["height_factor"] for c in pressed}, {0.9})
+        build = run_tet_stress.BUILDERS["incompressible_cube"]
+        options = {"device": "cpu", "precision": "fp64", "use_cuda_graph": False}
+        spec = {"builder": "incompressible_cube", "cells": 3, "poisson": 0.45, "height_factor": 0.9}
+        cube = build(spec, options)
+        height = cube.rest[:, 2].max()
+        base, top = cube.rest[:, 2] < 1e-9, cube.rest[:, 2] > height - 1e-9
+        np.testing.assert_array_equal(cube.fixed, base | top)
+        np.testing.assert_allclose(cube.start[:, 2], 0.9 * cube.rest[:, 2], rtol=0, atol=1e-15)
+        np.testing.assert_array_equal(cube.start[:, :2], cube.rest[:, :2])
+        np.testing.assert_allclose(cube.model_positions(), cube.start, rtol=0, atol=1e-7)
+        plain = build({**spec, "height_factor": 1.0}, options)
+        np.testing.assert_array_equal(plain.fixed, base)
+        np.testing.assert_array_equal(plain.start, plain.rest)
+        for bad in (0.0, 1.2):
+            with self.assertRaisesRegex(ValueError, "height_factor"):
+                build({**spec, "height_factor": bad}, options)
 
     def test_targets_need_a_moving_scene(self):
         for argv, message in (

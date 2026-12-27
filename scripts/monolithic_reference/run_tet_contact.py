@@ -5,7 +5,7 @@
 
     python -m scripts.monolithic_reference.run_tet_contact <E1|E2|E3|single-cube|single-ball> \\
         --recipe <json> [--method <json>] [--tet-contact off|method] --precision fp32|fp64 \\
-        --device <dev> [--graph] [--max-steps N] [--object <asset>] --output <new dir>
+        --device <dev> [--graph] [--max-steps N] [--preconditioner <json>] [--object <asset>] --output <new dir>
 
 Every published frame stores particle positions, velocities and the published contact
 particle force (plus body poses and plate targets when the scene has plates, and the
@@ -18,7 +18,9 @@ hashes, CONVERGED / STOPPED_ACCEPTED / HARD_FAILURE counts and every Stopped ste
 reason. ``--tet-contact method`` fails before construction on a checkout whose
 SolverMonolithic has no ``tet_contact`` parameter. With ``--tet-contact off`` a method
 file may still be given; it then only supplies eps and padding to the offline judge and
-is recorded as unused by the solver.
+is recorded as unused by the solver. ``--preconditioner`` passes the solver's ``preconditioner`` option (P10d);
+the manifest records the option and the solver's report, and the judge treats a run of another method than block
+Jacobi as outside the acceptance configuration.
 """
 
 import argparse
@@ -33,6 +35,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.monolithic.preconditioner_api import parse_preconditioner as solver_preconditioner
 
 from .cloth_contact_run import _memory, _plain, publication, write_json
 from .tet_contact_scenes import (
@@ -46,6 +49,7 @@ from .tet_contact_scenes import (
     total_steps,
     validate_recipe,
 )
+from .tet_stress_criteria import DEFAULT_PRECONDITIONER, parse_preconditioner
 
 STAT_FIELDS = (
     "nonlinear_iterations",
@@ -76,6 +80,10 @@ def parse_arguments(argv=None):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--graph", action="store_true", help="CUDA production graphs (CUDA devices only)")
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--preconditioner",
+        help='method name or JSON, e.g. \'{"method": "block_jacobi"}\' (the default); others are diagnostic',
+    )
     parser.add_argument("--object", help="asset of a single-cube/single-ball scene (default: recipe default_object)")
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args(argv)
@@ -188,6 +196,8 @@ def execute(args):
     validate_recipe(recipe)
     scene_bodies(recipe, args.scene, args.object)  # Reject a scene/recipe/object mismatch before any output.
     method = load_method(args.method) if args.method is not None else None
+    # The solver's normalized option; the judge treats any other than block Jacobi as outside acceptance.
+    preconditioner = solver_preconditioner(parse_preconditioner(args.preconditioner)).as_dict()
     if args.tet_contact == "method":
         if method is None:
             raise ValueError("--tet-contact method needs --method <file>")
@@ -229,6 +239,7 @@ def execute(args):
         "method": method,
         "method_sha256": None if args.method is None else hashlib.sha256(args.method.read_bytes()).hexdigest(),
         "method_used_by_solver": args.tet_contact == "method",
+        "preconditioner": preconditioner,
         "source_files_sha256": hashes,
         "untracked_files_sha256": untracked_hashes,
         "environment": {
@@ -276,6 +287,7 @@ def execute(args):
                 use_cuda_graph=args.graph,
                 tet_contact=method["tet_contact"] if args.tet_contact == "method" else None,
                 obj=args.object,
+                preconditioner=None if preconditioner == DEFAULT_PRECONDITIONER else preconditioner,
             )
         except ValueError as failure:
             # The trunk (before P9e PR1) accepts at most one connected tet body.
@@ -283,8 +295,11 @@ def execute(args):
                 not_applicable = f"{type(failure).__name__}: {failure}"
             raise
         contact = getattr(scene.solver, "_tet_contact", None)
+        if scene.solver.preconditioner_config != preconditioner:
+            raise RuntimeError(f"The solver reports {scene.solver.preconditioner_config}, not {preconditioner}")
         manifest.update(
             status="RUNNING",
+            solver_preconditioner=scene.solver.preconditioner_config,
             # The solver's resolved tet contact configuration (keys, defaults and module constants): the judge binds
             # its tet-tet law to this record, checked against the run's commit (plan section 5, PR3b).
             tet_contact_config=_plain(contact.config) if contact is not None else None,

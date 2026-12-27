@@ -99,7 +99,7 @@ BUILDERS = {
         spec["cells"], ratio=float(spec["ratio"]), **options
     ),
     "incompressible_cube": lambda spec, options: incompressible_cube(
-        spec["cells"], poisson=float(spec["poisson"]), **options
+        spec["cells"], poisson=float(spec["poisson"]), height_factor=float(spec.get("height_factor", 1.0)), **options
     ),
     "armadillo": lambda spec, options: armadillo(
         ASSET_ROOT / spec["mesh_path"],

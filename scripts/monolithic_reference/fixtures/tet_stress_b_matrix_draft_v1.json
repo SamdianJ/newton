@@ -2,7 +2,7 @@
   "schema_version": 1,
   "status": "draft",
   "scene": "B",
-  "description": "P10d B benchmark matrix, measurement only (PRD section 5, plan section 2). Static-pose cases: the fixed vertices stay at their Model positions (twisted beam end, displaced armadillo hands, fixed cube base) and the body settles. twist-N@0.05 also previews the E1 Saint-Venant gate on the static equilibrium; twist-80@4pi probes the self-contact-free range (R7). The frozen tet cantilevers run through run_tet_benchmark and tet-stack through its pr short case.",
+  "description": "P10d B benchmark matrix, measurement only (PRD section 5, plan section 2). Static-pose cases: the fixed vertices stay at their Model positions (twisted beam end, displaced armadillo hands, fixed cube base) and the body settles. twist-N@0.05 also previews the E1 Saint-Venant gate on the static equilibrium; twist-80@4pi probes the self-contact-free range (R7). The frozen tet cantilevers run through run_tet_benchmark and tet-stack through its pr short case. incomp-N@0.9 starts the cube compressed to 0.9 of its height with its top face fixed there too (plan D10).",
   "frame_stride": 1,
   "meshes": {
     "10k": {
@@ -199,6 +199,30 @@
       "poisson": 0.49,
       "dt": 0.01,
       "steps": 20
+    },
+    "incomp-0.3@0.9": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.3,
+      "dt": 0.01,
+      "steps": 20,
+      "height_factor": 0.9
+    },
+    "incomp-0.45@0.9": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.45,
+      "dt": 0.01,
+      "steps": 20,
+      "height_factor": 0.9
+    },
+    "incomp-0.49@0.9": {
+      "builder": "incompressible_cube",
+      "cells": 12,
+      "poisson": 0.49,
+      "dt": 0.01,
+      "steps": 20,
+      "height_factor": 0.9
     },
     "arm-10k@1.15": {
       "builder": "armadillo",

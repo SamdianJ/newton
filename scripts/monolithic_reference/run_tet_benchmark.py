@@ -4,8 +4,11 @@
 """Run one closed-form tet experiment, or summarize a complete recipe matrix.
 
 ``case`` executes real solver steps and writes an auditable receipt; truncated
-runs are PARTIAL. ``summarize`` applies the mesh-convergence and mass-bias gates
-to one same-source receipt per expected case. A PROPOSED recipe never yields PASS.
+runs are PARTIAL. Every step the solver ran also writes one row of its Stats
+counters to ``steps.jsonl`` (the step that raised included), and the receipt sums
+them in ``counters``: measurement only, no gate reads them. ``summarize`` applies
+the mesh-convergence and mass-bias gates to one same-source receipt per expected
+case. A PROPOSED recipe never yields PASS.
 """
 
 import argparse
@@ -21,10 +24,27 @@ import warp as wp
 import newton
 from newton._src.solvers.monolithic.preconditioner_api import parse_preconditioner as solver_preconditioner
 
+from .cloth_contact_run import _plain
+from .run_tet_contact import step_row
 from .tet_benchmarks import DEFAULT_PRECONDITIONER, KINDS, RECIPES, TetBenchmark, qualify_matrix
 from .tet_stress_criteria import parse_preconditioner
 
+COUNTERS = ("nonlinear_iterations", "linear_iterations", "non_positive_curvature")
+
 SOURCE = Path(__file__).resolve().parents[2]
+
+
+def _generation(solver):
+    stats = solver.last_stats
+    return -1 if stats is None else stats.step_generation
+
+
+def _step_record(stats, step):
+    """One steps.jsonl row: the step's status, the method that ran and its Stats counters."""
+    row = {"step": step, "status": stats.status, "failure_reason": stats.failure_reason, "converged": stats.converged}
+    row["preconditioner_kind"] = stats.preconditioner_kind
+    row.update(step_row(stats))
+    return row
 
 
 def source_hashes():
@@ -64,7 +84,7 @@ def run_case(args):
         "diagnostic": preconditioner != DEFAULT_PRECONDITIONER,
         "status": "INCOMPLETE",
     }
-    start, case = time.perf_counter(), None
+    start, case, rows = time.perf_counter(), None, []
     try:
         case = TetBenchmark(
             args.kind,
@@ -82,8 +102,13 @@ def run_case(args):
             raise RuntimeError(f"The solver reports {case.solver.preconditioner_config}, not {preconditioner}")
         receipt["cells"] = list(case.cells)
         receipt["precision"] = case.solver.precision.value
-        for _ in range(min(args.max_steps or case.total_steps, case.total_steps)):
-            case.step()
+        for step in range(1, min(args.max_steps or case.total_steps, case.total_steps) + 1):
+            previous = _generation(case.solver)
+            try:
+                case.step()
+            finally:
+                if case.solver.last_stats is not None and _generation(case.solver) > previous:
+                    rows.append(_step_record(case.solver.last_stats, step))
         result = case.check_final()
         receipt["metrics"] = result["metrics"]
         receipt["status"] = result["status"] if case.steps == case.total_steps else "PARTIAL"
@@ -93,6 +118,11 @@ def run_case(args):
         raise
     finally:
         receipt["seconds"] = time.perf_counter() - start
+        receipt["counters"] = {
+            "steps": len(rows),
+            **{name: sum(int(r.get(name) or 0) for r in rows) for name in COUNTERS},
+        }
+        (args.output / "steps.jsonl").write_text("".join(json.dumps(_plain(r)) + "\n" for r in rows))
         if case is not None:
             np.savez_compressed(
                 args.output / "final.npz",

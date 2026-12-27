@@ -248,8 +248,16 @@ def stiffness_contrast_cube(
     return scene
 
 
-def incompressible_cube(cells, *, poisson, size=0.1, density=1000.0, young=1.0e5, dt=0.01, **scene_options):
-    """Build a cube fixed at its base under gravity with Poisson ratio ``poisson``."""
+def incompressible_cube(
+    cells, *, poisson, height_factor=1.0, size=0.1, density=1000.0, young=1.0e5, dt=0.01, **scene_options
+):
+    """Build a cube fixed at its base under gravity with Poisson ratio ``poisson``.
+
+    ``height_factor`` below 1 compresses it (P10d plan D10): every vertex starts at ``height_factor`` times its
+    rest height and the top face is fixed there too, so the body settles from a homogeneous axial compression.
+    """
+    if not 0.0 < float(height_factor) <= 1.0:
+        raise ValueError(f"height_factor {height_factor} must be in (0, 1]")
     n = int(cells)
     mu, lam = lame(young, poisson)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
@@ -271,7 +279,12 @@ def incompressible_cube(cells, *, poisson, size=0.1, density=1000.0, young=1.0e5
         particle_radius=0.001,
     )
     rest = np.asarray(builder.particle_q, dtype=float)
-    return TetStressScene(builder, rest, rest[:, 2] < 1e-6 * size, density=density, dt=dt, **scene_options)
+    fixed, start = rest[:, 2] < 1e-6 * size, rest
+    if float(height_factor) != 1.0:
+        start = rest.copy()
+        start[:, 2] *= float(height_factor)
+        fixed = fixed | (rest[:, 2] > size - 1e-6 * size)
+    return TetStressScene(builder, start, fixed, density=density, dt=dt, **scene_options)
 
 
 def armadillo_frame(vertices, *, height):

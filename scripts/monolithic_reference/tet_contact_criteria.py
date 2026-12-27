@@ -807,8 +807,17 @@ def graph_replay_growth(rows):
     return counts[-1] > counts[0] and decreasing == 0 and broken == 0, counts[0], counts[-1], decreasing, broken
 
 
+def _default_preconditioner(value):
+    """Whether a run's ``--preconditioner`` request (None when the runner had none) is the default block Jacobi."""
+    if value in (None, ""):
+        return True
+    parsed = json.loads(value) if str(value).strip()[:1] in ("{", '"') else str(value).strip()
+    return (parsed if isinstance(parsed, dict) else {"method": parsed}) == {"method": "block_jacobi"}
+
+
 def acceptance_configuration(arguments, rows=None):
-    """Whether a run used the PRD acceptance configuration: FP32, CUDA and production graphs actually replayed.
+    """Whether a run used the PRD acceptance configuration: FP32, CUDA, the default block Jacobi preconditioner and
+    production graphs actually replayed.
 
     The ``--graph`` request alone is not evidence: the step rows (steps.jsonl) must show the cumulative count of
     replays of captured graphs (launches minus captures) growing over the run (``graph_replay_growth``).
@@ -818,6 +827,7 @@ def acceptance_configuration(arguments, rows=None):
         arguments.get("precision") == "fp32"
         and str(arguments.get("device", "")).startswith("cuda")
         and bool(arguments.get("graph"))
+        and _default_preconditioner(arguments.get("preconditioner"))
     )
     if rows is None:
         return requested

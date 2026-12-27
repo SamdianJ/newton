@@ -1268,8 +1268,9 @@ def _control_binding(manifest, tested, gate):
 
 def judge_controls(controls, tested_runs, gates_path, gates, scene):
     """Judge each negative control against the tested run of the same cells (E1) or mesh (E2): the same scene and
-    configuration, the same commit or a recorded reason, a bound record (and bound reference), the target or variant
-    recipe its gate needs (``TARGET_CONTROLS``), its gate failing. An entry ``{"gate", "waived"}`` records why a
+    configuration, the same commit or a recorded reason, a bound record (and bound reference) of a complete run (every
+    planned step published, no hard failure), the target or variant recipe its gate needs (``TARGET_CONTROLS``), its
+    gate failing. An entry ``{"gate", "waived"}`` records why a
     control could not be produced instead; only the gates file's ``waivable_controls`` may be waived."""
     records, problems = [], []
     waivable = set((gates.get("waivable_controls") or {}).get(scene) or [])
@@ -1331,6 +1332,17 @@ def judge_controls(controls, tested_runs, gates_path, gates, scene):
         ]
         binding, _preconditioner = binding_problems(run, gates_path, gates)
         binding += [("BROKEN_RECORD", p) for p in record_problems(run)]
+        # A failing gate shows that the gate can tell only on a whole run: a control that stopped early or failed
+        # hard fails the tracking gates on its few published steps alone.
+        planned, published = planned_steps(run), run.summary.get("published_steps")
+        if run.summary.get("status") != "COMPLETE" or published != planned:
+            problems.append(
+                (
+                    "CONTROL_NOT_BOUND",
+                    f"control {entry['run']} is not a complete run: status {run.summary.get('status')}, "
+                    f"{published} of {planned} planned steps published",
+                )
+            )
         reference = load_run(entry["reference"]) if entry.get("reference") else None
         if reference is not None:
             record["reference"] = str(Path(entry["reference"]).resolve())
@@ -1413,6 +1425,11 @@ def evaluate(scene, runs, gates_path, *, reference=None, controls=None):
             diagnostic_reasons.append(f"method path {first.get('method_path')} is not a canonical frozen method file")
     if criteria["evaluator"]["file_status"] != "":
         diagnostic_reasons.append("the judge's files are modified")
+    # The gate logic belongs to the judge's commit: a judge of another commit than the runs' is not their judge.
+    judged_by = criteria["evaluator"]["source_sha"]
+    others = sorted({str(run.manifest.get("source_sha")) for run in runs} - {judged_by})
+    if others:
+        diagnostic_reasons.append(f"the judge's commit {judged_by} is not the runs' commit {', '.join(others)}")
     if scene in REQUIRED_GATES:
         if not CANONICAL_RECIPE.fullmatch(str(first.get("recipe_path"))):
             diagnostic_reasons.append(f"recipe path {first.get('recipe_path')} is not a canonical frozen recipe")

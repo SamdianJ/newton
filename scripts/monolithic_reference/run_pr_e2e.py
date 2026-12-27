@@ -246,8 +246,9 @@ def _tet_stress(case, run_dir, device, off):
     switch of the negative control replaces both; a run of another preconditioner than the case names is an error.
     ``pcg_iterations_total`` is the run's PCG iteration count and ``pcg_iterations_per_newton`` that count over the
     run's Newton iterations (None without one); unlike the total it does not grow in proportion to the steps the FP32
-    floor stops at 50 Newton iterations (P10d-NUM-01). The details add the ratio over the CONVERGED steps. A seed
-    record that disagrees with itself (``tet_stress_criteria.seed_problems``) is an error, as for the judge."""
+    floor stops at 50 Newton iterations (P10d-NUM-01). The details add the ratio over the CONVERGED steps. A record
+    that disagrees with itself is an error, as for the judge: ``tet_stress_criteria.record_problems`` (rows, frames of
+    the stride, finite frames and the seed record) once a step was published, ``seed_problems`` before that."""
     from scripts.monolithic_reference import run_tet_stress, tet_stress_criteria  # noqa: PLC0415
 
     recipe = json.loads((ROOT / case["recipe"]).read_text())
@@ -276,11 +277,18 @@ def _tet_stress(case, run_dir, device, off):
     # no solver to report: its run is a failure with its own error, not a mismatch.
     if (reported is not None or run.summary["status"] == "COMPLETE") and reported != ran:
         raise ValueError(f"tet-stress case {case['id']}: the solver reports preconditioner {reported}, not {ran}")
-    broken = tet_stress_criteria.seed_problems(run)
-    if broken:
-        raise ValueError(f"tet-stress case {case['id']}: the run's seed record is broken: {broken}")
     counts = run.summary["publication_counts"]
     published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    # A run that published a step is checked whole, as the judge does; one that failed before its first step keeps
+    # its own error and only its seed record is checked.
+    if published:
+        broken = tet_stress_criteria.record_problems(run)
+        if broken:
+            raise ValueError(f"tet-stress case {case['id']}: the run's record is broken: {broken}")
+    else:
+        broken = tet_stress_criteria.seed_problems(run)
+        if broken:
+            raise ValueError(f"tet-stress case {case['id']}: the run's seed record is broken: {broken}")
     values = _counts(counts)
     counters = run.summary["counters"]
     newton = int(counters["nonlinear_iterations"])

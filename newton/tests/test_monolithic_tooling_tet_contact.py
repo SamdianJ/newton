@@ -1637,6 +1637,26 @@ class TestRunnerReceipt(unittest.TestCase):
             self.assertEqual(criteria["diagnostics"]["predictor_fallbacks"], 1)
             self.assertEqual(criteria["diagnostics"]["predictor_fallback_steps"], [2])
 
+    def test_runner_runs_and_records_a_preconditioner(self):
+        """``--preconditioner`` reaches the solver and the manifest (the option and the solver's report); a run of
+        another method than block Jacobi is outside the acceptance configuration, so it never passes plainly."""
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+        from scripts.monolithic_reference.tet_contact_criteria import acceptance_configuration  # noqa: PLC0415
+
+        option = {"method": "chebyshev", "degree": 5}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            arguments = ["single-cube", "--recipe", str(RECIPES["single"]), "--precision", "fp64", "--max-steps", "1"]
+            code = run_main([*arguments, "--preconditioner", json.dumps(option), "--output", str(output)])
+            self.assertEqual(code, 0)
+            manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual((manifest["preconditioner"]["method"], manifest["preconditioner"]["degree"]), ("chebyshev", 5))
+        self.assertEqual(manifest["solver_preconditioner"], manifest["preconditioner"])
+        accepted = {"precision": "fp32", "device": "cuda:0", "graph": True}
+        self.assertTrue(acceptance_configuration(accepted))
+        self.assertTrue(acceptance_configuration({**accepted, "preconditioner": "block_jacobi"}))
+        self.assertFalse(acceptance_configuration({**accepted, "preconditioner": json.dumps(option)}))
+
     def test_runner_refuses_a_state_without_the_split_fields(self):
         """--tet-contact method refuses a solver state that publishes no tet_contact_* fields (the judge's force
         balance needs the split force) instead of falling back to the total contact force; the failure is

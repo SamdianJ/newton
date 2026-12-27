@@ -497,6 +497,7 @@ class TetContactScene:
         use_cuda_graph=False,
         tet_contact=None,
         obj=None,
+        preconditioner=None,
     ):
         validate_recipe(recipe)
         if tet_contact is not None and not tet_contact_supported():
@@ -523,6 +524,8 @@ class TetContactScene:
             options["joint_terms"] = SolverMonolithic.JointTerms(implicit_pd=True)
         if tet_contact is not None:
             options["tet_contact"] = tet_contact
+        if preconditioner is not None:
+            options["preconditioner"] = preconditioner
         # Raises TetBoundaryError("disconnected_tets") on a trunk without multi-tet actors (before P9e PR1).
         self.solver = SolverMonolithic(self.model, **options)
         self.state = self.solver.create_state(dt=self.dt)
