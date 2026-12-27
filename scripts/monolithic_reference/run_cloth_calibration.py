@@ -10,7 +10,9 @@
 The readings of the recipe's ``truth`` come from where its tests say: ``beam`` is the plane beam of
 ``cloth_strip_reference``, which shares no code, element or time integration with the solver; ``mesh`` is the solver on
 a finer mesh and in double precision, for what has no beam solution: the strip cut on the bias, which twists, and the
-drape. That the twist itself is right does not follow from this but from ``cloth_strip_reference.plate_drop``.
+drape. These take an hour to make, so the recipe holds them as ``tip_m`` and ``coefficient``; a copy of the recipe
+without them makes them again and writes them to ``rows.json``. That the twist itself is right does not follow from this
+but from ``cloth_strip_reference.plate_drop``.
 ``membrane`` is the pulled strip of ``cloth_strip_reference``, with the solver's law but without its triangles. The
 search starts from the truth times each of ``start_factors``.
 
@@ -110,6 +112,16 @@ def value_of(material, name):
     return material[key] if index is None else material[key][index]
 
 
+def stored_reading(entry, doubled):
+    """The reading that the recipe holds for a ``mesh`` test, or None if it has none or not for the ``doubled`` values.
+
+    A shape at rest does not depend on the damping.
+    """
+    if doubled and (entry["kind"] == "release" or doubled != ["bending_damping"]):
+        return None
+    return entry.get("coefficient" if entry["kind"] == "drape" else "tip_m")
+
+
 def make_problem(recipe, *, data="true", counts=None, **options):
     """The calibration problem of a recipe, with the readings of its truth. ``counts`` receives the step counts."""
     if recipe.get("units") != "SI" or data not in ("true", *DOUBLED):
@@ -119,7 +131,7 @@ def make_problem(recipe, *, data="true", counts=None, **options):
     material = with_values(truth, doubled, [2 * value_of(truth, name) for name in doubled])
     counts = {} if counts is None else counts
     for entry in recipe["tests"]:
-        test = {k: v for k, v in entry.items() if k not in ("data", "duration_s", "rate_hz")}
+        test = {k: v for k, v in entry.items() if k not in ("data", "duration_s", "rate_hz", "tip_m", "coefficient")}
         if test["kind"] == "release":
             readings = round(entry["duration_s"] * entry["rate_hz"])
             test["times_s"] = (np.arange(1, readings + 1) / entry["rate_hz"]).tolist()
@@ -134,14 +146,19 @@ def make_problem(recipe, *, data="true", counts=None, **options):
             test["force_N"], test["source"] = [float(force) for force, _ in pulls], {"kind": "analytic"}
         else:
             numerics, drape = {**recipe["numerics"], **recipe["data_numerics"]}, test["kind"] == "drape"
-            (found,), steps = run_tests([test], [material], numerics, gravity, **{**options, "precision": "fp64"})
-            for label, count in steps.items():
-                counts[label] = counts.get(label, 0) + count
+            key, reading = "coefficient" if drape else "tip_m", stored_reading(entry, doubled)
+            if reading is None:
+                (found,), steps = run_tests([test], [material], numerics, gravity, **{**options, "precision": "fp64"})
+                for label, count in steps.items():
+                    counts[label] = counts.get(label, 0) + count
+                if drape:
+                    reading = float(found.mean())
+                else:
+                    reading = (found.reshape(-1, 2) if test["kind"] == "release" else found[0]).tolist()
+            test[key] = reading
             if drape:
-                test["coefficient"] = float(found.mean())
                 cell = cell_size((test["side_m"] - test["support_m"]) / 2, numerics["drape_cells"])
             else:
-                test["tip_m"] = (found.reshape(-1, 2) if test["kind"] == "release" else found[0]).tolist()
                 cell = cell_size(test["length_m"], numerics["cells"])
             test["source"] = {"kind": "simulation", "cell_m": cell}
         tests.append(test)

@@ -4566,6 +4566,7 @@
      "TestClothStripReference.test_plate_bends_like_a_beam",
      "TestClothCalibration.test_a_run_without_a_result_is_told_apart",
      "TestClothCalibration.test_a_refused_result_does_not_pass",
+     "TestClothCalibration.test_readings_of_the_recipe_are_not_made_again",
      "TestClothCalibration.test_outcomes_of_the_tool",
      "TestClothStripReference.test_small_loads_give_the_linear_beam",
      "TestClothStripReference.test_released_strip_swings_like_a_cantilever",

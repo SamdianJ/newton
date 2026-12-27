@@ -352,6 +352,7 @@ class TestClothCalibration(unittest.TestCase):
             with (
                 mock.patch.object(run_cloth_calibration, "beam_reading", stand_in_beam),
                 mock.patch.object(run_cloth_calibration, "clamped_pull", stand_in_pull),
+                mock.patch.object(run_cloth_calibration, "stored_reading", lambda *_: None),
                 mock.patch.object(run_cloth_calibration, "run_tests", stand_in_runs),
                 mock.patch.object(cloth_calibration, "run_tests", stand_in_runs),
             ):
@@ -468,6 +469,7 @@ class TestClothCalibration(unittest.TestCase):
         with (
             mock.patch.object(run_cloth_calibration, "beam_reading", stand_in_beam),
             mock.patch.object(run_cloth_calibration, "clamped_pull", stand_in_pull),
+            mock.patch.object(run_cloth_calibration, "stored_reading", lambda *_: None),
             mock.patch.object(run_cloth_calibration, "run_tests", stand_in_runs),
         ):
             problem = run_cloth_calibration.make_problem(json.loads(recipe.read_text()))
@@ -797,6 +799,33 @@ class TestClothCalibration(unittest.TestCase):
         self.assertEqual((code, criteria["verdict"], record["status"]), (1, "FAIL", "FAIL"))
         self.assertEqual([k for k, gate in criteria["gates"].items() if not gate["pass"]], ["damping_error"])
         self.assertAlmostEqual(criteria["gates"]["damping_error"]["value"], np.log(2), places=2)
+
+    def test_readings_of_the_recipe_are_not_made_again(self):
+        """But for data whose doubled value they depend on, and where the recipe holds none."""
+        recipe = json.loads(run_cloth_calibration.RECIPE.read_text())
+        bias, drape = recipe["tests"][2], recipe["tests"][4]
+        solved = []
+
+        def runs(tests, *arguments, **options):
+            solved.append(tests[0]["name"])
+            return stand_in_runs(tests, *arguments, **options)
+
+        with mock.patch.object(run_cloth_calibration, "run_tests", runs):
+            for data in ("true", "wrong-damping"):
+                tests = run_cloth_calibration.make_problem(recipe, data=data)["tests"]
+                self.assertEqual((tests[2]["tip_m"], tests[4]["coefficient"]), (bias["tip_m"], drape["coefficient"]))
+                sources = [{"kind": "simulation", "cell_m": cell} for cell in (0.045 / 40.5, 0.06 / 20.5)]
+                self.assertEqual([tests[2]["source"], tests[4]["source"]], sources)
+            self.assertEqual(solved, [])
+            run_cloth_calibration.make_problem(recipe, data="wrong-shear")
+            self.assertEqual(solved, ["bias", "drape"])
+            del bias["tip_m"]
+            tests = run_cloth_calibration.make_problem(recipe)["tests"]
+            self.assertEqual(solved, ["bias", "drape", "bias"])
+            np.testing.assert_allclose(tests[2]["tip_m"], stand_in(tests[2], recipe["truth"]))
+            released = {**recipe["tests"][3], "data": "mesh", "tip_m": [[0.0, 0.0]] * 40}
+            run_cloth_calibration.make_problem({**recipe, "tests": [released]}, data="wrong-damping")
+            self.assertEqual(solved[3:], ["warp release"])
 
     def test_drape_mesh(self):
         """The support line lies midway between the two fixed columns and the outline runs once around the sheet."""
