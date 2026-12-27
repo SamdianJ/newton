@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The rigid contact, cable balance and cloth renderers on small synthetic records (no physics)."""
+"""The rigid contact, cable balance, cloth and step-time renderers on small synthetic records (no physics)."""
 
 import hashlib
 import json
@@ -16,6 +16,7 @@ from scripts.monolithic_reference import (
     render_cable_balance,
     render_cloth_hang,
     render_cloth_sphere,
+    render_perf_steps,
     render_rigid_contact,
     rigid_scenes,
     run_cable_benchmark,
@@ -527,6 +528,38 @@ class TestRenderClothHang(unittest.TestCase):
             (other / "manifest.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "share the recipe"):
                 render_cloth_hang.render([first, _list_files(other)], Path(tmp) / "media")
+
+
+class TestRenderPerfSteps(unittest.TestCase):
+    def record(self, directory, lengths=(4, 4, 4)):
+        """Two samples of side A and one of side B, whose steps take twice, four times and once a pattern."""
+        samples = directory / "run" / "samples" / "scene"
+        samples.mkdir(parents=True)
+        for i, (side, scale, length) in enumerate(zip("AAB", (2, 4, 1), lengths, strict=True)):
+            times = [1e-3 * scale * (k + 1) for k in range(length)]
+            sample = {"item": "scene", "side": side, "measurement": {"step_seconds": times}}
+            (samples / f"{i:02}-{side}-0.json").write_text(json.dumps(sample))
+        checkouts = {"A": {"head": "a" * 40}, "B": {"head": "b" * 40}}
+        (directory / "run" / "run.json").write_text(json.dumps({"checkouts": checkouts}))
+        (directory / "verdict.json").write_text(json.dumps({"items": {"scene": {"mean_ratio": 0.5}}}))
+        return directory / "run", directory / "verdict.json"
+
+    def test_steps_of_both_sides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, verdict = self.record(Path(tmp))
+            times = render_perf_steps.step_times(run, "scene")
+            np.testing.assert_allclose(times["A"], 1e-3 * np.outer([2, 4], [1, 2, 3, 4]))
+            np.testing.assert_allclose(times["B"], [[1e-3, 2e-3, 3e-3, 4e-3]])
+            render_perf_steps.render(run, verdict, Path(tmp) / "media" / "steps.png")
+            self.assertGreater((Path(tmp) / "media" / "steps.png").stat().st_size, 0)
+            with self.assertRaisesRegex(ValueError, "no item other"):
+                render_perf_steps.render(run, verdict, Path(tmp) / "other.png", ["other"])
+
+    def test_samples_that_do_not_compare_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self.record(Path(tmp), lengths=(4, 4, 3))
+            with self.assertRaisesRegex(ValueError, "same number of steps"):
+                render_perf_steps.step_times(run, "scene")
 
 
 if __name__ == "__main__":
