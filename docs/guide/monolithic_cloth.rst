@@ -185,6 +185,8 @@ Its docstring describes the problem file. What to expect:
   and not the errors of what is given. A free length given 0.5 mm wrong in 80 mm changes the
   stiffness by 4 % and the damping time by 8 %, and nothing shows it.
 - A drape coefficient checks the result and takes no part in the search.
+- Look at the fit before using the numbers: ``render_cloth_calibration.py`` next to the tool
+  draws the search from every start, and the readings against those of the material found.
 
 Clamp such a strip midway between two fixed vertex columns. With the clamp line on the last
 fixed column itself, the free part is half a cell too long and bends too easily, and a

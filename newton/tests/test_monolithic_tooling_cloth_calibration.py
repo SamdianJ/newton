@@ -17,7 +17,12 @@ import numpy as np
 
 from newton._src.solvers.monolithic.material_inputs import orthotropic_bending, orthotropic_membrane
 from newton.tests.unittest_utils import add_function_test, get_test_devices
-from scripts.monolithic_reference import cloth_calibration, feature_verdict, run_cloth_calibration
+from scripts.monolithic_reference import (
+    cloth_calibration,
+    feature_verdict,
+    render_cloth_calibration,
+    run_cloth_calibration,
+)
 from scripts.monolithic_reference.cloth_calibration import (
     CoarseMesh,
     NotIdentifiable,
@@ -394,6 +399,41 @@ class TestClothCalibration(unittest.TestCase):
         self.assertEqual([k for k, gate in criteria["gates"].items() if not gate["pass"]], ["membrane_error"])
         self.assertAlmostEqual(criteria["gates"]["membrane_error"]["value"], np.log(2), places=2)
         np.testing.assert_allclose(rows["result"]["material"]["membrane_N_m"], [900, 400, 120, 30], rtol=2e-3)
+
+    def test_figures_show_the_search_and_the_fit(self):
+        """From either output, which they leave as it was; the curves are the readings and those of the material."""
+        for recipe in (run_cloth_calibration.RECIPE, TENSION):
+            with self.subTest(recipe.name), tempfile.TemporaryDirectory() as folder:
+                rows = self.close(recipe=recipe)[2]
+                (Path(folder) / "rows.json").write_text(json.dumps(rows))
+                self.assertEqual(render_cloth_calibration.render(folder), ["search.png", "fit.png"])
+                self.assertEqual(json.loads((Path(folder) / "rows.json").read_text()), rows)
+                self.assertGreater(min(f.stat().st_size for f in (Path(folder) / "media").iterdir()), 10000)
+                problem, result, closed = render_cloth_calibration.load(folder)
+                self.assertTrue(closed)
+                for test in problem["tests"]:
+                    for label, x, read, _, model in render_cloth_calibration.series(
+                        test, result["tests"][test["name"]]
+                    ):
+                        self.assertEqual({len(x), len(read)}, {len(model)}, (test["name"], label))
+                        np.testing.assert_allclose(model, read, rtol=2e-2, atol=2e-2)
+                for start in result["per_start"]:
+                    self.assertEqual((start["path"][0], start["path"][-1]), (start["start"], start["value"]))
+                    self.assertTrue(2 < len(start["path"]) <= result["iterations"] + 1)
+        _, record = self.find(recipe=TENSION)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "calibration.json").write_text(json.dumps(record))
+            self.assertFalse(render_cloth_calibration.load(folder)[2])
+            render_cloth_calibration.render(folder, Path(folder) / "figures")
+            self.assertEqual({f.name for f in (Path(folder) / "figures").iterdir()}, {"search.png", "fit.png"})
+            for broken in ({"status": "FAILED"}, {**record, "problem": None}):
+                (Path(folder) / "calibration.json").write_text(json.dumps(broken))
+                with self.assertRaisesRegex(ValueError, "no result to draw"):
+                    render_cloth_calibration.load(folder)
+            del record["per_start"][0]["path"]
+            (Path(folder) / "calibration.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "no path of the search"):
+                render_cloth_calibration.load(folder)
 
     def test_a_recipe_by_another_name_does_not_pass(self):
         """Neither one without gates nor a changed copy under the committed name."""

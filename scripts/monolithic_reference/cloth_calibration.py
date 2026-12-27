@@ -80,7 +80,8 @@ What the discretization would otherwise put into the parameters:
 - releases run with three time steps, ``release_dt_s``, twice and four times that, and are extrapolated to a vanishing
   one: a step h damps about as much as a relaxation time of h.
 
-Writes ``calibration.json``. Exit 0 with a result, 1 when the parameters are not identifiable or a step fails.
+Writes ``calibration.json``, which ``render_cloth_calibration`` draws: the search from every start, and the readings
+against those of the material found. Exit 0 with a result, 1 when the parameters are not identifiable or a step fails.
 """
 
 import argparse
@@ -480,7 +481,8 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
     Returns:
         A dict: ``value`` and ``standard_error`` (of the logarithm, widened by the misfit where that is above 1) at the
         best start, ``misfit`` (squared error per degree of freedom), ``spread`` (of the logarithms over the starts
-        that ended there), ``elsewhere`` (how many ended at a worse minimum), ``per_start`` and ``iterations``.
+        that ended there), ``elsewhere`` (how many ended at a worse minimum), ``per_start`` (with the ``path``: the
+        start and the vector after each iteration) and ``iterations``.
 
     Raises:
         NotIdentifiable: If the readings leave a parameter uncertain by more than ``MAX_ERROR``.
@@ -488,7 +490,7 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
             to where ``predict`` gives infinite readings.
     """
     x = np.log(np.asarray(starts, dtype=float))
-    origin = x.copy()
+    origin, paths = x.copy(), [[point] for point in np.exp(x).tolist()]
     count, size = x.shape
     if len(values) <= size:
         raise NotIdentifiable(f"{len(values)} readings cannot fix {size} parameters: {', '.join(names)}")
@@ -554,6 +556,8 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
                     weight[start] *= 1e4
         # No step helps although the minimum is not here: the readings are rougher than the model of the search.
         stuck[active[waiting]], open_[active[waiting]] = True, False
+        for start in active:
+            paths[start].append(np.exp(x[start]).tolist())
         if log is not None:
             best = int(np.argmin(cost))
             listed = ", ".join(f"{n} {v:.4g}" for n, v in zip(names, np.exp(x[best]), strict=True))
@@ -589,8 +593,8 @@ def fit(predict, values, errors, starts, names, *, iterations=20, tolerance=1e-3
         "elsewhere": int(np.sum(~there)),
         "misfit": misfit,
         "per_start": [
-            {"start": np.exp(o).tolist(), "value": np.exp(a).tolist(), "squared_error": float(c)}
-            for o, a, c in zip(origin, x, cost, strict=True)
+            {"start": path[0], "value": path[-1], "squared_error": float(c), "path": path}
+            for path, c in zip(paths, cost, strict=True)
         ],
         "iterations": done,
     }
@@ -716,7 +720,8 @@ def calibrate(problem, *, log=None, counts=None, **options):
 
     ``log``: called with a line of text after each iteration. ``counts``: a dict to which the step counts are added as
     they come, so that a failed run has them too. ``options``: the device, precision and use_cuda_graph of the solver.
-    ``stopped_at_result`` is the number of steps that did not converge in the releases of the material found.
+    ``stopped_at_result`` is the number of steps that did not converge in the releases of the material found; the
+    ``model`` of a test holds what that material gives for its readings, in their order.
     """
     counts, changes = {} if counts is None else counts, []
     if problem.get("schema") != SCHEMA or problem.get("units") != "SI":
@@ -787,11 +792,15 @@ def calibrate(problem, *, log=None, counts=None, **options):
     }
     result["material"] = with_values(material, names, [p["value"] for p in result["parameters"].values()])
     before = counts.get("STOPPED_ACCEPTED", 0)
-    left = (predict(np.array([[p["value"] for p in result["parameters"].values()]]))[0] - values) / errors
+    model = predict(np.array([[p["value"] for p in result["parameters"].values()]]))[0]
+    left = (model - values) / errors
     result["stopped_at_result"] = counts.get("STOPPED_ACCEPTED", 0) - before
     bounds = list(itertools.accumulate((len(r) for r in readings), initial=0))
     result["tests"] = {
-        test["name"]: {"rms_in_reading_errors": float(np.sqrt(np.nanmean(left[a:b] ** 2)))}
+        test["name"]: {
+            "rms_in_reading_errors": float(np.sqrt(np.nanmean(left[a:b] ** 2))),
+            "model": model[a:b].tolist(),
+        }
         for test, (a, b) in zip(tests, itertools.pairwise(bounds), strict=True)
     }
     result["publication_counts"] = counts
@@ -846,7 +855,7 @@ def main(argv=None):
     identity, problem = run_identity(newton.__file__, args.problem), json.loads(args.problem.read_text())
     args.output.mkdir(parents=True, exist_ok=False)
     options = {k: getattr(args, k) for k in ("device", "precision", "use_cuda_graph")}
-    record, counts = {"schema": "cloth-calibration-result/1", "identity": identity, **options}, {}
+    record, counts = {"schema": "cloth-calibration-result/1", "identity": identity, "problem": problem, **options}, {}
     try:
         record |= {"status": "FOUND", **calibrate(problem, log=_progress, counts=counts, **options)}
     except NotIdentifiable as refusal:
