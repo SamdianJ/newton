@@ -8,6 +8,7 @@ import contextlib
 import dataclasses
 import hashlib
 import io
+import itertools
 import json
 import shutil
 import tempfile
@@ -18,7 +19,13 @@ from unittest.mock import patch
 
 import numpy as np
 
-from scripts.monolithic_reference import cloth_contact_run, cloth_perf_cases, feature_verdict, run_cloth_hang
+from scripts.monolithic_reference import (
+    cloth_contact_run,
+    cloth_perf_cases,
+    feature_verdict,
+    run_cloth_hang,
+    run_cloth_stack,
+)
 from scripts.monolithic_reference import cloth_stage_criteria as criteria
 from scripts.monolithic_reference import tet_bitwise_trace as trace
 from scripts.monolithic_reference.cloth_contact_geometry import inspect_geometry
@@ -171,6 +178,7 @@ def write_stack(folder, *, crossing=(), exchanged=(), lift=0.4, support=1.0, met
             "max_steps": None,
             "geometry_stride": criteria.STRIDE,
             "output": str(folder),
+            "seed": 0,
         },
         "scene": {"recipe": recipe, "method_config": config, "gravity_m_s2": [0, 0, -9.81]},
     }
@@ -209,7 +217,7 @@ class TestClothStageCriteria(unittest.TestCase):
             shutil.copytree(Path(self.base.name) / name, self.root / name)
         self.run_dir, self.control = self.root / "good", self.root / "off"
         self.gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": {"limits": STACK_LIMITS}}}
-        item = dataclasses.replace(criteria.ITEMS["E1"], steps=STEPS)
+        item = dataclasses.replace(criteria.ITEMS["E1"], steps=STEPS, seeds=1)
         gate_file = self.root / criteria.FROZEN
         gate_file.write_text("{}")
         for context in (
@@ -501,6 +509,180 @@ class TestClothStageCriteria(unittest.TestCase):
         self.assertEqual(
             feature_verdict.verdict("cloth-stage", path, {**expect, "source_sha": "0" * 40})["status"], "ERROR"
         )
+
+    def test_frozen_gates_change_only_the_grouped_limits(self):
+        old, new = (
+            json.loads((criteria.FIXTURES / f"cloth_stage_gates_frozen_{version}.json").read_text())["items"]
+            for version in ("v1", "v2")
+        )
+        self.assertEqual(set(old), set(new))
+        for name, entry in new.items():
+            grouped = set(entry.get("group", {}).get("reference", ()))
+            changed = {gate for gate in old[name]["limits"] if entry["limits"][gate] != old[name]["limits"][gate]}
+            self.assertEqual(changed, grouped, name)
+            self.assertEqual(set(entry["limits"]), set(old[name]["limits"]))
+            if grouped:
+                self.assertEqual(entry["group"]["noise_m_s"], run_cloth_stack.SEED_NOISE)
+
+
+class TestClothSeedGroup(unittest.TestCase):
+    """The runs of all seeds of a chaotic fall against the group of a reference commit."""
+
+    SEEDS = 5
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.base.cleanup)
+        root = Path(cls.base.name)
+        write_stack(root / "good")
+        write_stack(root / "off", method="off", crossing=range(20, STEPS + 1))
+        for seed in range(1, cls.SEEDS):
+            shutil.copytree(root / "good", root / "group" / f"seed{seed}")
+            cls.set_seed(root / "group" / f"seed{seed}", seed)
+
+    @staticmethod
+    def set_seed(folder, seed):
+        edit(folder, "manifest.json", lambda m: m["arguments"].update(seed=seed))
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        shutil.copytree(self.base.name, self.root, dirs_exist_ok=True)
+        self.runs = [self.root / "good", *(self.root / "group" / f"seed{seed}" for seed in range(1, self.SEEDS))]
+        reference = {"stopped_steps": [1, 2, 3, 4, 5], "area_ratio_min": [0.95, 0.96, 0.97, 0.98, 0.99]}
+        group = {"noise_m_s": run_cloth_stack.SEED_NOISE, "level": 0.01, "reference": reference}
+        self.entry = {"limits": {**STACK_LIMITS, "stopped_steps": {"max": 8}}, "group": group}
+        gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": self.entry}}
+        gate_file = self.root / criteria.FROZEN
+        gate_file.write_text("{}")
+        item = dataclasses.replace(criteria.ITEMS["E1"], steps=STEPS, seeds=self.SEEDS)
+        for context in (
+            patch.dict(criteria.ITEMS, {"E1": item}),
+            patch.object(criteria, "run_identity", identity),
+            patch.object(criteria, "load_gates", lambda: (gates, gate_file)),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+
+    @staticmethod
+    def stop(folder, count):
+        """Publish the last ``count`` steps as stopped."""
+
+        def change(rows):
+            for row in rows[len(rows) - count :]:
+                row.update(publication_status="STOPPED_ACCEPTED", status="nonlinear_max_iterations")
+
+        edit(folder, "steps.jsonl", change)
+        counts = {"CONVERGED": STEPS - count, "STOPPED_ACCEPTED": count, "HARD_FAILURE": 0}
+        edit(folder, "summary.json", lambda s: s.update(publication_counts=counts))
+
+    def judge(self, group=True):
+        return criteria.judge("E1", self.root / "good", self.root / "off", self.root / "group" if group else None)
+
+    def refused(self, text):
+        record = self.judge()
+        self.assertEqual(record["verdict"], "REFUSED", record["reasons"])
+        self.assertIn(text, record["reasons"][0])
+
+    def test_group_like_the_reference_passes(self):
+        for count, folder in enumerate(self.runs, 1):
+            self.stop(folder, count)
+        record = self.judge()
+        self.assertEqual((record["verdict"], record["reasons"]), ("PASS", []))
+        self.assertEqual(record["group"]["values"]["stopped_steps"]["runs"], [1, 2, 3, 4, 5])
+        self.assertGreater(record["gates"]["group_stopped_steps"]["value"], 0.5)
+        self.assertEqual(record["gates"]["group_run_limits"], {"pass": True, "value": 0, "limit": {"max": 0}})
+        # Every area of these runs keeps its rest value, above the whole reference: the good side of a lower limit.
+        self.assertEqual(record["gates"]["group_area_ratio_min"]["value"], 1.0)
+
+    def test_worse_group_fails(self):
+        """Every run stops more often than any reference run, and none breaks the limit of a single run."""
+        for folder in self.runs:
+            self.stop(folder, 6)
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertIn("['group_stopped_steps']", record["reasons"][0])
+        self.assertAlmostEqual(record["gates"]["group_stopped_steps"]["value"], 1 / 252)
+
+    def test_one_seed_that_breaks_a_limit_fails(self):
+        shutil.rmtree(self.runs[3])
+        write_stack(self.runs[3], crossing=[12])
+        self.set_seed(self.runs[3], 3)
+        record = self.judge()
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertIn("['group_run_limits']", record["reasons"][0])
+        self.assertIn("inter_crossed_max", record["group"]["runs"][3]["failed"])
+        self.assertEqual([bool(run["failed"]) for run in record["group"]["runs"]], [False] * 3 + [True, False])
+
+    def test_group_that_was_not_run_is_diagnostic(self):
+        record = self.judge(group=False)
+        self.assertEqual((record["verdict"], record["reasons"]), ("DIAGNOSTIC", ["no seed group was given"]))
+
+    def test_gate_file_and_item_agree_on_the_group(self):
+        group = self.entry.pop("group")
+        self.refused("has no reference group for E1")
+        self.entry["group"] = group
+        with patch.dict(criteria.ITEMS, {"E1": dataclasses.replace(criteria.ITEMS["E1"], seeds=1)}):
+            self.refused("has a reference group for E1")
+            del self.entry["group"]
+            self.refused("judged on one run")
+
+    def test_missing_or_repeated_seed_is_refused(self):
+        shutil.rmtree(self.runs[4])
+        self.refused("unreadable record")
+        shutil.copytree(self.runs[3], self.runs[4])
+        self.refused("seed4 differs from the acceptance configuration by")
+
+    def test_seeded_run_is_not_the_judged_run(self):
+        self.set_seed(self.root / "good", 1)
+        record = self.judge()
+        self.assertEqual(record["verdict"], "DIAGNOSTIC")
+        self.assertIn("seed is 1, not 0", record["reasons"])
+
+    def test_run_with_another_warp_is_refused(self):
+        def other(manifest):
+            manifest["environment"]["warp"] = "0.0"
+
+        edit(self.runs[2], "manifest.json", other)
+        self.refused("seed2 ran with")
+        self.setUp()
+        edit(self.root / "off", "manifest.json", other)
+        self.refused("the control ran with")
+
+    def test_reference_with_other_noise_or_missing_values_is_refused(self):
+        self.entry["group"]["noise_m_s"] = 2e-5
+        self.refused("the reference group has noise of")
+        self.entry["group"]["noise_m_s"] = run_cloth_stack.SEED_NOISE
+        self.entry["group"]["reference"]["stopped_steps"] = [1, 2, 3, 4]
+        self.refused("does not have 5 finite values")
+
+    def test_rank_probability_is_exact(self):
+        rng = np.random.default_rng(3)
+        for _ in range(20):
+            values, reference = rng.integers(0, 4, 4), rng.integers(0, 4, 5)  # many ties
+            pooled = np.concatenate([values, reference])
+            ranks = np.array([np.sum(pooled < v) + (np.sum(pooled == v) + 1) / 2 for v in pooled])
+            sums = [ranks[list(chosen)].sum() for chosen in itertools.combinations(range(9), 4)]
+            expected = np.mean(np.array(sums) >= ranks[:4].sum())
+            self.assertAlmostEqual(criteria.worse_by_chance(values, reference), expected, places=12)
+            self.assertAlmostEqual(criteria.worse_by_chance(-values, -reference, lower=True), expected, places=12)
+
+    def test_seeded_scene_starts_with_its_noise(self):
+        recipe = json.loads((criteria.FIXTURES / "cloth_stack_sphere_v1.json").read_text())
+        recipe["cloth"].update(layers=1, cells_per_side=8, rotation_z_deg=[0])
+
+        def velocity(seed):
+            return run_cloth_stack.ClothStackScene(recipe, seed=seed).state.particle_qd.numpy()
+
+        first = velocity(1)
+        self.assertFalse(velocity(0).any())
+        np.testing.assert_array_equal(first, velocity(1))
+        self.assertTrue((first != velocity(2)).all())
+        self.assertAlmostEqual(first.std() / run_cloth_stack.SEED_NOISE, 1, delta=0.2)
+        with self.assertRaisesRegex(ValueError, "seed"):
+            velocity(-1)
 
 
 class TestClothCrossings(unittest.TestCase):

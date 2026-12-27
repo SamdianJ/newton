@@ -10,6 +10,21 @@
       "A": "c1b8cba8ec0c0d946ebd0f50aa4d4ec8c0b43d70a8fb94a7a1438c27b784c463",
       "B": "999e35215e8c7fe9ad40e2f3f559ea822524f5e88058790aee2764c51dafa3c5",
       "reason": "P13 PR1: the audit evaluates the cloths through the solver's batch, which replaced the list of cloths. A timed run imports the module and makes no audit."
+    },
+    "scripts/monolithic_reference/feature_verdict.py": {
+      "A": "7b9dd9c65f112e702d644d763124c5ddbaf8d35fbd460e06ba0c19250740574c",
+      "B": "c4b8714a33d5c1af114d4ff26a541c7b3a43c9b4374dc5a770ade46c87707f50",
+      "reason": "P13 PR6 to PR8a: verdict families of the orthotropic, swinging and calibration runs. The run recorder imports the module for the run identity; a timed run reads no verdict."
+    },
+    "scripts/monolithic_reference/run_cloth_stack.py": {
+      "A": "a38b081c0c2885ec2d856c11c21337f1219a5231473bba1df862486763089ed0",
+      "B": "60c8b9ba5c6d7703e193dde2d6f9710f8124362ff4f006fdc73e1a2d499ef77c",
+      "reason": "P13 PR10: --seed releases the layers with velocity noise. The timed scenes keep the default seed 0, which leaves the scene as it was."
+    },
+    "scripts/monolithic_reference/run_pr_e2e.py": {
+      "A": "430e88fb17cee1c76b6e5b566288b9bb91de8399014a1aceb8b92e4eed1c6320",
+      "B": "21cf3ffe79fc149a89de10c6faf165471f93db390b1204a9c86b5d959045a312",
+      "reason": "P13 PR6 and PR7: two short cases for the pr tier. The timed scenes come from other cases of the module, which are unchanged."
     }
   }
 }

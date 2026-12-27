@@ -3,21 +3,35 @@
 
 """Judge the P13 cloth stage runs E1 to E3 on physical gates.
 
-    python -m scripts.monolithic_reference.cloth_stage_criteria judge ITEM RUN_DIR [--control RUN_DIR] --output FILE
+    python -m scripts.monolithic_reference.cloth_stage_criteria judge ITEM RUN_DIR [--control RUN_DIR]
+        [--group DIR] --output FILE
     python -m scripts.monolithic_reference.cloth_stage_criteria measure ITEM RUN_DIR [--output FILE]
 
 ``ITEM`` is one entry of ``ITEMS``: a runner, its recipe and method, and the acceptance configuration. The limits
-come from ``fixtures/cloth_stage_gates_frozen_v1.json``, or from the draft while no frozen file exists; draft limits
+come from ``fixtures/cloth_stage_gates_frozen_v2.json``, or from the draft while no frozen file exists; draft limits
 never give PASS. ``measure`` prints the measured values without judging them, for choosing limits.
 
 A verdict is REFUSED (the record cannot be judged: another commit, a dirty tree, changed inputs, missing steps or
 frames), FAIL (a gate failed or a hard gate has no value), DIAGNOSTIC (another precision, device or option than the
-acceptance configuration, draft limits, or no negative control) or PASS. ``--control`` names the item's negative
-control: a run of the same commit that differs from the acceptance configuration only as ``ITEMS[item].control``
-says. Every gate named there must fail on it; a control that passes one makes the verdict REFUSED, because that gate
+acceptance configuration, draft limits, no negative control or no seed group) or PASS. ``--control`` names the item's
+negative control: a run of the same commit that differs from the acceptance configuration only as
+``ITEMS[item].control`` says. Every gate named there must fail on it; a control that passes one makes the verdict REFUSED, because that gate
 then does not see the effect it is meant to guard. The force balances have a second control that needs no run: the
 same record is balanced against a sheet whose weight (``stack``) or stiffness (``hang``) is wrong by ``MISMATCH``, and
 the gates of ``PROBED`` must fail on it.
+
+The falls onto a sphere (E1, E3-sphere-mesh) are chaotic: rounding decides which steps stop and how deep one vertex
+sinks, so one run says little about the solver. These items have ``seeds``, and their gate file has a ``group``: the
+values that a reference commit gave with the seeds 0, 1, ... of ``run_cloth_stack``. The judged run is seed 0 and
+``--group`` names a folder with the others, ``seed1``, ``seed2``, ... An exact one-sided rank-sum test per gate
+(``group_<gate>``) asks whether the judged runs are worse than the reference; the item fails where the probability of
+such ranks by chance is at most ``level``. That holds for each test: with n grouped gates a sound change fails one of
+them with a probability of up to n times the level. ``group_run_limits`` counts the runs that break a limit of the item.
+
+The test sees a shift of the whole group. A minority of seeds that becomes worse is only seen by the limits, which for
+the grouped gates lie one range of the reference beyond its worst value. The runs of one seed resemble each other in
+some values, but the test does not pair them: pairs would show a systematic difference far below the scatter, which
+means nothing.
 
 Measured values:
 
@@ -50,6 +64,7 @@ Measured values:
 """
 
 import argparse
+import collections
 import dataclasses
 import hashlib
 import json
@@ -67,14 +82,15 @@ from .cloth_crossings import follow
 from .cloth_oracle import shell_residual
 from .feature_verdict import run_identity, valid_publication
 from .material_recipes import shell_stencils
+from .run_cloth_stack import SEED_NOISE
 
 SCHEMA = "cloth-stage-verdict/1"
-GATES_SCHEMA = "cloth-stage-gates/1"
+GATES_SCHEMA = "cloth-stage-gates/2"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 FIXTURES = TOOL.with_name("fixtures")
-FROZEN = "cloth_stage_gates_frozen_v1.json"
-DRAFT = "cloth_stage_gates_draft_v1.json"
+FROZEN = "cloth_stage_gates_frozen_v2.json"
+DRAFT = "cloth_stage_gates_draft_v2.json"
 STRIDE = 25
 #: Steps at the end of a run over which its settled values are taken.
 SETTLED_STEPS = 100
@@ -118,6 +134,8 @@ class Item:
     arguments: dict = dataclasses.field(default_factory=dict)
     #: (argument changes, gates that must all fail) of the negative control.
     control: tuple = ()
+    #: Number of runs with different seeds that a verdict needs; 1 where rounding does not decide the outcome.
+    seeds: int = 1
 
 
 POINT_CLOUD = "cloth_stack_point_cloud_v1.json"
@@ -127,7 +145,7 @@ _LAYERS = ("inter_events_max", "inter_crossed_max", "settled_crossed")
 _COINCIDENT = ("inter_events_max", "settled_inter_events", "inter_crossed_max")
 _OFF = {"method": "off", "method_config": None}
 ITEMS = {
-    "E1": Item("stack", "cloth_stack_sphere_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)),
+    "E1": Item("stack", "cloth_stack_sphere_v1.json", 750, 0.002, POINT_CLOUD, {"seed": 0}, (_OFF, _LAYERS), 12),
     "E2-40": Item(
         "hang",
         "cloth_hang_v1.json",
@@ -144,9 +162,9 @@ ITEMS = {
         arguments={"cells": 64, "held_corners": 2},
         control=({"held_corners": 1}, ("corner_share",)),
     ),
-    "E3-table": Item("stack", "cloth_stack_table_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _COINCIDENT)),
+    "E3-table": Item("stack", "cloth_stack_table_v1.json", 750, 0.002, POINT_CLOUD, {"seed": 0}, (_OFF, _COINCIDENT)),
     "E3-sphere-mesh": Item(
-        "stack", "cloth_stack_sphere_mesh_v1.json", 750, 0.002, POINT_CLOUD, control=(_OFF, _LAYERS)
+        "stack", "cloth_stack_sphere_mesh_v1.json", 750, 0.002, POINT_CLOUD, {"seed": 0}, (_OFF, _LAYERS), 12
     ),
     "E3-pair": Item(
         "driven",
@@ -609,17 +627,28 @@ def read_run(folder, item):
     return manifest, identity, different, summary, values, probes
 
 
-def judge_control(folder, item, limits):
+def check_same(manifest, judged, different, wanted, label):
+    """A further run of the item differs from the acceptance configuration only by ``wanted``, and it ran with the
+    same Python, NumPy and Warp as the judged one."""
+    seen = {name: recorded for name, (recorded, _) in different.items()}
+    if seen != wanted:
+        raise Refused(f"{label} differs from the acceptance configuration by {seen}, not by {wanted}")
+    versions, own = (
+        {name: value for name, value in m["environment"].items() if name != "newton"} for m in (judged, manifest)
+    )
+    if own != versions:
+        raise Refused(f"{label} ran with {own}, the judged run with {versions}")
+
+
+def judge_control(folder, item, limits, judged):
     """The negative control ran at this commit, differs only as planned, and fails every gate it must fail."""
     if not item.control:
         raise Refused("the item defines no negative control")
     changes, expected = item.control
     manifest, identity, different, _, values, _ = read_run(folder, item)
-    seen = {name: recorded for name, (recorded, _) in different.items()}
     # The method file goes with the method: configuration() checked that the two agree.
     wanted = {name: value for name, value in changes.items() if name != "method_config"}
-    if seen != wanted:
-        raise Refused(f"the control differs from the acceptance configuration by {seen}, not by {wanted}")
+    check_same(manifest, judged, different, wanted, "the control")
     gates = judge_values(values, item, limits)
     blind = [name for name in expected if gates.get(name, {}).get("pass") is not False]
     if blind:
@@ -635,7 +664,60 @@ def judge_control(folder, item, limits):
     }
 
 
-def judge(name, folder, control=None):
+def worse_by_chance(values, reference, lower=False):
+    """Exact probability that ``values`` rank at least this far on the bad side of ``reference`` when both groups come
+    from one distribution: the one-sided rank-sum test, with mean ranks among ties. Large values are bad, or small ones
+    with ``lower``."""
+    pooled = np.array([*values, *reference], dtype=float) * (-1 if lower else 1)
+    # Twice the mean rank, an integer.
+    ranks = [int(2 * np.sum(pooled < value) + np.sum(pooled == value) + 1) for value in pooled]
+    # ways[k][s]: the number of choices of k ranks with the sum s.
+    ways = [collections.Counter() for _ in range(len(values) + 1)]
+    ways[0][0] = 1
+    for rank in ranks:
+        for size in range(len(values), 0, -1):
+            for total, count in ways[size - 1].items():
+                ways[size][total + rank] += count
+    observed = sum(ranks[: len(values)])
+    return sum(n for total, n in ways[-1].items() if total >= observed) / math.comb(len(ranks), len(values))
+
+
+def judge_group(folder, item, limits, first):
+    """The runs of all seeds against the item's limits and against the reference group of the gate file. ``first`` is
+    the ``read_run`` of the judged run, which is seed 0."""
+    group = limits["group"]
+    level, reference = group["level"], group["reference"]
+    if group["noise_m_s"] != SEED_NOISE:
+        raise Refused(f"the reference group has noise of {group['noise_m_s']} m/s, the runs of {SEED_NOISE} m/s")
+    if not reference or any(len(v) != item.seeds or not np.isfinite(v).all() for v in reference.values()):
+        raise Refused(f"the reference group does not have {item.seeds} finite values of every gate")
+    runs, measured = [], []
+    for seed in range(item.seeds):
+        path = Path(folder) / f"seed{seed}"
+        manifest, _, different, _, values, _ = read_run(path, item) if seed else first
+        if seed:
+            check_same(manifest, first[0], different, {"seed": seed}, path.name)
+        failed = [name for name, entry in judge_values(values, item, limits).items() if entry["pass"] is not True]
+        runs.append({"seed": seed, "failed": failed})
+        if seed:
+            runs[-1]["manifest_sha256"] = digest(path / "manifest.json")
+        measured.append(values)
+    broken = sum(bool(run["failed"]) for run in runs)
+    gates = {"group_run_limits": {"pass": broken == 0, "value": broken, "limit": {"max": 0}}}
+    shown = {}
+    for name, before in reference.items():
+        now = [values.get(name) for values in measured]
+        chance = None if None in now else worse_by_chance(now, before, name in LOWER)
+        gates[f"group_{name}"] = {
+            "pass": None if chance is None else chance > level,
+            "value": chance,
+            "limit": {"above": level},
+        }
+        shown[name] = {"runs": now, "reference": before}
+    return {"path": str(Path(folder).resolve()), "runs": runs, "values": shown}, gates
+
+
+def judge(name, folder, control=None, group=None):
     """The ``cloth-stage-verdict/1`` record of one run."""
     item = ITEMS[name]
     record = {
@@ -649,6 +731,7 @@ def judge(name, folder, control=None):
         "values": {},
         "probes": None,
         "control": None,
+        "group": None,
     }
     try:
         gates, path = load_gates()
@@ -656,7 +739,10 @@ def judge(name, folder, control=None):
         limits = (gates.get("items") or {}).get(name)
         if limits is None:
             raise Refused(f"{path.name} has no limits for {name}")
-        manifest, identity, different, summary, values, probes = read_run(folder, item)
+        if ("group" in limits) != (item.seeds > 1):
+            raise Refused(f"{path.name} has {'a' if 'group' in limits else 'no'} reference group for {name}")
+        run = read_run(folder, item)
+        manifest, identity, different, summary, values, probes = run
         record["run"].update(
             source_sha=identity["source_sha"],
             tree=identity["tree"],
@@ -671,7 +757,12 @@ def judge(name, folder, control=None):
         record["gates"] = judge_values(values, item, limits)
         record["probes"] = judge_probes(probes, item, limits, record["gates"])
         if control is not None:
-            record["control"] = judge_control(control, item, limits)
+            record["control"] = judge_control(control, item, limits, manifest)
+        if group is not None:
+            if item.seeds == 1:
+                raise Refused(f"{name} is judged on one run, not on a group of seeds")
+            record["group"], gates_of_group = judge_group(group, item, limits, run)
+            record["gates"].update(gates_of_group)
     except Refused as error:
         record["reasons"].append(str(error))
         return record
@@ -685,6 +776,8 @@ def judge(name, folder, control=None):
         diagnostic.append("the limits are a draft")
     if control is None:
         diagnostic.append("no negative control was given")
+    if group is None and item.seeds > 1:
+        diagnostic.append("no seed group was given")
     record["verdict"] = "DIAGNOSTIC" if diagnostic else "PASS"
     record["reasons"] += diagnostic
     return record
@@ -700,6 +793,7 @@ def main(argv=None):
         p.add_argument("--output", type=Path, required=command == "judge")
         if command == "judge":
             p.add_argument("--control", type=Path, help="the item's negative control run")
+            p.add_argument("--group", type=Path, help="folder with the runs seed1, seed2, ... of the commit")
     args = parser.parse_args(argv)
     if args.command == "measure":
         try:
@@ -710,7 +804,7 @@ def main(argv=None):
         record = {"item": args.item, "source_sha": identity["source_sha"], "different": different}
         record.update(values=values, probes=probes)
     else:
-        record = judge(args.item, args.run, args.control)
+        record = judge(args.item, args.run, args.control, args.group)
     text = json.dumps(record, indent=2, allow_nan=False)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
