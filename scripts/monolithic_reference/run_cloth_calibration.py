@@ -10,7 +10,7 @@
 The readings of the recipe's ``truth`` come from where its tests say: ``beam`` is the plane beam of
 ``cloth_strip_reference``, which shares no code, element or time integration with the solver; ``mesh`` is the solver on
 a finer mesh and in double precision, for what has no beam solution: the strip cut on the bias, which twists, and the
-drape. These take an hour to make, so the recipe holds them as ``tip_m`` and ``coefficient``; a copy of the recipe
+drape. These take ten minutes to make, so the recipe holds them as ``tip_m`` and ``coefficient``; a copy of the recipe
 without them makes them again and writes them to ``rows.json``. That the twist itself is right does not follow from this
 but from ``cloth_strip_reference.plate_drop``.
 ``membrane`` is the pulled strip of ``cloth_strip_reference``, with the solver's law but without its triangles. The

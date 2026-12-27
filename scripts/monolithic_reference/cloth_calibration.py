@@ -43,6 +43,9 @@ of the search for the parameters named in ``fit`` and are taken as given for the
 ``PARAMETERS`` lists the names; ``fixtures/cloth_calibration_v1.json`` and ``cloth_tension_v1.json`` have an example of
 each. The time step that brings a sheet to rest, ``settling_step`` in swing times sqrt(L / g) of the overhang L, does
 not change where that is, but whether the linear solve gets there: on 20 cells 0.05 takes a tenth of the work of 0.5.
+The same goes for ``linear_tolerance``. In single precision strips this soft do not reach 0.001; the solver then tries
+every regularization in turn, and one step can take a hundred times as long. With 0.01 the ends of the strips were
+within 1 um of those in double precision.
 
 The solver runs every candidate material as its own strips in one model. The search is Levenberg-Marquardt in the
 logarithms of the parameters, with parts of the undamped step beside the damped ones, from several starts at once. The
@@ -243,7 +246,8 @@ class ClampedScene:
         """``sheets``: for each a test, a material and how it starts: a drape with the seed of its dents (None: flat),
         a pulled strip with its strain. Pulled strips take ``cells`` as the last two arguments of
         :func:`tension_mesh`."""
-        builder, inputs, self.reads = newton.ModelBuilder(gravity=(0, 0, -gravity)), [], []
+        builder, inputs = newton.ModelBuilder(gravity=(0, 0, -gravity)), []
+        self.firsts, self.reads = [], []
         starts, places, masses, corners, first, triangle = [], [], [], [], 0, 0
         for test, material, at in sheets:
             if test["kind"] == "drape":
@@ -270,6 +274,7 @@ class ClampedScene:
             masses.append(mass)
             corners.append(first + faces)
             starts.append(start)
+            self.firsts.append(first)
             self.reads.append(first + reads)
             angle = np.radians(test["angle_deg"])
             inputs.append(
@@ -322,20 +327,35 @@ class ClampedScene:
         self.counts[stopped if label == "STOPPED_ACCEPTED" else label] += 1
         return state.particle_q.numpy().astype(float)
 
-    def rest(self, length, gravity, settling_step, *, still=2e-4, steps=2000):
-        """The positions [m] at rest: in five steps in a row no vertex was faster than ``still`` lengths a swing time.
+    def rest(self, length, gravity, settling_step, *, brake=False, still=2e-4, steps=2000):
+        """The positions [m] at rest: for a quarter of a swing no vertex was faster than ``still`` lengths a swing time.
 
         ``length`` is the longest overhang and ``settling_step`` the time step in its swing times
-        sqrt(length / gravity). Only converged steps count: a step that stopped early can leave the sheet where it was.
+        sqrt(length / gravity). Five steps of 0.05 also fit the turning point of a slow swing, up to 0.14 %
+        of the length away. Only converged steps count: a step that stopped early can leave the sheet where it was.
+        ``brake`` stops each sheet whenever it begins to slow down, which is where it passes its place of rest; strips
+        that swing until the damping has stopped them take twice as many steps or more. It changes the way to the rest,
+        so it is only for sheets that have a single one.
         """
         dt, last, quiet = settling_step * np.sqrt(length / gravity), self.source.particle_q.numpy(), 0
-        state = self.solver.create_state(dt=dt, source=self.source)
+        limit, enough = still * settling_step * length, max(5, int(np.ceil(np.pi / 2 / settling_step)))
+        state, before = self.solver.create_state(dt=dt, source=self.source), np.zeros(len(self.firsts))
         for _ in range(steps):
             q = self._step(state, dt, "STOPPED_SETTLING")
-            slow = np.abs(q - last).max() <= still * settling_step * length and self.solver.last_stats.converged
-            quiet, last = quiet + 1 if slow else 0, q
-            if quiet == 5:
+            way, last = np.abs(q - last), q
+            slow = np.maximum.reduceat(way.max(axis=1), self.firsts) <= limit
+            quiet = quiet + 1 if slow.all() and self.solver.last_stats.converged else 0
+            if quiet == enough:
                 return q
+            if brake:
+                energy = np.add.reduceat(np.sum(way**2, axis=1), self.firsts)
+                past = energy < before
+                before = np.where(past, 0.0, energy)
+                if past.any():
+                    speed = state.particle_qd.numpy()
+                    speed[np.repeat(past, np.diff(self.firsts, append=len(q)))] = 0.0
+                    state.particle_qd.assign(speed)
+                    self.solver.reset_state(state, dt=dt)
         raise RuntimeError(f"The sheets did not come to rest in {steps} steps")
 
     def pull(self, dt, *, close=1e-4, steps=20):
@@ -407,7 +427,7 @@ def _run_kind(kind, tests, materials, numerics, cells, gravity, counts, options)
     ]
     scene = ClampedScene(sheets, cells=cells, gravity=gravity, solver=numerics["solver"], **options)
     if kind == "cantilever":
-        found = scene.tips(scene.rest(longest, gravity, step)).reshape(shape).transpose(1, 0, 2)
+        found = scene.tips(scene.rest(longest, gravity, step, brake=True)).reshape(shape).transpose(1, 0, 2)
     elif drape:
         areas = scene.shadows(scene.rest(longest, gravity, step)).reshape(shape)
         sizes = [(test["side_m"] ** 2, test["support_m"] ** 2) for test in tests]

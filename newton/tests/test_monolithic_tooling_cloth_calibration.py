@@ -721,7 +721,7 @@ class TestClothCalibration(unittest.TestCase):
             def tips(self, _):
                 return self.size + 3 * self.cell[:, None] ** 2
 
-            def rest(self, *_):
+            def rest(self, *_, **__):
                 pass
 
             def release(self, duration, dt):
@@ -778,12 +778,12 @@ class TestClothCalibration(unittest.TestCase):
             get_contact_forces=lambda _: None,
             last_stats=SimpleNamespace(step_generation=0),
         )
-        scene.source, scene.control, scene.reads = state, None, [[0]]
+        scene.source, scene.control, scene.firsts, scene.reads = state, None, [0], [[0]]
         scene.counts = dict.fromkeys(cloth_calibration.LABELS, 0)
         return scene, steps
 
     def test_stopped_steps_and_rest(self):
-        """Rest takes five slow converged steps in a row; a stop on the way is counted apart from one of a release."""
+        """Rest takes a quarter of a swing of slow converged steps, at least five; a stop on the way is counted apart from one of a release."""
 
         def label(stats, *_, **__):
             return "CONVERGED" if stats.converged else "STOPPED_ACCEPTED"
@@ -799,6 +799,49 @@ class TestClothCalibration(unittest.TestCase):
             scene, _ = self.scene([slow, None, slow])
             scene.release(0.3, 0.1)
             self.assertEqual(scene.counts, {"CONVERGED": 2, "STOPPED_ACCEPTED": 1, "STOPPED_SETTLING": 0})
+
+    def test_a_strip_is_stopped_where_it_passes_its_rest(self):
+        """Two sheets that swing with little damping, one of them slower and with a fixed vertex, are read at their places
+        of rest and not where they turn. The brake takes a fraction of the steps, and no sheet is stopped by another."""
+        rates, places, dt = np.array([0.0, 0.7, 1.3]), np.array([0.0, 0.02, 0.01]), 0.05
+        stopped = []
+
+        def swinging():
+            scene = object.__new__(cloth_calibration.ClampedScene)
+            q, v = np.zeros((3, 3), dtype=np.float32), np.zeros((3, 3), dtype=np.float32)
+
+            def step(*_, dt, **__):
+                # One implicit step of z'' = -w^2 (z - rest) - 0.05 z'.
+                v[:, 2] = (v[:, 2] - dt * rates**2 * (q[:, 2] - places)) / (1 + 0.05 * dt + (rates * dt) ** 2)
+                q[:] += dt * v
+
+            state = SimpleNamespace(
+                particle_q=SimpleNamespace(numpy=q.copy),
+                particle_qd=SimpleNamespace(numpy=v.copy, assign=lambda new: v.__setitem__(slice(None), new)),
+            )
+            scene.solver = SimpleNamespace(
+                step=step,
+                create_state=lambda **_: state,
+                reset_state=lambda _, dt: stopped.append(np.flatnonzero(~v.any(axis=1)).tolist()),
+                get_contact_forces=lambda _: None,
+                last_stats=SimpleNamespace(step_generation=0, converged=True),
+            )
+            scene.source, scene.control, scene.firsts = state, None, [0, 2]
+            scene.counts = dict.fromkeys(cloth_calibration.LABELS, 0)
+            return scene
+
+        with mock.patch.object(cloth_calibration, "publication", lambda *_, **__: "CONVERGED"):
+            steps = []
+            for brake in (True, False):
+                scene = swinging()
+                q = scene.rest(1.0, 1.0, dt, brake=brake)
+                steps.append(scene.counts["CONVERGED"])
+                # The largest swing of the slower sheet that stays below the limit for a quarter of a swing time pi / 2
+                # around its turning point.
+                np.testing.assert_allclose(q[:, 2], places, atol=2e-4 / (0.7 * np.sin(0.7 * np.pi / 4)))
+            self.assertLess(3 * steps[0], steps[1])
+        # Vertex 0 is always still, so the first sheet alone gives [0, 1] and the second [0, 2].
+        self.assertEqual({tuple(s) for s in stopped} - {(0, 1, 2)}, {(0, 1), (0, 2)})
 
     def test_a_pulled_strip_is_read_at_rest(self):
         """The force counts after a converged step that changed it by less than a ten thousandth."""
@@ -977,6 +1020,13 @@ def test_strips_rest_on_the_elastica(test, device):
         for bending, tip in zip((1.6e-5, 1e-5), tips, strict=True):
             beam = length * np.array(cantilever_tip(0.15 * 9.81 * length**3 / bending))
             np.testing.assert_allclose(tip, beam, atol=0.05 * length)
+    # The rest looks at each strip on its own.
+    sheets = [({**tests[0], "width_m": width}, MATERIAL, None) for width in (0.02, 0.08, 0.02)]
+    solver = small_numerics()["solver"]
+    scene = cloth_calibration.ClampedScene(sheets, cells=2, gravity=9.81, solver=solver, **options_on(device))
+    sizes = [len(cloth_calibration.strip_mesh(0.04, entry["width_m"], 2)[0]) for entry, _, _ in sheets]
+    test.assertNotEqual(sizes[0], sizes[1])
+    test.assertEqual(np.diff(scene.firsts, append=scene.source.particle_count).tolist(), sizes)
 
 
 def test_strip_on_the_bias_bends_like_a_plate(test, device):
