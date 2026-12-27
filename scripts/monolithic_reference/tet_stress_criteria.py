@@ -699,12 +699,16 @@ def record_problems(run):
 def seed_problems(run):
     """The seed record agrees with itself: the seed policy, each solved row's mask and the summary's shortened steps.
 
-    A record made before the runner reported seeds has neither the summary list nor row masks."""
+    A record made before the runner reported seeds (manifest schema 1) has neither the summary list nor row masks;
+    a schema 2 record always has the summary list."""
     summary, rows = run.summary, run.steps
     policy = run.manifest.get("solver_tet_initial_guess")
     masked = [r for r in rows if "seed_rejections" in r]
     if "seed_shortened_steps" not in summary:
-        return [f"{len(masked)} rows record seed masks, the summary lists no shortened steps"] if masked else []
+        if masked:
+            return [f"{len(masked)} rows record seed masks, the summary lists no shortened steps"]
+        version = run.manifest.get("schema_version")
+        return [f"a schema {version} record has no seed record"] if version != 1 else []
     listed = summary["seed_shortened_steps"]
     if listed is None:
         if policy == "feasible_velocity":

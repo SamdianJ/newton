@@ -18,8 +18,9 @@ vertices at the Model positions (a static pose such as a twisted beam end or dis
 and settles. Frames of the recipe's stride (and every phase end and the last step) store particle
 positions and velocities; every attempted step writes one row of Stats counters and its target to
 ``steps.jsonl``. With the ``feasible_velocity`` seed a row also has ``seed_rejections``, the mask of the
-rejected seed lengths, and the summary lists the steps whose seed was shortened. ``tet_stress_criteria``
-reads this record; the runner judges nothing.
+rejected seed lengths, and the summary lists the steps whose seed was shortened (``seed_shortened_steps``, None
+under another seed policy). Manifest schema 2 marks a record that carries this seed record; schema 1 records
+predate it. ``tet_stress_criteria`` reads this record; the runner judges nothing.
 
 The manifest binds the run: ``feature_verdict.run_identity`` at the start and at the end (source,
 tree, code and input hashes), ``git status``, ``dirty.patch``, untracked file hashes, the recipe path
@@ -390,7 +391,7 @@ def execute(args):
     untracked = [line for line in git("ls-files", "--others", "--exclude-standard").splitlines() if line]
     stride = int(recipe.get("frame_stride", 1))
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "STARTING",
         "source": SOURCE,
         "source_sha": git("rev-parse", "HEAD"),

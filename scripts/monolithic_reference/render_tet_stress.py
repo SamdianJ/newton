@@ -4,13 +4,14 @@
 """Render recorded frames of a P10d tet stress run (``run_tet_stress``) to PNG images, offline.
 
     python -m scripts.monolithic_reference.render_tet_stress RUN --output <new dir> \\
-        [--steps S [S ...] | --every N] [--color displacement|det_f] [--view ELEV AZIM] [--dpi D]
+        [--steps S [S ...] | --every N] [--color displacement|det_f] [--view ELEV AZIM] [--dpi D] [--gif FPS]
 
 Each image draws the outward boundary triangles of the recorded positions (matplotlib, no solver import),
 colored by the vertex displacement from the rest shape [m] or by det F of the triangle's tet, on one color
 scale for all images of the call; fixed vertices are marked. The axes box is the union of all rendered
-frames, so images of one call compare directly. ``index.json`` lists every image with its step, the
-color range and the record digests; the images are for inspection only, never acceptance.
+frames, so images of one call compare directly. ``--gif FPS`` also joins the images in step order into
+``motion.gif`` (Pillow, looping). ``index.json`` lists every image (and the GIF) with its step, the color range
+and the record digests; the images are for inspection only, never acceptance.
 """
 
 import argparse
@@ -36,6 +37,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--color", choices=COLORS, default="displacement")
     parser.add_argument("--view", type=float, nargs=2, default=(20.0, -60.0), metavar=("ELEV", "AZIM"))
     parser.add_argument("--dpi", type=int, default=120)
+    parser.add_argument("--gif", type=float, metavar="FPS", help="also write motion.gif at FPS frames per second")
     return parser.parse_args(argv)
 
 
@@ -78,6 +80,8 @@ def render(args):
     import matplotlib.pyplot as plt
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection  # noqa: PLC0415
 
+    if args.gif is not None and not args.gif > 0:
+        raise ValueError(f"--gif must be a positive frame rate, not {args.gif}")
     run = load_run(args.run)
     if run.topology is None or run.frames is None:
         raise ValueError(f"{args.run} has no topology.npz or initial.npz")
@@ -137,10 +141,28 @@ def render(args):
         "color_range": [low, high],
         "view": list(args.view),
         "images": images,
+        "gif": None if args.gif is None else write_gif(args.output, images, args.gif),
         "purpose": "inspection only, never acceptance",
     }
     (args.output / "index.json").write_text(json.dumps(index, indent=2) + "\n")
     return index
+
+
+def write_gif(output, images, fps):
+    """Join the rendered images in step order into ``motion.gif`` at ``fps`` frames per second, looping."""
+    from PIL import Image
+
+    frames = [Image.open(output / image["file"]).convert("RGB") for image in images]
+    frames = [frame.quantize(colors=255) for frame in frames]
+    path = output / "motion.gif"
+    duration = max(1, round(1000.0 / fps))
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=duration, loop=0)
+    return {
+        "file": path.name,
+        "fps": fps,
+        "frames": len(frames),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
 
 
 def main(argv=None):

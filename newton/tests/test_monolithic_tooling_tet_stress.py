@@ -23,7 +23,13 @@ import warp as wp
 import newton
 from newton._src.solvers.monolithic import preconditioner_api
 from newton.solvers.experimental.monolithic import SolverMonolithic
-from scripts.monolithic_reference import feature_verdict, render_tet_stress, run_tet_stress, tet_benchmarks
+from scripts.monolithic_reference import (
+    feature_verdict,
+    plot_tet_stress,
+    render_tet_stress,
+    run_tet_stress,
+    tet_benchmarks,
+)
 from scripts.monolithic_reference import tet_stress_criteria as C
 from scripts.monolithic_reference.tet_oracle import material
 from scripts.monolithic_reference.tet_stress_scenes import TetStressScene, twist_about_x
@@ -505,6 +511,77 @@ class _JudgeCase(unittest.TestCase):
             x[top, 0] += offset
             frames.append((step, x, np.zeros_like(rest)))
         return C.load_run(write_run(self.work / name, manifest, topology, frames))
+
+
+@unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+class TestTetStressPlots(_JudgeCase):
+    """plot_tet_stress draws the curves of a judged E1 or E2 record and refuses records it cannot draw."""
+
+    def counted(self, runs, offset=0):
+        """The runs with ``linear_iterations`` on every step row (the synthetic records have none), reloaded."""
+        for run in runs:
+            rows = [{**row, "linear_iterations": 10 + offset + row["step"]} for row in run.steps]
+            (run.directory / "steps.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return [C.load_run(run.directory) for run in runs]
+
+    def criteria_file(self, scene, runs, **kwargs):
+        controls = self.e1_controls(runs) if scene == "E1" else None
+        criteria, series = C.evaluate(scene, runs, self.repo.gates("gates"), controls=controls, **kwargs)
+        path = Path(tempfile.mkdtemp(dir=self.work)) / f"criteria-{scene}.json"
+        C.write_json(path, criteria)
+        if series:
+            np.savez_compressed(path.with_name(path.stem + "-series.npz"), **series)
+        return path
+
+    def plot(self, *argv):
+        return plot_tet_stress.plot(plot_tet_stress.parse_arguments([str(a) for a in argv]))
+
+    def test_e1_draws_torque_saint_venant_and_pcg(self):
+        tested = self.criteria_file("E1", self.counted(self.e1_runs()))
+        paired = self.criteria_file("E1", self.counted(self.e1_runs(), offset=20))
+        output = self.work / "e1-plots"
+        index = self.plot("E1", tested, "--output", output, "--pair", paired)
+        self.assertEqual(
+            [image["file"] for image in index["images"]], ["torque-angle.png", "saint-venant.png", "pcg.png"]
+        )
+        for image in index["images"]:
+            data = (output / image["file"]).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(_sha(data), image["sha256"])
+        series = tested.with_name("criteria-E1-series.npz")
+        self.assertEqual(set(index["inputs_sha256"]), {str(p.resolve()) for p in (tested, series, paired)})
+        self.assertEqual(index["pair"], str(paired.resolve()))
+        steps, pcg, stopped = plot_tet_stress.pcg_rows(C.load_run(json.loads(tested.read_text())["runs"][-1]))
+        np.testing.assert_array_equal(pcg, 10 + steps)
+        self.assertFalse(stopped.any())
+        with self.assertRaises(FileExistsError):
+            self.plot("E1", tested, "--output", output)
+
+    def test_e2_draws_the_recovery_against_the_reference(self):
+        reference = self.e2_run("ref", scene="E2-ref")
+        runs = self.counted([self.e2_run("e2", offset=0.002)])
+        path = self.criteria_file("E2", runs, reference=reference)
+        index = self.plot("E2", path, "--output", self.work / "e2-plots")
+        self.assertEqual([image["file"] for image in index["images"]], ["recovery.png", "pcg.png"])
+        steps, fraction = plot_tet_stress.recovery_curve(runs[0], reference)
+        np.testing.assert_array_equal(steps, reference.frames["step"])
+        found = json.loads(path.read_text())["recovery"]
+        self.assertEqual(fraction[list(steps).index(found["step"])], found["fraction"])
+
+    def test_records_it_cannot_draw_are_errors(self):
+        runs = self.e1_runs()
+        uncounted = self.criteria_file("E1", runs)
+        with self.assertRaisesRegex(ValueError, "record no linear_iterations"):
+            self.plot("E1", uncounted, "--output", self.work / "uncounted")
+        counted = self.criteria_file("E1", self.counted(self.e1_runs()))
+        with self.assertRaisesRegex(ValueError, "is not E2 tet-stress criteria"):
+            self.plot("E2", counted, "--output", self.work / "scene")
+        counted.with_name("criteria-E1-series.npz").unlink()
+        with self.assertRaisesRegex(ValueError, "has no series file"):
+            self.plot("E1", counted, "--output", self.work / "series")
+        no_reference = self.criteria_file("E2", self.counted([self.e2_run("e2n")]))
+        with self.assertRaisesRegex(ValueError, "no reference settle run"):
+            self.plot("E2", no_reference, "--output", self.work / "reference")
 
 
 class TestTetStressBinding(_JudgeCase):
@@ -1778,6 +1855,24 @@ class TestTetStressRunner(unittest.TestCase):
         velocity.steps[0]["seed_rejections"] = 0
         self.assertNotEqual(C.seed_problems(velocity), [])
 
+    def test_seed_record_follows_the_record_version(self):
+        """The runner writes manifest schema 2, whose records always carry the seed record: a schema 2 record that
+        lost both the summary list and the row masks is broken. A schema 1 record, written before the runner
+        reported seeds, has neither and is not."""
+        for name in ("e1", "e1-feasible"):
+            with self.subTest(run=name):
+                run = self.run_of(name)
+                self.assertEqual(run.manifest["schema_version"], 2)
+                self.assertEqual(C.seed_problems(run), [])
+                stripped = copy.deepcopy(run)
+                stripped.summary.pop("seed_shortened_steps")
+                for row in stripped.steps:
+                    row.pop("seed_rejections", None)
+                self.assertNotEqual(C.seed_problems(stripped), [])
+                self.assertNotEqual(C.record_problems(stripped), [])
+                stripped.manifest["schema_version"] = 1
+                self.assertEqual(C.seed_problems(stripped), [])
+
     def test_beam_end_follows_the_schedule(self):
         run = self.run_of("e1")
         recipe = json.loads(self.e1_recipe.read_text())
@@ -1881,6 +1976,19 @@ class TestTetStressRunner(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(data).hexdigest(), image["sha256"])
             self.assertEqual(index["record_digests"], C.record_digests(run.directory))
             self.assertLess(index["color_range"][0], index["color_range"][1])
+            self.assertIsNone(index["gif"])
+            animated = render_tet_stress.render(
+                render_tet_stress.parse_arguments(
+                    [str(run.directory), "--output", str(Path(tmp) / "gif"), "--every", "4", "--gif", "5"]
+                )
+            )
+            data = (Path(tmp) / "gif" / "motion.gif").read_bytes()
+            self.assertEqual(data[:6], b"GIF89a")
+            self.assertEqual(animated["gif"], {"file": "motion.gif", "fps": 5.0, "frames": 3, "sha256": _sha(data)})
+            with self.assertRaisesRegex(ValueError, "positive frame rate"):
+                render_tet_stress.render(
+                    render_tet_stress.parse_arguments([str(run.directory), "--output", str(output / "y"), "--gif", "0"])
+                )
             with self.assertRaisesRegex(ValueError, "no recorded frame"):
                 render_tet_stress.render(
                     render_tet_stress.parse_arguments(

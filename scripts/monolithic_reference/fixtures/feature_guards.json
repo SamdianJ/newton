@@ -1,6 +1,6 @@
 {
  "version": 1,
- "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads, with the job's precision and device as --expect-precision and --expect-device (a run of another source, precision or device is ERROR); extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; the P10d tet jobs, which no CI daily has run yet: the wall time of the latest local run of the registered commands on an RTX 5070 Ti Laptop GPU, P10d PR-06; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads, with the job's precision and device as --expect-precision and --expect-device (a run of another source, precision or device is ERROR); extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
  "features": [
   {
    "id": "actor-owned-problem",
@@ -4484,7 +4484,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": null
+    "expected_s": 187
    },
    "extra": [
     {
@@ -4605,7 +4605,7 @@
      "assets": [
       "tet/armadillo/10k.npz"
      ],
-     "expected_s": null,
+     "expected_s": 1403,
      "role": "gate",
      "open_items": []
     }
@@ -4846,7 +4846,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": null
+    "expected_s": 218
    },
    "extra": [
     {
@@ -4990,7 +4990,7 @@
      "assets": [
       "tet/armadillo/20k.npz"
      ],
-     "expected_s": null,
+     "expected_s": 1650,
      "role": "gate",
      "open_items": []
     }
@@ -5170,7 +5170,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": null
+    "expected_s": 206
    },
    "extra": [
     {
@@ -5314,7 +5314,7 @@
      "assets": [
       "tet/armadillo/20k.npz"
      ],
-     "expected_s": null,
+     "expected_s": 1515,
      "role": "gate",
      "open_items": []
     }

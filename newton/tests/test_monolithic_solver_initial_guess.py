@@ -487,16 +487,17 @@ def test_feasible_velocity_limits_an_inverting_seed(test, device):
 
 
 def test_feasible_velocity_mask_restarts_each_step(test, device):
-    """The rejected-seed mask belongs to one step: the apex of the stiff tet starts three steps from rest at
-    -40, -5 and -20 m/s, so the masks read after the steps are 3, 0 and 1 (the mask is zeroed when a step
-    begins; an atomic OR carried over would read 3, 3, 3). With CUDA production graphs the masks are the
-    same and every published state is bit-identical to the eager production run. The predict segment, which
-    zeroes the mask, is captured once for each of the two accepted-state buffers (steps 1 and 2), so only
-    step 3 replays it, after a step whose mask is 0.
+    """The rejected-seed mask belongs to one step: the apex of the stiff tet starts four steps from rest at
+    -40, -5, -20 and -5 m/s, so the masks read after the steps are 3, 0, 1 and 0 (the mask is zeroed when a
+    step begins; an atomic OR carried over would read 3, 3, 3, 3). With CUDA production graphs the masks are
+    the same and every published state is bit-identical to the eager production run. The predict segment,
+    which zeroes the mask, is captured once for each of the two accepted-state buffers (steps 1 and 2) and
+    replayed in steps 3 and 4; step 4 replays it after a step whose mask is 1, so a mask zeroed only when the
+    segment is captured reads 1 there.
     """
     model = _stiff_tet(device)
     xn = model.particle_q.numpy()
-    speeds, expected = (40.0, 5.0, 20.0), [3, 0, 1]
+    speeds, expected = (40.0, 5.0, 20.0, 5.0), [3, 0, 1, 0]
     modes = (False, True) if device.is_cuda else (False,)
     for precision in PRECISIONS:
         runs = {}
@@ -525,9 +526,9 @@ def test_feasible_velocity_mask_restarts_each_step(test, device):
                     published.append(state.particle_q.numpy().copy())
                 test.assertEqual(masks, expected)
                 if graph:
-                    segments = run._graphs.summary()["segments"].values()
-                    test.assertGreater(sum(s["captures"] for s in segments), 0)
-                    test.assertGreater(sum(s["replays"] - s["captures"] for s in segments), 0)
+                    predict = run._graphs.summary()["segments"]["problem_predict"]
+                    # A capture also counts as one launch: two captures, two replays.
+                    test.assertEqual((predict["captures"], predict["replays"]), (2, 4))
                 runs[graph] = np.array(published)
         if len(runs) == 2:
             np.testing.assert_array_equal(runs[True], runs[False])

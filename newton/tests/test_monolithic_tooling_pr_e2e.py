@@ -383,6 +383,32 @@ class TestFeatureSwitches(unittest.TestCase):
         # The end face stays at rest while the schedule holds 0.05 rad.
         self.assertGreater(values["off"]["twist_tracking"], 0.04)
 
+    def test_tet_stress_case_checks_its_seed_record(self):
+        """The case checks the run's seed record (``tet_stress_criteria.seed_problems``): a record whose rows lost
+        their seed masks is an error, not a pass that copies the summary's seed into the receipt."""
+        from scripts.monolithic_reference import run_tet_stress  # noqa: PLC0415
+
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        case = {"id": "tet-twist-seed", "precision": "fp32", "steps": 2, "scene": "E1", "recipe": recipe}
+        case["gates_file"] = "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json"
+        real = run_tet_stress.main
+
+        def unmasked(argv):
+            code = real(argv)
+            steps = Path(argv[argv.index("--output") + 1]) / "steps.jsonl"
+            rows = [json.loads(line) for line in steps.read_text().splitlines()]
+            for row in rows:
+                row.pop("seed_rejections", None)
+            steps.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return code
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            with mock.patch.object(run_tet_stress, "main", unmasked):
+                with self.assertRaisesRegex(ValueError, "seed record"):
+                    run_pr_e2e._tet_stress(case, Path(tmp) / "unmasked", "cpu", {})
+            published, _values, details = run_pr_e2e._tet_stress(case, Path(tmp) / "intact", "cpu", {})
+        self.assertEqual(published, 2, details)
+
     def test_tet_stress_case_runs_its_method_and_its_control_does_not(self):
         """A tet-stress case with a method file runs and binds the file's preconditioner and reports PCG iterations
         per Newton iteration; the preconditioner switch of its control runs block Jacobi without the file; a method
