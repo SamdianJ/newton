@@ -761,6 +761,42 @@ class TestClothCalibration(unittest.TestCase):
         for part, exact in zip(found, ([[0.6, 0.8], [1.2, 1.6], [1.8, 2.4]], [[3.0], [6.0], [9.0]]), strict=True):
             np.testing.assert_allclose(part, exact)
 
+    def test_many_pulled_strips_take_turns(self):
+        """No scene has more vertices than allowed but one of a single strip, and the forces stay in their order."""
+        scenes = []
+
+        class Pulled:
+            def __init__(self, sheets, *, cells, **_):
+                strips = [(t["length_m"], t["width_m"]) for t, _, _ in sheets]
+                scenes.append([len(cloth_calibration.tension_mesh(*strip, *cells)[0]) for strip in strips])
+                self.counts = {"CONVERGED": 1, "STOPPED_ACCEPTED": 0, "STOPPED_SETTLING": 0}
+                self.force = np.array([t["width_m"] * m["membrane_N_m"][0] * e for t, m, e in sheets])
+
+            def pull(self, _):
+                return self.force
+
+        tests = [
+            {"kind": "tension", "angle_deg": 0, "length_m": 0.1, "width_m": w, "strains": e}
+            for w, e in ((0.02, [0.01, 0.02, 0.03]), (0.2, [0.01, 0.02]))
+        ]
+        materials = [cloth_calibration.with_values(MATERIAL, ["membrane.warp"], [x]) for x in (300.0, 400.0)]
+        small, large = (len(cloth_calibration.tension_mesh(0.1, w, 4, 1)[0]) for w in (0.02, 0.2))
+        self.assertGreater(large, 2 * small)
+        with mock.patch.object(cloth_calibration, "ClampedScene", Pulled):
+            for limit, expected in (
+                (10**6, [[small] * 6 + [large] * 4]),
+                (2 * small, [[small] * 2] * 3 + [[large]] * 4),
+            ):
+                scenes.clear()
+                with mock.patch.object(cloth_calibration, "LARGEST_SCENE", limit):
+                    counts = {}
+                    found = cloth_calibration._pull(tests, materials, small_numerics(), (4, 1), counts, {})
+                self.assertEqual(scenes, expected)
+                self.assertEqual(counts["CONVERGED"], len(scenes))
+                for test, forces in zip(tests, found, strict=True):
+                    exact = np.outer([300.0, 400.0], test["strains"]) * test["width_m"]
+                    np.testing.assert_allclose(forces, exact)
+
     def scene(self, steps):
         """A scene without a solver: each entry of ``steps`` is how far the only vertex moves, or None for a stop."""
         scene, steps = object.__new__(cloth_calibration.ClampedScene), iter(steps)

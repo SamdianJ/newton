@@ -124,6 +124,8 @@ MAX_MISFIT = 3.0
 MAX_MESH_CHANGE = 0.05
 #: The largest strain of a pulled strip: the law is one for small strains, and percents are a likely mistake.
 MAX_STRAIN = 0.2
+#: The most vertices of pulled strips in one solver, which takes 3 GB on the host to build; more strips take turns.
+LARGEST_SCENE = 75000
 #: The first three are strips.
 KINDS = ("cantilever", "release", "tension", "drape")
 STRIPS = KINDS[:3]
@@ -405,9 +407,22 @@ def _pull(tests, materials, numerics, cells, counts, options):
         t["length_m"] * np.sqrt(m["surface_density_kg_m2"] / min(m["membrane_N_m"][i] for i in (0, 1, 3)))
         for t, m, _ in sheets
     )
-    scene = ClampedScene(sheets, cells=cells, gravity=0.0, solver=numerics["solver"], **options)
-    force = scene.pull(PULL_STEP * crossing)
-    _add(counts, scene.counts)
+
+    def pull(part):
+        scene = ClampedScene(part, cells=cells, gravity=0.0, solver=numerics["solver"], **options)
+        found = scene.pull(PULL_STEP * crossing)
+        _add(counts, scene.counts)
+        return found
+
+    scenes, room = [], 0
+    for sheet in sheets:
+        size = len(tension_mesh(sheet[0]["length_m"], sheet[0]["width_m"], *cells)[0])
+        if size > room:
+            scenes.append([])
+            room = LARGEST_SCENE
+        scenes[-1].append(sheet)
+        room -= size
+    force = np.concatenate([pull(part) for part in scenes])
     ends = np.cumsum([len(materials) * len(test["strains"]) for test in tests])
     return [part.reshape(len(materials), -1) for part in np.split(force, ends[:-1])]
 

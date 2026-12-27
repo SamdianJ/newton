@@ -4568,6 +4568,7 @@
      "TestClothCalibration.test_a_refused_result_does_not_pass",
      "TestClothCalibration.test_readings_of_the_recipe_are_not_made_again",
      "TestClothCalibration.test_a_strip_is_stopped_where_it_passes_its_rest",
+     "TestClothCalibration.test_many_pulled_strips_take_turns",
      "TestClothCalibration.test_figures_show_the_search_and_the_fit",
      "TestClothCalibration.test_outcomes_of_the_tool",
      "TestClothStripReference.test_small_loads_give_the_linear_beam",
