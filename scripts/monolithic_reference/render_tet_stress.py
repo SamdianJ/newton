@@ -152,7 +152,8 @@ def write_gif(output, images, fps):
     """Join the rendered images in step order into ``motion.gif`` at ``fps`` frames per second, looping."""
     from PIL import Image
 
-    frames = [Image.open(output / image["file"]).convert("RGB") for image in images]
+    ordered = sorted(images, key=lambda image: image["step"])
+    frames = [Image.open(output / image["file"]).convert("RGB") for image in ordered]
     frames = [frame.quantize(colors=255) for frame in frames]
     path = output / "motion.gif"
     duration = max(1, round(1000.0 / fps))

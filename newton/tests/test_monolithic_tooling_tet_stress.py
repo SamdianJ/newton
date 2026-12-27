@@ -567,6 +567,29 @@ class TestTetStressPlots(_JudgeCase):
         np.testing.assert_array_equal(steps, reference.frames["step"])
         found = json.loads(path.read_text())["recovery"]
         self.assertEqual(fraction[list(steps).index(found["step"])], found["fraction"])
+        self.assertIn(str(reference.directory.resolve()), index["records_sha256"])
+
+    def test_a_changed_record_or_a_mismatched_pair_is_an_error(self):
+        """A record changed after its criteria judged it, or a pair judged at another precision, is an error; the
+        index lists the digests of every record drawn."""
+        runs = self.counted(self.e1_runs())
+        tested = self.criteria_file("E1", runs)
+        steps = runs[-1].directory / "steps.jsonl"
+        original = steps.read_text()
+        steps.write_text(original.replace('"linear_iterations": ', '"linear_iterations": 1', 1))
+        with self.assertRaisesRegex(ValueError, "is not the record"):
+            self.plot("E1", tested, "--output", self.work / "changed")
+        steps.write_text(original)
+        other = json.loads(tested.read_text())
+        other["precision"] = "fp64"
+        pair = tested.with_name("criteria-other.json")
+        pair.write_text(json.dumps(other))
+        with self.assertRaisesRegex(ValueError, "--pair differs in precision"):
+            self.plot("E1", tested, "--output", self.work / "precision", "--pair", pair)
+        index = self.plot("E1", tested, "--output", self.work / "intact")
+        self.assertEqual(
+            index["records_sha256"], {str(r.directory.resolve()): C.record_digests(r.directory) for r in runs}
+        )
 
     def test_records_it_cannot_draw_are_errors(self):
         runs = self.e1_runs()
@@ -1854,6 +1877,23 @@ class TestTetStressRunner(unittest.TestCase):
         velocity = copy.deepcopy(self.run_of("e1"))
         velocity.steps[0]["seed_rejections"] = 0
         self.assertNotEqual(C.seed_problems(velocity), [])
+
+    def test_a_run_failing_before_its_first_step_keeps_its_seed_record(self):
+        """A feasible_velocity run that fails after its scene is built but before its first step (here the target
+        schedule raises) records no shortened steps ([], not None): the seed record agrees with itself, so the
+        judge and the pr case report the run's own failure, not a broken seed record."""
+        argv = ["E1", "--recipe", str(self.e1_feasible), "--cells", "4", "1", "1", "--precision", "fp64"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            output = Path(tmp) / "failed"
+            with mock.patch.object(run_tet_stress, "target_schedule", side_effect=RuntimeError("schedule refused")):
+                code = run_tet_stress.main([*argv, "--device", "cpu", "--output", str(output)])
+            run = C.load_run(output)
+        self.assertEqual(code, 1)
+        self.assertEqual((run.summary["status"], run.summary["attempted_requests"]), ("HARD_FAILURE", 0))
+        self.assertIn("schedule refused", run.summary["error"])
+        self.assertEqual(run.manifest["solver_tet_initial_guess"], "feasible_velocity")
+        self.assertEqual(run.summary["seed_shortened_steps"], [])
+        self.assertEqual(C.seed_problems(run), [])
 
     def test_seed_record_follows_the_record_version(self):
         """The runner writes manifest schema 2, whose records always carry the seed record: a schema 2 record that

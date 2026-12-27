@@ -461,6 +461,9 @@ def execute(args):
         timer = None
         try:
             scene = BUILDERS[spec["builder"]](spec, options)
+            # Read before the manifest names the seed policy: a failure between the two would leave a
+            # feasible_velocity record without its (empty) list of shortened steps.
+            seed_mask = seed_rejections(scene.solver)
             if args.timing:
                 timer = StepTimer(scene.model.device)
                 for item in timer.patches():
@@ -485,7 +488,6 @@ def execute(args):
             np.savez_compressed(args.output / "topology.npz", **_topology(scene, spec))
             np.savez_compressed(args.output / "initial.npz", **_frame(scene, 0))
             targets, scheduled = target_schedule(scene, recipe, args)
-            seed_mask = seed_rejections(scene.solver)
             stop = min(args.max_steps or planned, planned)
             wp.synchronize_device(scene.model.device)
             rollout_start, stage = time.perf_counter(), "rollout"

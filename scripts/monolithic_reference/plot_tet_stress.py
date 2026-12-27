@@ -15,9 +15,10 @@ cell length, its Richardson extrapolation, G J with the gate's band and the scal
 ``pcg.png`` (PCG iterations of every published step of the finest mesh, STOPPED steps marked). E2 draws
 ``recovery.png`` (the largest vertex distance from the reference settle run over the height at every step both
 runs recorded, the phases shaded and the gate's limit at the end of its phase) and ``pcg.png`` (the judged mesh).
-``--pair`` adds a second judged run of the same scene and recipe to ``pcg.png``, for example the block Jacobi run
-beside the selected preconditioner's. ``index.json`` lists every image with its sha256 and the digests of the
-criteria files; the images are for inspection only, never acceptance.
+``--pair`` adds a second judged run of the same scene, precision, device, recipe and meshes to ``pcg.png``, for
+example the block Jacobi run beside the selected preconditioner's. A run record that differs from the one its
+criteria judged (``record_sha256``) is an error. ``index.json`` lists every image with its sha256 and the digests of
+the criteria files and of every record drawn; the images are for inspection only, never acceptance.
 """
 
 import argparse
@@ -27,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .tet_stress_criteria import load_run, phase_windows
+from .tet_stress_criteria import load_run, phase_windows, record_digests
 
 SCENES = ("E1", "E2")
 PUBLISHED = ("CONVERGED", "STOPPED_ACCEPTED")
@@ -55,11 +56,37 @@ def load_criteria(path, scene):
     runs = [load_run(Path(directory)) for directory in criteria.get("runs") or []]
     if not runs:
         raise ValueError(f"{path} names no run")
+    judged = {}
+    for key, digests in (criteria.get("record_sha256") or {}).items():
+        judged.setdefault(Path(key).name, []).append(digests)
+    for run in runs:
+        found = judged.get(run.directory.name) or []
+        if len(found) != 1 or found[0] != record_digests(run.directory):
+            raise ValueError(f"{run.directory} is not the record {path} judged (record_sha256 differs or is missing)")
     if scene == "E1":
         runs.sort(key=lambda run: run.manifest["arguments"]["cells"][0])
     else:
         runs.sort(key=lambda run: len(run.topology["rest_positions"]))
     return criteria, runs
+
+
+def check_pair(criteria, runs, pair_criteria, pair_runs):
+    """The pair is judged on the same scene, precision, device, recipe and meshes as the criteria."""
+    for key in ("scene", "precision", "device"):
+        if criteria.get(key) != pair_criteria.get(key):
+            raise ValueError(f"--pair differs in {key}: {pair_criteria.get(key)} against {criteria.get(key)}")
+
+    def meshes(items):
+        return sorted(
+            (
+                json.dumps(r.manifest["arguments"].get("cells") or r.manifest["arguments"].get("mesh")),
+                str(r.manifest.get("recipe_sha256")),
+            )
+            for r in items
+        )
+
+    if meshes(runs) != meshes(pair_runs):
+        raise ValueError(f"--pair has other meshes or recipe bytes: {meshes(pair_runs)} against {meshes(runs)}")
 
 
 def label(criteria):
@@ -156,8 +183,9 @@ def _plot_e1(criteria, runs, series_path, output, dpi, images):
     cell = np.array([length / row["cells"][0] for row in rows])
     plt, figure, axes = _figure()
     gate = criteria["gates"].get("saint_venant_extrapolation") or {}
-    limit = float(gate.get("limit", np.nan))
-    axes.axhspan(gj * (1 - limit), gj * (1 + limit), color="0.9", label=f"G J +/- {limit:g} (gate)")
+    if "limit" in gate:
+        limit = float(gate["limit"])
+        axes.axhspan(gj * (1 - limit), gj * (1 + limit), color="0.9", label=f"G J +/- {limit:g} (gate)")
     axes.axhline(gj, color="k", linewidth=0.8, label=f"G J = {gj:.4g} N m^2")
     for scale in sorted(saint_venant.get("shear_modulus_controls_pass") or {}, key=float):
         axes.axhline(gj * float(scale), color="r", linestyle=":", linewidth=0.8, label=f"control {scale} G J")
@@ -200,6 +228,8 @@ def _plot_e2(criteria, runs, output, dpi, images):
 def plot(args):
     criteria, runs = load_criteria(args.criteria, args.scene)
     pair = load_criteria(args.pair, args.scene) if args.pair is not None else None
+    if pair is not None:
+        check_pair(criteria, runs, *pair)
     series = Path(args.criteria).with_name(Path(args.criteria).stem + "-series.npz")
     if args.scene == "E1" and not series.is_file():
         raise ValueError(f"{args.criteria} has no series file {series.name}")
@@ -211,12 +241,16 @@ def plot(args):
         _plot_e2(criteria, runs, args.output, args.dpi, images)
     _plot_pcg(criteria, runs, pair, args.output, args.dpi, images)
     inputs = [Path(args.criteria)] + ([series] if series.is_file() else []) + ([Path(args.pair)] if pair else [])
+    records = [*runs, *(pair[1] if pair else [])]
+    if args.scene == "E2":
+        records.append(load_run(Path(criteria["reference"])))
     index = {
         "schema": "tet-stress-plots/1",
         "scene": args.scene,
         "criteria": str(Path(args.criteria).resolve()),
         "pair": None if pair is None else str(Path(args.pair).resolve()),
         "inputs_sha256": {str(path.resolve()): _sha256(path) for path in inputs},
+        "records_sha256": {str(run.directory.resolve()): record_digests(run.directory) for run in records},
         "verdict": criteria.get("verdict"),
         "images": images,
         "purpose": "inspection only, never acceptance",
