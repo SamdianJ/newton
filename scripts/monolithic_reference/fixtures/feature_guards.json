@@ -5505,7 +5505,8 @@
      "TestClothRunControl.test_missing_control_is_refused",
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
-     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
     ],
     "cuda": [
      "TestClothOrthotropic.test_element_matches_the_stiffnesses_cuda_0",
@@ -5515,7 +5516,8 @@
      "TestClothOrthotropic.test_twist_depends_on_the_mesh_cuda_0",
      "TestClothOrthotropic.test_inputs_reach_the_elements_cuda_0",
      "TestClothOrthotropic.test_isotropic_numbers_give_the_isotropic_sheet_cuda_0",
-     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cuda_0"
+     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
     ]
    },
    "pr": [
@@ -5580,7 +5582,8 @@
      "TestClothRunControl.test_missing_control_is_refused",
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
-     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
     ],
     "cuda": [
      "TestClothDamping.test_element_matches_the_potential_cuda_0",
@@ -5592,7 +5595,8 @@
      "TestClothDamping.test_falling_sheet_reaches_its_terminal_speed_cuda_0",
      "TestClothDamping.test_zero_coefficients_change_nothing_cuda_0",
      "TestClothDamping.test_undamped_sheet_beside_a_damped_one_cuda_0",
-     "TestClothDamping.test_energy_balance_with_both_tangents_cuda_0"
+     "TestClothDamping.test_energy_balance_with_both_tangents_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
     ]
    },
    "pr": [
@@ -5755,12 +5759,14 @@
      "TestClothRestShape.test_a_degenerate_triangle_has_no_forces",
      "TestClothRestShape.test_stretched_start_cpu",
      "TestClothRestShape.test_moved_start_is_at_rest_cpu",
-     "TestClothRestShape.test_clamps_balance_the_sheet_cpu"
+     "TestClothRestShape.test_clamps_balance_the_sheet_cpu",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
     ],
     "cuda": [
      "TestClothRestShape.test_stretched_start_cuda_0",
      "TestClothRestShape.test_moved_start_is_at_rest_cuda_0",
-     "TestClothRestShape.test_clamps_balance_the_sheet_cuda_0"
+     "TestClothRestShape.test_clamps_balance_the_sheet_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
     ]
    },
    "pr": [],

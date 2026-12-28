@@ -3,7 +3,9 @@
 
 """A cloth rest shape apart from its start, and the forces of its clamps, against closed solutions and balances."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import warp as wp
@@ -159,6 +161,44 @@ def test_clamps_balance_the_sheet(test, device):
             test.assertGreater(contact[fixed][:, 2].sum(), 0.02 * weight)
 
 
+def test_checkpoint_carries_each_material_input(test, device):
+    """A sheet with a rest shape of its own, with other stiffnesses or with damping goes on from a checkpoint bit for
+    bit, and a sheet without that input refuses the checkpoint."""
+    rest, faces = grid(4, 2, 0.02)
+    for name, stretch, given in (
+        ("rest shape", 1.02, {"rest_positions": rest}),
+        (
+            "stiffnesses",
+            1.0,
+            {
+                "membrane_stiffness": (150.0, 80.0, 20.0, 30.0),
+                "warp": (1.0, 0.5, 0.0),
+                "bending": (4e-5, 2e-5, 5e-6, 1e-5),
+            },
+        ),
+        ("damping", 1.0, {"membrane_damping": 5e-3, "bending_damping": 0.02, "air_drag": (1.0, 0.1)}),
+    ):
+        with test.subTest(name), tempfile.TemporaryDirectory() as directory:
+            start = rest * [stretch, 1 / stretch, 1]
+            model, values = cloth(rest, faces, start, rest[:, 0] < 1e-6, gravity=9.81, device=device)
+            solver, other = (solver_of(model, {**values, **given}) for _ in range(2))
+            state, control = run(solver, 3, 5e-3), solver.create_control()
+            path = Path(directory) / "sheet.npz"
+            solver.save_checkpoint(state, path)
+            restored = other.create_state(dt=5e-3)
+            other.load_checkpoint(restored, path)
+            for _ in range(3):
+                for one, at in ((solver, state), (other, restored)):
+                    one.step(at, at, control, dt=5e-3)
+                    test.assertTrue(one.last_stats.converged, one.last_stats.failure_reason)
+                for field in ("particle_q", "particle_qd"):
+                    left, right = (getattr(at, field).numpy().tobytes() for at in (state, restored))
+                    test.assertEqual(left, right)
+            without = solver_of(model, values)
+            with test.assertRaisesRegex(ValueError, "Incompatible articulation state configuration"):
+                without.load_checkpoint(without.create_state(dt=5e-3), path)
+
+
 class TestClothRestShape(unittest.TestCase):
     """The solver runs."""
 
@@ -255,7 +295,12 @@ class TestClothRestShape(unittest.TestCase):
 
 
 for _device in get_test_devices():
-    for _test in (test_stretched_start, test_moved_start_is_at_rest, test_clamps_balance_the_sheet):
+    for _test in (
+        test_stretched_start,
+        test_moved_start_is_at_rest,
+        test_clamps_balance_the_sheet,
+        test_checkpoint_carries_each_material_input,
+    ):
         add_function_test(TestClothRestShape, _test.__name__, _test, devices=[_device])
 
 
