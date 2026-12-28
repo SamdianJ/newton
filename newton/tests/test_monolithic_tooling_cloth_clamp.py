@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.monolithic_reference import feature_verdict, run_cloth_clamp
+from scripts.monolithic_reference import feature_verdict, render_cloth_clamp, run_cloth_clamp
 
 
 def short_recipe():
@@ -38,14 +38,19 @@ class TestClothClamp(unittest.TestCase):
             record = feature_verdict.verdict(
                 "cloth-clamp", output / "criteria.json", {"precision": criteria["precision"], "device": "cpu"}
             )
-            return code, criteria, json.loads((output / "rows.json").read_text()), record
+            return code, criteria, render_cloth_clamp.load(output)[0], record
 
     def test_short_run_holds_its_gates(self):
         """The gates hold; on the CPU with another recipe this is not the acceptance run and no PASS."""
-        code, criteria, rows, record = self.judge()
+        code, criteria, parts, record = self.judge()
         self.assertEqual((code, criteria["verdict"], record["status"]), (1, "DIAGNOSTIC", "ERROR"), criteria)
-        self.assertEqual({k: len(rows[k]) for k in ("stretch", "lift")}, {"stretch": 10, "lift": 48})
-        contact = np.array([row["contact_N"][2] for row in rows["lift"]])
+        self.assertEqual({k: len(part["x"]) for k, part in parts.items()}, {"stretch": 11, "lift": 49})
+        for part in parts.values():
+            # The clamp goes farthest in the direction of its move, all the way.
+            move = np.array(part["recipe"]["move_m"])
+            along = (part["x"][-1] - part["x"][0]) @ move / np.linalg.norm(move)
+            self.assertAlmostEqual(along.max(), np.linalg.norm(move), places=6)
+        contact = parts["lift"]["contact_N"][:, 2]
         self.assertGreater(contact[0], 0)
         self.assertEqual(contact[-1], 0)
 
