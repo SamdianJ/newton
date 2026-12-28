@@ -5716,7 +5716,7 @@
    },
    "exempt": {
     "pr": {
-     "reason": "an offline tool; the solver paths it runs are in the pr cases cloth-orthotropic-short and cloth-swing-short, and a search takes too long for the pr tier",
+     "reason": "an offline tool; the solver paths it runs are in the pr cases cloth-orthotropic and cloth-swing-short, and a search takes too long for the pr tier",
      "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
     }
    }
@@ -5780,7 +5780,7 @@
    },
    "exempt": {
     "pr": {
-     "reason": "an input that changes the reference data of the elements; the kernels are those of the pr cases cloth-orthotropic-short and cloth-swing-short",
+     "reason": "an input that changes the reference data of the elements; the kernels are those of the pr cases cloth-orthotropic and cloth-swing-short",
      "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
     }
    }
