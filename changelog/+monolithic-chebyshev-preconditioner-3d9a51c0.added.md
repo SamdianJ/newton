@@ -1,0 +1,1 @@
+Add the experimental `"chebyshev"` method of the Monolithic solver's `preconditioner` option: an odd-degree Chebyshev polynomial over the block Jacobi diagonal of the tet mesh couplings of the dynamic tet particles, with its interval from a power estimate of the largest eigenvalue.

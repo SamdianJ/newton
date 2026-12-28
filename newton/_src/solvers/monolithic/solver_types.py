@@ -240,10 +240,13 @@ class Stats:
     triplet_capacity: int = 0
     owner_generation: int = -1
     preconditioner_kind: str = "none"
+    """Method of the particle block preconditioner (the ``preconditioner`` option), e.g. ``"block_jacobi"``."""
     factor_setup_count: int = 0
     """Total actual factor attempts across all current assemblies in this step."""
     factor_failure_count: int = 0
     """Total failed factor attempts across all current assemblies in this step."""
+    preconditioner_applications: int = 0
+    """Preconditioner applications that ran in this step's linear solves."""
     q_block_count: int = 0
     """Number of articulation Cholesky blocks in the selected preconditioner."""
     particle_block_count: int = 0

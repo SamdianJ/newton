@@ -4,20 +4,23 @@
 """One verdict format for every registered feature E2E job (stage TT, TT-5).
 
     python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT [--expect-precision P] [--expect-device D]
-        [--expect-item ITEM] --output VERDICT
+        [--expect-preconditioner JSON] [--expect-item ITEM] --output VERDICT
 
 The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
 formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
 CI daily and weekly jobs read, so a newly registered E2E needs no CI change:
 
     {"schema": "feature-verdict/1", "family": ..., "evaluator": {"path", "sha256"},
-     "result": {"path", "sha256"} | null, "run": {source_sha, precision, device, run_status when recorded},
+     "result": {"path", "sha256"} | null,
+     "run": {source_sha, precision, device, preconditioner, run_status when recorded},
      "status": "PASS" | "FAIL" | "ERROR", "reason": "..." | null,
      "gates": {name: {"passed": true | false | null, "value": ..., "limit": ...}}}
 
-The run must be of the evaluating checkout's HEAD and, when given, of the expected precision and device: a result
-that records another source, precision or device, or none, is ERROR whatever its gates say (a runner that fell back
-to CPU or FP64, or a stale result, says nothing about this run; TT stage pre-review). ``PASS`` needs the runner's own
+The run must be of the evaluating checkout's HEAD and, when given, of the expected precision, device and particle
+preconditioner (the normalized option the judge records, e.g. ``{"method": "sgs", "sweeps": 1}``): a result that
+records another source, precision, device or preconditioner, or none, is ERROR whatever its gates say (a runner that
+fell back to CPU, FP64 or block Jacobi, or a stale result, says nothing about this run; TT stage pre-review, P10d
+PR3 review). ``PASS`` needs the runner's own
 verdict to be its acceptance pass and every gate passed; ``FAIL`` is a failed gate or
 an incomplete run; ``ERROR`` is a missing or unreadable result or a verdict that is not a physical one (an identity or
 configuration verdict such as a dirty source, draft gates or a non-acceptance run): the run says nothing about the
@@ -26,6 +29,8 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``tet-criteria``, ``cable-criteria``: ``criteria.json`` of ``tet_contact_criteria`` / ``cable_contact_criteria``
   (``verdict``; ``gates: {name: {"pass", "value", "limit"}}``; ``complete`` from ``run_status``; tet ``missing_gates``
   fail, as the judge counts them);
+- ``tet-stress``: ``criteria-<scene>.json`` of ``tet_stress_criteria`` (the same ``verdict``/``gates``/``run_status``
+  layout; REFUSED, PASS_DIAGNOSTIC and MEASUREMENT are ERROR);
 - ``cloth-strips``, ``cloth-swing``, ``cloth-calibration``: ``criteria.json`` of ``run_cloth_strips`` /
   ``run_cloth_swing`` / ``run_cloth_calibration`` (the same layout; a run that is not the acceptance run is ERROR);
 - ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
@@ -53,7 +58,7 @@ from pathlib import Path
 SCHEMA = "feature-verdict/1"
 EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 #: Copied when the run records them (_run_identity).
-RUN_KEYS = ("source_sha", "precision", "device", "run_status", "item")
+RUN_KEYS = ("source_sha", "precision", "device", "preconditioner", "run_status", "item")
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -273,6 +278,7 @@ def _run_identity(data, path):
 FAMILIES = {
     "tet-criteria": _criteria,
     "cable-criteria": _criteria,
+    "tet-stress": _criteria,
     "cloth-strips": _own_criteria("cloth-strips/2"),
     "cloth-swing": _own_criteria("cloth-swing/1"),
     "cloth-calibration": _own_criteria("cloth-calibration/1"),
@@ -285,9 +291,10 @@ FAMILIES = {
 
 
 def identity_problem(run, expect):
-    """Why the run identity does not match ``expect`` ({source_sha, precision, device, item}; a value of None is not
-    checked), or None."""
-    words = {"source_sha": "source", "precision": "precision", "device": "device", "item": "item"}
+    """Why the run identity does not match ``expect`` ({source_sha, precision, device, preconditioner, item}; a value
+    of None is not checked), or None."""
+    words = {"source_sha": "source", "precision": "precision", "device": "device"}
+    words |= {"preconditioner": "preconditioner", "item": "item"}
     for key, wanted in (expect or {}).items():
         if wanted is None:
             continue
@@ -300,7 +307,7 @@ def identity_problem(run, expect):
 
 def verdict(family, result, expect=None):
     """The ``feature-verdict/1`` record of ``result`` (a path) read as ``family``; ``expect`` holds the source,
-    precision and device the run must record."""
+    precision, device and preconditioner the run must record."""
     record = {
         "schema": SCHEMA,
         "family": family,
@@ -346,12 +353,28 @@ def verdict(family, result, expect=None):
     return record
 
 
+def _preconditioner(text):
+    """The ``--expect-preconditioner`` value: a JSON object."""
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"--expect-preconditioner {text!r} is not JSON: {error}") from None
+    if not isinstance(value, dict) or not isinstance(value.get("method"), str):
+        raise argparse.ArgumentTypeError(f"--expect-preconditioner {text!r} is not an object with a method")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("family", choices=sorted(FAMILIES))
     parser.add_argument("result", type=Path, help="the runner's or judge's result file")
     parser.add_argument("--expect-precision", help="the precision the registered job runs (fp32 or fp64)")
     parser.add_argument("--expect-device", help="the device the registered job runs (cuda:0)")
+    parser.add_argument(
+        "--expect-preconditioner",
+        type=_preconditioner,
+        help="the particle preconditioner the registered job runs, as the JSON object its judge records",
+    )
     parser.add_argument("--expect-item", help="the cloth stage item the registered job runs (E1, E2-40, ...)")
     parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
     args = parser.parse_args(argv)
@@ -360,6 +383,7 @@ def main(argv=None):
         "source_sha": head or "<unreadable HEAD of the evaluating checkout>",
         "precision": args.expect_precision,
         "device": args.expect_device,
+        "preconditioner": args.expect_preconditioner,
         "item": args.expect_item,
     }
     record = verdict(args.family, args.result, expect)

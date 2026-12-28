@@ -237,6 +237,86 @@ def _tet_contact(case, run_dir, device, off):
     return published, values, details
 
 
+def _tet_stress(case, run_dir, device, off):
+    """Tet stress scenes (P10d): run_tet_stress on the recipe's one mesh with the tet moving boundary, judged by
+    the per-run gates of tet_stress_criteria (FP64 det F and self-intersection, twist or hand tracking, reaction
+    balance, energy) on every published frame; det F also takes the solver's value of every published step.
+
+    A case with a ``method`` file runs the file's ``preconditioner`` and binds the file to the run; a ``preconditioner``
+    switch of the negative control replaces both; a run of another preconditioner than the case names is an error.
+    ``pcg_iterations_total`` is the run's PCG iteration count and ``pcg_iterations_per_newton`` that count over the
+    run's Newton iterations (None without one); unlike the total it does not grow in proportion to the steps the FP32
+    floor stops at 50 Newton iterations (P10d-NUM-01). The details add the ratio over the CONVERGED steps. A record
+    that disagrees with itself is an error, as for the judge: ``tet_stress_criteria.record_problems`` (rows, frames of
+    the stride, finite frames and the seed record) once a step was published, ``seed_problems`` before that."""
+    from scripts.monolithic_reference import run_tet_stress, tet_stress_criteria  # noqa: PLC0415
+
+    recipe = json.loads((ROOT / case["recipe"]).read_text())
+    shapes = recipe.get("cells") if case["scene"] == "E1" else sorted(recipe.get("meshes") or {})
+    if case["scene"] not in ("E1", "E2") or not isinstance(shapes, list) or len(shapes) != 1:
+        raise ValueError(f"tet-stress case {case['id']}: scene {case['scene']} needs an E1 or E2 recipe of one mesh")
+    argv = [case["scene"], "--recipe", str(ROOT / case["recipe"]), "--precision", case["precision"]]
+    expected = {"method": off.get("preconditioner", "block_jacobi")}
+    if case.get("method") and "preconditioner" not in off:
+        method = ROOT / case["method"]
+        expected = json.loads(method.read_text()).get("preconditioner")
+        if not isinstance(expected, dict):
+            raise ValueError(f"tet-stress case {case['id']}: method {case['method']} has no preconditioner object")
+        argv += ["--preconditioner", json.dumps(expected), "--method", str(method)]
+    argv += ["--cells", *(str(c) for c in shapes[0])] if case["scene"] == "E1" else ["--mesh", shapes[0]]
+    argv += ["--device", device] + (["--graph"] if device.startswith("cuda") else [])
+    argv += ["--max-steps", str(case["steps"]), "--output", str(run_dir), *_runner_args(off)]
+    code = run_tet_stress.main(argv)
+    run = tet_stress_criteria.load_run(run_dir)
+    ran = run.summary["preconditioner"]
+    # The method file's object as written (the judge binds it to the normalized option); a control, its method.
+    if (ran if case.get("method") and "preconditioner" not in off else {"method": ran.get("method")}) != expected:
+        raise ValueError(f"tet-stress case {case['id']}: the run's preconditioner {ran} is not the case's {expected}")
+    reported = run.manifest.get("solver_preconditioner")
+    # The runner's option is what it asked for; the solver's report is what ran. A scene that failed to build has
+    # no solver to report: its run is a failure with its own error, not a mismatch.
+    if (reported is not None or run.summary["status"] == "COMPLETE") and reported != ran:
+        raise ValueError(f"tet-stress case {case['id']}: the solver reports preconditioner {reported}, not {ran}")
+    counts = run.summary["publication_counts"]
+    published = counts["CONVERGED"] + counts["STOPPED_ACCEPTED"]
+    # A run that published a step is checked whole, as the judge does; one that failed before its first step keeps
+    # its own error and only its seed record is checked.
+    if published:
+        broken = tet_stress_criteria.record_problems(run)
+        if broken:
+            raise ValueError(f"tet-stress case {case['id']}: the run's record is broken: {broken}")
+    else:
+        broken = tet_stress_criteria.seed_problems(run)
+        if broken:
+            raise ValueError(f"tet-stress case {case['id']}: the run's seed record is broken: {broken}")
+    values = _counts(counts)
+    counters = run.summary["counters"]
+    newton = int(counters["nonlinear_iterations"])
+    values["pcg_iterations_total"] = int(counters["linear_iterations"])
+    values["pcg_iterations_per_newton"] = values["pcg_iterations_total"] / newton if newton else None
+    converged = [r for r in run.steps if r.get("publication_status") == "CONVERGED"]
+    converged_newton = sum(int(r.get("nonlinear_iterations") or 0) for r in converged)
+    details = {"runner_exit": code, "status": run.summary["status"], "error": run.summary.get("error")}
+    details.update(preconditioner=ran, counters=counters)
+    details["pcg_iterations_per_newton_converged"] = (
+        sum(int(r.get("linear_iterations") or 0) for r in converged) / converged_newton if converged_newton else None
+    )
+    if published:
+        gates = json.loads((ROOT / case["gates_file"]).read_text())
+        result, diagnostics, missing, _series = tet_stress_criteria.evaluate_run(run, gates, case["scene"])
+        values.update({name: gate["value"] for name, gate in result.items() if name not in values})
+        solver_det = solver_min_det_f([r for r in run.steps if "nonlinear_iterations" in r], published)
+        if solver_det is not None and _number(values.get("min_det_f")):
+            values["min_det_f"] = min(values["min_det_f"], solver_det)
+        details.update(
+            missing=missing,
+            min_det_f_solver=solver_det,
+            stopped=diagnostics.get("stopped_steps"),
+            seed=diagnostics.get("seed"),
+        )
+    return published, values, details
+
+
 def _cloth_stack(case, run_dir, device, off):
     """Point-cloud cloth stack (P9b): run_cloth_stack; the layer separation and observer geometry are measured here."""
     from scripts.monolithic_reference import cloth_contact_run, run_cloth_stack  # noqa: PLC0415
@@ -432,6 +512,7 @@ def _rigid_stack(case, run_dir, device, off):
 FAMILIES = {
     "floating-hand": _floating_hand,
     "tet-contact": _tet_contact,
+    "tet-stress": _tet_stress,
     "cloth-stack": _cloth_stack,
     "cloth-strips": _cloth_strips,
     "cloth-swing": _cloth_swing,

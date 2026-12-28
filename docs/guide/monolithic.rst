@@ -305,7 +305,7 @@ path, or when its first evaluation fails only the shape-contact geometry checks
 evaluation finite), the step restarts once from its start ``x_n``. The restart
 point is each actor's zero step: free coordinates return to their step-start
 values with zero increments and zero rates, prescribed coordinates (fixed cable
-vertices and angles) stay on their control targets, as in every trial, and
+vertices and angles, fixed tet vertices) stay on their control targets, as in every trial, and
 particles that no actor owns keep their step-start velocity. The relative
 tolerances of that step then refer to the residual at the restart point, which
 still carries the momentum that the prediction cancels, so they are looser than
@@ -453,7 +453,7 @@ native root COM and rotation fields. Tet-tet contact adds 200 (see
 `Contact between tet bodies`_). Cross-layout and cross-precision
 checkpoint loads are rejected. The configuration identity covers every option
 that changes the solution, the resolved contact resources and the physical,
-material and SDF digests; PCG mode and CUDA graph use are excluded. CPU and
+material and SDF digests; PCG mode, CUDA graph use and the PCG preconditioner are excluded. CPU and
 CUDA resolve the same contact batch size, so checkpoints move between devices.
 Only the current schema loads: older schemas are not migrated, and checkpoints
 written before the current configuration version are rejected; start a new
@@ -711,6 +711,82 @@ uses the legacy sample path and produces no pair record, so a scene of tets and
 static shapes only (such as a stack or a bin) has none.
 Without ``tet_contact`` different tet bodies do not touch each other and
 overlapping bodies pass through each other (see `Contact between tet bodies`_).
+
+PCG preconditioner
+~~~~~~~~~~~~~~~~~~
+
+The experimental constructor parameter ``preconditioner`` selects how PCG
+preconditions the rows of the dynamic tet particles. It takes a method name or a
+dict with a ``"method"`` key and the method's parameters. ``"block_jacobi"``,
+the default, solves each particle's 3x3 diagonal block with its Cholesky
+factor. ``{"method": "sgs", "sweeps": 1}`` (``"sgs"`` alone takes one sweep)
+applies a symmetric block Gauss-Seidel over the tet mesh: the strictly lower
+blocks are the assembled couplings of tet-mesh neighbours, so contact and the
+couplings to other actors stay out of it, and the vertices are colored once at
+construction so that each color is one parallel solve. ``"sweeps": 2`` runs two
+symmetric sweeps. Both stay symmetric positive definite whenever the diagonal
+blocks are, so a nonpositive pivot raises the regularization as with block
+Jacobi. ``{"method": "chebyshev", "degree": 5}`` (``"chebyshev"`` alone takes
+degree 5; ``3`` is also accepted) runs a fixed number of Chebyshev steps on the
+same tet-mesh block, preconditioned by its block Jacobi diagonal, from zero. The
+interval of the polynomial ends at 1.05 times a 30-step power estimate of the
+largest eigenvalue, recomputed after every assembly. The degree is odd because
+with an odd degree the polynomial stays positive on every real eigenvalue, so
+the preconditioner remains symmetric positive definite even when the estimate
+falls short or the mesh block is indefinite.
+Articulation, FREE rigid, cloth and cable rows keep their own block
+factors under every method. An unknown method or parameter raises
+``ValueError`` naming it at construction. Methods other than block Jacobi act on
+the dynamic tet particles of one world, so a scene without free tet vertices
+rejects them.
+
+``solver.preconditioner_config`` returns the option as a dict (a copy) and
+``Stats.preconditioner_kind`` names the method. ``Stats.factor_setup_count`` and
+``Stats.factor_failure_count`` count the step's factorizations and the failed
+ones (a nonpositive pivot raises the regularization, as before), and
+``Stats.preconditioner_applications`` counts the preconditioner applications
+that ran in the step's PCG solves, including the extra solves of constraint
+rows. Each entry of ``Stats.variational["linear_direction_attempts"]`` carries
+its own count. Like the PCG mode, the preconditioner changes how a direction is
+solved, not the problem: it is not part of the checkpoint identity, and a
+checkpoint loads into a solver with another method.
+
+Moving boundaries of tet bodies
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fixed tet vertices (``particle_inv_mass`` 0) can follow per-step targets. With
+at least one fixed tet vertex, ``solver.create_control()`` adds
+``control._monolithic_tet.target_position``: one position [m] per particle, in
+the solver precision, initially the Model positions. Each step puts every fixed
+tet vertex exactly on its entry, in the inertial prediction, in every trial and
+after a restart from the step start, with the implicit Euler velocity
+``(target - x_n) / dt``. Their motion enters the elastic terms and, with
+``mass_mode="consistent"``, the inertia of the neighbouring free vertices. A
+step without the namespace holds the fixed tet vertices at their Model
+positions, so a scene without a tet control behaves as before; while any of
+them is elsewhere, such a step raises ``ValueError`` instead of pulling the
+boundary back in one step. Every other entry must keep its Model position: a
+target off it, or a nonfinite target, makes the step raise ``ValueError``
+naming the lowest such particle, before the state changes.
+
+``create_state`` and ``reset_state`` still require every fixed tet vertex at
+its Model position with zero velocity: a moved boundary exists only as the
+history of the steps that moved it. Within that history, fixed tet vertices are
+authenticated by the state's committed ``bound_x`` and ``bound_v`` (like fixed
+cable vertices), so a checkpoint taken after the boundary moved loads and
+resumes bit for bit. ``inspection.capture`` exports the fixed vertices
+(``tet_fixed_particles``) and the targets of the last published step
+(``tet_target_position``). Contact (shape contact, ``tet_contact``) sees the
+fixed vertices where their targets put them; it has not been qualified with
+moving boundaries.
+
+.. code-block:: python
+
+    control = solver.create_control()
+    target = model.particle_q.numpy()
+    target[tip] = turned_tip_positions  # tip: ids of fixed tet vertices
+    control._monolithic_tet.target_position.assign(target)
+    solver.step(state, state, control, dt=dt)
 
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

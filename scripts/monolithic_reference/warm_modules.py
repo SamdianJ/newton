@@ -9,7 +9,8 @@ Imports every ``newton._src.solvers.monolithic`` submodule first (their generic 
 overloads at import), then loads each Warp module that has kernels on the device at the block size the solver
 launches it with (one thread per block on CPU, ``wp.launch``'s default on CUDA); kernels in their own ("unique") Warp modules are loaded too. Not warmed: the PCG tile
 products kernels, which ``pcg_production`` creates per tile size and precision at run time (one unique module each,
-launched with ``block_dim=128``). Run with ``WARP_CACHE_PATH`` set
+launched with ``block_dim=128``). On CUDA the modules in ``EXTRA_CUDA_BLOCK_DIMS``, some of whose kernels the solver
+launches with another block size, are loaded at those sizes as well. Run with ``WARP_CACHE_PATH`` set
 to the stage cache (``ci.py warm`` does), after creating a worktree or syncing the trunk, so later tests and quick
 runs start from a warm cache. It is the ``warm`` item of the compile census workload (stage TT, E1). A module that
 fails to load is reported by name and the exit status is 1.
@@ -22,6 +23,16 @@ import json
 import pkgutil
 import sys
 import time
+
+# Modules some of whose CUDA launches use another block size than wp.launch's default; Warp builds a module once per
+# block size, so each of these sizes is loaded too (module name -> extra block sizes).
+EXTRA_CUDA_BLOCK_DIMS = {
+    "newton._src.solvers.monolithic.cable_preconditioner": (128,),  # the apply kernels: APPLY_THREADS
+    "newton._src.solvers.monolithic.preconditioner": (32,),  # _factor_q_columns: one warp per q column
+    "newton._src.solvers.monolithic.tet_chebyshev_preconditioner": (256,),  # _norm: one block of NORM_THREADS
+    "newton._src.solvers.monolithic.tet_projection": (32,),  # project_smith_elements: one warp per element
+    "newton._src.solvers.monolithic.tet_sgs_preconditioner": (32,),  # _sweep_color: one warp per particle
+}
 
 
 def warm(device):
@@ -51,11 +62,14 @@ def warm(device):
             if name in seen:
                 continue
             seen.add(name)
-            try:
-                wp.load_module(module=target, device=device, block_dim=block_dim)
-                loaded.append(name)
-            except Exception as error:
-                failed[name] = f"{type(error).__name__}: {error}"
+            extra = () if block_dim == 1 else EXTRA_CUDA_BLOCK_DIMS.get(name, ())
+            for size in (block_dim, *extra):
+                label = name if size == block_dim else f"{name} (block_dim {size})"
+                try:
+                    wp.load_module(module=target, device=device, block_dim=size)
+                    loaded.append(label)
+                except Exception as error:
+                    failed[label] = f"{type(error).__name__}: {error}"
     return {"loaded": loaded, "failed": failed}
 
 

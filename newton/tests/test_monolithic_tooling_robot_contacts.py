@@ -165,6 +165,13 @@ class TestRobotContacts(unittest.TestCase):
         for name, value in snapshot(state).items():
             np.testing.assert_array_equal(value, before[name], err_msg=name)
 
+    def test_recipe_takes_only_the_preconditioner_option(self):
+        """A frozen robot recipe adds the preconditioner option of a diagnostic run and refuses any other option."""
+        option = {"preconditioner": {"method": "block_jacobi"}}
+        self.assertEqual(FrozenRobotFactory("franka-cube", solver_options=option).solver_options, option)
+        with self.assertRaisesRegex(ValueError, r"only the preconditioner option, not \['contact_factor_capacity'"):
+            FrozenRobotFactory("franka-cube", solver_options={**option, "contact_factor_capacity": 4})
+
     def test_several_tets_are_rejected(self):
         """The robot contact recorder serves single-tet scenes; two tet actors are rejected (P9e K15)."""
         from newton.tests.test_monolithic_tet_multibody import tet_solver  # noqa: PLC0415

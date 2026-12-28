@@ -118,10 +118,16 @@ class _ConfigurationCertificate:
 class FrozenRobotFactory:
     """Select a bounded experiment at construction without changing the solver API/default."""
 
-    def __init__(self, scene, *, dataflow="spatial", precision="fp64"):
+    def __init__(self, scene, *, dataflow="spatial", precision="fp64", solver_options=None):
         if scene not in ("franka-cube", "sharpa-recorded-10mm") or dataflow not in ("spatial", "default"):
             raise ValueError("Unsupported frozen robot recipe")
         self.scene, self.dataflow = scene, dataflow
+        # The execution mode a diagnostic run adds to the recipe's solver options: only the preconditioner.
+        self.solver_options = dict(solver_options or {})
+        if set(self.solver_options) - {"preconditioner"}:
+            raise ValueError(
+                f"A frozen robot recipe takes only the preconditioner option, not {sorted(self.solver_options)}"
+            )
         self.precision = solver_monolithic.SolverMonolithic.Precision(precision)
         self.fields, self.run, self.recorder = None, None, None
 
@@ -140,6 +146,7 @@ class FrozenRobotFactory:
 
         if self.run is not None or "contact_factor_capacity" in options:
             raise ValueError("Robot recipe cannot be reused or override resources")
+        options = {**options, **self.solver_options}
         if solver_monolithic.SolverMonolithic.Precision(options.get("precision", "fp64")) != self.precision:
             raise ValueError("Robot scene precision differs from its recipe")
         # Sharpa retains the complete static resource bounds; calibration may reduce them later.

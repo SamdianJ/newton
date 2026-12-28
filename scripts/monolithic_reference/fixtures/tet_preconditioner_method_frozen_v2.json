@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "description": "P10d PR4 tet preconditioner method (plan section 1, PR4 row): the Chebyshev polynomial of degree 5 over block Jacobi on the tet particle rows. A second method file beside v1 (SGS), not a revision of it. Frozen at P10d PR4 (Claude decision, pending user review; P10d PR-04 section 4.4): on robofinals-005 at a9fbfc913 (FP32 graph, two repetitions) degree 5 has the smaller median step time on E1-80 (28.9 ms against 29.7-29.9 ms for degree 3; block Jacobi 35.0-35.3 ms, SGS-1 30.8 ms) and on E2-20k (55.9-56.1 ms against 59.6-60.2 ms; block Jacobi 78.3-78.5 ms, SGS-1 65.2-65.4 ms), within the budgets of 29.7 and 61.2 ms. Degree 3 misses the E1-80 budget by 0.1-0.6 %; the choice rests on the medians, which are 3 % (E1-80) and 7 % (E2-20k) below degree 3. Cost: on E1-80 degree 5 stops 11 steps at the FP32 criterion floor (P10d-NUM-01) against 5-6 for the other methods, so its whole-trajectory time there is about 7 % above degree 3 and SGS-1 (on E2-20k it is the shortest). A change is a new version. The runner passes only the preconditioner object to SolverMonolithic, as the --preconditioner option.",
+  "preconditioner": {
+    "method": "chebyshev",
+    "degree": 5
+  }
+}

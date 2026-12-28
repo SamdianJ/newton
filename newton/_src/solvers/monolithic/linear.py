@@ -45,6 +45,7 @@ from .linear_types import (
 from .pcg_common import group_data
 from .pcg_production import solve_pcg_production
 from .preconditioner import _monolithic_preconditioner_matvec
+from .preconditioner_api import DEFAULT_METHOD, build_particle_preconditioner, parse_preconditioner
 
 
 class MonolithicLinearWorkspace:
@@ -78,6 +79,7 @@ class MonolithicLinearWorkspace:
         cable_contact=False,
         dtype=wp.float32,
         absolute_tangent=False,
+        preconditioner=DEFAULT_METHOD,
     ):
         if dtype not in ASSEMBLY_STRUCTS:
             raise ValueError("The linear workspace stores float32 or float64 values")
@@ -260,6 +262,10 @@ class MonolithicLinearWorkspace:
         self.rigid_rows = wp.array(rigid_rows, dtype=int, device=device)
         self._rigid_preconditioner = wp.zeros((len(layout.rigid_ranges), 6, 6), dtype=dtype, device=device)
         self._rigid_cholesky = wp.zeros_like(self._rigid_preconditioner)
+        # The particle rows' preconditioner, selected by the ``preconditioner`` option (``preconditioner_api``).
+        self.preconditioner_option = parse_preconditioner(preconditioner)
+        self._particle_preconditioner = build_particle_preconditioner(self.preconditioner_option, self)
+        self._particle_prepared = False
         self._scaling_valid = False
         self._factor_valid = False
         self._factor_binding = None
@@ -346,6 +352,15 @@ class MonolithicLinearWorkspace:
         )
         self._fixed_bsr = scalar, internal
         self.k_global_scalar_bsr, self.ax_internal_bsr3 = scalar.matrix, internal.matrix
+
+    def prepare_particle_preconditioner(self, topology) -> None:
+        """Let the particle preconditioner build its static tables, once, after the fixed BSR storage exists."""
+        if self._fixed_bsr is None or self._generation is not None or self._particle_prepared:
+            raise ValueError(
+                "The particle preconditioner is prepared once, after fixed BSR storage and before assembly"
+            )
+        self._particle_preconditioner.prepare(self, topology)
+        self._particle_prepared = True
 
     @property
     def k_global_scalar_absolute(self):
@@ -670,6 +685,7 @@ class MonolithicLinearWorkspace:
             arrays += self._cloth_preconditioner.buffers()
         if self._material_operator is not None:
             arrays += self._material_operator.buffers()
+        arrays += self._particle_preconditioner.buffers()
         return (
             self._generation,
             y.ptr,
@@ -695,6 +711,7 @@ class MonolithicLinearWorkspace:
             arrays += self._cable_preconditioner.buffers()
         if self._cloth_preconditioner is not None:
             arrays += self._cloth_preconditioner.buffers()
+        arrays += self._particle_preconditioner.buffers()
         return self._generation, self.layout, tuple((a.ptr, a.shape, a.strides, a.dtype, a.device) for a in arrays)
 
     def _vector_valid(self, vector) -> bool:

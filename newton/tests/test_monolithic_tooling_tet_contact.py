@@ -1637,6 +1637,26 @@ class TestRunnerReceipt(unittest.TestCase):
             self.assertEqual(criteria["diagnostics"]["predictor_fallbacks"], 1)
             self.assertEqual(criteria["diagnostics"]["predictor_fallback_steps"], [2])
 
+    def test_runner_runs_and_records_a_preconditioner(self):
+        """``--preconditioner`` reaches the solver and the manifest (the option and the solver's report); a run of
+        another method than block Jacobi is outside the acceptance configuration, so it never passes plainly."""
+        from scripts.monolithic_reference.run_tet_contact import main as run_main  # noqa: PLC0415
+        from scripts.monolithic_reference.tet_contact_criteria import acceptance_configuration  # noqa: PLC0415
+
+        option = {"method": "chebyshev", "degree": 5}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            arguments = ["single-cube", "--recipe", str(RECIPES["single"]), "--precision", "fp64", "--max-steps", "1"]
+            code = run_main([*arguments, "--preconditioner", json.dumps(option), "--output", str(output)])
+            self.assertEqual(code, 0)
+            manifest = json.loads((output / "manifest.json").read_text())
+        self.assertEqual((manifest["preconditioner"]["method"], manifest["preconditioner"]["degree"]), ("chebyshev", 5))
+        self.assertEqual(manifest["solver_preconditioner"], manifest["preconditioner"])
+        accepted = {"precision": "fp32", "device": "cuda:0", "graph": True}
+        self.assertTrue(acceptance_configuration(accepted))
+        self.assertTrue(acceptance_configuration({**accepted, "preconditioner": "block_jacobi"}))
+        self.assertFalse(acceptance_configuration({**accepted, "preconditioner": json.dumps(option)}))
+
     def test_runner_refuses_a_state_without_the_split_fields(self):
         """--tet-contact method refuses a solver state that publishes no tet_contact_* fields (the judge's force
         balance needs the split force) instead of falling back to the total contact force; the failure is
@@ -1778,6 +1798,23 @@ class TestBitwiseTrace(unittest.TestCase):
         self.assertEqual(changed[key]["verdict"], "DIFFERENT")
         self.assertEqual(changed[key]["first_step"], 2)
         self.assertEqual(changed[key]["fields"], ["state", "forces"])
+        # An acknowledged Stats change is listed, not compared; the state still is.
+        renamed = copy.deepcopy(b)
+        for record in renamed["scenes"][key]["records"]:
+            record["stats"]["preconditioner_kind"] = repr("renamed")
+        self.assertEqual(tet_bitwise_trace.compare(a, renamed)[key]["verdict"], "DIFFERENT")
+        listed = tet_bitwise_trace.compare(a, renamed, ["preconditioner_kind"])[key]
+        self.assertEqual(listed["verdict"], "IDENTICAL")
+        old = a["scenes"][key]["records"][0]["stats"]["preconditioner_kind"]
+        self.assertEqual(
+            listed["stats_allowed_to_differ"]["preconditioner_kind"], {"steps_differ": 2, "pairs": [[old, "'renamed'"]]}
+        )
+        listed = tet_bitwise_trace.compare(velocity, renamed, ["preconditioner_kind"])[key]
+        self.assertEqual(listed["verdict"], "DIFFERENT")
+        self.assertIn("state", listed["fields"])
+        # Only an acknowledged report change may be listed: a numeric Stats field is refused.
+        with self.assertRaisesRegex(ValueError, r"\['linear_iterations'\] are not acknowledged"):
+            tet_bitwise_trace.compare(a, renamed, ["preconditioner_kind", "linear_iterations"])
         quick = tet_bitwise_trace.trace(["quick-franka-grasp"], 1, ["cpu"])
         self.assertEqual(quick["scenes"]["quick-franka-grasp/cpu/fp64"]["status"], "NOT_APPLICABLE")
 
@@ -1804,6 +1841,9 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-cable-cross",
                 "pr-admittance-hold",
                 "pr-rigid-stack-short",
+                "pr-tet-twist-short",
+                "pr-tet-twist-sgs",
+                "pr-tet-twist-chebyshev",
                 "pr-cloth-orthotropic",
                 "pr-cloth-swing-short",
                 "cloth-stack-small",

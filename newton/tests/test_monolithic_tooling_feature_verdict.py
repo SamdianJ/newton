@@ -4,10 +4,13 @@
 """feature_verdict: each runner's or judge's result becomes one feature-verdict/1 record; only a physical PASS with
 every gate passed is PASS, a failed gate or incomplete run is FAIL, anything else is ERROR."""
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from scripts.monolithic_reference import feature_verdict as fv
 
@@ -231,6 +234,38 @@ class TestFeatureVerdict(unittest.TestCase):
         failing = {**base, "verdict": "FAIL", "precision": "fp64"}  # a wrong configuration outranks a failed gate
         path.write_text(json.dumps(failing))
         self.assertEqual(fv.verdict("cable-criteria", path, expect)["status"], "ERROR")
+
+    def test_a_result_of_another_preconditioner_is_an_error(self):
+        """P10d PR3 review 2: the verdict bound source, precision and device but not the preconditioner, so a
+        block Jacobi run judged under an SGS job's name was a PASS."""
+        option = {"method": "sgs", "sweeps": 1}
+        base = {"verdict": "PASS", "run_status": "COMPLETE", "gates": {}, "source_sha": "a" * 40}
+        base.update(precision="fp32", device="cuda:0", preconditioner=option)
+        expect = {"source_sha": "a" * 40, "precision": "fp32", "device": "cuda:0", "preconditioner": option}
+        path = Path(self.folder.name) / "criteria-E1.json"
+        path.write_text(json.dumps(base))
+        record = fv.verdict("tet-stress", path, expect)
+        self.assertEqual((record["status"], record["run"]["preconditioner"]), ("PASS", option))
+        for ran in ({"method": "block_jacobi"}, {"method": "sgs", "sweeps": 2}):
+            with self.subTest(ran=ran):
+                path.write_text(json.dumps({**base, "preconditioner": ran}))
+                record = fv.verdict("tet-stress", path, expect)
+                self.assertEqual(record["status"], "ERROR")
+                self.assertIn("preconditioner", record["reason"])
+                self.assertEqual(fv.verdict("tet-stress", path, {**expect, "preconditioner": None})["status"], "PASS")
+        path.write_text(json.dumps({k: v for k, v in base.items() if k != "preconditioner"}))
+        self.assertIn("records no preconditioner", fv.verdict("tet-stress", path, expect)["reason"])
+        # The command line takes the option as a JSON object and refuses anything else.
+        path.write_text(json.dumps({**base, "preconditioner": {"method": "block_jacobi"}}))
+        output = Path(self.folder.name) / "verdict.json"
+        argv = ["tet-stress", str(path), "--expect-precision", "fp32", "--output", str(output)]
+        with mock.patch.object(fv, "checkout_head", return_value="a" * 40):
+            for given, status in ((json.dumps(option), "ERROR"), ('{"method": "block_jacobi"}', "PASS")):
+                self.assertEqual(fv.main([*argv, "--expect-preconditioner", given]), 0)
+                self.assertEqual(json.loads(output.read_text())["status"], status)
+            for bad in ("sgs", "[1]", '{"sweeps": 1}'):
+                with self.subTest(bad=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    fv.main([*argv, "--expect-preconditioner", bad])
 
     def test_duplicate_check_names_are_an_error(self):
         """A failing check must not hide behind a passing one of the same name (TT stage pre-review)."""

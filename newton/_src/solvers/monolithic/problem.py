@@ -648,7 +648,7 @@ class _MonolithicProblem:
         buffers = [
             *self._buffers(solver._accepted, solver._trial),
             solver._delta,
-            solver._cable_target_x,
+            solver._particle_target_x,
             solver._cable_target_theta,
         ]
         solver._graphs.run("problem_candidate", (), buffers, execute)
@@ -796,7 +796,8 @@ class _MonolithicProblem:
             solver._frozen_force,
             solver._frozen_gravity,
             solver._cable_torque,
-            solver._cable_target_x,
+            solver._particle_target_x,
+            solver._tet_prescribed,
             solver._cable_target_theta,
         ]
         for state in states:

@@ -193,8 +193,14 @@ def _validate_candidate_particles(
     forces: wp.array[wp.vec3],
     indices: wp.array2d[int],
     mapping: wp.array[int],
+    targets: wp.array[Any],
+    moving: int,
     failure_flags: wp.array[int],
 ):
+    """Flag nonfinite inputs (2) and fixed nodes off their place (3).
+
+    A fixed node holds its step-start position at rest, or with ``moving`` sits on its target with any
+    step-start velocity (a moving boundary)."""
     tet, node = wp.tid()
     particle = indices[tet, node]
     for axis in range(3):
@@ -206,7 +212,10 @@ def _validate_candidate_particles(
         ):
             wp.atomic_max(failure_flags, 0, 2)
         if mapping[particle] == -1:
-            if velocities[particle][axis] != 0.0 or candidate[particle][axis] != positions[particle][axis]:
+            if moving != 0:
+                if candidate[particle][axis] != targets[particle][axis]:
+                    wp.atomic_max(failure_flags, 0, 3)
+            elif velocities[particle][axis] != 0.0 or candidate[particle][axis] != positions[particle][axis]:
                 wp.atomic_max(failure_flags, 0, 3)
 
 
@@ -235,6 +244,8 @@ def _validate_evaluation(model, args):
         ("dynamic_particle_ids", wp.int32, (args["dynamic_particle_ids"].size,)),
         ("residual_x", position_dtype, (args["dynamic_particle_ids"].size,)),
     )
+    if args.get("fixed_target") is not None:
+        specifications += (("fixed_target", position_dtype, (model.particle_count,)),)
     for name, dtype, shape in specifications:
         array = args[name]
         if array.dtype != dtype or array.shape != shape or array.device != model.device:
@@ -254,7 +265,10 @@ def _declare_overloads():
     """Declare all generic kernel overloads at import; one first created at a launch would rebuild the module."""
     for vector in (wp.vec3f, wp.vec3d):
         vectors = wp.array[vector]
-        wp.overload(_validate_candidate_particles, {"candidate": vectors, "positions": vectors, "velocities": vectors})
+        wp.overload(
+            _validate_candidate_particles,
+            {"candidate": vectors, "positions": vectors, "velocities": vectors, "targets": vectors},
+        )
 
 
 _declare_overloads()

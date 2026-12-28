@@ -67,6 +67,58 @@ def material_control(
 
 
 @wp.kernel
+def tet_targets(
+    source: wp.array[Any],
+    model_x: wp.array[Any],
+    prescribed: wp.array[int],
+    status: wp.array[int],
+):
+    """Check a tet control's per-particle targets [m].
+
+    ``status`` starts at (n, n, 0) and receives the lowest particle with a nonfinite target, the lowest
+    particle that is not a fixed tet vertex but has a target off its Model position, and the count of those.
+    """
+    i = wp.tid()
+    value = source[i]
+    if not (wp.isfinite(value[0]) and wp.isfinite(value[1]) and wp.isfinite(value[2])):
+        wp.atomic_min(status, 0, i)
+    elif prescribed[i] == 0 and (value[0] != model_x[i][0] or value[1] != model_x[i][1] or value[2] != model_x[i][2]):
+        wp.atomic_min(status, 1, i)
+        wp.atomic_add(status, 2, 1)
+
+
+@wp.kernel
+def fixed_off_model(x: wp.array[Any], model_x: wp.array[Any], prescribed: wp.array[int], status: wp.array[int]):
+    """Find fixed tet vertices off their Model positions: ``status`` starts at (n, n, 0) and receives the lowest
+    such particle in slot 1 and their count in slot 2."""
+    i = wp.tid()
+    if prescribed[i] != 0 and (x[i][0] != model_x[i][0] or x[i][1] != model_x[i][1] or x[i][2] != model_x[i][2]):
+        wp.atomic_min(status, 1, i)
+        wp.atomic_add(status, 2, 1)
+
+
+@wp.kernel
+def apply_tet_targets(
+    source: wp.array[Any],
+    model_x: wp.array[Any],
+    prescribed: wp.array[int],
+    use_source: int,
+    status: wp.array[int],
+    target: wp.array[Any],
+):
+    """Set the fixed tet vertices' step targets: the checked control (``use_source``) or the Model positions.
+
+    A control that failed ``tet_targets`` leaves the targets unchanged; its step raises when judged."""
+    i = wp.tid()
+    if prescribed[i] == 0:
+        return
+    if use_source == 0:
+        target[i] = model_x[i]
+    elif status[0] == source.shape[0] and status[1] == source.shape[0]:
+        target[i] = source[i]
+
+
+@wp.kernel
 def history_check(
     version: wp.array[int],
     valid: wp.array[int],
@@ -307,6 +359,9 @@ def _declare_overloads():
         vectors = wp.array[vector]
         wp.overload(finite, {"values": scalars})
         wp.overload(material_control, {"theta": scalars, "torque": scalars, "position": vectors})
+        wp.overload(tet_targets, {"source": vectors, "model_x": vectors})
+        wp.overload(apply_tet_targets, {"source": vectors, "model_x": vectors, "target": vectors})
+        wp.overload(fixed_off_model, {"x": vectors, "model_x": vectors})
         wp.overload(
             history_check, {"dt": scalars, "q": scalars, "qd": scalars, "bound_q": scalars, "bound_qd": scalars}
         )

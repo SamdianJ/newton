@@ -429,6 +429,8 @@ def _prepare_evaluation(model, args):
             args["frozen_particle_f"],
             physics.indices if physics is not None else model.tet_indices,
             args["particle_to_dynamic"],
+            args["particle_q_n"] if args.get("fixed_target") is None else args["fixed_target"],
+            int(args.get("fixed_target") is not None),
             workspace.failure_flags,
         ],
         device=model.device,
@@ -502,11 +504,15 @@ def assemble_tet_residual_tangent(
     frozen_gravity: wp.array[wp.vec3] | None = None,
     dt_buffer=None,
     inv_dt_sq_buffer=None,
+    fixed_target: wp.array[Any] | None = None,
 ) -> None:
     """Write exact residual and identical projected/inertial owner and global blocks.
 
     Positions, residual, workspace diagnostics and scatter values share one
-    precision, in which every element quantity is evaluated.
+    precision, in which every element quantity is evaluated. Fixed nodes
+    (``particle_to_dynamic`` -1) must hold their step-start position at rest;
+    with ``fixed_target`` (one position per particle) they must instead sit on
+    their target, with any step-start velocity.
     """
     scalar = wp.float64 if candidate_particle_q.dtype == wp.vec3d else wp.float32
     matrix = wp.mat33d if scalar == wp.float64 else wp.mat33

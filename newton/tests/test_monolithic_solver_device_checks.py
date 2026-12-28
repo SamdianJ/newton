@@ -49,12 +49,16 @@ def test_device_validation(test, device):
             array.assign(old)
             with patch.object(wp.array, "numpy", read):
                 run._states.validate(state)
+        # Particle 0 is a fixed tet vertex: it follows step targets, so its committed history authenticates
+        # it. Moving it in the state alone is rejected; moving it in the state and the history is valid.
         x = state.particle_q.numpy().copy()
         changed = x.copy()
         changed[0, 0] += 1
         state.particle_q.assign(changed)
-        history.bound_x.assign(changed)
         with patch.object(wp.array, "numpy", read), test.assertRaises(ValueError):
+            run._states.validate(state)
+        history.bound_x.assign(changed)
+        with patch.object(wp.array, "numpy", read):
             run._states.validate(state)
         state.particle_q.assign(x)
         history.bound_x.assign(x)

@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "scene": "E1",
+  "description": "P10d pr-tier feature short E2E case tet-twist-sgs (plan section 3): the frozen E1 twist recipe on the 40x4x4 beam only, with the schedule of tet_stress_e1_short_frozen_v1 (ramped to a quarter turn, pi/2, and held, 60 steps). The case runs the preconditioner of its method file; its negative control reruns it with --preconditioner block_jacobi and must fail the PCG iterations per Newton iteration gate. Frozen at P10d PR3 on the CPU probes of P10d PR-03 (Claude decision, pending user review; plan section 7): a change is a new version.",
+  "size_m": [
+    0.5,
+    0.05,
+    0.05
+  ],
+  "cells": [
+    [
+      40,
+      4,
+      4
+    ]
+  ],
+  "material": {
+    "model": "smith_log_stabilized",
+    "mu_pa": 1000000.0,
+    "lambda_pa": 0.0,
+    "density_kg_m3": 1000.0
+  },
+  "gravity_m_s2": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "dt_s": 0.1,
+  "particle_radius_m": 0.001,
+  "frame_stride": 1,
+  "solver": {
+    "newton_max_iterations": 50,
+    "linear_max_iterations": 1000,
+    "publish_policy": "current_iterate",
+    "material_model": "smith_log_stabilized",
+    "tet_initial_guess": "feasible_velocity"
+  },
+  "phases": [
+    {
+      "name": "small",
+      "steps": 5,
+      "end_angle_rad": 0.05
+    },
+    {
+      "name": "small-hold",
+      "steps": 5,
+      "end_angle_rad": 0.05
+    },
+    {
+      "name": "ramp",
+      "steps": 40,
+      "end_angle_rad": 1.5707963267948966
+    },
+    {
+      "name": "hold",
+      "steps": 10,
+      "end_angle_rad": 1.5707963267948966
+    }
+  ]
+}

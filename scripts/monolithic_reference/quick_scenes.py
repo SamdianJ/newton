@@ -54,10 +54,12 @@ class _Window:
 class SharpaWindow(_Window):
     """Recorded Sharpa close-and-lift scene."""
 
-    def __init__(self, precision, device):
+    def __init__(self, precision, device, *, solver_options=None):
         from newton.examples.softbody.monolithic_sharpa_recorded import setup, targets  # noqa: PLC0415
 
-        self.factory = FrozenRobotFactory("sharpa-recorded-10mm", dataflow="spatial", precision=precision)
+        self.factory = FrozenRobotFactory(
+            "sharpa-recorded-10mm", dataflow="spatial", precision=precision, solver_options=solver_options
+        )
         args = SimpleNamespace(
             trajectory=INPUTS / "sharpa/recorded-control.json",
             precision=precision,
@@ -82,10 +84,12 @@ class SharpaWindow(_Window):
 class FrankaWindow(_Window):
     """Franka grasp scene with its endpoint controller."""
 
-    def __init__(self, precision, device):
+    def __init__(self, precision, device, *, solver_options=None):
         from newton.examples.softbody.monolithic_franka import DT, FrankaGrasp, targets  # noqa: PLC0415
 
-        self.factory = FrozenRobotFactory("franka-cube", dataflow="spatial", precision=precision)
+        self.factory = FrozenRobotFactory(
+            "franka-cube", dataflow="spatial", precision=precision, solver_options=solver_options
+        )
         case = FrankaGrasp(
             INPUTS / "franka/sdf-cache",
             frozen_independent_fingers=True,

@@ -13,7 +13,8 @@ from unittest import mock
 
 import numpy as np
 
-from scripts.monolithic_reference import run_pr_e2e, tt_acceptance
+from newton._src.solvers.monolithic.solver_monolithic import SolverMonolithic
+from scripts.monolithic_reference import run_pr_e2e, run_tet_stress, tt_acceptance
 
 RECIPE = "scripts/monolithic_reference/fixtures/cable_contact_e2_stack_v1.json"
 CLEAN = {
@@ -54,7 +55,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 11)
+        self.assertEqual(len(manifest["cases"]), 14)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
@@ -356,6 +357,148 @@ class TestFeatureSwitches(unittest.TestCase):
             moved[control] = max(abs(p) for p in rows[-1]["target_position_m"])
         self.assertGreater(moved["admittance"], 0.0)
         self.assertEqual(moved["off"], 0.0)
+
+    def test_tet_stress_case_follows_the_twist_and_its_control_does_not(self):
+        """The tet-stress family on a few CPU steps of the short twist recipe: the twist is followed, the
+        --target static control fails the tracking gate, a recipe of several meshes is refused."""
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        gates = "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json"
+        case = {"id": "tet-twist", "precision": "fp32", "steps": 7, "scene": "E1", "recipe": recipe}
+        case["gates_file"] = gates
+        values = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, off in (("on", {}), ("off", {"target": "static"})):
+                with mock.patch("builtins.print"):
+                    published, values[name], details = run_pr_e2e._tet_stress(case, Path(tmp) / name, "cpu", off)
+                self.assertEqual(published, 7, details)
+                # The receipt carries the seed record; these small twist increments never shorten the seed.
+                self.assertEqual(details["seed"], {"policy": "feasible_velocity", "shortened_steps": []})
+            with self.assertRaisesRegex(ValueError, "an E1 or E2 recipe of one mesh"):
+                twist = "scripts/monolithic_reference/fixtures/tet_stress_e1_twist_frozen_v1.json"
+                run_pr_e2e._tet_stress({**case, "recipe": twist}, Path(tmp) / "many", "cpu", {})
+        self.assertEqual((values["on"]["hard_failures"], values["on"]["stopped_steps"]), (0, 0))
+        self.assertLess(values["on"]["twist_tracking"], 1.0e-3)
+        self.assertGreater(values["on"]["min_det_f"], 0.9)
+        self.assertEqual(values["on"]["self_intersection"], 0)
+        # The end face stays at rest while the schedule holds 0.05 rad.
+        self.assertGreater(values["off"]["twist_tracking"], 0.04)
+
+    def test_tet_stress_case_checks_its_seed_record(self):
+        """The case checks the run's seed record (``tet_stress_criteria.seed_problems``): a record whose rows lost
+        their seed masks is an error, not a pass that copies the summary's seed into the receipt."""
+        from scripts.monolithic_reference import run_tet_stress  # noqa: PLC0415
+
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        case = {"id": "tet-twist-seed", "precision": "fp32", "steps": 2, "scene": "E1", "recipe": recipe}
+        case["gates_file"] = "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json"
+        real = run_tet_stress.main
+
+        def unmasked(argv):
+            code = real(argv)
+            steps = Path(argv[argv.index("--output") + 1]) / "steps.jsonl"
+            rows = [json.loads(line) for line in steps.read_text().splitlines()]
+            for row in rows:
+                row.pop("seed_rejections", None)
+            steps.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return code
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            with mock.patch.object(run_tet_stress, "main", unmasked):
+                with self.assertRaisesRegex(ValueError, "record is broken: .*no seed mask"):
+                    run_pr_e2e._tet_stress(case, Path(tmp) / "unmasked", "cpu", {})
+            published, _values, details = run_pr_e2e._tet_stress(case, Path(tmp) / "intact", "cpu", {})
+        self.assertEqual(published, 2, details)
+
+    def test_tet_stress_case_checks_its_record(self):
+        """The case checks the integrity of the run's record (``tet_stress_criteria.record_problems``), as the judge
+        does: a record that lost a published frame is an error, not a pass whose gates read the remaining frames."""
+        from scripts.monolithic_reference import run_tet_stress  # noqa: PLC0415
+
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        case = {"id": "tet-twist-record", "precision": "fp32", "steps": 3, "scene": "E1", "recipe": recipe}
+        case["gates_file"] = "scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json"
+        real = run_tet_stress.main
+
+        def frame_lost(argv):
+            code = real(argv)
+            output = Path(argv[argv.index("--output") + 1])
+            chunk = output / json.loads((output / "summary.json").read_text())["chunks"][-1]
+            with np.load(chunk) as data:
+                kept = {key: data[key][:-1] for key in data.files}
+            np.savez_compressed(chunk, **kept)
+            return code
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            with mock.patch.object(run_tet_stress, "main", frame_lost):
+                with self.assertRaisesRegex(ValueError, "record is broken: .*frame steps"):
+                    run_pr_e2e._tet_stress(case, Path(tmp) / "lost", "cpu", {})
+            published, _values, details = run_pr_e2e._tet_stress(case, Path(tmp) / "intact", "cpu", {})
+        self.assertEqual(published, 3, details)
+
+    def test_tet_stress_case_runs_its_method_and_its_control_does_not(self):
+        """A tet-stress case with a method file runs and binds the file's preconditioner and reports PCG iterations
+        per Newton iteration; the preconditioner switch of its control runs block Jacobi without the file; a method
+        file without a preconditioner object is refused."""
+        recipe = "scripts/monolithic_reference/fixtures/tet_stress_e1_short_frozen_v1.json"
+        method = "scripts/monolithic_reference/fixtures/tet_preconditioner_method_frozen_v1.json"
+        case = {"id": "tet-twist-method", "precision": "fp32", "steps": 4, "scene": "E1", "recipe": recipe}
+        case.update(gates_file="scripts/monolithic_reference/fixtures/tet_stress_gates_frozen_v1.json", method=method)
+        option = json.loads((run_pr_e2e.ROOT / method).read_text())["preconditioner"]
+        values, details, manifests = {}, {}, {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, off in (("on", {}), ("off", {"preconditioner": "block_jacobi"})):
+                with mock.patch("builtins.print"):
+                    published, values[name], details[name] = run_pr_e2e._tet_stress(case, Path(tmp) / name, "cpu", off)
+                self.assertEqual(published, 4, details[name])
+                manifests[name] = json.loads((Path(tmp) / name / "manifest.json").read_text())
+            bad = Path(tmp) / "bad-method.json"
+            bad.write_text(json.dumps({"schema_version": 1, "status": "draft"}))
+            with self.assertRaisesRegex(ValueError, "has no preconditioner object"):
+                run_pr_e2e._tet_stress({**case, "method": str(bad)}, Path(tmp) / "bad", "cpu", {})
+            # A method file the solver normalizes to another option (the default sweeps spelled out) ran something
+            # else than the file says: the case is an error, not a pass.
+            bare = Path(tmp) / "bare-method.json"
+            bare.write_text(json.dumps({"schema_version": 1, "status": "draft", "preconditioner": {"method": "sgs"}}))
+            with mock.patch("builtins.print"), self.assertRaisesRegex(ValueError, "is not the case's"):
+                run_pr_e2e._tet_stress({**case, "method": str(bare), "steps": 1}, Path(tmp) / "bare", "cpu", {})
+            # A solver that ignored the option ran block Jacobi under the method's name (P10d PR3 review 2).
+            ignored = mock.patch.object(
+                SolverMonolithic,
+                "preconditioner_config",
+                new_callable=mock.PropertyMock,
+                return_value={"method": "block_jacobi"},
+            )
+            with mock.patch("builtins.print"), ignored, self.assertRaisesRegex(ValueError, "the solver reports"):
+                run_pr_e2e._tet_stress({**case, "steps": 1}, Path(tmp) / "ignored", "cpu", {})
+
+            # A scene that fails to build has no solver report: the case fails with the builder's error, not as a
+            # mismatch (review 3).
+            def broken(*args, **kwargs):
+                raise RuntimeError("the builder broke")
+
+            builders = dict.fromkeys(run_tet_stress.BUILDERS, broken)
+            with mock.patch("builtins.print"), mock.patch.dict(run_tet_stress.BUILDERS, builders):
+                published, _, failed = run_pr_e2e._tet_stress({**case, "steps": 1}, Path(tmp) / "broken", "cpu", {})
+            self.assertEqual(published, 0)
+            self.assertIn("the builder broke", failed["error"])
+        self.assertEqual((manifests["on"]["preconditioner"], details["on"]["preconditioner"]), (option, option))
+        self.assertEqual(manifests["on"]["method_path"], method)
+        self.assertEqual(manifests["on"]["method"]["preconditioner"], option)
+        self.assertEqual(details["off"]["preconditioner"], {"method": "block_jacobi"})
+        self.assertIsNone(manifests["off"]["method"])
+        for name in ("on", "off"):
+            counters = details[name]["counters"]
+            self.assertEqual(values[name]["pcg_iterations_total"], counters["linear_iterations"])
+            self.assertEqual(
+                values[name]["pcg_iterations_per_newton"],
+                counters["linear_iterations"] / counters["nonlinear_iterations"],
+            )
+            self.assertEqual((values[name]["hard_failures"], values[name]["stopped_steps"]), (0, 0))
+            # Every step converged, so the ratio over the CONVERGED steps is the run's.
+            self.assertEqual(
+                details[name]["pcg_iterations_per_newton_converged"], values[name]["pcg_iterations_per_newton"]
+            )
+        self.assertLess(values["on"]["pcg_iterations_per_newton"], values["off"]["pcg_iterations_per_newton"])
 
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415

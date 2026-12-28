@@ -185,6 +185,13 @@ class TestTetMatrix(unittest.TestCase):
         self.assertEqual(qualify_matrix("patch", rows[1:], recipe_status="FROZEN")["status"], "INCOMPLETE")
         mixed = [{**rows[0], "precision": "fp32"}, *rows[1:]]
         self.assertEqual(qualify_matrix("patch", mixed, recipe_status="FROZEN")["failures"], ["mixed_precision"])
+        probe = [{**row, "preconditioner": {"method": "probe"}} for row in rows]
+        diagnostic = qualify_matrix("patch", probe, recipe_status="FROZEN")
+        self.assertEqual((diagnostic["status"], diagnostic["gate_status"]), ("DIAGNOSTIC", "PASS"))
+        explicit = [{**row, "preconditioner": {"method": "block_jacobi"}} for row in rows]
+        self.assertEqual(qualify_matrix("patch", explicit, recipe_status="FROZEN")["status"], "PASS")
+        mixed = [probe[0], *rows[1:]]
+        self.assertEqual(qualify_matrix("patch", mixed, recipe_status="FROZEN")["failures"], ["mixed_preconditioner"])
         rows[0] = {**rows[0], "sha256": {"a": "2"}}
         self.assertEqual(qualify_matrix("patch", rows, recipe_status="FROZEN")["status"], "FAIL")
 
@@ -210,6 +217,25 @@ class TestTetRunner(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads((root / "patch-matrix.json").read_text())["status"], "INCOMPLETE")
+
+    def test_case_records_every_step_of_its_solver(self):
+        """The receipt counts the Newton and PCG iterations of every step it ran, with one row per step in
+        ``steps.jsonl`` (B matrix measurement, P10d), including the step that raised; the run's preconditioner
+        is the one the rows ran."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "cantilever"
+            command = [sys.executable, "-m", "scripts.monolithic_reference.run_tet_benchmark", "case", "cantilever"]
+            arguments = ["--cells", "10", "1", "1", "--max-steps", "2", "--precision", "fp64"]
+            arguments += ["--preconditioner", '{"method": "chebyshev", "degree": 3}']
+            subprocess.run([*command, *arguments, "--output", str(output)], check=True, capture_output=True)
+            receipt = json.loads((output / "receipt.json").read_text())
+            rows = [json.loads(line) for line in (output / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual([row["step"] for row in rows], [1, 2])
+        self.assertTrue(all(row["converged"] and row["linear_iterations"] > 0 for row in rows), rows)
+        self.assertTrue(all(row["preconditioner_kind"] == "chebyshev" for row in rows), rows)
+        for name in ("nonlinear_iterations", "linear_iterations", "non_positive_curvature"):
+            self.assertEqual(receipt["counters"][name], sum(row[name] for row in rows), name)
+        self.assertEqual((receipt["status"], receipt["counters"]["steps"]), ("PARTIAL", 2))
 
 
 if __name__ == "__main__":

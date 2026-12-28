@@ -163,8 +163,10 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
         )
         self._metrics["linear_iterations"] += result.iterations
         self._metrics["linear_scheduled_slots"] += result.scheduled_slots
+        self._metrics["preconditioner_applications"] += result.preconditioner_applications
         attempt.update(
             iterations=result.iterations,
+            preconditioner_applications=result.preconditioner_applications,
             status=result.status.name,
             graph_rebuilt=result.graph_rebuilt,
             capture_seconds=result.capture_seconds,
@@ -339,9 +341,12 @@ def iterate(solver, dt):
                 self._metrics["lambda_value"] = regularization
                 try:
                     self._require_linear(self._linear.set_regularization(regularization, generation=self._generation))
-                    self._require_linear(
-                        self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
-                    )
+                    setups, failed = self._linear.factor_setup_count, self._linear.factor_failure_count
+                    status = self._linear.factor_actor_preconditioner(generation=self._generation, pivot_tolerance=0.0)
+                    # The workspace counts per assembly; the step's Stats total its factor attempts.
+                    self._metrics["factor_setup_count"] += self._linear.factor_setup_count - setups
+                    self._metrics["factor_failure_count"] += self._linear.factor_failure_count - failed
+                    self._require_linear(status)
                 except _StepFailure as failure:
                     failures.append(failure.status.value)
                     continue

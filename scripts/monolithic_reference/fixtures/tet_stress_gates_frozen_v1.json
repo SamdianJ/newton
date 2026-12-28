@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "status": "frozen",
+  "description": "P10d E1/E2 hard gates (PRD section 6, plan section 2). Frozen at P10d PR1 on the block-Jacobi baseline of P10d PR-01 section 4 (Claude decision, pending user review; plan section 7): a change is a new version. The draft values are kept: every E1 and E2 block-Jacobi FP32 run passes them with margin and every required control fails its gate (or is waived). A draft or non-canonical gates file never gives PASS. required_controls: the gates each scene's negative controls must fail (plan section 2); twist and hand tracking controls rerun the tested recipe with --target static, the others (over-twist, hands not returned) run a variant recipe that differs from the tested one only in its phases (and status, description); waivable_controls lists the controls a recorded waiver with its reason may replace (plan section 2 allows it only for the over-twist self-intersection control).",
+  "hard_gates": {
+    "E1": [
+      "hard_failures",
+      "min_det_f",
+      "self_intersection",
+      "twist_tracking",
+      "saint_venant_order",
+      "saint_venant_extrapolation",
+      "saint_venant_controls",
+      "reaction_balance",
+      "energy"
+    ],
+    "E2": [
+      "hard_failures",
+      "min_det_f",
+      "self_intersection",
+      "hand_tracking",
+      "recovery",
+      "energy"
+    ]
+  },
+  "required_controls": {
+    "E1": [
+      "twist_tracking",
+      "self_intersection"
+    ],
+    "E2": [
+      "hand_tracking",
+      "recovery"
+    ]
+  },
+  "waivable_controls": {
+    "E1": [
+      "self_intersection"
+    ],
+    "E2": []
+  },
+  "hard_failure_max": 0,
+  "min_det_f": {
+    "min": 0.2,
+    "definition": "Smallest det F over all tets and recorded frames, recomputed in FP64 from the published positions and the rest positions; 0.2 is the solver's min_det_f_guard."
+  },
+  "self_intersection": {
+    "max": 0,
+    "definition": "Strictly intersecting boundary triangle pairs of the body that share no vertex, FP64 signed-volume tests, in every recorded frame. Pairs sharing a vertex are not compared."
+  },
+  "twist_tracking": {
+    "max_abs_rad": 0.001,
+    "definition": "E1: largest |tip section angle - scheduled angle| over the recorded frames; the section angle is the Procrustes rotation of the x = L face unwrapped from the root."
+  },
+  "hand_tracking": {
+    "max_height_fraction": 0.001,
+    "definition": "E2: largest distance of a hand vertex from its scheduled position (each hand set moved rigidly along x by (span_factor - 1) x the rest half span) over the recorded frames, over the recipe height. The E2-ref run must hold the hands at rest to the same limit."
+  },
+  "saint_venant": {
+    "phase": "small-hold",
+    "mid_span": [
+      0.25,
+      0.75
+    ],
+    "extrapolated_relative_error": 0.05,
+    "minimum_observed_order": 1.0,
+    "shear_modulus_controls": [
+      0.9,
+      1.1
+    ],
+    "definition": "E1: torsional stiffness T_L / theta'_mid at the end of the phase for the three meshes, against G J (G = mu, J the exact rectangle series); theta'_mid is the least-squares slope of the section angles over the mid-span fraction (R4). Cantilever rule (tet_benchmarks.summarize_matrix): minimum observed order of the errors (saint_venant_order) and the Richardson extrapolation's relative error (saint_venant_extrapolation). saint_venant_controls: the same values judged against each scaled shear modulus must fail, so the gate discriminates a 10 % modulus error; the verdict reports the effective acceptance window."
+  },
+  "reaction_balance": {
+    "phases": [
+      "small-hold",
+      "ramp",
+      "hold"
+    ],
+    "relative_max": 0.02,
+    "absolute_floor_n_m": 0.001,
+    "definition": "E1: |T_0 + T_L - dL/dt| / max(|T_L|, floor) about the beam axis. T_0, T_L from the FP64 elastic reactions of the two end faces; dL/dt is the torque about the axis of the free rows' inertia and gravity terms of the solver's implicit Euler residual, sum over free vertices of r x (M (x_n - x_(n-1) - dt v_(n-1)) / dt^2 - M g), with the P1 consistent mass coupling every vertex of a tet (clamped ones included). For a converged step it equals T_0 + T_L (rotation invariance of the elastic energy). Every recorded frame of the phases whose previous step is recorded."
+  },
+  "recovery": {
+    "phase": "settle",
+    "max_height_fraction": 0.01,
+    "definition": "E2: largest vertex distance from the E2-ref run at the end of the phase, over the recipe height."
+  },
+  "energy": {
+    "phases": {
+      "E1": [
+        "small-hold",
+        "hold"
+      ],
+      "E2": [
+        "hold",
+        "settle"
+      ],
+      "B": [
+        "all"
+      ]
+    },
+    "frame_increment_abs_J": 1e-06,
+    "frame_increment_rel": 0.0001,
+    "definition": "E = kinetic (P1 consistent mass) + elastic (FP64, recipe material model) + gravity potential. In each listed phase (targets at rest) every frame-to-frame increment and the net change stay within max(frame_increment_abs_J, frame_increment_rel * |E - gravity potential| at the phase start)."
+  },
+  "diagnostics": {
+    "stopped_steps": "reported per run, not gated (AGENTS policy: Stopped is not convergence)",
+    "mean_rate_twist": "Saint-Venant with theta/L instead of theta'_mid, reported only"
+  }
+}

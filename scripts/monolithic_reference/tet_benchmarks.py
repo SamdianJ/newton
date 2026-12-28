@@ -21,6 +21,8 @@ from .tet_analytic import (
 
 RECIPES = json.loads(Path(__file__).with_name("tet_recipes.json").read_text())
 KINDS = ("patch", "cantilever", "axial_vibration")
+DEFAULT_PRECONDITIONER = {"method": "block_jacobi"}
+"""The solver's default ``preconditioner`` option, as receipts record it."""
 
 
 class TetBenchmark:
@@ -38,6 +40,7 @@ class TetBenchmark:
         pcg_mode="diagnostic",
         use_cuda_graph=False,
         precision="fp64",
+        preconditioner=None,
     ):
         if kind not in KINDS or (kind == "patch") != (case is not None):
             raise ValueError("Unknown tet benchmark or patch case")
@@ -89,7 +92,7 @@ class TetBenchmark:
             builder.particle_q[i] = wp.vec3(*x)
             builder.particle_mass[i] = 0.0 if self.fixed[i] else float(mass[i])
         self.model = builder.finalize(device=device)
-        options = {}
+        options = {} if preconditioner is None else {"preconditioner": preconditioner}
         if mass_mode == "consistent":
             options["tet_rest_density"] = wp.full(
                 self.model.tet_count, r["density"], dtype=float, device=self.model.device
@@ -234,7 +237,14 @@ def qualify_matrix(kind, receipts, *, recipe_status):
         return {"status": "FAIL", "failures": ["mixed_source"]}
     if len({r.get("precision") for r in receipts}) != 1:
         return {"status": "FAIL", "failures": ["mixed_precision"]}
+    # Receipts written before the preconditioner option used block Jacobi, the only method then.
+    preconditioners = {json.dumps(r.get("preconditioner", DEFAULT_PRECONDITIONER), sort_keys=True) for r in receipts}
+    if len(preconditioners) != 1:
+        return {"status": "FAIL", "failures": ["mixed_preconditioner"]}
     result = summarize_matrix(kind, receipts)
     if result["status"] == "PASS" and recipe_status != "FROZEN":
         result["status"] = "PARTIAL"
+    if preconditioners != {json.dumps(DEFAULT_PRECONDITIONER)}:
+        # The matrix gates qualify the default solver; another preconditioner is a diagnostic comparison.
+        result = {**result, "status": "DIAGNOSTIC", "gate_status": result["status"]}
     return result

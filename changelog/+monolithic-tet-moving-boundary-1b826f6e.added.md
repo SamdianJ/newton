@@ -1,0 +1,1 @@
+Add moving boundaries for tet bodies to the experimental Monolithic solver: `Control._monolithic_tet.target_position` sets the step-end position of each fixed tet vertex, with refused targets for free vertices and nonfinite values, restart and checkpoint support, and `inspection.capture` fields for the targets.

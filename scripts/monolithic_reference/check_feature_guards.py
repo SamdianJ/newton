@@ -23,7 +23,11 @@ the asset root) must have files in ``asset/monolithic/files.sha256``, unless ``p
 ``{assets}``, no ``.`` or ``..`` segment), and a ``--negative <dir>`` (or ``--negative=<dir>``) argument needs an
 earlier step of the same module whose first argument is ``<dir>`` (the evaluation it reads). A feature job
 (``stage::<precision>::feature/...``) must end with ``feature_verdict ... --output {output}/verdict.json``, the one
-file the CI reads. A tier without a guard (an empty
+file the CI reads, and that step passes ``--expect-precision`` (the job's) and ``--expect-device cuda:0`` once each. A
+feature whose pr cases run a method file with a ``preconditioner`` object (``pr_case_methods``) runs that one method in
+every job: each ``run_tet_stress`` step passes its ``--preconditioner`` and ``--method`` once, the job lists the file as an
+input and its verdict passes ``--expect-preconditioner``; every other feature's ``run_tet_stress`` steps run the
+default block Jacobi (P10d PR3 review). A tier without a guard (an empty
 ``unit`` device list, an empty ``pr`` list, a null ``daily``) needs ``exempt[<tier>] = {"reason", "approved"}`` with
 tiers ``unit-cpu``, ``unit-cuda``, ``pr`` and ``daily``; an exemption beside a guard is an error, as is a repeated
 feature id or daily job (the E4 judge refuses both), an unknown key or a tier value of the wrong type.
@@ -64,6 +68,7 @@ TOP_KEYS = {"version", "note", "features"}
 FEATURE_KEYS = {"id", "stage", "unit", "pr", "daily", "weekly", "extra", "exempt", "known_failures"}
 JOB_KEYS = {"job", "inputs", "command", "assets", "expected_s", "default_inputs", "gate_binding", "pending_assets"}
 EXTRA_KEYS = JOB_KEYS | {"role", "open_items"}
+METHOD_RUNNERS = ("run_tet_stress",)  # the runners that take --preconditioner and --method
 VERDICT = "{output}/verdict.json"  # the feature_verdict record every feature job writes; the CI reads only it
 OPEN_ITEM = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)+")
 
@@ -225,25 +230,100 @@ def _job_problems(label, tier, job, tracked, asset_paths):
         precision = job["job"].split("::")[1]
         verdict_step = steps[-1]
 
-        def value(flag):
-            return verdict_step[verdict_step.index(flag) + 1] if flag in verdict_step[:-1] else None
-
-        if value("--expect-precision") != precision:
-            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-precision {precision}")
-        if value("--expect-device") != "cuda:0":  # the stage and daily jobs are CUDA runs
-            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-device cuda:0")
+        if _flag_values(verdict_step, "--expect-precision") != [precision]:
+            found.append(
+                f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-precision {precision} once"
+            )
+        if _flag_values(verdict_step, "--expect-device") != ["cuda:0"]:  # the stage and daily jobs are CUDA runs
+            found.append(f"{label}: {tier} job {job['job']} feature_verdict must pass --expect-device cuda:0 once")
     seconds = job.get("expected_s")
     if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0):
         found.append(f"{label}: {tier} expected_s must be positive seconds or null")
     return found
 
 
-def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_tier=None):
+def _flag_values(step, flag):
+    """The values ``step`` gives ``flag``: as ``flag value``, ``flag=value`` or an abbreviation argparse would accept
+    (a prefix of the flag), so a repeated flag (argparse keeps the last) is seen."""
+    values = []
+    for index, token in enumerate(step[1:], start=1):
+        name, equals, given = token.partition("=")
+        if len(name) > 2 and name.startswith("--") and flag.startswith(name):
+            values.append(given if equals else (step[index + 1] if index + 1 < len(step) else None))
+    return values
+
+
+def _method_problems(label, job, methods):
+    """Problems of a feature job against the method files its pr cases run ({path: preconditioner object}; none:
+    the default block Jacobi): every runner step runs the method and the verdict checks the preconditioner, so the
+    job cannot run block Jacobi under the feature's name (P10d PR3 review 2: the daily job of an SGS feature had no
+    iteration gate, and its verdict bound source, precision and device only); without a method no runner step
+    leaves block Jacobi, the path every other daily job guards (review 3)."""
+    found, name = [], job.get("job")
+    command = job.get("command") if isinstance(job.get("command"), list) else []
+    steps = [s for s in command if isinstance(s, list) and s and all(isinstance(a, str) for a in s)]
+    inputs = job.get("inputs") if isinstance(job.get("inputs"), list) else []
+
+    def same(values, option):
+        try:
+            return len(values) == 1 and values[0] is not None and json.loads(values[0]) == option
+        except ValueError:
+            return False
+
+    runs = [i for i, s in enumerate(steps) if s[0] in METHOD_RUNNERS]
+    if len(methods) > 1:
+        return [f"{label}: pr cases run more than one method file {sorted(methods)}; a feature runs one"]
+    if not methods:
+        for index in runs:
+            for given in _flag_values(steps[index], "--preconditioner"):
+                try:
+                    option = json.loads(given) if given and given.lstrip().startswith("{") else {"method": given}
+                except ValueError:
+                    option = {"method": given}
+                if not isinstance(option, dict) or option.get("method") != "block_jacobi":
+                    found.append(
+                        f"{label}: job {name} step {index} runs --preconditioner {given}, but no pr case of the feature "
+                        "runs a method file: its jobs guard the default block Jacobi"
+                    )
+    for path, option in methods.items():
+        spelled = json.dumps(option)
+        if path not in inputs:
+            found.append(f"{label}: job {name} does not list its pr method {path} as an input")
+        if not runs:
+            found.append(f"{label}: job {name} has no {'/'.join(METHOD_RUNNERS)} step running its pr method {path}")
+        for index in runs:
+            if _flag_values(steps[index], "--method") != [path] or not same(
+                _flag_values(steps[index], "--preconditioner"), option
+            ):
+                found.append(
+                    f"{label}: job {name} step {index} must pass --preconditioner {spelled} --method {path} once each"
+                )
+        verdicts = [s for s in steps if s[0] == "feature_verdict"]
+        if verdicts and not same(_flag_values(verdicts[-1], "--expect-preconditioner"), option):
+            found.append(f"{label}: job {name} feature_verdict must pass --expect-preconditioner {spelled} once")
+    return found
+
+
+def pr_case_methods(manifest):
+    """{case key: {"path", "preconditioner"}} of the pr-e2e manifest's cases whose method file names a particle
+    preconditioner (the tet-stress cases; the contact and cloth method files configure other things)."""
+    methods = {}
+    for case in manifest.get("cases", []):
+        if case.get("method"):
+            option = json.loads((ROOT / case["method"]).read_text()).get("preconditioner")
+            if isinstance(option, dict):
+                methods[f"{case['id']}/{case['precision']}"] = {"path": case["method"], "preconditioner": option}
+    return methods
+
+
+def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_tier=None, pr_methods=None):
     """(per-feature summary lines, problem lines) of a registry against the collected test ids ({device: ids}; a
     device absent from ``collected`` is not checked), the pr-e2e manifest keys, the tracked repository paths, the
-    paths of the asset manifest and the ids the unit tier does not run ({device: ids}: slow or expected skips)."""
+    paths of the asset manifest, the ids the unit tier does not run ({device: ids}: slow or expected skips) and the
+    method files of the pr cases that run one (``pr_case_methods``)."""
     summary, found = [], []
     not_in_unit_tier = not_in_unit_tier or {}
+    pr_methods = pr_methods or {}
     features = registry.get("features") if isinstance(registry, dict) else None
     if not isinstance(registry, dict) or registry.get("version") != 1 or not isinstance(features, list) or not features:
         return summary, ["the registry needs version 1 and a non-empty features list"]
@@ -329,6 +409,14 @@ def problems(registry, collected, pr_cases, tracked, asset_paths, not_in_unit_ti
                 found.append(f"{label}: extra {job.get('job')} open_items must be open-item ids")
             elif job.get("role") == "diagnostic" and not items:
                 found.append(f"{label}: extra {job.get('job')} is diagnostic without an open item saying why")
+        methods = {
+            pr_methods[c]["path"]: pr_methods[c]["preconditioner"]
+            for c in cases
+            if isinstance(c, str) and c in pr_methods
+        }
+        for job in [feature.get("daily"), feature.get("weekly"), *extras]:
+            if isinstance(job, dict):
+                found += _method_problems(label, job, methods)
         guarded["daily"] = feature.get("daily") is not None
         for tier in TIERS:
             if not guarded[tier] and tier not in exempt:
@@ -397,12 +485,13 @@ def main(argv=None):
         before = base_registry(args.base) if args.base else None
         asset_paths = asset_manifest_paths()
         collected, excluded = collected_ids(), not_in_unit_tier()
+        methods = pr_case_methods(manifest)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"check_feature_guards: {error}", file=sys.stderr)
         return 2
     pr_cases = {f"{c['id']}/{c['precision']}" for c in manifest.get("cases", [])}
     tracked = set(_git("ls-files").stdout.splitlines())
-    summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded)
+    summary, found = problems(registry, collected, pr_cases, tracked, asset_paths, excluded, methods)
     slow_found, unchecked = test_tiers.guard_problems(test_tiers.slow_tests(), collected)
     found += slow_found
     for line in summary:
