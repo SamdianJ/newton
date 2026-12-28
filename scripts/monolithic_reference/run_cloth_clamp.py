@@ -28,7 +28,8 @@ the clamps. While the edge stays straight it follows from ``penetration_m``.
 ``--clamps still`` leaves the targets where they start: the negative control, which must fail ``pull_error`` and
 ``hang_error``.
 
-Writes ``rows.json`` (the forces of every step) and ``criteria.json`` as ``run_cloth_strips`` does.
+Writes ``rows.json`` (the forces of every step), ``states.npz`` (for each part its triangles and the positions before the
+first and after every step) and ``criteria.json`` as ``run_cloth_strips`` does.
 """
 
 import argparse
@@ -76,7 +77,7 @@ class ClothClampScene:
         self.recipe, self.moving, self.parts = recipe, clamps == "moving", list(recipe["parts"])
         self.options = {"device": device, "precision": precision, "use_cuda_graph": use_cuda_graph}
         self.total_steps = sum(self._steps(part) for part in recipe["parts"].values())
-        self.steps, self.counts, self.records = 0, dict.fromkeys(COUNTS, 0), {}
+        self.steps, self.counts, self.records, self.states = 0, dict.fromkeys(COUNTS, 0), {}, {}
         self._start(self.parts[0])
 
     @staticmethod
@@ -133,6 +134,7 @@ class ClothClampScene:
         self.state, self.control = self.solver.create_state(dt=self.dt), self.solver.create_control()
         self.name, self.points, self.faces, self.fixed, self.done = name, points, faces, fixed, 0
         self.speed, self.records[name] = np.zeros(3), []
+        self.states |= {f"{name}_triangles": faces, f"{name}_x": [self.state.particle_q.numpy().copy()]}
 
     def move(self, step):
         """How far the moving clamp is from its start [m] after ``step`` steps of the part."""
@@ -158,6 +160,7 @@ class ClothClampScene:
             raise RuntimeError(f"step {self.steps} ({self.name}): {stats.status}: {stats.failure_reason}")
         self.steps, self.done = self.steps + 1, self.done + 1
         q, held = self.state.particle_q.numpy(), self.solver.get_cloth_clamp_forces(self.state)
+        self.states[f"{self.name}_x"].append(q.copy())
         momentum = self.mass @ self.state.particle_qd.numpy().astype(float)
         depth = np.zeros(len(q)) if self.table is None else self.table - q[:, 2].astype(float)
         self.records[self.name].append(
@@ -246,7 +249,10 @@ def main(argv=None):
     scene = ClothClampScene(json.loads(content), **configuration)
     error = run(scene)
     measured = values(scene)
-    (args.output / "rows.json").write_text(json.dumps({**scene.records, "values": measured}, indent=1) + "\n")
+    (args.output / "rows.json").write_text(
+        json.dumps({"recipe": scene.recipe, **scene.records, "values": measured}, indent=1) + "\n"
+    )
+    np.savez_compressed(args.output / "states.npz", **scene.states)
     configuration["device"] = str(scene.model.device)
     end = end_identity(newton.__file__, args.recipe)
     frozen = {"frozen": RECIPE, "required": GATES, "acceptance": ACCEPTANCE}

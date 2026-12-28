@@ -14,12 +14,14 @@ import warp as wp
 
 from scripts.monolithic_reference import (
     render_cable_balance,
+    render_cloth_clamp,
     render_cloth_hang,
     render_cloth_sphere,
     render_perf_steps,
     render_rigid_contact,
     rigid_scenes,
     run_cable_benchmark,
+    run_cloth_clamp,
 )
 from scripts.monolithic_reference.run_cloth_hang import cross_grid
 
@@ -528,6 +530,50 @@ class TestRenderClothHang(unittest.TestCase):
             (other / "manifest.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "share the recipe"):
                 render_cloth_hang.render([first, _list_files(other)], Path(tmp) / "media")
+
+
+def clamp_record(directory, steps=6, **changes):
+    """A record of ``run_cloth_clamp`` whose clamp lifts one edge of a sheet of two triangles from the table."""
+    directory.mkdir(parents=True)
+    recipe = json.loads(run_cloth_clamp.RECIPE.read_text())
+    size = recipe["parts"]["lift"]["sheet"]["width_m"]
+    start = size * np.array([[0, -0.5, 0], [1, -0.5, 0], [1, 0.5, 0], [0, 0.5, 0]])
+    lifted = np.linspace(0, size, steps + 1)[:, None, None] * np.array([[0, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 1]])
+    triangles = np.array([[0, 1, 2], [0, 2, 3]])
+    np.savez(directory / "states.npz", **{f"{name}_triangles": triangles for name in ("stretch", "lift")},
+             stretch_x=np.repeat(start[None], steps + 1, axis=0), lift_x=start + lifted)  # fmt: skip
+    row = {"moved_clamp_N": [0.1, 0, 0], "clamps_N": [0, 0, 0.03], "contact_N": [0, 0, 0.03]}
+    records = {name: [row] * steps for name in ("stretch", "lift")}
+    (directory / "rows.json").write_text(json.dumps({"recipe": recipe, **records, "values": {"exact_pull_N": 0.1}}))
+    criteria = {"schema": "cloth-clamp/1", "run_status": "COMPLETE", "precision": "fp32", "device": "cuda:0"}
+    criteria |= {"clamps": "moving", "verdict": "PASS", **changes}
+    (directory / "criteria.json").write_text(json.dumps(criteria))
+    return directory
+
+
+class TestRenderClothClamp(unittest.TestCase):
+    def test_a_run_writes_its_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = clamp_record(Path(tmp) / "run")
+            parts, _values, title = render_cloth_clamp.load(run)
+            self.assertEqual(title, "fp32 cuda:0, clamps moving, PASS")
+            np.testing.assert_allclose(parts["lift"]["times"], parts["lift"]["recipe"]["dt_s"] * np.arange(7))
+            names = render_cloth_clamp.render(run, fps=1000)
+            self.assertEqual(names, ["lift.gif", "lift.png", "forces.png"])
+            for name in names:
+                self.assertGreater((run / "media" / name).stat().st_size, 0, name)
+
+    def test_refuses_other_or_broken_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, changes in (("other", {"schema": "cloth-strips/1"}), ("failed", {"run_status": "HARD_FAILURE"})):
+                with self.assertRaisesRegex(ValueError, "not a complete run of run_cloth_clamp"):
+                    render_cloth_clamp.load(clamp_record(Path(tmp) / name, **changes))
+            run = clamp_record(Path(tmp) / "short")
+            rows = json.loads((run / "rows.json").read_text())
+            rows["lift"].pop()
+            (run / "rows.json").write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "different steps of lift"):
+                render_cloth_clamp.load(run)
 
 
 class TestRenderPerfSteps(unittest.TestCase):
