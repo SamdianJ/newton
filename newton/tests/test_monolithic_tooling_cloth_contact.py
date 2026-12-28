@@ -296,7 +296,7 @@ class TestClothPublication(unittest.TestCase):
         )
 
     def test_environment_names_the_gpu(self):
-        """Runs are compared only on the same GPU and driver; a CPU run names none."""
+        """Runs are compared only on the same GPU and driver. A CPU run names none; a GPU that is not there is None."""
         module = "scripts.monolithic_reference.cloth_contact_run.wp."
         with (
             patch(module + "get_device", return_value=SimpleNamespace(is_cuda=True, name="a GPU")),
@@ -304,7 +304,9 @@ class TestClothPublication(unittest.TestCase):
         ):
             recorded = environment("cuda:0")
         self.assertEqual((recorded["gpu"], recorded["driver"]), ("a GPU", [13, 0]))
-        self.assertEqual(environment("cpu"), {k: recorded[k] for k in ("python", "numpy", "warp")})
+        versions = {k: recorded[k] for k in ("python", "numpy", "warp")}
+        self.assertEqual(environment("cpu"), versions)
+        self.assertEqual(environment("cuda:99"), {**versions, "gpu": None, "driver": None})
 
     def test_method_force_is_retained_in_state_chunk(self):
         """Retain separate method force once without duplicating the full array in JSON."""

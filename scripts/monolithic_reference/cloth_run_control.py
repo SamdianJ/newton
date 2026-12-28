@@ -53,6 +53,8 @@ def judge(run, control):
     for key in ("schema", "identity", "environment"):
         if not run.get(key) or control.get(key) != run[key]:
             raise Refused(f"{key} of the control is {control.get(key)!r}, that of the run {run.get(key)!r}")
+    if not run["environment"].get("gpu"):
+        raise Refused(f"the run names no GPU: {run['environment']}")
     wrong = {key: control.get(key) for key, value in COMMON.items() if control.get(key) != value}
     if wrong or run.get(option) != accepted or control.get(option) not in changes:
         raise Refused(f"the control differs by {option}={control.get(option)!r} {wrong}, not by one of {list(changes)}")

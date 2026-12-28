@@ -159,9 +159,13 @@ def contact_totals(rows):
 
 
 def environment(device):
-    """The versions and the GPU of a run: two runs are compared only on the same."""
-    device = wp.get_device(device)
-    gpu = {"gpu": device.name, "driver": list(wp.get_cuda_driver_version())} if device.is_cuda else {}
+    """The versions and the GPU of a run: two runs are compared only on the same. The GPU is None where ``device`` does
+    not exist, so that a run which fails for that reason still gets its record."""
+    try:
+        device = wp.get_device(device)
+        gpu = {"gpu": device.name, "driver": list(wp.get_cuda_driver_version())} if device.is_cuda else {}
+    except ValueError:
+        gpu = {"gpu": None, "driver": None}
     return {"python": platform.python_version(), "numpy": np.__version__, "warp": wp.__version__, **gpu}
 
 

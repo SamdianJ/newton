@@ -108,6 +108,8 @@ class TestClothRunControl(unittest.TestCase):
         ):
             with self.subTest(changed=changed):
                 self.refused(still | changed, text)
+        nowhere = {"environment": {"warp": "1.0", "gpu": None}}
+        self.refused(still | nowhere, "names no GPU", run=criteria("cloth-clamp/1") | nowhere)
         old = criteria("cloth-clamp/1")
         del old["environment"]
         self.refused({k: v for k, v in still.items() if k != "environment"}, "environment of the control", run=old)
