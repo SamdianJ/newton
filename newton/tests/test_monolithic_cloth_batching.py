@@ -137,19 +137,26 @@ def test_only_the_collapsing_cloth_falls_back(test, device):
         start = wp.zeros(solver.model.particle_count, dtype=batch.step.dtype, device=device)
         step, trial = wp.zeros_like(start), solver.create_state(dt=DT)
         options = {"dt_buffer": wp.array([DT], dtype=solver._dtype, device=device)}
+        # The first vertex of each sheet is fixed: it stays on its target whatever the guess.
+        held, goal = [block.ids.numpy()[0] for block in solver._cloths], state.particle_q.numpy().copy()
+        goal[held] += [1e-3, -2e-3, 0.0]
+        target = wp.array(goal, dtype=batch.step.dtype, device=device)
+        arguments = (start, state, trial, step, solver._delta, target, 0.0, DT)
         batch.begin_step(state, solver._frozen_force)
-        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, predict=True, **options)
+        batch.candidate(*arguments, predict=True, **options)
         test.assertGreater(abs(step.numpy()[collapsing[-1]]).max(), 0.1)
         batch.path_status.zero_()
         batch.check_path(state, start, step, batch.path_status)
         np.testing.assert_array_equal(batch.path_status.numpy(), [0, 1, 0])
-        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, fallback=True, **options)
+        batch.candidate(*arguments, fallback=True, **options)
         free = moving[1:]
         expected = velocity[free].astype(solver._numpy_dtype) * solver._numpy_dtype(DT)
         np.testing.assert_allclose(step.numpy()[free], expected, rtol=1e-6)
-        np.testing.assert_array_equal(step.numpy()[collapsing], 0)
+        np.testing.assert_array_equal(step.numpy()[collapsing[1:]], 0)
+        np.testing.assert_array_equal(trial.particle_q.numpy()[held], goal[held])
+        test.assertGreater(abs(step.numpy()[held]).min(axis=0)[:2].min(), 0.9e-3)
         # One shared entry collects every sheet.
-        batch.candidate(start, state, trial, step, solver._delta, 0.0, DT, predict=True, **options)
+        batch.candidate(*arguments, predict=True, **options)
         shared = wp.zeros(1, dtype=int, device=device)
         batch.check_path(state, start, step, shared)
         test.assertEqual(shared.numpy()[0], 1)

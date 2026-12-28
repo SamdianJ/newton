@@ -56,8 +56,9 @@ class TestFeatureVerdict(unittest.TestCase):
                     self.assertEqual(self.read(family, data)["status"], "ERROR")
 
     def test_cloth_runners_are_told_apart(self):
-        """The strips and the swing write the same layout: each family reads only the schema of its own runner."""
-        schemas = {"cloth-strips": "cloth-strips/2", "cloth-swing": "cloth-swing/1"}
+        """The strips, the swing and the clamps write the same layout: each family reads only the schema of its own
+        runner."""
+        schemas = {"cloth-strips": "cloth-strips/2", "cloth-swing": "cloth-swing/1", "cloth-clamp": "cloth-clamp/1"}
         gates = {"hard_failures": {"value": 0, "limit": 0, "pass": True}}
         for family, own in schemas.items():
             for schema in (*schemas.values(), None):

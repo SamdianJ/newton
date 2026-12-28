@@ -783,7 +783,7 @@ moving boundaries.
 .. code-block:: python
 
     control = solver.create_control()
-    target = model.particle_q.numpy()
+    target = model.particle_q.numpy().copy()
     target[tip] = turned_tip_positions  # tip: ids of fixed tet vertices
     control._monolithic_tet.target_position.assign(target)
     solver.step(state, state, control, dt=dt)

@@ -50,8 +50,16 @@ def finite(values: wp.array[Any], flags: wp.array[int], slot: int):
 
 @wp.kernel
 def material_control(
-    theta: wp.array[Any], torque: wp.array[Any], position: wp.array[Any], fixed: wp.array[int], flags: wp.array[int]
+    theta: wp.array[Any],
+    torque: wp.array[Any],
+    position: wp.array[Any],
+    fixed: wp.array[int],
+    model_x: wp.array[Any],
+    cable: wp.array[int],
+    flags: wp.array[int],
 ):
+    """Check a cable control. ``flags``: nonfinite theta, torque and position, torque on a fixed angle, and n - i for
+    the lowest particle i of n that is not a cable vertex (``cable``) but has a target off its Model position."""
     i = wp.tid()
     if i < theta.shape[0]:
         if not wp.isfinite(theta[i]):
@@ -64,19 +72,59 @@ def material_control(
         for axis in range(3):
             if not wp.isfinite(position[i][axis]):
                 wp.atomic_max(flags, 2, 1)
+            elif cable[i] == 0 and position[i][axis] != model_x[i][axis]:
+                wp.atomic_max(flags, 4, position.shape[0] - i)
 
 
 @wp.kernel
-def tet_targets(
+def cloth_model_values(
+    faces: wp.array[int],
+    edges: wp.array[int],
+    particles: wp.array[int],
+    materials: wp.array2d[float],
+    materials0: wp.array2d[float],
+    bending: wp.array2d[float],
+    bending0: wp.array2d[float],
+    mass: wp.array[float],
+    mass0: wp.array[float],
+    inv_mass: wp.array[float],
+    inv_mass0: wp.array[float],
+    active: wp.array[int],
+    active0: wp.array[int],
+    status: wp.array[int],
+):
+    """Set the status slot of each Model array (``model_values.NAMES``) with an entry of a cloth that differs."""
+    i = wp.tid()
+    if i < faces.shape[0]:
+        for k in range(materials.shape[1]):
+            if materials[faces[i], k] != materials0[faces[i], k]:
+                wp.atomic_max(status, 0, 1)
+    if i < edges.shape[0]:
+        for k in range(bending.shape[1]):
+            if bending[edges[i], k] != bending0[edges[i], k]:
+                wp.atomic_max(status, 1, 1)
+    if i < particles.shape[0]:
+        p = particles[i]
+        if mass[p] != mass0[p]:
+            wp.atomic_max(status, 2, 1)
+        if inv_mass[p] != inv_mass0[p]:
+            wp.atomic_max(status, 3, 1)
+        if active[p] != active0[p]:
+            wp.atomic_max(status, 4, 1)
+
+
+@wp.kernel
+def vertex_targets(
     source: wp.array[Any],
     model_x: wp.array[Any],
     prescribed: wp.array[int],
     status: wp.array[int],
 ):
-    """Check a tet control's per-particle targets [m].
+    """Check a tet or cloth control's per-particle targets [m].
 
     ``status`` starts at (n, n, 0) and receives the lowest particle with a nonfinite target, the lowest
-    particle that is not a fixed tet vertex but has a target off its Model position, and the count of those.
+    particle that is not a fixed vertex of that kind but has a target off its Model position, and the count of
+    those.
     """
     i = wp.tid()
     value = source[i]
@@ -89,7 +137,7 @@ def tet_targets(
 
 @wp.kernel
 def fixed_off_model(x: wp.array[Any], model_x: wp.array[Any], prescribed: wp.array[int], status: wp.array[int]):
-    """Find fixed tet vertices off their Model positions: ``status`` starts at (n, n, 0) and receives the lowest
+    """Find fixed vertices off their Model positions: ``status`` starts at (n, n, 0) and receives the lowest
     such particle in slot 1 and their count in slot 2."""
     i = wp.tid()
     if prescribed[i] != 0 and (x[i][0] != model_x[i][0] or x[i][1] != model_x[i][1] or x[i][2] != model_x[i][2]):
@@ -98,7 +146,7 @@ def fixed_off_model(x: wp.array[Any], model_x: wp.array[Any], prescribed: wp.arr
 
 
 @wp.kernel
-def apply_tet_targets(
+def apply_vertex_targets(
     source: wp.array[Any],
     model_x: wp.array[Any],
     prescribed: wp.array[int],
@@ -106,9 +154,9 @@ def apply_tet_targets(
     status: wp.array[int],
     target: wp.array[Any],
 ):
-    """Set the fixed tet vertices' step targets: the checked control (``use_source``) or the Model positions.
+    """Set the fixed vertices' step targets: the checked control (``use_source``) or the Model positions.
 
-    A control that failed ``tet_targets`` leaves the targets unchanged; its step raises when judged."""
+    A control that failed ``vertex_targets`` leaves the targets unchanged; its step raises when judged."""
     i = wp.tid()
     if prescribed[i] == 0:
         return
@@ -358,9 +406,9 @@ def _declare_overloads():
         scalars = wp.array[dtype]
         vectors = wp.array[vector]
         wp.overload(finite, {"values": scalars})
-        wp.overload(material_control, {"theta": scalars, "torque": scalars, "position": vectors})
-        wp.overload(tet_targets, {"source": vectors, "model_x": vectors})
-        wp.overload(apply_tet_targets, {"source": vectors, "model_x": vectors, "target": vectors})
+        wp.overload(material_control, {"theta": scalars, "torque": scalars, "position": vectors, "model_x": vectors})
+        wp.overload(vertex_targets, {"source": vectors, "model_x": vectors})
+        wp.overload(apply_vertex_targets, {"source": vectors, "model_x": vectors, "target": vectors})
         wp.overload(fixed_off_model, {"x": vectors, "model_x": vectors})
         wp.overload(
             history_check, {"dt": scalars, "q": scalars, "qd": scalars, "bound_q": scalars, "bound_qd": scalars}

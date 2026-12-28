@@ -46,7 +46,7 @@ wp.set_module_options(
     {"enable_backward": False} | {k: wp.get_module(tet_precision.__name__).options[k] for k in ARITHMETIC_OPTIONS}
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 ROW_UNITS = tuple({Unit.FORCE: "N", Unit.TORQUE: "N m"}[unit] for unit in sorted(Unit))
 
@@ -288,6 +288,23 @@ _FIELDS = {
         "tet_fixed_particles; the Model positions in a step without a tet control",
         "solver._published_target_x",
         "role == published and a fixed tet vertex is present",
+    ),
+    "cloth_fixed_particles": (
+        "static",
+        "1",
+        "particle",
+        "particle ids of the fixed cloth vertices, which follow the cloth control's targets",
+        "solver._cloth_targets.prescribed",
+        "a fixed cloth vertex is present",
+    ),
+    "cloth_target_position": (
+        "last_evaluation",
+        "m",
+        "world",
+        "targets of the fixed cloth vertices in the last published step, in solver precision and the order of "
+        "cloth_fixed_particles; the Model positions in a step without a cloth control",
+        "solver._published_target_x",
+        "role == published and a fixed cloth vertex is present",
     ),
     "contact_identity": (
         "last_evaluation",
@@ -717,19 +734,19 @@ def capture(solver, state, fields=None):
             absent["tet_element_tet"] = "no tet actor"
         else:
             arrays["tet_element_tet"] = np.array(solver._actors.element_tet, dtype=np.int32)
-    fixed_tet = np.flatnonzero(solver._tet_prescribed_host).astype(np.int32)
-    if want("tet_fixed_particles"):
-        if not fixed_tet.size:
-            absent["tet_fixed_particles"] = "no fixed tet vertex"
-        else:
-            arrays["tet_fixed_particles"] = fixed_tet
-    if want("tet_target_position"):
-        if not fixed_tet.size:
-            absent["tet_target_position"] = "no fixed tet vertex"
-        elif not evaluated:
-            absent["tet_target_position"] = unevaluated
-        else:
-            arrays["tet_target_position"] = read("solver._published_target_x", solver._published_target_x)[fixed_tet]
+    for targets in (solver._tet_targets, solver._cloth_targets):
+        fixed = np.flatnonzero(targets.host).astype(np.int32)
+        for name in (f"{targets.kind}_fixed_particles", f"{targets.kind}_target_position"):
+            if not want(name):
+                continue
+            if not fixed.size:
+                absent[name] = f"no fixed {targets.kind} vertex"
+            elif name.endswith("particles"):
+                arrays[name] = fixed
+            elif not evaluated:
+                absent[name] = unevaluated
+            else:
+                arrays[name] = read("solver._published_target_x", solver._published_target_x)[fixed]
 
     contact_names = (
         "contact_identity",

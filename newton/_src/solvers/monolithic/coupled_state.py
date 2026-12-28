@@ -162,10 +162,10 @@ class CoupledState(ArticulationState):
         if materials is not None:
             for obj in materials.cable:
                 self.fixed[obj["particle_ids"]] = False
-        # Fixed tet vertices follow per-step targets (``control._monolithic_tet``) in the same way once a
-        # step has moved them; an explicit initialization (create_state, reset_state) still starts them at
-        # their Model positions at rest, so a Model velocity on a fixed vertex is refused, not turned into an
-        # impulse on its neighbours.
+        # Fixed tet and cloth vertices follow per-step targets (``control._monolithic_tet``,
+        # ``control._monolithic_cloth``) in the same way once a step has moved them; an explicit initialization
+        # (create_state, reset_state) still starts them at their Model positions at rest, so a Model velocity on a
+        # fixed vertex is refused, not turned into an impulse on its neighbours.
         model_x = self.model.particle_q.numpy().astype(kinematics.numpy_dtype)
         reset_fixed = self.fixed.copy()
         if prescribed is not None:
@@ -266,7 +266,7 @@ class CoupledState(ArticulationState):
         history = super().validate(state, bound=bound, checks=checks)
         bits = self.precision_bits if "precision" in self.schema else 0
         precision = history.precision if bits else history.force_valid
-        # Continuations authenticate moved fixed tet vertices by their history; initializations hold every
+        # Continuations authenticate moved fixed tet and cloth vertices by their history; initializations hold every
         # fixed particle at its Model position at rest.
         buffers = [
             state.particle_q,

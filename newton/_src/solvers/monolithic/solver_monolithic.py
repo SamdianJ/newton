@@ -45,6 +45,7 @@ from .linear_types import (
 )
 from .material_inputs import _MaterialInputs
 from .mimic import ScalarMimic, scalar_relations
+from .model_values import ClothModelValues
 from .preconditioner_api import ParticleTopology
 from .problem import _MonolithicProblem
 from .producers import build_producers
@@ -73,6 +74,7 @@ from .tet_assembly import (
 from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
+from .vertex_targets import FixedVertexTargets
 
 
 def _diagnostic_snapshot(array):
@@ -550,15 +552,20 @@ class SolverMonolithic(SolverBase):
             inputs = [self._materials.cloth[actor.source_index] for actor in cloth_actors]
             self._cloth_batch = ClothBatch(inputs, cloth_actors, dtype=self._dtype, device=device)
             self._cloth_batch.objective.exact_tangent = self._options.cloth_search_tangent == "exact"
-        # Fixed tet vertices (inv_mass 0) follow per-step targets of ``control._monolithic_tet``.
-        prescribed = np.zeros(model.particle_count, dtype=np.int32)
+        # Fixed tet and cloth vertices (inv_mass 0) follow per-step targets of ``control._monolithic_tet`` and
+        # ``control._monolithic_cloth``.
+        prescribed = np.zeros(model.particle_count, dtype=bool)
         if self._has_tet:
             members = np.unique(self._tet.physics.indices.numpy())
-            prescribed[members[self._tet.mapping.numpy()[members] < 0]] = 1
+            prescribed[members[self._tet.mapping.numpy()[members] < 0]] = True
             if self._materials is not None:
                 for obj in (*self._materials.cloth, *self._materials.cable):
-                    prescribed[obj["particle_ids"]] = 0
-        self._tet_prescribed_host = prescribed.astype(bool)
+                    prescribed[obj["particle_ids"]] = False
+        self._tet_prescribed_host = prescribed
+        self._cloth_prescribed_host = np.zeros(model.particle_count, dtype=bool)
+        if self._materials is not None:
+            for obj in self._materials.cloth:
+                self._cloth_prescribed_host[obj["particle_ids"]] = obj["fixed"]
         # Each cloth's part of the batch.
         self._cloths = [] if self._cloth_batch is None else self._cloth_batch.blocks()
         self._cables = []
@@ -949,18 +956,17 @@ class SolverMonolithic(SolverBase):
         self._frozen_force = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
         self._frozen_gravity = wp.zeros_like(model.gravity)
         theta_count = 0 if self._materials is None else self._materials.theta_count
-        # Step targets [m] of prescribed particles: fixed cable vertices and fixed tet vertices, from their
-        # controls; every other entry keeps its Model position.
+        # Step targets [m] of prescribed particles: fixed cable, tet and cloth vertices, from their controls;
+        # every other entry keeps its Model position.
         self._particle_target_x = wp.array(model.particle_q.numpy(), dtype=self._states.vector, device=device)
         self._particle_model_x = wp.clone(self._particle_target_x)
         # The targets of the last published step (inspection): a refused step leaves them unchanged.
         self._published_target_x = wp.clone(self._particle_target_x)
-        self._tet_prescribed = wp.array(self._tet_prescribed_host.astype(np.int32), dtype=int, device=device)
-        self._tet_target_status = wp.zeros(3, dtype=int, device=device)
-        self._tet_target_status_start = wp.array(
-            [model.particle_count, model.particle_count, 0], dtype=int, device=device
+        self._tet_targets, self._cloth_targets = (
+            FixedVertexTargets(kind, host, self._particle_model_x, self._particle_target_x)
+            for kind, host in (("tet", self._tet_prescribed_host), ("cloth", self._cloth_prescribed_host))
         )
-        self._tet_targets_moved = False
+        self._tet_prescribed = self._tet_targets.prescribed
         self._cable_target_theta = wp.zeros(theta_count, dtype=self._dtype, device=device)
         # Exact step increments of the internal states, keyed by state: particle
         # x - x_n, cable theta - theta_n, joint q - q_n, and rigid COM c - c_n and
@@ -980,7 +986,13 @@ class SolverMonolithic(SolverBase):
                 offset = int(obj["theta_offset"])
                 fixed_theta[offset : offset + len(obj["rest_theta"])] = obj["fixed_theta"]
         self._cable_fixed_theta = wp.array(fixed_theta, dtype=int, device=device)
-        self._material_control_status = wp.zeros(4, dtype=int, device=device)
+        cable = np.zeros(model.particle_count, dtype=np.int32)
+        if self._materials is not None:
+            for obj in self._materials.cable:
+                cable[obj["particle_ids"]] = 1
+        self._cable_particles = wp.array(cable, dtype=int, device=device)
+        self._material_control_status = wp.zeros(5, dtype=int, device=device)
+        self._cloth_model = ClothModelValues(model, self._materials.cloth) if self._cloths else None
         self._out_backup = None
         self._dt = None
         self._floating.bind_rows(self._linear.q_rows.numpy())
@@ -1003,7 +1015,7 @@ class SolverMonolithic(SolverBase):
         self._problem = _MonolithicProblem(self)
 
     def create_control(self):
-        """Create experimental cable position [m], angle [rad] and torque [N m] controls, and tet targets [m].
+        """Create experimental cable position [m], angle [rad] and torque [N m] controls, and tet and cloth targets [m].
 
         Position/angle targets apply only to their fixed vertices/edges; torque
         is supported only on physically free edges. The ordinary Model joint controls are retained.
@@ -1012,7 +1024,8 @@ class SolverMonolithic(SolverBase):
         position per particle, initially the Model positions. Each step puts every fixed tet vertex on
         its entry, in the prediction and in every trial, with the velocity (target - x_n) / dt; every other
         entry must keep its Model position. A step without this namespace holds the fixed tet vertices at
-        their Model positions and is refused while any of them is elsewhere.
+        their Model positions and is refused while any of them is elsewhere. Fixed cloth vertices follow
+        ``control._monolithic_cloth.target_position`` in the same way.
         """
         control = self.model.control()
         if not self.model.joint_count:
@@ -1030,101 +1043,9 @@ class SolverMonolithic(SolverBase):
                 self.model.particle_q.numpy(), dtype=self._states.vector, device=self.model.device
             )
             control._monolithic_cable = namespace
-        if self._tet_prescribed_host.any():
-            namespace = Model.AttributeNamespace("_monolithic_tet")
-            namespace.target_position = wp.clone(self._particle_model_x)
-            control._monolithic_tet = namespace
+        self._tet_targets.add_to(control)
+        self._cloth_targets.add_to(control)
         return control
-
-    def _snapshot_tet_control(self, control, state_in, checks):
-        """Set the fixed tet vertices' targets for this step from ``control._monolithic_tet``, judged with
-        the step's input checks (no read of its own).
-
-        Without the namespace the targets are the Model positions; the step is refused while a fixed tet
-        vertex is elsewhere (it would be pulled back in one step)."""
-        namespace = getattr(control, "_monolithic_tet", None)
-        count = self.model.particle_count
-        if namespace is None:
-            if not self._tet_prescribed_host.any():
-                return
-            wp.copy(self._tet_target_status, self._tet_target_status_start)
-            wp.launch(
-                state_checks.fixed_off_model,
-                count,
-                [state_in.particle_q, self._particle_model_x, self._tet_prescribed, self._tet_target_status],
-                device=self.model.device,
-            )
-
-            def judge_held(status):
-                if status[1] < count:
-                    raise ValueError(
-                        f"Fixed tet vertex {int(status[1])} ({int(status[2])} in total) is off its Model position "
-                        "and the step has no tet control; pass control._monolithic_tet (create_control()) to "
-                        "keep or move the boundary"
-                    )
-
-            checks.add(self._tet_target_status, judge_held)
-            if self._tet_targets_moved or self._materials is not None:
-                # The cable control's position array covers every particle; tet vertices keep their Model place.
-                wp.launch(
-                    state_checks.apply_tet_targets,
-                    self.model.particle_count,
-                    [
-                        self._particle_model_x,
-                        self._particle_model_x,
-                        self._tet_prescribed,
-                        0,
-                        self._tet_target_status,
-                        self._particle_target_x,
-                    ],
-                    device=self.model.device,
-                )
-                self._tet_targets_moved = False
-            return
-        source, expected = getattr(namespace, "target_position", None), self._particle_target_x
-        if not isinstance(source, wp.array) or (source.shape, source.dtype, source.device) != (
-            expected.shape,
-            expected.dtype,
-            expected.device,
-        ):
-            raise ValueError(
-                f"Invalid tet control: target_position must be a wp.array of {expected.shape[0]} {expected.dtype.__name__} "
-                f"on {expected.device}"
-            )
-        wp.copy(self._tet_target_status, self._tet_target_status_start)
-        launch = (self.model.particle_count,)
-        wp.launch(
-            state_checks.tet_targets,
-            launch,
-            [source, self._particle_model_x, self._tet_prescribed, self._tet_target_status],
-            device=self.model.device,
-        )
-        wp.launch(
-            state_checks.apply_tet_targets,
-            launch,
-            [
-                source,
-                self._particle_model_x,
-                self._tet_prescribed,
-                1,
-                self._tet_target_status,
-                self._particle_target_x,
-            ],
-            device=self.model.device,
-        )
-        self._tet_targets_moved = True
-
-        def judge(status):
-            if status[0] < count:
-                raise ValueError(f"Nonfinite tet control target_position at particle {int(status[0])}")
-            if status[1] < count:
-                raise ValueError(
-                    f"Tet control target_position moves particle {int(status[1])} ({int(status[2])} particle(s) in "
-                    "total) off its Model position, which is not a fixed tet vertex; only fixed tet vertices "
-                    "(inv_mass 0) follow targets"
-                )
-
-        checks.add(self._tet_target_status, judge)
 
     def _snapshot_material_control(self, control):
         namespace = getattr(control, "_monolithic_cable", None)
@@ -1152,6 +1073,8 @@ class SolverMonolithic(SolverBase):
                 sources["torque"],
                 sources["target_position"],
                 self._cable_fixed_theta,
+                self._particle_model_x,
+                self._cable_particles,
                 self._material_control_status,
             ],
             device=self.model.device,
@@ -1162,6 +1085,20 @@ class SolverMonolithic(SolverBase):
                 raise ValueError(f"Nonfinite cable control: {name}")
         if flags[3]:
             raise ValueError("External cable torques require physically free theta")
+        if flags[4]:
+            particle = self.model.particle_count - int(flags[4])
+            hint = next(
+                (
+                    f"; a fixed {t.kind} vertex follows control.{t.namespace}.target_position"
+                    for t in (self._tet_targets, self._cloth_targets)
+                    if t.host[particle]
+                ),
+                "",
+            )
+            raise ValueError(
+                f"Cable control target_position moves particle {particle}, which is not a cable vertex, off its Model "
+                f"position{hint}"
+            )
         for name, target in targets.items():
             wp.copy(target, sources[name])
         return targets
@@ -1215,7 +1152,7 @@ class SolverMonolithic(SolverBase):
             floating=self._floating,
             mimic=self._mimic,
             connections=self._connections,
-            prescribed=self._tet_prescribed_host,
+            prescribed=self._tet_prescribed_host | self._cloth_prescribed_host,
         )
 
     def get_cloth_contact_diagnostics(self, state):
@@ -1280,11 +1217,12 @@ class SolverMonolithic(SolverBase):
         The clamp balances the elastic and viscous forces of the sheet, its
         air drag, the weight of the vertex and the contact forces on it. The
         forces that the state's ``particle_f`` applies to fixed vertices are
-        not included. Together with the weight and the contact forces, the
-        clamp forces of a sheet at rest add up to zero. Single precision
-        resolves a force only down to the membrane stiffness times the
-        rounding of the positions, at worst about 3e-5 N for 1 kN/m within
-        0.5 m of the origin.
+        not included, nor is what accelerates a fixed vertex that follows its
+        target: the solver gives it no inertia. Together with the weight and
+        the contact forces, the clamp forces of a sheet at rest add up to
+        zero. Single precision resolves a force only down to the membrane
+        stiffness times the rounding of the positions, at worst about 3e-5 N
+        for 1 kN/m within 0.5 m of the origin.
 
         The weight is that in ``Model.gravity`` now: read the forces before
         gravity changes. A step that was rolled back leaves the output state
@@ -1575,7 +1513,10 @@ class SolverMonolithic(SolverBase):
             self._states.validate(state_in, checks=checks)
             if state_out is not state_in:
                 self._states.validate(state_out, checks=checks)
-            self._snapshot_tet_control(control, state_in, checks)
+            if self._cloth_model is not None:
+                self._cloth_model.check(self.model, checks)
+            for targets in (self._tet_targets, self._cloth_targets):
+                targets.snapshot(control, state_in, checks)
             for name in ("joint_f", "joint_target_q", "joint_target_qd"):
                 array = getattr(control, name, None)
                 if not isinstance(array, wp.array) or (array.shape, array.dtype, array.device) != (
@@ -1718,7 +1659,7 @@ class SolverMonolithic(SolverBase):
                     self._joint_force_metrics(state_out)
                     self._publish_diagnostics()
                 published = True
-                if self._tet_prescribed_host.any():
+                if self._tet_targets.any or self._cloth_targets.any:
                     wp.copy(self._published_target_x, self._particle_target_x)
         except _StepFailure as error:
             status, failure = error.status, str(error)
@@ -1730,6 +1671,10 @@ class SolverMonolithic(SolverBase):
                 self._restore(state_out, in_place=state_out is state_in)
                 for key in ("actor_contact_pairs", "floating_root_saturation", "self_collision"):
                     self._variational.pop(key, None)
+                # Also a step that ran out of iterations, which has no reason of its own.
+                failure = (
+                    "; ".join(filter(None, (failure, self._cloth_targets.moves(self._original.particle_q)))) or None
+                )
             read = self._step_diagnostics(cable_preconditioner)
             if "residual" in read:
                 # An owned read-only copy.

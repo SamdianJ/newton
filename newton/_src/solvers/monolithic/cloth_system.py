@@ -10,6 +10,7 @@ import warp as wp
 
 from .cable_system import _gather
 from .cloth import ClothObjective
+from .coupled_kernels import _place_on_target
 from .numeric_parameters import scalar_value
 
 wp.set_module_options({"enable_backward": False})
@@ -129,25 +130,28 @@ def _candidate(
     fallback: bool,
     owners: wp.array[int],
     path_status: wp.array[int],
+    target: wp.array[Any],
     trial: wp.array[Any],
     trial_velocity: wp.array[Any],
     trial_step: wp.array[Any],
 ):
-    """Advance the exact step displacement; positions and velocity are formed once from it."""
+    """Advance the exact step displacement; positions and velocity are formed once from it. Fixed vertices sit on
+    their targets in the prediction and in every trial."""
     alpha = scalar_value(alpha_arg)
     dt = scalar_value(dt_arg)
     i = wp.tid()
     if fallback and path_status[owners[i]] == 0:
         return
     p = ids[i]
-    step = type(original[0])()
-    if rows[3 * i] >= 0:
-        step = accepted[p]
-        if predict:
-            step = dt * velocity[p]
-        elif alpha != type(dt)(0.0):
-            for axis in range(3):
-                step[axis] += alpha * type(dt)(delta[rows[3 * i + axis]])
+    if rows[3 * i] < 0:
+        _place_on_target(p, original, target, dt, trial, trial_velocity, trial_step)
+        return
+    step = accepted[p]
+    if predict:
+        step = dt * velocity[p]
+    elif alpha != type(dt)(0.0):
+        for axis in range(3):
+            step[axis] += alpha * type(dt)(delta[rows[3 * i + axis]])
     trial_step[p] = step
     trial[p] = original[p] + step
     trial_velocity[p] = step / dt
@@ -548,6 +552,7 @@ class ClothBatch:
         trial,
         trial_step,
         delta,
+        target,
         alpha,
         dt,
         *,
@@ -556,7 +561,8 @@ class ClothBatch:
         dt_buffer=None,
         alpha_buffer=None,
     ):
-        """Update free positions in the common trial and retain prescribed vertices.
+        """Update free positions in the common trial and put the fixed vertices on their ``target``, one position per
+        particle.
 
         The trial step displacement is advanced exactly from the accepted one,
         and the trial positions and velocities are formed from it.
@@ -577,6 +583,7 @@ class ClothBatch:
                 fallback,
                 self.owners,
                 self.path_status,
+                target,
                 trial.particle_q,
                 trial.particle_qd,
                 trial_step,
@@ -636,6 +643,7 @@ def _declare_overloads():
             "original": vectors,
             "velocity": vectors,
             "delta": scalars,
+            "target": vectors,
             "trial": vectors,
             "trial_velocity": vectors,
             "trial_step": vectors,

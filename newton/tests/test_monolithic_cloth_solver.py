@@ -110,6 +110,7 @@ class TestClothSolver(unittest.TestCase):
             solver._trial,
             solver._displacement(solver._trial),
             solver._delta,
+            solver._particle_target_x,
             0.0,
             0.01,
         )

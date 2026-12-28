@@ -769,6 +769,10 @@ PR_FAMILY_MODULES = {
     "cloth-stack": ("cloth_contact_run", "run_cloth_stack"),
     "cloth-strips": ("cloth_contact_run", "run_cloth_strips", "cloth_oracle"),
     "cloth-swing": ("cloth_contact_run", "run_cloth_swing", "run_cloth_strips", "cloth_oracle"),
+    "cloth-clamp": (
+        *("cloth_contact_run", "run_cloth_clamp", "run_cloth_hang", "run_cloth_strips", "cloth_oracle"),
+        *("cloth_calibration", "cloth_strip_reference"),
+    ),
     "cable-contact": ("run_cable_contact", "cable_contact_criteria"),
     "admittance-gripper": ("run_admittance_gripper",),
     "rigid-stack": ("run_rigid_stack", "rigid_stack_scene"),

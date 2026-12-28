@@ -1032,15 +1032,12 @@ class ClothProducer(_MaterialProducer):
         cloth, original, accepted = self.batch, solver._original, solver._accepted
         start, step = solver._displacement(original), solver._displacement(accepted)
         cloth.begin_step(original, solver._frozen_force)
-        cloth.candidate(
-            start, original, accepted, step, solver._delta, 0.0, solver._dt, predict=True, dt_buffer=solver._problem.dt
-        )
+        arguments = (start, original, accepted, step, solver._delta, solver._particle_target_x, 0.0, solver._dt)
+        cloth.candidate(*arguments, predict=True, dt_buffer=solver._problem.dt)
         cloth.path_status.zero_()
         cloth.check_path(original, start, step, cloth.path_status)
-        # An inertial guess is optional; retain the valid input chart on device.
-        cloth.candidate(
-            start, original, accepted, step, solver._delta, 0.0, solver._dt, fallback=True, dt_buffer=solver._problem.dt
-        )
+        # An inertial guess is optional; the free vertices of a sheet it collapses start from x_n on device.
+        cloth.candidate(*arguments, fallback=True, dt_buffer=solver._problem.dt)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         self.batch.candidate(
@@ -1049,6 +1046,7 @@ class ClothProducer(_MaterialProducer):
             trial,
             solver._displacement(trial),
             direction,
+            solver._particle_target_x,
             alpha,
             dt,
             dt_buffer=solver._problem.dt,

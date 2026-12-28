@@ -1846,6 +1846,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-tet-twist-chebyshev",
                 "pr-cloth-orthotropic",
                 "pr-cloth-swing-short",
+                "pr-cloth-clamp-short",
                 "cloth-stack-small",
                 "cloth-stack-sphere",
                 "cloth-stack-table",

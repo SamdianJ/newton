@@ -31,8 +31,9 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
   fail, as the judge counts them);
 - ``tet-stress``: ``criteria-<scene>.json`` of ``tet_stress_criteria`` (the same ``verdict``/``gates``/``run_status``
   layout; REFUSED, PASS_DIAGNOSTIC and MEASUREMENT are ERROR);
-- ``cloth-strips``, ``cloth-swing``, ``cloth-calibration``: ``criteria.json`` of ``run_cloth_strips`` /
-  ``run_cloth_swing`` / ``run_cloth_calibration`` (the same layout; a run that is not the acceptance run is ERROR);
+- ``cloth-strips``, ``cloth-swing``, ``cloth-calibration``, ``cloth-clamp``: ``criteria.json`` of
+  ``run_cloth_strips`` / ``run_cloth_swing`` / ``run_cloth_calibration`` / ``run_cloth_clamp`` (the same layout; a run
+  that is not the acceptance run is ERROR);
 - ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
   ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
@@ -282,6 +283,7 @@ FAMILIES = {
     "cloth-strips": _own_criteria("cloth-strips/2"),
     "cloth-swing": _own_criteria("cloth-swing/1"),
     "cloth-calibration": _own_criteria("cloth-calibration/1"),
+    "cloth-clamp": _own_criteria("cloth-clamp/1"),
     "floating-verdict": _floating,
     "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,

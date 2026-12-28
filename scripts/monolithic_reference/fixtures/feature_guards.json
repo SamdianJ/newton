@@ -5783,6 +5783,83 @@
      "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
     }
    }
+  },
+  {
+   "id": "cloth-moving-clamps",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothMovingClamps.test_clamps_follow_targets_cpu",
+     "TestClothMovingClamps.test_pulled_strip_has_the_exact_tension_cpu",
+     "TestClothMovingClamps.test_moving_clamps_balance_the_sheet_cpu",
+     "TestClothMovingClamps.test_carried_sheet_is_not_strained_cpu",
+     "TestClothMovingClamps.test_model_targets_match_no_control_cpu",
+     "TestClothMovingClamps.test_invalid_targets_are_refused_cpu",
+     "TestClothMovingClamps.test_refused_step_leaves_no_stale_target_cpu",
+     "TestClothMovingClamps.test_restart_keeps_targets_cpu",
+     "TestClothMovingClamps.test_target_too_far_is_named_cpu",
+     "TestClothMovingClamps.test_out_of_iterations_names_the_move_cpu",
+     "TestClothMovingClamps.test_moved_clamps_need_their_history_cpu",
+     "TestClothMovingClamps.test_capture_exports_targets_cpu",
+     "TestClothMovingClamps.test_each_kind_follows_its_own_targets_cpu",
+     "TestClothMovingClamps.test_changed_model_values_are_refused_cpu",
+     "TestClothMovingClamps.test_only_the_cloth_part_of_the_model_counts",
+     "TestClothClamp.test_short_run_holds_its_gates",
+     "TestClothClamp.test_still_clamps_fail"
+    ],
+    "cuda": [
+     "TestClothMovingClamps.test_clamps_follow_targets_cuda_0",
+     "TestClothMovingClamps.test_pulled_strip_has_the_exact_tension_cuda_0",
+     "TestClothMovingClamps.test_moving_clamps_balance_the_sheet_cuda_0",
+     "TestClothMovingClamps.test_carried_sheet_is_not_strained_cuda_0",
+     "TestClothMovingClamps.test_model_targets_match_no_control_cuda_0",
+     "TestClothMovingClamps.test_invalid_targets_are_refused_cuda_0",
+     "TestClothMovingClamps.test_refused_step_leaves_no_stale_target_cuda_0",
+     "TestClothMovingClamps.test_restart_keeps_targets_cuda_0",
+     "TestClothMovingClamps.test_target_too_far_is_named_cuda_0",
+     "TestClothMovingClamps.test_out_of_iterations_names_the_move_cuda_0",
+     "TestClothMovingClamps.test_moved_clamps_need_their_history_cuda_0",
+     "TestClothMovingClamps.test_capture_exports_targets_cuda_0",
+     "TestClothMovingClamps.test_each_kind_follows_its_own_targets_cuda_0",
+     "TestClothMovingClamps.test_changed_model_values_are_refused_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-clamp-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-moving-clamps",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_clamp",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-clamp",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

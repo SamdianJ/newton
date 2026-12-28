@@ -1,7 +1,7 @@
 {
  "version": 1,
  "status": "FROZEN",
- "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks). Extended by P10d PR1 (Claude decision for the new feature tet-moving-boundary, pending user review; P10d PR-01 section 5): tet-twist-short, measured at 3085cfedf: 9 Stopped steps, all in the hold at pi/2 (the FP32 criterion floor P10d-NUM-01; FP64 converges there), so stopped_steps <= 9 + max(50%, 3) = 13; the other limits are the frozen tet_stress_gates_frozen_v1 values; its --target static control fails twist_tracking (1.571 rad). Extended by P10d PR3 (Claude decision for the new feature tet-preconditioner-sgs, pending user review; P10d PR-03 section 4.5): tet-twist-sgs, the 40x4x4 beam with the schedule of tet-twist-short and the frozen SGS method, measured at 05716e30e: 7 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 7 + max(50%, 3) = 10; pcg_iterations_per_newton 43.7 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 62.7 (the control fails it); the other limits are those of tet-twist-short. Extended by P10d PR4 (Claude decision for the new feature tet-preconditioner-chebyshev, pending user review; P10d PR-04 section 4.5): tet-twist-chebyshev, the case of tet-twist-sgs with the frozen Chebyshev method (degree 5), measured at a9fbfc913: 9 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 9 + max(50%, 3) = 13; pcg_iterations_per_newton 28.5 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 55.1 (the control fails it); the other limits are those of tet-twist-short. cloth-orthotropic added on 2026-12-25 with P13 PR6 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-06.md).",
+ "note": "Stage TT pr tier feature short E2E cases (PRD section 4), approved and frozen by the user on 2026-12-07 (dev/monolithic/TT/TT-3.md). Measured on trunk content at W 22707c19: every case passes and every feature_off control fails at least one gate. Limits are the stage frozen gates where one exists; set at approval: stopped_steps = trunk measured + max(50%, 3); fist-self penetration_self_m 0.004 (trunk 3.16 mm, P9d-SELF-01; the frozen 0.0008 stays the P9d stage gate); cloth-point-cloud layer_separation_m 0.004 (half of trunk 8.2 mm; P9b set no gate); rigid-stack-short 120 steps (its control hard-fails at step 131). Never loosened to obtain PASS; changes need the user's approval. Revised in place by the user's decisions of 2026-12-07 after the TT-3 review, before any accepted record: rigid-stack-short gates the layer loads over its last 10 steps (layer_load_error <= 0.05, the recipe's support_relative) instead of force_balance_relative (identically 0: the solver stores each pair's wrench as f and -f); floating-hold and convex-capsule-drop require grasp_table_pairs >= 1 and fist-self root_rows_contact_force_max_n <= 0 (P9d gate_verdict checks). Extended by P10d PR1 (Claude decision for the new feature tet-moving-boundary, pending user review; P10d PR-01 section 5): tet-twist-short, measured at 3085cfedf: 9 Stopped steps, all in the hold at pi/2 (the FP32 criterion floor P10d-NUM-01; FP64 converges there), so stopped_steps <= 9 + max(50%, 3) = 13; the other limits are the frozen tet_stress_gates_frozen_v1 values; its --target static control fails twist_tracking (1.571 rad). Extended by P10d PR3 (Claude decision for the new feature tet-preconditioner-sgs, pending user review; P10d PR-03 section 4.5): tet-twist-sgs, the 40x4x4 beam with the schedule of tet-twist-short and the frozen SGS method, measured at 05716e30e: 7 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 7 + max(50%, 3) = 10; pcg_iterations_per_newton 43.7 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 62.7 (the control fails it); the other limits are those of tet-twist-short. Extended by P10d PR4 (Claude decision for the new feature tet-preconditioner-chebyshev, pending user review; P10d PR-04 section 4.5): tet-twist-chebyshev, the case of tet-twist-sgs with the frozen Chebyshev method (degree 5), measured at a9fbfc913: 9 Stopped steps in the hold (P10d-NUM-01), so stopped_steps <= 9 + max(50%, 3) = 13; pcg_iterations_per_newton 28.5 against 81.6 for its --preconditioner block_jacobi control, so the limit is their midpoint 55.1 (the control fails it); the other limits are those of tet-twist-short. cloth-orthotropic added on 2026-12-25 with P13 PR6 (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-06.md). cloth-clamp-short added on 2026-12-28 with P13 PR5b (new feature, gates of its own recipe; Claude's decision, pending the user's review, evidence in dev/monolithic/P13/PR-05.md).",
  "cases": [
   {
    "id": "floating-hold",
@@ -603,6 +603,62 @@
     },
     "drag_error": {
      "limit": 0.01,
+     "op": "le"
+    },
+    "hard_failures": {
+     "limit": 0,
+     "op": "le"
+    },
+    "stopped_steps": {
+     "limit": 0,
+     "op": "le"
+    }
+   }
+  },
+  {
+   "id": "cloth-clamp-short",
+   "precision": "fp32",
+   "steps": 560,
+   "family": "cloth-clamp",
+   "scene": "clamp",
+   "recipe": "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json",
+   "feature_off": {
+    "clamps": "still"
+   },
+   "inputs": {
+    "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json": "5eeab43b1e4a85df647870674aba7042f2b0f3c563b77961240fef4c2633c8dd"
+   },
+   "gates": {
+    "pull_error": {
+     "limit": 0.015,
+     "op": "le"
+    },
+    "start_difference": {
+     "limit": 0.0001,
+     "op": "le"
+    },
+    "pull_balance": {
+     "limit": 0.0001,
+     "op": "le"
+    },
+    "momentum_error": {
+     "limit": 0.01,
+     "op": "le"
+    },
+    "hang_error": {
+     "limit": 0.02,
+     "op": "le"
+    },
+    "penetration_m": {
+     "limit": 5e-05,
+     "op": "le"
+    },
+    "edge_depth_cells": {
+     "limit": 0.1667,
+     "op": "le"
+    },
+    "tracking_error_m": {
+     "limit": 0,
      "op": "le"
     },
     "hard_failures": {

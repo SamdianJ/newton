@@ -11,8 +11,8 @@ Experimental monolithic cloth
    cloth and cable objects can share the global solve with supported articulation,
    free rigid and tet actors. Cloth contacts supported articulation, free rigid
    and static shapes. Experimental weighted point-cloud inter/self contact is
-   available through ``cloth_contact``. Attachments and moving cloth boundary
-   controls remain outside this interface.
+   available through ``cloth_contact``. Clamped vertices can move; attachments
+   to bodies remain outside this interface.
 
 Use native Model triangles and specify their row IDs in ``cloth_inputs``. The
 triangle ``tri_ke`` and ``tri_ka`` fields supply two-dimensional membrane mu and
@@ -40,13 +40,50 @@ place and orientation do not matter, but ``warp`` refers to its coordinates. The
 have no collapsed triangle and no edge folded flat, and one with much strain needs small
 first steps.
 
-A vertex without mass is held at its place in ``Model.particle_q``.
+A vertex without mass is held at its place in ``Model.particle_q``, or moves with the
+targets of :ref:`the next section <monolithic-cloth-moving-clamps>`.
 ``solver.get_cloth_clamp_forces(state)`` returns the force [N] that holds each of them in
 the last step, including the weight and the contact forces that act on the vertex itself.
 The sum over one end of a strip is what the load cell of a tensile test reads. In single
 precision its noise is at worst about the membrane stiffness times the rounding of the
 positions: 3e-5 N per vertex for 1 kN/m within 0.5 m of the origin. Read the forces before
 you change ``Model.gravity``, and not after a step with ``last_stats.rolled_back``.
+
+.. _monolithic-cloth-moving-clamps:
+
+Moving clamps
+-------------
+
+``control._monolithic_cloth.target_position`` has one position [m] for each particle of the
+Model, in solver precision, and starts at ``Model.particle_q``. A step puts every vertex
+without mass on its target, with the velocity (target - position) / dt::
+
+    control = solver.create_control()
+    target = model.particle_q.numpy().copy()
+    for i in range(steps):
+        target[gripped] = grip_position((i + 1) * dt)  # [m]
+        control._monolithic_cloth.target_position.assign(target)
+        solver.step(state, state, control, dt=dt)
+
+- The entries of all other particles must stay as they are; a step that finds one moved is
+  refused.
+- Once a clamp has moved, the steps need the control: without it a step would pull the vertex
+  back to its place in ``Model.particle_q`` at once, and is refused.
+- The solver gives a clamped vertex no inertia, so ``get_cloth_clamp_forces`` leaves out
+  what accelerates the vertex itself. A clamp that starts or stops within one step gives
+  the sheet a jolt: ramp its speed.
+- Move a clamp by less than a cell in a step. A longer move can collapse the triangles beside
+  it, or fold them over, which no check refuses. The report of a step that rolls back names
+  the clamped vertex that moved most.
+- ``create_state`` and ``reset_state`` start from clamps at their Model positions; a checkpoint
+  keeps where they are. ``inspection.capture`` exports the clamped vertices
+  (``cloth_fixed_particles``) and the targets of the last published step
+  (``cloth_target_position``).
+
+The materials and masses of a cloth are read when the solver is built. A step finds a later
+change of ``Model.tri_materials``, ``edge_bending_properties``, ``particle_mass``,
+``particle_inv_mass`` or ``particle_flags`` for one of its triangles or vertices and is
+refused: build a new solver.
 
 Woven and knitted sheets
 ------------------------
