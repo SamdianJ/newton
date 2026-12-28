@@ -46,6 +46,11 @@
    "B": "2b1941f9f4926f0092ea1f5e04cc208346e2674108667bce0f623ed499ba5c3d",
    "reason": "P10d (merged in 2bb7e7088): a tet run with another preconditioner is no acceptance run. A timed run imports the module and judges nothing with it."
   },
+  "scripts/monolithic_reference/tet_contact_oracle.py": {
+   "A": "5e444c5d0c96d530d3c197b9fcf5b8424ef3b81135d241fb35eb52372d45acf2",
+   "B": "5e444c5d0c96d530d3c197b9fcf5b8424ef3b81135d241fb35eb52372d45acf2",
+   "reason": "P10d (merged in 2bb7e7088): run_quick_regression now imports it through tet_stress_criteria; the file itself is unchanged. A timed run computes nothing with it."
+  },
   "scripts/monolithic_reference/tet_stress_criteria.py": {
    "B": "883cbee4b00bee5e23c2d33700f4bd351562410b2e12274fbdc39c23ea4f61cd",
    "reason": "P10d (merged in 2bb7e7088): new module; run_quick_regression takes its parser of the preconditioner option."

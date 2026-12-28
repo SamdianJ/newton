@@ -89,6 +89,16 @@ def committed(relative):
         return None
 
 
+def asset_manifest(revision):
+    """The bytes of the asset manifest committed at ``revision``, or None when git does not have it."""
+    try:
+        return subprocess.check_output(
+            ["git", "show", f"{revision}:asset/monolithic/files.sha256"], cwd=ROOT, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def checkout_state():
     """(HEAD, porcelain status of newton/ and scripts/) of the judge's checkout; status None when git fails."""
     try:
@@ -380,6 +390,24 @@ def check_closures(closures, pins, findings, role_count):
             )
 
 
+def check_asset_manifests(manifests, baseline, findings):
+    """The samples of all checkouts (sha256 of the asset manifest by checkout SHA) had the same files. A checkout may
+    add files to those of the baseline, which cannot read them; it may not change or drop one."""
+    if len({digest for digests in manifests.values() for digest in digests}) <= 1:
+        return
+    files = {}
+    for head, digests in manifests.items():
+        content = asset_manifest(head)
+        if content is None or digests != {hashlib.sha256(content).hexdigest()}:
+            findings.add("REFUSED", f"asset manifest of the samples of {head} is not the one committed there")
+            return
+        files[head] = dict(reversed(line.split(maxsplit=1)) for line in content.decode().splitlines() if line.strip())
+    for head, listed in files.items():
+        changed = sorted(path for path, digest in files.get(baseline, {}).items() if listed.get(path) != digest)
+        if baseline not in files or changed:
+            findings.add("REFUSED", f"asset manifest of {head} changes or drops files of the baseline: {changed[:5]}")
+
+
 def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=None):
     """Bindings of every kept sample of a timing run (plan section 5); returns {item: [(pair, side, sample)]}."""
     suite = protocol["suites"].get(suite_name)
@@ -399,6 +427,7 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
     for side, sha in expect.items():
         if sha is not None and run["checkouts"][side]["head"] != sha:
             findings.add("REFUSED", f"side {side} measured {run['checkouts'][side]['head']}, not {sha}")
+    manifests = {}
     found, pids, heads, sources, closures, sidecars, machine, roles, settings = (
         {},
         [],
@@ -457,9 +486,8 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
             roles.add(role)
             for path, digest in ((sample.get("closure") or {}).get("harness") or {}).items():
                 closures.setdefault(path, {}).setdefault(role, set()).add(digest)
-            sidecars.add(
-                tuple(identity.get(k) for k in ("asset_root", "asset_manifest_sha256", "frozen_inputs_sha256"))
-            )
+            sidecars.add(tuple(identity.get(k) for k in ("asset_root", "frozen_inputs_sha256")))
+            manifests.setdefault(identity.get("checkout_head"), set()).add(identity.get("asset_manifest_sha256"))
             for boundary in sample.get("boundaries") or []:
                 machine.add((boundary.get("name"), boundary.get("driver_version"), identity.get("warp")))
             settings.add(
@@ -487,8 +515,9 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
     if len(sidecars) > 1:
         findings.add(
             "REFUSED",
-            f"asset root, asset manifest or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
+            f"asset root or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
         )
+    check_asset_manifests(manifests, protocol.get("baseline_sha"), findings)
     check_closures(closures, pins, findings, len(roles))
     if len(settings) > 1 or any(json.loads(x)["warp_config"] is None for x in settings):
         findings.add(

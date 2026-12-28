@@ -3727,6 +3727,7 @@
      "TestPerfSample.test_foreign_cpu_leaves_out_this_process",
      "TestPerfSample.test_foreign_cpu_needs_scans_in_time_order",
      "TestPerfSample.test_phase_ends_carry_their_foreign_cpu_and_scans_are_compacted",
+     "TestPerfTiming.test_asset_files_of_the_baseline_are_kept",
      "TestPerfTiming.test_asset_root_mismatch_refused",
      "TestPerfTiming.test_clean_run_passes",
      "TestPerfTiming.test_compile_in_measured_phase_is_diagnostic",

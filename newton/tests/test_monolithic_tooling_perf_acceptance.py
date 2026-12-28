@@ -494,6 +494,30 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=other), "REFUSED", "frozen inputs differ")
 
+    def test_asset_files_of_the_baseline_are_kept(self):
+        """A checkout may add an asset to those of the baseline, but not change or drop one."""
+        base = {"data/a.npz": "a" * 64, "data/b.npz": "b" * 64}
+
+        def verdict(files, *, committed=None):
+            text = {A_HEAD: base, B_HEAD: files}
+            text = {k: "".join(f"{digest}  {path}\n" for path, digest in v.items()).encode() for k, v in text.items()}
+
+            def manifest(item, index, side, s):
+                content = text[s["identity"]["checkout_head"]]
+                s["identity"]["asset_manifest_sha256"] = hashlib.sha256(content).hexdigest()
+
+            folder = self.r.run("e1", mutate=manifest)
+            with patch.object(pa, "asset_manifest", (committed or text).get):
+                return self.e1(folder)
+
+        result = verdict(base | {"data/new.npz": "c" * 64})
+        self.assertEqual(result["verdict"], "PASS", result["findings"])
+        for files in (base | {"data/a.npz": "c" * 64}, {"data/b.npz": "b" * 64}):
+            self.assert_verdict(verdict(files), "REFUSED", "changes or drops files of the baseline: ['data/a.npz']")
+        for other in ({A_HEAD: b"other"}, {"none": b""}):
+            result = verdict(base | {"data/new.npz": "c" * 64}, committed=other)
+            self.assert_verdict(result, "REFUSED", "is not the one committed there")
+
     def test_asset_root_mismatch_refused(self):
         def other(item, index, side, s):
             if side == "B":
