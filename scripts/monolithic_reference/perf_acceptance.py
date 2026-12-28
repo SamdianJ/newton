@@ -204,11 +204,13 @@ def load_protocol(findings, *, frozen):
     return protocol
 
 
-def check_manifests(identity, findings, where):
-    for key, name in (
-        ("quick_manifest_sha256", "quick_cases_v1.json"),
-        ("pr_manifest_sha256", "pr_e2e_cases_frozen_v1.json"),
-    ):
+def check_manifests(identity, kind, findings, where):
+    """The case lists of a sample are those at the judge's HEAD. Only an item of kind pr_e2e reads the pr cases, which
+    a stage may extend between its baseline and the judged commit."""
+    names = [("quick_manifest_sha256", "quick_cases_v1.json")]
+    if kind == "pr_e2e":
+        names.append(("pr_manifest_sha256", "pr_e2e_cases_frozen_v1.json"))
+    for key, name in names:
         content = committed(f"{FIXTURES}/{name}")
         if content is None or identity.get(key) != hashlib.sha256(content).hexdigest():
             findings.add("REFUSED", f"{where}: {name} differs from the file committed at the judge's HEAD")
@@ -284,7 +286,7 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("REFUSED", f"{where}: imported modules not tracked by git: {closure.get('untracked')}")
     if closure.get("foreign") is None or closure.get("foreign"):
         findings.add("REFUSED", f"{where}: modules imported from another checkout: {closure.get('foreign')}")
-    check_manifests(identity, findings, where)
+    check_manifests(identity, spec["kind"], findings, where)
     if spec["kind"] == "rigid":
         content = committed(f"{FIXTURES}/{RIGID_FIXTURE}")
         if content is None or identity.get("rigid_fixture_sha256") != hashlib.sha256(content).hexdigest():

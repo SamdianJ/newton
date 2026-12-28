@@ -481,12 +481,6 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=manifest), "REFUSED", "quick_cases_v1.json differs")
 
-    def test_refuses_pr_case_file_mismatch(self):
-        def manifest(item, index, side, s):
-            s["identity"]["pr_manifest_sha256"] = "7" * 64
-
-        self.assert_verdict(self.e1(mutate=manifest), "REFUSED", "pr_e2e_cases_frozen_v1.json differs")
-
     def test_refuses_missing_sidecar(self):
         def missing(item, index, side, s):
             s["identity"]["frozen_inputs_sha256"] = None
@@ -894,6 +888,19 @@ class TestPerfTimingE2(TimingCase):
         self.assertEqual(self.e2(time=lambda i, k, s: 1.04 if s == "B" else 1.0)["verdict"], "FAIL")
         result = self.e2(time=lambda i, k, s: 1.04 if s == "B" and i == "franka-grasp-fp64" else 1.0)
         self.assertEqual(result["verdict"], "PASS", result["findings"])
+
+    def test_pr_cases_bind_only_the_items_that_read_them(self):
+        """A stage may add a pr case between its baseline and the judged commit; the other items stay comparable."""
+
+        def other_cases(of_pr_items):
+            def mutate(item, index, side, s):
+                if (item == "pr-cable-pile") == of_pr_items:
+                    s["identity"]["pr_manifest_sha256"] = "7" * 64
+
+            return mutate
+
+        self.assertEqual(self.e2(mutate=other_cases(False))["verdict"], "PASS")
+        self.assert_verdict(self.e2(mutate=other_cases(True)), "REFUSED", "pr_e2e_cases_frozen_v1.json differs")
 
     def test_e2_requires_quick(self):
         result = pa.timing_verdict("e2", self.r.run("e2"), self.neg, self.r.declarations, B_HEAD)
