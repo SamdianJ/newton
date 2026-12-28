@@ -34,7 +34,7 @@ from newton.solvers.experimental.monolithic import SolverMonolithic
 
 import newton
 
-from .cloth_contact_run import publication
+from .cloth_contact_run import environment, publication
 from .cloth_oracle import orthotropic_pull
 from .feature_verdict import end_identity, run_identity
 
@@ -251,6 +251,8 @@ def report(output, schema, content, scene, measured, error, identity, configurat
         **configuration,
         "source_sha": identity["source_sha"],
         "identity": identity,
+        "environment": environment(configuration["device"]),
+        "negative_control": "not part of this verdict: cloth_run_control binds the run to its control",
     }
     (output / "criteria.json").write_text(json.dumps(criteria, indent=1, default=str) + "\n")
     print(json.dumps({k: criteria[k] for k in ("verdict", "deviations", "gates", "error")}))

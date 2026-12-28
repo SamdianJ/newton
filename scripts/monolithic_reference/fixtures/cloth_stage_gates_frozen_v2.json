@@ -77,6 +77,10 @@
       },
       "group": {
         "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
+        "environment": {
+          "warp": "1.17.0",
+          "gpu": "NVIDIA RTX5880-Ada-48Q"
+        },
         "noise_m_s": 1e-05,
         "level": 0.01,
         "manifests_sha256": [
@@ -406,6 +410,10 @@
       },
       "group": {
         "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
+        "environment": {
+          "warp": "1.17.0",
+          "gpu": "NVIDIA RTX5880-Ada-48Q"
+        },
         "noise_m_s": 1e-05,
         "level": 0.01,
         "manifests_sha256": [

@@ -596,7 +596,8 @@
      "TestPointCloudSolver.test_reference_filter_checkpoint_identity",
      "TestPointCloudSolver.test_reference_filter_rigid_transform_and_near_reference_limit",
      "TestPointCloudSolver.test_self_filter_and_native_precision",
-     "TestPointCloudSolver.test_start_current_union_and_static_adapter"
+     "TestPointCloudSolver.test_start_current_union_and_static_adapter",
+     "TestClothPublication.test_environment_names_the_gpu"
     ],
     "cuda": [
      "TestClothSphereQuery.test_grouped_candidates_cuda_0",
@@ -5498,7 +5499,13 @@
      "TestClothStrips.test_only_the_acceptance_run_passes",
      "TestClothStrips.test_an_isotropic_sheet_fails",
      "TestClothStrips.test_a_failed_step_ends_the_run",
-     "TestClothStrips.test_exact_pull_balances_the_membrane"
+     "TestClothStrips.test_exact_pull_balances_the_membrane",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
     ],
     "cuda": [
      "TestClothOrthotropic.test_element_matches_the_stiffnesses_cuda_0",
@@ -5567,7 +5574,13 @@
      "TestClothSwing.test_short_run_finds_the_coefficients",
      "TestClothSwing.test_undamped_run_fails",
      "TestClothSwing.test_identify_recovers_the_recurrence",
-     "TestClothSwing.test_free_beam_mode"
+     "TestClothSwing.test_free_beam_mode",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
     ],
     "cuda": [
      "TestClothDamping.test_element_matches_the_potential_cuda_0",
@@ -5670,7 +5683,13 @@
      "TestClothCalibration.test_tests_are_solved_once_for_materials_they_cannot_tell_apart",
      "TestClothCalibration.test_a_pulled_strip_is_read_at_rest",
      "TestClothCalibration.test_tension_mesh",
-     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cpu"
+     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cpu",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
     ],
     "cuda": [
      "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cuda_0",
@@ -5806,7 +5825,13 @@
      "TestClothMovingClamps.test_changed_model_values_are_refused_cpu",
      "TestClothMovingClamps.test_only_the_cloth_part_of_the_model_counts",
      "TestClothClamp.test_short_run_holds_its_gates",
-     "TestClothClamp.test_still_clamps_fail"
+     "TestClothClamp.test_still_clamps_fail",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
     ],
     "cuda": [
      "TestClothMovingClamps.test_clamps_follow_targets_cuda_0",

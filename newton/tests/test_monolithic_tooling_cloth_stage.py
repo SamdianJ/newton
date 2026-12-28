@@ -164,7 +164,7 @@ def write_stack(folder, *, crossing=(), exchanged=(), lift=0.4, support=1.0, met
         "source_sha": HEAD,
         "git_status": "",
         "source_files_changed_during_run": [],
-        "environment": {"newton": str(criteria.ROOT / "newton/__init__.py")},
+        "environment": {"newton": str(criteria.ROOT / "newton/__init__.py"), "warp": "1.0", "gpu": "a GPU"},
         "device": device,
         "dt_s": DT,
         "planned_steps": STEPS,
@@ -523,6 +523,7 @@ class TestClothStageCriteria(unittest.TestCase):
             self.assertEqual(set(entry["limits"]), set(old[name]["limits"]))
             if grouped:
                 self.assertEqual(entry["group"]["noise_m_s"], run_cloth_stack.SEED_NOISE)
+                self.assertEqual(set(entry["group"]["environment"]), {"warp", "gpu"})
 
 
 class TestClothSeedGroup(unittest.TestCase):
@@ -553,6 +554,7 @@ class TestClothSeedGroup(unittest.TestCase):
         self.runs = [self.root / "good", *(self.root / "group" / f"seed{seed}" for seed in range(1, self.SEEDS))]
         reference = {"stopped_steps": [1, 2, 3, 4, 5], "area_ratio_min": [0.95, 0.96, 0.97, 0.98, 0.99]}
         group = {"noise_m_s": run_cloth_stack.SEED_NOISE, "level": 0.01, "reference": reference}
+        group["environment"] = {"warp": "1.0", "gpu": "a GPU"}
         self.entry = {"limits": {**STACK_LIMITS, "stopped_steps": {"max": 8}}, "group": group}
         gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": self.entry}}
         gate_file = self.root / criteria.FROZEN
@@ -641,15 +643,23 @@ class TestClothSeedGroup(unittest.TestCase):
         self.assertEqual(record["verdict"], "DIAGNOSTIC")
         self.assertIn("seed is 1, not 0", record["reasons"])
 
-    def test_run_with_another_warp_is_refused(self):
-        def other(manifest):
-            manifest["environment"]["warp"] = "0.0"
+    def test_run_with_another_warp_or_gpu_is_refused(self):
+        for key in ("warp", "gpu"):
+            with self.subTest(key=key):
 
-        edit(self.runs[2], "manifest.json", other)
-        self.refused("seed2 ran with")
-        self.setUp()
-        edit(self.root / "off", "manifest.json", other)
-        self.refused("the control ran with")
+                def other(manifest, key=key):
+                    manifest["environment"][key] = "another"
+
+                self.setUp()
+                edit(self.runs[2], "manifest.json", other)
+                self.refused("seed2 ran with")
+                self.setUp()
+                edit(self.root / "off", "manifest.json", other)
+                self.refused("the control ran with")
+                self.setUp()
+                for folder in (*self.runs, self.root / "off"):
+                    edit(folder, "manifest.json", other)
+                self.refused("the reference group ran with")
 
     def test_reference_with_other_noise_or_missing_values_is_refused(self):
         self.entry["group"]["noise_m_s"] = 2e-5

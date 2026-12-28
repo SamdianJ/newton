@@ -629,7 +629,7 @@ def read_run(folder, item):
 
 def check_same(manifest, judged, different, wanted, label):
     """A further run of the item differs from the acceptance configuration only by ``wanted``, and it ran with the
-    same Python, NumPy and Warp as the judged one."""
+    same Python, NumPy, Warp, GPU and driver as the judged one."""
     seen = {name: recorded for name, (recorded, _) in different.items()}
     if seen != wanted:
         raise Refused(f"{label} differs from the acceptance configuration by {seen}, not by {wanted}")
@@ -687,6 +687,10 @@ def judge_group(folder, item, limits, first):
     the ``read_run`` of the judged run, which is seed 0."""
     group = limits["group"]
     level, reference = group["level"], group["reference"]
+    environment = {name: first[0]["environment"].get(name) for name in ("warp", "gpu")}
+    if group.get("environment") != environment:
+        # Another Warp or GPU rounds otherwise; the reference commit has to be run on it before the two are compared.
+        raise Refused(f"the reference group ran with {group.get('environment')}, the runs with {environment}")
     if group["noise_m_s"] != SEED_NOISE:
         raise Refused(f"the reference group has noise of {group['noise_m_s']} m/s, the runs of {SEED_NOISE} m/s")
     if not reference or any(len(v) != item.seeds or not np.isfinite(v).all() for v in reference.values()):
