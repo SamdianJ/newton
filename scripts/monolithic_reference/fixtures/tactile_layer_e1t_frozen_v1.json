@@ -1,0 +1,46 @@
+{
+  "schema": "tactile-layer-recipe/1",
+  "status": "draft",
+  "scene": "E1T",
+  "description": "The E1 press at nu 0.45 with the gel stiffness given by the per-side table; every other pair keeps the default.",
+  "steps_per_second": 240,
+  "start_gap_m": 2e-05,
+  "frame_stride": 40,
+  "ramp_steps": 240,
+  "hold_steps": 240,
+  "gel": {
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "density_kg_m3": 1000.0,
+    "layers": 4,
+    "cell_m": 0.0006,
+    "fine_half_width_m": 0.0036,
+    "growth": 1.5,
+    "half_width_m": 0.015
+  },
+  "indenter": {
+    "kind": "ball",
+    "radius_m": 0.01,
+    "mass_kg": 0.1
+  },
+  "solver": {
+    "newton_max_iterations": 30,
+    "linear_max_iterations": 3000,
+    "normal_smoothing_m": 1e-06,
+    "friction_velocity_scale": 0.1
+  },
+  "variants": {
+    "nu045-table": {
+      "poisson": 0.45,
+      "loads_n": [
+        1.64
+      ],
+      "contact_stiffness_pa_m": 10000000000.0,
+      "features": {
+        "volume_average": true,
+        "stiffness_table": true
+      },
+      "stiffness_table": true
+    }
+  }
+}

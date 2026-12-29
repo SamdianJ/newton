@@ -1,0 +1,113 @@
+{
+ "schema": "tactile-layer-reference/1",
+ "rows": [
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "ball",
+     "radius_m": 0.01,
+     "mass_kg": 0.1
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.3,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 1.3
+   },
+   "depth_m": 0.0005002261917432143,
+   "own_error": 5.379209666100948e-05
+  },
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "ball",
+     "radius_m": 0.01,
+     "mass_kg": 0.1
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.45,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 1.64
+   },
+   "depth_m": 0.0005006167132410605,
+   "own_error": -0.00013721061496896336
+  },
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "ball",
+     "radius_m": 0.01,
+     "mass_kg": 0.1
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.49,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 1.8
+   },
+   "depth_m": 0.0004995453605025476,
+   "own_error": -0.00016069642935157002
+  },
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "punch",
+     "radius_m": 0.005,
+     "mass_kg": 0.1,
+     "fillet_m": 0.0005,
+     "voxel_m": 0.0001
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.45,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 2.0
+   },
+   "depth_m": 0.00012445511917040625,
+   "own_error": 2.7914340773094182e-05
+  },
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "punch",
+     "radius_m": 0.005,
+     "mass_kg": 0.1,
+     "fillet_m": 0.0005,
+     "voxel_m": 0.0001
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.45,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 5.0
+   },
+   "depth_m": 0.0003017681623906939,
+   "own_error": 1.9025816354378833e-05
+  },
+  {
+   "input": {
+    "energy": "smith_log_stabilized",
+    "indenter": {
+     "kind": "punch",
+     "radius_m": 0.005,
+     "mass_kg": 0.1,
+     "fillet_m": 0.0005,
+     "voxel_m": 0.0001
+    },
+    "thickness_m": 0.005,
+    "young_pa": 500000.0,
+    "poisson": 0.45,
+    "contact_stiffness_pa_m": 10000000000.0,
+    "load_n": 10.0
+   },
+   "depth_m": 0.0005871178208697534,
+   "own_error": -1.2205916245067172e-05
+  }
+ ]
+}

@@ -31,6 +31,7 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
   fail, as the judge counts them);
 - ``tet-stress``: ``criteria-<scene>.json`` of ``tet_stress_criteria`` (the same ``verdict``/``gates``/``run_status``
   layout; REFUSED, PASS_DIAGNOSTIC and MEASUREMENT are ERROR);
+- ``tactile-layer``: the output of ``tactile_layer_criteria`` (the same fields);
 - ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
   ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
@@ -248,6 +249,7 @@ FAMILIES = {
     "tet-criteria": _criteria,
     "cable-criteria": _criteria,
     "tet-stress": _criteria,
+    "tactile-layer": _criteria,
     "floating-verdict": _floating,
     "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,

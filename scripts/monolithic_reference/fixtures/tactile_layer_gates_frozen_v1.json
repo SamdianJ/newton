@@ -1,0 +1,18 @@
+{
+  "schema": "tactile-layer-gates/1",
+  "status": "draft",
+  "description": "P14 E1, E1T and E1b. Depth limits are relative errors against the reference table (gel) or load / (stiffness x flat area) (plane); nu030, nu045 and nu045-table wait for the trunk baseline.",
+  "max_stopped_steps": 0,
+  "min_det_f": 0.2,
+  "settled": 0.0001,
+  "balance": 0.001,
+  "depth": {"nu030": null, "nu045": null, "nu049": 0.05, "nu045-table": null, "plane": 0.01, "gel": 0.05},
+  "side_share": 0.005,
+  "active_side_share": 0.02,
+  "reference_own_error": 0.001,
+  "controls": {
+    "E1": [{"variant": "nu049", "without": "volume_average", "gate": "depth"}],
+    "E1T": [{"variant": "nu045-table", "without": "stiffness_table", "gate": "depth"}],
+    "E1b": [{"variant": "plane", "without": "projected_area", "gate": "side_share"}]
+  }
+}
