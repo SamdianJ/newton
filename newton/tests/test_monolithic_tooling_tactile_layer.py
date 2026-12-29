@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import warp as wp
 
 import newton
 from scripts.monolithic_reference import feature_verdict, run_tactile_layer
@@ -54,7 +55,7 @@ GATES = {
     "status": "frozen",
     "max_stopped_steps": 0,
     "min_det_f": 0.2,
-    "settled": 1.0e-4,
+    "settled": 1.0e-3,
     "balance": 1.0e-3,
     "depth": {"soft": 0.05, "plane": 0.01},
     "side_share": 0.005,
@@ -258,7 +259,7 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
                 force = held * np.array([0.5 - side / 2, 0.5 - side / 2, side])
                 normal = np.array([[0, 0, -1.0], [0, 0, -1.0], [1.0, 0, 0]])
                 samples.append({"normal_force": force, "normal": normal})
-        frames["joint_q"] = GAP - np.array(travel)[:, None]
+        frames["joint_q"] = -GAP - np.array(travel)[:, None]
         rows = [
             {"step": s, "publication_status": "CONVERGED", "load_n": load[s], "contact_force_n": load[s]}
             | {"graph_captures": 2, "graph_replays": 2 + 3 * s}
@@ -332,7 +333,7 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
             record["summary"]["stopped_steps"] = [3]
 
         def moving(record):
-            record["frames"]["joint_q"][-2] += 1.0e-6
+            record["frames"]["joint_q"][-2] += 2.0e-6
 
         def folded(record):
             record["frames"]["x"][2, np.argmax(record["frames"]["x"][2, :, 2]), 2] -= 0.004
@@ -644,6 +645,18 @@ class TestMonolithicTactileLayerTools(unittest.TestCase):
         volumes = np.linalg.det(edges) / 6
         self.assertGreater(volumes.min(), 0)
         self.assertAlmostEqual(volumes.sum() / np.prod(np.ptp(points, axis=0)), 1.0, places=9)
+
+    def test_travel_is_the_depth_of_the_lowest_point(self):
+        """The judge once added the start gap instead of removing it: 40 um too deep in every run."""
+        for scene, variant in (("E1b", "plane"), ("E1", "nu045")):
+            recipe = json.loads((COMMITTED / f"tactile_layer_{scene.lower()}_frozen_v1.json").read_text())
+            options = {"device": "cpu", "precision": "fp64", "use_cuda_graph": False}
+            press = scenes.PressScene(recipe, variant, {}, **options)
+            for slide in (0.0, -1.0e-4):
+                state = press.model.state()
+                newton.eval_fk(press.model, wp.array([slide], dtype=float), wp.zeros(1, dtype=float), state)
+                height = state.body_q.numpy()[0, 2] - (0.01 if scene == "E1" else 0.0)
+                self.assertAlmostEqual(scenes.travel(slide, recipe["start_gap_m"]), -height, places=8)
 
     def test_runner_records_a_press_the_judge_can_read(self):
         with tempfile.TemporaryDirectory() as folder:

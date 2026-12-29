@@ -227,6 +227,11 @@ class PressScene:
             self.steps += 1
 
 
+def travel(slide, gap):
+    """Travel [m] of the indenter past first touch; its lowest point starts ``gap`` above the target at slide 0."""
+    return -slide - gap
+
+
 def scheduled_load(loads, ramp, hold, step):
     """Load [N] of the 1-based ``step`` of a schedule of ramps to each load followed by a hold."""
     level, inside = divmod(step - 1, ramp + hold)

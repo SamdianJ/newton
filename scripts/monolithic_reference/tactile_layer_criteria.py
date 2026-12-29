@@ -33,7 +33,7 @@ import numpy as np
 
 from .cloth_contact_run import _plain, write_json
 from .run_tactile_layer import enabled_features, frame_steps
-from .tactile_layer_scenes import feature_options, gel_slab, punch_mesh, scheduled_load
+from .tactile_layer_scenes import feature_options, gel_slab, punch_mesh, scheduled_load, travel
 from .tactile_reference import SCHEMA as REFERENCE_SCHEMA
 from .tactile_reference import row_input
 from .tet_contact_criteria import graph_replay_growth
@@ -353,13 +353,13 @@ def evaluate_run(run, gates, reference):
         judge("min_det_f", lowest, float(gates["min_det_f"]), bound="min")
     at = {int(step): k for k, step in enumerate(run.frames["step"])}
     period, gap = int(recipe["ramp_steps"]) + int(recipe["hold_steps"]), float(run.topology["start_gap"][0])
-    travel = gap - run.frames["joint_q"][:, 0]
+    depths = travel(run.frames["joint_q"][:, 0], gap)
     for level, load in enumerate(spec["loads_n"]):
         end = (level + 1) * period
         if end not in at:
             missing[f"load {load} N"] = "the hold was not finished"
             continue
-        depth, before = travel[at[end]], travel[at[end] - 1]
+        depth, before = depths[at[end]], depths[at[end] - 1]
         held = {"load_n": load, "depth_m": float(depth)}
         judge("settled", abs(depth - before) / abs(depth), float(gates["settled"]))
         carried = [float(run.steps[end - 1]["contact_force_n"])]
