@@ -65,6 +65,9 @@ class TestFeatureVerdict(unittest.TestCase):
                 data = {"schema": schema, "verdict": "PASS", "run_status": "COMPLETE", "gates": gates}
                 record = self.read(family, data)
                 self.assertEqual(record["status"], "PASS" if schema == own else "ERROR", (family, schema))
+                self.assertNotIn("negative_control", record)
+            noted = self.read(family, {**data, "schema": own, "negative_control": "not part of this verdict"})
+            self.assertEqual((noted["status"], noted["negative_control"]), ("PASS", "not part of this verdict"))
 
     def test_tet_missing_and_not_applicable_gates(self):
         """A gate the record cannot support fails, as the tet judge counts it (the accepted P9e E1 record lists

@@ -718,7 +718,10 @@ def judge_group(folder, item, limits, first):
             "limit": {"above": level},
         }
         shown[name] = {"runs": now, "reference": before}
-    return {"path": str(Path(folder).resolve()), "runs": runs, "values": shown}, gates
+    # The driver of the reference is not known, so another one is shown and not refused.
+    ran_with = {**environment, "driver": first[0]["environment"].get("driver")}
+    compared = {"environment": ran_with, "reference_environment": group["environment"]}
+    return {"path": str(Path(folder).resolve()), "runs": runs, "values": shown, **compared}, gates
 
 
 def judge(name, folder, control=None, group=None):

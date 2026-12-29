@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.monolithic_reference import (
     cloth_run_control,
@@ -28,11 +29,17 @@ RUNNERS = {
 }
 
 
+def identity(newton_path, recipe):
+    """``run_identity`` of a clean checkout at the commit "a"."""
+    return {"source_sha": "a", "clean": True, "inputs": {recipe.name: "b"}}
+
+
 def criteria(schema, change=None):
     """The ``criteria.json`` of the acceptance run, or of its control with the ``change``."""
     option, accepted, changes = cloth_run_control.CONTROLS[schema]
     failed = changes[change] if change else ()
     names = {"stopped_steps", *(name for gates in changes.values() for name in gates)}
+    source = identity(None, RUNNERS[schema].RECIPE)
     return {
         "schema": schema,
         "verdict": "FAIL" if change else "PASS",
@@ -42,12 +49,18 @@ def criteria(schema, change=None):
         **cloth_run_control.COMMON,
         option: change or accepted,
         "source_sha": "a",
-        "identity": {"source_sha": "a", "clean": True, "inputs": {"recipe.json": "b"}},
+        "identity": source,
+        "identity_end": source,
         "environment": {"warp": "1.0", "gpu": "a GPU"},
     }
 
 
 class TestClothRunControl(unittest.TestCase):
+    def setUp(self):
+        context = patch.object(cloth_run_control, "run_identity", identity)
+        context.start()
+        self.addCleanup(context.stop)
+
     def judge(self, run, control):
         """The exit code and the record of the command; ``control`` None leaves its folder empty."""
         with tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()):
@@ -84,6 +97,8 @@ class TestClothRunControl(unittest.TestCase):
                     self.assertEqual((code, record["verdict"], record["source_sha"]), (0, "PASS", "a"), record)
                     self.assertEqual(record["shows"]["change"], {option: change})
                     self.assertEqual(set(record["shows"]["failed_gates"]), set(gates))
+                    tool = Path(cloth_run_control.__file__).read_bytes()
+                    self.assertEqual(record["judge"]["sha256"], cloth_run_control.digest(tool))
 
     def test_missing_control_is_refused(self):
         self.refused(None, "FileNotFoundError")
@@ -97,10 +112,10 @@ class TestClothRunControl(unittest.TestCase):
     def test_control_of_another_run_is_refused(self):
         still = criteria("cloth-clamp/1", "still")
         for changed, text in (
-            ({"identity": still["identity"] | {"source_sha": "c"}}, "identity of the control"),
-            ({"identity": still["identity"] | {"inputs": {"recipe.json": "c"}}}, "identity of the control"),
             ({"environment": {"warp": "1.0", "gpu": "another GPU"}}, "environment of the control"),
             ({"schema": "cloth-swing/1"}, "schema of the control"),
+            ({"verdict": "SOURCE_CHANGED"}, "verdict of the control is 'SOURCE_CHANGED'"),
+            ({"verdict": "PASS"}, "verdict of the control is 'PASS'"),
             ({"precision": "fp64"}, "'precision': 'fp64'"),
             ({"use_cuda_graph": False}, "'use_cuda_graph': False"),
             ({"clamps": "moving"}, "clamps='moving'"),
@@ -113,6 +128,34 @@ class TestClothRunControl(unittest.TestCase):
         old = criteria("cloth-clamp/1")
         del old["environment"]
         self.refused({k: v for k, v in still.items() if k != "environment"}, "environment of the control", run=old)
+
+    def test_other_source_is_refused(self):
+        """Neither run may be of another commit or recipe, or have seen its source change; nor may both agree on one
+        that the judge does not have."""
+        good, still = criteria("cloth-clamp/1"), criteria("cloth-clamp/1", "still")
+        name = RUNNERS["cloth-clamp/1"].RECIPE.name
+        for changed, text in (
+            ({"source_sha": "c"}, "differs from the judge's checkout in ['source_sha']"),
+            ({"clean": False}, "differs from the judge's checkout in ['clean']"),
+            ({"inputs": {name: "c"}}, "differs from the judge's checkout in ['inputs']"),
+            ({"inputs": {"mine.json": "b"}}, "not of one committed recipe: ['mine.json']"),
+            ({"inputs": {}}, "not of one committed recipe: []"),
+        ):
+            other = dict.fromkeys(("identity", "identity_end"), good["identity"] | changed)
+            with self.subTest(changed=changed):
+                self.refused(still | other, "the control " + text.replace("not of", "is not of"))
+                self.refused(still | other, "the run " + text.replace("not of", "is not of"), run=good | other)
+        bending, tension = (identity(None, Path(name)) for name in sorted(run_cloth_calibration.RECIPES))
+        of_tension = {"identity": tension, "identity_end": tension}
+        of_bending = criteria("cloth-calibration/1") | {"identity": bending, "identity_end": bending}
+        control = criteria("cloth-calibration/1", "wrong-damping") | of_tension
+        self.refused(control, "identity of the control", run=of_bending)
+        edited = {"identity_end": good["identity"] | {"source_sha": "c"}}
+        self.refused(still | edited, "source of the control changed")
+        self.refused(still, "source of the run changed", run=good | edited)
+        self.refused({k: v for k, v in still.items() if k != "identity_end"}, "its end identity is missing")
+        with patch.object(cloth_run_control, "run_identity", lambda *a: identity(*a) | {"clean": False}):
+            self.refused(still, "judge runs from a dirty tree")
 
     def test_control_must_fail_the_gates_of_its_change(self):
         still = criteria("cloth-clamp/1", "still")

@@ -67,6 +67,7 @@ class TestClothStrips(unittest.TestCase):
             code, criteria, rows, record = self.judge("failed")
         self.assertEqual((code, criteria["verdict"], criteria["run_status"]), (1, "FAIL", "HARD_FAILURE"))
         self.assertEqual((criteria["error"], rows, record["status"]), ("step 0: refused", [], "FAIL"))
+        self.assertEqual(criteria["identity_end"], criteria["identity"])
         self.assertFalse(criteria["gates"]["strain_error"]["pass"])
 
     def test_only_the_acceptance_run_passes(self):

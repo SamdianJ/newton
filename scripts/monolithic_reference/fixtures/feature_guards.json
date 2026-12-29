@@ -5506,7 +5506,8 @@
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
      "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
-     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu",
+     "TestClothRunControl.test_other_source_is_refused"
     ],
     "cuda": [
      "TestClothOrthotropic.test_element_matches_the_stiffnesses_cuda_0",
@@ -5583,7 +5584,8 @@
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
      "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
-     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu",
+     "TestClothRunControl.test_other_source_is_refused"
     ],
     "cuda": [
      "TestClothDamping.test_element_matches_the_potential_cuda_0",
@@ -5693,7 +5695,8 @@
      "TestClothRunControl.test_missing_control_is_refused",
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
-     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRunControl.test_other_source_is_refused"
     ],
     "cuda": [
      "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cuda_0",
@@ -5837,7 +5840,8 @@
      "TestClothRunControl.test_missing_control_is_refused",
      "TestClothRunControl.test_failed_run_fails",
      "TestClothRunControl.test_control_of_another_run_is_refused",
-     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change"
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRunControl.test_other_source_is_refused"
     ],
     "cuda": [
      "TestClothMovingClamps.test_clamps_follow_targets_cuda_0",

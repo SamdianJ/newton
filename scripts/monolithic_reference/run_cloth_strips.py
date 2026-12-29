@@ -251,11 +251,12 @@ def report(output, schema, content, scene, measured, error, identity, configurat
         **configuration,
         "source_sha": identity["source_sha"],
         "identity": identity,
+        "identity_end": frozen["identity_end"],
         "environment": environment(configuration["device"]),
         "negative_control": "not part of this verdict: cloth_run_control binds the run to its control",
     }
     (output / "criteria.json").write_text(json.dumps(criteria, indent=1, default=str) + "\n")
-    print(json.dumps({k: criteria[k] for k in ("verdict", "deviations", "gates", "error")}))
+    print(json.dumps({k: criteria[k] for k in ("verdict", "deviations", "gates", "error", "negative_control")}))
     return 0 if verdict == "PASS" else 1
 
 

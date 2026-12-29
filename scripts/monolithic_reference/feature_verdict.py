@@ -352,6 +352,8 @@ def verdict(family, result, expect=None):
         reason = f"{reason}; {problem}" if status == "ERROR" and reason else problem  # keep the family's own reason
         status = "ERROR"
     record.update(status=status, reason=reason, gates=gates)
+    if data.get("negative_control"):
+        record["negative_control"] = data["negative_control"]  # what the runner says of it: its PASS is without one
     return record
 
 
@@ -391,7 +393,8 @@ def main(argv=None):
     record = verdict(args.family, args.result, expect)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
-    print(f"FEATURE_VERDICT {record['status']} {args.output}" + (f": {record['reason']}" if record["reason"] else ""))
+    notes = [record["reason"], record.get("negative_control") and f"negative control: {record['negative_control']}"]
+    print(": ".join([f"FEATURE_VERDICT {record['status']} {args.output}", *filter(None, notes)]))
     return 0
 
 

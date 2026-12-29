@@ -7,14 +7,15 @@
 
 ``run_cloth_strips``, ``run_cloth_swing``, ``run_cloth_clamp`` and ``run_cloth_calibration`` judge one run each. Their
 PASS (that of the daily jobs) does not say whether the gates see the feature at that commit, and ``criteria.json`` says
-so (``negative_control``). An acceptance needs this verdict too. It is PASS if the run passed and the control
+so (``negative_control``). An acceptance needs this verdict too. It is PASS if the run passed, both runs are of the clean
+checkout that judges them, with its committed recipe and no source change on the way, and the control
 
-- ran the same source, recipe, Python, NumPy and Warp on the same GPU and driver,
+- ran the same Python, NumPy and Warp on the same GPU and driver,
 - differs from the acceptance configuration only by one change that ``CONTROLS`` lists, and
-- completed and failed exactly the gates of that change, each on a number.
+- completed and got the verdict FAIL, by exactly the gates of that change, each on a number.
 
-A run that did not pass gives FAIL. Any other control is REFUSED: it does not show what it is meant to show. Exit 0 on
-PASS, 1 otherwise. The record (``cloth-run-control/1``) names both runs with the SHA-256 of their ``criteria.json``.
+A run that did not pass gives FAIL. Anything else is REFUSED: it does not show what it is meant to show. Exit 0 on PASS,
+1 otherwise. The record (``cloth-run-control/1``) names the judge and both runs with the SHA-256 of their files.
 """
 
 import argparse
@@ -23,6 +24,11 @@ import json
 import math
 from pathlib import Path
 
+import newton
+
+from .feature_verdict import run_identity
+
+FIXTURES = Path(__file__).parent / "fixtures"
 SCHEMA = "cloth-run-control/1"
 #: The acceptance configuration of all runners, beside the option that a control changes.
 COMMON = {"device": "cuda:0", "precision": "fp32", "use_cuda_graph": True}
@@ -43,6 +49,26 @@ class Refused(Exception):
     """The control does not show that the gates see the change."""
 
 
+def digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def check_identity(name, criteria):
+    """The run is of this clean checkout, with a committed recipe, from its start to its end."""
+    identity = criteria.get("identity") or {}
+    if criteria.get("identity_end") != identity:
+        raise Refused(f"the source of the {name} changed during the run, or its end identity is missing")
+    recipes = list(identity.get("inputs") or {})
+    if len(recipes) != 1 or not (FIXTURES / Path(recipes[0]).name).is_file():
+        raise Refused(f"the {name} is not of one committed recipe: {recipes}")
+    expected = run_identity(newton.__file__, FIXTURES / Path(recipes[0]).name)
+    if not expected["clean"]:
+        raise Refused("the judge runs from a dirty tree")
+    if identity != expected:
+        changed = sorted(k for k in {*identity, *expected} if identity.get(k) != expected.get(k))
+        raise Refused(f"the {name} differs from the judge's checkout in {changed}")
+
+
 def judge(run, control):
     """The verdict of two ``criteria.json`` contents, its reason and the change with the gates it failed."""
     if run.get("schema") not in CONTROLS:
@@ -50,6 +76,8 @@ def judge(run, control):
     option, accepted, changes = CONTROLS[run["schema"]]
     if run.get("verdict") != "PASS":
         return "FAIL", f"the run is {run.get('verdict')!r}, not PASS", None
+    for name, criteria in (("run", run), ("control", control)):
+        check_identity(name, criteria)
     for key in ("schema", "identity", "environment"):
         if not run.get(key) or control.get(key) != run[key]:
             raise Refused(f"{key} of the control is {control.get(key)!r}, that of the run {run.get(key)!r}")
@@ -60,6 +88,8 @@ def judge(run, control):
         raise Refused(f"the control differs by {option}={control.get(option)!r} {wrong}, not by one of {list(changes)}")
     if control.get("run_status") != "COMPLETE":
         raise Refused(f"the control did not complete: {control.get('error')}")
+    if control.get("verdict") != "FAIL":
+        raise Refused(f"the verdict of the control is {control.get('verdict')!r}, not FAIL")
     change, gates = control[option], control["gates"]
     failed = {name: gate["value"] for name, gate in gates.items() if gate["pass"] is not True}
     if set(failed) != set(changes[change]) or set(gates) != set(run["gates"]):
@@ -76,17 +106,18 @@ def main(argv=None):
     parser.add_argument("control", type=Path, help="output folder of its negative control")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    record = {"schema": SCHEMA, "verdict": "REFUSED", "reason": None, "shows": None}
+    tool = {"path": Path(__file__).name, "sha256": digest(Path(__file__).read_bytes()), "newton": newton.__file__}
+    record = {"schema": SCHEMA, "verdict": "REFUSED", "reason": None, "shows": None, "judge": tool}
     try:
         contents = {}
         for name in ("run", "control"):
             path = getattr(args, name) / "criteria.json"
             content = path.read_bytes()
             contents[name] = json.loads(content)
-            record[name] = {"path": str(path.resolve()), "sha256": hashlib.sha256(content).hexdigest()}
+            record[name] = {"path": str(path.resolve()), "sha256": digest(content)}
         record["source_sha"] = contents["run"].get("source_sha")
         record["verdict"], record["reason"], record["shows"] = judge(contents["run"], contents["control"])
-    except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as failure:
+    except (Refused, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as failure:
         record["reason"] = str(failure) if isinstance(failure, Refused) else f"{type(failure).__name__}: {failure}"
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=1) + "\n")

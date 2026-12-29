@@ -25,8 +25,8 @@ that much before the table carries it. ``edge_depth_cells`` is the depth of the 
 (``edge_depth_m`` in meters, without a gate); its limit is this sixth, a property of the contact samples and not of
 the clamps. While the edge stays straight it follows from ``penetration_m``.
 
-``--clamps still`` leaves the targets where they start: the negative control, which must fail ``pull_error`` and
-``hang_error``.
+``--clamps still`` leaves the targets where they start: the negative control, which must fail ``pull_error``,
+``hang_error`` and ``start_difference``.
 
 Writes ``rows.json`` (the forces of every step), ``states.npz`` (for each part its triangles and the positions before the
 first and after every step) and ``criteria.json`` as ``run_cloth_strips`` does.

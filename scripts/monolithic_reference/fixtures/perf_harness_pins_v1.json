@@ -1,6 +1,11 @@
 {
  "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. The baseline is that of P13 (protocol v4, baseline_sha 2212dbb41); the pins against the earlier baselines are in the file's history.",
  "pins": {
+  "scripts/monolithic_reference/cloth_contact_run.py": {
+   "A": "03a64d59add2b414fc5d61f2db46f6b1dd076ea410671202f36e10c15c9e5071",
+   "B": "bfdf733eb7f84575b94644dcd2775cc0914445b2725a5d062f7660154ab5f1a6",
+   "reason": "P13 PR9b: the recorder of a run writes the GPU and the driver into its manifest and the counts of reused trials into its step rows. A timed run takes create_solver and publication from the module, which are unchanged, and does not record through it."
+  },
   "scripts/monolithic_reference/cloth_perf_cases.py": {
    "A": "d2884316be10334af62f6e3047676129536f3455eefdf9725393902cc8c06167",
    "B": "02f9e0ceeae1de2d81dfe017cbe48501b1feef4f84fe94ecb985e91de07b43e2",
@@ -13,7 +18,7 @@
   },
   "scripts/monolithic_reference/feature_verdict.py": {
    "A": "7b9dd9c65f112e702d644d763124c5ddbaf8d35fbd460e06ba0c19250740574c",
-   "B": "a03195e4681660d082bab5bb1b2ab87835b19763ca293d8c88952b1770686f3e",
+   "B": "28a015760b38784bb1c7fd7d6d53ab64045a9cef619ec2a2058da85ef1d3055f",
    "reason": "P13 PR6 to PR5b and P10d: more verdict families (cloth runs, tet stress). The run recorder imports the module for the run identity; a timed run reads no verdict."
   },
   "scripts/monolithic_reference/quick_scenes.py": {

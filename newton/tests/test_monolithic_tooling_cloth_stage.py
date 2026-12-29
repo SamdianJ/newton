@@ -164,7 +164,12 @@ def write_stack(folder, *, crossing=(), exchanged=(), lift=0.4, support=1.0, met
         "source_sha": HEAD,
         "git_status": "",
         "source_files_changed_during_run": [],
-        "environment": {"newton": str(criteria.ROOT / "newton/__init__.py"), "warp": "1.0", "gpu": "a GPU"},
+        "environment": {
+            "newton": str(criteria.ROOT / "newton/__init__.py"),
+            "warp": "1.0",
+            "gpu": "a GPU",
+            "driver": [13, 0],
+        },
         "device": device,
         "dt_s": DT,
         "planned_steps": STEPS,
@@ -594,6 +599,9 @@ class TestClothSeedGroup(unittest.TestCase):
         record = self.judge()
         self.assertEqual((record["verdict"], record["reasons"]), ("PASS", []))
         self.assertEqual(record["group"]["values"]["stopped_steps"]["runs"], [1, 2, 3, 4, 5])
+        ran_with = {"warp": "1.0", "gpu": "a GPU"}
+        self.assertEqual(record["group"]["environment"], {**ran_with, "driver": [13, 0]})
+        self.assertEqual(record["group"]["reference_environment"], ran_with)
         self.assertGreater(record["gates"]["group_stopped_steps"]["value"], 0.5)
         self.assertEqual(record["gates"]["group_run_limits"], {"pass": True, "value": 0, "limit": {"max": 0}})
         # Every area of these runs keeps its rest value, above the whole reference: the good side of a lower limit.
