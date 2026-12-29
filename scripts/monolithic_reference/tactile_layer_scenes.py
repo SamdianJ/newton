@@ -21,8 +21,6 @@ import newton
 from .tet_stress_scenes import lame, tet_volumes
 
 FEATURES = ("volume_average", "projected_area", "stiffness_table")
-DEFAULT_STIFFNESS = 1.0e7
-"""Contact stiffness [Pa/m] of every pair the stiffness table does not name."""
 
 
 def slab_lines(cell, fine_half_width, growth, half_width):
@@ -100,9 +98,10 @@ def feature_options(features, variant, *, stiffness):
         options["alignment_policy"] = "projected"
     if variant.get("stiffness_table"):
         # The variant gives the gel its own stiffness; without the feature every pair keeps the default.
-        options["contact_stiffness"] = DEFAULT_STIFFNESS
+        default = float(variant["stiffness_table"]["default_pa_m"])
+        options["contact_stiffness"] = default
         if features.get("stiffness_table"):
-            options["contact_stiffness"] = {"default": DEFAULT_STIFFNESS, "sides": {("tet", 0): stiffness}}
+            options["contact_stiffness"] = {"default": default, "sides": {("tet", 0): stiffness}}
     return options
 
 

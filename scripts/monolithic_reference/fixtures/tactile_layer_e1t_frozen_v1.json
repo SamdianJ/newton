@@ -40,7 +40,9 @@
         "volume_average": true,
         "stiffness_table": true
       },
-      "stiffness_table": true
+      "stiffness_table": {
+        "default_pa_m": 1000000000.0
+      }
     }
   }
 }
