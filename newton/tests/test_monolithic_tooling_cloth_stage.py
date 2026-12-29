@@ -168,7 +168,7 @@ def write_stack(folder, *, crossing=(), exchanged=(), lift=0.4, support=1.0, met
             "newton": str(criteria.ROOT / "newton/__init__.py"),
             "warp": "1.0",
             "gpu": "a GPU",
-            "driver": [13, 0],
+            "driver": "580.1",
         },
         "device": device,
         "dt_s": DT,
@@ -528,7 +528,7 @@ class TestClothStageCriteria(unittest.TestCase):
             self.assertEqual(set(entry["limits"]), set(old[name]["limits"]))
             if grouped:
                 self.assertEqual(entry["group"]["noise_m_s"], run_cloth_stack.SEED_NOISE)
-                self.assertEqual(set(entry["group"]["environment"]), {"warp", "gpu"})
+                self.assertEqual(set(entry["group"]["environment"]), {"warp", "gpu", "driver"})
 
 
 class TestClothSeedGroup(unittest.TestCase):
@@ -559,7 +559,7 @@ class TestClothSeedGroup(unittest.TestCase):
         self.runs = [self.root / "good", *(self.root / "group" / f"seed{seed}" for seed in range(1, self.SEEDS))]
         reference = {"stopped_steps": [1, 2, 3, 4, 5], "area_ratio_min": [0.95, 0.96, 0.97, 0.98, 0.99]}
         group = {"noise_m_s": run_cloth_stack.SEED_NOISE, "level": 0.01, "reference": reference}
-        group["environment"] = {"warp": "1.0", "gpu": "a GPU"}
+        group["environment"] = {"warp": "1.0", "gpu": "a GPU", "driver": "580.1"}
         self.entry = {"limits": {**STACK_LIMITS, "stopped_steps": {"max": 8}}, "group": group}
         gates = {"schema": criteria.GATES_SCHEMA, "status": "FROZEN", "items": {"E1": self.entry}}
         gate_file = self.root / criteria.FROZEN
@@ -599,9 +599,7 @@ class TestClothSeedGroup(unittest.TestCase):
         record = self.judge()
         self.assertEqual((record["verdict"], record["reasons"]), ("PASS", []))
         self.assertEqual(record["group"]["values"]["stopped_steps"]["runs"], [1, 2, 3, 4, 5])
-        ran_with = {"warp": "1.0", "gpu": "a GPU"}
-        self.assertEqual(record["group"]["environment"], {**ran_with, "driver": [13, 0]})
-        self.assertEqual(record["group"]["reference_environment"], ran_with)
+        self.assertEqual(record["group"]["environment"], {"warp": "1.0", "gpu": "a GPU", "driver": "580.1"})
         self.assertGreater(record["gates"]["group_stopped_steps"]["value"], 0.5)
         self.assertEqual(record["gates"]["group_run_limits"], {"pass": True, "value": 0, "limit": {"max": 0}})
         # Every area of these runs keeps its rest value, above the whole reference: the good side of a lower limit.
@@ -652,7 +650,7 @@ class TestClothSeedGroup(unittest.TestCase):
         self.assertIn("seed is 1, not 0", record["reasons"])
 
     def test_run_with_another_warp_or_gpu_is_refused(self):
-        for key in ("warp", "gpu"):
+        for key in ("warp", "gpu", "driver"):
             with self.subTest(key=key):
 
                 def other(manifest, key=key):
@@ -668,6 +666,12 @@ class TestClothSeedGroup(unittest.TestCase):
                 for folder in (*self.runs, self.root / "off"):
                     edit(folder, "manifest.json", other)
                 self.refused("the reference group ran with")
+        for key in ("gpu", "driver"):
+            with self.subTest(unknown=key):
+                self.setUp()
+                for folder in (*self.runs, self.root / "off"):
+                    edit(folder, "manifest.json", lambda m, key=key: m["environment"].update({key: None}))
+                self.refused("do not name their GPU and driver")
 
     def test_reference_with_other_noise_or_missing_values_is_refused(self):
         self.entry["group"]["noise_m_s"] = 2e-5

@@ -638,6 +638,8 @@ def check_same(manifest, judged, different, wanted, label):
     )
     if own != versions:
         raise Refused(f"{label} ran with {own}, the judged run with {versions}")
+    if not (own.get("gpu") and own.get("driver")):
+        raise Refused(f"{label} and the judged run do not name their GPU and driver: {own}")
 
 
 def judge_control(folder, item, limits, judged):
@@ -687,9 +689,9 @@ def judge_group(folder, item, limits, first):
     the ``read_run`` of the judged run, which is seed 0."""
     group = limits["group"]
     level, reference = group["level"], group["reference"]
-    environment = {name: first[0]["environment"].get(name) for name in ("warp", "gpu")}
+    environment = {name: first[0]["environment"].get(name) for name in ("warp", "gpu", "driver")}
     if group.get("environment") != environment:
-        # Another Warp or GPU rounds otherwise; the reference commit has to be run on it before the two are compared.
+        # Another Warp, GPU or driver may round otherwise; the reference commit has to be run on it first.
         raise Refused(f"the reference group ran with {group.get('environment')}, the runs with {environment}")
     if group["noise_m_s"] != SEED_NOISE:
         raise Refused(f"the reference group has noise of {group['noise_m_s']} m/s, the runs of {SEED_NOISE} m/s")
@@ -718,10 +720,7 @@ def judge_group(folder, item, limits, first):
             "limit": {"above": level},
         }
         shown[name] = {"runs": now, "reference": before}
-    # The driver of the reference is not known, so another one is shown and not refused.
-    ran_with = {**environment, "driver": first[0]["environment"].get("driver")}
-    compared = {"environment": ran_with, "reference_environment": group["environment"]}
-    return {"path": str(Path(folder).resolve()), "runs": runs, "values": shown, **compared}, gates
+    return {"path": str(Path(folder).resolve()), "runs": runs, "values": shown, "environment": environment}, gates
 
 
 def judge(name, folder, control=None, group=None):

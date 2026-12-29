@@ -1,7 +1,7 @@
 {
   "schema": "cloth-stage-gates/2",
   "status": "FROZEN",
-  "note": "P13 cloth stage limits. The user approved the seed groups on 2026-12-27; the numbers are Claude's decision pending the user's review (dev/monolithic/P13/PR-10.md). A reference group holds the values of the seeds 0 to 11, full length, at its source_sha. The single-run limits of its gates come from the same runs; all other limits are v1's. The Warp version of a reference group is that of its manifests. They name no GPU: it is the one of the server they ran on, from timing records of the same days, and the driver is not known.",
+  "note": "P13 cloth stage limits. The user approved the seed groups on 2026-12-27; the numbers are Claude's decision pending the user's review (dev/monolithic/P13/PR-10.md). A reference group holds the values of the seeds 0 to 11, full length, at its source_sha. The single-run limits of its gates come from the same runs; all other limits are v1's. The Warp version of a reference group is that of its manifests. They name no GPU and driver: these are the ones of the server they ran on, the same in all timing records of the days before and after, with no restart in between.",
   "measured_at": [
     "6e995a70b137d8628c64614170760a9744e8f452"
   ],
@@ -79,7 +79,8 @@
         "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
         "environment": {
           "warp": "1.17.0",
-          "gpu": "NVIDIA RTX5880-Ada-48Q"
+          "gpu": "NVIDIA RTX5880-Ada-48Q",
+          "driver": "580.178.04"
         },
         "noise_m_s": 1e-05,
         "level": 0.01,
@@ -412,7 +413,8 @@
         "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
         "environment": {
           "warp": "1.17.0",
-          "gpu": "NVIDIA RTX5880-Ada-48Q"
+          "gpu": "NVIDIA RTX5880-Ada-48Q",
+          "driver": "580.178.04"
         },
         "noise_m_s": 1e-05,
         "level": 0.01,

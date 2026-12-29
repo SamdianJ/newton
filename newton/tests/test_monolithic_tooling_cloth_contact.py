@@ -300,10 +300,13 @@ class TestClothPublication(unittest.TestCase):
         module = "scripts.monolithic_reference.cloth_contact_run.wp."
         with (
             patch(module + "get_device", return_value=SimpleNamespace(is_cuda=True, name="a GPU")),
-            patch(module + "get_cuda_driver_version", return_value=(13, 0)),
+            patch(module.removesuffix("wp.") + "subprocess.check_output", return_value="580.1\n580.1\n") as smi,
         ):
             recorded = environment("cuda:0")
-        self.assertEqual((recorded["gpu"], recorded["driver"]), ("a GPU", [13, 0]))
+            smi.side_effect = FileNotFoundError("nvidia-smi")
+            self.assertIsNone(environment("cuda:0")["driver"])
+        self.assertIn("--query-gpu=driver_version", smi.call_args.args[0])
+        self.assertEqual((recorded["gpu"], recorded["driver"]), ("a GPU", "580.1"))
         versions = {k: recorded[k] for k in ("python", "numpy", "warp")}
         self.assertEqual(environment("cpu"), versions)
         self.assertEqual(environment("cuda:99"), {**versions, "gpu": None, "driver": None})

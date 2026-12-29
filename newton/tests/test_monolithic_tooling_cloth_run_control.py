@@ -51,7 +51,7 @@ def criteria(schema, change=None):
         "source_sha": "a",
         "identity": source,
         "identity_end": source,
-        "environment": {"warp": "1.0", "gpu": "a GPU"},
+        "environment": {"warp": "1.0", "gpu": "a GPU", "driver": "580.1"},
     }
 
 
@@ -112,7 +112,8 @@ class TestClothRunControl(unittest.TestCase):
     def test_control_of_another_run_is_refused(self):
         still = criteria("cloth-clamp/1", "still")
         for changed, text in (
-            ({"environment": {"warp": "1.0", "gpu": "another GPU"}}, "environment of the control"),
+            ({"environment": still["environment"] | {"gpu": "another GPU"}}, "environment of the control"),
+            ({"environment": still["environment"] | {"driver": "580.2"}}, "environment of the control"),
             ({"schema": "cloth-swing/1"}, "schema of the control"),
             ({"verdict": "SOURCE_CHANGED"}, "verdict of the control is 'SOURCE_CHANGED'"),
             ({"verdict": "PASS"}, "verdict of the control is 'PASS'"),
@@ -123,8 +124,9 @@ class TestClothRunControl(unittest.TestCase):
         ):
             with self.subTest(changed=changed):
                 self.refused(still | changed, text)
-        nowhere = {"environment": {"warp": "1.0", "gpu": None}}
-        self.refused(still | nowhere, "names no GPU", run=criteria("cloth-clamp/1") | nowhere)
+        for key in ("gpu", "driver"):
+            nowhere = {"environment": still["environment"] | {key: None}}
+            self.refused(still | nowhere, "not name its GPU and driver", run=criteria("cloth-clamp/1") | nowhere)
         old = criteria("cloth-clamp/1")
         del old["environment"]
         self.refused({k: v for k, v in still.items() if k != "environment"}, "environment of the control", run=old)

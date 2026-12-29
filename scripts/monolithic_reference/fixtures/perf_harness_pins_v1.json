@@ -3,7 +3,7 @@
  "pins": {
   "scripts/monolithic_reference/cloth_contact_run.py": {
    "A": "03a64d59add2b414fc5d61f2db46f6b1dd076ea410671202f36e10c15c9e5071",
-   "B": "bfdf733eb7f84575b94644dcd2775cc0914445b2725a5d062f7660154ab5f1a6",
+   "B": "f66ea492a8f51dfee8bbcc8f13aa851eab6719f0ac128c0678f1a8c85ba9646e",
    "reason": "P13 PR9b: the recorder of a run writes the GPU and the driver into its manifest and the counts of reused trials into its step rows. A timed run takes create_solver and publication from the module, which are unchanged, and does not record through it."
   },
   "scripts/monolithic_reference/cloth_perf_cases.py": {
@@ -19,7 +19,7 @@
   "scripts/monolithic_reference/feature_verdict.py": {
    "A": "7b9dd9c65f112e702d644d763124c5ddbaf8d35fbd460e06ba0c19250740574c",
    "B": "28a015760b38784bb1c7fd7d6d53ab64045a9cef619ec2a2058da85ef1d3055f",
-   "reason": "P13 PR6 to PR5b and P10d: more verdict families (cloth runs, tet stress). The run recorder imports the module for the run identity; a timed run reads no verdict."
+   "reason": "P13 PR6 to PR5b and P10d: more verdict families (cloth runs, tet stress), and a verdict repeats what its runner says of the negative control. The run recorder imports the module for the run identity; a timed run reads no verdict."
   },
   "scripts/monolithic_reference/quick_scenes.py": {
    "A": "1c9952f156a637615e7b6440aefa52da00a2de2f45c2ffade3119ab20ba4f8ad",

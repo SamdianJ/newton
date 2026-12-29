@@ -158,12 +158,22 @@ def contact_totals(rows):
     return {"steps": steps, **totals}
 
 
+def driver_version():
+    """The release of the NVIDIA driver, or None where ``nvidia-smi`` does not tell it; the judges refuse such a run.
+    ``wp.get_cuda_driver_version`` names the CUDA version that the driver supports, the same for several releases."""
+    query = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
+    try:
+        return subprocess.check_output(query, text=True, timeout=30).splitlines()[0].strip() or None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
 def environment(device):
-    """The versions and the GPU of a run: two runs are compared only on the same. The GPU is None where ``device`` does
-    not exist, so that a run which fails for that reason still gets its record."""
+    """The versions, the GPU and the driver of a run: two runs are compared only on the same. GPU and driver are None
+    where ``device`` does not exist, so that a run which fails for that reason still gets its record."""
     try:
         device = wp.get_device(device)
-        gpu = {"gpu": device.name, "driver": list(wp.get_cuda_driver_version())} if device.is_cuda else {}
+        gpu = {"gpu": device.name, "driver": driver_version()} if device.is_cuda else {}
     except ValueError:
         gpu = {"gpu": None, "driver": None}
     return {"python": platform.python_version(), "numpy": np.__version__, "warp": wp.__version__, **gpu}
