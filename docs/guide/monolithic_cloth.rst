@@ -136,9 +136,9 @@ parallel diagonals, and do not carry the numbers to another kind of mesh.
 
 Reference positions define both the natural metric and natural curvature.
 Dynamic Model masses must equal one third of each adjacent reference triangle's
-area times surface density. Fixed particles use zero inverse mass; they keep
-their input position during a step. The physical mass ledger still includes
-fixed vertices. External nodal forces use ``state.particle_f``; gravity and
+area times surface density. Fixed particles use zero inverse mass; a step
+leaves them where they are unless their target moves (see Moving clamps). The
+physical mass ledger still includes fixed vertices. External nodal forces use ``state.particle_f``; gravity and
 forces are frozen at step entry. No mechanical tree or placeholder tet is needed.
 Create state/control through the solver. Reset and checkpoint restore preserve
 reference shape; failure leaves published coordinates, velocities and force

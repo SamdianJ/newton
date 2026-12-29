@@ -673,6 +673,8 @@ def check_test(test, cells):
             raise ValueError(f"{name}: strains are fractions of the length, at most {MAX_STRAIN}, got {strains[-1]:g}")
         if force.shape != strains.shape:
             raise ValueError(f"{name}: force_N needs a force for each of the {len(strains)} strains")
+        if np.isnan(force).all():
+            raise ValueError(f"{name}: force_N has no reading")
         check_source(test, test["length_m"] / cells)
         return force
     tip = np.array(test.get("tip_m"), dtype=float)
@@ -684,6 +686,8 @@ def check_test(test, cells):
             raise ValueError(f"{name}: tip_m needs a reach and a drop for each of the {len(times)} times")
     elif tip.shape != (2,):
         raise ValueError(f"{name}: tip_m must be [reach, drop]")
+    if np.isnan(tip).all():
+        raise ValueError(f"{name}: tip_m has no reading")
     if np.any(np.linalg.norm(np.atleast_2d(tip), axis=1) > 1.05 * test["length_m"]):
         raise ValueError(f"{name}: a tip_m lies farther from the clamp than the strip is long")
     check_source(test, cell_size(test["length_m"], cells))
