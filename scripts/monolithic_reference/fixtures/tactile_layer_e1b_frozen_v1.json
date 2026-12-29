@@ -12,8 +12,8 @@
     "thickness_m": 0.005,
     "young_pa": 500000.0,
     "density_kg_m3": 1000.0,
-    "layers": 4,
-    "cell_m": 0.0006,
+    "layers": 6,
+    "cell_m": 0.0003,
     "fine_half_width_m": 0.006,
     "growth": 1.5,
     "half_width_m": 0.02
