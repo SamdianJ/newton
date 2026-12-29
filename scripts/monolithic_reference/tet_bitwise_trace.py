@@ -79,7 +79,8 @@ Stage P13 (cloth) adds opt-in scenes, traced only when named: ``cloth-<case>`` r
 t = 0 over its full length on CUDA in both precisions, and ``cloth-stack-small`` also on CPU. Each step record's
 activity counts active cloth and shape contacts, stopped steps, linear retries and rejected trials; a scene whose
 ``CLOTH_ACTIVITY`` is not reached is INACTIVE (a trace of the sphere stack that ends before its first stopped step
-does not test one). A cloth trace ends after its first rolled-back step, like a rigid one.
+does not test one). The sheets that fall or hang end after their first rolled-back step, like a rigid trace; the step
+of ``cloth-pair`` and ``cloth-self-fold`` raises there instead, so their trace goes on and ``compare`` gives ERRORS.
 
 Steps: 100 per configuration by default, the fixture window length (200) for the fixed
 windows. ``--steps`` sets every configuration, ``--scene-steps`` one scene. Only the inputs
@@ -1070,6 +1071,8 @@ def compare(a, b, allowed_stats=()):
     ``allowed_stats`` names Stats fields whose acknowledged change (a renamed report, a counter that was never
     filled) is listed under ``stats_allowed_to_differ`` with the steps it differs on and its distinct value pairs,
     and not compared; every other record field still is. Only the fields of ``ACKNOWLEDGED_STATS`` may be listed.
+
+    ``stopped_at_rollback`` names the step at which a trace ended early: the verdict covers no step after it.
     """
     allowed_stats = set(allowed_stats)
     if allowed_stats - set(ACKNOWLEDGED_STATS):
@@ -1136,6 +1139,8 @@ def compare(a, b, allowed_stats=()):
                 if listed_stats:
                     verdict["stats_allowed_to_differ"] = listed_stats
                 break
+        if x.get("stopped_at_rollback") or y.get("stopped_at_rollback"):
+            verdict["stopped_at_rollback"] = {"a": x.get("stopped_at_rollback"), "b": y.get("stopped_at_rollback")}
         listed = candidate_listing(x["records"]), candidate_listing(y["records"])
         if any(listed):
             # Listed, never compared: S-008 changes the candidate counts on purpose.

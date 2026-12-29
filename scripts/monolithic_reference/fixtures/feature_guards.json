@@ -3679,6 +3679,7 @@
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cpu",
      "TestMonolithicStateChecks.test_values_come_back_exactly_cpu",
      "TestPairRecords.test_compare_lists_candidate_counts_and_compares_pairs_and_pool",
+     "TestPairRecords.test_compare_names_the_step_where_a_trace_ended_early",
      "TestPairRecords.test_pairs_digest_sees_one_bit_and_the_sign_of_zero",
      "TestPerfBreakdown.test_evaluate_is_split_by_iterate",
      "TestPerfBreakdown.test_missing_scope_raises",

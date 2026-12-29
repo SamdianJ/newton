@@ -73,6 +73,14 @@ class TestPairRecords(unittest.TestCase):
             changed = report(record(**{field: "other"}))
             verdict = trace.compare(a, changed)["rigid-box-drop/cpu/fp64"]
             self.assertEqual((verdict["verdict"], verdict["fields"]), ("DIFFERENT", [field]))
+            self.assertNotIn("stopped_at_rollback", verdict)
+
+    def test_compare_names_the_step_where_a_trace_ended_early(self):
+        """The verdict of traces that end at a rolled-back step covers no step after it, and says so."""
+        a, whole = report(record()), report(record())
+        a["scenes"]["rigid-box-drop/cpu/fp64"]["stopped_at_rollback"] = 1
+        for b, ends in ((a, {"a": 1, "b": 1}), (whole, {"a": 1, "b": None})):
+            self.assertEqual(trace.compare(a, b)["rigid-box-drop/cpu/fp64"]["stopped_at_rollback"], ends)
 
 
 class TestRigidTraceScenes(unittest.TestCase):
