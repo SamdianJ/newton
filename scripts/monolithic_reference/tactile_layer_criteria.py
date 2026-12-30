@@ -237,6 +237,8 @@ def record_problems(run):
     if counts["HARD_FAILURE"] != (summary.get("status") == "HARD_FAILURE") and rows:
         problems.append(f"{counts['HARD_FAILURE']} hard failure rows in a {summary.get('status')} run")
     ramp, hold, loads = int(recipe["ramp_steps"]), int(recipe["hold_steps"]), spec["loads_n"]
+    if any(type(r.get("step")) is not int or not 1 <= r["step"] <= planned_steps(recipe, spec) for r in rows):
+        return [*problems, "a step row lies outside the load schedule"]
     if any(not np.isclose(r.get("load_n", np.nan), scheduled_load(loads, ramp, hold, r["step"])) for r in rows):
         problems.append("a step row carries another load than the schedule")
     if run.frames is None:
@@ -248,6 +250,8 @@ def record_problems(run):
         problems.append("a frame has a non-finite value")
     if run.frames["joint_q"][0, 0] != 0:
         problems.append("the indenter does not start at its Model position")
+    if np.any(run.frames["joint_qd"][0] != 0):
+        problems.append("the indenter does not start at rest")
     if spec.get("target", "gel") == "plane":
         if len(run.samples) != published // (ramp + hold):
             problems.append(f"{len(run.samples)} contact records for {published // (ramp + hold)} finished holds")
@@ -259,6 +263,8 @@ def record_problems(run):
                 or not (np.isfinite(force).all() and np.isfinite(normal).all())
             ):
                 problems.append(f"contact record {k} is empty or not finite")
+            elif force.min() < 0:
+                problems.append(f"contact record {k} has a pulling normal force of {force.min():.3g} N")
     elif run.topology is not None:
         x, rest, fixed = run.frames["x"], run.topology["rest_positions"], np.asarray(run.topology["fixed"], bool)
         if not np.array_equal(x[0], rest):
@@ -471,7 +477,11 @@ def _same_setup(run, other):
     for key in ("precision", "device", "graph", "max_steps"):
         if run.manifest["arguments"].get(key) != other.manifest["arguments"].get(key):
             return key
-    return None
+    versions = [
+        {key: value for key, value in (r.manifest.get("environment") or {}).items() if key != "newton"}
+        for r in (run, other)
+    ]
+    return None if versions[0] == versions[1] else f"environment: {versions[0]} and {versions[1]}"
 
 
 def control_faults(run, wanted, results, missing):
@@ -482,6 +492,18 @@ def control_faults(run, wanted, results, missing):
     allowed = {wanted["gate"], *wanted.get("also", [])}
     faults += [f"{key} fails as well" for key, gate in results.items() if not gate["pass"] and key not in allowed]
     return faults or ([] if wanted["gate"] in results else [f"no gate {wanted['gate']}"])
+
+
+def check_pairs(recipe, gates):
+    """Raise unless every judged variant with a stiffness table names the variant whose travel it must reproduce."""
+    variants, rules = recipe.get("variants") or {}, gates.get("same_travel") or {}
+    for name, spec in variants.items():
+        if spec.get("report_only") or not (spec.get("features") or {}).get("stiffness_table"):
+            continue
+        if name not in rules:
+            raise ValueError(f"The gates compare the travel of {name} with no other variant (same_travel)")
+        if rules[name]["as"] not in variants or rules[name]["as"] == name:
+            raise ValueError(f"same_travel compares {name} with {rules[name]['as']!r}, not another variant")
 
 
 def paired_travel(per_run, gates):
@@ -526,11 +548,19 @@ def judge_controls(controls, runs, gates_path, gates, reference, scene):
                 problems.append(("CONTROL_PASSES", f"{key} passes without {feature} ({gate['value']:.4g})"))
             elif key == "side_share" and gate["value"] < float(gates["active_side_share"]):
                 problems.append(("INACTIVE_CONTROL", f"the wall carries only {gate['value']:.4g} of the force"))
+            elif key == "side_share":
+                # What the wall carries is missing under the flat face, which sinks in less by the same share.
+                for level in levels:
+                    if abs(level["depth_error"] + level["side_share"]) > float(gates["depth"][name]):
+                        text = f"the wall carries {level['side_share']:.2%} and the depth is off by {level['depth_error']:+.2%}"
+                        problems.append(("WRONG_CONTROL", f"at {level['load_n']} N {text}"))
             elif key == "depth":
                 error = max((level["depth_error"] for level in levels), key=abs)
                 if np.sign(error) != DIRECTIONS[wanted["direction"]]:
                     text = f"without {feature} the press is off by {error:+.2%}, not too {wanted['direction']}"
                     problems.append(("WRONG_CONTROL", text))
+        if run.manifest["arguments"].get("graph") and not graph_replay_growth(run.steps)[0]:
+            reasons.append(f"control {run.directory.name}: the step rows show no growing replays of captured graphs")
         refusals += problems
         records.append(record)
     for run in unused:
@@ -553,6 +583,7 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
         raise ValueError(f"{reference_path} is not a {REFERENCE_SCHEMA} table")
     first, evaluator = runs[0].manifest, evaluator_identity()
     recipe, refusals, reasons = first.get("recipe") or {}, [], []
+    check_pairs(recipe, gates)
     for run in runs:
         if (run.manifest.get("recipe") or {}).get("scene") != scene:
             refusals.append(("WRONG_SCENE", f"{run.directory} is not an {scene} run"))
