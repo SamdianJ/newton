@@ -718,10 +718,10 @@ Nearly incompressible tetrahedral bodies
 A linear tet has one volume change per element, more constraints than a mesh has
 free vertices, so a body with a Poisson's ratio near 0.5 is too stiff: a 5 mm
 silicone pad with four elements through its thickness sinks 18 % too little under
-a sphere at a ratio of 0.49. ``tet_volume_average=True`` evaluates the quadratic
-volumetric energy once per vertex, from the volume-weighted mean of the volume
-changes of the elements around it, instead of once per element. The rest of the
-energy and the det F guard stay with the element.
+a sphere at a ratio of 0.49. With ``tet_volume_average=True`` the bulk modulus acts
+once per vertex, on the volume-weighted mean of the volume changes of the elements
+around it, instead of once per element. The rest of the energy and the det F guard
+stay with the element.
 
 The option needs ``material_model="smith_log_stabilized"`` and is off by default.
 Only elements with the same material constants share a mean, so neither do two

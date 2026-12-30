@@ -305,7 +305,7 @@ def acceptance_problems(run):
 
 
 class Gel:
-    """Elastic forces of the slab with the Smith energy, the volume ratio per tet or averaged at the nodes."""
+    """Elastic forces of the slab with the Smith energy, the bulk modulus acting on each tet or on nodal averages."""
 
     def __init__(self, topology, averaged):
         rest = np.asarray(topology["rest_positions"], float)
@@ -314,7 +314,7 @@ class Gel:
         self.volume, inverse = np.linalg.det(edges) / 6, np.linalg.inv(edges)
         self.gradient = np.concatenate([-inverse.sum(1, keepdims=True), inverse], 1)
         mu, lam = (np.asarray(topology[k], float) for k in ("tet_mu", "tet_lambda"))
-        self.mu, self.mu_hat, self.lam_hat, self.count = mu, 4 * mu / 3, lam + 5 * mu / 6, len(rest)
+        self.mu, self.mu_hat, self.bulk, self.count = mu, 4 * mu / 3, lam + 2 * mu / 3, len(rest)
         self.fixed = np.asarray(topology["fixed"], bool)
 
     def determinants(self, x):
@@ -325,14 +325,15 @@ class Gel:
         """Internal force [N] on every vertex (the gradient of the energy)."""
         f, det = self.determinants(x)
         cofactor = np.stack([np.cross(f[:, :, i], f[:, :, j]) for i, j in ((1, 2), (2, 0), (0, 1))], 2)
-        change = det - 1
+        own = change = det - 1
         if self.averaged:
             quarter = np.repeat(self.volume / 4, 4)
             nodal = np.bincount(self.tets.ravel(), quarter * np.repeat(change, 4), self.count)
             nodal /= np.bincount(self.tets.ravel(), quarter, self.count)
             change = nodal[self.tets].mean(1)
         scale = self.mu_hat * (1 - 1 / ((f**2).sum((1, 2)) + 1))
-        stress = scale[:, None, None] * f + (self.lam_hat * change - self.mu)[:, None, None] * cofactor
+        pressure = self.bulk * change + self.mu * (own / 6 - 1)
+        stress = scale[:, None, None] * f + pressure[:, None, None] * cofactor
         force = np.zeros((self.count, 3))
         np.add.at(force, self.tets, self.volume[:, None, None] * np.einsum("eij,eaj->eai", stress, self.gradient))
         return force

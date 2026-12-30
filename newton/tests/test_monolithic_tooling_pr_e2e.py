@@ -528,6 +528,8 @@ class TestFeatureSwitches(unittest.TestCase):
             travels[name] = details["levels"][0]["depth_m"]
             self.assertAlmostEqual(values["depth"], abs(travels[name] / 4.0e-4 - 1), places=12)
             self.assertEqual((values["hard_failures"], values["stopped_steps"]), (0, 0))
+            rows = [json.loads(line) for line in (folder / name / "steps.jsonl").read_text().splitlines()]
+            self.assertLessEqual(values["min_det_f"], min(row["min_det_f"] for row in rows))
             options[name] = json.loads((folder / name / "manifest.json").read_text())["solver_options"]
         return travels, options
 
@@ -555,6 +557,17 @@ class TestFeatureSwitches(unittest.TestCase):
             self.assertGreater(travels["on"], 1.1 * travels["off"])
             with self.assertRaisesRegex(ValueError, "over 5 steps, the recipe has E1 over 6"):
                 run_pr_e2e._tactile_layer({**case, "steps": 5}, tmp / "short", "cpu", {})
+            # Against a depth of 0.1 mm the same control is too deep, which is no evidence of locking.
+            path = Path(case["reference"])
+            reference = json.loads(path.read_text())
+            reference["rows"][0]["depth_m"] = 1.0e-4
+            path.write_text(json.dumps(reference))
+            with self.assertRaisesRegex(ValueError, "the control is not shallow"):
+                run_pr_e2e._tactile_layer(case, tmp / "deep", "cpu", {"without": ["volume_average"]})
+            reference["rows"][0]["own_error"] = 0.5
+            path.write_text(json.dumps(reference))
+            with self.assertRaisesRegex(ValueError, "INACCURATE_REFERENCE"):
+                run_pr_e2e._tactile_layer(case, tmp / "inaccurate", "cpu", {})
             with (
                 mock.patch.object(run_tactile_layer, "main", broken),
                 self.assertRaisesRegex(ValueError, "BROKEN_RECORD"),

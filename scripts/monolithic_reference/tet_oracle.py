@@ -97,7 +97,7 @@ class TetOracle:
         parts = [0.5 * d @ self.mass @ d / dt**2, 0.0, -grav @ delta, -forces.ravel() @ delta]
         averages = self.volume_averages(x) if self.volume_average else {}
         for (_, mu, lam), (volume, average, gradient) in averages.items():
-            modulus = lam + 5 * mu / 6
+            modulus = lam + 2 * mu / 3
             parts[1] += volume * modulus / 2 * average**2
             r += volume * modulus * average * gradient
             h += volume * modulus * np.outer(gradient, gradient)
@@ -106,10 +106,10 @@ class TetOracle:
             volume = 1 / (6 * np.linalg.det(pose))
             mu, lam = params[:2]
             if self.volume_average:
-                # Without the quadratic volume term; its second derivative keeps the element's cofactor derivative.
+                # Without the bulk modulus; its second derivative keeps the element's cofactor derivative.
                 mean = np.mean([averages[(vertex, mu, lam)][1] for vertex in ids])
-                e, stress, raw = material(f, mu, -5 * mu / 6, True)
-                raw = raw + (lam + 5 * mu / 6) * mean * cofactor(f)[1]
+                e, stress, raw = material(f, mu, -2 * mu / 3, True)
+                raw = raw + (lam + 2 * mu / 3) * mean * cofactor(f)[1]
             else:
                 e, stress, raw = material(f, mu, lam, self.smith)
             gradients = np.vstack((-pose.sum(axis=0), pose))

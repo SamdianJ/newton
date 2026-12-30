@@ -898,8 +898,9 @@ class TestMonolithicTactileLayerTools(unittest.TestCase):
                         np.add.at(row, gel.tets, (value / 4)[:, None])
                     volumetric = share[1] ** 2 / share[0]
                 invariant = (f**2).sum((1, 2))
-                shear = gel.mu_hat / 2 * (invariant - 3 - np.log((invariant + 1) / 4)) - gel.mu * change
-                return (gel.volume * shear).sum() + gel.lam_hat[0] / 2 * volumetric.sum()
+                shear = gel.mu_hat / 2 * (invariant - 3 - np.log((invariant + 1) / 4))
+                shear += gel.mu * (change**2 / 12 - change)
+                return (gel.volume * shear).sum() + gel.bulk[0] / 2 * volumetric.sum()
 
             force = gel.forces(x)
             for _ in range(3):

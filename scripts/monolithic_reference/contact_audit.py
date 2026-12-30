@@ -366,11 +366,12 @@ def _contact_at(run, frame, start, dt, *, sparse=False, frozen=None, allow_taint
     result = run._linear.finalize_assembly(generation=generation)
     if result.status != MonolithicLinearStatus.SUCCESS:
         raise ValueError("Contact audit assembly failed")
-    tangent = (
-        _sparse_bsr(run._linear.k_global_scalar_bsr)
-        if sparse
-        else run._linear.densify_for_test(generation=generation).raw_matrix
-    )
+    # The assembled matrix alone: a material operator still holds the tangent of the last material assembly.
+    tangent = _sparse_bsr(run._linear.k_global_scalar_bsr)
+    if not sparse:
+        dense = np.zeros(tangent["shape"])
+        dense[tangent["row"], tangent["column"]] = tangent["value"]
+        tangent = dense
     c.publish(state)
     static = np.zeros((run.model.shape_count, 6))
     bodies = run.model.shape_body.numpy()

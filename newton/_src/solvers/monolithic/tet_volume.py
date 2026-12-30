@@ -5,22 +5,26 @@
 
 A linear tetrahedron has one volume change per element, more constraints than a
 mesh has free vertices: near Poisson's ratio 1/2 the elements lock and the solid
-is too stiff. With averaging the quadratic volumetric energy is evaluated once
-per vertex instead,
+is too stiff. With averaging the volumetric energy of the bulk modulus
+``k = lambda + 2 mu / 3`` is evaluated once per vertex instead,
 
-    E = sum_n V_n lambda_hat / 2 dbar_n^2,   dbar_n = sum_e w_ne d_e,   w_ne = (V_e / 4) / V_n,
+    E = sum_n V_n k / 2 dbar_n^2,   dbar_n = sum_e w_ne d_e,   w_ne = (V_e / 4) / V_n,
 
 with ``d_e = det F_e - 1`` and ``V_n`` a quarter of the volume of the elements at
-the vertex. Everything else of the Smith energy, ``-mu d_e`` included, stays with
-the element, and so does the check of its ``det F``. Elements of different
-material constants never share an average.
+the vertex. The rest of the Smith energy, ``mu / 12 d_e^2 - mu d_e`` included,
+stays with the element, and so does the check of its ``det F``. Elements of
+different material constants never share an average.
 
-The element kernels run unchanged on constants whose ``lambda_hat`` is zero
-(:attr:`VolumeAverage.materials`). The volumetric stress of an element is
-``lambda_hat`` times the mean of its four averages; its geometric stiffness joins
-the element Hessian before the projection. The remaining tangent
+The element kernels run unchanged on the constants ``mu, -2 mu / 3``
+(:attr:`VolumeAverage.materials`), a material without bulk modulus. Leaving it
+less, such as no quadratic volume term at all, would make every element
+indefinite at rest, and the projection would then spoil the tangent where Newton
+converges. The volumetric stress of an element is ``k`` times the mean of its four
+averages; its geometric stiffness joins the element Hessian before the
+projection, which still clamps elements under pressure as without averaging. The
+remaining tangent
 
-    K = sum_n lambda_hat V_n b_n b_n^T,   b_n = d dbar_n / dx,
+    K = sum_n k V_n b_n b_n^T,   b_n = d dbar_n / dx,
 
 couples every pair of vertices around a vertex. Only its 3x3 diagonal blocks are
 assembled, where scaling and preconditioners see them; :class:`VolumeOperator`
@@ -176,7 +180,7 @@ def _prepare_elements(
     valid: wp.array[int],
     gradients: wp.array[Any],
 ):
-    """Write each element's stress, nodal Hessian without the volumetric rank-one part, and volume gradients."""
+    """Write each element's stress, nodal Hessian without the averages' rank-one part, and volume gradients."""
     e = wp.tid()
     ok, stress, raw = _elastic_state(e, 1, guard, positions, indices, poses, materials, energy, min_det, flags, True)
     valid[e] = int(ok)
@@ -220,7 +224,7 @@ def _gather_gradients(
     gradients: wp.array[Any],
     values: wp.array[Any],
 ):
-    """Write ``sqrt(lambda_hat V_n) d dbar_n / dx_j`` of each pair (n, j) of vertices around a vertex."""
+    """Write ``sqrt(k V_n) d dbar_n / dx_j`` of each pair (n, j) of vertices around a vertex."""
     k = wp.tid()
     total = values.dtype()
     for i in range(offsets[k], offsets[k + 1]):
@@ -331,12 +335,13 @@ class VolumeAverage:
         self.device, self.dtype, self.physics, self.mapping = device, dtype, physics, mapping
         indices, materials = physics.indices.numpy(), physics.materials.numpy()
         self.element_count = len(indices)
-        # lambda_hat = lambda + 5 mu / 6 of these constants is zero in FP32 and about 1e-8 mu in FP64; the average
-        # takes the rest, so that both together have the full modulus.
+        # The elements keep lambda = -2 mu / 3 as rounded to FP32; the averages take the exact rest.
         remainder = materials.copy()
-        remainder[:, 1] = -(np.float32(5) * materials[:, 0] / np.float32(6))
+        remainder[:, 1] = -(np.float32(2) * materials[:, 0] / np.float32(3))
         self.materials = wp.array(remainder, dtype=float, device=device)
         modulus = materials[:, 1].astype(native) - remainder[:, 1].astype(native)
+        if np.any(modulus < 0):
+            raise ValueError("tet_volume_average requires a nonnegative bulk modulus lambda + 2 mu / 3")
         # A vertex has one average per distinct pair of material constants among its elements.
         _, material = np.unique(materials[:, :2], axis=0, return_inverse=True)
         key = material.reshape(-1, 1).astype(np.int64) * physics.model.particle_count + indices

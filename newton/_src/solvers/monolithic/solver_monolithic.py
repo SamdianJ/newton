@@ -223,6 +223,10 @@ class SolverMonolithic(SolverBase):
     ``get_tet_contact_diagnostics``; the checkpoint schema version is the
     one without tet contact plus 200.
 
+    ``tet_volume_average`` lets the bulk modulus of Smith tets act once per vertex, on the volume-weighted mean of
+    the volume changes around it, which keeps nearly incompressible bodies from locking. It is off by default and
+    part of the checkpoint identity. A body whose bulk modulus ``lambda + 2 mu / 3`` is negative is refused.
+
     ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
     same-tree pairs. By default these faces use 12 triangles with three samples each.
 

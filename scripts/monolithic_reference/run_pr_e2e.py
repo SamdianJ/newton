@@ -322,7 +322,7 @@ def _tactile_layer(case, run_dir, device, off):
     the end of its hold, measured by tactile_layer_criteria.evaluate_run (travel against the reference solution, force
     balance, settling, det F, side share). The negative control leaves out the features ``feature_off`` names in
     ``without``. A record that disagrees with itself, with the recipe or with the solver's own report of its options
-    is an error."""
+    is an error, as is a control whose depth is off to the other side than the frozen gates expect."""
     from scripts.monolithic_reference import run_tactile_layer  # noqa: PLC0415
     from scripts.monolithic_reference import tactile_layer_criteria as criteria  # noqa: PLC0415
 
@@ -350,9 +350,20 @@ def _tactile_layer(case, run_dir, device, off):
         if broken:
             raise ValueError(f"tactile-layer case {case['id']}: {broken}")
         gates, reference = (json.loads((ROOT / case[key]).read_text()) for key in ("gates_file", "reference"))
+        broken = criteria.reference_problems(run, gates, reference)
+        if broken:
+            raise ValueError(f"tactile-layer case {case['id']}: {broken}")
         result, levels, missing = criteria.evaluate_run(run, gates, reference)
         values.update({name: gate["value"] for name, gate in result.items() if name != "stopped"})
+        solver_det = solver_min_det_f(run.steps, published)  # of every step, not only of the stored frames
+        if solver_det is not None and _number(values.get("min_det_f")):
+            values["min_det_f"] = min(values["min_det_f"], solver_det)
         details.update(levels=levels, missing=missing, step_seconds=run.summary["step_seconds"])
+        for wanted in gates["controls"].get(case["scene"], ()):
+            if [wanted["without"]] == without and wanted["variant"] == case["variant"] and "direction" in wanted:
+                sign = criteria.DIRECTIONS[wanted["direction"]]
+                if any(level["depth_error"] * sign <= 0 for level in levels):
+                    raise ValueError(f"tactile-layer case {case['id']}: the control is not {wanted['direction']}")
     return published, values, details
 
 

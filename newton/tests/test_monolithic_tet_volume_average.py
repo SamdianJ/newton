@@ -29,29 +29,34 @@ from newton._src.solvers.monolithic.tet_volume import VolumeOperator
 from newton.tests.test_monolithic_tet_multibody import make_solver, tet_builder
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tactile_layer_scenes import gel_slab
-from scripts.monolithic_reference.tet_oracle import TetOracle
+from scripts.monolithic_reference.tet_oracle import TetOracle, cofactor
 from scripts.monolithic_reference.tet_stress_scenes import lame, soft_mesh_builder, tet_volumes, twisting_beam
 
 YOUNG, POISSON, DENSITY, DT = 5e5, 0.49, 1000.0, 0.01
 SMITH = "smith_log_stabilized"
 
 
-def block(device, *, cells=2, layers=2, size=2e-3, fixed=False, split=False, gravity=(0.0, 0.0, 0.0)):
-    """A slab of ``cells x cells x layers`` cubes of edge ``size`` [m]; ``split`` softens the half x < 0."""
+def block(device, *, cells=2, layers=2, size=2e-3, fixed=False, split=False, gravity=(0.0, 0.0, 0.0), even=False):
+    """A slab of ``cells x cells x layers`` cubes of edge ``size`` [m]; ``split`` softens the half x < 0.
+
+    The rest vertices are shifted, so that the volumes of the tets at a vertex differ and a weight matters; an
+    ``even`` slab keeps its cubes."""
     half = 0.5 * cells * size
     points, tets = gel_slab(
         {"cell_m": size, "fine_half_width_m": half, "growth": 1.5, "half_width_m": half, "thickness_m": layers * size},
         layers,
     )
+    soft_half = points[tets, 0].mean(axis=1) < 0
+    held = points[:, 2] < points[:, 2].min() + 1e-9 if fixed else np.zeros(len(points), dtype=bool)
+    if not even:
+        points = points + 0.15 * size * np.random.default_rng(7).uniform(-1, 1, points.shape)
+        points = points.astype(np.float32).astype(np.float64)
     mu, lam = lame(YOUNG, POISSON)
     builder = soft_mesh_builder(points, tets, density=DENSITY, mu=mu, lam=lam, gravity=gravity)
     if split:
-        soft = lame(0.3 * YOUNG, 0.45)
-        for e, x in enumerate(points[tets, 0].mean(axis=1)):
-            if x < 0:
-                builder.tet_materials[e] = (*soft, 0.0)
+        for e in np.flatnonzero(soft_half):
+            builder.tet_materials[e] = (*lame(0.3 * YOUNG, 0.45), 0.0)
     mass = np.bincount(tets.ravel(), np.repeat(DENSITY * tet_volumes(points, tets) / 4, 4))
-    held = points[:, 2] < points[:, 2].min() + 1e-9 if fixed else np.zeros(len(points), dtype=bool)
     builder.particle_mass[:] = np.where(held, 0.0, mass).tolist()
     return builder.finalize(device=device), points, tets, held
 
@@ -59,7 +64,7 @@ def block(device, *, cells=2, layers=2, size=2e-3, fixed=False, split=False, gra
 def deformed(points, held, *, amplitude=0.06, seed=3):
     """Vertices moved by a part of the edge length, so that neighboring elements swell and shrink."""
     rng = np.random.default_rng(seed)
-    edge = np.linalg.norm(points[1] - points[0])
+    edge = 2e-3
     out = points @ np.array([[1.05, 0.04, 0], [0.01, 0.97, 0.03], [0, 0, 1.02]]).T
     out += amplitude * edge * rng.uniform(-1, 1, points.shape)
     out[held] = points[held]
@@ -155,7 +160,7 @@ def test_energy_and_forces(test, device):
             parts, residual, _ = evaluate(obj, positions, initial)
             test.assertEqual(int(obj.flags.numpy()[0]), 0)
             expected, expected_residual, _ = reference(obj, positions, initial)
-            # The FP32 constants leave the elements about 1e-8 mu of the volumetric modulus.
+            # The elements' modulus is rounded to FP32: about 1e-8 mu lies in the elements instead of the averages.
             rtol = 3e-9 if dtype == wp.float64 else 2e-4
             np.testing.assert_allclose(parts, [expected[0], expected[1], sum(expected[2:])], rtol=rtol, atol=1e-15)
             scale = np.abs(expected_residual).max()
@@ -181,7 +186,8 @@ def test_residual_is_the_energy_gradient(test, device):
 
 
 def test_tangent(test, device):
-    """The assembled part plus the operator is the oracle's tangent; near rest that is the residual's derivative."""
+    """The assembled part plus the operator is the oracle's tangent. At rest and under tension no element Hessian is
+    clamped, and it is the residual's derivative; elements left without the bulk modulus only just allow that."""
     for split, dtype in ((False, wp.float64), (True, wp.float64), (True, wp.float32)):
         with test.subTest(split=split, dtype=dtype):
             model, points, _, held = block(device, split=split, fixed=True)
@@ -204,18 +210,19 @@ def test_tangent(test, device):
     model, points, _, held = block(device, split=True, fixed=True)
     obj = objective(model)
     initial = model.particle_q.numpy().astype(np.float64)
-    positions = points @ np.diag([1.02, 1.015, 1.01])  # stretched: no element Hessian is clamped
-    positions[held] = initial[held]
-    assembled, operator, _, _ = tangent(obj, positions, initial)
     direction = np.where(held[:, None], 0.0, np.random.default_rng(1).standard_normal(points.shape))
     h = 1e-9
-    change = [evaluate(obj, positions + s * h * direction, initial)[1] for s in (1, -1)]
-    derivative = ((change[0] - change[1]) / (2 * h)).ravel()
-    exact = reference(obj, positions, initial)[2] @ direction[~held].ravel()
-    np.testing.assert_allclose(derivative, exact, rtol=0, atol=1e-5 * np.abs(exact).max())
-    clamped = np.abs(reference(obj, positions, initial, project=True)[2] - reference(obj, positions, initial)[2]).max()
-    product = (assembled + operator.dense()) @ direction[~held].ravel()
-    np.testing.assert_allclose(product, exact, rtol=0, atol=1e-9 * np.abs(exact).max() + clamped * 100)
+    for name, stretch in (("rest", (1.0, 1.0, 1.0)), ("tension", (1.008, 1.006, 1.004))):
+        with test.subTest(name):
+            positions = points @ np.diag(stretch)
+            positions[held] = initial[held]
+            assembled, operator, _, _ = tangent(obj, positions, initial)
+            change = [evaluate(obj, positions + s * h * direction, initial)[1] for s in (1, -1)]
+            derivative = ((change[0] - change[1]) / (2 * h)).ravel()
+            exact = reference(obj, positions, initial)[2] @ direction[~held].ravel()
+            np.testing.assert_allclose(derivative, exact, rtol=0, atol=1e-5 * np.abs(exact).max())
+            product = (assembled + operator.dense()) @ direction[~held].ravel()
+            np.testing.assert_allclose(product, exact, rtol=0, atol=3e-7 * np.abs(exact).max())
 
 
 def test_operator_products(test, device):
@@ -268,13 +275,26 @@ def test_rigid_motion_and_uniform_strain(test, device):
         results[average] = evaluate(obj, strained, strained)
     test.assertGreater(results[True][0][1], 1e-7)
     np.testing.assert_allclose(results[True][0], results[False][0], rtol=1e-6)
-    np.testing.assert_allclose(results[True][1], results[False][1], atol=1e-6 * np.abs(results[False][1]).max())
+    # The FP32 rest poses give each element its own deformation gradient to one roundoff.
+    np.testing.assert_allclose(results[True][1], results[False][1], atol=1e-5 * np.abs(results[False][1]).max())
+
+
+def averaged_operands(oracle, x):
+    """Per vertex the averaged stress forces of its elements summed without their signs."""
+    averages, out = oracle.volume_averages(x), np.zeros_like(x)
+    for ids, pose, (mu, lam) in zip(oracle.indices, oracle.poses, oracle.materials[:, :2], strict=True):
+        f = (x[ids[1:]] - x[ids[0]]).T @ pose
+        mean = np.mean([averages[(vertex, mu, lam)][1] for vertex in ids])
+        stress = abs((lam + 2 * mu / 3) * mean) * np.abs(cofactor(f)[0])
+        gradients = np.vstack((-pose.sum(axis=0), pose))
+        out[ids] += np.abs(gradients) @ stress.T / (6 * np.linalg.det(pose))
+    return out
 
 
 def test_rounding_covers_float32(test, device):
     """The FP32 residual varies between nearby iterates by less than 32 roundoffs of its magnitude.
 
-    Turned about a coordinate axis the terms of the cofactor cancel along it, so its net size would not cover them.
+    The magnitude counts the averaged stress, at least its forces summed without their signs.
     """
     model, points, _, held = block(device, fixed=True)
     c, s = np.cos(np.radians(30.0)), np.sin(np.radians(30.0))
@@ -298,19 +318,22 @@ def test_rounding_covers_float32(test, device):
                     magnitudes.append(found[wp.float32][2])
                 allowance = 32.0 * float(np.finfo(np.float32).eps) * np.max(magnitudes, axis=0)
                 test.assertLessEqual(float(np.max(np.ptp(errors, axis=0) / allowance)), 1.0)
+                least = averaged_operands(oracle_of(objectives[wp.float64], model), start.astype(np.float64))
+                test.assertGreater(float(least.max()), 0.0)
+                test.assertTrue(np.all(np.min(magnitudes, axis=0) >= (1 - 1e-3) * least[~held]))
 
 
 def test_materials_do_not_share_an_average(test, device):
     """Two materials side by side: the soft half's energy is that of the soft half alone."""
     model, points, tets, held = block(device, split=True)
     obj = objective(model, mass_mode="lumped")
-    shared = (np.abs(points[:, 0]) < 1e-9).sum()
+    soft = obj.physics.materials.numpy()[:, 0] < lame(0.5 * YOUNG, POISSON)[0]
+    shared = np.intersect1d(tets[soft], tets[~soft]).size
     test.assertEqual(obj.volume.node_count, len(points) + shared)
     positions = deformed(points, held)
     initial = model.particle_q.numpy().astype(np.float64)
     evaluate(obj, positions, initial)
     energy = obj._element_parts.numpy()[1]
-    soft = points[tets, 0].mean(axis=1) < 0
     ids, local = np.unique(tets[soft], return_inverse=True)
     builder = soft_mesh_builder(
         points[ids], local.reshape(-1, 4), density=DENSITY, mu=1.0, lam=1.0, gravity=(0.0, 0.0, 0.0)
@@ -332,7 +355,9 @@ def test_locking(test, device):
     found = {}
     for average in (False, True):
         for cells, layers in ((4, 2), (8, 4)):
-            model, points, tets, held = block(device, cells=cells, layers=layers, size=8e-3 / cells, fixed=True)
+            model, points, tets, held = block(
+                device, cells=cells, layers=layers, size=8e-3 / cells, fixed=True, even=True
+            )
             obj = objective(model, average=average)
             initial = model.particle_q.numpy().astype(np.float64)
             assembled, operator, _, _ = tangent(obj, initial, initial, dt=1e3)  # no inertia left

@@ -271,7 +271,7 @@ class TetObjective:
         element_tet=None,
         volume_average=False,
     ):
-        """``volume_average`` evaluates the quadratic volumetric energy per vertex (``tet_volume``).
+        """``volume_average`` lets the bulk modulus act on volume changes averaged per vertex (``tet_volume``).
 
         ``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
 
