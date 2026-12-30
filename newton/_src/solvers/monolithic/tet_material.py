@@ -24,8 +24,9 @@ mat99d = wp.types.matrix(shape=(9, 9), dtype=wp.float64)
 mat1212 = wp.types.matrix(shape=(12, 12), dtype=wp.float32)
 mat1212d = wp.types.matrix(shape=(12, 12), dtype=wp.float64)
 
-# Size of a cancelled operand of a stress term relative to a surviving one. The tolerance takes 32 eps of every
-# size; the few additions that form the cofactor and the invariant round with at most about 3 eps of their operands.
+# Size of a cancelled operand of a stress term relative to a surviving one. The tolerance takes 32 eps of every size;
+# the additions that form the cofactor and the invariant round with about 3 eps of their operands (5.5 eps at worst).
+# Measured over turned and stretched elements the residual moves by at most half of the tolerance.
 CANCELLED_SHARE = 0.125
 
 
@@ -252,7 +253,8 @@ def _cofactor_offset_size(h: Any):
     For a rotation about a coordinate axis the other two diagonal entries cancel
     the minor along that axis, so ``c1`` is near zero there although it rounds
     with ``h``. The entry ``h[a, a]`` that the trace adds and the transpose takes
-    away is left out: the stress has it as a term of its own.
+    away is left out: the shear stress has it as a term of its own, and the
+    identity next to ``c1`` covers it in the volumetric stress.
     """
     size = _abs_matrix(h)
     return wp.matrix_from_rows(

@@ -370,9 +370,11 @@ def moving_tet(spec, *, device, representation_ulps):
             )
 
 
-def _rotation(degrees):
-    """Rotation by ``degrees`` about (1, 1, 1): it turns every element and strains none."""
-    axis = np.ones(3) / np.sqrt(3.0)
+def _rotation(turn):
+    """Rotation by ``turn`` degrees about (1, 1, 1), or ``x30`` about a coordinate axis: it strains no element."""
+    named = isinstance(turn, str)
+    axis = np.eye(3)["xyz".index(turn[0])] if named else np.ones(3) / np.sqrt(3.0)
+    degrees = float(turn[1:]) if named else turn
     k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
     angle = np.radians(degrees)
     return np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * k @ k
@@ -383,8 +385,8 @@ def _rotations(spec):
     return (0.0, *spec.get("rotations", ()))
 
 
-def _rotated(name, degrees):
-    return f"{name}/rot{degrees:g}" if degrees else name
+def _rotated(name, turn):
+    return f"{name}/rot{turn if isinstance(turn, str) else format(turn, 'g')}" if turn else name
 
 
 def _tet_grid(nu, stretch, device, rotation=0.0):

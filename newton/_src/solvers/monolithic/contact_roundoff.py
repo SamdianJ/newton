@@ -149,7 +149,8 @@ def mesh_geometry_magnitude(field: Any, point: Any, point_magnitude: Any):
 
     Basis derivatives propagate coordinate arithmetic through B and B'. The
     B'' terms are needed for gradient sensitivity, not a contact Hessian.
-    These first-order estimates require a resolved grid coordinate. Exterior
+    ``smooth_query`` forms the coordinate in FP64, so its share here is an
+    overestimate. These first-order estimates require a resolved grid coordinate. Exterior
     extension and C1 Hermite fields are not qualified by this function.
     """
     value, gradient = type(point[0])(0.0), type(point)(0.0)

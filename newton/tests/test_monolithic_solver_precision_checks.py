@@ -63,6 +63,15 @@ REQUIRED = (
         for nu in ("0.3", "0.49", "0.499")
         for t in ("1", "1.2")
     ),
+    # P14 PR-01b: turned about a coordinate axis, where the cofactor's own terms cancel (noise failed at 4e45297c
+    # up to 11x).
+    *(
+        f"{family}/rot{r}"
+        for r in ("x30", "y30", "z30", "z90")
+        for nu in ("0.3", "0.49", "0.499")
+        for t in ("1", "1.2")
+        for family in (f"tet_noise/nu{nu}/stretch{t}", f"tet_resolution/nu{nu}/stretch{t}/strain0.0001")
+    ),
     *(f"shell_noise/nu{nu}/stretch{t}/rot{r}" for r in ("30", "90") for nu in ("0.3", "0.49") for t in ("1", "1.2")),
     *(
         f"shell_resolution/nu{nu}/stretch1/strain{s}/rot{r}"
