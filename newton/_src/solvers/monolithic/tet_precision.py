@@ -195,7 +195,7 @@ def _elements(
     cofactor = wp.identity(n=3, dtype=type(dt)) + c1
     # The step's rounding of d, plus the rounding of the stress terms, which
     # follow h (rotation included) rather than the possibly cancelled stress.
-    operands = _stress_operands(h, c1, d, mu, lam, material)
+    operands = _stress_operands(h, d, mu, lam, material)
     stress_bound = wp.matrix(shape=(3, 3), dtype=type(dt))
     scale = volume * _volumetric_modulus(mu, lam, material) * d_size
     for i in range(3):

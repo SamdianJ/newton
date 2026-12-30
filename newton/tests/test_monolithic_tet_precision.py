@@ -116,17 +116,34 @@ def test_rotated_rest_coverage(test, device):
     the size of the rotation and cancel to zero, so the rounding follows the
     terms, not the near-zero net force.
     """
+    _check_rotated_rest(test, device, axis=(1.0, 1.0, 1.0), degrees=90.0, displacement=1e-4, spread=1e-7)
+
+
+def test_axis_rotation_coverage(test, device):
+    """Cover the FP32 stress rounding of an element turned about a coordinate axis.
+
+    The cofactor's own terms cancel along the axis: a bound taken from the net
+    cofactor leaves the rows along it without any allowance, and a gel block that
+    a hinge turned by 30 degrees never met its tolerance (P14 control C).
+    """
+    for axis in np.eye(3):
+        with test.subTest(axis=axis.tolist()):
+            _check_rotated_rest(test, device, axis=axis, degrees=30.0, displacement=0.0, spread=1e-7)
+
+
+def _check_rotated_rest(test, device, *, axis, degrees, displacement, spread):
     model = build_model(device)
     rest = model.particle_q.numpy().astype(np.float64)
-    axis = np.ones(3) / np.sqrt(3.0)
+    axis = np.asarray(axis) / np.linalg.norm(axis)
     k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
-    rotation = np.eye(3) + k + k @ k  # 90 degrees about (1, 1, 1)
+    angle = np.radians(degrees)
+    rotation = np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * k @ k
     xn64 = rest @ rotation.T
     xn32 = xn64.astype(np.float32)
     free = model.particle_inv_mass.numpy() > 0
     rng = np.random.default_rng(0)
-    base = 1e-4 * rng.standard_normal(rest.shape)
-    steps = [(base + 1e-7 * rng.standard_normal(rest.shape)).astype(np.float32) for _ in range(16)]
+    base = displacement * rng.standard_normal(rest.shape)
+    steps = [(base + spread * rng.standard_normal(rest.shape)).astype(np.float32) for _ in range(16)]
     for step in steps:
         step[~free] = 0.0
     eps = float(np.finfo(np.float32).eps)
@@ -208,6 +225,7 @@ for _device in get_test_devices():
     add_function_test(TestTetPrecision, "test_native_objective", test_native_objective, devices=[_device])
     add_function_test(TestTetPrecision, "test_near_rest_displacement", test_near_rest_displacement, devices=[_device])
     add_function_test(TestTetPrecision, "test_rotated_rest_coverage", test_rotated_rest_coverage, devices=[_device])
+    add_function_test(TestTetPrecision, "test_axis_rotation_coverage", test_axis_rotation_coverage, devices=[_device])
     add_function_test(TestTetPrecision, "test_input_rejection", test_input_rejection, devices=[_device])
     if _device.is_cuda:
         add_function_test(TestTetPrecision, "test_graph_replay", test_graph_replay, devices=[_device])

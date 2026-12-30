@@ -24,6 +24,10 @@ mat99d = wp.types.matrix(shape=(9, 9), dtype=wp.float64)
 mat1212 = wp.types.matrix(shape=(12, 12), dtype=wp.float32)
 mat1212d = wp.types.matrix(shape=(12, 12), dtype=wp.float64)
 
+# Size of a cancelled operand of a stress term relative to a surviving one. The tolerance takes 32 eps of every
+# size; the few additions that form the cofactor and the invariant round with at most about 3 eps of their operands.
+CANCELLED_SHARE = 0.125
+
 
 @wp.func
 def _compute_rest_volume(inverse_rest: Any):
@@ -215,6 +219,12 @@ def _log_excess(y: Any):
 
 
 @wp.func
+def _abs_matrix(h: Any):
+    """Return the entrywise absolute value of a 3x3 matrix."""
+    return wp.matrix_from_cols(wp.abs(h[:, 0]), wp.abs(h[:, 1]), wp.abs(h[:, 2]))
+
+
+@wp.func
 def _abs_cross_columns(a: Any, b: Any):
     """Componentwise sum of the absolute products forming ``a x b``."""
     return type(a)(
@@ -232,6 +242,27 @@ def _cofactor_offset(h: Any):
         trace * wp.identity(n=3, dtype=type(h[0, 0]))
         - wp.transpose(h)
         + wp.matrix_from_cols(wp.cross(h[:, 1], h[:, 2]), wp.cross(h[:, 2], h[:, 0]), wp.cross(h[:, 0], h[:, 1]))
+    )
+
+
+@wp.func
+def _cofactor_offset_size(h: Any):
+    """Return the entrywise size of the terms that remain in ``_cofactor_offset``.
+
+    For a rotation about a coordinate axis the other two diagonal entries cancel
+    the minor along that axis, so ``c1`` is near zero there although it rounds
+    with ``h``. The entry ``h[a, a]`` that the trace adds and the transpose takes
+    away is left out: the stress has it as a term of its own.
+    """
+    size = _abs_matrix(h)
+    return wp.matrix_from_rows(
+        type(h[0])(size[1, 1] + size[2, 2], size[1, 0], size[2, 0]),
+        type(h[0])(size[0, 1], size[2, 2] + size[0, 0], size[2, 1]),
+        type(h[0])(size[0, 2], size[1, 2], size[0, 0] + size[1, 1]),
+    ) + wp.matrix_from_cols(
+        _abs_cross_columns(size[:, 1], size[:, 2]),
+        _abs_cross_columns(size[:, 2], size[:, 0]),
+        _abs_cross_columns(size[:, 0], size[:, 1]),
     )
 
 
@@ -258,10 +289,7 @@ def _volume_change(start: Any, step: Any):
     )
     change = type(start[0, 0])(0.0)
     size = type(start[0, 0])(0.0)
-    absolute_step = wp.matrix(shape=(3, 3), dtype=type(start[0, 0]))
-    for i in range(3):
-        for j in range(3):
-            absolute_step[i, j] = wp.abs(step[i, j])
+    absolute_step = _abs_matrix(step)
     step_cofactor_size = wp.matrix_from_cols(
         _abs_cross_columns(absolute_step[:, 1], absolute_step[:, 2]),
         _abs_cross_columns(absolute_step[:, 2], absolute_step[:, 0]),
@@ -314,29 +342,28 @@ def _volumetric_modulus(mu: Any, lam: Any, material: int):
 
 
 @wp.func
-def _stress_operands(h: Any, c1: Any, d: Any, mu: Any, lam: Any, material: int):
+def _stress_operands(h: Any, d: Any, mu: Any, lam: Any, material: int):
     """Return the entrywise size of the terms summed into the stress of ``_energy_stress_from``.
 
     For an element turned without strain the terms are of the size of the
     rotation in ``h`` and cancel to a near-zero stress, so they round with
-    their own size, not with the net stress.
+    their own size, not with the net stress. The same holds one level down:
+    ``c1`` and ``I_C - 3`` are themselves sums that cancel for a rotation.
+    What cancels inside them counts with ``CANCELLED_SHARE``.
     """
     identity = wp.identity(n=3, dtype=type(mu))
-    operands = wp.matrix(shape=(3, 3), dtype=type(mu))
-    if material == 1:
-        trace = h[0, 0] + h[1, 1] + h[2, 2]
-        excess = type(mu)(2.0) * trace + wp.ddot(h, h)
-        mh = type(mu)(4.0) * mu / type(mu)(3.0)
-        delta_a = mh * excess / (type(mu)(4.0) * (excess + type(mu)(4.0)))
-        for i in range(3):
-            for j in range(3):
-                operands[i, j] = wp.abs(delta_a) * (identity[i, j] + wp.abs(h[i, j]))
+    share = type(mu)(CANCELLED_SHARE)
+    size = _abs_matrix(h)
+    cofactor = _abs_matrix(_cofactor_offset(h)) + share * _cofactor_offset_size(h)
     volumetric = wp.abs(_volumetric_modulus(mu, lam, material) * d)
-    for i in range(3):
-        for j in range(3):
-            operands[i, j] += mu * (wp.abs(h[i, j]) + wp.abs(c1[i, j])) + volumetric * (
-                identity[i, j] + wp.abs(c1[i, j])
-            )
+    operands = mu * (size + cofactor) + volumetric * (identity + cofactor)
+    if material == 1:
+        two, four = type(mu)(2.0), type(mu)(4.0)
+        norm = wp.ddot(h, h)
+        excess = two * (h[0, 0] + h[1, 1] + h[2, 2]) + norm  # I_C - 3
+        excess_size = wp.abs(excess) + share * (two * (size[0, 0] + size[1, 1] + size[2, 2]) + norm)
+        mh = four * mu / type(mu)(3.0)
+        operands += mh * excess_size / (four * (excess + four)) * (identity + size)
     return operands
 
 

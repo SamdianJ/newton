@@ -280,6 +280,38 @@ def _mesh_reference(point, lower, inv_dx, dims, coefficients):
     return np.r_[value, gradient]
 
 
+def test_mesh_distance_resolution(test, device):
+    """The FP32 distance near a face reads the field to a few roundoffs of the coefficients around it, however far
+    the grid origin is. At 1e10 Pa/m the 0.4 nm that the rounded grid coordinate cost kept a flat punch on gel from
+    converging (P14 E1b: 56 steps at the Newton limit)."""
+    dims, cell = np.array([111, 111, 61]), 1.0e-4
+    lower = np.array([-5.5e-3, -5.5e-3, -5.0e-3], dtype=np.float32)
+    inv_dx = np.full(3, 1.0 / cell, dtype=np.float32)
+    # A B-spline of a linear function has its nodal values as coefficients: the distance to the face z = 0.
+    height = lower[2] + cell * (np.arange(dims[2] + 2) - 1)
+    coefficients = np.broadcast_to(height[:, None, None], tuple((dims + 2)[::-1])).astype(np.float32)
+    rng = np.random.default_rng(14)
+    points = np.c_[rng.uniform(-5e-3, 5e-3, (4000, 2)), rng.uniform(-1e-6, 1e-6, 4000)].astype(np.float32)
+    values = {}
+    for dtype, vector in ((wp.float32, wp.vec3), (wp.float64, wp.vec3d)):
+        field = _sdf_type(dtype)()
+        field.kind, field.dims = 2, wp.vec3i(dims)
+        field.lower, field.inv_dx = vector(lower), vector(inv_dx)
+        field.upper = vector(lower + (dims - 1) / inv_dx)
+        field.coefficients = wp.array(coefficients.ravel(), dtype=dtype, device=device)
+        output = wp.empty((len(points), 4), dtype=dtype, device=device)
+        wp.launch(
+            _mesh_samples,
+            len(points),
+            [field, wp.array(points, dtype=vector, device=device), output, wp.empty_like(output)],
+            device=device,
+        )
+        values[dtype] = output.numpy()[:, 0].astype(np.float64)
+    error = np.abs(values[wp.float32] - values[wp.float64])
+    nearby = 3 * cell
+    test.assertLess(error.max(), 4 * np.finfo(np.float32).eps * nearby)
+
+
 def test_mesh_magnitudes(test, device, dtype):
     native, vector = (np.float64, wp.vec3d) if dtype == wp.float64 else (np.float32, wp.vec3)
     rng = np.random.default_rng(901)
@@ -559,6 +591,10 @@ for _dtype, _suffix in ((wp.float32, "fp32"), (wp.float64, "fp64")):
         add_function_test(
             TestContactRoundoff, f"{_test.__name__}_{_suffix}", _test, devices=get_test_devices(), dtype=_dtype
         )
+
+add_function_test(
+    TestContactRoundoff, "test_mesh_distance_resolution", test_mesh_distance_resolution, devices=get_test_devices()
+)
 
 
 if __name__ == "__main__":

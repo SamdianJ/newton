@@ -94,14 +94,15 @@ def smooth_query(sdf: Any, point: Any):
         clamped[a] = wp.clamp(point[a], sdf.lower[a], sdf.upper[a])
         if point[a] < sdf.lower[a] or point[a] > sdf.upper[a]:
             mask[a] = type(point[0])(0.0)
-        f = (clamped[a] - sdf.lower[a]) * sdf.inv_dx[a]
+        f = (wp.float64(clamped[a]) - wp.float64(sdf.lower[a])) * wp.float64(sdf.inv_dx[a])
         cell[a] = wp.clamp(int(wp.floor(f)), 0, sdf.dims[a] - 2)
-        t[a] = f - type(point[0])(cell[a])
+        t[a] = type(point[0])(f - wp.float64(cell[a]))
     value, gradient, hessian = (
         type(point[0])(0.0),
         type(point)(type(point[0])(0.0)),
         wp.matrix(type(point[0])(0.0), shape=(3, 3)),
     )
+    total = wp.float64(0.0)
     for k in range(64):
         basis = wp.vec3i(k % 4, (k / 4) % 4, k / 16)
         index = cell
@@ -125,13 +126,14 @@ def smooth_query(sdf: Any, point: Any):
         if sdf.kind == 1:
             offset = ((index[2] * sdf.dims[1] + index[1]) * sdf.dims[0] + index[0]) * 8 + jet
         coefficient = sdf.coefficients[offset]
-        value += coefficient * w[0] * w[1] * w[2]
+        total += wp.float64(coefficient) * wp.float64(w[0]) * wp.float64(w[1]) * wp.float64(w[2])
         for a in range(3):
             b, c = (a + 1) % 3, (a + 2) % 3
             gradient[a] += coefficient * d[a] * w[b] * w[c]
             hessian[a, a] += coefficient * dd[a] * w[b] * w[c]
             hessian[a, b] += coefficient * d[a] * d[b] * w[c]
             hessian[a, c] += coefficient * d[a] * d[c] * w[b]
+    value = type(point[0])(total)
     delta = point - clamped
     length = wp.length(delta)
     if length > type(point[0])(0.0):
