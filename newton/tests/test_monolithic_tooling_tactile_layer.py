@@ -24,7 +24,7 @@ from scripts.monolithic_reference import feature_verdict, run_tactile_layer
 from scripts.monolithic_reference import tactile_layer_criteria as C
 from scripts.monolithic_reference import tactile_layer_scenes as scenes
 from scripts.monolithic_reference import tactile_reference as reference
-from scripts.monolithic_reference.tet_stress_scenes import lame
+from scripts.monolithic_reference.tet_stress_scenes import lame, tet_volumes
 
 FIXTURES = "scripts/monolithic_reference/fixtures"
 COMMITTED = Path(__file__).resolve().parents[2] / FIXTURES
@@ -48,7 +48,7 @@ COMMON = {
     "ramp_steps": 4,
     "hold_steps": 4,
     "gel": GEL,
-    "solver": {"normal_smoothing_m": 1.0e-6},
+    "solver": {"normal_smoothing_m": 1.0e-6, "newton_max_iterations": 30, "linear_max_iterations": 3000},
 }
 GATES = {
     "schema": "tactile-layer-gates/1",
@@ -57,17 +57,20 @@ GATES = {
     "min_det_f": 0.2,
     "settled": 1.0e-3,
     "balance": 1.0e-3,
-    "depth": {"soft": 0.05, "plane": 0.01},
+    "depth": {"soft": 0.05, "scalar": 0.05, "table": 0.05, "plane": 0.01},
     "side_share": 0.005,
     "active_side_share": 0.02,
     "reference_own_error": 1.0e-3,
+    "same_travel": {"table": {"as": "scalar", "limit": 1.0e-3}},
     "controls": {
-        "E1": [{"variant": "soft", "without": "volume_average", "gate": "depth"}],
-        "E1b": [{"variant": "plane", "without": "projected_area", "gate": "side_share"}],
+        "E1": [{"variant": "soft", "without": "volume_average", "gate": "depth", "direction": "shallow"}],
+        "E1T": [{"variant": "table", "without": "stiffness_table", "gate": "depth", "direction": "deep"}],
+        "E1b": [{"variant": "plane", "without": "projected_area", "gate": "side_share", "also": ["depth"]}],
     },
 }
 NAMES = {
     "E1": "tactile_layer_e1_frozen_v1",
+    "E1T": "tactile_layer_e1t_frozen_v1",
     "E1b": "tactile_layer_e1b_frozen_v1",
     "gates": "tactile_layer_gates_frozen_v1",
     "reference": "tactile_layer_reference_frozen_v1",
@@ -77,6 +80,9 @@ NAMES = {
     "other-reference": "tactile_layer_reference_frozen_v2",
     "rough-reference": "tactile_layer_reference_frozen_v3",
     "loose": "loose_gates",
+    "no-control": "tactile_layer_gates_frozen_v4",
+    "no-direction": "tactile_layer_gates_frozen_v5",
+    "all-reported": "tactile_layer_e1_frozen_v2",
 }
 
 
@@ -87,12 +93,16 @@ def _sha(data):
 def _slab_topology(spec):
     points, tets = scenes.gel_slab(GEL, spec.get("layers", GEL["layers"]))
     mu, lam = lame(GEL["young_pa"], spec["poisson"])
+    fixed = points[:, 2] < -GEL["thickness_m"] + 1e-9
+    lumps = np.repeat(GEL["density_kg_m3"] * tet_volumes(points, tets) / 4, 4)
+    mass = np.where(fixed, 0.0, np.bincount(tets.ravel(), lumps))
     return {
         "rest_positions": points,
         "tet_indices": tets,
         "tet_mu": np.full(len(tets), mu),
         "tet_lambda": np.full(len(tets), lam),
-        "fixed": points[:, 2] < -GEL["thickness_m"] + 1e-9,
+        "particle_mass": mass,
+        "fixed": fixed,
     }
 
 
@@ -108,13 +118,16 @@ def _recipes():
     topology = _slab_topology(soft)
     load = C.Gel(topology, True).base_reaction(_compressed(topology["rest_positions"], STRAIN))
     soft["loads_n"] = [load]
+    ball = {**COMMON, "indenter": {"kind": "ball", "radius_m": 0.01, "mass_kg": 0.1}}
+    table = {**soft, "features": {"volume_average": True, "stiffness_table": True}}
+    table["stiffness_table"] = {"default_pa_m": 1.0e8}
     return {
         "E1": {
-            **COMMON,
+            **ball,
             "scene": "E1",
-            "indenter": {"kind": "ball", "radius_m": 0.01, "mass_kg": 0.1},
             "variants": {"soft": soft, "soft-3layers": {**soft, "layers": 3, "report_only": True}},
         },
+        "E1T": {**ball, "scene": "E1T", "variants": {"scalar": soft, "table": table}},
         "E1b": {
             **COMMON,
             "scene": "E1b",
@@ -149,6 +162,11 @@ class _Repo:
             }
             for name, spec in self.recipes["E1"]["variants"].items()
         ]
+        reported = copy.deepcopy(self.recipes["E1"])
+        reported["variants"]["soft"]["report_only"] = True
+        self.recipes["all-reported"] = reported
+        directionless = copy.deepcopy(GATES)
+        del directionless["controls"]["E1"][0]["direction"]
         table = {"schema": reference.SCHEMA, "rows": rows}
         other, rough = copy.deepcopy(table), copy.deepcopy(table)
         for row in other["rows"]:
@@ -164,6 +182,8 @@ class _Repo:
             "other-reference": other,
             "rough-reference": rough,
             "loose": GATES,
+            "no-control": {**GATES, "controls": {"E1B": GATES["controls"]["E1b"], "E1": []}},
+            "no-direction": directionless,
         }
         for key, value in files.items():
             self.path(key).write_text(json.dumps(value))
@@ -207,9 +227,13 @@ class _Repo:
             "features": features,
             "solver_options": {
                 "alignment_policy": options.get("alignment_policy", "guard"),
-                "contact_stiffness": options["contact_stiffness"],
+                "contact_stiffness": C._plain(options["contact_stiffness"]),
                 "tet_volume_average": options.get("tet_volume_average"),
                 "normal_smoothing": 1.0e-6,
+                "material_model": "smith_log_stabilized",
+                "friction_coefficient": 0.0,
+                "newton_max_iterations": 30,
+                "linear_max_iterations": 3000,
             },
         }
 
@@ -247,9 +271,13 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         if spec.get("target", "gel") == "gel":
             topology |= _slab_topology(spec)
             travel = [DEPTH * depth * load[s] / loads[-1] for s in steps]
+            native = np.float64 if arguments.get("precision") == "fp64" else np.float32
+            topology["rest_positions"] = topology["rest_positions"].astype(np.float32).astype(float)
             frames["x"] = np.stack(
                 [_compressed(topology["rest_positions"], STRAIN * load[s] / loads[-1]) for s in steps]
-            )
+            ).astype(native)
+            frames["x"][:, topology["fixed"]] = topology["rest_positions"][topology["fixed"]]
+            frames["x"][0] = topology["rest_positions"]
         else:
             points, faces = scenes.punch_mesh(0.005, 0.0)
             topology |= {"indenter_points": points, "indenter_faces": faces}
@@ -260,6 +288,7 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
                 normal = np.array([[0, 0, -1.0], [0, 0, -1.0], [1.0, 0, 0]])
                 samples.append({"normal_force": force, "normal": normal})
         frames["joint_q"] = -GAP - np.array(travel)[:, None]
+        frames["joint_q"][0] = 0.0
         rows = [
             {"step": s, "publication_status": "CONVERGED", "load_n": load[s], "contact_force_n": load[s]}
             | {"graph_captures": 2, "graph_replays": 2 + 3 * s}
@@ -302,6 +331,12 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         run = self.run_("E1b", "plane", side=side, **options)
         return C.evaluate("E1b", [run], self.repo.path("gates"), self.repo.path("reference"), control)
 
+    def judge_table(self, *, depth=1.0, control_depth=1.8, edit=None, names=("scalar", "table")):
+        control = [self.run_("E1T", "table", without=["stiffness_table"], depth=control_depth)]
+        options = {"scalar": {}, "table": {"depth": depth, "edit": edit}}
+        runs = [self.run_("E1T", name, **options[name]) for name in names]
+        return C.evaluate("E1T", runs, self.repo.path("gates"), self.repo.path("reference"), control)
+
     def assertRefused(self, criteria, label):
         self.assertEqual(criteria["verdict"], "REFUSED")
         self.assertIn(label, [item["label"] for item in criteria["refusals"]])
@@ -330,7 +365,7 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         def stopped(record):
             record["steps"][2]["publication_status"] = "STOPPED_ACCEPTED"
             record["summary"]["publication_counts"].update(CONVERGED=7, STOPPED_ACCEPTED=1)
-            record["summary"]["stopped_steps"] = [3]
+            record["summary"]["stopped_steps"] = [{"step": 3, "reason": "nonlinear_max_iterations"}]
 
         def moving(record):
             record["frames"]["joint_q"][-2] += 2.0e-6
@@ -380,6 +415,71 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         criteria = C.evaluate("E1", [run], self.repo.path("gates"), self.repo.path("reference"))
         self.assertEqual((criteria["verdict"], criteria["refusals"]), ("FAIL", []))
         self.assertIn("soft/complete", criteria["missing_gates"])
+
+    def test_every_load_is_judged(self):
+        """A press that is right at the last load only."""
+
+        def edit(record):
+            record["frames"]["joint_q"][record["frames"]["step"] <= 8] *= 1.05
+
+        self.assertFails(self.judge_plane(edit=edit), "plane/depth")
+
+    def test_samples_must_carry_the_load(self):
+        """The wall carries 5% but its samples say nothing: the sum of the samples misses it."""
+
+        def silent(record):
+            for sample in record["samples"]:
+                sample["normal_force"][-1] = 0.0
+
+        self.assertFails(self.judge_plane(side=0.05, edit=silent), "plane/balance")
+        for value in (np.zeros(0), np.array([1.0, np.nan, 0.0])):
+
+            def edit(record, value=value):
+                record["samples"][0]["normal_force"] = value
+                record["samples"][0]["normal"] = record["samples"][0]["normal"][: len(value)]
+
+            self.assertRefused(self.judge_plane(edit=edit), "BROKEN_RECORD")
+
+    def test_stiffness_table_is_compared_with_the_scalar_press(self):
+        criteria = self.judge_table()
+        self.assertEqual((criteria["verdict"], criteria["refusals"]), ("PASS", []), criteria["diagnostic_reasons"])
+        self.assertIn("table/same_travel", criteria["gates"])
+        # Five times too soft a contact stays within the depth limit; only the comparison sees it.
+        self.assertFails(self.judge_table(depth=1.03), "table/same_travel")
+        self.assertRefused(self.judge_table(control_depth=0.7), "WRONG_CONTROL")
+        criteria = self.judge_table(names=("table",))
+        self.assertEqual(criteria["verdict"], "FAIL")
+        self.assertEqual(set(criteria["missing_gates"]), {"scalar/complete", "table/same_travel"})
+
+        def scalar(record):
+            record["manifest"]["solver_options"]["contact_stiffness"] = 1.0e10
+
+        self.assertRefused(self.judge_table(edit=scalar), "FEATURE_MISMATCH")
+
+    def test_a_scene_without_control_or_judged_variant_is_no_pass(self):
+        run = self.run_("E1", "soft")
+        for gates, message in (("no-control", "no negative control"), ("no-direction", "direction")):
+            with self.subTest(gates=gates), self.assertRaisesRegex(ValueError, message):
+                C.evaluate("E1", [run], self.repo.path(gates), self.repo.path("reference"))
+        with self.assertRaisesRegex(ValueError, "no negative control"):
+            plane = self.run_("E1b", "plane")
+            C.evaluate("E1b", [plane], self.repo.path("no-control"), self.repo.path("reference"))
+        runs = [self.run_("all-reported", name) for name in ("soft", "soft-3layers")]
+        criteria = C.evaluate("E1", runs, self.repo.path("gates"), self.repo.path("reference"))
+        self.assertRefused(criteria, "NOTHING_JUDGED")
+
+    def test_failed_report_only_run_is_diagnostic(self):
+        def failed(record):
+            load = self.repo.recipes["E1"]["variants"]["soft"]["loads_n"][0]
+            record["steps"].append({"step": 5, "publication_status": "HARD_FAILURE", "load_n": load})
+            record["summary"].update(status="HARD_FAILURE", error="step 5", attempted_steps=5)
+            record["summary"]["publication_counts"]["HARD_FAILURE"] = 1
+
+        runs = [self.run_("E1", "soft"), self.run_("E1", "soft-3layers", edit=failed, published=4)]
+        control = self.gel_control()
+        criteria = C.evaluate("E1", runs, self.repo.path("gates"), self.repo.path("reference"), control)
+        self.assertEqual((criteria["verdict"], criteria["refusals"]), ("PASS_DIAGNOSTIC", []))
+        self.assertTrue(any("soft-3layers: run status" in reason for reason in criteria["diagnostic_reasons"]))
 
     # ---- source, recipe, gates, reference
 
@@ -462,10 +562,19 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         def slower(record):
             record["topology"]["dt"] = np.array([1 / 120])
 
+        def closer(record):
+            record["topology"]["start_gap"] = np.array([1.0e-5])
+
+        def reordered(record):
+            record["topology"]["tet_indices"] = record["topology"]["tet_indices"][::-1]
+
+        def heavier(record):
+            record["topology"]["particle_mass"] = record["topology"]["particle_mass"] * 1.1
+
         def punch(record):
             record["topology"]["indenter_points"][3] += 1.0e-5
 
-        for edit in (softer, moved, loose, slower):
+        for edit in (softer, moved, loose, slower, closer, reordered, heavier):
             with self.subTest(edit=edit.__name__):
                 self.assertRefused(self.judge_gel(edit=edit), "SCENE_MISMATCH")
         self.assertRefused(self.judge_plane(edit=punch), "SCENE_MISMATCH")
@@ -476,16 +585,58 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
 
         self.assertRefused(self.judge_gel(edit=edit), "FEATURE_MISMATCH")
 
+        for name, value in (
+            ("contact_stiffness", 2.0e9),
+            ("normal_smoothing", 1.0e-4),
+            ("material_model", "kim_stable_no_log"),
+            ("friction_coefficient", 0.5),
+            ("newton_max_iterations", 10),
+            ("linear_max_iterations", 200),
+        ):
+
+            def other(record, name=name, value=value):
+                record["manifest"]["solver_options"][name] = value
+
+            with self.subTest(option=name):
+                self.assertRefused(self.judge_gel(edit=other), "FEATURE_MISMATCH")
+
+        def listed(record):
+            record["manifest"]["features"] = {"volume_average": False}
+
+        self.assertRefused(self.judge_gel(edit=listed), "FEATURE_MISMATCH")
+
         def policy(record):
             record["manifest"]["solver_options"]["alignment_policy"] = "guard"
 
         self.assertRefused(self.judge_plane(edit=policy), "FEATURE_MISMATCH")
 
-    def test_refuses_precision_mismatch(self):
-        def edit(record):
+    def test_refuses_configuration_mismatch(self):
+        def precision(record):
             record["manifest"]["solver_precision"] = "fp64"
 
-        self.assertRefused(self.judge_gel(edit=edit), "CONFIGURATION_MISMATCH")
+        def device(record):
+            record["manifest"]["device"] = "cpu"
+
+        def variant(record):
+            record["summary"]["variant"] = "soft-3layers"
+
+        for edit in (precision, device, variant):
+            with self.subTest(edit=edit.__name__):
+                self.assertRefused(self.judge_gel(edit=edit), "CONFIGURATION_MISMATCH")
+
+        def doubled(record):
+            record["frames"]["x"] = record["frames"]["x"].astype(np.float64)
+
+        self.assertRefused(self.judge_gel(edit=doubled), "BROKEN_RECORD")
+
+    def test_refuses_runs_that_do_not_belong_together(self):
+        gates, table = self.repo.path("gates"), self.repo.path("reference")
+        plane = self.run_("E1b", "plane")
+        self.assertRefused(C.evaluate("E1", [plane], gates, table), "WRONG_SCENE")
+        runs = [self.run_("E1", "soft"), self.run_("E1", "soft-3layers", precision="fp64")]
+        self.assertRefused(C.evaluate("E1", runs, gates, table), "MIXED_RUNS")
+        runs = [self.run_("E1", "soft"), self.run_("E1", "soft")]
+        self.assertRefused(C.evaluate("E1", runs, gates, table), "MIXED_RUNS")
 
     def test_refuses_unlisted_flag(self):
         self.assertRefused(self.judge_gel(line_search="none"), "UNRECORDED_FLAG")
@@ -506,6 +657,44 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
 
     def test_refuses_missing_step(self):
         self.assertRefused(self.judge_gel(edit=lambda record: record["steps"].pop(3)), "BROKEN_RECORD")
+
+    def test_refuses_stops_the_summary_does_not_list(self):
+        """Three stopped rows with matching counts and an empty list were once judged as converged."""
+
+        def edit(record):
+            for row in record["steps"][2:5]:
+                row["publication_status"] = "STOPPED_ACCEPTED"
+            record["summary"]["publication_counts"].update(CONVERGED=5, STOPPED_ACCEPTED=3)
+
+        self.assertRefused(self.judge_gel(edit=edit), "BROKEN_RECORD")
+
+        def counted(record):
+            record["summary"]["publication_counts"].update(CONVERGED=7, STOPPED_ACCEPTED=1)
+
+        self.assertRefused(self.judge_gel(edit=counted), "BROKEN_RECORD")
+
+        def unknown(record):
+            record["steps"].insert(3, {**record["steps"][3], "publication_status": "ROLLED_BACK"})
+            record["summary"]["attempted_steps"] += 1
+
+        self.assertRefused(self.judge_gel(edit=unknown), "BROKEN_RECORD")
+
+    def test_refuses_moved_base_or_start(self):
+        """The reaction of the bonded face is the same when gel and indenter move together."""
+
+        def slipped(record):
+            record["frames"]["x"][2:, :, 2] -= 1.0e-4
+            record["frames"]["joint_q"][2:] -= 1.0e-4
+
+        def pressed(record):
+            record["frames"]["x"][0] = record["frames"]["x"][1]
+
+        def lowered(record):
+            record["frames"]["joint_q"][0] = -1.0e-5
+
+        for edit in (slipped, pressed, lowered):
+            with self.subTest(edit=edit.__name__):
+                self.assertRefused(self.judge_gel(edit=edit), "BROKEN_RECORD")
 
     def test_refuses_other_load_schedule(self):
         def edit(record):
@@ -557,6 +746,43 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
         criteria = self.judge_gel(control=self.gel_control(edit=edit))
         self.assertEqual([item["label"] for item in criteria["refusals"]], ["CONTROL_MISMATCH"])
 
+    def test_control_is_bound_like_a_tested_run(self):
+        def options(record):
+            record["manifest"]["solver_options"]["contact_stiffness"] = 1.0e9
+
+        def dirty(record):
+            record["manifest"]["git_status"] = " M newton/_src/solvers/monolithic/contact.py"
+
+        self.assertRefused(self.judge_gel(control=self.gel_control(edit=options)), "FEATURE_MISMATCH")
+        self.assertRefused(self.judge_gel(control=self.gel_control(edit=dirty)), "DIRTY_SOURCE")
+
+    def test_refuses_control_that_fails_for_another_reason(self):
+        def stopped(record):
+            for row in record["steps"]:
+                row["publication_status"] = "STOPPED_ACCEPTED"
+            listed = [{"step": row["step"], "reason": "nonlinear_max_iterations"} for row in record["steps"]]
+            record["summary"]["publication_counts"].update(CONVERGED=0, STOPPED_ACCEPTED=len(listed))
+            record["summary"]["stopped_steps"] = listed
+
+        def light(record):
+            record["steps"][-1]["contact_force_n"] *= 0.1
+
+        for edit in (stopped, light):
+            with self.subTest(edit=edit.__name__):
+                self.assertRefused(self.judge_gel(control=self.gel_control(edit=edit)), "BROKEN_CONTROL")
+        # Locking makes the press too shallow; one that is too deep shows something else.
+        self.assertRefused(self.judge_gel(control=self.gel_control(depth=3.0)), "WRONG_CONTROL")
+
+    def test_refuses_unfinished_control(self):
+        def failed(record):
+            record["steps"].append({"step": 9, "publication_status": "HARD_FAILURE", "load_n": 2.75})
+            record["summary"].update(status="HARD_FAILURE", error="step 9", attempted_steps=9)
+            record["summary"]["publication_counts"]["HARD_FAILURE"] = 1
+
+        control = self.run_("E1b", "plane", without=["projected_area"], side=0.05, edit=failed, published=8)
+        runs, paths = [self.run_("E1b", "plane")], (self.repo.path("gates"), self.repo.path("reference"))
+        self.assertRefused(C.evaluate("E1b", runs, *paths, [control]), "BROKEN_CONTROL")
+
     def test_refuses_control_with_second_change(self):
         self.assertRefused(self.judge_gel(control=self.gel_control(precision="fp64")), "CONTROL_MISMATCH")
 
@@ -569,7 +795,7 @@ class TestMonolithicTactileLayerJudge(unittest.TestCase):
     def test_refuses_inactive_control(self):
         self.assertRefused(self.judge_plane(control_side=0.01), "INACTIVE_CONTROL")
 
-    def test_refuses_feature_left_out_of_a_tested_run(self):
+    def test_feature_left_out_of_a_tested_run_is_diagnostic(self):
         run = self.run_("E1", "soft", without=["volume_average"])
         criteria = C.evaluate("E1", [run], self.repo.path("gates"), self.repo.path("reference"))
         self.assertEqual(criteria["verdict"], "PASS_DIAGNOSTIC")
@@ -625,12 +851,24 @@ class TestMonolithicTactileLayerTools(unittest.TestCase):
             recipe = json.loads((COMMITTED / f"tactile_layer_{scene.lower()}_frozen_v1.json").read_text())
             self.assertEqual(recipe["scene"], scene)
             self.assertTrue(gates["controls"][scene])
+            self.assertTrue(any(not spec.get("report_only") for spec in recipe["variants"].values()))
             for control in gates["controls"][scene]:
                 self.assertTrue(recipe["variants"][control["variant"]]["features"][control["without"]])
             for name, spec in recipe["variants"].items():
                 self.assertTrue(spec.get("report_only") or name in gates["depth"], name)
                 for load in spec["loads_n"] if spec.get("target", "gel") == "gel" else ():
                     self.assertLess(abs(C.reference_depth(table, recipe, name, load)[1]), gates["reference_own_error"])
+
+    def test_reference_table_is_reproduced(self):
+        """The committed table comes from this version of its script; the coarse solution of a row fits its error."""
+        table = json.loads((COMMITTED / f"{NAMES['reference']}.json").read_text())
+        self.assertEqual(table["script_sha256"], reference.script_sha256())
+        row = table["rows"][0]
+        self.assertEqual((row["input"]["indenter"]["kind"], row["input"]["poisson"]), ("ball", 0.3))
+        coarse = reference.travels([row["input"]], 1)[0]
+        self.assertAlmostEqual(coarse / row["depth_m"] - 1, row["own_error"], places=6)
+        other = {**row["input"], "poisson": 0.45}
+        self.assertGreater(abs(reference.travels([other], 1)[0] / row["depth_m"] - 1), 0.05)
 
     def test_meshes_are_closed_and_fill_their_volume(self):
         points, faces = scenes.punch_mesh(0.005, 5.0e-4)
@@ -654,7 +892,8 @@ class TestMonolithicTactileLayerTools(unittest.TestCase):
             press = scenes.PressScene(recipe, variant, {}, **options)
             for slide in (0.0, -1.0e-4):
                 state = press.model.state()
-                newton.eval_fk(press.model, wp.array([slide], dtype=float), wp.zeros(1, dtype=float), state)
+                slides = (wp.array([value], dtype=float, device="cpu") for value in (slide, 0.0))
+                newton.eval_fk(press.model, *slides, state)
                 height = state.body_q.numpy()[0, 2] - (0.01 if scene == "E1" else 0.0)
                 self.assertAlmostEqual(scenes.travel(slide, recipe["start_gap_m"]), -height, places=8)
 

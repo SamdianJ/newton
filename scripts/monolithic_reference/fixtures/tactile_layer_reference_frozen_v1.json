@@ -1,5 +1,6 @@
 {
  "schema": "tactile-layer-reference/1",
+ "script_sha256": "ce4a8efa44c3db5254ba1597afec58fd73b988686e6fc39854103afea2bc1f74",
  "rows": [
   {
    "input": {
@@ -10,6 +11,7 @@
      "mass_kg": 0.1
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.015,
     "young_pa": 500000.0,
     "poisson": 0.3,
     "contact_stiffness_pa_m": 10000000000.0,
@@ -27,6 +29,7 @@
      "mass_kg": 0.1
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.015,
     "young_pa": 500000.0,
     "poisson": 0.45,
     "contact_stiffness_pa_m": 10000000000.0,
@@ -44,6 +47,7 @@
      "mass_kg": 0.1
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.015,
     "young_pa": 500000.0,
     "poisson": 0.49,
     "contact_stiffness_pa_m": 10000000000.0,
@@ -63,6 +67,7 @@
      "voxel_m": 0.0001
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.02,
     "young_pa": 500000.0,
     "poisson": 0.45,
     "contact_stiffness_pa_m": 10000000000.0,
@@ -82,6 +87,7 @@
      "voxel_m": 0.0001
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.02,
     "young_pa": 500000.0,
     "poisson": 0.45,
     "contact_stiffness_pa_m": 10000000000.0,
@@ -101,6 +107,7 @@
      "voxel_m": 0.0001
     },
     "thickness_m": 0.005,
+    "half_width_m": 0.02,
     "young_pa": 500000.0,
     "poisson": 0.45,
     "contact_stiffness_pa_m": 10000000000.0,

@@ -11,15 +11,19 @@ recomputes each gate from the stored frames, step rows and contact samples:
 
 - ``depth``: the travel at the end of a hold against the finite element reference (gel) or load / (stiffness x flat
   area of the punch mesh) (plane);
-- ``balance``: the contact force on the indenter, and on gel the reaction of the bonded face recomputed from the
-  positions, against the load; ``settled``: the change of the travel since the previous frame of the hold;
-- ``min_det_f`` over all frames; ``side_share``: normal force on the vertical wall of the punch;
-- ``stopped``: steps published without convergence.
+- ``balance``: the contact force on the indenter, and the reaction of the bonded face recomputed from the positions
+  (gel) or the sum of the contact samples (plane), against the load; ``settled``: the change of the travel since the
+  previous frame of the hold;
+- ``min_det_f`` over the stored frames (every ``frame_stride`` steps and at the end of every ramp and hold);
+- ``side_share``: normal force on the vertical wall of the punch;
+- ``stopped``: steps published without convergence;
+- ``same_travel``: the travel against another variant of the same scene, where the gates pair two variants.
 
 The verdict is REFUSED for a record that is not bound, FAIL for a failed or missing hard gate or a hard failure,
 PASS_DIAGNOSTIC outside the acceptance configuration (FP32, CUDA production graphs, frozen files, all features, clean
 judge of the same commit, every negative control) and PASS otherwise. A ``report_only`` variant is evaluated and
-never judged. A control leaves out one feature of one variant and must fail the gate that the feature serves.
+never judged. A control leaves out one feature of one variant. It must be a complete run that fails the gate the
+feature serves, in the stated direction, and passes every other gate except those listed with it.
 """
 
 import argparse
@@ -48,7 +52,7 @@ from .tet_stress_criteria import (
     newton_from_source,
     repository_path,
 )
-from .tet_stress_scenes import lame
+from .tet_stress_scenes import lame, tet_volumes
 
 SCHEMA = "tactile-layer-criteria/1"
 SCENES = ("E1", "E1T", "E1b")
@@ -59,8 +63,10 @@ GATES = {
 }
 GATE_FIELDS = frozenset(
     "schema status description max_stopped_steps min_det_f settled balance depth side_share active_side_share"
-    " reference_own_error controls".split()
+    " reference_own_error same_travel controls".split()
 )
+PUBLISHED = ("CONVERGED", "STOPPED_ACCEPTED")
+DIRECTIONS = {"shallow": -1, "deep": 1}
 CANONICAL = "scripts/monolithic_reference/fixtures/tactile_layer_{}_frozen_v\\d+\\.json"
 
 
@@ -161,6 +167,10 @@ def option_problems(reported, recipe, spec, features):
         "contact_stiffness": _plain(wanted["contact_stiffness"]),
         "tet_volume_average": bool(wanted.get("tet_volume_average", False)),
         "normal_smoothing": float(recipe["solver"]["normal_smoothing_m"]),
+        "material_model": "smith_log_stabilized",
+        "friction_coefficient": 0.0,
+        "newton_max_iterations": int(recipe["solver"]["newton_max_iterations"]),
+        "linear_max_iterations": int(recipe["solver"]["linear_max_iterations"]),
     }
     found = dict(reported, tet_volume_average=bool(reported.get("tet_volume_average")))
     return [
@@ -183,13 +193,18 @@ def scene_problems(topology, recipe, spec):
         points, tets = gel_slab(recipe["gel"], int(spec.get("layers", recipe["gel"]["layers"])))
         mu, lam = lame(float(recipe["gel"]["young_pa"]), float(spec["poisson"]))
         try:
-            checks["gel mesh"] = np.allclose(topology["rest_positions"], points, atol=1e-12)
+            # The Model stores the vertices in FP32.
+            rounding = np.finfo(np.float32).eps * np.abs(points).max()
+            checks["gel mesh"] = np.abs(topology["rest_positions"] - points).max() <= rounding
             checks["gel tets"] = np.array_equal(topology["tet_indices"].reshape(-1, 4), tets)
             checks["gel material"] = np.allclose(topology["tet_mu"], mu, rtol=1e-6) and np.allclose(
                 topology["tet_lambda"], lam, rtol=1e-6
             )
             bonded = points[:, 2] < -float(recipe["gel"]["thickness_m"]) + 1e-9
             checks["bonded face"] = np.array_equal(topology["fixed"], bonded)
+            lumps = np.repeat(float(recipe["gel"]["density_kg_m3"]) * tet_volumes(points, tets) / 4, 4)
+            mass = np.where(bonded, 0.0, np.bincount(tets.ravel(), lumps))
+            checks["gel mass"] = np.allclose(topology["particle_mass"], mass, rtol=1e-6, atol=0)
         except (KeyError, ValueError) as error:
             checks[f"gel ({error})"] = False
     if indenter["kind"] == "punch":
@@ -207,13 +222,18 @@ def record_problems(run):
         return ["no variant to check the record against"]
     published = summary.get("published_steps")
     problems = []
-    good = [r.get("step") for r in rows if r.get("publication_status") in ("CONVERGED", "STOPPED_ACCEPTED")]
+    statuses = [r.get("publication_status") for r in rows]
+    if set(statuses) - {*PUBLISHED, "HARD_FAILURE"}:
+        return [f"unknown publication status in {sorted(set(map(str, statuses)))}"]
+    good = [r.get("step") for r in rows if r["publication_status"] in PUBLISHED]
     if type(published) is not int or good != list(range(1, published + 1)):
         return [f"{len(good)} published step rows are not steps 1..{published}"]
-    counts = {k: sum(r.get("publication_status") == k for r in rows) for k in ("CONVERGED", "STOPPED_ACCEPTED")}
-    counts["HARD_FAILURE"] = sum(r.get("publication_status") == "HARD_FAILURE" for r in rows)
+    counts = {k: statuses.count(k) for k in (*PUBLISHED, "HARD_FAILURE")}
     if counts != summary.get("publication_counts") or len(rows) != summary.get("attempted_steps"):
         problems.append(f"the rows count {counts}, the summary {summary.get('publication_counts')}")
+    listed = [item.get("step") for item in summary.get("stopped_steps") or []]
+    if listed != stopped_steps(run):
+        problems.append(f"the summary lists the stopped steps {listed}, the rows {stopped_steps(run)}")
     if counts["HARD_FAILURE"] != (summary.get("status") == "HARD_FAILURE") and rows:
         problems.append(f"{counts['HARD_FAILURE']} hard failure rows in a {summary.get('status')} run")
     ramp, hold, loads = int(recipe["ramp_steps"]), int(recipe["hold_steps"]), spec["loads_n"]
@@ -226,9 +246,34 @@ def record_problems(run):
         problems.append(f"{len(run.frames['step'])} frames, the stride gives {len(expected)}")
     if not all(np.isfinite(v).all() for v in run.frames.values()):
         problems.append("a frame has a non-finite value")
-    if spec.get("target", "gel") == "plane" and len(run.samples) != published // (ramp + hold):
-        problems.append(f"{len(run.samples)} contact records for {published // (ramp + hold)} finished holds")
+    if run.frames["joint_q"][0, 0] != 0:
+        problems.append("the indenter does not start at its Model position")
+    if spec.get("target", "gel") == "plane":
+        if len(run.samples) != published // (ramp + hold):
+            problems.append(f"{len(run.samples)} contact records for {published // (ramp + hold)} finished holds")
+        for k, sample in enumerate(run.samples):
+            force, normal = sample["normal_force"], sample["normal"]
+            if (
+                not len(force)
+                or len(force) != len(normal)
+                or not (np.isfinite(force).all() and np.isfinite(normal).all())
+            ):
+                problems.append(f"contact record {k} is empty or not finite")
+    elif run.topology is not None:
+        x, rest, fixed = run.frames["x"], run.topology["rest_positions"], np.asarray(run.topology["fixed"], bool)
+        if not np.array_equal(x[0], rest):
+            problems.append("the gel does not start at rest")
+        if not all(np.array_equal(frame[fixed], rest[fixed]) for frame in x):
+            problems.append("the bonded face moved")
+        wanted = {"fp32": np.float32, "fp64": np.float64}.get((run.manifest.get("arguments") or {}).get("precision"))
+        if x.dtype != wanted:
+            problems.append(f"the frames hold {x.dtype} positions")
     return problems
+
+
+def stopped_steps(run):
+    """Steps published without convergence, from the step rows."""
+    return [row["step"] for row in run.steps if row.get("publication_status") == "STOPPED_ACCEPTED"]
 
 
 def acceptance_problems(run):
@@ -346,12 +391,12 @@ def evaluate_run(run, gates, reference):
         if key not in results or _worse(gate, results[key]):
             results[key] = gate
 
-    judge("stopped", len(run.summary["stopped_steps"]), int(gates["max_stopped_steps"]))
+    judge("stopped", len(stopped_steps(run)), int(gates["max_stopped_steps"]))
     gel = Gel(run.topology, run.manifest["features"].get("volume_average", False)) if target == "gel" else None
     if gel is not None:
         lowest = min(float(gel.determinants(x)[1].min()) for x in run.frames["x"])
         judge("min_det_f", lowest, float(gates["min_det_f"]), bound="min")
-    at = {int(step): k for k, step in enumerate(run.frames["step"])}
+    at, rows = {int(step): k for k, step in enumerate(run.frames["step"])}, {row["step"]: row for row in run.steps}
     period, gap = int(recipe["ramp_steps"]) + int(recipe["hold_steps"]), float(run.topology["start_gap"][0])
     depths = travel(run.frames["joint_q"][:, 0], gap)
     for level, load in enumerate(spec["loads_n"]):
@@ -362,11 +407,12 @@ def evaluate_run(run, gates, reference):
         depth, before = depths[at[end]], depths[at[end] - 1]
         held = {"load_n": load, "depth_m": float(depth)}
         judge("settled", abs(depth - before) / abs(depth), float(gates["settled"]))
-        carried = [float(run.steps[end - 1]["contact_force_n"])]
+        held["contact_force_n"] = float(rows[end]["contact_force_n"])
         if gel is not None:
-            carried.append(gel.base_reaction(run.frames["x"][at[end]]))
-            held["base_reaction_n"] = carried[-1]
-        held["contact_force_n"] = carried[0]
+            held["base_reaction_n"] = gel.base_reaction(run.frames["x"][at[end]])
+        else:
+            held["sample_force_n"] = float(np.sum(run.samples[level]["normal_force"], dtype=float))
+        carried = [held["contact_force_n"], held["base_reaction_n" if gel is not None else "sample_force_n"]]
         judge("balance", np.max(np.abs(np.array(carried) / load - 1)), float(gates["balance"]))
         if gel is not None:
             expected, held["reference_own_error"] = reference_depth(reference, recipe, name, load)
@@ -391,7 +437,8 @@ def evaluator_identity():
     """Hashes of the judge and the modules it uses, its commit, tree status and newton import."""
     here = Path(__file__).resolve()
     names = ("run_tactile_layer", "tactile_layer_scenes", "tactile_reference", "tet_stress_criteria")
-    files = [here, *(here.with_name(f"{name}.py") for name in (*names, "tet_contact_criteria", "tet_stress_scenes"))]
+    names += ("tet_contact_criteria", "tet_stress_scenes", "cloth_contact_run", "run_tet_contact")
+    files = [here, *(here.with_name(f"{name}.py") for name in names)]
     status, head = _git(here.parents[2], "status", "--porcelain", "--", *map(str, files)), None
     head = _git(here.parents[2], "rev-parse", "HEAD")
     return {
@@ -427,11 +474,36 @@ def _same_setup(run, other):
     return None
 
 
+def control_faults(run, wanted, results, missing):
+    """Why a control shows nothing: not finished, not evaluated, or failing more than the gate it is meant to fail."""
+    faults = [] if run.summary.get("status") == "COMPLETE" else [f"run status {run.summary.get('status')}"]
+    faults += [f"{key}: {text}" for key, text in missing.items()]
+    faults += [f"{key} is {gate['value']}" for key, gate in results.items() if not np.isfinite(gate["value"])]
+    allowed = {wanted["gate"], *wanted.get("also", [])}
+    faults += [f"{key} fails as well" for key, gate in results.items() if not gate["pass"] and key not in allowed]
+    return faults or ([] if wanted["gate"] in results else [f"no gate {wanted['gate']}"])
+
+
+def paired_travel(per_run, gates):
+    """Gates that compare the travel of one variant with another variant of the scene, and pairs that are missing."""
+    results, missing, levels = {}, {}, {run["variant"]: run["levels"] for run in per_run}
+    for name, rule in (gates.get("same_travel") or {}).items():
+        if name not in levels:
+            continue
+        pairs = list(zip(levels[name], levels.get(rule["as"], []), strict=False))
+        if not pairs or len(pairs) != len(levels[name]) or any(a["load_n"] != b["load_n"] for a, b in pairs):
+            missing[f"{name}/same_travel"] = f"no {rule['as']} run at the same loads"
+            continue
+        value = float(np.max([abs(a["depth_m"] / b["depth_m"] - 1) for a, b in pairs]))
+        results[f"{name}/same_travel"] = _gate(value <= float(rule["limit"]), value, float(rule["limit"]))
+    return results, missing
+
+
 def judge_controls(controls, runs, gates_path, gates, reference, scene):
     """Match every required control of the scene with a run; returns (records, refusals, reasons)."""
     records, refusals, reasons = [], [], []
     tested, unused = {variant_of(run)[0]: run for run in runs}, list(controls)
-    for wanted in (gates.get("controls") or {}).get(scene, []):
+    for wanted in gates["controls"][scene]:
         name, feature, key = wanted["variant"], wanted["without"], wanted["gate"]
         found = [r for r in unused if variant_of(r)[0] == name and r.manifest["arguments"].get("without") == [feature]]
         if not found:
@@ -445,15 +517,20 @@ def judge_controls(controls, runs, gates_path, gates, reference, scene):
             problems.append(("CONTROL_MISMATCH", f"{run.directory} differs from the tested run in {difference}"))
         record = {"run": str(run.directory), **wanted, "record_sha256": record_digests(run.directory)}
         if not problems:
-            results, levels, _ = evaluate_run(run, gates, reference)
-            record.update(gates=results, levels=levels)
-            gate = results.get(key)
-            if gate is None:
-                problems.append(("CONTROL_MISMATCH", f"{run.directory} has no gate {key}"))
+            results, levels, missing = evaluate_run(run, gates, reference)
+            record.update(gates=results, levels=levels, missing=missing)
+            gate, broken = results.get(key), control_faults(run, wanted, results, missing)
+            if broken:
+                problems += [("BROKEN_CONTROL", f"{run.directory}: {text}") for text in broken]
             elif gate["pass"]:
                 problems.append(("CONTROL_PASSES", f"{key} passes without {feature} ({gate['value']:.4g})"))
             elif key == "side_share" and gate["value"] < float(gates["active_side_share"]):
                 problems.append(("INACTIVE_CONTROL", f"the wall carries only {gate['value']:.4g} of the force"))
+            elif key == "depth":
+                error = max((level["depth_error"] for level in levels), key=abs)
+                if np.sign(error) != DIRECTIONS[wanted["direction"]]:
+                    text = f"without {feature} the press is off by {error:+.2%}, not too {wanted['direction']}"
+                    problems.append(("WRONG_CONTROL", text))
         refusals += problems
         records.append(record)
     for run in unused:
@@ -467,6 +544,11 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
     unknown = sorted(set(gates) - GATE_FIELDS)
     if unknown:
         raise ValueError(f"Gates file has fields the judge does not understand: {unknown}")
+    for wanted in (gates.get("controls") or {}).get(scene) or [None]:
+        if wanted is None:
+            raise ValueError(f"The gates ask for no negative control of {scene}")
+        if wanted["gate"] == "depth" and wanted.get("direction") not in DIRECTIONS:
+            raise ValueError(f"The depth control {wanted} needs a direction: {sorted(DIRECTIONS)}")
     if reference.get("schema") != REFERENCE_SCHEMA:
         raise ValueError(f"{reference_path} is not a {REFERENCE_SCHEMA} table")
     first, evaluator = runs[0].manifest, evaluator_identity()
@@ -479,6 +561,8 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
         if difference:
             refusals.append(("MIXED_RUNS", f"{run.directory} differs from {runs[0].directory} in {difference}"))
         reasons += [f"{run.directory.name}: {reason}" for reason in acceptance_problems(run)]
+    if all(spec.get("report_only") for spec in (recipe.get("variants") or {}).values()):
+        refusals.append(("NOTHING_JUDGED", "every variant of the recipe is report-only"))
     if first.get("source") and first.get("source_sha"):
         refusals += _committed_file(first["source"], first["source_sha"], reference_path, "MODIFIED_REFERENCE")
     if evaluator["newton"] != str(Path(__file__).resolve().parents[2] / "newton/__init__.py"):
@@ -510,8 +594,12 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
             if not report_only:
                 results.update({f"{name}/{key}": value for key, value in gate.items()})
                 missing.update({f"{name}/{key}": value for key, value in absent.items()})
-                if run.summary["status"] != "COMPLETE":
-                    missing[f"{name}/complete"] = f"run status {run.summary['status']}: {run.summary['error']}"
+            if run.summary["status"] != "COMPLETE":
+                text = f"run status {run.summary['status']}: {run.summary['error']}"
+                if report_only:
+                    reasons.append(f"{name}: {text}")
+                else:
+                    missing[f"{name}/complete"] = text
         for name, spec in recipe["variants"].items():
             if name not in names:
                 target = reasons.append if spec.get("report_only") else None
@@ -519,6 +607,9 @@ def evaluate(scene, runs, gates_path, reference_path, controls=()):
                     target(f"the report-only variant {name} was not run")
                 else:
                     missing[f"{name}/complete"] = "the variant was not run"
+        paired, absent = paired_travel(per_run, gates)
+        results.update(paired)
+        missing.update(absent)
         records, problems, absent = judge_controls(controls, runs, gates_path, gates, reference, scene)
         refusals += problems
         reasons += absent

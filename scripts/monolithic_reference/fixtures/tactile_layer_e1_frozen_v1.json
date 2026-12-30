@@ -1,6 +1,6 @@
 {
   "schema": "tactile-layer-recipe/1",
-  "status": "draft",
+  "status": "frozen",
   "scene": "E1",
   "description": "Ball pressed into a bonded 5 mm gel slab to about a tenth of its thickness, without friction.",
   "steps_per_second": 240,

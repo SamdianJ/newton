@@ -33,7 +33,16 @@ from .run_tet_contact import step_row
 from .tactile_layer_scenes import FEATURES, PressScene
 
 SOURCE = Path(__file__).resolve().parents[2]
-REPORTED_OPTIONS = ("alignment_policy", "contact_stiffness", "tet_volume_average", "normal_smoothing")
+REPORTED_OPTIONS = (
+    "alignment_policy",
+    "contact_stiffness",
+    "tet_volume_average",
+    "normal_smoothing",
+    "material_model",
+    "friction_coefficient",
+    "newton_max_iterations",
+    "linear_max_iterations",
+)
 
 
 def parse_arguments(argv=None):
@@ -73,16 +82,17 @@ def reported_options(solver):
 
 
 def topology(scene):
-    """Static arrays the judge recomputes everything from."""
+    """Static arrays the judge recomputes everything from, read back from the Model."""
     arrays = {"dt": np.asarray([scene.dt]), "start_gap": np.asarray([scene.gap])}
     if scene.gel is not None:
-        materials = scene.model.tet_materials.numpy().astype(float)
+        materials, mass = scene.model.tet_materials.numpy().astype(float), scene.model.particle_mass.numpy()
         arrays.update(
-            rest_positions=scene.gel.points,
+            rest_positions=scene.model.particle_q.numpy().astype(float),
+            particle_mass=mass.astype(float),
             tet_indices=scene.model.tet_indices.numpy().astype(np.int64),
             tet_mu=materials[:, 0],
             tet_lambda=materials[:, 1],
-            fixed=scene.gel.fixed,
+            fixed=mass == 0,
         )
     if scene.indenter_points is not None:
         arrays.update(indenter_points=scene.indenter_points, indenter_faces=scene.indenter_faces)

@@ -1,8 +1,8 @@
 {
   "schema": "tactile-layer-recipe/1",
-  "status": "draft",
+  "status": "frozen",
   "scene": "E1T",
-  "description": "The E1 press at nu 0.45 with the gel stiffness given by the per-side table; every other pair keeps the default.",
+  "description": "The E1 press at nu 0.45 with the gel stiffness given by the per-side table, and the same press with one stiffness for every pair; every other pair of the table keeps a default 100 times softer.",
   "steps_per_second": 240,
   "start_gap_m": 2e-05,
   "frame_stride": 40,
@@ -30,6 +30,16 @@
     "friction_velocity_scale": 0.1
   },
   "variants": {
+    "nu045": {
+      "poisson": 0.45,
+      "loads_n": [
+        1.64
+      ],
+      "contact_stiffness_pa_m": 10000000000.0,
+      "features": {
+        "volume_average": true
+      }
+    },
     "nu045-table": {
       "poisson": 0.45,
       "loads_n": [
@@ -41,7 +51,7 @@
         "stiffness_table": true
       },
       "stiffness_table": {
-        "default_pa_m": 1000000000.0
+        "default_pa_m": 100000000.0
       }
     }
   }

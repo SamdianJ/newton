@@ -14,6 +14,7 @@ input, so a reference of another material, thickness, indenter, stiffness or loa
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import multiprocessing
@@ -242,12 +243,17 @@ class BondedLayer:
 
 
 def row_input(recipe, variant, load):
-    """The full input of a reference row for one load of a gel variant of ``recipe``."""
+    """The full input of a reference row for one load of a gel variant of ``recipe``.
+
+    The half width does not enter the solution, a disk of radius 50 mm held at its rim: a free rim at the half widths
+    of the recipes (15 and 20 mm) changes the travel by at most 0.13%. It is part of the key so that a narrower gel
+    does not pick up this reference."""
     spec, gel = recipe["variants"][variant], recipe["gel"]
     return {
         "energy": ENERGY,
         "indenter": dict(recipe["indenter"], **spec.get("indenter", {})),
         "thickness_m": float(gel["thickness_m"]),
+        "half_width_m": float(gel["half_width_m"]),
         "young_pa": float(gel["young_pa"]),
         "poisson": float(spec["poisson"]),
         "contact_stiffness_pa_m": float(spec["contact_stiffness_pa_m"]),
@@ -296,6 +302,11 @@ def gel_rows(recipe):
     return [list(rows.values()) for rows in groups.values()]
 
 
+def script_sha256():
+    """Hash of this file, stored with a table so that a table of another version is noticed."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--recipe", type=Path, nargs="+", required=True)
@@ -317,7 +328,8 @@ def main(argv=None):
             f"{given['indenter']['kind']} nu {given['poisson']} {given['load_n']} N:"
             f" depth {1e3 * row['depth_m']:.4f} mm, own error {row['own_error']:+.2%}"
         )
-    args.output.write_text(json.dumps({"schema": SCHEMA, "rows": solved}, indent=1) + "\n")
+    record = {"schema": SCHEMA, "script_sha256": script_sha256(), "rows": solved}
+    args.output.write_text(json.dumps(record, indent=1) + "\n")
     return 0
 
 

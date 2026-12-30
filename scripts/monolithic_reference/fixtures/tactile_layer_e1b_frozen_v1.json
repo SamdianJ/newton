@@ -1,6 +1,6 @@
 {
   "schema": "tactile-layer-recipe/1",
-  "status": "draft",
+  "status": "frozen",
   "scene": "E1b",
   "description": "Flat punch at the bench loads on a rigid plane, and with a rounded edge on the gel slab.",
   "steps_per_second": 240,
