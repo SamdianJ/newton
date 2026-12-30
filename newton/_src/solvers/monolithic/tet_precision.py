@@ -21,6 +21,7 @@ from .tet_material import (
     _volume_change,
     _volumetric_modulus,
 )
+from .tet_volume import VolumeAverage
 
 wp.set_module_options({"enable_backward": False})
 
@@ -268,8 +269,11 @@ class TetObjective:
         actor=None,
         allow_cloth=False,
         element_tet=None,
+        volume_average=False,
     ):
-        """``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
+        """``volume_average`` evaluates the quadratic volumetric energy per vertex (``tet_volume``).
+
+        ``element_tet`` (tet number of each element) enables the per-tet min det F of several tets.
 
         With one tet it is None: ``tet_min_det_f`` stays None, the element kernel runs once over all elements and
         writes ``min_det_f``, as before. With several tets the element kernel runs once per contiguous run of
@@ -300,6 +304,9 @@ class TetObjective:
         )
         self.ids = wp.array(ids, dtype=int, device=model.device)
         self.mapping = wp.array(mapping, dtype=int, device=model.device)
+        self.volume = VolumeAverage(self.physics, self.mapping, dtype=dtype) if volume_average else None
+        # With averages the element kernels keep only the rest of the energy.
+        self._materials = self.physics.materials if self.volume is None else self.volume.materials
         self._residual_offsets, self._residual_slots = _row_gather_map(
             mapping[self.physics.indices.numpy().ravel()], len(ids), model.device
         )
@@ -335,7 +342,7 @@ class TetObjective:
                             end - start,
                             physics.indices[start:end],
                             physics.poses[start:end],
-                            physics.materials[start:end],
+                            self._materials[start:end],
                             physics.coefficients[start:end],
                             self._residual_terms[4 * start : 4 * end],
                             self._absolute_terms[4 * start : 4 * end],
@@ -456,7 +463,7 @@ class TetObjective:
                     vn,
                     physics.indices,
                     physics.poses,
-                    physics.materials,
+                    self._materials,
                     self.mapping,
                     physics.coefficients,
                     int(physics.material_model == "smith_log_stabilized"),
@@ -498,6 +505,10 @@ class TetObjective:
                     ],
                     device=self.model.device,
                 )
+        if self.volume is not None:
+            self.volume.add_terms(
+                xn, displacement, self._residual_terms, self._absolute_terms, self._element_parts, self.flags
+            )
         wp.launch(
             _accumulate_rows,
             self.residual.size,

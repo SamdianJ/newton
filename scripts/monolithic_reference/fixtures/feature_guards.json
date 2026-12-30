@@ -5319,6 +5319,157 @@
      "open_items": []
     }
    ]
+  },
+  {
+   "id": "tet-volume-average",
+   "stage": "P14",
+   "unit": {
+    "cpu": [
+     "TestFeatureSwitches.test_tactile_case_measures_the_press_and_its_control_leaves_out_the_feature",
+     "TestTetVolumeAverage.test_cable_and_tet_together_cpu",
+     "TestTetVolumeAverage.test_checkpoint_identity_cpu",
+     "TestTetVolumeAverage.test_energy_and_forces_cpu",
+     "TestTetVolumeAverage.test_locking_cpu",
+     "TestTetVolumeAverage.test_materials_do_not_share_an_average_cpu",
+     "TestTetVolumeAverage.test_operator_products_cpu",
+     "TestTetVolumeAverage.test_options",
+     "TestTetVolumeAverage.test_preconditioners_agree_fp32_cpu",
+     "TestTetVolumeAverage.test_preconditioners_agree_fp64_cpu",
+     "TestTetVolumeAverage.test_residual_is_the_energy_gradient_cpu",
+     "TestTetVolumeAverage.test_rigid_motion_and_uniform_strain_cpu",
+     "TestTetVolumeAverage.test_rounding_covers_float32_cpu",
+     "TestTetVolumeAverage.test_tangent_cpu"
+    ],
+    "cuda": [
+     "TestTetVolumeAverage.test_cable_and_tet_together_cuda_0",
+     "TestTetVolumeAverage.test_checkpoint_identity_cuda_0",
+     "TestTetVolumeAverage.test_energy_and_forces_cuda_0",
+     "TestTetVolumeAverage.test_graph_matches_eager_cuda_0",
+     "TestTetVolumeAverage.test_locking_cuda_0",
+     "TestTetVolumeAverage.test_materials_do_not_share_an_average_cuda_0",
+     "TestTetVolumeAverage.test_operator_products_cuda_0",
+     "TestTetVolumeAverage.test_preconditioners_agree_fp32_cuda_0",
+     "TestTetVolumeAverage.test_preconditioners_agree_fp64_cuda_0",
+     "TestTetVolumeAverage.test_residual_is_the_energy_gradient_cuda_0",
+     "TestTetVolumeAverage.test_rigid_motion_and_uniform_strain_cuda_0",
+     "TestTetVolumeAverage.test_rounding_covers_float32_cuda_0",
+     "TestTetVolumeAverage.test_tangent_cuda_0"
+    ]
+   },
+   "pr": [
+    "tactile-press-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/tet-volume-average",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+      "--variant",
+      "nu030",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu030"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+      "--variant",
+      "nu045",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu045"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+      "--variant",
+      "nu049",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu049"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+      "--variant",
+      "nu049-3layers",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu049-3layers"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1_frozen_v1.json",
+      "--variant",
+      "nu049",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu049-control",
+      "--without",
+      "volume_average"
+     ],
+     [
+      "tactile_layer_criteria",
+      "E1",
+      "{output}/nu030",
+      "{output}/nu045",
+      "{output}/nu049",
+      "{output}/nu049-3layers",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+      "--reference",
+      "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json",
+      "--control",
+      "{output}/nu049-control",
+      "--output",
+      "{output}/criteria-E1.json"
+     ],
+     [
+      "feature_verdict",
+      "tactile-layer",
+      "{output}/criteria-E1.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

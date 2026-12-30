@@ -390,7 +390,7 @@ def _monolithic_scaled_matvec(workspace, x, y, z, alpha, beta) -> None:
     workspace._require_precision(x, y, z)
     b = workspace.k_global_scalar_bsr
     operator = workspace._material_operator
-    if operator is not None and operator.cables:
+    if operator is not None and operator.rows.size:
         # z = alpha (S B S x + lambda x) + beta y with the element part added before the combination.
         product = wp.zeros_like(z)
         wp.launch(

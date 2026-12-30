@@ -73,6 +73,7 @@ from .tet_assembly import (
 from .tet_contact import TARGET_VERTICES as TET_TARGET_VERTICES
 from .tet_contact import _TetContact
 from .tet_precision import TetObjective
+from .tet_volume import OperatorSum, VolumeOperator
 
 
 def _diagnostic_snapshot(array):
@@ -366,6 +367,7 @@ class SolverMonolithic(SolverBase):
         tet_rest_density=None,
         min_det_f_guard=0.2,
         tet_initial_guess="velocity",
+        tet_volume_average=False,
         joint_initial_guess="velocity",
         contact_search_tangent="signed",
         floating_drive_joints=(),
@@ -407,6 +409,7 @@ class SolverMonolithic(SolverBase):
             mass_mode=mass_mode,
             min_det_f_guard=min_det_f_guard,
             tet_initial_guess=tet_initial_guess,
+            tet_volume_average=tet_volume_average,
             joint_initial_guess=joint_initial_guess,
             contact_search_tangent=contact_search_tangent,
             contact_factor_capacity=contact_factor_capacity,
@@ -476,6 +479,8 @@ class SolverMonolithic(SolverBase):
         self._pcg_mode = options.pcg_mode
         if tet_actor is None and tet_rest_density is not None:
             raise ValueError("tet_rest_density requires a tet with consistent mass")
+        if tet_actor is None and tet_volume_average:
+            raise ValueError("tet_volume_average requires a tet")
         tet_radius = 0.0
         if tet_actor is not None:
             radii = model.particle_radius.numpy()[list(tet_actor.particle_indices)]
@@ -527,6 +532,7 @@ class SolverMonolithic(SolverBase):
                 actor=tet_actor,
                 allow_cloth=bool(self._materials is not None and self._materials.cloth),
                 element_tet=self._actors.element_tet if len(tet_actors) > 1 else None,
+                volume_average=tet_volume_average,
             )
             if self._has_tet
             else _AbsentTet(model, self._dtype)
@@ -575,6 +581,7 @@ class SolverMonolithic(SolverBase):
             )
         ]
         internal_rows = internal_columns = np.empty(0, dtype=np.int32)
+        volume_operator = None
         if self._has_tet:
             pattern = build_tet_triplet_pattern(
                 model.tet_indices.numpy(), self._tet.mapping.numpy(), x_dof_start=layout.x_scalar_offset
@@ -582,8 +589,17 @@ class SolverMonolithic(SolverBase):
             global_rows.append(pattern.global_rows)
             global_columns.append(pattern.global_columns)
             internal_rows, internal_columns = pattern.ax_rows, pattern.ax_columns
+            if self._tet.volume is not None:
+                volume_operator = VolumeOperator(
+                    self._tet.volume, first_row=layout.x_scalar_offset, size=layout.scalar_dof_count
+                )
             self._tet_assembly = create_tet_assembly_workspace(
-                pattern, tet_count=model.tet_count, device=device, physics=self._tet.physics, dtype=self._dtype
+                pattern,
+                tet_count=model.tet_count,
+                device=device,
+                physics=self._tet.physics,
+                dtype=self._dtype,
+                volume_operator=volume_operator,
             )
         self._rigid_triplet_offset = sum(len(rows) for rows in global_rows)
         global_rows.append(np.repeat(self._rigid.rows_numpy, 6, axis=1).ravel())
@@ -846,6 +862,10 @@ class SolverMonolithic(SolverBase):
         # The input of the last step when it rolled back, else None (see ``step``).
         self._rolled_back_input = None
 
+        # Element tangents applied outside the assembled matrix.
+        operators = [] if volume_operator is None else [volume_operator]
+        if self._cables:
+            operators.append(CableOperator(self._cables, layout.scalar_dof_count, dtype=self._dtype, device=device))
         self._linear = MonolithicLinearWorkspace(
             layout,
             MonolithicLinearCapacities(
@@ -867,9 +887,7 @@ class SolverMonolithic(SolverBase):
             cable_row_order=np.concatenate([c.order for c in self._cables])
             if self._cables
             else np.empty(0, dtype=np.int32),
-            material_operator=CableOperator(self._cables, layout.scalar_dof_count, dtype=self._dtype, device=device)
-            if self._cables
-            else None,
+            material_operator=OperatorSum(operators) if len(operators) > 1 else next(iter(operators), None),
             # Preconditioner (c): with cable contact the band factor keeps only template slots.
             cable_contact=self._cable_contact is not None,
             dtype=self._dtype,

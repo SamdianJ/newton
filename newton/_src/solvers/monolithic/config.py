@@ -61,6 +61,8 @@ class MonolithicConfig:
     tet_initial_guess: str = "velocity"
     joint_initial_guess: str = "velocity"
     contact_search_tangent: str = "signed"
+    tet_volume_average: bool = False
+    """Average the volume change of tetrahedra over their vertices (``tet_volume``)."""
     preconditioner: Any = DEFAULT_METHOD
     """Particle block preconditioner, a ``PreconditionerOption`` after validation (``preconditioner_api``)."""
 
@@ -90,6 +92,10 @@ class MonolithicConfig:
             value = getattr(self, name)
             if not _number(value) or not math.isfinite(value) or value < 0 or (positive and value == 0):
                 raise ValueError(f"Invalid {name}")
+        if type(self.tet_volume_average) is not bool:
+            raise ValueError("tet_volume_average must be a bool")
+        if self.tet_volume_average and self.material_model != MaterialModel.SMITH_LOG_STABILIZED:
+            raise ValueError("tet_volume_average requires material_model='smith_log_stabilized'")
         if self.friction_coefficient > 0 and self.friction_velocity_scale == 0:
             raise ValueError("Friction requires a positive friction_velocity_scale")
         if self.alignment_smoothing >= 1:
@@ -161,6 +167,8 @@ class MonolithicConfig:
             fields["contact_search_tangent"] = _text(self.contact_search_tangent)
         if self.joint_initial_guess != "velocity":
             fields["joint_initial_guess"] = _text(self.joint_initial_guess)
+        if self.tet_volume_average:
+            fields["tet_volume_average"] = _text("vertex-average/v1")
         if self.tet_initial_guess != "velocity":
             fields["tet_initial_guess"] = _text(self.tet_initial_guess)
         if self.box_smoothing or self.alignment_smoothing:

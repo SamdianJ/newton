@@ -749,6 +749,8 @@ class TetProducer(_Producer):
             ),
         )
         self.owners = (solver._tet, solver._tet.physics, solver._tet_assembly)
+        if solver._tet.volume is not None:
+            self.owners += (solver._tet.volume, solver._tet_assembly.volume_operator)
 
     def begin_step(self, solver, state_in):
         accepted = solver._accepted

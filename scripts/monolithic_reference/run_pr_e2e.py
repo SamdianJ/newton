@@ -16,7 +16,7 @@ equal ``steps``.
 The manifest (``fixtures/pr_e2e_cases_frozen_v1.json``, frozen with the user's approval on 2026-12-07; a change
 needs the user's approval again) lists per case ``id``, ``precision``, ``steps``, ``inputs`` (repository path: sha256 of the
 recipe, gate and method files), ``gates``, and the runner fields ``family``, ``scene``, ``recipe``, optional
-``method``, ``gates_file``, ``stride`` and ``feature_off`` (the runner switches of the negative control). A listed
+``method``, ``gates_file``, ``reference``, ``variant``, ``stride`` and ``feature_off`` (the runner switches of the negative control). A listed
 input whose file differs from its sha256 is an ERROR before anything runs.
 
 Writes ``<output>/<id>/<precision>/receipt.json`` (schema ``pr-e2e-case/1``: case, precision, steps, inputs as read,
@@ -89,7 +89,7 @@ def load_manifest(path):
                 raise ValueError(
                     f"{path}: case {label} gate {name} needs a numeric 'limit' and an op in {sorted(COMPARE)}"
                 )
-        for path_key in ("recipe", "method", "gates_file"):
+        for path_key in ("recipe", "method", "gates_file", "reference"):
             if case.get(path_key) and case[path_key] not in case["inputs"]:
                 raise ValueError(f"{path}: case {label} {path_key} {case[path_key]} is not listed in its inputs")
     return data
@@ -317,6 +317,45 @@ def _tet_stress(case, run_dir, device, off):
     return published, values, details
 
 
+def _tactile_layer(case, run_dir, device, off):
+    """Press scenes of the tactile layer (P14): run_tactile_layer on the case's ``variant`` of the recipe, every load to
+    the end of its hold, measured by tactile_layer_criteria.evaluate_run (travel against the reference solution, force
+    balance, settling, det F, side share). The negative control leaves out the features ``feature_off`` names in
+    ``without``. A record that disagrees with itself, with the recipe or with the solver's own report of its options
+    is an error."""
+    from scripts.monolithic_reference import run_tactile_layer  # noqa: PLC0415
+    from scripts.monolithic_reference import tactile_layer_criteria as criteria  # noqa: PLC0415
+
+    recipe = json.loads((ROOT / case["recipe"]).read_text())
+    spec = recipe["variants"][case["variant"]]
+    planned = criteria.planned_steps(recipe, spec)
+    if recipe["scene"] != case["scene"] or case["steps"] != planned:
+        raise ValueError(
+            f"tactile-layer case {case['id']}: scene {case['scene']} over {case['steps']} steps, the recipe has "
+            f"{recipe['scene']} over {planned}"
+        )
+    without = list(off.get("without", ()))
+    argv = ["--recipe", str(ROOT / case["recipe"]), "--variant", case["variant"], "--precision", case["precision"]]
+    argv += ["--device", device] + (["--graph"] if device.startswith("cuda") else [])
+    argv += ["--output", str(run_dir)] + (["--without", *without] if without else [])
+    code = run_tactile_layer.main(argv)
+    run = criteria.load_run(run_dir)
+    values, published = _counts(run.summary["publication_counts"]), run.summary["published_steps"]
+    details = {"runner_exit": code, "status": run.summary["status"], "error": run.summary["error"], "without": without}
+    if published:
+        features = run_tactile_layer.enabled_features(recipe, case["variant"], without)
+        broken = [("BROKEN_RECORD", text) for text in criteria.record_problems(run)]
+        broken += criteria.option_problems(run.manifest["solver_options"], recipe, spec, features)
+        broken += criteria.scene_problems(run.topology, recipe, spec)
+        if broken:
+            raise ValueError(f"tactile-layer case {case['id']}: {broken}")
+        gates, reference = (json.loads((ROOT / case[key]).read_text()) for key in ("gates_file", "reference"))
+        result, levels, missing = criteria.evaluate_run(run, gates, reference)
+        values.update({name: gate["value"] for name, gate in result.items() if name != "stopped"})
+        details.update(levels=levels, missing=missing, step_seconds=run.summary["step_seconds"])
+    return published, values, details
+
+
 def _cloth_stack(case, run_dir, device, off):
     """Point-cloud cloth stack (P9b): run_cloth_stack; the layer separation and observer geometry are measured here."""
     from scripts.monolithic_reference import cloth_contact_run, run_cloth_stack  # noqa: PLC0415
@@ -479,6 +518,7 @@ FAMILIES = {
     "floating-hand": _floating_hand,
     "tet-contact": _tet_contact,
     "tet-stress": _tet_stress,
+    "tactile-layer": _tactile_layer,
     "cloth-stack": _cloth_stack,
     "cable-contact": _cable_contact,
     "admittance-gripper": _admittance_gripper,

@@ -269,6 +269,12 @@ def _cofactor_offset_size(h: Any):
 
 
 @wp.func
+def _cofactor_operands(h: Any):
+    """Return the entrywise size with which ``c1`` rounds: its net value and what cancelled inside it."""
+    return _abs_matrix(_cofactor_offset(h)) + type(h[0, 0])(CANCELLED_SHARE) * _cofactor_offset_size(h)
+
+
+@wp.func
 def _volume_change(start: Any, step: Any):
     """Return ``det(I + start + step) - 1`` and the operand size of its step-dependent part.
 
@@ -356,7 +362,7 @@ def _stress_operands(h: Any, d: Any, mu: Any, lam: Any, material: int):
     identity = wp.identity(n=3, dtype=type(mu))
     share = type(mu)(CANCELLED_SHARE)
     size = _abs_matrix(h)
-    cofactor = _abs_matrix(_cofactor_offset(h)) + share * _cofactor_offset_size(h)
+    cofactor = _cofactor_operands(h)
     volumetric = wp.abs(_volumetric_modulus(mu, lam, material) * d)
     operands = mu * (size + cofactor) + volumetric * (identity + cofactor)
     if material == 1:

@@ -55,7 +55,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 12)
+        self.assertEqual(len(manifest["cases"]), 13)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
@@ -499,6 +499,67 @@ class TestFeatureSwitches(unittest.TestCase):
                 details[name]["pcg_iterations_per_newton_converged"], values[name]["pcg_iterations_per_newton"]
             )
         self.assertLess(values["on"]["pcg_iterations_per_newton"], values["off"]["pcg_iterations_per_newton"])
+
+    def _tactile_case(self, folder, scene, variant):
+        """A coarse six-step CPU press of the frozen recipe of ``scene`` with a made-up reference depth."""
+        from scripts.monolithic_reference import tactile_reference as reference  # noqa: PLC0415
+
+        fixtures = run_pr_e2e.FIXTURES
+        recipe = json.loads((fixtures / f"tactile_layer_{scene.lower()}_frozen_v1.json").read_text())
+        recipe.update(ramp_steps=4, hold_steps=2, frame_stride=2)
+        recipe["gel"].update(layers=1, cell_m=0.0025, fine_half_width_m=0.0025, half_width_m=0.0075)
+        recipe["solver"]["linear_max_iterations"] = 100  # on the CPU every slot up to the limit is launched
+        recipe["variants"] = {variant: recipe["variants"][variant]}
+        (load,) = recipe["variants"][variant]["loads_n"]
+        row = {"input": reference.row_input(recipe, variant, load), "depth_m": 4.0e-4, "own_error": 0.0}
+        for name, value in (("recipe", recipe), ("reference", {"schema": reference.SCHEMA, "rows": [row]})):
+            (folder / f"{name}.json").write_text(json.dumps(value))
+        case = {"id": "press", "precision": "fp64", "steps": 6, "scene": scene, "variant": variant}
+        case.update(recipe=str(folder / "recipe.json"), reference=str(folder / "reference.json"))
+        case["gates_file"] = str(fixtures / "tactile_layer_gates_frozen_v1.json")
+        return case
+
+    def _tactile_pair(self, folder, case, feature):
+        """Run the case with and without its feature: ``{"on": ..., "off": ...}`` of travels [m] and solver options."""
+        travels, options = {}, {}
+        for name, off in (("on", {}), ("off", {"without": [feature]})):
+            published, values, details = run_pr_e2e._tactile_layer(case, folder / name, "cpu", off)
+            self.assertEqual((published, details["missing"]), (6, {}), details)
+            travels[name] = details["levels"][0]["depth_m"]
+            self.assertAlmostEqual(values["depth"], abs(travels[name] / 4.0e-4 - 1), places=12)
+            self.assertEqual((values["hard_failures"], values["stopped_steps"]), (0, 0))
+            options[name] = json.loads((folder / name / "manifest.json").read_text())["solver_options"]
+        return travels, options
+
+    def test_tactile_case_measures_the_press_and_its_control_leaves_out_the_feature(self):
+        """The tactile-layer family on a coarse CPU press: the gate values come from the judge's own evaluation, the
+        control runs without the average, and other steps than the schedule or a broken record are errors."""
+        from scripts.monolithic_reference import run_tactile_layer  # noqa: PLC0415
+
+        real = run_tactile_layer.main
+
+        def broken(argv):
+            code = real(argv)
+            path = Path(argv[argv.index("--output") + 1]) / "summary.json"
+            summary = json.loads(path.read_text())
+            summary["publication_counts"]["STOPPED_ACCEPTED"] += 1
+            path.write_text(json.dumps(summary))
+            return code
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
+            tmp = Path(folder)
+            case = self._tactile_case(tmp, "E1", "nu049")
+            travels, options = self._tactile_pair(tmp, case, "volume_average")
+            self.assertEqual([options[name]["tet_volume_average"] for name in ("on", "off")], [True, False])
+            # The average relieves the locking: the ball sinks in deeper.
+            self.assertGreater(travels["on"], 1.1 * travels["off"])
+            with self.assertRaisesRegex(ValueError, "over 5 steps, the recipe has E1 over 6"):
+                run_pr_e2e._tactile_layer({**case, "steps": 5}, tmp / "short", "cpu", {})
+            with (
+                mock.patch.object(run_tactile_layer, "main", broken),
+                self.assertRaisesRegex(ValueError, "BROKEN_RECORD"),
+            ):
+                run_pr_e2e._tactile_layer(case, tmp / "broken", "cpu", {})
 
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415

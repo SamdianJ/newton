@@ -6,8 +6,8 @@
 import numpy as np
 
 
-def material(f, mu, lam, smith):
-    """Return density, first Piola stress and column-major exact material Hessian."""
+def cofactor(f):
+    """Return the cofactor of ``f`` and its derivative with respect to column-major ``vec(f)``."""
     a, b, c = f.T
     cof = np.column_stack((np.cross(b, c), np.cross(c, a), np.cross(a, b)))
     dc = np.empty((9, 9))
@@ -22,6 +22,12 @@ def material(f, mu, lam, smith):
                 np.cross(da, b) + np.cross(a, db),
             )
         ).ravel(order="F")
+    return cof, dc
+
+
+def material(f, mu, lam, smith):
+    """Return density, first Piola stress and column-major exact material Hessian."""
+    cof, dc = cofactor(f)
     d, ic = np.linalg.det(f) - 1, np.sum(f * f)
     cv, fv = cof.ravel(order="F"), f.ravel(order="F")
     if smith:
@@ -39,7 +45,11 @@ def material(f, mu, lam, smith):
 class TetOracle:
     """Capture exactly the model data supplied to the production step."""
 
-    def __init__(self, model, physics):
+    def __init__(self, model, physics, *, volume_average=False):
+        """``volume_average`` averages the volume change over the vertices of equal material constants (Smith only)."""
+        if volume_average and physics.material_model != "smith_log_stabilized":
+            raise ValueError("The averaged volume oracle covers the Smith material only")
+        self.volume_average = volume_average
         self.indices = model.tet_indices.numpy()
         self.poses = physics.poses.numpy().astype(float)
         self.materials = physics.materials.numpy().astype(float)
@@ -56,8 +66,28 @@ class TetOracle:
         self.mass = np.kron(mass, np.eye(3))
         self.row_mass = physics.row_mass.numpy().astype(float)
 
-    def evaluate(self, x, xn, vn, gravity, forces, dt):
-        """Evaluate the complete reduced objective without using production evaluators."""
+    def volume_averages(self, x):
+        """Return ``{(vertex, mu, lambda): [volume V_n, average dbar_n, gradient d dbar_n / dx]}`` at ``x``."""
+        averages = {}
+        for ids, pose, params in zip(self.indices, self.poses, self.materials, strict=True):
+            f = (x[ids[1:]] - x[ids[0]]).T @ pose
+            quarter = 1 / (24 * np.linalg.det(pose))
+            gradient = np.zeros((len(x), 3))
+            gradient[ids] = quarter * np.vstack((-pose.sum(axis=0), pose)) @ cofactor(f)[0].T
+            for vertex in ids:
+                entry = averages.setdefault((vertex, *params[:2]), [0.0, 0.0, np.zeros(3 * len(x))])
+                entry[0] += quarter
+                entry[1] += quarter * (np.linalg.det(f) - 1)
+                entry[2] += gradient.ravel()
+        for entry in averages.values():
+            entry[1] /= entry[0]
+            entry[2] /= entry[0]
+        return averages
+
+    def evaluate(self, x, xn, vn, gravity, forces, dt, *, project=False):
+        """Evaluate the complete reduced objective without using production evaluators.
+
+        ``project`` clamps the spectrum of every element Hessian (without the averaged volume term) at zero."""
         x, xn, vn, forces = (np.asarray(v, dtype=float) for v in (x, xn, vn, forces))
         delta = (x - xn).ravel()
         d = delta - dt * vn.ravel()
@@ -65,14 +95,31 @@ class TetOracle:
         r = self.mass @ d / dt**2 - grav - forces.ravel()
         h = self.mass / dt**2
         parts = [0.5 * d @ self.mass @ d / dt**2, 0.0, -grav @ delta, -forces.ravel() @ delta]
+        averages = self.volume_averages(x) if self.volume_average else {}
+        for (_, mu, lam), (volume, average, gradient) in averages.items():
+            modulus = lam + 5 * mu / 6
+            parts[1] += volume * modulus / 2 * average**2
+            r += volume * modulus * average * gradient
+            h += volume * modulus * np.outer(gradient, gradient)
         for ids, pose, params in zip(self.indices, self.poses, self.materials, strict=True):
             f = (x[ids[1:]] - x[ids[0]]).T @ pose
             volume = 1 / (6 * np.linalg.det(pose))
-            e, stress, raw = material(f, params[0], params[1], self.smith)
+            mu, lam = params[:2]
+            if self.volume_average:
+                # Without the quadratic volume term; its second derivative keeps the element's cofactor derivative.
+                mean = np.mean([averages[(vertex, mu, lam)][1] for vertex in ids])
+                e, stress, raw = material(f, mu, -5 * mu / 6, True)
+                raw = raw + (lam + 5 * mu / 6) * mean * cofactor(f)[1]
+            else:
+                e, stress, raw = material(f, mu, lam, self.smith)
             gradients = np.vstack((-pose.sum(axis=0), pose))
             g = np.column_stack([np.kron(ga[:, None], np.eye(3)) for ga in gradients])
             dofs = (3 * ids[:, None] + np.arange(3)).ravel()
             parts[1] += volume * e
             r[dofs] += volume * g.T @ stress.ravel(order="F")
-            h[np.ix_(dofs, dofs)] += volume * g.T @ raw @ g
+            nodal = volume * g.T @ raw @ g
+            if project:
+                values, vectors = np.linalg.eigh(nodal)
+                nodal = (vectors * np.maximum(values, 0)) @ vectors.T
+            h[np.ix_(dofs, dofs)] += nodal
         return np.asarray(parts), r[self.dofs], h[np.ix_(self.dofs, self.dofs)]

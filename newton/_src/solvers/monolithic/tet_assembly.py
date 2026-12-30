@@ -23,8 +23,10 @@ from .tet_material import (
     _project_element_psd,
     _shape_gradient,
     mat1212,
+    mat1212d,
 )
 from .tet_projection import project_smith_elements
+from .tet_volume import _project_elements
 
 # Keep the 12x12 Jacobi sweeps as loops. Expanding them produces multi-megabyte kernels.
 wp.set_module_options({"max_unroll": 4})
@@ -60,6 +62,8 @@ class TetAssemblyWorkspace:
     smith_nodal: wp.array | None = None
     smith_stress: wp.array | None = None
     smith_valid: wp.array | None = None
+    volume_operator: object = None
+    """Tangent of the vertex-averaged volume (``tet_volume.VolumeOperator``), or None."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +100,7 @@ def build_tet_triplet_pattern(
 
 
 def create_tet_assembly_workspace(
-    pattern: TetTripletPattern, *, tet_count: int, device: wp.DeviceLike, dtype, physics=None
+    pattern: TetTripletPattern, *, tet_count: int, device: wp.DeviceLike, dtype, physics=None, volume_operator=None
 ) -> TetAssemblyWorkspace:
     """Upload the fixed slot map and allocate reusable evaluation diagnostics in ``dtype``."""
     if pattern.elastic_block_slots.shape != (tet_count, 16):
@@ -111,6 +115,8 @@ def create_tet_assembly_workspace(
         and physics is not None
         and physics.material_model == "smith_log_stabilized"
     )
+    staged = cooperative or volume_operator is not None
+    nodal, stress = (mat1212d, wp.mat33d) if dtype == wp.float64 else (mat1212, wp.mat33)
     return TetAssemblyWorkspace(
         wp.array(pattern.elastic_block_slots, dtype=int, device=device),
         offsets,
@@ -120,9 +126,10 @@ def create_tet_assembly_workspace(
         wp.zeros(1, dtype=dtype, device=device),
         wp.zeros(1, dtype=int, device=device),
         physics,
-        wp.empty(tet_count, dtype=mat1212, device=device) if cooperative else None,
-        wp.empty(tet_count, dtype=wp.mat33, device=device) if cooperative else None,
-        wp.empty(tet_count, dtype=int, device=device) if cooperative else None,
+        wp.empty(tet_count, dtype=nodal, device=device) if staged else None,
+        wp.empty(tet_count, dtype=stress, device=device) if staged else None,
+        wp.empty(tet_count, dtype=int, device=device) if staged else None,
+        volume_operator,
     )
 
 
@@ -271,19 +278,20 @@ def _scatter_smith_elements(
     poses: wp.array[wp.mat33],
     mapping: wp.array[int],
     slots: wp.array2d[int],
-    terms: wp.array[wp.vec3],
-    ax_values: wp.array[wp.mat33],
-    global_values: wp.array[float],
+    terms: wp.array[Any],
+    ax_values: wp.array[Any],
+    global_values: wp.array[Any],
     flags: wp.array[int],
-    nodal: wp.array3d[float],
-    stresses: wp.array[wp.mat33],
+    nodal: wp.array3d[Any],
+    stresses: wp.array[Any],
     valid: wp.array[int],
 ):
     tet, a, b = wp.tid()
     if valid[tet] == 0 or b < a:
         return
     if a == b and mapping[indices[tet, a]] >= 0:
-        terms[4 * tet + a] = terms[4 * tet + a] + stresses[tet] * _shape_gradient(poses[tet], a)
+        pose = wp.matrix(poses[tet], shape=(3, 3), dtype=nodal.dtype)
+        terms[4 * tet + a] = terms[4 * tet + a] + stresses[tet] * _shape_gradient(pose, a)
     slot = slots[tet, 4 * a + b]
     if slot < 0:
         return
@@ -291,7 +299,7 @@ def _scatter_smith_elements(
     if slot >= ax_values.shape[0] or transpose_slot < 0 or transpose_slot >= ax_values.shape[0]:
         wp.atomic_max(flags, 0, 4)
         return
-    block = wp.mat33()
+    block = wp.matrix(shape=(3, 3), dtype=nodal.dtype)
     for row in range(3):
         for col in range(3):
             block[row, col] = nodal[tet, 3 * a + row, 3 * b + col]
@@ -559,31 +567,34 @@ def assemble_tet_residual_tangent(
     indices = physics.indices if physics is not None else model.tet_indices
     coefficients = physics.coefficients if physics is not None else model.particle_mass
     if mode and workspace.smith_nodal is not None:
-        wp.launch(
-            _prepare_smith_elements,
-            model.tet_count,
-            [
-                scalar(native(min_det_f_guard)),
-                candidate_particle_q,
-                indices,
-                poses,
-                materials,
-                workspace.tet_energy,
-                workspace.min_det_f,
-                workspace.failure_flags,
-                workspace.smith_nodal,
-                workspace.smith_stress,
-                workspace.smith_valid,
-            ],
-            device=model.device,
-        )
-        wp.launch(
-            project_smith_elements,
-            model.tet_count * 32,
-            [workspace.smith_nodal, workspace.smith_valid, workspace.failure_flags, epsilon],
-            device=model.device,
-            block_dim=32,
-        )
+        if workspace.volume_operator is None:
+            wp.launch(
+                _prepare_smith_elements,
+                model.tet_count,
+                [
+                    scalar(native(min_det_f_guard)),
+                    candidate_particle_q,
+                    indices,
+                    poses,
+                    materials,
+                    workspace.tet_energy,
+                    workspace.min_det_f,
+                    workspace.failure_flags,
+                    workspace.smith_nodal,
+                    workspace.smith_stress,
+                    workspace.smith_valid,
+                ],
+                device=model.device,
+            )
+        else:
+            workspace.volume_operator.prepare(
+                particle_q_n, candidate_particle_q, scalar(native(min_det_f_guard)), workspace, scatter
+            )
+        projection = [workspace.smith_nodal, workspace.smith_valid, workspace.failure_flags, epsilon]
+        if scalar == wp.float32 and model.device.is_cuda:
+            wp.launch(project_smith_elements, model.tet_count * 32, projection, device=model.device, block_dim=32)
+        else:
+            wp.launch(_project_elements, model.tet_count, projection, device=model.device)
         wp.launch(
             _scatter_smith_elements,
             (model.tet_count, 4, 4),
@@ -599,7 +610,7 @@ def assemble_tet_residual_tangent(
                 scatter.ax_values,
                 scatter.global_values,
                 workspace.failure_flags,
-                workspace.smith_nodal.view(wp.float32).reshape((model.tet_count, 12, 12)),
+                workspace.smith_nodal.view(scalar).reshape((model.tet_count, 12, 12)),
                 workspace.smith_stress,
                 workspace.smith_valid,
             ],
@@ -683,11 +694,13 @@ def _declare_overloads():
                     "min_det_f": scalars,
                 },
             )
+            wp.overload(
+                _scatter_smith_elements,
+                {"inv_dt_sq_arg": inv_dt_sq, "terms": vectors, "ax_values": matrices, "global_values": scalars}
+                | {"nodal": wp.array3d[dtype], "stresses": matrices},
+            )
         wp.overload(_check_residual_finite, {"residual": vectors})
         wp.overload(_check_scatter_finite, {"values": scalars})
-    # The Smith stabilized path stores its blocks in FP32 only.
-    for inv_dt_sq in (wp.float32, wp.array[wp.float32]):
-        wp.overload(_scatter_smith_elements, {"inv_dt_sq_arg": inv_dt_sq})
 
 
 _declare_overloads()

@@ -283,7 +283,7 @@ def _mesh_reference(point, lower, inv_dx, dims, coefficients):
 def test_mesh_distance_resolution(test, device):
     """The FP32 distance near a face reads the field to a few roundoffs of the coefficients around it, however far
     the grid origin is. At 1e10 Pa/m the 0.4 nm that the rounded grid coordinate cost kept a flat punch on gel from
-    converging (P14 E1b: 56 steps at the Newton limit)."""
+    converging (P14 E1b: 67 steps at the Newton limit)."""
     dims, cell = np.array([111, 111, 61]), 1.0e-4
     lower = np.array([-5.5e-3, -5.5e-3, -5.0e-3], dtype=np.float32)
     inv_dx = np.full(3, 1.0 / cell, dtype=np.float32)

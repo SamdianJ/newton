@@ -1844,6 +1844,7 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-tet-twist-short",
                 "pr-tet-twist-sgs",
                 "pr-tet-twist-chebyshev",
+                "pr-tactile-press-short",
             ),
         )
         self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))
