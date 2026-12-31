@@ -75,6 +75,13 @@ SHA-256 of the published ``actor_contact_pairs`` with every float as ``float.hex
 ``pool``, the contact pool counts of the step; ``compare`` compares both. ``diagnostics`` (spatial candidate and
 refresh counts) is listed in the comparison and never compared.
 
+Stage P13 (cloth) adds opt-in scenes, traced only when named: ``cloth-<case>`` runs a ``cloth_perf_cases`` case from
+t = 0 over its full length on CUDA in both precisions, and ``cloth-stack-small`` also on CPU. Each step record's
+activity counts active cloth and shape contacts, stopped steps, linear retries and rejected trials; a scene whose
+``CLOTH_ACTIVITY`` is not reached is INACTIVE (a trace of the sphere stack that ends before its first stopped step
+does not test one). The sheets that fall or hang end after their first rolled-back step, like a rigid trace; the step
+of ``cloth-pair`` and ``cloth-self-fold`` raises there instead, so their trace goes on and ``compare`` gives ERRORS.
+
 Steps: 100 per configuration by default, the fixture window length (200) for the fixed
 windows. ``--steps`` sets every configuration, ``--scene-steps`` one scene. Only the inputs
 of the scenes a trace builds are hashed (same device predicate as the trace); a missing
@@ -127,6 +134,9 @@ CONFIGS = {
     # S-008 rigid cases: analytic shapes also on CPU FP64; texture SDF meshes on CUDA only.
     "rigid-analytic": (("cpu", "fp64", False), ("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
     "rigid-mesh": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    # P13 cloth cases: the full scenes on CUDA, the small stack also on CPU.
+    "cloth": (("cuda:0", "fp64", True), ("cuda:0", "fp32", True)),
+    "cloth-small": (("cpu", "fp64", False), ("cpu", "fp32", False), ("cuda:0", "fp32", True)),
     # S-008 frozen pr cases, each in its manifest precision (FP32) with CUDA graphs.
     "pr-cases": (("cuda:0", "fp32", True),),
 }
@@ -218,8 +228,8 @@ DIAGNOSTIC_SKIP = ("graphs", "reference_graphs", "scope")
 
 def step_record(solver, state):
     """Hashes of the state and published forces, the Stats record, the published contact pairs (``pairs``, a
-    digest) and contact pool counts (``pool``), all compared; ``diagnostics`` (spatial candidate counts) is listed
-    only."""
+    digest) and contact pool counts (``pool``), all compared; ``diagnostics`` (spatial candidate counts, kept trial
+    evaluations) is listed only."""
     stats = solver.last_stats
     record = {"state": digest(_arrays(state, "", set()))}
     if not stats.rolled_back:
@@ -242,6 +252,9 @@ def step_record(solver, state):
             for k, value in spatial.items()
             if k not in DIAGNOSTIC_SKIP and isinstance(value, (bool, int, float))
         }
+    if "trial_reuse" in v:
+        # Accepted trials and those whose evaluation the next iterate kept.
+        record.setdefault("diagnostics", {})["trial_reuse"] = dict(v["trial_reuse"])
     return record
 
 
@@ -404,6 +417,18 @@ def _rigid(case):
     return build
 
 
+def _cloth(case):
+    """A P13 cloth case (``cloth_perf_cases``) from t = 0, with its activity probe."""
+
+    def build(device, precision, graph):
+        from scripts.monolithic_reference import cloth_perf_cases  # noqa: PLC0415
+
+        run = cloth_perf_cases.build(case, device, precision, graph)
+        return run.solver, run.state, run.step, lambda stats: cloth_perf_cases.activity(run)
+
+    return build
+
+
 def _pr_manifest():
     """The frozen pr cases of this tool's checkout, by id."""
     path = Path(__file__).with_name("fixtures") / "pr_e2e_cases_frozen_v1.json"
@@ -560,6 +585,32 @@ RIGID_KINDS = {
 RIGID_SCENES = {name: case for name, (case, _) in RIGID_KINDS.items()}
 #: S-008 pr scenes: trace name -> frozen pr case (``pr_e2e_cases_frozen_v1.json`` of this tool's checkout).
 PR_SCENES = {f"pr-{case_id}": case for case_id, case in _pr_manifest().items()}
+#: P13 cloth scenes: trace name -> (``cloth_perf_cases`` case, CONFIGS kind).
+CLOTH_KINDS = {
+    "cloth-stack-small": ("stack-small", "cloth-small"),
+    **{
+        f"cloth-{case}": (case, "cloth")
+        for case in ("stack-sphere", "stack-table", "stack-sphere-mesh", "pair", "self-fold", "hang-40", "hang-64")
+    },
+}
+CLOTH_SCENES = {name: case for name, (case, _) in CLOTH_KINDS.items()}
+_BOTH_CONTACTS = (("cloth_contacts", "any"), ("shape_contacts", "any"))
+#: Activity each cloth scene must reach; the hanging sheets have no contact.
+CLOTH_ACTIVITY = {
+    "cloth-stack-small": _BOTH_CONTACTS,
+    "cloth-stack-sphere": (
+        *_BOTH_CONTACTS,
+        ("stopped_steps", "any"),
+        ("retries", "any"),
+        ("rejected_trials", "any"),
+    ),
+    "cloth-stack-table": _BOTH_CONTACTS,
+    "cloth-stack-sphere-mesh": _BOTH_CONTACTS,
+    "cloth-pair": (("cloth_contacts", "any"),),
+    "cloth-self-fold": (("cloth_contacts", "any"),),
+}
+#: Scenes whose trace ends at the first rolled-back step: later steps would retry the same state.
+ROLLBACK_ENDS = (*RIGID_SCENES, *CLOTH_SCENES)
 FLOATING_RECIPE = "floating_hand_e1a_capsule_v1.json"
 # name -> (fixture, required activity, rule). "every": the activity on every traced step (fist-self was selected as
 # the earliest window with self contact on every step); "any": on at least one step (grasp-box is the hold phase of an
@@ -569,9 +620,14 @@ FLOATING_WINDOWS = {
     "floating-fist-self": ("floating_hand_fixed_fist_self_v1.json", "self_active_pairs", "every"),
 }
 # Activity a scene must show in its traced steps; a window that breaks its rule is INACTIVE (it would not test contact).
-REQUIRED_ACTIVITY = {name: (required, rule) for name, (_, required, rule) in FLOATING_WINDOWS.items()}
+# One (activity, rule) or a tuple of them.
+REQUIRED_ACTIVITY = {
+    **{name: (required, rule) for name, (_, required, rule) in FLOATING_WINDOWS.items()},
+    **CLOTH_ACTIVITY,
+}
 CPU_NOT_APPLICABLE = {
     "quick-windows": "quick snapshot windows need CUDA (Sharpa/Franka meshes and SDF)",
+    "cloth": "the full cloth scenes take hours on CPU; cloth-stack-small covers it",
     "rigid-mesh": "prism, mesh and refined box shapes need a CUDA texture SDF",
     "pr-cases": "the frozen pr cases are CUDA FP32 graph runs",
     "floating-windows": "fixed-state floating windows replay 1100-2600 recipe steps first, about 0.9 s per step "
@@ -594,6 +650,10 @@ def default_steps(name, device):
         from scripts.monolithic_reference import rigid_perf_cases  # noqa: PLC0415
 
         return rigid_perf_cases.default_steps(RIGID_SCENES[name])
+    if name in CLOTH_SCENES:
+        from scripts.monolithic_reference import cloth_perf_cases  # noqa: PLC0415
+
+        return cloth_perf_cases.default_steps(CLOTH_SCENES[name])
     if name in PR_SCENES:
         return int(PR_SCENES[name]["steps"])
     return DEFAULT_STEPS
@@ -620,16 +680,29 @@ SCENES = {
     # S-008 rigid cases (full length; a trace stops after a rolled-back step) and frozen pr cases.
     **{name: (_rigid(case), kind) for name, (case, kind) in RIGID_KINDS.items()},
     **dict.fromkeys(PR_SCENES, (None, "pr-cases")),
+    # P13 cloth cases (full length; a trace stops after a rolled-back step).
+    **{name: (_cloth(case), kind) for name, (case, kind) in CLOTH_KINDS.items()},
 }
 #: Scenes traced only when named: checkouts without multi-tet support cannot build the multi scenes, and the S-008
-#: rigid and pr scenes are long acceptance traces.
-OPT_IN_SCENES = ("multi-e1-off", "multi-e2-off", "multi-e3-off", *RIGID_SCENES, *PR_SCENES)
+#: rigid and pr scenes and the P13 cloth scenes are long acceptance traces.
+OPT_IN_SCENES = ("multi-e1-off", "multi-e2-off", "multi-e3-off", *RIGID_SCENES, *PR_SCENES, *CLOTH_SCENES)
 DEFAULT_SCENES = tuple(sorted(name for name in SCENES if name not in OPT_IN_SCENES))
 # Inputs per scene, as (path, owner): "helpers" files are read through the P9e scene helpers (tet_contact_scenes),
 # wherever that module resolves; "checkout" files are read by modules of the traced checkout. A trace hashes only
 # the inputs of the scenes it builds; a missing one fails the trace.
 _FIXTURES = "scripts/monolithic_reference/fixtures/"
 _QUICK_INPUTS = ((_FIXTURES + "quick_cases_v1.json", "checkout"),)
+
+
+def _cloth_inputs(case):
+    """Recipe and contact method of a cloth case, read by the traced checkout's modules."""
+    from scripts.monolithic_reference import cloth_perf_cases  # noqa: PLC0415
+
+    root = Path(cloth_perf_cases.__file__).resolve().parents[2]
+    paths = [(cloth_perf_cases.FIXTURES / name).resolve() for name in cloth_perf_cases.fixtures(case)]
+    return tuple((str(path.relative_to(root)), "checkout") for path in paths)
+
+
 SCENE_INPUTS = {
     "quick-sharpa-close": _QUICK_INPUTS,
     "quick-sharpa-lift": _QUICK_INPUTS,
@@ -676,6 +749,7 @@ SCENE_INPUTS = {
         if name != "rigid-stack-64"
     },
     "rigid-stack-64": (),
+    **{name: _cloth_inputs(case) for name, case in CLOTH_SCENES.items()},
     **{
         name: (
             (_FIXTURES + "pr_e2e_cases_frozen_v1.json", "checkout"),
@@ -694,11 +768,26 @@ PR_FAMILY_MODULES = {
     "floating-hand": ("run_floating_hand", "floating_hand_criteria", "floating_hand_scenes"),
     "tet-contact": ("run_tet_contact", "tet_contact_criteria", "tet_contact_scenes"),
     "cloth-stack": ("cloth_contact_run", "run_cloth_stack"),
+    "cloth-strips": ("cloth_contact_run", "run_cloth_strips", "cloth_oracle"),
+    "cloth-swing": ("cloth_contact_run", "run_cloth_swing", "run_cloth_strips", "cloth_oracle"),
+    "cloth-clamp": (
+        *("cloth_contact_run", "run_cloth_clamp", "run_cloth_hang", "run_cloth_strips", "cloth_oracle"),
+        *("cloth_calibration", "cloth_strip_reference"),
+    ),
     "cable-contact": ("run_cable_contact", "cable_contact_criteria"),
     "admittance-gripper": ("run_admittance_gripper",),
     "rigid-stack": ("run_rigid_stack", "rigid_stack_scene"),
     "tet-stress": ("run_tet_stress", "tet_stress_criteria", "tet_stress_scenes"),
     "tactile-layer": ("run_tactile_layer", "tactile_layer_criteria", "tactile_layer_scenes"),
+}
+_CLOTH_RUNNERS = {
+    "stack": ("run_cloth_stack", "run_cloth_contact", "cloth_contact_run", "cloth_contact_method", "material_recipes"),
+    "driven": ("run_cloth_contact", "cloth_contact_run", "cloth_contact_method", "material_recipes"),
+    "hang": ("run_cloth_hang", "cloth_contact_run"),
+}
+_CLOTH_FAMILY = {
+    name: "hang" if case.startswith("hang") else "stack" if case.startswith("stack") else "driven"
+    for name, case in CLOTH_SCENES.items()
 }
 _FLOATING_MODULES = ("floating_hand_scenes", "retained_assets", "floating_hand_criteria")
 SCENE_MODULES = {
@@ -719,6 +808,7 @@ SCENE_MODULES = {
     "multi-e3-off": ("tet_contact_scenes",),
     **{name: ("rigid_perf_cases", "rigid_scenes") for name in RIGID_SCENES if name != "rigid-stack-64"},
     "rigid-stack-64": ("rigid_perf_cases", "rigid_stack_scene", "contact_routes"),
+    **{name: ("cloth_perf_cases", *_CLOTH_RUNNERS[kind]) for name, kind in _CLOTH_FAMILY.items()},
     **{name: ("run_pr_e2e", *PR_FAMILY_MODULES[case["family"]]) for name, case in PR_SCENES.items()},
 }
 # Helpers of this tool, hashed for every trace.
@@ -869,7 +959,13 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
             solver, state, advance = built[:3]
             probe = built[3] if len(built) > 3 else None
             window_start = built[4] if len(built) > 4 else None
-            activity = {"object_active_pairs": [], "self_active_pairs": []}
+            requirements = REQUIRED_ACTIVITY.get(name, ())
+            if requirements and isinstance(requirements[0], str):
+                requirements = (requirements,)
+            fields = [field for field, _ in requirements]
+            if name not in CLOTH_SCENES:
+                fields += [f for f in ("object_active_pairs", "self_active_pairs") if f not in fields]
+            activity = {field: [] for field in fields}
             records, perturbed = [], None
             count = config_steps(name, device, steps, scene_steps)
             for step in range(1, count + 1):
@@ -895,8 +991,8 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                     counted = error is None and moved and not solver.last_stats.rolled_back
                     sample = probe(solver.last_stats) if counted else dict.fromkeys(activity, 0)
                     for field, value in sample.items():
-                        activity[field].append(value)
-                if name in RIGID_SCENES and error is None and solver.last_stats.rolled_back:
+                        activity.setdefault(field, []).append(value)
+                if name in ROLLBACK_ENDS and error is None and solver.last_stats.rolled_back:
                     rolled_back = step
                     break
             else:
@@ -911,7 +1007,7 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                 "records": records,
             }
             if rolled_back is not None:
-                # A rigid trace ends at its first rolled-back step: later steps would retry the same state.
+                # A rigid or cloth trace ends at its first rolled-back step: later steps would retry the same state.
                 entry["stopped_at_rollback"] = rolled_back
             if window_start is not None:
                 entry["window_start"] = window_start
@@ -920,17 +1016,18 @@ def trace(scenes, steps, devices, *, perturb=None, scene_steps=None):
                     field: {"steps_active": sum(v > 0 for v in values), "steps": count, "max": max(values, default=0)}
                     for field, values in activity.items()
                 }
-            required = REQUIRED_ACTIVITY.get(name)
-            if required is not None:
-                field, rule = required
+            missing = []
+            for field, rule in requirements:
                 active = 0 if probe is None else entry["activity"][field]["steps_active"]
                 if active == 0 or (rule == "every" and active < count):
-                    entry["status"] = "INACTIVE"
-                    entry["error"] = (
+                    missing.append(
                         f"{field} > 0 on {active} of {count} steps; the window rule needs it on "
                         f"{'every step' if rule == 'every' else 'at least one step'}, so the window does not test "
-                        "that contact"
+                        + ("that contact" if field.endswith(("pairs", "contacts")) else "it")
                     )
+            if missing:
+                entry["status"] = "INACTIVE"
+                entry["error"] = "; ".join(missing)
             if perturbed is not None:
                 entry["perturbed"] = {
                     "step": perturb[1],
@@ -975,6 +1072,8 @@ def compare(a, b, allowed_stats=()):
     ``allowed_stats`` names Stats fields whose acknowledged change (a renamed report, a counter that was never
     filled) is listed under ``stats_allowed_to_differ`` with the steps it differs on and its distinct value pairs,
     and not compared; every other record field still is. Only the fields of ``ACKNOWLEDGED_STATS`` may be listed.
+
+    ``stopped_at_rollback`` names the step at which a trace ended early: the verdict covers no step after it.
     """
     allowed_stats = set(allowed_stats)
     if allowed_stats - set(ACKNOWLEDGED_STATS):
@@ -1041,6 +1140,8 @@ def compare(a, b, allowed_stats=()):
                 if listed_stats:
                     verdict["stats_allowed_to_differ"] = listed_stats
                 break
+        if x.get("stopped_at_rollback") or y.get("stopped_at_rollback"):
+            verdict["stopped_at_rollback"] = {"a": x.get("stopped_at_rollback"), "b": y.get("stopped_at_rollback")}
         listed = candidate_listing(x["records"]), candidate_listing(y["records"])
         if any(listed):
             # Listed, never compared: S-008 changes the candidate counts on purpose.

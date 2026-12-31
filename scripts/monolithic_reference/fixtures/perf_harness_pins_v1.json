@@ -1,15 +1,64 @@
 {
-  "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. Empty at P10b PR-00; the S-008 entries pin A = its timing baseline C0 98918f322.",
-  "pins": {
-    "scripts/monolithic_reference/profiling.py": {
-      "A": "1ecf988097e28cc095869eeabb53ac5294373eaa13dea8e0d479518fc4163b86",
-      "B": "64063e61df2b2b46a3fde42495c178f9c18c49a9f949420ca5cbe4d6ff382b8b",
-      "reason": "S-008 C3 (80a262486): contact_pair_diagnostics also replaces publish_pairs, which the step calls instead of pair_diagnostics. Only that switch changed; the timing samples import the module for capture_count and never enter the switch."
-    },
-    "newton/examples/softbody/monolithic_recording.py": {
-      "A": "782d0c4cedb6b2b3a962d638da54e0e16bd856f5e5499a785767932a0bfcf65e",
-      "B": "a291286d885f1a19aa4629ba462de0429ceca08ef8193066bd80f48c3714edf0",
-      "reason": "S-008 0df2a0176: serial converts every non-string sequence, so recordings write the published contact pairs (now a read-only Sequence). Only serial changed; no timed window calls it."
-    }
+ "note": "Harness pins (P10b plan section 5; S-008 plan section 5): a harness module (imported from a checkout outside newton/_src/solvers/monolithic) whose bytes differ between the baseline (role A) and the judged checkout (role B) is listed with each role's sha256 by the PR that changes it, with the reason. The baseline is that of P13 (protocol v4, baseline_sha 2212dbb41); the pins against the earlier baselines are in the file's history.",
+ "pins": {
+  "scripts/monolithic_reference/cloth_contact_run.py": {
+   "A": "03a64d59add2b414fc5d61f2db46f6b1dd076ea410671202f36e10c15c9e5071",
+   "B": "f66ea492a8f51dfee8bbcc8f13aa851eab6719f0ac128c0678f1a8c85ba9646e",
+   "reason": "P13 PR9b: the recorder of a run writes the GPU and the driver into its manifest and the counts of reused trials into its step rows. A timed run takes create_solver and publication from the module, which are unchanged, and does not record through it."
+  },
+  "scripts/monolithic_reference/cloth_perf_cases.py": {
+   "A": "d2884316be10334af62f6e3047676129536f3455eefdf9725393902cc8c06167",
+   "B": "02f9e0ceeae1de2d81dfe017cbe48501b1feef4f84fe94ecb985e91de07b43e2",
+   "reason": "P13 PR0: activity() skips the cloth contact diagnostics of a sheet without cloth contact. Only the bitwise trace calls it; the timed scenes and their steps are unchanged."
+  },
+  "scripts/monolithic_reference/contact_system_audit.py": {
+   "A": "c1b8cba8ec0c0d946ebd0f50aa4d4ec8c0b43d70a8fb94a7a1438c27b784c463",
+   "B": "999e35215e8c7fe9ad40e2f3f559ea822524f5e88058790aee2764c51dafa3c5",
+   "reason": "P13 PR1: the audit evaluates the cloths through the solver's batch, which replaced the list of cloths. A timed run imports the module and makes no audit."
+  },
+  "scripts/monolithic_reference/feature_verdict.py": {
+   "A": "7b9dd9c65f112e702d644d763124c5ddbaf8d35fbd460e06ba0c19250740574c",
+   "B": "28a015760b38784bb1c7fd7d6d53ab64045a9cef619ec2a2058da85ef1d3055f",
+   "reason": "P13 PR6 to PR5b and P10d: more verdict families (cloth runs, tet stress), and a verdict repeats what its runner says of the negative control. The run recorder imports the module for the run identity; a timed run reads no verdict."
+  },
+  "scripts/monolithic_reference/quick_scenes.py": {
+   "A": "1c9952f156a637615e7b6440aefa52da00a2de2f45c2ffade3119ab20ba4f8ad",
+   "B": "5f9e1ba1cf59c97b13207ae01fae4d92bde5aa0716030ab59b55437b62e5f51c",
+   "reason": "P10d (merged in 2bb7e7088): passes the preconditioner option on. The timed windows ask for none and keep the default block Jacobi."
+  },
+  "scripts/monolithic_reference/robot_contact_acceptance.py": {
+   "A": "be8ef6e3c04bcb38d476f8448b7473b78d41450520425c077e712746edb16ef1",
+   "B": "d4c9e6abb09ae34ac035c5dbfa1f6935d62a2f0965c3d62ff8982f6231f2eb6f",
+   "reason": "P10d (merged in 2bb7e7088): passes the preconditioner option on. The timed windows ask for none and keep the default block Jacobi."
+  },
+  "scripts/monolithic_reference/run_cloth_stack.py": {
+   "A": "a38b081c0c2885ec2d856c11c21337f1219a5231473bba1df862486763089ed0",
+   "B": "60c8b9ba5c6d7703e193dde2d6f9710f8124362ff4f006fdc73e1a2d499ef77c",
+   "reason": "P13 PR10: --seed releases the layers with velocity noise. The timed scenes keep the default seed 0, which leaves the scene as it was."
+  },
+  "scripts/monolithic_reference/run_pr_e2e.py": {
+   "A": "430e88fb17cee1c76b6e5b566288b9bb91de8399014a1aceb8b92e4eed1c6320",
+   "B": "3eed8e77cf5ec1505822ff599a4e3a37981a0509e9a2f878fb0d2ee072bc4978",
+   "reason": "P13 PR6, PR7 and PR5b and P10d: more short cases for the pr tier. The timed scenes come from other cases of the module, which are unchanged."
+  },
+  "scripts/monolithic_reference/run_quick_regression.py": {
+   "A": "57f0377b853523cae9da9f07d4468537f8aa93e37ec69c00a25473dab79fb704",
+   "B": "85d59c61fd86df3e4747a60006e830c9537c4478fffd375aef8ef9fe56912694",
+   "reason": "P10d (merged in 2bb7e7088): passes the preconditioner option on. The timed windows ask for none and keep the default block Jacobi. The receipt also records it."
+  },
+  "scripts/monolithic_reference/tet_contact_criteria.py": {
+   "A": "9762894ad578b2375f1ad8370e1c77ab13e545dcf1bb26cb0fb74ef173d226d5",
+   "B": "2b1941f9f4926f0092ea1f5e04cc208346e2674108667bce0f623ed499ba5c3d",
+   "reason": "P10d (merged in 2bb7e7088): a tet run with another preconditioner is no acceptance run. A timed run imports the module and judges nothing with it."
+  },
+  "scripts/monolithic_reference/tet_contact_oracle.py": {
+   "A": "5e444c5d0c96d530d3c197b9fcf5b8424ef3b81135d241fb35eb52372d45acf2",
+   "B": "5e444c5d0c96d530d3c197b9fcf5b8424ef3b81135d241fb35eb52372d45acf2",
+   "reason": "P10d (merged in 2bb7e7088): run_quick_regression now imports it through tet_stress_criteria; the file itself is unchanged. A timed run computes nothing with it."
+  },
+  "scripts/monolithic_reference/tet_stress_criteria.py": {
+   "B": "883cbee4b00bee5e23c2d33700f4bd351562410b2e12274fbdc39c23ea4f61cd",
+   "reason": "P10d (merged in 2bb7e7088): new module; run_quick_regression takes its parser of the preconditioner option."
   }
+ }
 }

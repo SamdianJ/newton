@@ -1,0 +1,1 @@
+Add a developer tool that finds the bending, damping and drag of a cloth from strip tests; no solver or public API changes.

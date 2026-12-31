@@ -104,12 +104,13 @@ class TestClothSolver(unittest.TestCase):
         self.assertTrue(solver._domain(solver._trial))
         # Predictor fallback must not read a failed solve's stale direction.
         solver._delta.fill_(float("nan"))
-        solver._cloths[0].candidate(
+        solver._cloth_batch.candidate(
             solver._displacement(solver._original),
             solver._original,
             solver._trial,
             solver._displacement(solver._trial),
             solver._delta,
+            solver._particle_target_x,
             0.0,
             0.01,
         )

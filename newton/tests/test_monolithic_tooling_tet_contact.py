@@ -1822,7 +1822,7 @@ class TestBitwiseTrace(unittest.TestCase):
         """Set X2' scenes (E1-E3 with tet contact off) are traced only when named, on CPU FP64 eager and CUDA FP32
         graph, hash their recipe and asset; a repeated one-step E1 trace is identical."""
         opt_in = ("multi-e1-off", "multi-e2-off", "multi-e3-off")
-        # The S-008 rigid and pr scenes are opt-in as well.
+        # The S-008 rigid and pr scenes and the P13 cloth scenes are opt-in as well.
         self.assertEqual(
             tet_bitwise_trace.OPT_IN_SCENES,
             (
@@ -1844,9 +1844,20 @@ class TestBitwiseTrace(unittest.TestCase):
                 "pr-tet-twist-short",
                 "pr-tet-twist-sgs",
                 "pr-tet-twist-chebyshev",
+                "pr-cloth-orthotropic",
+                "pr-cloth-swing-short",
+                "pr-cloth-clamp-short",
                 "pr-tactile-press-short",
                 "pr-tactile-stiffness-short",
                 "pr-tactile-punch-short",
+                "cloth-stack-small",
+                "cloth-stack-sphere",
+                "cloth-stack-table",
+                "cloth-stack-sphere-mesh",
+                "cloth-pair",
+                "cloth-self-fold",
+                "cloth-hang-40",
+                "cloth-hang-64",
             ),
         )
         self.assertFalse(set(opt_in) & set(tet_bitwise_trace.DEFAULT_SCENES))

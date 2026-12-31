@@ -1,0 +1,460 @@
+{
+  "schema": "cloth-stage-gates/1",
+  "status": "FROZEN",
+  "note": "P13 cloth stage limits (plan D8), Claude decision pending the user's review. Each group is the acceptance run and runs with one free vertex at an initial velocity of 2**-27 m/s, at the commit named in measured_at; the rule is in dev/monolithic/test/tools/p13/pr0/limits.py.",
+  "measured_at": [
+    "6e995a70b137d8628c64614170760a9744e8f452"
+  ],
+  "items": {
+    "E1": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 13
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.772
+        },
+        "area_ratio_max": {
+          "max": 1.126
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.00391
+        },
+        "support_center_depth_m": {
+          "max": 0.0001
+        },
+        "settled_support_depth_m": {
+          "max": 0.00154
+        },
+        "settled_kinetic_energy_J": {
+          "max": 2.6e-05
+        },
+        "momentum_imbalance": {
+          "max": 0.083
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.00048
+        },
+        "support_lateral": {
+          "max": 0.0014
+        }
+      }
+    },
+    "E2-40": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 1
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.052
+        },
+        "held_drift_m": {
+          "max": 0
+        },
+        "corner_imbalance": {
+          "max": 0.0024
+        },
+        "corner_share": {
+          "max": 0.00019
+        },
+        "energy_increase": {
+          "max": 2e-05
+        }
+      }
+    },
+    "E2-64": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 1
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.071
+        },
+        "held_drift_m": {
+          "max": 0
+        },
+        "corner_imbalance": {
+          "max": 0.0019
+        },
+        "corner_share": {
+          "max": 0.00023
+        },
+        "energy_increase": {
+          "max": 2e-05
+        }
+      }
+    },
+    "E3-table": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 7
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 3
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 5
+        },
+        "area_ratio_min": {
+          "min": 0.973
+        },
+        "area_ratio_max": {
+          "max": 1.03
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.00213
+        },
+        "support_center_depth_m": {
+          "max": 0.0001
+        },
+        "settled_support_depth_m": {
+          "max": 0.0001
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1e-09
+        },
+        "momentum_imbalance": {
+          "max": 0.17
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.00027
+        },
+        "support_lateral": {
+          "max": 0.0001
+        }
+      }
+    },
+    "E3-sphere-mesh": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 12
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.756
+        },
+        "area_ratio_max": {
+          "max": 1.123
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.00299
+        },
+        "support_center_depth_m": {
+          "max": 0.000254
+        },
+        "settled_support_depth_m": {
+          "max": 0.00233
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1.9e-05
+        },
+        "momentum_imbalance": {
+          "max": 0.08
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.00036
+        },
+        "support_lateral": {
+          "max": 0.0011
+        }
+      }
+    },
+    "E3-pair": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.98
+        },
+        "area_ratio_max": {
+          "max": 1.02
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1e-09
+        }
+      }
+    },
+    "E3-self-fold": {
+      "group": [
+        "seed0",
+        "seed1",
+        "seed2",
+        "seed3",
+        "seed4",
+        "seed5"
+      ],
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.021
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1.5e-05
+        }
+      }
+    }
+  }
+}

@@ -302,10 +302,22 @@ def _judge_pool(solver, pool, incomplete, invalid, tally=None):
     solver._checks.add(pool.status, judge)
 
 
+def _judge_deferred(solver, flags, message):
+    """Judge the flags of sums an evaluation left to the publication (``_ContactPool.lazy_force``)."""
+
+    def judge(values):
+        if values[0]:
+            raise _StepFailure(solver.Status.NONFINITE, message)
+
+    solver._checks.add(flags, judge)
+
+
 class _Producer:
     """Name, owned rows and declared policies; concrete types supply their phases."""
 
     interaction = False
+    # False when another producer's phases also cover this one's rows; its names and bindings still count.
+    launches = True
     scale_policy = "diagonal"
     # Step-start predictions read state_in; articulation and rigid prediction run last.
     begin_rank = 0
@@ -317,6 +329,17 @@ class _Producer:
 
     def scale(self, solver, diagonal, coordinate):
         """Write coordinate-policy unit scales for this producer's rows."""
+
+    def _add_reactions(self, solver, forces):
+        """Add a contact's particle forces to the ``raw`` rows of the materials, fixed vertices included."""
+        if self._materials:
+            reactions = self._reactions.bind(self._reaction_views())
+            wp.launch(
+                _contact_reaction,
+                self._reactions.jobs.size,
+                [reactions, self._reactions.jobs, forces, forces, False],
+                device=solver.model.device,
+            )
 
     def accept(self, solver):
         """The trial became the accepted iterate (line search or restart); host side, outside every graph."""
@@ -936,16 +959,17 @@ class _MaterialProducer(_Producer):
     def __init__(self, solver, kind, block):
         source = block.actor.source_index
         super().__init__(f"{kind}_{source}", solver._layout.indices(kind, source))
-        self.block = block
+        # The object of this producer, and the storage its phases launch over.
+        self.block = self.batch = block
         self.checks = ((block.objective, "flags", {}, f"Invalid {kind} geometry or projection"),)
         self.finite_values = ((block, "raw"),)
         self.owners = (block, block.objective)
 
     def assemble(self, solver, assembly, dt):
-        self.block.assemble(assembly, dt, dt_buffer=solver._problem.dt)
+        self.batch.assemble(assembly, dt, dt_buffer=solver._problem.dt)
 
     def magnitude(self, solver, out):
-        block = self.block
+        block = self.batch
         wp.launch(_add_rows, block.absolute.size, [block.absolute, block.rows, out], device=solver.model.device)
 
     def theta(self, solver, state):
@@ -956,7 +980,7 @@ class _MaterialProducer(_Producer):
         # Shell and rod terms read the exact step increments, so their rounding,
         # not that of the absolute coordinates, bounds how closely a row can be
         # resolved.
-        block = self.block
+        block = self.batch
         x = solver._displacement(state)
         wp.launch(
             _material_coordinates,
@@ -966,7 +990,7 @@ class _MaterialProducer(_Producer):
         )
 
     def difference(self, solver, accepted, trial, out):
-        block = self.block
+        block = self.batch
         wp.launch(
             _material_difference,
             block.rows.size,
@@ -983,42 +1007,48 @@ class _MaterialProducer(_Producer):
         )
 
     def domain(self, solver, accepted, candidate, flags):
-        self.block.check_path(solver._original, solver._displacement(accepted), solver._displacement(candidate), flags)
+        self.batch.check_path(solver._original, solver._displacement(accepted), solver._displacement(candidate), flags)
 
     def publish(self, solver, state):
         """Candidate geometry already carries velocity and evaluated frame history."""
 
 
 class ClothProducer(_MaterialProducer):
-    """One cloth object."""
+    """One cloth object: its rows, energies and geometry check. The batch evaluates all cloths together, so the first
+    cloth's producer runs every phase for all of them."""
 
     energy_fields = ("energy", "external_energy")
 
     def __init__(self, solver, block):
         super().__init__(solver, "cloth", block)
         self.energies = ((block.objective, "energy", None), (block, "external_energy", None))
+        if block.batch.objective.dissipation is not None:
+            self.energy_fields = (*self.energy_fields, "dissipation")
+            self.energies += ((block.objective, "dissipation", None),)
+        self.launches = block.index == 0
+        self.batch = batch = block.batch
+        self.owners = (batch, batch.objective) if self.launches else ()
+        self.finite_values = ((batch, "raw"),) if self.launches else ()
 
     def begin_step(self, solver, state_in):
-        cloth, original, accepted = self.block, solver._original, solver._accepted
+        cloth, original, accepted = self.batch, solver._original, solver._accepted
         start, step = solver._displacement(original), solver._displacement(accepted)
         cloth.begin_step(original, solver._frozen_force)
-        cloth.candidate(
-            start, original, accepted, step, solver._delta, 0.0, solver._dt, predict=True, dt_buffer=solver._problem.dt
-        )
+        arguments = (start, original, accepted, step, solver._delta, solver._particle_target_x, 0.0, solver._dt)
+        cloth.candidate(*arguments, predict=True, dt_buffer=solver._problem.dt)
         cloth.path_status.zero_()
         cloth.check_path(original, start, step, cloth.path_status)
-        # An inertial guess is optional; retain the valid input chart on device.
-        cloth.candidate(
-            start, original, accepted, step, solver._delta, 0.0, solver._dt, fallback=True, dt_buffer=solver._problem.dt
-        )
+        # An inertial guess is optional; the free vertices of a sheet it collapses start from x_n on device.
+        cloth.candidate(*arguments, fallback=True, dt_buffer=solver._problem.dt)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
-        self.block.candidate(
+        self.batch.candidate(
             solver._displacement(accepted),
             solver._original,
             trial,
             solver._displacement(trial),
             direction,
+            solver._particle_target_x,
             alpha,
             dt,
             dt_buffer=solver._problem.dt,
@@ -1026,12 +1056,14 @@ class ClothProducer(_MaterialProducer):
         )
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
-        self.block.evaluate(
+        self.batch.evaluate(
             solver._displacement(state),
             solver._frozen_gravity,
             dt,
             residual,
             build_tangent=build_tangent,
+            # A trial needs its tangent only once it is accepted: a failed projection must not reject it.
+            defer_tangent=solver._problem.evaluating_trial,
             dt_buffer=solver._problem.dt,
         )
 
@@ -1118,7 +1150,7 @@ class ContactProducer(_Producer):
 
     def __init__(self, solver):
         super().__init__("contact", np.empty(0, dtype=np.int32))
-        contact = solver._contact
+        self.contact = contact = solver._contact
         self.energies = ((contact, "energy", "absolute_energy"),)
         self.checks = ((contact, "flags", {}, _contact_geometry_message),)
         self.assembly_checks = (
@@ -1168,9 +1200,8 @@ class ContactProducer(_Producer):
         )
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
-        contact, k = solver._contact, solver._kinematics
+        contact, _k = solver._contact, solver._kinematics
         reference_mode = solver._contact_spatial and contact._reference_mode
-        history = state._monolithic_coupled
         surface = contact._batch.material_surface
         if surface is not None:
             try:
@@ -1182,50 +1213,66 @@ class ContactProducer(_Producer):
             evaluate = partial(contact.evaluate_newton, state, not build_tangent)
         # A trial's friction tangent compares its slips with the current iterate's, an iterate's with the previous.
         contact.evaluating_trial(not build_tangent)
-        evaluate(
-            state.particle_q,
-            k.poses,
-            k.com,
-            k.jt,
-            k.jw,
-            dt=dt,
-            rigid_com=history.rigid_com,
-            rigid_rotation=history.rigid_rotation,
-            steps=solver._contact_steps(state),
-        )
+        arguments, options = self._contact_state(solver, state)
+        evaluate(*arguments, dt=dt, **options)
         if not reference_mode:
+            contact.evaluation_diagnostics(solver._checks, partial(self._record, solver))
 
-            def judge(diagnostics):
-                solver._variational["contact_pool"] = diagnostics
-                if solver._cloth_contact is not None:
-                    # A later evaluation replaces contact_pool. Retain rejected trial counts too.
-                    counts = solver._variational.setdefault(
-                        "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
-                    )
-                    counts["evaluations"] += 1
-                    counts["dropped"] += diagnostics["dropped"]
-                    counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
-                if diagnostics["tainted"]:
-                    raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
-
-            contact.evaluation_diagnostics(solver._checks, judge)
-
-        reactions = self._reactions.bind(self._reaction_views())
+        # The reference mode reads the residual rows, whatever the pool sums.
+        react = bool(self._materials) and (reference_mode or not contact.pool.lazy_force)
+        buffers = [contact.residual, residual]
+        if react:
+            forces = contact.residual if reference_mode else contact.pool.force.result
+            reactions = self._reactions.bind(self._reaction_views())
+            buffers.extend((forces, *self._reactions.buffers()))
 
         def accumulate():
             wp.launch(_add_values, residual.size, [contact.residual, residual], device=solver.model.device)
             # Include fixed-point reactions as well as free-row contact residuals.
-            if self._materials:
+            if react:
                 wp.launch(
                     _contact_reaction,
                     self._reactions.jobs.size,
-                    [reactions, self._reactions.jobs, contact.residual, contact.pool.force.result, reference_mode],
+                    [reactions, self._reactions.jobs, contact.residual, forces, reference_mode],
                     device=solver.model.device,
                 )
 
-        buffers = [contact.residual, contact.pool.force.result, residual, *self._reactions.buffers()]
         # This adds to the freshly overwritten owner residuals exactly once.
-        solver._graphs.run("problem_interaction_rows", (reference_mode,), buffers, accumulate, warmup=False)
+        solver._graphs.run("problem_interaction_rows", (reference_mode, react), buffers, accumulate, warmup=False)
+
+    @staticmethod
+    def _contact_state(solver, state):
+        k, history = solver._kinematics, state._monolithic_coupled
+        options = {
+            "rigid_com": history.rigid_com,
+            "rigid_rotation": history.rigid_rotation,
+            "steps": solver._contact_steps(state),
+        }
+        return (state.particle_q, k.poses, k.com, k.jt, k.jw), options
+
+    @staticmethod
+    def _record(solver, diagnostics):
+        solver._variational["contact_pool"] = diagnostics
+        if solver._cloth_contact is not None:
+            # A later evaluation replaces contact_pool. Retain rejected trial counts too.
+            counts = solver._variational.setdefault(
+                "shape_contact_counts", {"evaluations": 0, "dropped": 0, "peak_requested": 0}
+            )
+            counts["evaluations"] += 1
+            counts["dropped"] += diagnostics["dropped"]
+            counts["peak_requested"] = max(counts["peak_requested"], diagnostics["requested"])
+        if diagnostics["tainted"]:
+            raise _StepFailure(solver.Status.CONTACT_OVERFLOW, "Incomplete contact evaluation")
+
+    def match(self, solver, state, dt):
+        """Compare the refreshed candidates' contacts at ``state`` with the last evaluation's (``_TrialReuse``)."""
+        self.contact.evaluating_trial(False)
+        arguments, options = self._contact_state(solver, state)
+        self.contact.match(*arguments, dt=dt, **options)
+
+    def reuse(self, solver):
+        """Count and record the last evaluation as that of the refreshed candidates."""
+        self._record(solver, self.contact.reuse())
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Contact uses the candidate geometry supplied by its state owners."""
@@ -1262,6 +1309,11 @@ class ContactProducer(_Producer):
         def pairs(published):
             solver._variational["actor_contact_pairs"] = published
 
+        pool = solver._contact.pool
+        if pool.lazy_force:
+            force = pool.force
+            _judge_deferred(solver, force.flags, "Invalid contact force sums")
+            self._add_reactions(solver, force.result)
         # The pair wrenches are read with the publication's checks and recorded when they are judged.
         solver._contact.publish(state, solver._checks, pairs)
         # The friction slip history belongs to this step's iterates: an evaluation after the step (an oracle, a
@@ -1280,10 +1332,9 @@ class _ClothContactProducer(_Producer):
         super().__init__("cloth_contact", np.empty(0, dtype=np.int32))
         self.contact = contact = solver._cloth_contact
         self.energies = ((contact, "energy", "absolute_energy"),)
-        self.checks = (
-            (contact, "flags", {}, "Invalid cloth contact geometry"),
-            (contact, "summary_flags", {}, "Invalid cloth contact diagnostics"),
-        )
+        self.checks = ((contact, "flags", {}, "Invalid cloth contact geometry"),)
+        if not contact.pool.lazy_force:
+            self.checks += ((contact, "summary_flags", {}, "Invalid cloth contact diagnostics"),)
         self.assembly_checks = ((contact.pool.records, "flags", {}, "Invalid cloth contact assembly"),)
         self._materials = tuple(solver._cloths)
         self._reactions = _DeviceRecords(
@@ -1301,26 +1352,36 @@ class _ClothContactProducer(_Producer):
 
     def evaluate(self, solver, state, dt, residual, *, build_tangent):
         contact = self.contact
+        # Present once cloth contact was evaluated, also when another pool's judge fails the step first.
+        solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
         contact.evaluate(solver._displacement(state), dt, build_tangent)
-        counts = solver._variational.setdefault("cloth_contact_counts", {"evaluations": 0, "dropped": 0, "overflow": 0})
-
-        def tally(overflow, dropped):
-            # Count every evaluation, rejected trials included, before the judge may fail the step.
-            counts["evaluations"] += 1
-            counts["dropped"] += dropped
-            counts["overflow"] += overflow
-
         _judge_pool(
-            solver, contact.pool, "Incomplete cloth contact evaluation", "Invalid cloth contact records", tally=tally
+            solver,
+            contact.pool,
+            "Incomplete cloth contact evaluation",
+            "Invalid cloth contact records",
+            # Every evaluation counts, rejected trials included, before the judge may fail the step.
+            tally=partial(self._tally, solver),
         )
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
-        reactions = self._reactions.bind(self._reaction_views())
-        wp.launch(
-            _contact_reaction,
-            self._reactions.jobs.size,
-            [reactions, self._reactions.jobs, contact.pool.residual.result, contact.pool.force.result, False],
-            device=solver.model.device,
-        )
+        if not contact.pool.lazy_force:
+            self._add_reactions(solver, contact.pool.force.result)
+
+    @staticmethod
+    def _tally(solver, overflow, dropped):
+        counts = solver._variational["cloth_contact_counts"]
+        counts["evaluations"] += 1
+        counts["dropped"] += dropped
+        counts["overflow"] += overflow
+
+    def match(self, solver, state, dt):
+        """Compare the refreshed pairs' contacts at ``state`` with the last evaluation's (``_TrialReuse``)."""
+        self.contact.match(solver._displacement(state), dt)
+
+    def reuse(self, solver):
+        """Count and record the last evaluation as that of the refreshed pairs."""
+        self.contact.reuse()
+        self._tally(solver, 0, 0)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by cloth owners."""
@@ -1351,6 +1412,11 @@ class _ClothContactProducer(_Producer):
         contact, history = self.contact, state._monolithic_coupled
         if contact.assembled_generation != contact.evaluation_generation:
             raise ValueError("Cloth forces require the final assembled evaluation")
+        if contact.pool.lazy_force:
+            force = contact.pool.force
+            _judge_deferred(solver, force.flags, "Invalid cloth contact records")
+            _judge_deferred(solver, contact.summary_flags, "Invalid cloth contact diagnostics")
+            self._add_reactions(solver, force.result)
         wp.copy(scalar_view(history.cloth_contact_particle_force), contact.pool.force.result)
         wp.copy(history.cloth_contact_summary, contact.summary)
         wp.launch(
@@ -1399,13 +1465,7 @@ class _CableContactProducer(_Producer):
         contact.evaluate(solver._displacement(state), dt, build_tangent)
         _judge_pool(solver, contact.pool, "Incomplete cable contact evaluation", "Invalid cable contact records")
         wp.launch(_add_values, residual.size, [contact.pool.residual.result, residual], device=solver.model.device)
-        reactions = self._reactions.bind(self._reaction_views())
-        wp.launch(
-            _contact_reaction,
-            self._reactions.jobs.size,
-            [reactions, self._reactions.jobs, contact.pool.residual.result, contact.pool.force.result, False],
-            device=solver.model.device,
-        )
+        self._add_reactions(solver, contact.pool.force.result)
 
     def candidate(self, solver, accepted, trial, direction, alpha, dt):
         """Read the trial positions supplied by the cable owners."""

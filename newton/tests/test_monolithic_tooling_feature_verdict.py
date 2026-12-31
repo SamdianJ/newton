@@ -55,6 +55,20 @@ class TestFeatureVerdict(unittest.TestCase):
                     data = {"verdict": other, "run_status": "COMPLETE", "gates": gates}
                     self.assertEqual(self.read(family, data)["status"], "ERROR")
 
+    def test_cloth_runners_are_told_apart(self):
+        """The strips, the swing and the clamps write the same layout: each family reads only the schema of its own
+        runner."""
+        schemas = {"cloth-strips": "cloth-strips/2", "cloth-swing": "cloth-swing/1", "cloth-clamp": "cloth-clamp/1"}
+        gates = {"hard_failures": {"value": 0, "limit": 0, "pass": True}}
+        for family, own in schemas.items():
+            for schema in (*schemas.values(), None):
+                data = {"schema": schema, "verdict": "PASS", "run_status": "COMPLETE", "gates": gates}
+                record = self.read(family, data)
+                self.assertEqual(record["status"], "PASS" if schema == own else "ERROR", (family, schema))
+                self.assertNotIn("negative_control", record)
+            noted = self.read(family, {**data, "schema": own, "negative_control": "not part of this verdict"})
+            self.assertEqual((noted["status"], noted["negative_control"]), ("PASS", "not part of this verdict"))
+
     def test_tet_missing_and_not_applicable_gates(self):
         """A gate the record cannot support fails, as the tet judge counts it (the accepted P9e E1 record lists
         force_balance and energy_nonincrease there); a gate the scene does not have is left out of a PASS."""

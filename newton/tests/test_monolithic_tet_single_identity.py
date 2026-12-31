@@ -13,6 +13,9 @@ CPU, ``PYTHONPATH`` pointing to that checkout) by importing this file and callin
 check, not a parameter regression: recapture only when the trunk itself legitimately
 changes these values, and record why.
 
+One value has changed since: the ``tet_cloth`` triplet capacity is 42 less (22326 before). The cloth's own
+entries, 6 of inertia and 36 of its one face with two free vertices, are now constant matrix slots.
+
 Each tet rests on the ground; the tree link and FREE body touch its top face. On the trunk,
 ``actor_contact_pairs`` lists no tet-ground pair in non-material mode and no tree-link pair;
 the FREE body's tet pair is listed as kind ``R-T``, and in material mode (cloth, cable) the
@@ -417,7 +420,7 @@ EXPECTED = {
         "actor_kinds": ["tet", "cloth"],
         "config_digest": "4f1374145957f9b3bdc2204174215a714753272a6e3f48fab48b483dfb501a36",
         "criterion_rows": ["x", "cloth_0_x"],
-        "global_triplet_capacity": 22326,
+        "global_triplet_capacity": 22284,
         "internal_triplet_capacity": 172,
         "layout_groups": [["global", 0, 42], ["tet", 0, 36], ["cloth_0_x", 36, 6]],
         "layout_identity": "f80d00380270672df54e6ff0be9ac432550e66800260fc528d6767637edd8fbc",
@@ -477,7 +480,7 @@ EXPECTED = {
         "actor_kinds": ["tet", "cloth"],
         "config_digest": "4a55f641d968cd0d66bbbd01f6306abb466a345664cf11ca0c60509264233a45",
         "criterion_rows": ["x", "cloth_0_x"],
-        "global_triplet_capacity": 22326,
+        "global_triplet_capacity": 22284,
         "internal_triplet_capacity": 172,
         "layout_groups": [["global", 0, 42], ["tet", 0, 36], ["cloth_0_x", 36, 6]],
         "layout_identity": "f80d00380270672df54e6ff0be9ac432550e66800260fc528d6767637edd8fbc",

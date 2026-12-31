@@ -4,7 +4,7 @@
 """One verdict format for every registered feature E2E job (stage TT, TT-5).
 
     python -m scripts.monolithic_reference.feature_verdict FAMILY RESULT [--expect-precision P] [--expect-device D]
-        [--expect-preconditioner JSON] --output VERDICT
+        [--expect-preconditioner JSON] [--expect-item ITEM] --output VERDICT
 
 The last step of each job command in ``fixtures/feature_guards.json``. The runners and judges report in their own
 formats; this reads one of them (``RESULT``) and writes ``VERDICT`` (schema ``feature-verdict/1``), the only file the
@@ -32,12 +32,17 @@ feature. A gate the result could not evaluate has ``passed: null``. Families:
 - ``tet-stress``: ``criteria-<scene>.json`` of ``tet_stress_criteria`` (the same ``verdict``/``gates``/``run_status``
   layout; REFUSED, PASS_DIAGNOSTIC and MEASUREMENT are ERROR);
 - ``tactile-layer``: the output of ``tactile_layer_criteria`` (the same fields);
+- ``cloth-strips``, ``cloth-swing``, ``cloth-calibration``, ``cloth-clamp``: ``criteria.json`` of
+  ``run_cloth_strips`` / ``run_cloth_swing`` / ``run_cloth_calibration`` / ``run_cloth_clamp`` (the same layout; a run
+  that is not the acceptance run is ERROR);
 - ``floating-verdict``, ``friction-verdict``: ``verdict.json`` of ``floating_hand_criteria --gates`` or
   ``friction_criteria --gates`` (``verdict``; ``checks``; DIAGNOSTIC, NOT_RUN and REFUSED are ERROR);
 - ``admittance-summary``: ``summary.json`` of the admittance runners (``passed``; ``gates: {name: bool}``; an
   identity error, ``physical_status: NOT_RUN`` or a source or asset change during the run is ERROR);
 - ``cloth-observation``: ``summary.json`` of ``run_cloth_stack`` / ``run_cloth_contact``, an observation-only E2E gated
-  on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts.
+  on completing every planned step with no hard failure. Point-cloud runs also require complete, lossless contact counts;
+- ``cloth-stage``: the verdict of ``cloth_stage_criteria judge`` (P13 E1 to E3); REFUSED and DIAGNOSTIC are ERROR, and
+  so is a verdict without ``--expect-item``, or of another item: each job names the run it stands for.
 
 Check names that repeat in one result are ERROR: a failing check could otherwise hide behind a passing one.
 
@@ -54,7 +59,8 @@ from pathlib import Path
 
 SCHEMA = "feature-verdict/1"
 EVALUATOR_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-RUN_KEYS = ("source_sha", "precision", "device", "preconditioner", "run_status")  # copied when recorded (_run_identity)
+#: Copied when the run records them (_run_identity).
+RUN_KEYS = ("source_sha", "precision", "device", "preconditioner", "run_status", "item")
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -119,6 +125,17 @@ def _number(value):
 
 def _gate(passed, value=None, limit=None):
     return {"passed": passed if passed is None else bool(passed), "value": _number(value), "limit": _number(limit)}
+
+
+def _own_criteria(schema):
+    """``_criteria`` of a runner that names its layout: a result of another runner is an error, whatever it says."""
+
+    def read(data):
+        if data.get("schema") != schema:
+            return "ERROR", f"the result is of schema {data.get('schema')!r}, not {schema!r}", {}
+        return _criteria(data)
+
+    return read
 
 
 def _criteria(data, accepted=("PASS",), failed=("FAIL", "PARTIAL")):
@@ -216,6 +233,21 @@ def _cloth(data):
     return "FAIL", data.get("error") or f"run status {data.get('status')}", gates
 
 
+def _cloth_stage(data):
+    """``cloth-stage-verdict/1``: a refused or diagnostic record says nothing about the feature."""
+    gates = {}
+    for name, entry in (data.get("gates") or {}).items():
+        gate = entry if isinstance(entry, dict) else {}
+        limit = gate.get("limit")
+        gates[name] = _gate(gate.get("pass"), gate.get("value"), None if limit is None else json.dumps(limit))
+    verdict = data.get("verdict")
+    if data.get("schema") != "cloth-stage-verdict/1" or verdict not in ("PASS", "FAIL"):
+        return "ERROR", f"cloth stage verdict {verdict!r}: {data.get('reasons')}", gates
+    if verdict == "PASS" and not gates:
+        return "ERROR", "the cloth stage verdict lists no gate", gates
+    return verdict, None if verdict == "PASS" else str(data.get("reasons")), gates
+
+
 def _run_identity(data, path):
     """The run's source sha, precision, device and status as the result records them: top-level keys (tet, cable,
     admittance), the nested ``run`` of a floating-hand verdict, or the ``manifest.json`` beside a cloth summary."""
@@ -250,17 +282,23 @@ FAMILIES = {
     "cable-criteria": _criteria,
     "tet-stress": _criteria,
     "tactile-layer": _criteria,
+    "cloth-strips": _own_criteria("cloth-strips/2"),
+    "cloth-swing": _own_criteria("cloth-swing/1"),
+    "cloth-calibration": _own_criteria("cloth-calibration/1"),
+    "cloth-clamp": _own_criteria("cloth-clamp/1"),
     "floating-verdict": _floating,
     "friction-verdict": _floating,  # friction_criteria writes the same verdict and checks layout
     "admittance-summary": _admittance,
     "cloth-observation": _cloth,
+    "cloth-stage": _cloth_stage,
 }
 
 
 def identity_problem(run, expect):
-    """Why the run identity does not match ``expect`` ({source_sha, precision, device, preconditioner}; a value of
-    None is not checked), or None."""
-    words = {"source_sha": "source", "precision": "precision", "device": "device", "preconditioner": "preconditioner"}
+    """Why the run identity does not match ``expect`` ({source_sha, precision, device, preconditioner, item}; a value
+    of None is not checked), or None."""
+    words = {"source_sha": "source", "precision": "precision", "device": "device"}
+    words |= {"preconditioner": "preconditioner", "item": "item"}
     for key, wanted in (expect or {}).items():
         if wanted is None:
             continue
@@ -309,11 +347,15 @@ def verdict(family, result, expect=None):
         return record
     if status == "PASS" and any(g["passed"] is not True for g in gates.values()):
         status, reason = "FAIL", "a gate failed or was not evaluated"
+    if family == "cloth-stage" and not (expect or {}).get("item"):
+        status, reason = "ERROR", "the job names no cloth stage item (--expect-item)"
     problem = identity_problem(record["run"], expect)
     if problem:
         reason = f"{reason}; {problem}" if status == "ERROR" and reason else problem  # keep the family's own reason
         status = "ERROR"
     record.update(status=status, reason=reason, gates=gates)
+    if data.get("negative_control"):
+        record["negative_control"] = data["negative_control"]  # what the runner says of it: its PASS is without one
     return record
 
 
@@ -339,6 +381,7 @@ def main(argv=None):
         type=_preconditioner,
         help="the particle preconditioner the registered job runs, as the JSON object its judge records",
     )
+    parser.add_argument("--expect-item", help="the cloth stage item the registered job runs (E1, E2-40, ...)")
     parser.add_argument("--output", type=Path, required=True, help="where to write the feature verdict")
     args = parser.parse_args(argv)
     head = checkout_head()
@@ -347,11 +390,13 @@ def main(argv=None):
         "precision": args.expect_precision,
         "device": args.expect_device,
         "preconditioner": args.expect_preconditioner,
+        "item": args.expect_item,
     }
     record = verdict(args.family, args.result, expect)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
-    print(f"FEATURE_VERDICT {record['status']} {args.output}" + (f": {record['reason']}" if record["reason"] else ""))
+    notes = [record["reason"], record.get("negative_control") and f"negative control: {record['negative_control']}"]
+    print(": ".join([f"FEATURE_VERDICT {record['status']} {args.output}", *filter(None, notes)]))
     return 0
 
 

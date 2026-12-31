@@ -1,0 +1,1 @@
+Add moving clamps for cloth to the experimental Monolithic solver: `Control._monolithic_cloth.target_position` sets the step-end position of each fixed cloth vertex, with refused targets for free vertices and nonfinite values, restart and checkpoint support, and `inspection.capture` fields for the targets.

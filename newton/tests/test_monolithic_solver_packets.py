@@ -12,6 +12,7 @@ import warp as wp
 from newton._src.solvers.monolithic import iteration_device as kernels
 from newton._src.solvers.monolithic.iteration import blocks
 from newton._src.solvers.monolithic.reductions import SegmentedReduction
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.tests.test_monolithic_solver_coupled import scene, solver
 from newton.tests.test_monolithic_solver_direction import identity_workspace, qualify
@@ -138,7 +139,7 @@ def test_posterior_schema(test, device):
             execute()
             graph = None
             if device.is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
+                with capture_graph(device=device) as capture:
                     execute()
                 graph = capture.graph
             for requested in (0.0, 0.25, 0.0, 1e-50):

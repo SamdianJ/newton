@@ -281,7 +281,8 @@ def _fixed_bsr_work(
         if keys[i] != wp.uint64(0) - wp.uint64(1):
             first = _lower_bound(keys, keys[i], n)
             value = values[indices[i]]
-            if value != zero:
+            # A count above the sorted span has failed already; its keys are out of order and may have no first.
+            if value != zero and first < n:
                 wp.atomic_or(live, first, 1)
         starts[i] = first
         work[i] = value

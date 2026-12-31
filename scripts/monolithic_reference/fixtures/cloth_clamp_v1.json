@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 PR5b: a woven strip cut 30 degrees off the warp is pulled to 2 % by a clamp that moves for 0.5 s; a sheet is lifted by one edge from a table, which it leaves near the end of the 1.2 s.",
+  "parts": {
+    "stretch": {
+      "dt_s": 0.01, "rest_steps": 0, "move_steps": 50, "hold_steps": 50, "gravity_m_s2": 0.0,
+      "move_m": [0.002, 0.0, 0.0],
+      "sheet": {
+        "length_m": 0.1, "width_m": 0.04, "cells": 40, "angle_deg": 30,
+        "surface_density_kg_m2": 0.15, "thickness_m": 0.0005,
+        "membrane_N_m": [600.0, 450.0, 60.0, 40.0], "bending_N_m": [1.6e-5, 9e-6, 0.0, 5e-6],
+        "membrane_damping_s": 0.001, "bending_damping_s": 0.0
+      }
+    },
+    "lift": {
+      "dt_s": 0.005, "rest_steps": 20, "move_steps": 240, "hold_steps": 200, "hang_steps": 150, "gravity_m_s2": 9.81,
+      "move_m": [0.0, 0.0, 0.24],
+      "table_half_extents_m": [0.3, 0.3, 0.05],
+      "contact": {
+        "contact_stiffness": 1e7, "contact_factor_capacity": 16384, "friction_coefficient": 0.5,
+        "normal_smoothing": 1e-4, "friction_velocity_scale": 0.01
+      },
+      "sheet": {
+        "width_m": 0.2, "cells": 16, "angle_deg": 0,
+        "surface_density_kg_m2": 0.15, "thickness_m": 0.0005,
+        "membrane_N_m": [600.0, 450.0, 60.0, 40.0], "bending_N_m": [1.6e-5, 9e-6, 0.0, 5e-6],
+        "membrane_damping_s": 0.001, "bending_damping_s": 0.02
+      }
+    }
+  },
+  "solver": {
+    "friction_velocity_scale": 0.001,
+    "newton_max_iterations": 40,
+    "linear_max_iterations": 3000,
+    "linear_tolerance": 0.001,
+    "publish_policy": "current_iterate"
+  },
+  "gates": {
+    "pull_error": {"limit": 0.015, "op": "le"},
+    "start_difference": {"limit": 0.0001, "op": "le"},
+    "pull_balance": {"limit": 0.0001, "op": "le"},
+    "momentum_error": {"limit": 0.01, "op": "le"},
+    "hang_error": {"limit": 0.02, "op": "le"},
+    "penetration_m": {"limit": 0.00005, "op": "le"},
+    "edge_depth_cells": {"limit": 0.1667, "op": "le"},
+    "tracking_error_m": {"limit": 0, "op": "le"},
+    "hard_failures": {"limit": 0, "op": "le"},
+    "stopped_steps": {"limit": 0, "op": "le"}
+  }
+}

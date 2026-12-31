@@ -9,6 +9,7 @@ from itertools import product
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.tet_precision import TetObjective
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.tet_fixtures import build_model
@@ -206,7 +207,7 @@ def test_graph_replay(test, device):
         x, vn = wp.clone(xn), wp.zeros_like(xn)
         forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
         obj.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
-        with wp.ScopedCapture(device=device) as capture:
+        with capture_graph(device=device) as capture:
             obj.evaluate(x, xn, vn, forces, model.gravity, dt=0.001)
         x.assign(x.numpy() * 1.01)
         wp.capture_launch(capture.graph)

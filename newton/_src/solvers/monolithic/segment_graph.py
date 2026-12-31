@@ -3,10 +3,27 @@
 
 """Bounded device graphs; host contracts and execution policy stay with callers."""
 
+import contextlib
+import gc
 import time
 from collections import Counter, OrderedDict
 
 import warp as wp
+
+
+@contextlib.contextmanager
+def capture_graph(**where):
+    """``wp.ScopedCapture`` without Python's cyclic garbage collection. A collection can free another solver's pinned
+    host arrays, and freeing pinned memory invalidates a capture on any stream (CUDA error 901). The collector is process-wide:
+    the first of two threads that capture at the same time would switch it on for the other."""
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        with wp.ScopedCapture(**where) as capture:
+            yield capture
+    finally:
+        if collecting:
+            gc.enable()
 
 
 class _SegmentGraphCache:
@@ -42,7 +59,7 @@ class _SegmentGraphCache:
             # Pending writes can survive a first-launch memset (reproduced with
             # Warp 1.17, CUDA driver 12.8 / toolkit 12.9). Replay stays async.
             wp.synchronize_stream(stream)
-            with wp.ScopedCapture(stream=stream) as capture:
+            with capture_graph(stream=stream) as capture:
                 execute()
             graph = capture.graph
             wp.capture_launch(graph, stream=stream)

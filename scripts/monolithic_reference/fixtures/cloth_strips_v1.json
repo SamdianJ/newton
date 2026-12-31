@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 PR6: strips of one woven sheet cut at 0, 45 and 90 degrees from the warp and pulled at both ends, free elsewhere. The tensions reach strains of 4 to 6 percent.",
+  "dt_s": 0.01,
+  "levels": 5,
+  "steps_per_level": 8,
+  "strip": {"length_m": 0.2, "width_m": 0.05, "cells_across": 4},
+  "angles_deg": [0, 45, 90],
+  "peak_tension_N_m": [45.0, 3.0, 20.0],
+  "material": {
+    "membrane_N_m": [900.0, 400.0, 60.0, 15.0],
+    "bending_N_m": [9e-06, 4e-06, 1e-06, 2e-06],
+    "thickness_m": 0.0005,
+    "surface_density_kg_m2": 0.15
+  },
+  "solver": {
+    "friction_velocity_scale": 0.001,
+    "newton_max_iterations": 20,
+    "linear_max_iterations": 2000,
+    "linear_tolerance": 0.0001,
+    "publish_policy": "current_iterate"
+  },
+  "gates": {
+    "strain_error": {"limit": 0.01, "op": "le"},
+    "hard_failures": {"limit": 0, "op": "le"},
+    "stopped_steps": {"limit": 0, "op": "le"}
+  }
+}

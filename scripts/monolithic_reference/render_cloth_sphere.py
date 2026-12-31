@@ -48,8 +48,9 @@ def _checked(run_dir, listed, name):
     return data
 
 
-def load(run_dir):
-    """The run's sphere, mesh, initial and published vertex positions, and its publications."""
+def read_record(run_dir):
+    """The manifest, the summary and the mesh of a ``cloth_contact_run`` record, and the vertex positions before the
+    first and after every published step."""
     run_dir = Path(run_dir)
     listed = {}
     for line in (run_dir / "files.sha256").read_text().splitlines():
@@ -57,15 +58,9 @@ def load(run_dir):
         listed[name] = digest
     manifest = json.loads(_checked(run_dir, listed, "manifest.json"))
     summary = json.loads(_checked(run_dir, listed, "summary.json"))
-    sphere = manifest["scene"]["recipe"].get("sphere")
-    if sphere is None:
-        raise ValueError(f"{run_dir}: not a cloth-on-sphere record")
-    with np.load(io.BytesIO(_checked(run_dir, listed, "mesh.npz"))) as mesh:
-        triangles, owners, thickness = mesh["triangles"], mesh["owners"], mesh["thicknesses"]
-        positions = [mesh["reference"].astype(float)]
-    if not np.all(thickness == thickness[0]):
-        raise ValueError(f"{run_dir}: the cloth thickness varies, so no single contact surface R + h/2 exists")
-    steps = []
+    with np.load(io.BytesIO(_checked(run_dir, listed, "mesh.npz"))) as arrays:
+        mesh = {name: arrays[name] for name in arrays.files}
+    positions, steps = [mesh["reference"].astype(float)], []
     for name in sorted(n for n in listed if n.startswith("states-") and n.endswith(".npz")):
         with np.load(io.BytesIO(_checked(run_dir, listed, name))) as chunk:
             steps.extend(int(s) for s in chunk["step"])
@@ -73,6 +68,18 @@ def load(run_dir):
     published = summary["published_steps"]
     if steps != list(range(1, published + 1)):
         raise ValueError(f"{run_dir}: the states must hold the published steps 1 to {published} in order")
+    return manifest, summary, mesh, np.asarray(positions)
+
+
+def load(run_dir):
+    """The run's sphere, mesh, initial and published vertex positions, and its publications."""
+    run_dir = Path(run_dir)
+    manifest, summary, mesh, positions = read_record(run_dir)
+    sphere, thickness = manifest["scene"]["recipe"].get("sphere"), mesh["thicknesses"]
+    if sphere is None:
+        raise ValueError(f"{run_dir}: not a cloth-on-sphere record")
+    if not np.all(thickness == thickness[0]):
+        raise ValueError(f"{run_dir}: the cloth thickness varies, so no single contact surface R + h/2 exists")
     return {
         "dir": run_dir,
         "support": manifest["scene"]["sphere"],
@@ -84,15 +91,15 @@ def load(run_dir):
             {**manifest["scene"]["recipe"], "sphere": {k: v for k, v in sphere.items() if k != "mesh"}}, sort_keys=True
         ),
         "status": summary["status"],
-        "published": published,
+        "published": summary["published_steps"],
         "planned": summary["planned_steps"],
         "stopped": sorted(s["step"] for s in summary["stopped_steps"]),
         "center": np.asarray(sphere["center_m"], dtype=float),
         "radius": float(sphere["radius_m"]),
         "half_thickness": 0.5 * float(thickness[0]),
-        "triangles": triangles,
-        "owners": owners,
-        "x": np.asarray(positions),
+        "triangles": mesh["triangles"],
+        "owners": mesh["owners"],
+        "x": positions,
     }
 
 
@@ -177,12 +184,16 @@ def draw_frame(ax, run, k, span):
 
 def frame_span(runs):
     """The screen range of every drawn state of every run, padded and squared up."""
-    right, up, _toward = view_axes()
     points = []
     for run in runs:
         points.append(run["x"].reshape(-1, 3))
         points.append(run["center"] + run["radius"] * np.vstack([np.eye(3), -np.eye(3)]))
-    points = np.concatenate(points)
+    return screen_span(np.concatenate(points))
+
+
+def screen_span(points):
+    """The square screen range of ``points`` with a margin of 0.02 m."""
+    right, up, _toward = view_axes()
     screen = np.stack([points @ right, points @ up], axis=1)
     lower, upper = screen.min(axis=0), screen.max(axis=0)
     half = float(np.max(upper - lower)) / 2 + 0.02

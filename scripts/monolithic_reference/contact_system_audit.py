@@ -118,15 +118,15 @@ class ContactSystemAudit:
             # Published block.raw already includes contact. Reevaluate noncontact shell
             # terms on the auditor's own buffers, using the run's exact step increments.
             self.shell_residual.zero_()
-            for shell in self.complete._cloths:
-                shell.begin_step(run._original, run._frozen_force)
-                shell.evaluate(
-                    run._displacement(run._accepted),
-                    run._frozen_gravity,
-                    run._dt,
-                    self.shell_residual,
-                    build_tangent=False,
-                )
+            shells = self.complete._cloth_batch
+            shells.begin_step(run._original, run._frozen_force)
+            shells.evaluate(
+                run._displacement(run._accepted),
+                run._frozen_gravity,
+                run._dt,
+                self.shell_residual,
+                build_tangent=False,
+            )
 
         owned = np.zeros(self.residual.size, dtype=run._numpy_dtype)
         owned[run._layout.articulation_indices()] = run._objective.residual.numpy()

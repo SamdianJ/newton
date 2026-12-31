@@ -17,6 +17,7 @@ from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearLayout,
     MonolithicLinearStatus,
 )
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 LENGTHS = (37, 1, 24, 0, 51, 10, 20)
@@ -257,7 +258,7 @@ def test_apply_solves_with_the_factor(test, device):
         np.testing.assert_array_equal(inactive.numpy(), 3.0)
         if device.is_cuda:
             replay = wp.full(size, 7.0, dtype=dtype, device=device)
-            with wp.ScopedCapture(device) as capture:
+            with capture_graph(device=device) as capture:
                 run.pre.apply(rhs, replay)
             replay.fill_(7.0)
             wp.capture_launch(capture.graph)
@@ -382,7 +383,7 @@ def test_step_shift_max_tracks_the_largest_shift(test, device):
             test.assertEqual(float(run.pre.used_shift.numpy().max()), expected)
             test.assertEqual(float(run.pre.step_shift_max.numpy()[0]), expected)
             if device.is_cuda:
-                with wp.ScopedCapture(device) as capture:
+                with capture_graph(device=device) as capture:
                     run.pre._factor_blocks(dtype(0.0), dtype(0.0), run.status)
                 # The replay itself must raise a cleared maximum again.
                 run.pre.step_shift_max.zero_()

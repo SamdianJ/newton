@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 PR8b: the membrane of a light woven cloth found again from strips pulled along the warp, the weft and the bias, and one wider than long.",
+  "gravity_m_s2": 9.81,
+  "truth": {
+    "surface_density_kg_m2": 0.15,
+    "thickness_m": 0.0005,
+    "membrane_N_m": [900.0, 400.0, 120.0, 15.0],
+    "bending_N_m": [1.6e-5, 9e-6, 0.0, 5e-6],
+    "membrane_damping_s": 0.0,
+    "bending_damping_s": 0.0,
+    "air_drag_kg_m3": [0.0, 0.0]
+  },
+  "fit": ["membrane.warp", "membrane.weft", "membrane.coupling", "membrane.shear"],
+  "start_factors": [[2.0, 2.0, 2.0, 2.0], [0.5, 0.5, 0.5, 0.5], [3.0, 0.6, 1.5, 0.4]],
+  "tests": [
+    {"name": "warp", "kind": "tension", "angle_deg": 0, "length_m": 0.1, "width_m": 0.04, "strains": [0.005, 0.01, 0.02], "sigma_N": 0.001, "data": "membrane"},
+    {"name": "weft", "kind": "tension", "angle_deg": 90, "length_m": 0.1, "width_m": 0.04, "strains": [0.005, 0.01, 0.02], "sigma_N": 0.001, "data": "membrane"},
+    {"name": "bias", "kind": "tension", "angle_deg": 45, "length_m": 0.1, "width_m": 0.04, "strains": [0.005, 0.01, 0.02], "sigma_N": 0.001, "data": "membrane"},
+    {"name": "wide", "kind": "tension", "angle_deg": 0, "length_m": 0.05, "width_m": 0.1, "strains": [0.005, 0.01, 0.02], "sigma_N": 0.001, "data": "membrane"}
+  ],
+  "data_numerics": {},
+  "numerics": {
+    "tension_cells": 40,
+    "solver": {
+      "friction_velocity_scale": 0.001,
+      "newton_max_iterations": 40,
+      "linear_max_iterations": 3000,
+      "linear_tolerance": 0.001,
+      "publish_policy": "current_iterate"
+    }
+  },
+  "gates": {
+    "membrane_error": {"limit": 0.005, "op": "le"},
+    "coupling_error": {"limit": 0.02, "op": "le"},
+    "start_spread": {"limit": 0.005, "op": "le"},
+    "coupling_spread": {"limit": 0.015, "op": "le"},
+    "hard_failures": {"limit": 0, "op": "le"}
+  }
+}

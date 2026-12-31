@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Drop independent square cloth layers onto a fixed sphere or table, in SI units."""
+"""Drop independent square cloth layers onto a fixed sphere or table, in SI units.
+
+``--seed N`` releases the layers with a random velocity instead of at rest (``SEED_NOISE``): the fall is chaotic, and
+runs of several seeds show how far rounding alone spreads its measured values.
+"""
 
 import argparse
 import json
@@ -15,6 +19,10 @@ import newton
 from .cloth_contact_run import add_arguments, create_solver, execute, publication
 from .material_recipes import shell_coefficients
 from .run_cloth_contact import _grid
+
+#: Root mean square velocity [m/s] that a nonzero seed gives each component of every free vertex. Over one step of
+#: 2 ms it moves a vertex by 2e-8 m, the rounding of these positions in single precision.
+SEED_NOISE = 1e-5
 
 
 def _sphere_mesh(radius, num_latitudes, num_longitudes):
@@ -35,10 +43,20 @@ class ClothStackScene:
     """Advance freely falling cloth without attachments or artificial settling forces."""
 
     def __init__(
-        self, recipe, *, device="cpu", precision="fp64", use_cuda_graph=False, method="off", method_config=None
+        self,
+        recipe,
+        *,
+        device="cpu",
+        precision="fp64",
+        use_cuda_graph=False,
+        method="off",
+        method_config=None,
+        seed=0,
     ):
         if recipe.get("units") != "SI":
             raise ValueError("Require an SI cloth-stack recipe")
+        if type(seed) is not int or seed < 0:
+            raise ValueError("Require a seed that is not negative")
         self.dt = float(recipe["dt_s"])
         duration = float(recipe["duration_s"])
         if not np.isfinite([self.dt, duration]).all() or min(self.dt, duration) <= 0:
@@ -133,6 +151,11 @@ class ClothStackScene:
             options["smooth_sdf"] = build_smooth_sdf(self.model)
         self.solver = create_solver(self.model, inputs, options, method, method_config)
         self.state = self.solver.create_state(dt=self.dt)
+        if seed:
+            source = self.model.state()
+            noise = SEED_NOISE * np.random.default_rng(seed).standard_normal((len(rest), 3))
+            source.particle_qd.assign(noise.astype(np.float32))
+            self.state = self.solver.create_state(dt=self.dt, source=source)
         self.control = self.solver.create_control()
         self.metadata = {
             "kind": f"cloth-stack-{support}",
@@ -145,7 +168,8 @@ class ClothStackScene:
             "triangles_per_layer": len(faces),
             "gravity_m_s2": [0, 0, -9.81],
             support: f"fixed analytic collision {support}; no additional ground plane",
-            "cloth_attachment": "none; all layers released simultaneously at rest",
+            "cloth_attachment": "none; all layers released simultaneously"
+            + (f" with velocity noise of {SEED_NOISE} m/s, seed {seed}" if seed else " at rest"),
         }
         if mesh_spec is not None:
             self.metadata["sphere"] = "fixed triangle mesh with C2 SDF collision; no additional ground plane"
@@ -168,6 +192,7 @@ def main():
     """Record the shared falling-stack scene with an explicit method sidecar."""
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
+    parser.add_argument("--seed", type=int, default=0, help="release with velocity noise of this seed; 0: at rest")
     args = parser.parse_args()
     recipe = json.loads(args.recipe.read_text())
     config = json.loads(args.method_config.read_text()) if args.method_config else None
@@ -179,6 +204,7 @@ def main():
             use_cuda_graph=args.use_cuda_graph,
             method=args.method,
             method_config=config,
+            seed=args.seed,
         ),
         args,
     )

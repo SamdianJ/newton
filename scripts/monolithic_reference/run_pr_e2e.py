@@ -418,6 +418,57 @@ def _cloth_stack(case, run_dir, device, off):
     return published, values, details
 
 
+def _cloth_strips(case, run_dir, device, off):
+    """Strips of a woven sheet pulled in three directions (P13): run_cloth_strips against its exact strains."""
+    from scripts.monolithic_reference import run_cloth_strips  # noqa: PLC0415
+
+    run_dir.mkdir(parents=True)
+    scene = run_cloth_strips.ClothStripsScene(
+        json.loads((ROOT / case["recipe"]).read_text()),
+        material=off.get("material", "woven"),
+        device=device,
+        precision=case["precision"],
+        use_cuda_graph=device.startswith("cuda"),
+    )
+    rows, error = run_cloth_strips.run(scene, case["steps"])
+    (run_dir / "rows.json").write_text(json.dumps(rows) + "\n")
+    return scene.steps, run_cloth_strips.values(scene, rows), {"error": error}
+
+
+def _cloth_swing(case, run_dir, device, off):
+    """Strips released from a strained and a bent mode and a sheet stopped by drag (P13): run_cloth_swing."""
+    from scripts.monolithic_reference import run_cloth_swing  # noqa: PLC0415
+
+    run_dir.mkdir(parents=True)
+    scene = run_cloth_swing.ClothSwingScene(
+        json.loads((ROOT / case["recipe"]).read_text()),
+        damping=off.get("damping", "on"),
+        device=device,
+        precision=case["precision"],
+        use_cuda_graph=device.startswith("cuda"),
+    )
+    error, values = run_cloth_swing.run(scene, case["steps"]), run_cloth_swing.values(scene)
+    (run_dir / "rows.json").write_text(json.dumps(scene.records) + "\n")
+    return scene.steps, values, {"error": error}
+
+
+def _cloth_clamp(case, run_dir, device, off):
+    """A strip pulled and a sheet lifted from a table by their moving clamps (P13): run_cloth_clamp."""
+    from scripts.monolithic_reference import run_cloth_clamp  # noqa: PLC0415
+
+    run_dir.mkdir(parents=True)
+    scene = run_cloth_clamp.ClothClampScene(
+        json.loads((ROOT / case["recipe"]).read_text()),
+        clamps=off.get("clamps", "moving"),
+        device=device,
+        precision=case["precision"],
+        use_cuda_graph=device.startswith("cuda"),
+    )
+    error, values = run_cloth_clamp.run(scene, case["steps"]), run_cloth_clamp.values(scene)
+    (run_dir / "rows.json").write_text(json.dumps(scene.records) + "\n")
+    return scene.steps, values, {"error": error}
+
+
 def _cable_contact(case, run_dir, device, off):
     """Cable self and inter contact scenes (P9c): run_cable_contact, judged by cable_contact_criteria."""
     from scripts.monolithic_reference import cable_contact_criteria, run_cable_contact  # noqa: PLC0415
@@ -531,6 +582,9 @@ FAMILIES = {
     "tet-stress": _tet_stress,
     "tactile-layer": _tactile_layer,
     "cloth-stack": _cloth_stack,
+    "cloth-strips": _cloth_strips,
+    "cloth-swing": _cloth_swing,
+    "cloth-clamp": _cloth_clamp,
     "cable-contact": _cable_contact,
     "admittance-gripper": _admittance_gripper,
     "rigid-stack": _rigid_stack,

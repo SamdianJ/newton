@@ -481,12 +481,6 @@ class TestPerfTiming(TimingCase):
 
         self.assert_verdict(self.e1(mutate=manifest), "REFUSED", "quick_cases_v1.json differs")
 
-    def test_refuses_pr_case_file_mismatch(self):
-        def manifest(item, index, side, s):
-            s["identity"]["pr_manifest_sha256"] = "7" * 64
-
-        self.assert_verdict(self.e1(mutate=manifest), "REFUSED", "pr_e2e_cases_frozen_v1.json differs")
-
     def test_refuses_missing_sidecar(self):
         def missing(item, index, side, s):
             s["identity"]["frozen_inputs_sha256"] = None
@@ -499,6 +493,30 @@ class TestPerfTiming(TimingCase):
                 s["identity"]["frozen_inputs_sha256"] = "4" * 64
 
         self.assert_verdict(self.e1(mutate=other), "REFUSED", "frozen inputs differ")
+
+    def test_asset_files_of_the_baseline_are_kept(self):
+        """A checkout may add an asset to those of the baseline, but not change or drop one."""
+        base = {"data/a.npz": "a" * 64, "data/b.npz": "b" * 64}
+
+        def verdict(files, *, committed=None):
+            text = {A_HEAD: base, B_HEAD: files}
+            text = {k: "".join(f"{digest}  {path}\n" for path, digest in v.items()).encode() for k, v in text.items()}
+
+            def manifest(item, index, side, s):
+                content = text[s["identity"]["checkout_head"]]
+                s["identity"]["asset_manifest_sha256"] = hashlib.sha256(content).hexdigest()
+
+            folder = self.r.run("e1", mutate=manifest)
+            with patch.object(pa, "asset_manifest", (committed or text).get):
+                return self.e1(folder)
+
+        result = verdict(base | {"data/new.npz": "c" * 64})
+        self.assertEqual(result["verdict"], "PASS", result["findings"])
+        for files in (base | {"data/a.npz": "c" * 64}, {"data/b.npz": "b" * 64}):
+            self.assert_verdict(verdict(files), "REFUSED", "changes or drops files of the baseline: ['data/a.npz']")
+        for other in ({A_HEAD: b"other"}, {"none": b""}):
+            result = verdict(base | {"data/new.npz": "c" * 64}, committed=other)
+            self.assert_verdict(result, "REFUSED", "is not the one committed there")
 
     def test_asset_root_mismatch_refused(self):
         def other(item, index, side, s):
@@ -895,6 +913,19 @@ class TestPerfTimingE2(TimingCase):
         result = self.e2(time=lambda i, k, s: 1.04 if s == "B" and i == "franka-grasp-fp64" else 1.0)
         self.assertEqual(result["verdict"], "PASS", result["findings"])
 
+    def test_pr_cases_bind_only_the_items_that_read_them(self):
+        """A stage may add a pr case between its baseline and the judged commit; the other items stay comparable."""
+
+        def other_cases(of_pr_items):
+            def mutate(item, index, side, s):
+                if (item == "pr-cable-pile") == of_pr_items:
+                    s["identity"]["pr_manifest_sha256"] = "7" * 64
+
+            return mutate
+
+        self.assertEqual(self.e2(mutate=other_cases(False))["verdict"], "PASS")
+        self.assert_verdict(self.e2(mutate=other_cases(True)), "REFUSED", "pr_e2e_cases_frozen_v1.json differs")
+
     def test_e2_requires_quick(self):
         result = pa.timing_verdict("e2", self.r.run("e2"), self.neg, self.r.declarations, B_HEAD)
         self.assert_verdict(result, "REFUSED", "no quick v1 result")
@@ -970,7 +1001,7 @@ class TestPerfNoise(unittest.TestCase):
         self.assertEqual(pa.noise([r.run("e1")])["verdict"], "REFUSED")
 
     def test_noise_suite_and_freeze_of_a_protocol_without_e1(self):
-        """Protocol v3 (S-008) names its one A/A suite "noise" and judges only E2: its runs give delta and freeze."""
+        """Protocols v3 (S-008) and v4 (P13) name their one A/A suite "noise": its runs give delta and freeze without an e1 suite."""
         data = draft()
         items = data["suites"]["e2"]["items"]
         data["suites"] = {
@@ -1044,6 +1075,42 @@ class TestPerfTrace(unittest.TestCase):
         child = trace(["s1", "s2"], [2, 3], head=CHILD)
         child["scenes"][CONFIG]["records"][1]["stats"]["linear_iterations"] = "7"
         self.assertEqual(self.judge(child)["verdict"], "DIFFERENT")
+
+    def with_contacts(self, report, pairs, **pool):
+        for record in report["scenes"][CONFIG]["records"]:
+            record.update(pairs=pairs, pool=json.dumps({"admitted": 4, "evaluation_generation": 9, **pool}))
+        return report
+
+    def test_contact_pairs_and_pool_counts_are_compared(self):
+        """Published contact pairs must match; only declared evaluation counters of the pool may change, downwards."""
+        self.parent = self.write("parent.json", self.with_contacts(trace(["s1", "s2"], [3, 4]), "p"))
+        perturbed = self.with_contacts(trace(["s1", "sX"], [3, 4]), "p")
+        perturbed["perturb"] = {"key": CONFIG, "step": 2, "field": "velocity", "applied": True}
+        self.perturbed = self.write("perturbed.json", perturbed)
+
+        def child(pairs="p", **pool):
+            return self.judge(self.with_contacts(trace(["s1", "s2"], [2, 3], head=CHILD), pairs, **pool))
+
+        self.assertEqual(child()["verdict"], "IDENTICAL")
+        self.assertEqual(child(pairs="q")["verdict"], "DIFFERENT")
+        self.assertEqual(child(admitted=5)["verdict"], "DIFFERENT")
+        result = child(evaluation_generation=6)
+        self.assertEqual(result["verdict"], "DIFFERENT")
+        self.assertIn("pool.evaluation_generation", json.dumps(result["findings"]))
+        data = json.loads(self.declarations.read_text())
+        data["prs"]["PR-01"]["pool"] = ["evaluation_generation"]
+        self.declarations.write_text(json.dumps(data))
+        result = child(evaluation_generation=6)
+        self.assertEqual(result["verdict"], "IDENTICAL")
+        self.assertEqual(result["configurations"][CONFIG]["pool"], {"evaluation_generation": [9, 6]})
+        self.assertEqual(child(evaluation_generation=10)["verdict"], "DIFFERENT")
+        self.assertEqual(child(evaluation_generation=6, admitted=5)["verdict"], "DIFFERENT")
+        for name in ("admitted", "candidate_generation"):
+            data["prs"]["PR-01"]["pool"] = [name]
+            self.declarations.write_text(json.dumps(data))
+            result = child(**{name: 5})
+            self.assertEqual(result["verdict"], "REFUSED")
+            self.assertIn("contact pool counts other than", json.dumps(result["findings"]))
 
     def test_declared_delta_must_hold_exactly(self):
         result = self.judge(trace(["s1", "s2"], [1, 3], head=CHILD))
@@ -1159,12 +1226,56 @@ class TestPerfTrace(unittest.TestCase):
         self.perturbed = self.write("perturbed.json", perturbed)
         self.assertEqual(self.judge(child(had))["verdict"], "DIFFERENT")
 
+    def test_declared_fewer_captures(self):
+        # A variant of a segment is first needed later: fewer captures of the named segments only, never more.
+        parent = self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (4, 7), "rows": (2, 7)})
+        rule = {"field": "graph_captures", "replays_not_more": True, "fewer_captures": ["owners"], "wrapped": ["reuse"]}
+        for graphs, verdict in (
+            ({"owners": (3, 4), "rows": (2, 4), "reuse": (1, 3)}, "IDENTICAL"),
+            ({"owners": (4, 7), "rows": (2, 7)}, "IDENTICAL"),
+            ({"owners": (5, 4), "rows": (2, 4)}, "DIFFERENT"),
+            ({"owners": (3, 8), "rows": (2, 4)}, "DIFFERENT"),
+            ({"owners": (3, 4), "rows": (1, 4)}, "DIFFERENT"),
+            ({"rows": (2, 4)}, "DIFFERENT"),
+        ):
+            child = self.with_graphs(trace(["s1", "s2"], [3, 4], head=CHILD), graphs)
+            verdicts, _ = pa.compare_traces(parent, child, [rule], {CONFIG: 2})
+            self.assertEqual(verdicts[CONFIG]["verdict"], verdict, graphs)
+            # The last counts of both sides show how much of the segment is left.
+            counts = [[4, 7], list(graphs["owners"]) if "owners" in graphs else None]
+            self.assertEqual(verdicts[CONFIG]["fewer_captures"], {"owners": counts})
+        eager = self.with_graphs(trace(["s1", "s2"], [3, 4]), {})  # On the CPU: no graphs.
+        self.assertEqual(pa.compare_traces(eager, eager, [rule], {CONFIG: 2})[0][CONFIG]["verdict"], "IDENTICAL")
+        unknown = {**rule, "fewer_captures": ["other"]}
+        self.assertEqual(pa.compare_traces(parent, parent, [unknown], {CONFIG: 2})[0][CONFIG]["verdict"], "DIFFERENT")
+        self.graph_rule(fewer_captures=["owners"], removed=["trial"], added=["metrics"])
+        result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+        self.assertEqual(result["verdict"], "REFUSED")
+        self.assertIn("fewer captures in a restructuring", json.dumps(result["findings"]))
+
     def test_wrapped_with_removed_segments_is_refused(self):
         # A renamed segment declared removed and wrapped would escape the totals of a restructuring.
         self.graph_rule(removed=["owners"], wrapped=["owners_x"])
         result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
         self.assertEqual(result["verdict"], "REFUSED")
         self.assertIn("both removed and wrapped", json.dumps(result["findings"]))
+
+    def test_rule_limited_to_scenes(self):
+        # A segment gone from the named scenes only: any other scene must keep its graphs exactly.
+        scene = CONFIG.split("/", maxsplit=1)[0]
+        parent = self.with_graphs(trace(["s1", "s2"], [3, 4]), {"owners": (2, 9), "history": (1, 5)})
+        child = self.with_graphs(trace(["s1", "s2"], [3, 4], head=CHILD), {"owners": (2, 9)})
+        for scenes, verdict in (([scene], "IDENTICAL"), ([scene, "other"], "IDENTICAL"), (["other"], "DIFFERENT")):
+            rule = {"field": "graph_captures", "replays_not_more": True, "removed": ["history"], "scenes": scenes}
+            verdicts, problems = pa.compare_traces(parent, child, [rule], {CONFIG: 2})
+            self.assertEqual((verdicts[CONFIG]["verdict"], problems), (verdict, []))
+        declared = self.declarations.read_text()
+        for scenes in (scene, ["elsewhere"]):
+            self.declarations.write_text(declared)
+            self.graph_rule(scenes=scenes)
+            result = self.judge(trace(["s1", "s2"], [2, 3], head=CHILD))
+            self.assertEqual(result["verdict"], "REFUSED")
+            self.assertIn("does not trace", json.dumps(result["findings"]))
 
     def test_segment_names_must_be_a_list(self):
         self.graph_rule(removed="trial", added=["metrics"])

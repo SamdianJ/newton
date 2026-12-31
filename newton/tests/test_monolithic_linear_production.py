@@ -524,6 +524,34 @@ def _rigid_worlds(device, worlds, count):
         rigid_ranges=tuple(enumerate(starts)),
         world_segments=tuple(range(0, n + 1, 6 * count)),
     )
+    starts = np.asarray(starts, dtype=np.int32)
+    return _identity_plan(
+        device,
+        layout,
+        rigid_cholesky=wp.array(np.tile(np.eye(6, dtype=np.float32), (len(starts), 1, 1)), device=device),
+        rigid_rows=wp.array(np.add.outer(starts, np.arange(6, dtype=np.int32)), device=device),
+    )
+
+
+def _cloths(device, counts):
+    """Plan an identity system of cloths with `counts` rows, each one convergence group."""
+    starts = np.cumsum([0, *counts])[:-1].tolist()
+    return _identity_plan(
+        device,
+        MonolithicLinearLayout(
+            0,
+            0,
+            actor_ranges=tuple(("cloth", start, count) for start, count in zip(starts, counts, strict=True)),
+            material_ranges=tuple(
+                ("cloth", i, start, count, 0) for i, (start, count) in enumerate(zip(starts, counts, strict=True))
+            ),
+        ),
+        config=impl.MaskedPcgConfig(group_residual_floors=(1e-12,) * (1 + len(counts))),
+    )
+
+
+def _identity_plan(device, layout, **options):
+    n = layout.scalar_dof_count
     return impl.MaskedPcgPlan(
         offsets=wp.array(np.arange(n + 1, dtype=np.int32), device=device),
         columns=wp.array(np.arange(n, dtype=np.int32), device=device),
@@ -534,8 +562,7 @@ def _rigid_worlds(device, worlds, count):
         rhs_hat=wp.ones(n, dtype=float, device=device),
         y=wp.zeros(n, dtype=float, device=device),
         layout=layout,
-        rigid_cholesky=wp.array(np.tile(np.eye(6, dtype=np.float32), (len(starts), 1, 1)), device=device),
-        rigid_rows=wp.array(np.add.outer(np.asarray(starts), np.arange(6)).astype(np.int32), device=device),
+        **options,
     )
 
 
@@ -564,6 +591,58 @@ def test_large_ordered_products(test, device):
         test.assertEqual(expected.numpy().tobytes(), plan.product_partials.numpy().tobytes())
         test.assertEqual(int(plan.error.numpy()[0]), int(expected_error.numpy()[0]))
         test.assertEqual(bool(plan.error.numpy()[0]), not valid)
+
+
+def test_large_ordered_norms(test, device):
+    """Match the serial sums of every chunk and quantity at a checkpoint, over entries of very different size."""
+    rng = np.random.default_rng(41)
+    # Full chunks and a short last one in each group; bodies have two groups of three rows and keep the serial sums.
+    for plan, longest in (
+        (_cloths(device, [2052, 702]), impl.REDUCTION_CHUNK),
+        (_cloths(device, [2049]), impl.REDUCTION_CHUNK),
+        (_rigid_worlds(device, 1, 343), 3),
+    ):
+        sizes = plan.chunk_end.numpy() - plan.chunk_start.numpy()
+        test.assertEqual((sizes.max(), sizes.sum()), (longest, plan.n))
+        rhs, y, recursive = (rng.choice([-1, 1], (3, plan.n)) * 10 ** rng.uniform(-8, 8, (3, plan.n))).astype(
+            np.float32
+        )
+        plan.rhs.assign(rhs)
+        plan.y.assign(y)
+        plan.r.assign(recursive)
+        for initial in (True, False):
+            wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
+            plan.norm_partials.fill_(17)
+            with patch.object(plan, "_launch", wraps=plan._launch) as launch:
+                plan._emit_checkpoint(0, initial=initial)
+            serial = any(call.args[0] is impl._chunk_norm_sums for call in launch.call_args_list)
+            test.assertEqual(serial, longest == 3 or not plan.device.is_cuda)
+            test.assertEqual(int(plan.error.numpy()[0]), 0)
+            wp.launch(impl._initialize_state, 1, [plan.state, plan.error, plan.scalars, 200], device=device)
+            expected = wp.full_like(plan.norm_partials, 17)
+            wp.launch(
+                impl._chunk_norm_sums,
+                expected.shape[0],
+                [
+                    plan.rhs,
+                    plan.true_r,
+                    plan.gap,
+                    plan.magnitude,
+                    plan.maxima,
+                    plan.chunk_group,
+                    plan.chunk_start,
+                    plan.chunk_end,
+                    expected,
+                    plan.state,
+                    plan.error,
+                    initial,
+                ],
+                device=device,
+            )
+            expected = expected.numpy()
+            test.assertTrue(np.all(expected[:, [0, 3, 4, 7]] > 0))
+            test.assertEqual(bool(expected[:, [2, 6]].any()), initial)
+            test.assertEqual(plan.norm_partials.numpy().tobytes(), expected.tobytes())
 
 
 def test_world_segment_products(test, device):
@@ -626,6 +705,7 @@ for fn in (
     test_no_stagnation_exit,
     test_fixed_order_reductions,
     test_large_ordered_products,
+    test_large_ordered_norms,
     test_world_segment_products,
     test_world_segment_layout,
 ):

@@ -17,6 +17,7 @@ from .linear_types import MonolithicPcgConfig
 from .producers import ContactProducer, validate_row_partition
 from .reductions import SegmentedReduction
 from .solver_types import _StepFailure
+from .trial_reuse import _TrialReuse
 
 wp.set_module_options({"fuse_fp": False, "enable_backward": False})
 
@@ -159,8 +160,10 @@ class _MonolithicProblem:
         self._evaluation_copies = {}
         self._bind_evaluation()
         self._energy_shapes = tuple(energy.shape for energy, _ in self.energies)
-        self.owners = tuple(p for p in self.producers if not p.interaction)
-        self.interactions = tuple(p for p in self.producers if p.interaction)
+        # The producers whose phases run; the others only name rows and bindings that one of these covers.
+        self._active = tuple(p for p in self.producers if p.launches)
+        self.owners = tuple(p for p in self._active if not p.interaction)
+        self.interactions = tuple(p for p in self._active if p.interaction)
         count = sum(energy.size for energy, _ in self.energies)
         self.energy_terms = wp.zeros((2, count), dtype=solver._dtype, device=solver.model.device)
         self.energy_reduction = SegmentedReduction(
@@ -168,6 +171,10 @@ class _MonolithicProblem:
         )
         self._physical_bound = solver._dtype == wp.float32
         self.meets_physical_bound = False
+        #: Whether the current evaluation is of a line-search trial that builds its tangents (``_TrialReuse``).
+        self.evaluating_trial = False
+        # The form of the shells' current element tangents.
+        self._projected_shells = False
         self.flags = wp.zeros(1 + len(self.checks) + int(self._physical_bound), dtype=int, device=solver.model.device)
         # Cable-only FP32 CUDA graph scenes add the assembled operator terms to the physical bound, only in the
         # evaluations that ask for the check (these work arrays select that mode).
@@ -198,7 +205,7 @@ class _MonolithicProblem:
         pinned = solver.model.device.is_cuda
         self._trial_host = wp.zeros_like(self._trial_packet, device="cpu", pinned=True) if pinned else None
         self.assembly_flags = wp.zeros(len(self._assembly_bindings), dtype=int, device=solver.model.device)
-        self._predictors = tuple(sorted(self.producers, key=lambda producer: producer.begin_rank))
+        self._predictors = tuple(sorted(self._active, key=lambda producer: producer.begin_rank))
         self.dt = wp.zeros(1, dtype=solver._dtype, device=solver.model.device)
         self.alpha = wp.zeros_like(self.dt)
         self.inv_dt_sq = wp.zeros_like(self.dt)
@@ -214,6 +221,7 @@ class _MonolithicProblem:
                         self._owner_bindings.append((owner, name, self._storage_layout(value)))
         self._state_fields = None
         self._bind_groups()
+        self._reuse = _TrialReuse(self) if _TrialReuse.supports(self) else None
 
     @property
     def solver(self):
@@ -256,6 +264,8 @@ class _MonolithicProblem:
     def predict(self, state_in):
         solver = self.solver
         self._set_timestep(solver._dt)
+        if self._reuse is not None:
+            self._reuse.clear()
         for producer in self.interactions:
             producer.begin_step(self.solver, state_in)
 
@@ -400,6 +410,11 @@ class _MonolithicProblem:
 
     def evaluate_accepted(self, dt, *, check_physical_bound=False):
         solver = self.solver
+        kept = None if self._reuse is None else self._reuse.take(self, dt)
+        if kept is not None:
+            energy, absolute, self.meets_physical_bound = kept
+            wp.copy(solver._accepted_r, solver._complete_r)
+            return energy, solver._accepted_r, absolute
         energy, residual, absolute = self.evaluate(
             solver._accepted, dt, build_tangent=True, check_physical_bound=check_physical_bound
         )
@@ -426,28 +441,58 @@ class _MonolithicProblem:
     def projection_changes_tangent(self):
         """Whether projecting the contact tangent (removing negative local contact curvature) changes this
         evaluation's search tangent: the shape contact pool records signed curvature weights and turning-frame
-        blocks, the cable contact pool the second-order blocks of its pair distances."""
+        blocks, the cable contact pool the second-order blocks of its pair distances. Exact shell tangents are
+        projected with it and are not inspected: without bending stress and compression the projection leaves them as
+        they were, and a projected round repeats the failed one."""
         contact = getattr(self.solver, "_contact", None)
         cable = getattr(self.solver, "_cable_contact", None)
-        return (contact is not None and contact.has_negative_curvature()) or (
-            cable is not None and cable.has_negative_curvature()
+        return (
+            self._exact_shells
+            or (contact is not None and contact.has_negative_curvature())
+            or (cable is not None and cable.has_negative_curvature())
         )
+
+    @property
+    def _exact_shells(self):
+        batch = getattr(self.solver, "_cloth_batch", None)
+        return batch is not None and batch.objective.exact_tangent
+
+    def _form_shells(self, project):
+        """Give the shells' element tangents the form this assembly needs. Evaluations build the exact form, so only
+        a projected search, and an assembly after one without a new evaluation, form them again."""
+        if not self._exact_shells or project == self._projected_shells:
+            return
+        solver, batch = self.solver, self.solver._cloth_batch
+        solver._graphs.run(
+            "problem_shells",
+            (project,),
+            self._buffers(solver._current_state),
+            lambda: batch.rebuild_tangent(not project),
+        )
+        self._projected_shells = project
+
+        def judge(flags):
+            if flags.any():
+                raise _StepFailure(solver.Status.NONFINITE, "Invalid cloth geometry or projection")
+
+        solver._checks.add(batch.objective.flags, judge)
 
     def linearize(self, iteration, *, search=False, project_contact=False):
         """Assemble and scale the Newton matrix at the accepted iterate. A search assembly projects the contact
         tangent when ``contact_search_tangent`` asks for it or ``project_contact`` is set."""
         project = search and (self.search_projects_contact or project_contact)
+        self._form_shells(project)
         return self.solver._assemble(iteration, device_result=True, project_contact=project)[1]
 
     def _interaction_buffers(self):
         """Storage the interaction producers' ``magnitude`` and ``coordinates`` read inside problem graphs."""
-        return [buffer for producer in self.producers for buffer in producer.graph_buffers(self.solver)]
+        return [buffer for producer in self._active for buffer in producer.graph_buffers(self.solver)]
 
     def coordinates(self):
         solver = self.solver
 
         def execute():
-            for producer in self.producers:
+            for producer in self._active:
                 producer.coordinates(solver, solver._accepted, solver._coordinates)
 
         solver._graphs.run(
@@ -553,7 +598,7 @@ class _MonolithicProblem:
 
         def execute():
             self.domain_flags.zero_()
-            for producer in self.producers:
+            for producer in self._active:
                 producer.domain(solver, accepted, trial, self.domain_flags)
             criterion.assess(solver._complete_r)
             self._write_difference(accepted, trial)
@@ -597,7 +642,7 @@ class _MonolithicProblem:
         self.alpha.fill_(solver._dtype(alpha))
 
         def execute():
-            for producer in self.producers:
+            for producer in self._active:
                 producer.candidate(solver, solver._accepted, solver._trial, solver._delta, alpha, dt)
 
         buffers = [
@@ -611,9 +656,14 @@ class _MonolithicProblem:
             solver._connections.trial(solver._accepted, solver._trial, alpha)
 
     def evaluate_trial(self, dt):
-        solver = self.solver
+        solver, reuse = self.solver, self._reuse
         try:
-            return self.evaluate(solver._trial, dt, build_tangent=False)
+            if reuse is None:
+                return self.evaluate(solver._trial, dt, build_tangent=False)
+            reuse.clear()
+            energy, residual, absolute = self.evaluate(solver._trial, dt, build_tangent=True, iterate=False)
+            reuse.keep(self, dt, energy, absolute)
+            return energy, residual, absolute
         except _StepFailure as error:
             if error.status == solver.Status.CONTACT_OVERFLOW:
                 raise
@@ -647,7 +697,7 @@ class _MonolithicProblem:
     def accept(self):
         solver = self.solver
         solver._accepted, solver._trial = solver._trial, solver._accepted
-        for producer in self.producers:
+        for producer in self._active:
             producer.accept(solver)
 
     def refresh(self):
@@ -722,7 +772,7 @@ class _MonolithicProblem:
 
         def execute():
             self.domain_flags.zero_()
-            for producer in self.producers:
+            for producer in self._active:
                 producer.domain(solver, accepted, candidate, self.domain_flags)
 
         solver._graphs.run(
@@ -780,8 +830,23 @@ class _MonolithicProblem:
             buffers.append(value)
         return buffers
 
-    def evaluate(self, state, dt, *, build_tangent, check_physical_bound=False):
+    def _judge_rows(self, flags, slot):
+        """Raise ``flags[slot]`` when a row of the residual lies outside its physical bound."""
+        solver, criterion = self.solver, self.solver._criterion
+        wp.launch(
+            _outside_physical_bound,
+            solver._complete_r.size,
+            [solver._complete_r, solver._complete_a, criterion.physical, criterion.noise, flags, slot],
+            device=solver.model.device,
+        )
+
+    def evaluate(self, state, dt, *, build_tangent, iterate=None, check_physical_bound=False):
+        """Evaluate the energy, residual and, with ``build_tangent``, tangents of ``state``. ``iterate`` tells a
+        Newton iterate from a line-search trial (by default, whether tangents are built): only an iterate enters the
+        friction history and is judged on its physical bound."""
         solver = self.solver
+        iterate = build_tangent if iterate is None else iterate
+        self.evaluating_trial = build_tangent and not iterate
         # Holds only for the evaluation that set it; a failed evaluation leaves it False.
         self.meets_physical_bound = False
         # Every evaluation changes the solver's last-evaluation identity (``_iterate_token``).
@@ -796,21 +861,22 @@ class _MonolithicProblem:
                 producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
 
         reference = solver._contact_spatial and solver._contact._reference_mode
-        parameters = (self.layout.identity, solver.precision.value, build_tangent, reference)
-        solver._graphs.run("problem_owners", parameters, buffers, owners)
+        parameters = (self.layout.identity, solver.precision.value, build_tangent, iterate, reference)
+        solver._graphs.run("problem_owners", (*parameters, self._exact_shells), buffers, owners)
+        if build_tangent:
+            self._projected_shells = not self._exact_shells
         # One read after the contact pool counts: each contact producer's status, the evaluation packet, the cable
         # gauge summary and (FP32 with cables) the physical bound judged after the gauges, judged in that order (as
         # when each was read and judged in turn).
         checks = solver._checks
         with checks.batch():
             for producer in self.interactions:
-                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=build_tangent)
+                # Contact always forms its tangent; the flag tells it an iterate from a trial.
+                producer.evaluate(solver, state, dt, solver._complete_r, build_tangent=iterate)
 
             if solver._connections is not None:
                 solver._connections.prepare_residual(state)
-            check_physical_bound = (
-                self._physical_bound and build_tangent and (check_physical_bound or not self._bound_work)
-            )
+            check_physical_bound = self._physical_bound and iterate and (check_physical_bound or not self._bound_work)
             operator = solver._linear._material_operator if check_physical_bound and self._bound_work else None
             # The cable gauges remove a pinned common spin's mean from the residual after the summary: the bound then
             # judges the residual the criterion assesses, after the gauges.
@@ -822,7 +888,7 @@ class _MonolithicProblem:
                 if operator is not None:
                     # The full check also adds the nonnegative assembled CSR terms.
                     coordinates, magnitude = self._bound_work
-                    for producer in self.producers:
+                    for producer in self._active:
                         producer.coordinates(solver, state, coordinates)
                     wp.copy(magnitude, solver._complete_a)
                     operator.add_abs_coordinates(coordinates, magnitude)
@@ -835,7 +901,7 @@ class _MonolithicProblem:
 
             def summarize():
                 solver._complete_a.zero_()
-                for producer in self.producers:
+                for producer in self._active:
                     producer.magnitude(solver, solver._complete_a)
                 if solver._connections is not None:
                     solver._connections.add_residual(solver._complete_r, solver._complete_a)

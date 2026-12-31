@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "units": "SI",
+  "note": "P13 PR7: a strip released from its first longitudinal mode, one from its first bending mode and a sheet stopped by air drag. The damping ratios are 0.06 and 0.07, beside 0.12 and 0.07 of the time step.",
+  "sheet": {"length_m": 0.2, "width_m": 0.05, "cells_across": 4},
+  "material": {
+    "membrane_N_m": 900.0,
+    "bending_N_m": 0.0001,
+    "thickness_m": 0.0005,
+    "surface_density_kg_m2": 0.15,
+    "membrane_damping_s": 0.0001,
+    "bending_damping_s": 0.01,
+    "air_drag_kg_m3": [0.8, 0.05]
+  },
+  "parts": {
+    "stretch": {"dt_s": 0.0002, "steps": 80, "amplitude_m": 0.0001},
+    "bend": {"dt_s": 0.01, "steps": 100, "amplitude_m": 0.002},
+    "throw": {"dt_s": 0.01, "steps": 40, "velocity_m_s": [2.0, 1.0]}
+  },
+  "solver": {
+    "friction_velocity_scale": 0.001,
+    "newton_max_iterations": 20,
+    "linear_max_iterations": 2000,
+    "linear_tolerance": 0.0001,
+    "publish_policy": "current_iterate"
+  },
+  "gates": {
+    "relaxation_time_error": {"limit": 0.03, "op": "le"},
+    "frequency_error": {"limit": 0.03, "op": "le"},
+    "drag_error": {"limit": 0.01, "op": "le"},
+    "hard_failures": {"limit": 0, "op": "le"},
+    "stopped_steps": {"limit": 0, "op": "le"}
+  }
+}

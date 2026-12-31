@@ -1,0 +1,1 @@
+Add `rest_positions` to the experimental Monolithic `ClothInput`, a stress-free shape apart from the start in `Model.particle_q`, and `SolverMonolithic.get_cloth_clamp_forces()`, the forces that hold the fixed cloth vertices.

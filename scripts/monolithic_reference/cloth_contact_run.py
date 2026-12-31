@@ -158,6 +158,27 @@ def contact_totals(rows):
     return {"steps": steps, **totals}
 
 
+def driver_version():
+    """The release of the NVIDIA driver, or None where ``nvidia-smi`` does not tell it; the judges refuse such a run.
+    ``wp.get_cuda_driver_version`` names the CUDA version that the driver supports, the same for several releases."""
+    query = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
+    try:
+        return subprocess.check_output(query, text=True, timeout=30).splitlines()[0].strip() or None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
+def environment(device):
+    """The versions, the GPU and the driver of a run: two runs are compared only on the same. GPU and driver are None
+    where ``device`` does not exist, so that a run which fails for that reason still gets its record."""
+    try:
+        device = wp.get_device(device)
+        gpu = {"gpu": device.name, "driver": driver_version()} if device.is_cuda else {}
+    except ValueError:
+        gpu = {"gpu": None, "driver": None}
+    return {"python": platform.python_version(), "numpy": np.__version__, "warp": wp.__version__, **gpu}
+
+
 def execute(scene_factory, args):
     """Retain each attempt, publication and failure; never award exploratory task PASS."""
     if args.geometry_stride < 1 or (args.max_steps is not None and args.max_steps < 1):
@@ -185,12 +206,7 @@ def execute(scene_factory, args):
         "git_status": git("status", "--porcelain"),
         "arguments": vars(args),
         "source_files_sha256": hashes,
-        "environment": {
-            "python": platform.python_version(),
-            "numpy": np.__version__,
-            "warp": wp.__version__,
-            "newton": newton.__file__,
-        },
+        "environment": {**environment(args.device), "newton": newton.__file__},
         "geometry_observer": {"stride": args.geometry_stride, "continuous_check": False, "affects_dynamics": False},
         "kinetic_energy_scope": "cloth particle translational energy only",
         "method_particle_force_storage": "state chunk method_particle_force in N when available; omitted otherwise",
@@ -361,6 +377,7 @@ def execute(scene_factory, args):
                     row["method_diagnostics"] = diagnostics
                     row["contact_spatial"] = (stats.variational or {}).get("contact_spatial")
                     row["contact_pool"] = (stats.variational or {}).get("contact_pool")
+                    row["trial_reuse"] = (stats.variational or {}).get("trial_reuse")
                     frame = {
                         "step": before_steps + 1,
                         "x": x,

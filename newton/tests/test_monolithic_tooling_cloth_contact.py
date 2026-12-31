@@ -22,7 +22,7 @@ from scripts.monolithic_reference.cloth_contact_geometry import (
     _triangle_pairs,
     inspect_geometry,
 )
-from scripts.monolithic_reference.cloth_contact_run import create_solver, execute, publication, write_json
+from scripts.monolithic_reference.cloth_contact_run import create_solver, environment, execute, publication, write_json
 
 
 class TestClothContactGeometry(unittest.TestCase):
@@ -196,7 +196,7 @@ class TestClothPublication(unittest.TestCase):
             converged=True,
             status="SUCCESS",
             failure_reason=None,
-            variational={"publication_status": "CONVERGED"},
+            variational={"publication_status": "CONVERGED", "trial_reuse": {"accepted": 2, "reused": 1}},
         )
         forces = SimpleNamespace(
             force_valid=True,
@@ -269,6 +269,7 @@ class TestClothPublication(unittest.TestCase):
         recipe = Path(directory) / "recipe.json"
         recipe.write_text("{}")
         args = SimpleNamespace(
+            device="cpu",
             geometry_stride=1,
             max_steps=None,
             output=Path(directory) / "run",
@@ -294,6 +295,22 @@ class TestClothPublication(unittest.TestCase):
             (args.output / "steps.jsonl").read_text().splitlines()[-1]
         )
 
+    def test_environment_names_the_gpu(self):
+        """Runs are compared only on the same GPU and driver. A CPU run names none; a GPU that is not there is None."""
+        module = "scripts.monolithic_reference.cloth_contact_run.wp."
+        with (
+            patch(module + "get_device", return_value=SimpleNamespace(is_cuda=True, name="a GPU")),
+            patch(module.removesuffix("wp.") + "subprocess.check_output", return_value="580.1\n580.1\n") as smi,
+        ):
+            recorded = environment("cuda:0")
+            smi.side_effect = FileNotFoundError("nvidia-smi")
+            self.assertIsNone(environment("cuda:0")["driver"])
+        self.assertIn("--query-gpu=driver_version", smi.call_args.args[0])
+        self.assertEqual((recorded["gpu"], recorded["driver"]), ("a GPU", "580.1"))
+        versions = {k: recorded[k] for k in ("python", "numpy", "warp")}
+        self.assertEqual(environment("cpu"), versions)
+        self.assertEqual(environment("cuda:99"), {**versions, "gpu": None, "driver": None})
+
     def test_method_force_is_retained_in_state_chunk(self):
         """Retain separate method force once without duplicating the full array in JSON."""
         expected = np.full((3, 3), 0.125)
@@ -301,6 +318,7 @@ class TestClothPublication(unittest.TestCase):
             summary, row = self._record(folder, method_force=expected)
             self.assertEqual(summary["published_steps"], 1)
             self.assertNotIn("particle_force_N", row["method_diagnostics"])
+            self.assertEqual(row["trial_reuse"], {"accepted": 2, "reused": 1})
             with np.load(Path(folder) / "run/states-0000.npz") as states:
                 np.testing.assert_array_equal(states["method_particle_force"][0], expected)
 

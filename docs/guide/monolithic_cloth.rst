@@ -11,8 +11,8 @@ Experimental monolithic cloth
    cloth and cable objects can share the global solve with supported articulation,
    free rigid and tet actors. Cloth contacts supported articulation, free rigid
    and static shapes. Experimental weighted point-cloud inter/self contact is
-   available through ``cloth_contact``. Attachments and moving cloth boundary
-   controls remain outside this interface.
+   available through ``cloth_contact``. Clamped vertices can move; attachments
+   to bodies remain outside this interface.
 
 Use native Model triangles and specify their row IDs in ``cloth_inputs``. The
 triangle ``tri_ke`` and ``tri_ka`` fields supply two-dimensional membrane mu and
@@ -24,15 +24,213 @@ For an isotropic plane-stress material, a convenient small-strain mapping is
 ``mu=E*h/(2*(1+nu))``, ``lambda=E*h*nu/(1-nu**2)``,
 ``alpha=lambda*h**2/12`` and ``beta=2*mu*h**2/12``.
 
+Rest shape and clamps
+---------------------
+
+``Model.particle_q`` is the shape without stress unless the input has its own::
+
+    SolverMonolithic.ClothInput(
+        ...,
+        rest_positions=flat,  # [m], one per vertex, in the order of the Model indices
+    )
+
+The sheet then starts at ``Model.particle_q`` and pulls toward ``flat``: stretched between
+clamps, folded or draped. Set the particle masses from the areas of the rest shape. Its
+place and orientation do not matter, but ``warp`` refers to its coordinates. The start may
+have no collapsed triangle and no edge folded flat, and one with much strain needs small
+first steps.
+
+A vertex without mass is held at its place in ``Model.particle_q``, or moves with the
+targets of :ref:`the next section <monolithic-cloth-moving-clamps>`.
+``solver.get_cloth_clamp_forces(state)`` returns the force [N] that holds each of them in
+the last step, including the weight and the contact forces that act on the vertex itself.
+The sum over one end of a strip is what the load cell of a tensile test reads. In single
+precision its noise is at worst about the membrane stiffness times the rounding of the
+positions: 3e-5 N per vertex for 1 kN/m within 0.5 m of the origin. Read the forces before
+you change ``Model.gravity``, and not after a step with ``last_stats.rolled_back``.
+
+.. _monolithic-cloth-moving-clamps:
+
+Moving clamps
+-------------
+
+``control._monolithic_cloth.target_position`` has one position [m] for each particle of the
+Model, in solver precision, and starts at ``Model.particle_q``. A step puts every vertex
+without mass on its target, with the velocity (target - position) / dt::
+
+    control = solver.create_control()
+    target = model.particle_q.numpy().copy()
+    for i in range(steps):
+        target[gripped] = grip_position((i + 1) * dt)  # [m]
+        control._monolithic_cloth.target_position.assign(target)
+        solver.step(state, state, control, dt=dt)
+
+- The entries of all other particles must stay as they are; a step that finds one moved is
+  refused.
+- Once a clamp has moved, the steps need the control: without it a step would pull the vertex
+  back to its place in ``Model.particle_q`` at once, and is refused.
+- The solver gives a clamped vertex no inertia, so ``get_cloth_clamp_forces`` leaves out
+  what accelerates the vertex itself. A clamp that starts or stops within one step gives
+  the sheet a jolt: ramp its speed.
+- Move a clamp by less than a cell in a step. A longer move can collapse the triangles beside
+  it, or fold them over, which no check refuses. The report of a step that rolls back names
+  the clamped vertex that moved most.
+- ``create_state`` and ``reset_state`` start from clamps at their Model positions; a checkpoint
+  keeps where they are. ``inspection.capture`` exports the clamped vertices
+  (``cloth_fixed_particles``) and the targets of the last published step
+  (``cloth_target_position``).
+
+The materials and masses of a cloth are read when the solver is built. A step finds a later
+change of ``Model.tri_materials``, ``edge_bending_properties``, ``particle_mass``,
+``particle_inv_mass`` or ``particle_flags`` for one of its triangles or vertices and is
+refused: build a new solver.
+
+Woven and knitted sheets
+------------------------
+
+A sheet that is stiffer along its warp takes four stiffnesses for its membrane, its
+bending or both, and the warp direction::
+
+    SolverMonolithic.ClothInput(
+        triangle_ids=triangles,
+        membrane_stiffness=(C11, C22, C12, C66),  # [N/m]
+        bending=(B11, B22, B12, B66),  # [N m]
+        warp=(1.0, 0.0, 0.0),  # in the coordinates of the rest shape
+        thickness=5e-4,
+        surface_density=0.15,
+    )
+
+Axis 1 is the warp and axis 2 the weft. The four numbers are the small-strain
+stiffnesses that standard tests measure one or two at a time: a strip along the
+warp has the modulus ``C11 - C12**2/C22``, one along the weft
+``C22 - C12**2/C11``, and ``C66`` acts against the change of the angle between
+them. Bending is the same with curvatures; the twist is ``2*kappa_12``. An
+isotropic sheet has ``C11=C22=lambda+2*mu``, ``C12=lambda``, ``C66=mu``,
+``B11=B22=alpha+beta``, ``B12=alpha`` and ``B66=beta/2``.
+
+``membrane_stiffness`` replaces ``tri_ke`` and ``tri_ka``, which must be zero.
+``warp`` is one direction for the sheet or one per triangle, projected onto the
+triangles; one normal to its triangle is rejected. On a sheet that is curved at rest
+the projection of one direction is not the warp of the cloth: give one per triangle.
+The direction does not turn with a sheet that is placed in another orientation.
+
+The membrane energy per rest area is that of an isotropic sheet with
+``mu = min(C66, (min(C11, C22) - C12)/2)`` and ``lambda = C12``, plus
+``((C11-C12-2*mu)*E11**2 + (C22-C12-2*mu)*E22**2 + (C66-mu)*(2*E12)**2)/2`` of the
+Green strains ``E`` along the warp, the weft and in shear. The strip moduli above
+hold for small strains only; at 5 % the secant modulus of a woven strip can already be
+6 % higher. Fit measured strips with the energy, not with the formulas.
+It needs ``C66 > 0``, ``C12 < min(C11, C22)`` and ``C12 > -mu``. This is stricter
+than a positive definite matrix: a sheet with ``C12`` above ``C22``, as some knits
+have, is refused although it is a valid small-strain material. Bending needs a
+positive definite matrix. USD export does not describe such sheets and refuses them.
+
+The bending of a triangle is read from the normals of its three neighbors, which
+depends on the mesh and does not converge with refinement. A regular grid with parallel
+diagonals (``ModelBuilder.add_cloth_grid``) bends and twists by the given
+stiffnesses. With alternating diagonals the twist acts with ``B66 + (B11+B22+2*B12)/4``
+instead of ``B66``: ``2/(1-nu)`` times too stiff for an isotropic sheet and more than
+ten times for a strongly orthotropic one. Irregular meshes lie between, and add a few tens
+of percent to the bending along the soft direction. Calibrate bending on a grid with
+parallel diagonals, and do not carry the numbers to another kind of mesh.
+
 Reference positions define both the natural metric and natural curvature.
 Dynamic Model masses must equal one third of each adjacent reference triangle's
-area times surface density. Fixed particles use zero inverse mass; they keep
-their input position during a step. The physical mass ledger still includes
-fixed vertices. External nodal forces use ``state.particle_f``; gravity and
+area times surface density. Fixed particles use zero inverse mass; a step
+leaves them where they are unless their target moves (see Moving clamps). The
+physical mass ledger still includes fixed vertices. External nodal forces use ``state.particle_f``; gravity and
 forces are frozen at step entry. No mechanical tree or placeholder tet is needed.
 Create state/control through the solver. Reset and checkpoint restore preserve
 reference shape; failure leaves published coordinates, velocities and force
 history unchanged.
+
+Damping and air drag
+--------------------
+
+``ClothInput`` takes three optional damping inputs, all zero by default::
+
+    SolverMonolithic.ClothInput(
+        ...,
+        membrane_damping=1e-4,  # [s]
+        bending_damping=1e-2,  # [s]
+        air_drag=(0.8, 0.05),  # normal and tangential [kg/m^3]
+    )
+
+The two times make the sheet viscous: it resists the rate of its Green strain and of
+its curvature with the time times its small-strain stiffness, warp and weft included. A
+mode of angular frequency ``w`` that the elasticity of the sheet drives then has the
+damping ratio ``w*time/2``. Gravity and tension are not damped: in a pendulum swing of a
+hanging sheet, or a transverse mode of a stretched one, only the elastic share of the
+mode's stiffness is damped, and the ratio is that share of ``w*time/2``. Turning or moving
+the sheet as a whole is not damped. Air drag pushes a triangle of rest area ``A``
+back with ``A*k*v**2``, separately for the velocity ``v`` of its center along the normal
+and in its plane; ``k`` is half the air density times the drag coefficient of both sides
+together, about 0.6 to 1.2 along the normal in air at rest. Wind and lift are not modeled.
+
+An implicit time step ``dt`` damps every motion by itself, with a ratio of about
+``w*dt/2``. Material damping comes on top, so a time fitted by matching a decay at one
+time step contains the numerical part. Two ways keep them apart: fit the recurrence of the
+implicit step, as ``scripts/monolithic_reference/run_cloth_swing.py`` does for a released
+strip, or compare energies. ``solver.get_cloth_dissipation(state)`` returns the energy
+[J] that membrane damping, bending damping and drag took from each cloth in the last
+step: the viscous stress times the change of the strain, and the work of the drag. What
+the mechanical energy lost beyond it is numerical, vanishes with the time step and can
+have either sign in one step.
+
+Bending damping reads the same curvature as the bending stiffness and depends on the mesh
+in the same way. USD export has no attributes for these inputs and refuses them.
+
+Finding the inputs from tests
+-----------------------------
+
+``scripts/monolithic_reference/cloth_calibration.py`` finds bending stiffnesses, bending
+damping and air drag from strips of the cloth clamped level at one end: the reach and the
+drop of the free end at rest, and its track after the strip was held straight and let go.
+It finds membrane stiffnesses from the forces of strips pulled between two clamps.
+Its docstring describes the problem file. What to expect:
+
+- Three pulled strips, cut along the warp, along the weft and at 45 degrees, fix ``C11``,
+  ``C22`` and ``C66`` if the coupling ``C12`` is given. A wrong ``C12`` shows nowhere: twice
+  the right value makes ``C11`` and ``C22`` 3 % too large where ``C12**2`` is 0.01 of their
+  product, as in a stiff weave, and 20 % at 0.09. A fourth strip, twice as wide as long,
+  can find ``C12`` as well, because the clamps keep it from narrowing. That takes precise
+  forces: read to 0.5 % they give ``C12`` to 21 % where that ratio is 0.04, and leave it open
+  at 0.01. The tool then refuses; give ``C12``, or pull a strip four times as wide as long.
+  What the cells do to the forces counts fifty times in ``C12`` at 0.04 and more below, and
+  the check of two meshes does not see that: run again with twice the cells and compare.
+- Cut strips along the warp, the weft and at 45 degrees. Between these the triangles need far
+  smaller cells, the more so the softer the cloth is in shear: 20 cells make a strip at 30
+  degrees 2 % too soft where ``C66`` is ``C11 / 60`` and 25 % at ``C11 / 450``. The tool
+  compares two meshes and refuses a strip where they differ by more than 5 %.
+- Do not divide force by strain for the strip on the bias: at 100 mm by 40 mm it takes a
+  fifth more force than a strip that is free to narrow.
+- Strain counts from the length without force. Slack of 0.05 % of the length makes the cloth
+  seem 3 % too soft at strains up to 2 %. Only forces read to better than half a percent
+  show it, as a misfit.
+- Three strips at rest, cut along the warp, along the weft and at 45 degrees, fix the warp,
+  weft and twist stiffnesses. They do not fix the coupling ``B12``: give it, usually as 0.
+  The strip on the bias measures ``B12 + 2*B66``, so half of what ``B12`` is wrong by ends
+  in the twist stiffness.
+- One released strip fixes the damping time and the normal drag. The tangential drag stays
+  open. The tool refuses with an error to return a parameter that the readings leave open.
+- The solver does not know the mass of the air that moves with a sheet: at most about 0.02
+  kg/m^2 for a strip 25 mm wide, a sixth of a light cloth. Without it the release alone
+  gives 40 % too little stiffness and half the damping time. A measured release has to
+  state it as ``air_mass_kg_m2``. A material that misses the readings by three times their
+  error is refused.
+- The standard errors contain the reading errors and the misfit, not the error of the cells
+  and not the errors of what is given. A free length given 0.5 mm wrong in 80 mm changes the
+  stiffness by 4 % and the damping time by 8 %, and nothing shows it.
+- A drape coefficient checks the result and takes no part in the search.
+- Look at the fit before using the numbers: ``render_cloth_calibration.py`` next to the tool
+  draws the search from every start, and the readings against those of the material found.
+
+Clamp such a strip midway between two fixed vertex columns. With the clamp line on the last
+fixed column itself, the free part is half a cell too long and bends too easily, and a
+stiffness fitted on that mesh comes out too large to make up for it: with 20 cells along the
+strip by 10 % for a small drop and by 24 % where the strip hangs down steeply. Midway the
+error is 2 % at most. The stiffnesses found are those of the cloth, not of a mesh: a coarse or
+irregular mesh adds its own error (see above) when it uses them.
 
 Material contact
 ----------------

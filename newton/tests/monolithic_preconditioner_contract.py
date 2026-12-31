@@ -34,6 +34,7 @@ import warp as wp
 
 from newton._src.solvers.monolithic import pcg_production as production
 from newton._src.solvers.monolithic.linear_types import MonolithicLinearStatus
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 
 NONFINITE = int(MonolithicLinearStatus.NONFINITE_ITERATION.value)
 """The error code of a non-finite application, which the production PCG reports as a non-finite solve."""
@@ -221,7 +222,7 @@ def assert_graph_matches_eager(test, workspace, r):
         return
     particle = workspace._particle_preconditioner
     eager_owned, eager = _owned(workspace), apply(workspace, r, enabled=True)[0]  # Also loads every kernel module.
-    with wp.ScopedCapture(device=device) as factor_graph:
+    with capture_graph(device=device) as factor_graph:
         workspace._factor_actor_device(0.0)
     wp.capture_launch(factor_graph.graph)
     test.assertEqual(int(workspace._status.numpy()[0]), 0)
@@ -231,7 +232,7 @@ def assert_graph_matches_eager(test, workspace, r):
     vector = wp.array(np.asarray(r, dtype=native), dtype=workspace.dtype, device=device)
     z = wp.zeros_like(vector)
     state, error = device_state(device, enabled=True)
-    with wp.ScopedCapture(device=device) as apply_graph:
+    with capture_graph(device=device) as apply_graph:
         particle.apply(vector, z, state=state, error=error)
     wp.capture_launch(apply_graph.graph)
     np.testing.assert_array_equal(z.numpy(), eager)

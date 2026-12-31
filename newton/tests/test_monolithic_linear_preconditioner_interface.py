@@ -15,8 +15,10 @@ Methods other than block Jacobi enter the registry through ``mock.patch.dict(MET
 probe that applies block Jacobi under another name, so no test depends on a later method.
 """
 
+import gc
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -669,6 +671,56 @@ def test_contract_detects_violations(test, device):
             test.assertEqual(failed, expected & set(checks))
 
 
+class _Littering(_Owning):
+    """``_Owning`` that drops a cycle with pinned memory inside every capture and allocates enough containers to
+    start a collection, as a dropped solver and ordinary Python code do."""
+
+    def __init__(self, workspace):
+        super().__init__(workspace)
+        # Allocated here: a capture must not see the allocation either.
+        self.staging = [wp.zeros(4, dtype=int, device="cpu", pinned=True) for _ in range(2)]
+        self.cycles = []
+
+    def _litter(self, device):
+        if not device.is_capturing:
+            return
+
+        class Holder:
+            pass
+
+        holder = Holder()
+        holder.cycle, holder.staging = holder, self.staging.pop()
+        self.cycles.append(weakref.ref(holder))
+        del holder
+        count = 20 * gc.get_threshold()[0]
+        if len([[] for _ in range(count)]) != count or self.cycles[-1]() is None:
+            raise AssertionError("a collection freed pinned memory during the capture")
+
+    def factor(self, workspace, tolerance):
+        self._litter(workspace.device)
+        super().factor(workspace, tolerance)
+
+    def apply(self, r, z, *, state=None, error=None):
+        self._litter(r.device)
+        super().apply(r, z, state=state, error=error)
+
+
+def test_graph_check_defers_garbage_collection(test, device):
+    """No cycle that holds pinned memory is collected during the two captures of the graph check: the freed memory
+    would invalidate the capture (CUDA error 901), whatever the method under test."""
+
+    def build(option, workspace):
+        return _Littering(workspace)
+
+    with mock.patch.dict(api.METHODS, {"control": _probe(build=build, tets_only=False, single_world=False)}):
+        workspace, _generation = fixtures._ready_system(device, heterogeneous=True, preconditioner="control")
+    gc.collect()
+    test.assertTrue(gc.isenabled())
+    contract.assert_graph_matches_eager(test, workspace, _residual(workspace))
+    test.assertTrue(gc.isenabled())
+    test.assertEqual(len(workspace._particle_preconditioner.cycles), 2)
+
+
 def test_precision_check_detects_a_drift(test, device):
     """The FP32-against-FP64 check passes block Jacobi on the beam (the FP64 system copied into the FP32 workspace)
     and fails a method whose FP32 application is 1 % off."""
@@ -789,6 +841,12 @@ for _test in (
     test_stats_count_constraint_solves,
 ):
     add_function_test(TestPreconditionerInterface, _test.__name__, _test, devices=devices)
+add_function_test(
+    TestPreconditionerInterface,
+    test_graph_check_defers_garbage_collection.__name__,
+    test_graph_check_defers_garbage_collection,
+    devices=[device for device in devices if device.is_cuda],
+)
 
 
 if __name__ == "__main__":

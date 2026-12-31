@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The rigid contact, cable balance and cloth-on-sphere renderers on small synthetic records (no physics)."""
+"""The rigid contact, cable balance, cloth and step-time renderers on small synthetic records (no physics)."""
 
 import hashlib
 import json
@@ -14,11 +14,16 @@ import warp as wp
 
 from scripts.monolithic_reference import (
     render_cable_balance,
+    render_cloth_clamp,
+    render_cloth_hang,
     render_cloth_sphere,
+    render_perf_steps,
     render_rigid_contact,
     rigid_scenes,
     run_cable_benchmark,
+    run_cloth_clamp,
 )
+from scripts.monolithic_reference.run_cloth_hang import cross_grid
 
 
 def _signed_volume(vertices, triangles):
@@ -469,6 +474,138 @@ class TestRenderClothSphere(unittest.TestCase):
                     render_cloth_sphere.render([first, cloth_record(Path(tmp) / name, **other)], Path(tmp) / "media")
             with self.assertRaisesRegex(ValueError, "must be square"):
                 render_cloth_sphere.raster([], (0.0, 0.2, 0.0, 0.1))
+
+
+def hang_record(directory, cells=4, sag=0.004, **changes):
+    """A sheet held at two corners whose other vertices are lower by ``sag`` times the published step (three)."""
+    directory.mkdir()
+    reference, triangles = cross_grid(cells, 0.3)
+    held = np.isin(np.arange(len(reference)), [cells, len(reference) - 1])
+    x = reference - np.where(held, 0.0, sag * np.arange(1, 4)[:, None])[:, :, None] * [0.0, 0.0, 1.0]
+    np.savez_compressed(directory / "mesh.npz", triangles=triangles, reference=reference.astype(np.float32))
+    np.savez_compressed(directory / "states-0000.npz", step=np.arange(1, 4), x=x.astype(np.float32))
+    recipe = json.loads((Path(render_cloth_hang.__file__).with_name("fixtures") / "cloth_hang_v1.json").read_text())
+    arguments = {"cells": cells, "held_corners": 2, "precision": "fp32", "device": "cuda:0", **changes}
+    scene = {"recipe": recipe, "gravity_m_s2": [0.0, 0.0, -9.81]}
+    (directory / "manifest.json").write_text(json.dumps({"arguments": arguments, "dt_s": 0.005, "scene": scene}))
+    summary = {"status": "COMPLETE", "published_steps": 3, "stopped_steps": [{"step": 2}]}
+    (directory / "summary.json").write_text(json.dumps(summary))
+    return _list_files(directory)
+
+
+class TestRenderClothHang(unittest.TestCase):
+    def test_corners_share_the_load_of_a_sheet_below_them(self):
+        """A sheet below its corners pulls them down, both the same and the more the lower it is."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run = render_cloth_hang.load(hang_record(Path(tmp) / "run"))
+        self.assertEqual(run["title"], "4 x 4 cells, fp32 cuda:0, COMPLETE, 1 of 3 steps stopped")
+        np.testing.assert_allclose(run["times"], [0.0, 0.005, 0.01, 0.015])
+        forces, half = render_cloth_hang.corner_loads(run)
+        self.assertEqual(forces.shape, (3, 2))
+        np.testing.assert_allclose(forces[:, 0], forces[:, 1], rtol=1e-3)
+        self.assertTrue(np.all(np.diff(np.append(0.0, forces[:, 0])) > 0), forces)
+        # Each corner's own share of the mass is a third of its one or two triangles, which the clamps carry.
+        corners = 0.15 * 0.075**2 / 2 / 3 * 2
+        self.assertTrue(0.15 * 0.09 - 2 * corners <= 2 * half / 9.81 < 0.15 * 0.09 - corners / 2, half)
+
+    def test_a_pair_writes_its_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = [hang_record(Path(tmp) / "a"), hang_record(Path(tmp) / "b", cells=6)]
+            names = render_cloth_hang.render(runs, Path(tmp) / "media", fps=1000)
+            self.assertEqual(names, ["motion.gif", "motion.png", "corners.png"])
+            for name in names:
+                self.assertGreater((Path(tmp) / "media" / name).stat().st_size, 0, name)
+
+    def test_refuses_other_or_altered_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "not a record of a sheet held at two corners"):
+                render_cloth_hang.load(hang_record(Path(tmp) / "one", held_corners=1))
+            directory = hang_record(Path(tmp) / "altered")
+            (directory / "summary.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "summary.json: hash differs"):
+                render_cloth_hang.load(directory)
+            first, other = hang_record(Path(tmp) / "a"), hang_record(Path(tmp) / "b")
+            manifest = json.loads((other / "manifest.json").read_text())
+            manifest["scene"]["recipe"]["duration_s"] = 1.0
+            (other / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "share the recipe"):
+                render_cloth_hang.render([first, _list_files(other)], Path(tmp) / "media")
+
+
+def clamp_record(directory, steps=6, **changes):
+    """A record of ``run_cloth_clamp`` whose clamp lifts one edge of a sheet of two triangles from the table."""
+    directory.mkdir(parents=True)
+    recipe = json.loads(run_cloth_clamp.RECIPE.read_text())
+    size = recipe["parts"]["lift"]["sheet"]["width_m"]
+    start = size * np.array([[0, -0.5, 0], [1, -0.5, 0], [1, 0.5, 0], [0, 0.5, 0]])
+    lifted = np.linspace(0, size, steps + 1)[:, None, None] * np.array([[0, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 1]])
+    triangles = np.array([[0, 1, 2], [0, 2, 3]])
+    np.savez(directory / "states.npz", **{f"{name}_triangles": triangles for name in ("stretch", "lift")},
+             stretch_x=np.repeat(start[None], steps + 1, axis=0), lift_x=start + lifted)  # fmt: skip
+    row = {"moved_clamp_N": [0.1, 0, 0], "clamps_N": [0, 0, 0.03], "contact_N": [0, 0, 0.03]}
+    records = {name: [row] * steps for name in ("stretch", "lift")}
+    (directory / "rows.json").write_text(json.dumps({"recipe": recipe, **records, "values": {"exact_pull_N": 0.1}}))
+    criteria = {"schema": "cloth-clamp/1", "run_status": "COMPLETE", "precision": "fp32", "device": "cuda:0"}
+    criteria |= {"clamps": "moving", "verdict": "PASS", **changes}
+    (directory / "criteria.json").write_text(json.dumps(criteria))
+    return directory
+
+
+class TestRenderClothClamp(unittest.TestCase):
+    def test_a_run_writes_its_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = clamp_record(Path(tmp) / "run")
+            parts, _values, title = render_cloth_clamp.load(run)
+            self.assertEqual(title, "fp32 cuda:0, clamps moving, PASS")
+            np.testing.assert_allclose(parts["lift"]["times"], parts["lift"]["recipe"]["dt_s"] * np.arange(7))
+            names = render_cloth_clamp.render(run, fps=1000)
+            self.assertEqual(names, ["lift.gif", "lift.png", "forces.png"])
+            for name in names:
+                self.assertGreater((run / "media" / name).stat().st_size, 0, name)
+
+    def test_refuses_other_or_broken_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, changes in (("other", {"schema": "cloth-strips/1"}), ("failed", {"run_status": "HARD_FAILURE"})):
+                with self.assertRaisesRegex(ValueError, "not a complete run of run_cloth_clamp"):
+                    render_cloth_clamp.load(clamp_record(Path(tmp) / name, **changes))
+            run = clamp_record(Path(tmp) / "short")
+            rows = json.loads((run / "rows.json").read_text())
+            rows["lift"].pop()
+            (run / "rows.json").write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "different steps of lift"):
+                render_cloth_clamp.load(run)
+
+
+class TestRenderPerfSteps(unittest.TestCase):
+    def record(self, directory, lengths=(4, 4, 4)):
+        """Two samples of side A and one of side B, whose steps take twice, four times and once a pattern."""
+        samples = directory / "run" / "samples" / "scene"
+        samples.mkdir(parents=True)
+        for i, (side, scale, length) in enumerate(zip("AAB", (2, 4, 1), lengths, strict=True)):
+            times = [1e-3 * scale * (k + 1) for k in range(length)]
+            sample = {"item": "scene", "side": side, "measurement": {"step_seconds": times}}
+            (samples / f"{i:02}-{side}-0.json").write_text(json.dumps(sample))
+        checkouts = {"A": {"head": "a" * 40}, "B": {"head": "b" * 40}}
+        (directory / "run" / "run.json").write_text(json.dumps({"checkouts": checkouts}))
+        (directory / "verdict.json").write_text(json.dumps({"items": {"scene": {"mean_ratio": 0.5}}}))
+        return directory / "run", directory / "verdict.json"
+
+    def test_steps_of_both_sides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, verdict = self.record(Path(tmp))
+            times = render_perf_steps.step_times(run, "scene")
+            np.testing.assert_allclose(times["A"], 1e-3 * np.outer([2, 4], [1, 2, 3, 4]))
+            np.testing.assert_allclose(times["B"], [[1e-3, 2e-3, 3e-3, 4e-3]])
+            render_perf_steps.render(run, verdict, Path(tmp) / "media" / "steps.png")
+            self.assertGreater((Path(tmp) / "media" / "steps.png").stat().st_size, 0)
+            with self.assertRaisesRegex(ValueError, "no item other"):
+                render_perf_steps.render(run, verdict, Path(tmp) / "other.png", ["other"])
+
+    def test_samples_that_do_not_compare_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self.record(Path(tmp), lengths=(4, 4, 3))
+            with self.assertRaisesRegex(ValueError, "same number of steps"):
+                render_perf_steps.step_times(run, "scene")
 
 
 if __name__ == "__main__":

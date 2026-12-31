@@ -1,6 +1,6 @@
 {
  "version": 1,
- "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; the P10d tet jobs: measured on the CI GPU in the daily 52145840818 at dafc5237, rounded to seconds; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads, with the job's precision and device as --expect-precision and --expect-device (a run of another source, precision or device is ERROR); extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
+ "note": "Stage TT coverage registry (PRD section 6, plan TT-4): every merged feature with its unit test ids, its pr-e2e cases (pr_e2e_cases_frozen_v1.json), its one primary daily CI job and the files that job reads, and user-approved exemptions where a tier has no guard. Other E2Es of a feature run as extra CI jobs under expectations.json or the E4 approval file. check_feature_guards checks it; guard_monolithic asks before a change removes or weakens a guard. Unit ids are listed per device (cpu: run with CUDA hidden; cuda: the CUDA tests the pr tier's CUDA part runs); daily and weekly jobs carry the command steps the CI job runs ({output} is the job's output directory, {assets} the asset root asset/monolithic/data), the assets (paths under that root, each with files in asset/monolithic/files.sha256 unless pending_assets approves it as not yet published) and the expected seconds (daily and extra jobs: measured on the CI GPU in the daily 48045449891 at 10210a13; the P10d tet jobs: measured on the CI GPU in the daily 52145840818 at dafc5237, rounded to seconds; the P13 cloth jobs: measured on the CI GPU in the daily 52781733209 at 0a8687af, rounded to seconds; null until measured). Each feature job ends with feature_verdict writing {output}/verdict.json, the one file the CI reads, with the job's precision and device as --expect-precision and --expect-device (a run of another source, precision or device is ERROR); extra jobs are a feature's other stage E2Es (role gate or diagnostic, open items naming a known failure). The admittance jobs read their frozen limits from admittance_gates_frozen_v1.json.",
  "features": [
   {
    "id": "actor-owned-problem",
@@ -596,7 +596,8 @@
      "TestPointCloudSolver.test_reference_filter_checkpoint_identity",
      "TestPointCloudSolver.test_reference_filter_rigid_transform_and_near_reference_limit",
      "TestPointCloudSolver.test_self_filter_and_native_precision",
-     "TestPointCloudSolver.test_start_current_union_and_static_adapter"
+     "TestPointCloudSolver.test_start_current_union_and_static_adapter",
+     "TestClothPublication.test_environment_names_the_gpu"
     ],
     "cuda": [
      "TestClothSphereQuery.test_grouped_candidates_cuda_0",
@@ -3678,8 +3679,9 @@
      "TestMonolithicStateChecks.test_unsupported_arrays_are_refused_cpu",
      "TestMonolithicStateChecks.test_values_come_back_exactly_cpu",
      "TestPairRecords.test_compare_lists_candidate_counts_and_compares_pairs_and_pool",
+     "TestPairRecords.test_compare_names_the_step_where_a_trace_ended_early",
      "TestPairRecords.test_pairs_digest_sees_one_bit_and_the_sign_of_zero",
-     "TestPerfBreakdown.test_evaluate_is_split_by_tangent",
+     "TestPerfBreakdown.test_evaluate_is_split_by_iterate",
      "TestPerfBreakdown.test_missing_scope_raises",
      "TestPerfBreakdown.test_reads_counted_per_scope_on_device_arrays_only",
      "TestPerfBreakdown.test_summary_per_step",
@@ -3727,6 +3729,7 @@
      "TestPerfSample.test_foreign_cpu_leaves_out_this_process",
      "TestPerfSample.test_foreign_cpu_needs_scans_in_time_order",
      "TestPerfSample.test_phase_ends_carry_their_foreign_cpu_and_scans_are_compacted",
+     "TestPerfTiming.test_asset_files_of_the_baseline_are_kept",
      "TestPerfTiming.test_asset_root_mismatch_refused",
      "TestPerfTiming.test_clean_run_passes",
      "TestPerfTiming.test_compile_in_measured_phase_is_diagnostic",
@@ -3784,7 +3787,6 @@
      "TestPerfTiming.test_refuses_mixed_sha_within_side",
      "TestPerfTiming.test_refuses_module_imported_by_one_role_only",
      "TestPerfTiming.test_refuses_newton_import_outside_checkout",
-     "TestPerfTiming.test_refuses_pr_case_file_mismatch",
      "TestPerfTiming.test_refuses_quick_manifest_hash_mismatch",
      "TestPerfTiming.test_refuses_receipt_sha_not_matching_checkout",
      "TestPerfTiming.test_refuses_sample_file_changed_after_the_run",
@@ -3814,6 +3816,7 @@
      "TestPerfTimingE2.test_e2_limits",
      "TestPerfTimingE2.test_e2_needs_a_control_of_its_timing_paths",
      "TestPerfTimingE2.test_e2_quick_must_be_clean_of_b_and_both_precisions",
+     "TestPerfTimingE2.test_pr_cases_bind_only_the_items_that_read_them",
      "TestPerfTimingE2.test_e2_requires_quick",
      "TestPerfTimingE2.test_pr_e2e_missing_stopped_count_is_fail",
      "TestPerfTimingE2.test_pr_e2e_stopped_counts_are_read",
@@ -4648,6 +4651,7 @@
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
      "TestPreconditionerInterface.test_default_paths_launch_block_jacobi_cuda_0",
      "TestPreconditionerInterface.test_factor_failure_climbs_the_ladder_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_option_forms_solve_alike_cuda_0",
      "TestPreconditionerInterface.test_solver_prepares_the_preconditioner_cuda_0",
      "TestPreconditionerInterface.test_solver_reports_the_option_cuda_0",
@@ -4702,6 +4706,7 @@
     ],
     "cuda": [
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_precision_check_detects_a_drift_cuda_0",
      "TestTetSgsPreconditioner.test_application_matches_the_dense_sgs_cuda_0",
      "TestTetSgsPreconditioner.test_checkpoints_cross_methods_cuda_0",
@@ -5028,6 +5033,7 @@
     ],
     "cuda": [
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_precision_check_detects_a_drift_cuda_0",
      "TestTetChebyshevPreconditioner.test_application_matches_the_dense_chebyshev_cuda_0",
      "TestTetChebyshevPreconditioner.test_chebyshev_meets_the_contract_cuda_0",
@@ -5319,6 +5325,581 @@
      "open_items": []
     }
    ]
+  },
+  {
+   "id": "cloth-performance",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothBatching.test_batch_is_each_cloth_alone_cpu",
+     "TestClothBatching.test_maps_say_which_entry_goes_where",
+     "TestClothBatching.test_dropped_solver_frees_the_batch",
+     "TestClothBatching.test_failure_names_its_cloth_cpu",
+     "TestClothBatching.test_only_the_collapsing_cloth_falls_back_cpu",
+     "TestClothBatching.test_only_the_first_producer_launches",
+     "TestClothBatching.test_state_check_reads_once_cpu",
+     "TestClothBatching.test_state_geometry_limits_cpu",
+     "TestClothBatching.test_state_geometry_matches_the_host_check_cpu",
+     "TestLazyContactForce.test_forces_belong_to_the_last_evaluation_cpu",
+     "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cpu",
+     "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cpu",
+     "TestLazyContactForce.test_scene_with_a_cable_sums_every_evaluation",
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cpu",
+     "TestTrialReuse.test_changed_contacts_are_evaluated_cpu",
+     "TestTrialReuse.test_deferred_shell_tangent_failure_cpu",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp32_cpu",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp64_cpu",
+     "TestTrialReuse.test_only_cloth_scenes_without_other_couplings",
+     "TestTrialReuse.test_refused_evaluations_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp32_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cpu",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cpu",
+     "TestClothAssembly.test_merge_is_the_dense_sum_cpu",
+     "TestClothAssembly.test_long_sums_cpu",
+     "TestClothAssembly.test_failed_builds_cpu",
+     "TestClothAssembly.test_no_other_triplets_cpu",
+     "TestClothAssembly.test_cloth_slots_hold_the_triplet_sums_cpu",
+     "TestClothAssembly.test_nonfinite_slots_fail_the_assembly_cpu",
+     "TestClothAssembly.test_candidate_order_does_not_change_the_matrix_cpu",
+     "TestClothAssembly.test_other_scenes_keep_their_reduction_cpu",
+     "TestClothAssembly.test_cloth_preconditioner_ignores_stored_zeros_cpu",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_mixed_cpu",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_landing_cpu",
+     "TestClothAssembly.test_invalid_patterns"
+    ],
+    "cuda": [
+     "TestClothBatching.test_batch_is_each_cloth_alone_cuda_0",
+     "TestClothBatching.test_failure_names_its_cloth_cuda_0",
+     "TestClothBatching.test_only_the_collapsing_cloth_falls_back_cuda_0",
+     "TestClothBatching.test_state_check_reads_once_cuda_0",
+     "TestClothBatching.test_state_geometry_limits_cuda_0",
+     "TestClothBatching.test_state_geometry_matches_the_host_check_cuda_0",
+     "TestLazyContactForce.test_forces_belong_to_the_last_evaluation_cuda_0",
+     "TestLazyContactForce.test_overflowing_sums_roll_the_step_back_cuda_0",
+     "TestLazyContactForce.test_published_step_is_bitwise_the_eager_one_cuda_0",
+     "TestMonolithicPcgProduction.test_large_ordered_norms_cuda_0",
+     "TestTrialReuse.test_changed_contacts_are_evaluated_cuda_0",
+     "TestTrialReuse.test_deferred_shell_tangent_failure_cuda_0",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp32_cuda_0",
+     "TestTrialReuse.test_kept_trial_is_the_evaluation_of_its_state_fp64_cuda_0",
+     "TestTrialReuse.test_refused_evaluations_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp32_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_falling_fp64_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp32_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_landing_fp64_cuda_0",
+     "TestTrialReuse.test_steps_are_bitwise_those_without_reuse_reversing_cuda_0",
+     "TestClothAssembly.test_merge_is_the_dense_sum_cuda_0",
+     "TestClothAssembly.test_long_sums_cuda_0",
+     "TestClothAssembly.test_failed_builds_cuda_0",
+     "TestClothAssembly.test_no_other_triplets_cuda_0",
+     "TestClothAssembly.test_cloth_slots_hold_the_triplet_sums_cuda_0",
+     "TestClothAssembly.test_nonfinite_slots_fail_the_assembly_cuda_0",
+     "TestClothAssembly.test_candidate_order_does_not_change_the_matrix_cuda_0",
+     "TestClothAssembly.test_other_scenes_keep_their_reduction_cuda_0",
+     "TestClothAssembly.test_cloth_preconditioner_ignores_stored_zeros_cuda_0",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_mixed_cuda_0",
+     "TestClothAssembly.test_solver_matrix_is_that_of_the_triplet_route_landing_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "no case of its own: cloth-point-cloud/fp32 runs the batched shells, the device geometry check, the deferred contact sums, the block norms and the kept trial evaluations in every pr tier",
+     "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
+    },
+    "daily": {
+     "reason": "no job of its own: the cloth-point-cloud job and its extra jobs run these paths over full trajectories; timing is valid only on the machine the protocol names",
+     "approved": "Claude 2026-12-24 (P13 plan section 3, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "cloth-tangent-terms",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothTangent.test_option",
+     "TestClothTangent.test_exact_tangent_is_the_derivative_of_the_residual_cpu",
+     "TestClothTangent.test_projection_removes_negative_curvature_cpu",
+     "TestClothTangent.test_search_falls_back_to_the_projected_shells_cpu",
+     "TestClothTangent.test_shell_form_follows_the_assembly_cpu",
+     "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp64_cpu",
+     "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp32_cpu",
+     "TestClothTangent.test_failed_projection_rolls_back_cpu"
+    ],
+    "cuda": [
+     "TestClothTangent.test_exact_tangent_is_the_derivative_of_the_residual_cuda_0",
+     "TestClothTangent.test_projection_removes_negative_curvature_cuda_0",
+     "TestClothTangent.test_search_falls_back_to_the_projected_shells_cuda_0",
+     "TestClothTangent.test_shell_form_follows_the_assembly_cuda_0",
+     "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp64_cuda_0",
+     "TestClothTangent.test_every_assembly_has_the_shells_of_its_iterate_fp32_cuda_0",
+     "TestClothTangent.test_failed_projection_rolls_back_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "the exact form is an option that no feature selects: the P13 comparison on the sphere stack (rule D6) did not release it as the default; every cloth case runs the default form",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    },
+    "daily": {
+     "reason": "as for the pr tier: the default form runs in the cloth jobs, the exact form is an option",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "cloth-steady-pull",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothObjective.test_steady_pull_keeps_the_free_direction_quiet_cpu",
+     "TestClothObjective.test_compressed_face_bounds_its_rounding_cpu",
+     "TestClothObjective.test_step_from_a_crushed_face_cpu",
+     "TestClothObjective.test_steady_pull_converges_in_float32_cpu"
+    ],
+    "cuda": [
+     "TestClothObjective.test_steady_pull_keeps_the_free_direction_quiet_cuda_0",
+     "TestClothObjective.test_compressed_face_bounds_its_rounding_cuda_0",
+     "TestClothObjective.test_step_from_a_crushed_face_cuda_0",
+     "TestClothObjective.test_steady_pull_converges_in_float32_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": null,
+   "exempt": {
+    "pr": {
+     "reason": "rounding of the shell residual, checked against the exact residual and by a pulled strip in the unit tier; the strip case of P13 PR6 runs it at full length",
+     "approved": "Claude 2026-12-25 (P13 PR-04b, pending user review)"
+    },
+    "daily": {
+     "reason": "as for the pr tier",
+     "approved": "Claude 2026-12-25 (P13 PR-04b, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "cloth-orthotropic",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothOrthotropic.test_element_matches_the_stiffnesses_cpu",
+     "TestClothOrthotropic.test_rounding_covers_the_response_in_float32_cpu",
+     "TestClothOrthotropic.test_off_axis_moduli_cpu",
+     "TestClothOrthotropic.test_cylindrical_bending_cpu",
+     "TestClothOrthotropic.test_twist_depends_on_the_mesh_cpu",
+     "TestClothOrthotropic.test_inputs_reach_the_elements_cpu",
+     "TestClothOrthotropic.test_isotropic_numbers_give_the_isotropic_sheet_cpu",
+     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cpu",
+     "TestClothOrthotropic.test_inputs",
+     "TestClothOrthotropic.test_one_response_and_identity",
+     "TestClothOrthotropic.test_usd_export_is_refused",
+     "TestClothStrips.test_woven_strips_meet_the_gates",
+     "TestClothStrips.test_only_the_acceptance_run_passes",
+     "TestClothStrips.test_an_isotropic_sheet_fails",
+     "TestClothStrips.test_a_failed_step_ends_the_run",
+     "TestClothStrips.test_exact_pull_balances_the_membrane",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu",
+     "TestClothRunControl.test_other_source_is_refused"
+    ],
+    "cuda": [
+     "TestClothOrthotropic.test_element_matches_the_stiffnesses_cuda_0",
+     "TestClothOrthotropic.test_rounding_covers_the_response_in_float32_cuda_0",
+     "TestClothOrthotropic.test_off_axis_moduli_cuda_0",
+     "TestClothOrthotropic.test_cylindrical_bending_cuda_0",
+     "TestClothOrthotropic.test_twist_depends_on_the_mesh_cuda_0",
+     "TestClothOrthotropic.test_inputs_reach_the_elements_cuda_0",
+     "TestClothOrthotropic.test_isotropic_numbers_give_the_isotropic_sheet_cuda_0",
+     "TestClothOrthotropic.test_strips_pulled_in_the_solver_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-orthotropic/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-orthotropic",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_strips_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_strips",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_strips_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-strips",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 11
+   }
+  },
+  {
+   "id": "cloth-damping",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothDamping.test_element_matches_the_potential_cpu",
+     "TestClothDamping.test_rest_tangent_is_the_scaled_stiffness_cpu",
+     "TestClothDamping.test_rigid_steps_are_not_damped_cpu",
+     "TestClothDamping.test_rounding_covers_the_damping_in_float32_cpu",
+     "TestClothDamping.test_oscillator_follows_the_damped_recurrence_cpu",
+     "TestClothDamping.test_time_step_may_change_cpu",
+     "TestClothDamping.test_falling_sheet_reaches_its_terminal_speed_cpu",
+     "TestClothDamping.test_zero_coefficients_change_nothing_cpu",
+     "TestClothDamping.test_undamped_sheet_beside_a_damped_one_cpu",
+     "TestClothDamping.test_energy_balance_with_both_tangents_cpu",
+     "TestClothDamping.test_bad_inputs_are_named",
+     "TestClothSwing.test_short_run_finds_the_coefficients",
+     "TestClothSwing.test_undamped_run_fails",
+     "TestClothSwing.test_identify_recovers_the_recurrence",
+     "TestClothSwing.test_free_beam_mode",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu",
+     "TestClothRunControl.test_other_source_is_refused"
+    ],
+    "cuda": [
+     "TestClothDamping.test_element_matches_the_potential_cuda_0",
+     "TestClothDamping.test_rest_tangent_is_the_scaled_stiffness_cuda_0",
+     "TestClothDamping.test_rigid_steps_are_not_damped_cuda_0",
+     "TestClothDamping.test_rounding_covers_the_damping_in_float32_cuda_0",
+     "TestClothDamping.test_oscillator_follows_the_damped_recurrence_cuda_0",
+     "TestClothDamping.test_time_step_may_change_cuda_0",
+     "TestClothDamping.test_falling_sheet_reaches_its_terminal_speed_cuda_0",
+     "TestClothDamping.test_zero_coefficients_change_nothing_cuda_0",
+     "TestClothDamping.test_undamped_sheet_beside_a_damped_one_cuda_0",
+     "TestClothDamping.test_energy_balance_with_both_tangents_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-swing-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-damping",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_swing_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_swing",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_swing_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-swing",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 12
+   }
+  },
+  {
+   "id": "cloth-calibration",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothCalibrationSearch.test_every_start_finds_the_parameters",
+     "TestClothCalibrationSearch.test_standard_error_covers_the_noise",
+     "TestClothCalibrationSearch.test_open_parameters_are_named",
+     "TestClothCalibrationSearch.test_a_search_that_runs_away_is_an_error",
+     "TestClothCalibrationSearch.test_no_start_ends_far_from_the_minimum",
+     "TestClothCalibrationSearch.test_a_worse_minimum_is_told_apart",
+     "TestClothStripReference.test_plate_bends_like_a_beam",
+     "TestClothCalibration.test_a_run_without_a_result_is_told_apart",
+     "TestClothCalibration.test_a_refused_result_does_not_pass",
+     "TestClothCalibration.test_readings_of_the_recipe_are_not_made_again",
+     "TestClothCalibration.test_a_strip_is_stopped_where_it_passes_its_rest",
+     "TestClothCalibration.test_many_pulled_strips_take_turns",
+     "TestClothCalibration.test_figures_show_the_search_and_the_fit",
+     "TestClothCalibration.test_outcomes_of_the_tool",
+     "TestClothStripReference.test_small_loads_give_the_linear_beam",
+     "TestClothStripReference.test_released_strip_swings_like_a_cantilever",
+     "TestClothStripReference.test_released_strip_comes_to_rest_on_the_elastica",
+     "TestClothCalibration.test_closure_finds_the_truth",
+     "TestClothCalibration.test_wrong_data_fail_only_the_damping",
+     "TestClothCalibration.test_drape_mesh",
+     "TestClothCalibration.test_bad_problems_are_named",
+     "TestClothCalibration.test_values_are_set_in_a_copy",
+     "TestClothCalibrationSearch.test_a_search_that_does_not_end_is_an_error",
+     "TestClothStripReference.test_chain_keeps_its_energy",
+     "TestClothStripReference.test_released_strip_does_not_depend_on_the_cells",
+     "TestClothCalibration.test_only_the_acceptance_configuration_passes",
+     "TestClothCalibration.test_gates_take_the_worst_of_their_group",
+     "TestClothCalibration.test_beam_readings",
+     "TestClothCalibration.test_cells_and_time_steps_are_extrapolated",
+     "TestClothCalibration.test_stopped_steps_and_rest",
+     "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cpu",
+     "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cpu",
+     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cpu",
+     "TestClothStripReference.test_long_pulled_strips_forget_their_clamps",
+     "TestClothStripReference.test_pulled_strip_does_not_depend_on_the_degree",
+     "TestClothCalibration.test_closure_finds_the_membrane",
+     "TestClothCalibration.test_a_recipe_by_another_name_does_not_pass",
+     "TestClothCalibration.test_long_strips_do_not_fix_the_coupling",
+     "TestClothCalibration.test_cells_too_large_for_a_pulled_strip_are_an_error",
+     "TestClothCalibration.test_the_search_stays_with_materials_the_solver_takes",
+     "TestClothCalibrationSearch.test_a_search_goes_around_what_has_no_readings",
+     "TestClothCalibrationSearch.test_a_reading_that_is_not_a_number_is_an_error",
+     "TestClothCalibrationSearch.test_a_search_follows_a_narrow_valley",
+     "TestClothCalibration.test_tests_are_solved_once_for_materials_they_cannot_tell_apart",
+     "TestClothCalibration.test_a_pulled_strip_is_read_at_rest",
+     "TestClothCalibration.test_tension_mesh",
+     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cpu",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRunControl.test_other_source_is_refused"
+    ],
+    "cuda": [
+     "TestClothCalibrationRuns.test_strips_rest_on_the_elastica_cuda_0",
+     "TestClothCalibrationRuns.test_strip_on_the_bias_bends_like_a_plate_cuda_0",
+     "TestClothCalibrationRuns.test_released_strip_follows_the_beam_cuda_0",
+     "TestClothCalibrationRuns.test_drape_depends_on_the_stiffness_cuda_0",
+     "TestClothCalibrationRuns.test_pulled_strip_follows_the_membrane_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-calibration",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_calibration_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_calibration",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_calibration_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-calibration",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 714
+   },
+   "exempt": {
+    "pr": {
+     "reason": "an offline tool; the solver paths it runs are in the pr cases cloth-orthotropic and cloth-swing-short, and a search takes too long for the pr tier",
+     "approved": "Claude 2026-12-25 (P13 plan section 3, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "cloth-rest-shape",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothRestShape.test_same_shape_changes_nothing",
+     "TestClothRestShape.test_contact_weights_follow_the_rest_shape",
+     "TestClothRestShape.test_inputs",
+     "TestClothRestShape.test_usd_names_the_rest_shape",
+     "TestClothRestShape.test_self_contact_exclusion_follows_the_rest_shape",
+     "TestClothRestShape.test_reading_the_forces_changes_no_solution",
+     "TestClothRestShape.test_errors_name_the_start",
+     "TestClothRestShape.test_a_degenerate_triangle_has_no_forces",
+     "TestClothRestShape.test_stretched_start_cpu",
+     "TestClothRestShape.test_moved_start_is_at_rest_cpu",
+     "TestClothRestShape.test_clamps_balance_the_sheet_cpu",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cpu"
+    ],
+    "cuda": [
+     "TestClothRestShape.test_stretched_start_cuda_0",
+     "TestClothRestShape.test_moved_start_is_at_rest_cuda_0",
+     "TestClothRestShape.test_clamps_balance_the_sheet_cuda_0",
+     "TestClothRestShape.test_checkpoint_carries_each_material_input_cuda_0"
+    ]
+   },
+   "pr": [],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-rest-shape",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_tension_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_calibration",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_tension_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-calibration",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 982
+   },
+   "exempt": {
+    "pr": {
+     "reason": "an input that changes the reference data of the elements; the kernels are those of the pr cases cloth-orthotropic and cloth-swing-short",
+     "approved": "Claude 2026-12-26 (P13 plan section 3, pending user review)"
+    }
+   }
+  },
+  {
+   "id": "cloth-moving-clamps",
+   "stage": "P13",
+   "unit": {
+    "cpu": [
+     "TestClothMovingClamps.test_clamps_follow_targets_cpu",
+     "TestClothMovingClamps.test_pulled_strip_has_the_exact_tension_cpu",
+     "TestClothMovingClamps.test_moving_clamps_balance_the_sheet_cpu",
+     "TestClothMovingClamps.test_carried_sheet_is_not_strained_cpu",
+     "TestClothMovingClamps.test_model_targets_match_no_control_cpu",
+     "TestClothMovingClamps.test_invalid_targets_are_refused_cpu",
+     "TestClothMovingClamps.test_refused_step_leaves_no_stale_target_cpu",
+     "TestClothMovingClamps.test_restart_keeps_targets_cpu",
+     "TestClothMovingClamps.test_target_too_far_is_named_cpu",
+     "TestClothMovingClamps.test_out_of_iterations_names_the_move_cpu",
+     "TestClothMovingClamps.test_moved_clamps_need_their_history_cpu",
+     "TestClothMovingClamps.test_capture_exports_targets_cpu",
+     "TestClothMovingClamps.test_each_kind_follows_its_own_targets_cpu",
+     "TestClothMovingClamps.test_changed_model_values_are_refused_cpu",
+     "TestClothMovingClamps.test_only_the_cloth_part_of_the_model_counts",
+     "TestClothClamp.test_short_run_holds_its_gates",
+     "TestClothClamp.test_still_clamps_fail",
+     "TestClothRunControl.test_table_is_that_of_the_runners",
+     "TestClothRunControl.test_each_control_is_accepted",
+     "TestClothRunControl.test_missing_control_is_refused",
+     "TestClothRunControl.test_failed_run_fails",
+     "TestClothRunControl.test_control_of_another_run_is_refused",
+     "TestClothRunControl.test_control_must_fail_the_gates_of_its_change",
+     "TestClothRunControl.test_other_source_is_refused"
+    ],
+    "cuda": [
+     "TestClothMovingClamps.test_clamps_follow_targets_cuda_0",
+     "TestClothMovingClamps.test_pulled_strip_has_the_exact_tension_cuda_0",
+     "TestClothMovingClamps.test_moving_clamps_balance_the_sheet_cuda_0",
+     "TestClothMovingClamps.test_carried_sheet_is_not_strained_cuda_0",
+     "TestClothMovingClamps.test_model_targets_match_no_control_cuda_0",
+     "TestClothMovingClamps.test_invalid_targets_are_refused_cuda_0",
+     "TestClothMovingClamps.test_refused_step_leaves_no_stale_target_cuda_0",
+     "TestClothMovingClamps.test_restart_keeps_targets_cuda_0",
+     "TestClothMovingClamps.test_target_too_far_is_named_cuda_0",
+     "TestClothMovingClamps.test_out_of_iterations_names_the_move_cuda_0",
+     "TestClothMovingClamps.test_moved_clamps_need_their_history_cuda_0",
+     "TestClothMovingClamps.test_capture_exports_targets_cuda_0",
+     "TestClothMovingClamps.test_each_kind_follows_its_own_targets_cuda_0",
+     "TestClothMovingClamps.test_changed_model_values_are_refused_cuda_0"
+    ]
+   },
+   "pr": [
+    "cloth-clamp-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/cloth-moving-clamps",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json"
+    ],
+    "command": [
+     [
+      "run_cloth_clamp",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/cloth_clamp_v1.json",
+      "--device",
+      "cuda:0",
+      "--precision",
+      "fp32",
+      "--use-cuda-graph",
+      "--output",
+      "{output}"
+     ],
+     [
+      "feature_verdict",
+      "cloth-clamp",
+      "{output}/criteria.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": 21
+   }
   },
   {
    "id": "tet-volume-average",

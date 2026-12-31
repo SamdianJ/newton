@@ -11,6 +11,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.monolithic.contact_sampling import _surface_samples
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.solvers.experimental.monolithic import SolverMonolithic, build_smooth_sdf
 from newton.tests.test_monolithic_contact_actor_pairs import native_inputs
 from newton.tests.test_monolithic_contact_components import batch_matrix
@@ -105,7 +106,7 @@ def test_grouped_candidates(test, device, *, mesh=False):
         spatial.update(q, x)
         test.assertEqual(int(spatial.count.numpy()[0]), 0)
         if device.is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
+            with capture_graph(device=device) as capture:
                 spatial.update(q, x)
         both = original.copy()
         both[3:, 0] -= 2

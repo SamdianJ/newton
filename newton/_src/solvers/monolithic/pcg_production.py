@@ -49,6 +49,7 @@ from .pcg_production_kernels import (
     _chunk_norm_sums,
     _chunk_products,
     _clear_norm_work,
+    _coalesced_chunk_norm_sums,
     _coalesced_chunk_products,
     _DeviceResult,
     _finalize_result,
@@ -77,6 +78,7 @@ from .pcg_production_kernels import (
 )
 from .pcg_sparse_seed import SparseSeed
 from .preconditioner_api import ParticleBlockJacobi
+from .segment_graph import capture_graph
 
 PCG_POLICY = "masked_smart_restart_v3"
 
@@ -566,6 +568,27 @@ class MaskedPcgPlan:
     def _launch(self, kernel, dim, args):
         wp.launch(kernel, dim=dim, inputs=args, device=self.device)
 
+    def _launch_chunks(self, serial, coalesced, chunks, args):
+        """Reduce fixed chunks: one thread each, or one CUDA block each for a large FP32 system, with the same sums.
+
+        A block pays off for long chunks only: the norms' chunks end with their group, three rows for a rigid body.
+        """
+        if (
+            self.device.is_cuda
+            and self.dtype == wp.float32
+            and self.n > max(2048, REDUCTION_CHUNK // 4 * chunks)
+            and self.layout.world_count == 1
+        ):
+            wp.launch(
+                coalesced,
+                dim=chunks * REDUCTION_CHUNK,
+                inputs=args,
+                block_dim=REDUCTION_CHUNK,
+                device=self.device,
+            )
+        else:
+            self._launch(serial, chunks, args)
+
     def _emit_matvec(self, x, *, checkpoint):
         self._launch(
             _masked_scaled_csr_mv,
@@ -626,16 +649,7 @@ class MaskedPcgPlan:
         else:
             partials = self.product_partials
             args = [a, b, self.product_start, self.product_end, partials, self.state, self.error]
-            if self.device.is_cuda and self.dtype == wp.float32 and self.n > 2048 and self.layout.world_count == 1:
-                wp.launch(
-                    _coalesced_chunk_products,
-                    dim=partials.size * REDUCTION_CHUNK,
-                    inputs=args,
-                    block_dim=REDUCTION_CHUNK,
-                    device=self.device,
-                )
-            else:
-                self._launch(_chunk_products, partials.size, args)
+            self._launch_chunks(_chunk_products, _coalesced_chunk_products, partials.size, args)
             self._launch(
                 _sum_products, 1, [partials, self.segment_chunks, self.segment_products, self.products, self.state]
             )
@@ -685,8 +699,9 @@ class MaskedPcgPlan:
                 initial,
             ],
         )
-        self._launch(
+        self._launch_chunks(
             _chunk_norm_sums,
+            _coalesced_chunk_norm_sums,
             self.norm_partials.shape[0],
             [
                 self.rhs,
@@ -810,7 +825,7 @@ class MaskedPcgPlan:
         if self._products_kernel is not None:
             wp.load_module(module=self._products_kernel.module, device=self.device, block_dim=128)
         try:
-            with wp.ScopedCapture(device=self.device) as capture:
+            with capture_graph(device=self.device) as capture:
                 self.enqueue_solve()
         except Exception:
             self._abort_solve(submitted=False)

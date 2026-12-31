@@ -649,6 +649,82 @@ def _chunk_norm_sums(
         partials[c, 4 * k + 3] = a
 
 
+@wp.func_native(f"""
+#ifdef __CUDA_ARCH__
+    __shared__ float value[8][{REDUCTION_CHUNK}];
+    const int lane = threadIdx.x;
+    const int start = wp::index(starts, chunk);
+    const int count = wp::index(ends, chunk) - start;
+    if (lane < count) {{
+        const int i = start + lane;
+        const float x[4] = {{wp::index(true_r, i), wp::index(gap, i), initial ? wp::index(rhs, i) : 0.0f,
+                            wp::index(magnitude, i)}};
+        for (int k = 0; k < 8; ++k) {{
+            const float top = wp::index(maxima, (k & 3) * groups + (k < 4 ? 0 : group));
+            value[k][lane] = top > 0.0f ? x[k & 3] / top : 0.0f;
+        }}
+    }}
+    __syncthreads();
+    if (lane < 8) {{
+        float total = 0.0f;
+        #pragma unroll 1
+        for (int i = 0; i < count; ++i) total += value[lane][i] * value[lane][i];
+        wp::index(partials, chunk, lane) = total;
+    }}
+#endif
+""")
+def _ordered_chunk_norms(
+    chunk: int,
+    rhs: wp.array[float],
+    true_r: wp.array[float],
+    gap: wp.array[float],
+    magnitude: wp.array[float],
+    maxima: wp.array[float],
+    group: int,
+    groups: int,
+    starts: wp.array[int],
+    ends: wp.array[int],
+    partials: wp.array2d[float],
+    initial: bool,
+): ...
+
+
+@wp.kernel(enable_backward=False)
+def _coalesced_chunk_norm_sums(
+    rhs: wp.array[float],
+    true_r: wp.array[float],
+    gap: wp.array[float],
+    magnitude: wp.array[float],
+    maxima: wp.array[float],
+    chunk_group: wp.array[int],
+    chunk_start: wp.array[int],
+    chunk_end: wp.array[int],
+    partials: wp.array2d[float],
+    state: wp.array[_DeviceResult],
+    error: wp.array[int],
+    initial: bool,
+):
+    """``_chunk_norm_sums`` with one CUDA block per chunk: the block loads and scales the entries side by side, then
+    eight of its lanes each add one sum in the serial order."""
+    if state[0].status != _RUNNING or error[0] != 0:
+        return
+    c = wp.tid() // REDUCTION_CHUNK
+    _ordered_chunk_norms(
+        c,
+        rhs,
+        true_r,
+        gap,
+        magnitude,
+        maxima,
+        chunk_group[c],
+        maxima.shape[0] / 4,
+        chunk_start,
+        chunk_end,
+        partials,
+        initial,
+    )
+
+
 @wp.kernel
 def _group_norm_sums(
     partials: wp.array2d[Any],

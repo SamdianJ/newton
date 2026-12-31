@@ -11,6 +11,7 @@ import warp as wp
 from newton._src.geometry import GeoType
 from newton._src.geometry.sdf_texture import TextureSDFData, create_sparse_sdf_textures
 from newton._src.solvers.monolithic.contact import ContactObjective, ContactStatus
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.smooth_sdf import SmoothSDF, SmoothSDFSet, sample_smooth
 from newton.tests.test_monolithic_contact_components import batch_matrix, energy, fixture, native, residual, state
 from newton.tests.test_monolithic_contact_mesh import synthetic
@@ -113,7 +114,7 @@ def test_graph(test, device):
         result = wp.empty((1, 13), dtype=wp.float64, device=device)
         wp.launch(sample_smooth, 1, [field.data, points, result], device=device)
         expected = result.numpy()
-        with wp.ScopedCapture(device=device) as capture:
+        with capture_graph(device=device) as capture:
             wp.launch(sample_smooth, 1, [field.data, points, result], device=device)
         result.zero_()
         wp.capture_launch(capture.graph)

@@ -1,0 +1,1 @@
+Add material damping and air drag to the experimental Monolithic cloth: `ClothInput` takes `membrane_damping`, `bending_damping` and `air_drag`, and `SolverMonolithic.get_cloth_dissipation()` reports the energy they take in a step.

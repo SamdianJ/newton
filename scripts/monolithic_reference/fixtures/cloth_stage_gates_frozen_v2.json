@@ -1,0 +1,624 @@
+{
+  "schema": "cloth-stage-gates/2",
+  "status": "FROZEN",
+  "note": "P13 cloth stage limits. The user approved the seed groups on 2026-12-27; the numbers are Claude's decision pending the user's review (dev/monolithic/P13/PR-10.md). A reference group holds the values of the seeds 0 to 11, full length, at its source_sha. The single-run limits of its gates come from the same runs; all other limits are v1's. The Warp version of a reference group is that of its manifests. They name no GPU and driver: these are the ones of the server they ran on, the same in all timing records of the days before and after, with no restart in between.",
+  "measured_at": [
+    "6e995a70b137d8628c64614170760a9744e8f452"
+  ],
+  "items": {
+    "E1": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 25
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.695
+        },
+        "area_ratio_max": {
+          "max": 1.126
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.005
+        },
+        "support_center_depth_m": {
+          "max": 0.0001
+        },
+        "settled_support_depth_m": {
+          "max": 0.00253
+        },
+        "settled_kinetic_energy_J": {
+          "max": 2.6e-05
+        },
+        "momentum_imbalance": {
+          "max": 0.12
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.00048
+        },
+        "support_lateral": {
+          "max": 0.0014
+        }
+      },
+      "group": {
+        "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
+        "environment": {
+          "warp": "1.17.0",
+          "gpu": "NVIDIA RTX5880-Ada-48Q",
+          "driver": "580.178.04"
+        },
+        "noise_m_s": 1e-05,
+        "level": 0.01,
+        "manifests_sha256": [
+          "8440c314b7dade90007be39587745658a1e7d17d93921cb83a6cab27ab462308",
+          "605749fec4f1147bae5889b18718efda872eb0097ac754ab92c8fc28544a4ac2",
+          "341c556b73e2fe889c531031475838efe5a1b357259afa8bb80f3479e9a04eef",
+          "46a28e1bb341cd947f1fdc963aa266db910094ed24bd479cc182cc12a3911c93",
+          "5c24c0c8d9742db8b615ecf47e11a3982ed6ffd8e8c8ebccaa8c942ad7625694",
+          "6015739fa5affb9c40dff8a8a169f2198fa6a9934f220186824c0c7198bf38a2",
+          "15f60c2e45324d9816f366dd8e7162b97959304b631635eabb4827f45be43990",
+          "00c4a027b3444b9144fa62b3250c50b19dbc274b7e45846f14b4a91b0d400a6d",
+          "b87ad2e8c76d4641ec63f43d711c14e9f438a9624012e57d042ae3fecbaa25e3",
+          "42d0b8af2c6498450d96928dae0dee6faf807567189e94b7fba479f4137a6019",
+          "8c02e8c470ac0c516abe5008b6229ba1878d69c2610d929ce713002ffcf0ed05",
+          "6251be8dc64004df6a276be55cee86ff772cdb981e86c7bffb34e2e5d78dc4ff"
+        ],
+        "reference": {
+          "stopped_steps": [
+            13,
+            12,
+            11,
+            15,
+            5,
+            11,
+            11,
+            14,
+            10,
+            14,
+            8,
+            12
+          ],
+          "area_ratio_min": [
+            0.7919129766049553,
+            0.7771180436435964,
+            0.7617060435860363,
+            0.7906827558999094,
+            0.8058632535593723,
+            0.8048277790296721,
+            0.7754727895771238,
+            0.7684878296922704,
+            0.7932386929615217,
+            0.7503791434384032,
+            0.7785811200077453,
+            0.7735205595840486
+          ],
+          "support_depth_m": [
+            0.0018256909045733655,
+            0.0024188025286068504,
+            0.0019861017977432643,
+            0.002421626897389728,
+            0.003950507783202634,
+            0.002622786459742621,
+            0.0032259408843287596,
+            0.002895249709376657,
+            0.001986896467445695,
+            0.0030105189970452556,
+            0.002756845319117976,
+            0.0037530497260423734
+          ],
+          "settled_support_depth_m": [
+            0.001137205895956922,
+            0.0014490546005629101,
+            0.0013667105900650733,
+            0.001081601275754851,
+            0.001348655861905565,
+            0.0011889668870423004,
+            0.0011737504821530687,
+            0.0013383106082945073,
+            0.0012320687107936629,
+            0.0016879174362145477,
+            0.001045385146581937,
+            0.0008492524985770772
+          ],
+          "momentum_imbalance": [
+            0.041291272518021026,
+            0.03780389172268965,
+            0.04452509801471621,
+            0.04338343065841071,
+            0.02511971964998058,
+            0.01522863267621018,
+            0.02779322228208564,
+            0.04081825821690804,
+            0.03316976429706523,
+            0.05859967948345954,
+            0.026753410760824436,
+            0.06049939208770249
+          ]
+        }
+      }
+    },
+    "E2-40": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 1
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.052
+        },
+        "held_drift_m": {
+          "max": 0
+        },
+        "corner_imbalance": {
+          "max": 0.0024
+        },
+        "corner_share": {
+          "max": 0.00019
+        },
+        "energy_increase": {
+          "max": 2e-05
+        }
+      }
+    },
+    "E2-64": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 1
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.071
+        },
+        "held_drift_m": {
+          "max": 0
+        },
+        "corner_imbalance": {
+          "max": 0.0019
+        },
+        "corner_share": {
+          "max": 0.00023
+        },
+        "energy_increase": {
+          "max": 2e-05
+        }
+      }
+    },
+    "E3-table": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 7
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 3
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 5
+        },
+        "area_ratio_min": {
+          "min": 0.973
+        },
+        "area_ratio_max": {
+          "max": 1.03
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.00213
+        },
+        "support_center_depth_m": {
+          "max": 0.0001
+        },
+        "settled_support_depth_m": {
+          "max": 0.0001
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1e-09
+        },
+        "momentum_imbalance": {
+          "max": 0.17
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.00027
+        },
+        "support_lateral": {
+          "max": 0.0001
+        }
+      }
+    },
+    "E3-sphere-mesh": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 23
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 2
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.695
+        },
+        "area_ratio_max": {
+          "max": 1.123
+        },
+        "settled_inter_events": {
+          "max": 0
+        },
+        "settled_self_events": {
+          "max": 0
+        },
+        "support_depth_m": {
+          "max": 0.005
+        },
+        "support_center_depth_m": {
+          "max": 0.000254
+        },
+        "settled_support_depth_m": {
+          "max": 0.00233
+        },
+        "settled_kinetic_energy_J": {
+          "max": 5.1e-05
+        },
+        "momentum_imbalance": {
+          "max": 0.16
+        },
+        "momentum_imbalance_median": {
+          "max": 0.0001
+        },
+        "support_error": {
+          "max": 0.0022
+        },
+        "support_lateral": {
+          "max": 0.0034
+        }
+      },
+      "group": {
+        "source_sha": "6e995a70b137d8628c64614170760a9744e8f452",
+        "environment": {
+          "warp": "1.17.0",
+          "gpu": "NVIDIA RTX5880-Ada-48Q",
+          "driver": "580.178.04"
+        },
+        "noise_m_s": 1e-05,
+        "level": 0.01,
+        "manifests_sha256": [
+          "85f7c4c3d5485ef1aff9a454e5644b7dc6b92c90df350652f1e8ec898d462656",
+          "87515b9079f74f971ad679447bd186e4862aa42664dbc4481fad45927ad9c005",
+          "a3ec2abaf1865fa862b0c889fba5e83d152cb75e848fed2c83fde03c30a9c422",
+          "4d5c9bbf9b1f6d49c4b1ef8b2f7431fc8960191ea1fdb368324a6a356f54a9a0",
+          "363277dbceb040bbfe4d0c2ab2d2452fdf77a4f689efad3794f60f70cc9768cc",
+          "ec3241cf9b71cfb3536e1c1fe861a163ef23c5bcf9f5c1882fb71fc85ad4347b",
+          "73d7682afced0eaeaa86f7b6385fb9c80c429ee78e38f8fe2d8234aa914114a4",
+          "ee6d01a7579b6a63474e9e994e3172c8663617814a404c4e9772976d8eaf3430",
+          "cded410806d57e2b5344c5d29a91b63c8a69f8d8176db7adda808361136cece2",
+          "6fabce7ac668bc8bee040889648ee63688cf240cea1593eb4593f5093eeeb789",
+          "780d852bbd23349854862538bd78042e0e788af940ceb8c58c92ac5002b2391d",
+          "25d41b56fb80384aca6bd3979a7798af7410890e5aab5c04a9a7bd4871980160"
+        ],
+        "reference": {
+          "stopped_steps": [
+            11,
+            10,
+            9,
+            7,
+            11,
+            15,
+            12,
+            12,
+            10,
+            9,
+            7,
+            12
+          ],
+          "area_ratio_min": [
+            0.7759073715096171,
+            0.7942323148723676,
+            0.7671957349596287,
+            0.768071417727206,
+            0.7898514718431064,
+            0.7974960241403484,
+            0.7569659352419105,
+            0.7627971455596553,
+            0.7810279216892008,
+            0.7464349961922794,
+            0.7728313986105261,
+            0.7681192515985726
+          ],
+          "support_depth_m": [
+            0.00248664405962655,
+            0.00210857983706976,
+            0.0021722917723528967,
+            0.002370054350200629,
+            0.00251999150903863,
+            0.0028464311727528085,
+            0.004172860296411229,
+            0.0021697612512066866,
+            0.002380391488745595,
+            0.00420015492168431,
+            0.0027017818247979386,
+            0.0025047407887878737
+          ],
+          "settled_kinetic_energy_J": [
+            8.343320473776642e-06,
+            1.0867939612226657e-05,
+            7.719241908387382e-06,
+            8.371148669187245e-06,
+            4.17463466940437e-06,
+            2.5436944763912507e-05,
+            1.3836530407892835e-05,
+            1.551799597053822e-05,
+            1.2353331090895359e-05,
+            6.408646355376365e-06,
+            5.451951513403671e-06,
+            1.9201661639548997e-05
+          ],
+          "momentum_imbalance": [
+            0.04008108790527483,
+            0.01718398635359954,
+            0.001125744404269621,
+            0.07837087301673745,
+            0.03622693043448642,
+            0.07061322221991063,
+            0.020102933912205512,
+            0.0358934851397483,
+            0.024719135148743077,
+            0.000555694056565445,
+            0.0005407661185422644,
+            0.06201617604680333
+          ],
+          "support_error": [
+            0.00010277952663551027,
+            8.211913094313683e-05,
+            2.2212112981145893e-05,
+            9.242536792097855e-05,
+            3.053141702102913e-05,
+            0.0006215216190801343,
+            1.1081839322857334e-05,
+            4.7277828987168924e-05,
+            2.8734815416431303e-05,
+            4.341485967729319e-06,
+            0.000143076296126754,
+            0.0011059418290786382
+          ],
+          "support_lateral": [
+            0.00020390553370653797,
+            0.00041699038153388365,
+            0.0005934869159181901,
+            0.0006007165934796815,
+            0.00030022517170571366,
+            0.001344710653896455,
+            1.9721303681379397e-05,
+            0.00123409810515938,
+            0.0011063171040514284,
+            0.0007733342810905918,
+            0.00023018283710437974,
+            0.0016801894727992784
+          ]
+        }
+      }
+    },
+    "E3-pair": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.98
+        },
+        "area_ratio_max": {
+          "max": 1.02
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1e-09
+        }
+      }
+    },
+    "E3-self-fold": {
+      "limits": {
+        "hard_failures": {
+          "max": 0
+        },
+        "stopped_steps": {
+          "max": 0
+        },
+        "contact_drops": {
+          "max": 0
+        },
+        "inter_events_max": {
+          "max": 0
+        },
+        "self_events_max": {
+          "max": 0
+        },
+        "uncertain_frames": {
+          "max": 0
+        },
+        "inter_crossed_max": {
+          "max": 0
+        },
+        "self_crossed_max": {
+          "max": 0
+        },
+        "settled_crossed": {
+          "max": 0
+        },
+        "passages": {
+          "max": 0
+        },
+        "area_ratio_min": {
+          "min": 0.979
+        },
+        "area_ratio_max": {
+          "max": 1.021
+        },
+        "settled_kinetic_energy_J": {
+          "max": 1.5e-05
+        }
+      }
+    }
+  }
+}

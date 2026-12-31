@@ -120,8 +120,11 @@ def _shell_adjacency(triangles, positions):
     if len(reached) != len(triangles):
         raise ValueError("Each cloth input must be edge-connected")
     # Reject pinched vertex fans even when the mesh is connected elsewhere.
-    for vertex in np.unique(triangles):
-        incident = set(np.flatnonzero(np.any(triangles == vertex, axis=1)))
+    around = {}
+    for face, tri in enumerate(np.asarray(triangles).tolist()):
+        for vertex in tri:
+            around.setdefault(vertex, set()).add(face)
+    for incident in around.values():
         fan, pending = set(), [next(iter(incident))]
         while pending:
             face = pending.pop()
@@ -154,6 +157,96 @@ def _shell_geometry(triangles, positions, neighbors):
     return twice_area / 2
 
 
+def _stiffness(value, name):
+    """Four finite stiffnesses (11, 22, 12, 66)."""
+    try:
+        result = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} requires four finite stiffnesses (11, 22, 12, 66)") from error
+    if result.shape != (4,) or not np.isfinite(result).all():
+        raise ValueError(f"{name} requires four finite stiffnesses (11, 22, 12, 66)")
+    return result
+
+
+def _damping(item, label):
+    """The relaxation times of the membrane and the bending [s] and the normal and tangential drag [kg/m^3]."""
+    values = []
+    for name, count in (("membrane_damping", 1), ("bending_damping", 1), ("air_drag", 2)):
+        value = getattr(item, name)
+        try:
+            numbers = np.asarray(value, dtype=float).reshape(-1)
+        except (TypeError, ValueError):
+            numbers = np.empty(0)
+        if len(numbers) != count or np.ndim(value) != count - 1 or not np.isfinite(numbers).all() or min(numbers) < 0:
+            wanted = "one finite nonnegative time [s]" if count == 1 else "two finite nonnegative numbers [kg/m^3]"
+            raise ValueError(f"{label} {name} requires {wanted}, got {value!r}")
+        values.extend(numbers)
+    return np.asarray(values)
+
+
+def orthotropic_membrane(stiffness, name):
+    """Split (C11, C22, C12, C66) into the isotropic ``(mu, lambda)`` and the added ``(warp, weft, shear)``.
+
+    The isotropic part takes C12 and as much shear as both directions allow, so the added stiffnesses are
+    nonnegative and vanish for an isotropic sheet: its energy stays bounded below at any strain.
+    """
+    c11, c22, c12, c66 = stiffness
+    smaller = min(c11, c22)
+    mu = min(c66, (smaller - c12) / 2)
+    if mu <= 0 or c12 <= -mu:
+        reason = "" if c66 <= 0 or c11 <= 0 or c11 * c22 <= c12 * c12 else "; the matrix is positive definite, but "
+        reason += "the large-strain energy does not support it" if reason else ""
+        raise ValueError(
+            f"{name} requires C66 > 0, C12 < min(C11, C22) and C12 > -min(C66, (min(C11, C22) - C12) / 2){reason}"
+        )
+    # An isotropic sheet given by four numbers has added stiffnesses of their rounding, which may be negative.
+    added = np.array([c11 - c12 - 2 * mu, c22 - c12 - 2 * mu, c66 - mu])
+    return np.array([mu, c12]), np.maximum(added, 0.0)
+
+
+def orthotropic_bending(stiffness, name):
+    """Split (B11, B22, B12, B66) into the isotropic ``(alpha, beta)`` and the added ``(warp, weft)``, of any sign."""
+    b11, b22, b12, b66 = stiffness
+    if b11 <= 0 or b66 <= 0 or b11 * b22 <= b12 * b12:
+        raise ValueError(f"{name} requires B11 > 0, B66 > 0 and B11 * B22 > B12^2")
+    return np.array([b12, 2 * b66]), np.array([b11 - b12 - 2 * b66, b22 - b12 - 2 * b66])
+
+
+def _warp_directions(value, faces, positions, name):
+    """One unit warp direction per triangle, in its rest plane."""
+    try:
+        warp = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} requires one 3D direction, or one per triangle") from error
+    if warp.shape == (3,):
+        warp = np.broadcast_to(warp, (len(faces), 3))
+    if warp.shape != (len(faces), 3) or not np.isfinite(warp).all():
+        raise ValueError(f"{name} requires one finite 3D direction, or one per triangle ({len(faces)})")
+    xyz = positions[faces]
+    normal = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+    length = np.linalg.norm(warp, axis=1)
+    inside = warp - np.sum(warp * normal, axis=1)[:, None] * normal
+    size = np.linalg.norm(inside, axis=1)
+    bad = np.flatnonzero(~(size > 1e-3 * length))
+    if bad.size:
+        raise ValueError(f"{name} is zero or normal to the sheet at triangle {bad[0]} of triangle_ids")
+    return inside / size[:, None]
+
+
+def _rest_shape(value, ids, positions, name):
+    """All positions, with those of the vertices ``ids`` taken from ``value``."""
+    try:
+        rest = np.asarray(value, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} requires one 3D position per vertex of the sheet") from error
+    if rest.shape != (len(ids), 3) or not np.isfinite(rest).all():
+        raise ValueError(f"{name} requires one finite 3D position for each of the {len(ids)} vertices of the sheet")
+    result = positions.copy()
+    result[ids] = rest
+    return result
+
+
 class _MaterialInputs:
     """Validate once and freeze all material-owned Model data without device work."""
 
@@ -172,7 +265,7 @@ class _MaterialInputs:
         occupied = set() if model.tet_indices is None else set(model.tet_indices.numpy().ravel())
         triangles = np.empty((0, 3), dtype=np.int32) if model.tri_indices is None else model.tri_indices.numpy()
 
-        def common(ids, mass):
+        def common(ids, mass, rest=positions):
             if occupied.intersection(ids):
                 raise ValueError("Tet, cloth and cable particle ownership must be disjoint")
             occupied.update(ids)
@@ -208,7 +301,7 @@ class _MaterialInputs:
                     raise ValueError("Material native hinge stiffness and damping must be zero")
             return {
                 "particle_ids": ids,
-                "positions": positions[ids],
+                "positions": rest[ids],
                 "mass": mass,
                 "fixed": ~dynamic,
                 "world": world[0],
@@ -221,18 +314,39 @@ class _MaterialInputs:
             faces = triangles[face_ids]
             if faces.shape != (len(face_ids), 3) or np.any(faces < 0) or np.any(faces >= len(positions)):
                 raise ValueError("Invalid cloth triangle vertices")
-            stencils, areas = _shell_adjacency(faces, positions)
-            bending = np.asarray(item.bending, dtype=float)
-            if (
-                bending.shape != (2,)
-                or not np.isfinite(bending).all()
-                or bending[1] <= 0
-                or bending[0] <= -bending[1] / 2
-            ):
-                raise ValueError("Cloth bending requires beta > 0 and alpha > -beta/2")
+            label = f"cloth_inputs[{len(self.cloth)}]"
+            rest = positions
+            if item.rest_positions is not None:
+                rest = _rest_shape(item.rest_positions, np.unique(faces), positions, f"{label} rest_positions")
+            stencils, areas = _shell_adjacency(faces, rest)
+            orthotropic = {}
+            if item.membrane_stiffness is not None:
+                orthotropic["membrane_stiffness"] = _stiffness(item.membrane_stiffness, f"{label} membrane_stiffness")
+            size = np.shape(item.bending)
+            if size not in ((2,), (4,)):
+                raise ValueError(f"{label} bending requires (alpha, beta) or (B11, B22, B12, B66), not shape {size}")
+            if size == (4,):
+                orthotropic["orthotropic_bending"] = _stiffness(item.bending, f"{label} bending")
+                bending, bending_added = orthotropic_bending(orthotropic["orthotropic_bending"], f"{label} bending")
+            else:
+                bending, bending_added = np.asarray(item.bending, dtype=float), np.zeros(2)
+                if not np.isfinite(bending).all() or bending[1] <= 0 or bending[0] <= -bending[1] / 2:
+                    raise ValueError(f"{label} bending requires beta > 0 and alpha > -beta/2")
+            if orthotropic and item.warp is None:
+                raise ValueError(f"{label} has orthotropic stiffnesses without a warp direction")
+            if not orthotropic and item.warp is not None:
+                raise ValueError(f"{label} has a warp direction but neither response is orthotropic")
             thickness = _positive(item.thickness, "thickness")
             density = _positive(item.surface_density, "surface_density")
             material = model.tri_materials.numpy()[face_ids].astype(float)
+            membrane_added = np.zeros(3)
+            if item.membrane_stiffness is not None:
+                if np.any(material[:, :2] != 0):
+                    raise ValueError(f"{label} membrane_stiffness needs zero tri_ke and tri_ka on its Model triangles")
+                base, membrane_added = orthotropic_membrane(
+                    orthotropic["membrane_stiffness"], f"{label} membrane_stiffness"
+                )
+                material[:, :2] = base
             if (
                 material.shape != (len(faces), 5)
                 or not np.isfinite(material).all()
@@ -247,7 +361,7 @@ class _MaterialInputs:
             ids, local = np.unique(faces, return_inverse=True)
             mass = np.zeros(len(ids))
             np.add.at(mass, local.ravel(), np.repeat(areas * density / 3, 3))
-            fields = common(ids, mass)
+            fields = common(ids, mass, rest)
             fields.update(
                 triangle_ids=face_ids,
                 triangles=faces,
@@ -258,7 +372,18 @@ class _MaterialInputs:
                 thickness=thickness,
                 surface_density=density,
             )
-            # Only a given coefficient joins the frozen fields, so existing inputs keep their identity.
+            # Only given data join the frozen fields, so existing inputs keep their identity.
+            if orthotropic:
+                fields.update(
+                    orthotropic,
+                    warp=_warp_directions(item.warp, faces, rest, f"{label} warp"),
+                    added_stiffness=np.r_[membrane_added, bending_added],
+                )
+            if item.rest_positions is not None:
+                fields["start"] = positions[ids]
+            damping = _damping(item, label)
+            if damping.any():
+                fields["damping"] = damping
             mu = input_coefficient(item.friction_coefficient, f"cloth_inputs[{len(self.cloth)}] friction_coefficient")
             if mu is not None:
                 fields["friction_coefficient"] = mu

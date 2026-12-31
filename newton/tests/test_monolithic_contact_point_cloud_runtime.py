@@ -324,6 +324,10 @@ def test_shape_drops_are_counted(test, device):
     shape = solver.last_stats.variational["shape_contact_counts"]
     test.assertEqual(shape["evaluations"], 1)
     test.assertGreater(shape["dropped"], 0)
+    # The cloth pool was evaluated too, but the shape pool failed the step before its counts were judged.
+    test.assertEqual(
+        solver.last_stats.variational["cloth_contact_counts"], {"evaluations": 0, "dropped": 0, "overflow": 0}
+    )
     for key, value in before.items():
         np.testing.assert_array_equal(snapshot(state)[key], value, err_msg=key)
 

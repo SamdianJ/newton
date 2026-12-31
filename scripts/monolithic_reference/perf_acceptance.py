@@ -16,10 +16,10 @@
     python -m scripts.monolithic_reference.perf_acceptance e3-chain --declarations FILE --head SHA --records E3 ...
     python -m scripts.monolithic_reference.perf_acceptance e4 --a DIR --b DIR --e1 RUN --expect-b SHA
 
-The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v3.json``; every
-other verdict uses ``fixtures/perf_protocol_frozen_v3.json``, which must equal the committed draft plus the delta
-that its recorded A/A runs give again. v3 is the protocol of spike S-008 (rigid contact cost); the P10b verdicts
-of v2 were judged at their own HEADs. Harness modules that legitimately differ between the baseline and the judged
+The protocol is never a command-line choice: noise runs use ``fixtures/perf_protocol_draft_v4.json``; every
+other verdict uses ``fixtures/perf_protocol_frozen_v4.json``, which must equal the committed draft plus the delta
+that its recorded A/A runs give again. v4 is the protocol of stage P13 (cloth step cost); the P10b verdicts of v2
+and the S-008 verdicts of v3 were judged at their own HEADs. Harness modules that legitimately differ between the baseline and the judged
 checkout are pinned in ``fixtures/perf_harness_pins_v1.json``. Each must be byte-identical to the judge's HEAD.
 
 Every verdict is REFUSED (the inputs cannot be judged), FAIL, DIAGNOSTIC (not the acceptance configuration) or
@@ -40,14 +40,14 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.monolithic_reference import perf_sample
+from scripts.monolithic_reference import cloth_perf_cases, perf_sample
 
 SCHEMA = "p10b-perf-verdict/3"
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[2]
 FIXTURES = "scripts/monolithic_reference/fixtures"
-DRAFT = f"{FIXTURES}/perf_protocol_draft_v3.json"
-FROZEN = f"{FIXTURES}/perf_protocol_frozen_v3.json"
+DRAFT = f"{FIXTURES}/perf_protocol_draft_v4.json"
+FROZEN = f"{FIXTURES}/perf_protocol_frozen_v4.json"
 RIGID_FIXTURE = "rigid_drop_scenes_v1.json"
 PINS = f"{FIXTURES}/perf_harness_pins_v1.json"
 TOOL_MODULES = "scripts/monolithic_reference/perf_"
@@ -55,6 +55,9 @@ SUITE_FOR_COMMAND = {"e1": "e1", "e2": "e2", "negative": "negative-timing"}
 PR_CLEAN = {"CLEAN"}
 STAGE_CLEAN = {"CLEAN", "CLEAN_WITH_RETRIES", "KNOWN_ONLY"}
 EXTENSION_HOURS = 6.0
+#: Contact pool counts that number evaluations; the others are contact results. The candidate refreshes are not here:
+#: every iterate needs one, so a PR that changes their number is not judged by e3.
+POOL_COUNTERS = {"evaluation_generation", "admission_generation"}
 #: Environment variables that differ between the sides by design.
 SIDE_VARIABLES = ("PYTHONPATH", "WARP_CACHE_PATH")
 IDENTITY_FIELDS = (
@@ -82,6 +85,16 @@ def committed(relative):
     """The bytes of a file at this tool's checkout HEAD, or None when it is not committed."""
     try:
         return subprocess.check_output(["git", "show", f"HEAD:{relative}"], cwd=ROOT, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def asset_manifest(revision):
+    """The bytes of the asset manifest committed at ``revision``, or None when git does not have it."""
+    try:
+        return subprocess.check_output(
+            ["git", "show", f"{revision}:asset/monolithic/files.sha256"], cwd=ROOT, stderr=subprocess.DEVNULL
+        )
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -201,11 +214,13 @@ def load_protocol(findings, *, frozen):
     return protocol
 
 
-def check_manifests(identity, findings, where):
-    for key, name in (
-        ("quick_manifest_sha256", "quick_cases_v1.json"),
-        ("pr_manifest_sha256", "pr_e2e_cases_frozen_v1.json"),
-    ):
+def check_manifests(identity, kind, findings, where):
+    """The case lists of a sample are those at the judge's HEAD. Only an item of kind pr_e2e reads the pr cases, which
+    a stage may extend between its baseline and the judged commit."""
+    names = [("quick_manifest_sha256", "quick_cases_v1.json")]
+    if kind == "pr_e2e":
+        names.append(("pr_manifest_sha256", "pr_e2e_cases_frozen_v1.json"))
+    for key, name in names:
         content = committed(f"{FIXTURES}/{name}")
         if content is None or identity.get(key) != hashlib.sha256(content).hexdigest():
             findings.add("REFUSED", f"{where}: {name} differs from the file committed at the judge's HEAD")
@@ -281,11 +296,17 @@ def check_sample(sample, record, spec, side, run, protocol, findings, where):
         findings.add("REFUSED", f"{where}: imported modules not tracked by git: {closure.get('untracked')}")
     if closure.get("foreign") is None or closure.get("foreign"):
         findings.add("REFUSED", f"{where}: modules imported from another checkout: {closure.get('foreign')}")
-    check_manifests(identity, findings, where)
+    check_manifests(identity, spec["kind"], findings, where)
     if spec["kind"] == "rigid":
         content = committed(f"{FIXTURES}/{RIGID_FIXTURE}")
         if content is None or identity.get("rigid_fixture_sha256") != hashlib.sha256(content).hexdigest():
             findings.add("REFUSED", f"{where}: {RIGID_FIXTURE} differs from the file committed at the judge's HEAD")
+    if spec["kind"] == "cloth":
+        recorded = identity.get("cloth_fixture_sha256") or {}
+        for name in cloth_perf_cases.fixtures(spec["case"]):
+            content = committed(f"{FIXTURES}/{name}")
+            if content is None or recorded.get(name) != hashlib.sha256(content).hexdigest():
+                findings.add("REFUSED", f"{where}: {name} differs from the file committed at the judge's HEAD")
     env = identity.get("env") or {}
     if env.get("CUDA_LAUNCH_BLOCKING") not in (None, "", "0"):
         findings.add("DIAGNOSTIC", f"{where}: CUDA_LAUNCH_BLOCKING={env['CUDA_LAUNCH_BLOCKING']}")
@@ -369,6 +390,24 @@ def check_closures(closures, pins, findings, role_count):
             )
 
 
+def check_asset_manifests(manifests, baseline, findings):
+    """The samples of all checkouts (sha256 of the asset manifest by checkout SHA) had the same files. A checkout may
+    add files to those of the baseline, which cannot read them; it may not change or drop one."""
+    if len({digest for digests in manifests.values() for digest in digests}) <= 1:
+        return
+    files = {}
+    for head, digests in manifests.items():
+        content = asset_manifest(head)
+        if content is None or digests != {hashlib.sha256(content).hexdigest()}:
+            findings.add("REFUSED", f"asset manifest of the samples of {head} is not the one committed there")
+            return
+        files[head] = dict(reversed(line.split(maxsplit=1)) for line in content.decode().splitlines() if line.strip())
+    for head, listed in files.items():
+        changed = sorted(path for path, digest in files.get(baseline, {}).items() if listed.get(path) != digest)
+        if baseline not in files or changed:
+            findings.add("REFUSED", f"asset manifest of {head} changes or drops files of the baseline: {changed[:5]}")
+
+
 def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=None):
     """Bindings of every kept sample of a timing run (plan section 5); returns {item: [(pair, side, sample)]}."""
     suite = protocol["suites"].get(suite_name)
@@ -388,6 +427,7 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
     for side, sha in expect.items():
         if sha is not None and run["checkouts"][side]["head"] != sha:
             findings.add("REFUSED", f"side {side} measured {run['checkouts'][side]['head']}, not {sha}")
+    manifests = {}
     found, pids, heads, sources, closures, sidecars, machine, roles, settings = (
         {},
         [],
@@ -446,9 +486,8 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
             roles.add(role)
             for path, digest in ((sample.get("closure") or {}).get("harness") or {}).items():
                 closures.setdefault(path, {}).setdefault(role, set()).add(digest)
-            sidecars.add(
-                tuple(identity.get(k) for k in ("asset_root", "asset_manifest_sha256", "frozen_inputs_sha256"))
-            )
+            sidecars.add(tuple(identity.get(k) for k in ("asset_root", "frozen_inputs_sha256")))
+            manifests.setdefault(identity.get("checkout_head"), set()).add(identity.get("asset_manifest_sha256"))
             for boundary in sample.get("boundaries") or []:
                 machine.add((boundary.get("name"), boundary.get("driver_version"), identity.get("warp")))
             settings.add(
@@ -476,8 +515,9 @@ def check_samples(run, protocol, pins, suite_name, findings, *, expect, items=No
     if len(sidecars) > 1:
         findings.add(
             "REFUSED",
-            f"asset root, asset manifest or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
+            f"asset root or frozen inputs differ between samples: {sorted(map(str, sidecars))}",
         )
+    check_asset_manifests(manifests, protocol.get("baseline_sha"), findings)
     check_closures(closures, pins, findings, len(roles))
     if len(settings) > 1 or any(json.loads(x)["warp_config"] is None for x in settings):
         findings.add(
@@ -811,19 +851,23 @@ def _value(text):
         return text
 
 
-def _applies(rule, stats):
+def _applies(rule, stats, scene):
+    """Whether a rule covers a record: one of its ``scenes`` (every scene when it names none), and its ``when``."""
     when = rule.get("when") or {}
-    return all(stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items())
+    return scene in rule.get("scenes", (scene,)) and all(
+        stats.get(k) == v or _value(stats.get(k)) == v for k, v in when.items()
+    )
 
 
-def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
+def _fewer_replays(a, b, removed=(), added=(), wrapped=(), fewer_captures=()):
     """``graph_captures`` ({segment: (captures, replays)}): the same segments with equal captures and replays not
     more. A PR that restructures segments declares ``removed`` ones (absent from the child) and ``added`` ones
     (absent from the parent); then the remaining segments keep captures and replays not more each (a segment that
     loses some of its uses also loses bindings), and the child's captures and replays over all segments are not
     more (an added segment cannot recapture more than the work it replaces). A PR that runs work the parent launched
     outside graphs as new segments declares them ``wrapped`` (absent from the parent): they are left out, since the
-    parent's counts never included that work, and every other segment is compared as above."""
+    parent's counts never included that work, and every other segment is compared as above. A PR that evaluates less
+    may bind a variant of a segment later, or never: it names the segments whose captures may be ``fewer_captures``."""
     x, y = _value(a), _value(b)
     if not isinstance(x, dict) or not isinstance(y, dict):
         return False
@@ -839,14 +883,29 @@ def _fewer_replays(a, b, removed=(), added=(), wrapped=()):
         return False
     kept = set(x) - removed
     if not (removed or added):
-        return all(x[k][0] == y[k][0] and y[k][1] <= x[k][1] for k in kept)
+        fewer = set(fewer_captures)
+        if kept and fewer - kept:  # A scene without graphs has no segment to name.
+            return False
+        return all((y[k][0] <= x[k][0] if k in fewer else y[k][0] == x[k][0]) and y[k][1] <= x[k][1] for k in kept)
     if not all(y[k][0] <= x[k][0] and y[k][1] <= x[k][1] for k in kept):
         return False
     return all(sum(v[i] for v in y.values()) <= sum(v[i] for v in x.values()) for i in (0, 1))
 
 
-def compare_traces(a, b, rules, required):
-    """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart."""
+def _pool_changes(a, b, declared):
+    """Contact pool counts (canonical JSON objects) that differ between two records; a ``declared`` one may shrink."""
+    x, y = (json.loads(v) if isinstance(v, str) else v for v in (a, b))
+    if not isinstance(x, dict) or not isinstance(y, dict):
+        return [] if x == y else ["pool"]
+    changed = [k for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)]
+    fewer = {k for k in declared if k in x and k in y and y[k] <= x[k]}
+    return [f"pool.{k}" for k in changed if k not in fewer]
+
+
+def compare_traces(a, b, rules, required, pool=()):
+    """Per required configuration ({key: steps}): IDENTICAL or the first difference; structural problems apart.
+    ``pool`` names the contact pool counts a PR declares as reduced; the published contact pairs and every other
+    count must be equal."""
     verdicts, problems = {}, []
     for key, steps in required.items():
         x, y = a["scenes"].get(key), b["scenes"].get(key)
@@ -863,10 +922,11 @@ def compare_traces(a, b, rules, required):
             continue
         verdict = {"verdict": "IDENTICAL"}
         for step, (ra, rb) in enumerate(zip(x["records"], y["records"], strict=True), 1):
-            fields = [f for f in ("state", "forces") if ra.get(f) != rb.get(f)]
+            fields = [f for f in ("state", "forces", "pairs") if ra.get(f) != rb.get(f)]
+            fields += _pool_changes(ra.get("pool"), rb.get("pool"), pool)
             sa, sb = ra["stats"], rb["stats"]
             for name in sorted(set(sa) | set(sb)):
-                applicable = [r for r in rules if r["field"] == name and _applies(r, sa)]
+                applicable = [r for r in rules if r["field"] == name and _applies(r, sa, key.split("/")[0])]
                 if not applicable:
                     if sa.get(name) != sb.get(name):
                         fields.append(f"stats.{name}")
@@ -876,7 +936,8 @@ def compare_traces(a, b, rules, required):
                     removed = [k for r in replay_rules for k in r.get("removed", ())]
                     added = [k for r in replay_rules for k in r.get("added", ())]
                     wrapped = [k for r in replay_rules for k in r.get("wrapped", ())]
-                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added, wrapped):
+                    fewer = [k for r in replay_rules for k in r.get("fewer_captures", ())]
+                    if not _fewer_replays(sa.get(name), sb.get(name), removed, added, wrapped, fewer):
                         fields.append(f"stats.{name}: graph captures differ or replays grew")
                     continue
                 expected = _value(sa.get(name)) + sum(r["delta"] for r in applicable)
@@ -885,11 +946,21 @@ def compare_traces(a, b, rules, required):
             if fields:
                 verdict = {"verdict": "DIFFERENT", "first_step": step, "fields": fields}
                 break
+        if pool:
+            # Information only: the declared counts at the last step of both sides.
+            last = [json.loads(r["records"][-1].get("pool") or "null") or {} for r in (x, y)]
+            verdict["pool"] = {k: [counts.get(k) for counts in last] for k in pool}
         wrapped = {k for r in rules if r["field"] == "graph_captures" for k in r.get("wrapped", ())}
         if wrapped:
             # Information only: the wrapped segments' counts at the child's last step.
             last = _value(y["records"][-1]["stats"].get("graph_captures"))
             verdict["wrapped"] = {k: list(v) for k, v in (last or {}).items() if k in wrapped}
+        fewer = {k for r in rules if r["field"] == "graph_captures" for k in r.get("fewer_captures", ())}
+        if fewer:
+            # Both sides' last counts, to be read next to the wrapped segments: work moved from one of these segments
+            # into a wrapped one would pass, and shows here as captures that never come.
+            last = [_value(r["records"][-1]["stats"].get("graph_captures")) or {} for r in (x, y)]
+            verdict["fewer_captures"] = {k: [list(c[k]) if k in c else None for c in last] for k in sorted(fewer)}
         verdicts[key] = verdict
     return verdicts, problems
 
@@ -932,15 +1003,28 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         findings.add("REFUSED", f"{pr} declares a Stats rule without an exact relation")
         rules = []
     for rule in rules:
-        for key in ("removed", "added", "wrapped"):
+        for key in ("removed", "added", "wrapped", "fewer_captures"):
             names = rule.get(key, [])
             if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
                 findings.add("REFUSED", f"{pr} declares {key} graph segments that are not a list of names: {names!r}")
                 rules = []
+    known = {key.split("/")[0] for key in required}
+    if any(not isinstance(r.get("scenes", []), list) or not set(r.get("scenes", [])) <= known for r in rules):
+        findings.add("REFUSED", f"{pr} limits a Stats rule to scenes the protocol does not trace")
+        rules = []
     if any(r.get("removed") for r in rules) and any(r.get("wrapped") for r in rules):
         # A removed segment renamed and declared wrapped would escape the totals of the restructuring.
         findings.add("REFUSED", f"{pr} declares both removed and wrapped graph segments")
         rules = []
+    if any(r.get("fewer_captures") for r in rules) and any(r.get("removed") or r.get("added") for r in rules):
+        # A restructuring already allows fewer captures per segment and bounds them in total.
+        findings.add("REFUSED", f"{pr} declares fewer captures in a restructuring of the graph segments")
+        rules = []
+    pool = entry.get("pool", [])
+    if not isinstance(pool, list) or not set(pool) <= POOL_COUNTERS:
+        # Contact numbers are results; only how often they were computed may change without changing numerics.
+        findings.add("REFUSED", f"{pr} declares contact pool counts other than {sorted(POOL_COUNTERS)}: {pool!r}")
+        pool = []
     heads = {name: report["identity"].get("checkout_head") for name, report in (("parent", parent), ("child", child))}
     if heads["parent"] != expect_parent or heads["child"] != expect_child:
         findings.add("REFUSED", f"trace heads {heads} are not parent {expect_parent} and child {expect_child}")
@@ -955,7 +1039,7 @@ def e3(parent_path, child_path, expect_parent, expect_child, pr, declarations_pa
         findings.add("REFUSED", "parent and child traces were not taken with the same, recorded trace tool")
     _trace_identity(trace_tool, "parent", parent, None, findings)
     _trace_identity(trace_tool, "child", child, parent, findings)
-    verdicts, problems = compare_traces(parent, child, rules, required)
+    verdicts, problems = compare_traces(parent, child, rules, required, pool)
     for problem in problems:
         findings.add("FAIL", problem)
     perturbed_sha = None

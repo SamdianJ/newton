@@ -3,7 +3,9 @@
 
 """Check retained graph-cache and linear segments with complete public states."""
 
+import gc
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -77,6 +79,40 @@ def test_segment_additive_capture(test, device):
     cache.enabled = False
     cache.run("increment", (), (result,), execute, warmup=False)
     np.testing.assert_array_equal(result.numpy(), 4)
+
+
+def test_capture_defers_garbage_collection(test, device):
+    """A cycle that holds pinned memory, as a dropped solver may, is not collected while a segment is captured."""
+    cache, result = _SegmentGraphCache(device, enabled=True), wp.zeros(4, dtype=int, device=device)
+    staging, cycles = [wp.zeros(4, dtype=int, device="cpu", pinned=True)], []
+
+    class Holder:
+        pass
+
+    def execute():
+        wp.launch(_increment, 4, [result], device=device)
+        holder = Holder()
+        holder.cycle, holder.staging = holder, staging.pop()
+        cycles.append(weakref.ref(holder))
+        del holder
+        # Many times the containers that start a collection of the young objects.
+        test.assertEqual(len([[] for _ in range(20 * gc.get_threshold()[0])]), 20 * gc.get_threshold()[0])
+        test.assertIsNotNone(cycles[0]())
+        wp.launch(_increment, 4, [result], device=device)
+
+    def fail():
+        raise ValueError("failed segment")
+
+    gc.collect()
+    test.assertTrue(gc.isenabled())
+    cache.run("pinned", (), (result,), execute, warmup=False)
+    test.assertTrue(gc.isenabled())
+    with test.assertRaisesRegex(ValueError, "failed segment"):
+        cache.run("failed", (), (result,), fail, warmup=False)
+    test.assertTrue(gc.isenabled())
+    np.testing.assert_array_equal(result.numpy(), 2)
+    gc.collect()
+    test.assertIsNone(cycles[0]())
 
 
 def test_segments_continuous(test, device):
@@ -291,6 +327,7 @@ class TestMonolithicSegmentGraphs(unittest.TestCase):
 for function in (
     test_segment_reset_after_pending_work,
     test_segment_additive_capture,
+    test_capture_defers_garbage_collection,
     test_segments_continuous,
     test_segment_warm_replay,
     test_objective_contact_rebinding,

@@ -21,11 +21,13 @@ class TestWarmModules(unittest.TestCase):
     def test_every_launch_at_another_block_size_is_warmed(self):
         """Every launch in the Monolithic package that names a block size other than wp.launch's default has its
         kernel's module at that size in EXTRA_CUDA_BLOCK_DIMS (P10d PR3 review 2: tet_projection and
-        cable_preconditioner were missing). Only the PCG tile products kernel, created per tile size at run time
-        and documented as not warmed, cannot be resolved from the source."""
+        cable_preconditioner were missing). Two launches cannot be resolved from the source: the PCG tile products
+        kernel, created per tile size at run time and documented as not warmed, and the chunk reductions, whose
+        kernel is an argument and whose block size is wp.launch's default."""
         from warp._src.context import Kernel  # noqa: PLC0415
 
         import newton._src.solvers.monolithic as package  # noqa: PLC0415
+        from newton._src.solvers.monolithic.pcg_production_kernels import REDUCTION_CHUNK  # noqa: PLC0415
 
         default = inspect.signature(wp.launch).parameters["block_dim"].default
         missing, unresolved, checked = [], [], 0
@@ -56,7 +58,8 @@ class TestWarmModules(unittest.TestCase):
                 if size != default and size not in warm_modules.EXTRA_CUDA_BLOCK_DIMS.get(kernel.module.name, ()):
                     missing.append(f"{info.name}:{node.lineno} {kernel.module.name} block_dim {size}")
         self.assertEqual(missing, [])
-        self.assertEqual(unresolved, [f"{package.__name__}.pcg_production"])
+        self.assertEqual(unresolved, [f"{package.__name__}.pcg_production"] * 2)
+        self.assertEqual(REDUCTION_CHUNK, default)
         self.assertGreaterEqual(checked, 5)
 
     def test_modules_are_loaded_with_their_final_hash(self):

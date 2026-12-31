@@ -20,7 +20,48 @@ class ClothInput:
 
     Triangle IDs select Model triangles. Bending is (alpha, beta) in N m;
     thickness is in m and surface density in kg/m^2. Native membrane
-    coefficients come from Model.tri_materials. Shells share the global solve
+    coefficients come from Model.tri_materials.
+
+    An orthotropic sheet gives four stiffnesses per response instead, in the
+    warp (1) and weft (2) directions of the rest shape: ``membrane_stiffness`` is
+    (C11, C22, C12, C66) in N/m, with the small-strain energy
+    (C11 e1^2 + C22 e2^2 + 2 C12 e1 e2 + C66 g^2) / 2 per rest area for the
+    extensions e1, e2 and the shear angle g; it replaces the coefficients in
+    Model.tri_materials, which must then be zero. ``bending`` of length four is
+    (B11, B22, B12, B66) in N m, likewise for the curvatures and twice the
+    twist. Either response can stay isotropic: lambda + 2 mu, lambda and mu
+    are C11, C12 and C66; alpha + beta, alpha and beta / 2 are B11, B12 and
+    B66. ``warp`` is the warp direction at rest, in the coordinates of
+    the rest shape: one vector, or one per triangle in the order of
+    ``triangle_ids``. It is projected onto each triangle, needs no unit
+    length, and only the axis matters, not the sign. A strip cut along the
+    warp has the small-strain modulus C11 - C12^2 / C22 in N/m. Large strains
+    add stiffness along both directions and in shear to the isotropic energy,
+    which needs C66 > 0 and -min(C66, (min(C11, C22) - C12) / 2) < C12 <
+    min(C11, C22), stricter than a positive definite matrix. Bending depends
+    on the mesh: only a grid with parallel diagonals twists by B66 (see the
+    guide on monolithic cloth).
+
+    ``membrane_damping`` and ``bending_damping`` are relaxation times [s]: the
+    sheet resists the rate of its strain and curvature with that time times its
+    small-strain stiffness, so a mode of angular frequency w has the damping
+    ratio w / 2 times it if the sheet's own stiffness drives the mode, less by
+    the share of gravity and tension otherwise, and no rigid motion is damped.
+    ``air_drag`` is
+    (normal, tangential) [kg/m^3]: still air pushes a rest area A that moves at
+    the speed v along its normal back with A k v^2, and likewise along its plane;
+    k is half the air density times the drag coefficient of both sides together.
+    Implicit time steps damp motion on their own, about w dt / 2; see
+    ``SolverMonolithic.get_cloth_dissipation`` for the part of these inputs.
+
+    ``rest_positions`` is the stress-free shape [m], one position per vertex of
+    the sheet in the order of their Model indices; ``None`` takes
+    Model.particle_q. With it Model.particle_q is only where the sheet starts
+    and where its fixed vertices are held, so a sheet can start stretched
+    between clamps, folded or draped. Area, mass, contact weights, curvature
+    and ``warp`` belong to the rest shape. Its place in space does not matter.
+
+    Shells share the global solve
     with other supported actors. Shape contact and optional experimental
     weighted point-cloud inter/self contact use the same solve.
     ``friction_coefficient`` is this shell's side of its contact pairs
@@ -28,10 +69,16 @@ class ClothInput:
     """
 
     triangle_ids: tuple[int, ...]
-    bending: tuple[float, float]
+    bending: tuple[float, ...]
     thickness: float
     surface_density: float
     friction_coefficient: float | None = None
+    membrane_stiffness: tuple[float, float, float, float] | None = None
+    warp: tuple[float, float, float] | tuple[tuple[float, float, float], ...] | None = None
+    membrane_damping: float = 0.0
+    bending_damping: float = 0.0
+    air_drag: tuple[float, float] = (0.0, 0.0)
+    rest_positions: tuple[tuple[float, float, float], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
