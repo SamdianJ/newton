@@ -6512,6 +6512,8 @@
      "TestMonolithicTactileGrip.test_scene_and_options_are_those_of_the_recipe",
      "TestMonolithicTactileGrip.test_schedule",
      "TestMonolithicTactileGrip.test_verdict_needs_the_control",
+     "TestMonolithicTactilePadCheck.test_a_pad_without_friction_fails_the_check",
+     "TestMonolithicTactilePadExample.test_softbody.example_monolithic_tactile_pad_cpu",
      "TestSurfaceField.test_a_body_without_targets_is_refused",
      "TestSurfaceField.test_displacement_leaves_out_rigid_motion_cpu",
      "TestSurfaceField.test_field_matches_the_contacts_cpu",
@@ -6527,6 +6529,7 @@
      "TestSurfaceField.test_stopped_steps_are_marked_cpu"
     ],
     "cuda": [
+     "TestMonolithicTactilePadExample.test_softbody.example_monolithic_tactile_pad_cuda_0",
      "TestSurfaceField.test_displacement_leaves_out_rigid_motion_cuda_0",
      "TestSurfaceField.test_field_matches_the_contacts_cuda_0",
      "TestSurfaceField.test_field_turns_with_the_link_cuda_0",

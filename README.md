@@ -890,6 +890,13 @@ If you run the examples from a source checkout with uv, use
       <br><code>python -m newton.examples monolithic_franka_grasp</code>
       <br><a href="docs/guide/monolithic_franka_grasp.rst">Recording, replay and experimental scope</a>
     </td>
+    <td align="center" width="33%">
+      <a href="newton/examples/softbody/example_monolithic_tactile_pad.py">
+        <img width="320" src="docs/images/examples/example_monolithic_tactile_pad.jpg" alt="Monolithic gel pad on a driven finger and the traction it feels">
+      </a>
+      <br><code>python -m newton.examples monolithic_tactile_pad</code>
+      <br><a href="docs/guide/monolithic.rst">Bonded pads and their surface field</a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">

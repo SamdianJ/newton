@@ -3,8 +3,12 @@
 
 """Two fingers of the tactile layer that grip a block (P14 E3): the schedule, the record and every gate of the judge."""
 
+import contextlib
 import copy
+import importlib.util
+import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +17,7 @@ from unittest import mock
 
 import numpy as np
 
-from scripts.monolithic_reference import run_pr_e2e
+from scripts.monolithic_reference import render_tactile_layer, run_pr_e2e
 from scripts.monolithic_reference import tactile_grip_criteria as G
 from scripts.monolithic_reference import tactile_grip_scenes as scenes
 from scripts.monolithic_reference import tactile_layer_criteria as C
@@ -217,6 +221,93 @@ class TestMonolithicTactileGrip(unittest.TestCase):
             run.manifest["solver_options"], self.recipe, self.spec, features | {"friction": False}
         )
         self.assertEqual(len(found), 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def rendered(self, run, name, *options):
+        """The index of the images of ``run`` and the words written over them."""
+        words = []
+
+        def blank(topology, frames, chosen, view):
+            return (np.zeros((8, 8, 3), dtype=np.uint8) for _ in chosen)
+
+        def text(figure, x, y, string, **options):
+            words.append(string)
+
+        arguments = render_tactile_layer.parse_arguments([str(run), "--output", str(self.folder / name), *options])
+        # The picture of the scene needs a display driver.
+        with (
+            mock.patch.object(render_tactile_layer, "pictures", blank),
+            mock.patch("matplotlib.figure.Figure.text", text),
+            mock.patch.object(render_tactile_layer.shutil, "which", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return render_tactile_layer.render(arguments), words
+
+    def test_a_run_can_be_rendered(self):
+        """Each chosen stored step gives one image, in step order."""
+        run = self.folder / "on"
+        _, _, topology, frames, fields = render_tactile_layer.load(run)
+        self.assertEqual(list(fields), ["left", "right"])
+        model = render_tactile_layer.scene_model(topology)
+        self.assertEqual((model.body_count, model.shape_count), (frames["body_q"].shape[1], 4))
+        for name, field in fields.items():
+            self.assertEqual(render_tactile_layer.face_axes(name, field), (0, [1, 2]))
+        steps = frames["step"][[1, -1]].tolist()
+        index, words = self.rendered(run, "images", "--steps", *map(str, reversed(steps)), "--fps", "5")
+        self.assertEqual([image["step"] for image in index["images"]], steps)
+        self.assertEqual((index["gif"]["frames"], index["mp4"]), (2, None))
+        self.assertTrue(all((self.folder / "images" / image["file"]).is_file() for image in index["images"]))
+        self.assertEqual(sum("(converged)" in word for word in words), 2)
+        with self.assertRaisesRegex(ValueError, "Step 0 has no contact"):
+            self.rendered(run, "none", "--steps", "0")
+        self.assertFalse((self.folder / "none").exists())
+
+    def test_images_say_what_is_wrong_with_a_run(self):
+        run = self.folder / "marked"
+        shutil.copytree(self.folder / "off", run)
+        summary = json.loads((run / "summary.json").read_text())
+        step = int(np.load(run / "frames.npz")["step"][-1])
+        summary.update(status="FAILED", stopped_steps=[{"step": step, "reason": "nonlinear_stagnation"}])
+        (run / "summary.json").write_text(json.dumps(summary))
+        index, words = self.rendered(run, "marked-images", "--steps", str(step))
+        self.assertEqual((index["status"], index["stopped_steps"]), ("FAILED", [step]))
+        self.assertFalse(index["images"][0]["converged"])
+        self.assertIn(f"step {step} (STOPPED)", words[0])
+        for part in (
+            "run FAILED",
+            "without friction",
+            "recipe recipe.json",
+            "on cpu",
+            "no graph",
+            f"1 of {STEPS} steps",
+        ):
+            self.assertIn(part, words[1])
+
+    def test_arrows_are_spread_over_the_pad(self):
+        at = np.stack(np.meshgrid(np.linspace(-7, 7, 25), np.linspace(-7, 7, 25), indexing="ij"), -1).reshape(-1, 2)
+        shown = render_tactile_layer.spread(at)
+        self.assertEqual(len(shown), 144)
+        self.assertEqual(len(np.unique((at[shown] + 7) // (14.001 / 12), axis=0)), 144)
+        # Few points are all shown, and so is a single one.
+        np.testing.assert_array_equal(render_tactile_layer.spread(at[[0, 300, 624]]), [0, 1, 2])
+        np.testing.assert_array_equal(render_tactile_layer.spread(at[:1]), [0])
+
+    def test_curves_tell_friction_from_pressure(self):
+        """On a tilted face the pressure has a part along the pad, which is not friction."""
+        normal = np.array([[0.6, 0.0, -0.8], [0.6, 0.0, -0.8]])
+        field = {"area": np.array([1e-6, 3e-6]), "normal_traction": -1e5 * normal, "shear_traction": np.zeros((2, 3))}
+        slipping = field | {"shear_traction": np.array([[0.0, 2e4, 0.0]] * 2)}
+        pressed, rubbed = render_tactile_layer.sum_forces([field, slipping])
+        np.testing.assert_allclose(pressed, [0.4, 0.4])
+        np.testing.assert_allclose(rubbed, [0.0, 0.08], atol=1e-15)
+        # Of the recorded runs, only the one with friction has any.
+        for name, some in (("on", True), ("off", False)):
+            for field in render_tactile_layer.load(self.folder / name)[-1].values():
+                pressed, rubbed = render_tactile_layer.sum_forces(field)
+                self.assertGreater(pressed.max(), 0.1)
+                self.assertEqual(rubbed.max() > 0.01 * pressed.max(), some)
+        with self.assertRaisesRegex(ValueError, "The left pad touched nothing"):
+            render_tactile_layer.face_axes("left", [{"normal": np.zeros((0, 3))}])
 
     def test_verdict_needs_the_control(self):
         bound = mock.patch.object(C, "binding_problems", return_value=[])

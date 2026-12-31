@@ -977,6 +977,9 @@ earlier field instead of allocating a new one.
 - The first call builds the reader of a body; without it a run needs no more
   memory than before, and reading does not change later steps.
 
+``python -m newton.examples monolithic_tactile_pad`` presses a bonded pad on a ball,
+drags it over the ball and draws the traction it feels.
+
 Contact between tet bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
