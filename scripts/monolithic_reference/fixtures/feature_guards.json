@@ -5472,6 +5472,115 @@
     "assets": [],
     "expected_s": 240
    }
+  },
+  {
+   "id": "contact-pair-stiffness",
+   "stage": "P14",
+   "unit": {
+    "cpu": [
+     "TestContactStiffness.test_a_tet_body_before_every_tet_in_overrides",
+     "TestContactStiffness.test_an_overridden_entry_is_in_use",
+     "TestContactStiffness.test_cloth_and_cable_sides",
+     "TestContactStiffness.test_each_side_sinks_by_its_own_stiffness_cpu",
+     "TestContactStiffness.test_fp32_refuses_an_unrepresentable_stiffness",
+     "TestContactStiffness.test_invalid_tables_name_the_entry",
+     "TestContactStiffness.test_pair_before_side_before_default",
+     "TestContactStiffness.test_sides_that_differ_need_an_override",
+     "TestContactStiffness.test_table_of_one_value_is_the_number_cpu",
+     "TestContactStiffness.test_tet_bodies",
+     "TestContactStiffness.test_the_table_binds_states_and_checkpoints",
+     "TestContactStiffness.test_unused_entries_are_rejected",
+     "TestFeatureSwitches.test_tactile_stiffness_control_leaves_out_the_table"
+    ],
+    "cuda": [
+     "TestContactStiffness.test_each_side_sinks_by_its_own_stiffness_cuda_0",
+     "TestContactStiffness.test_table_of_one_value_is_the_number_cuda_0"
+    ]
+   },
+   "pr": [
+    "tactile-stiffness-short/fp32"
+   ],
+   "daily": {
+    "job": "stage::fp32::feature/contact-pair-stiffness",
+    "inputs": [
+     "scripts/monolithic_reference/fixtures/tactile_layer_e1t_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+     "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json"
+    ],
+    "command": [
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1t_frozen_v1.json",
+      "--variant",
+      "nu045",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu045"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1t_frozen_v1.json",
+      "--variant",
+      "nu045-table",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu045-table"
+     ],
+     [
+      "run_tactile_layer",
+      "--recipe",
+      "scripts/monolithic_reference/fixtures/tactile_layer_e1t_frozen_v1.json",
+      "--variant",
+      "nu045-table",
+      "--precision",
+      "fp32",
+      "--device",
+      "cuda:0",
+      "--graph",
+      "--output",
+      "{output}/nu045-table-control",
+      "--without",
+      "stiffness_table"
+     ],
+     [
+      "tactile_layer_criteria",
+      "E1T",
+      "{output}/nu045",
+      "{output}/nu045-table",
+      "--gates",
+      "scripts/monolithic_reference/fixtures/tactile_layer_gates_frozen_v1.json",
+      "--reference",
+      "scripts/monolithic_reference/fixtures/tactile_layer_reference_frozen_v1.json",
+      "--control",
+      "{output}/nu045-table-control",
+      "--output",
+      "{output}/criteria-E1T.json"
+     ],
+     [
+      "feature_verdict",
+      "tactile-layer",
+      "{output}/criteria-E1T.json",
+      "--expect-precision",
+      "fp32",
+      "--expect-device",
+      "cuda:0",
+      "--output",
+      "{output}/verdict.json"
+     ]
+    ],
+    "assets": [],
+    "expected_s": null
+   }
   }
  ]
 }

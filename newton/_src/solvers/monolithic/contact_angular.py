@@ -131,7 +131,6 @@ def _angular_samples(
     rigid_rotation: wp.array[Any],
     keys: wp.array[int],
     signs: wp.array[Any],
-    stiffness: Any,
     smoothing: Any,
     alignment: int,
     terms: wp.array2d[Any],
@@ -139,7 +138,7 @@ def _angular_samples(
     """Each pair sample's weighted step-start load and load-weighted world normal."""
     i = wp.tid()
     key = keys[i]
-    zero = type(stiffness)(0.0)
+    zero = type(smoothing)(0.0)
     for metric in range(4):
         terms[metric, i] = zero
     g = start.gradient[key]
@@ -147,8 +146,8 @@ def _angular_samples(
     gap = start.distance[key] - samples.gaps[key]
     if start.uncertified[key] != 0 or not wp.isfinite(gap) or not wp.isfinite(length) or length == zero:
         return
-    _energy, load, _curvature = _penalty64(gap, stiffness * samples.area[key], smoothing)
-    weight = type(stiffness)(1.0)
+    _energy, load, _curvature = _penalty64(gap, samples.stiffness[key] * samples.area[key], smoothing)
+    weight = type(smoothing)(1.0)
     if alignment == 1:
         # The mask selects the entire contact term with the step-start collider normal.
         if wp.dot(start.soft_normal[key], g) > zero:
@@ -736,7 +735,6 @@ class _AngularFriction:
                 batch._start_rigid_rotation,
                 self.sample_keys,
                 self.sample_signs,
-                self.dtype(contact.parameters[0]),
                 self.dtype(contact.parameters[3]),
                 self._alignment,
                 self._terms,
@@ -935,7 +933,6 @@ def _declare_overloads():
                 "rigid_com": vectors,
                 "rigid_rotation": wp.array[quat],
                 "signs": scalars,
-                "stiffness": dtype,
                 "smoothing": dtype,
                 "terms": wp.array2d[dtype],
             },

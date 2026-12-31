@@ -55,7 +55,7 @@ class TestManifest(unittest.TestCase):
 
     def test_frozen_manifest_loads_and_pins_its_inputs(self):
         manifest = run_pr_e2e.load_manifest(run_pr_e2e.MANIFEST)
-        self.assertEqual(len(manifest["cases"]), 13)
+        self.assertEqual(len(manifest["cases"]), 14)
         for case in manifest["cases"]:
             for path, digest in case["inputs"].items():
                 self.assertEqual(run_pr_e2e.sha256(run_pr_e2e.ROOT / path), digest, f"{case['id']}: {path}")
@@ -573,6 +573,15 @@ class TestFeatureSwitches(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "BROKEN_RECORD"),
             ):
                 run_pr_e2e._tactile_layer(case, tmp / "broken", "cpu", {})
+
+    def test_tactile_stiffness_control_leaves_out_the_table(self):
+        """The E1T case gives the gel its own stiffness; its control presses with the softer default and goes deeper."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
+            tmp = Path(folder)
+            travels, options = self._tactile_pair(tmp, self._tactile_case(tmp, "E1T", "nu045-table"), "stiffness_table")
+        self.assertEqual(options["on"]["contact_stiffness"], {"default": 1e8, "sides": {"('tet', 0)": 1e10}})
+        self.assertEqual(options["off"]["contact_stiffness"], 1e8)
+        self.assertGreater(travels["off"], 1.5 * travels["on"])
 
     def test_hand_root_drive_and_object_collision_switches(self):
         from newton import ShapeFlags  # noqa: PLC0415

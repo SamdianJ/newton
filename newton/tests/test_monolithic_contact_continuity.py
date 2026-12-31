@@ -74,7 +74,7 @@ def local_law(device, alignment, current_alignment=None):
             wp.zeros(1, dtype=wp.float64, device=device),
             wp.ones(1, dtype=wp.float64, device=device),
             wp.float64(0),
-            wp.float64(1),
+            wp.ones(1, dtype=wp.float64, device=device),
             wp.float64(0),
             wp.zeros(1, dtype=wp.float64, device=device),  # per-sample friction coefficients
             wp.float64(1e-5),
@@ -461,7 +461,7 @@ def test_recorded_gap_and_normal_force(test, device):
                     wp.zeros(1, dtype=dtype, device=device),
                     wp.ones(1, dtype=dtype, device=device),
                     dtype(0),
-                    dtype(stiffness),
+                    wp.array([stiffness], dtype=dtype, device=device),
                     dtype(0),
                     wp.zeros(1, dtype=dtype, device=device),  # per-sample friction coefficients
                     dtype(1e-5),

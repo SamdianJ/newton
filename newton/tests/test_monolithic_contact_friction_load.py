@@ -123,7 +123,7 @@ def law(
             wp.ones(1, dtype=dtype, device=device),
             dtype(radius),
             # Mode 2 divides the stiffness by three, one sample of a face.
-            dtype(SAMPLE_STIFFNESS * (3.0 if direct == 2 else 1.0)),
+            wp.array([SAMPLE_STIFFNESS * (3.0 if direct == 2 else 1.0)], dtype=dtype, device=device),
             dtype(SMOOTHING),
             wp.array([mu], dtype=dtype, device=device),
             dtype(FALLOFF),

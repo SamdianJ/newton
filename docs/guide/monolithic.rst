@@ -239,6 +239,43 @@ solver warns about other Model contact material fields it does not read
 for the gap); Python's default warning filter shows it once per message text
 and calling line in a process.
 
+Contact stiffness of single shapes and pairs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``contact_stiffness`` [Pa/m] is one number for every shape contact, or a table
+that gives single sides and pairs their own:
+
+.. code-block:: python
+
+   solver = SolverMonolithic(
+       model,
+       friction_velocity_scale=0.01,
+       contact_stiffness={
+           "default": 1.0e7,
+           "sides": {("tet", 0): 1.0e10, "table": 1.0e8},
+           "overrides": [{"pair": (("tet", 0), "table"), "stiffness": 1.0e10}],
+       },
+   )
+
+The sides are named as in ``contact_friction``. A pair takes its override, else
+the stiffness of the side that has one, else the default. A tet body's own entry
+goes before that of ``"tet"``, in ``sides`` and in ``overrides``. Two sides with
+different stiffnesses that have contact samples between them, touching or not,
+need an override: the solver does not choose between the larger, the smaller and
+the series value. An entry whose side or pair has no contact sample in the scene
+is rejected. Normal force, sliding friction and torsional friction of a sample
+use the same value. The table is read once at construction and is part of the
+checkpoint identity. Contact between cloths, cables or tet bodies keeps the
+stiffness of its own option (``cloth_contact``, ``cable_contact``,
+``tet_contact``).
+
+A thin gel pad needs a contact much stiffer than itself, or the penetration adds
+to its deformation: a pressure of 100 kPa sinks 10 mm at 1e7 Pa/m and 0.01 mm at
+1e10 Pa/m. The latter needs a ``normal_smoothing`` below that depth as well: the
+force sets in at that distance before contact, 0.1 mm by default. Raising the
+stiffness of the pad alone leaves the conditioning of the other contacts as it
+was.
+
 Torsional and rolling friction
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

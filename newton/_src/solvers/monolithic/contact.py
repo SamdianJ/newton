@@ -250,7 +250,7 @@ def _law(
     margins: wp.array[Any],
     area: wp.array[Any],
     radius: Any,
-    stiffness: Any,
+    stiffness: wp.array[Any],
     smoothing: Any,
     mu_arg: Any,
     falloff_arg: Any,
@@ -289,12 +289,12 @@ def _law(
     face = key / (3 * shapes.shape[0])
     slot = (key / shapes.shape[0]) % 3
     shape = shapes[key % shapes.shape[0]]
-    k = stiffness * area[face] / type(radius)(3.0)
+    k = stiffness[key] * area[face] / type(radius)(3.0)
     gap = current.distance[key] - radius - margins[shape]
     # The same sample's gap at the step start, formed like the current one.
     start_gap = start.distance[key] - radius - margins[shape]
     if direct != 0:
-        k = stiffness * area[key]
+        k = stiffness[key] * area[key]
         gap = current.distance[key] - gap_offsets[key]
         start_gap = start.distance[key] - gap_offsets[key]
         if direct == 2:
@@ -585,6 +585,7 @@ class ContactObjective:
         _self_box_spacing=None,
         box_sample_spacing=None,
         _friction=None,
+        _stiffness=None,
     ):
         self._materials = _materials
         if dtype not in (wp.float64, wp.float32):
@@ -849,6 +850,25 @@ class ContactObjective:
                 f"Contact friction coefficients up to {resolved.max()!r} (contact_friction) need friction_velocity_scale "
                 f"> 0, got {friction_velocity_scale!r}"
             )
+        # Stiffness of every sample, on the same route: the pair's own value, else the default.
+        if _stiffness is None:
+            self.legacy_stiffness = np.full(self.legacy_count, normal_stiffness, dtype=np.float64)
+            self.sample_stiffness = np.full(len(self.sample_mu), normal_stiffness, dtype=np.float64)
+        else:
+            self.legacy_stiffness = (
+                _stiffness.legacy(np.arange(len(triangles)), shapes) if legacy else np.empty(0, dtype=np.float64)
+            )
+            self.sample_stiffness = (
+                np.empty(0)
+                if samples is None or not samples.count
+                else _stiffness.samples(
+                    samples.source_shapes, samples.targets, samples.faces, getattr(samples, "cable_edges", None)
+                )
+            )
+        with np.errstate(over="ignore"):
+            native_stiffness = np.concatenate((self.legacy_stiffness, self.sample_stiffness)).astype(self.numpy_dtype)
+        if np.any(native_stiffness == 0) or not np.isfinite(native_stiffness).all():
+            raise ValueError(f"Unrepresentable contact stiffness in {self.numpy_dtype.__name__}")
         self._descriptors = descriptors.copy() if descriptors is not None else None
         # C-IE lags only the friction load at the frozen start. Without contact
         # samples, or with zero friction on guarded normals and no material face
@@ -936,7 +956,7 @@ def _declare_overloads():
                     "margins": scalars,
                     "area": scalars,
                     "radius": dtype,
-                    "stiffness": dtype,
+                    "stiffness": scalars,  # per-sample stiffness
                     "smoothing": dtype,
                     "mu_arg": scalars,  # per-sample friction coefficients (P9f)
                     "falloff_arg": falloff,

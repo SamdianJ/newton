@@ -32,6 +32,7 @@ from .contact_forces import MonolithicContactForces
 from .contact_friction import ContactFriction
 from .contact_pipeline import _PooledContactObjective, _SpatialContactObjective
 from .contact_pipeline import _SpatialContactObjective as ContactObjective
+from .contact_stiffness import ContactStiffness, default_stiffness
 from .coupled_state import CoupledState
 from .floating import FloatingRoots
 from .iteration import iterate, measure
@@ -229,6 +230,16 @@ class SolverMonolithic(SolverBase):
 
     ``box_sample_spacing`` [m] optionally refines box source faces for contact outside
     same-tree pairs. By default these faces use 12 triangles with three samples each.
+
+    ``contact_stiffness`` [Pa/m] is one number for every shape contact, or a table
+    ``{"default": k, "sides": {key: k}, "overrides": [{"pair": (a, b),
+    "stiffness": k}]}`` whose keys are those of ``contact_friction``. A pair takes
+    its override, else the value of the side that has one, else the default; two
+    sides with different values and contact samples between them need an override,
+    and an entry whose side or pair has no contact sample is an error. The table
+    is resolved once at construction and is part of the checkpoint identity.
+    ``cloth_contact``, ``cable_contact`` and ``tet_contact`` keep their own
+    stiffness.
 
     Experimental ``contact_friction`` sets friction coefficients per shape and
     per contact pair for shape contact and cloth point-cloud contact; without it
@@ -636,6 +647,8 @@ class SolverMonolithic(SolverBase):
             tet_count=len(tet_actors),
         )
         friction = self._friction if self._friction.enabled else None
+        # A stiffness table names its sides like the friction option; one number needs no resolver.
+        stiffness = ContactStiffness(self._friction, contact_stiffness) if isinstance(contact_stiffness, dict) else None
         self._contact = ContactObjective(
             model,
             mapping,
@@ -644,7 +657,7 @@ class SolverMonolithic(SolverBase):
             articulation_actor=self._articulation_actor,
             actors=self._actors,
             base_triplet_count=len(global_rows),
-            normal_stiffness=contact_stiffness,
+            normal_stiffness=default_stiffness(contact_stiffness),
             friction_coefficient=friction_coefficient,
             friction_velocity_scale=friction_velocity_scale,
             smoothing_width=normal_smoothing,
@@ -659,6 +672,7 @@ class SolverMonolithic(SolverBase):
             _self_pairs=self._self_collision.pairs,
             _self_box_spacing=self._self_collision.box_spacing,
             _friction=friction,
+            _stiffness=stiffness,
             **({} if contact_candidate_capacity is None else {"candidate_capacity": contact_candidate_capacity}),
         )
         if not isinstance(self._contact, _PooledContactObjective):
@@ -695,6 +709,8 @@ class SolverMonolithic(SolverBase):
         )
         if friction is not None:
             friction.check_overrides()
+        if stiffness is not None:
+            stiffness.check_used()
         # Torsional and rolling friction of rigid and link pairs: built only when a pair has an angular coefficient,
         # so scenes without one keep their structure and arithmetic.
         angular_velocity_scale(angular_friction_velocity_scale, self._numpy_dtype)
@@ -822,6 +838,10 @@ class SolverMonolithic(SolverBase):
             self._coupled_config["contact_friction"] = friction.identity(
                 np.concatenate((self._contact.legacy_mu, self._contact.sample_mu)),
                 None if self._cloth_contact is None else self._cloth_contact.mu_values.numpy(),
+            )
+        if stiffness is not None:
+            self._coupled_config["contact_stiffness"] = stiffness.identity(
+                np.concatenate((self._contact.legacy_stiffness, self._contact.sample_stiffness))
             )
         self._kinematics = self._make_kinematics(
             model,

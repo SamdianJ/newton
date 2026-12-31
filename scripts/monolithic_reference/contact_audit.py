@@ -459,10 +459,13 @@ def _check_contact_sparse(actual, full):
 
 
 def _single_coefficient(run):
-    """The full oracle evaluates one friction coefficient; a per-pair table is outside its law (P9f PR2)."""
+    """The full oracle evaluates one friction coefficient and one stiffness; a table of either is outside its law."""
     friction = getattr(run, "_friction", None)
     if friction is not None and friction.enabled:
         raise ValueError("The contact audit oracle uses one friction coefficient; contact_friction is not supported")
+    contact = run._contact
+    if np.any(np.concatenate((contact.legacy_stiffness, contact.sample_stiffness)) != contact.parameters[0]):
+        raise ValueError("The contact audit oracle uses one stiffness; a contact_stiffness table is not supported")
 
 
 def audit_contact_state(run, frame, start, dt, *, mesh_fields=None):

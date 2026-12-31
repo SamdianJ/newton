@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .contact_stiffness import default_stiffness, stiffness_value
 from .preconditioner_api import DEFAULT_METHOD, parse_preconditioner
 from .solver_types import MassMode, MaterialModel, PCGMode, Precision
 
@@ -38,7 +39,8 @@ class MonolithicConfig:
     """
 
     friction_velocity_scale: float
-    contact_stiffness: float = 1e7
+    contact_stiffness: Any = 1e7
+    """One stiffness [Pa/m], or the table of :mod:`contact_stiffness`."""
     friction_coefficient: float = 0.5
     normal_smoothing: float = 1e-4
     box_smoothing: float = 0.0
@@ -83,7 +85,6 @@ class MonolithicConfig:
             object.__setattr__(self, name, kind(getattr(self, name)))
         for name, positive in (
             ("friction_velocity_scale", False),
-            ("contact_stiffness", True),
             ("friction_coefficient", False),
             ("normal_smoothing", False),
             ("box_smoothing", False),
@@ -92,6 +93,7 @@ class MonolithicConfig:
             value = getattr(self, name)
             if not _number(value) or not math.isfinite(value) or value < 0 or (positive and value == 0):
                 raise ValueError(f"Invalid {name}")
+        stiffness_value(default_stiffness(self.contact_stiffness))
         if type(self.tet_volume_average) is not bool:
             raise ValueError("tet_volume_average must be a bool")
         if self.tet_volume_average and self.material_model != MaterialModel.SMITH_LOG_STABILIZED:
@@ -140,7 +142,7 @@ class MonolithicConfig:
             "globalization": _text(GLOBALIZATION),
             "contact_options": np.array(
                 [
-                    self.contact_stiffness,
+                    default_stiffness(self.contact_stiffness),
                     self.friction_coefficient,
                     self.friction_velocity_scale,
                     self.normal_smoothing,

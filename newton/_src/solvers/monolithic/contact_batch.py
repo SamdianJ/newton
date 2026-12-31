@@ -58,6 +58,7 @@ def _batch_types(dtype):
         area: wp.array[dtype]
         gaps: wp.array[dtype]
         mu: wp.array[dtype]
+        stiffness: wp.array[dtype]
 
     @wp.struct
     class Support:
@@ -163,6 +164,7 @@ def _load_contact_chunk(
         batch.area[i] = all_samples.area[key]
         batch.gaps[i] = all_samples.gaps[key]
         batch.mu[i] = all_samples.mu[key]
+        batch.stiffness[i] = all_samples.stiffness[key]
 
 
 @wp.kernel
@@ -682,6 +684,7 @@ class _ContactBatch:
             "area": np.repeat(contact.area.numpy(), 3 * len(shapes)),
             "gaps": np.tile(contact.parameters[4] + contact.margins.numpy()[shapes], len(triangles) * 3),
             "mu": contact.legacy_mu if n else np.empty(0),
+            "stiffness": contact.legacy_stiffness if n else np.empty(0),
         }
         a = contact.actor_samples
         self.all_samples, self.samples = samples_type(), samples_type()
@@ -695,16 +698,21 @@ class _ContactBatch:
             "area": "weights",
             "gaps": "offsets",
             "mu": "sample_mu",
+            "stiffness": "sample_stiffness",
         }
         arrays = {}
         for name, base_values in legacy.items():
             values = base_values
             if a is not None and a.count:
-                # The resolved friction coefficients live on the contact objective, the geometry on the samples.
-                source = contact if name == "mu" else a
+                # The resolved pair parameters live on the contact objective, the geometry on the samples.
+                source = contact if name in ("mu", "stiffness") else a
                 values = np.concatenate((values, getattr(source, fields[name])), axis=0)
             scalar = (
-                self.vector if name in ("points", "normals") else self.dtype if name in ("area", "gaps", "mu") else int
+                self.vector
+                if name in ("points", "normals")
+                else self.dtype
+                if name in ("area", "gaps", "mu", "stiffness")
+                else int
             )
             arrays[name] = values
             setattr(self.all_samples, name, wp.array(values, dtype=scalar, device=self.device))
@@ -1223,7 +1231,7 @@ class _ContactBatch:
                 c.margins,
                 self.samples.area,
                 self.dtype(c.parameters[4] if mode == 2 else 0),
-                self.dtype(c.parameters[0]),
+                self.samples.stiffness,
                 self.dtype(c.parameters[3]),
                 self.samples.mu,
                 self._falloff,

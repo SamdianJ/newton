@@ -135,7 +135,8 @@ class ContactFriction:
         )
 
     # -- keys -----------------------------------------------------------------------------------------------
-    def _key(self, value, where):
+    def key(self, value, where):
+        """The side key of a shape index or label, ``('cloth', i)``, ``('cable', i)``, ``'tet'`` or ``('tet', i)``."""
         if isinstance(value, bool):
             raise ValueError(f"{where}: key {value!r} is not a shape index, label or input reference")
         if isinstance(value, (int, np.integer)):
@@ -178,7 +179,7 @@ class ContactFriction:
         pair = entry["pair"]
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             raise ValueError(f"{where}: pair must be two keys, got {pair!r}")
-        a, b = self._key(pair[0], where), self._key(pair[1], where)
+        a, b = self.key(pair[0], where), self.key(pair[1], where)
         if a[0] == "tet" and b[0] == "tet":
             raise ValueError(
                 f"{where}: contact between tet bodies (tet_contact) is frictionless; the tet sides cover only "
@@ -226,11 +227,18 @@ class ContactFriction:
         return np.array([c if v is None else v for v, c in zip(override[0], combined, strict=True)])
 
     def sample_mu(self, sources, targets, faces, cable_edges=None):
-        """Friction coefficient of each contact sample: source -1 tet (its face is a Model triangle, numbered by tet
-        body), -2 cloth (global triangle), -3 cable (edge)."""
+        """Friction coefficient of each contact sample, see :meth:`sample_pairs`."""
+        pairs, inverse = self.sample_pairs(sources, targets, faces, cable_edges)
+        return np.array([self.pair(a, b)[0] for a, b in pairs])[inverse] if pairs else np.empty(0)
+
+    def sample_pairs(self, sources, targets, faces, cable_edges=None):
+        """The distinct pairs of side keys of the contact samples and the pair number of each sample.
+
+        Source -1 is a tet (its face is a Model triangle, numbered by tet body), -2 cloth (global triangle), -3 cable
+        (edge)."""
         sources, targets, faces = (np.asarray(a, dtype=np.int64) for a in (sources, targets, faces))
         if not len(sources):
-            return np.empty(0)
+            return [], np.empty(0, dtype=np.int64)
         # Producers validate these; a changed producer must fail here instead of resolving another side.
         bad = np.flatnonzero(
             (sources >= self._shape_count) | (sources < -3) | (targets < 0) | (targets >= self._shape_count)
@@ -291,8 +299,7 @@ class ContactFriction:
             return ("cable", int(index - n_shapes - n_tet - n_cloth))
 
         pairs, inverse = np.unique(np.stack((side, targets), axis=1), axis=0, return_inverse=True)
-        values = np.array([self.pair(key(a), ("shape", int(t)))[0] for a, t in pairs])
-        return values[inverse.reshape(-1)]
+        return [(key(a), ("shape", int(t))) for a, t in pairs], inverse.reshape(-1)
 
     def _tet_body(self, faces, samples):
         """Tet body of each tet sample's Model triangle; a face of no tet body fails with its sample. Without any tet
@@ -309,13 +316,17 @@ class ContactFriction:
         return bodies
 
     def legacy_mu(self, triangles, shapes):
-        """Friction coefficient of each legacy tet sample, in the legacy table's order: each of the ``triangles``
-        (Model triangle ids), its three quadrature slots, then every target of ``shapes``."""
+        """Friction coefficient of each legacy tet sample, see :meth:`legacy_values`."""
+        return self.legacy_values(triangles, shapes, lambda a, b: self.pair(a, b)[0])
+
+    def legacy_values(self, triangles, shapes, pair):
+        """``pair(tet side, shape side)`` of each legacy tet sample, in the legacy table's order: each of the
+        ``triangles`` (Model triangle ids), its three quadrature slots, then every target of ``shapes``."""
         shapes = np.asarray(shapes, dtype=np.int64)
         triangles = np.asarray(triangles, dtype=np.int64)
         bodies = self._tet_body(triangles, np.arange(len(triangles)) * 3 * len(shapes))
         sides = [("tet", k) for k in range(self._tet_count)] or [("tet",)]
-        table = np.array([[self.pair(side, ("shape", int(s)))[0] for s in shapes] for side in sides]).reshape(
+        table = np.array([[pair(side, ("shape", int(s))) for s in shapes] for side in sides]).reshape(
             len(sides), len(shapes)
         )
         return np.repeat(table[bodies], 3, axis=0).reshape(-1)

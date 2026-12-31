@@ -785,7 +785,7 @@ def law_flags(device, precision, length, alignment, *, distance=-1.0e-3, smoothi
             wp.zeros(1, dtype=dtype, device=device),
             wp.ones(1, dtype=dtype, device=device),
             dtype(0.0),
-            dtype(1.0),
+            wp.ones(1, dtype=dtype, device=device),
             dtype(smoothing),
             wp.zeros(1, dtype=dtype, device=device),
             dtype(1.0e-5),

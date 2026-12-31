@@ -441,7 +441,7 @@ def _law_probe(
             scalar,
             wp.ones_like(scalar),
             dtype(0),
-            dtype(stiffness),
+            wp.full_like(scalar, dtype(stiffness)),
             dtype(smoothing),
             wp.zeros_like(scalar),  # per-sample friction coefficients
             dtype(1e-5),
