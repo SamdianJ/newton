@@ -23,6 +23,12 @@ LINEAR_ROUNDING_CAP = 1e-2
 Inexact Newton needs a direction whose residual is a fixed fraction of the
 right-hand side. A nearly singular block can return a huge ``y`` whose
 ``|A| |y|`` rounding would excuse any residual; such a block still fails.
+
+A tet that is bonded to a link moves with it: a load on the joints alone gives
+the tet rows a large ``y`` and no right-hand side. In a scene with bonds the
+fraction is therefore one of the whole system's right-hand side, for every
+block: the scaled blocks share a unit. It is the system of all worlds; a scene
+with bonds has one.
 """
 
 _ROUNDING_CAP = wp.constant(LINEAR_ROUNDING_CAP)
@@ -32,6 +38,15 @@ def linear_rounding(dtype):
     """Return ``c eps`` of the attainable linear residual for a native dtype."""
     native = np.float64 if dtype in (wp.float64, np.float64) else np.float32
     return LINEAR_ROUNDING_MULTIPLIER * float(np.finfo(native).eps)
+
+
+def linear_rounding_floor(rounding, magnitude, rhs, system=0.0):
+    """Return the residual norm that rounding excuses in a block, as :func:`residual_converged` does on the device.
+
+    ``magnitude`` and ``rhs`` are the norms of the block's ``|A| |y|`` and right-hand side; ``system`` is the norm of
+    the whole right-hand side in a scene with bonded tets, else zero.
+    """
+    return min(rounding * magnitude, LINEAR_ROUNDING_CAP * max(rhs, system))
 
 
 def group_data(layout):
@@ -78,6 +93,7 @@ def residual_converged(
     limits: wp.array[float],
     rounding_offset: int,
     rounding: float,
+    bonded: bool,
 ):
     accepted = bool(True)
     for k in range(floors.shape[0]):
@@ -86,10 +102,13 @@ def residual_converged(
         )
         target = wp.min(target, wp.float64(limits[k]))
         # No stored solution resolves its residual below the rounding of |A| |y|,
-        # which may relax the target to at most a fixed fraction of the rhs.
+        # which may relax the target to at most a fixed fraction of the rhs
+        # (LINEAR_ROUNDING_CAP); group 0 is the whole system.
+        loaded = wp.float64(norms[rhs_offset + k])
+        if bonded:
+            loaded = wp.max(loaded, wp.float64(norms[rhs_offset]))
         floor = wp.min(
-            wp.float64(rounding) * wp.float64(norms[rounding_offset + k]),
-            wp.float64(_ROUNDING_CAP) * wp.float64(norms[rhs_offset + k]),
+            wp.float64(rounding) * wp.float64(norms[rounding_offset + k]), wp.float64(_ROUNDING_CAP) * loaded
         )
         target = wp.max(target, floor)
         if not wp.isfinite(norms[k]) or wp.float64(norms[k]) > target:

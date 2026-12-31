@@ -911,6 +911,12 @@ of each bonded body on its link in the world frame, about the link's center of
 mass. At rest it is the weight of the body plus the loads on it, contact
 included.
 
+In FP32 the rounding allowance of every vertex grows with the distance it moves
+in a step, and with it the force that may stay unbalanced. A pad of 3125 vertices
+pressed or dragged with 1.6 N left at most 0.03 mN over; the same pad swung by
+2 mm per step left up to 6 mN over. Use FP64 to read forces of millinewtons during
+fast motion.
+
 Shapes touch the surface of a bonded body as they touch any tet body, with the
 same stiffness and friction options and the key ``("tet", k)``. Two kinds of
 contact samples do not exist:

@@ -42,6 +42,7 @@ from .linear_types import (
     MonolithicPcgConfig,
     MonolithicPcgWarmStart,
 )
+from .long_rows import LongRows
 from .pcg_common import group_data
 from .pcg_production import solve_pcg_production
 from .preconditioner import _monolithic_preconditioner_matvec
@@ -80,6 +81,7 @@ class MonolithicLinearWorkspace:
         dtype=wp.float32,
         absolute_tangent=False,
         preconditioner=DEFAULT_METHOD,
+        long_rows=(),
     ):
         if dtype not in ASSEMBLY_STRUCTS:
             raise ValueError("The linear workspace stores float32 or float64 values")
@@ -116,6 +118,8 @@ class MonolithicLinearWorkspace:
         self.group_limits = wp.full(self.group_count, float("inf"), dtype=float, device=device)
         self.capacities = capacities
         self.device = wp.get_device(device)
+        # Rows whose products are added in chunks; the diagnostic operators keep one sum per row.
+        self.long_rows = LongRows(long_rows, layout, dtype=dtype, device=self.device)
         # Element tangents applied outside the assembled matrix (cable_operator).
         self._material_operator = material_operator
         self._cable_preconditioner = (

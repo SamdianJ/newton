@@ -8,6 +8,7 @@ from typing import Any
 
 import warp as wp
 
+from .long_rows import long_row_magnitude, long_row_sum
 from .pcg_common import block_drift, max_block_drift, residual_converged
 
 wp.set_module_options({"enable_backward": False})
@@ -39,6 +40,7 @@ class _Parameters:
     replacement_threshold: wp.float64
     residual_norm_limits: wp.array[float]
     rounding: float
+    bonded: bool
 
 
 @wp.struct
@@ -147,12 +149,15 @@ def _masked_scaled_csr_mv(
     state: wp.array[_DeviceResult],
     error: wp.array[int],
     checkpoint: bool,
+    long_row: wp.array[int],
 ):
     # Scalar BSR(1x1) has the same row storage as CSR. Do not read matrix
     # entries at all when disabled; merely masking y updates would waste SpMV.
     if not _phase_enabled(state[0], checkpoint):
         return
     i = wp.tid()
+    if long_row.shape[0] > 0 and long_row[i] != 0:
+        return  # Completed by _long_row_products.
     total = out.dtype(0.0)
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
@@ -160,6 +165,35 @@ def _masked_scaled_csr_mv(
     # lift is one on a pinned cable common-angle row and zero elsewhere, where the sum is regularization exactly.
     value = scale[i] * total + (regularization[0] + lift[i]) * x[i]
     out[i] = value
+    if not wp.isfinite(value):
+        wp.atomic_max(error, 0, _NONFINITE)
+
+
+@wp.kernel
+def _long_row_products(
+    rows: wp.array[int],
+    row_chunks: wp.array[int],
+    partials: wp.array2d[Any],
+    scale: wp.array[Any],
+    regularization: wp.array[Any],
+    lift: wp.array[Any],
+    x: wp.array[Any],
+    out: wp.array[Any],
+    magnitude: wp.array[Any],
+    state: wp.array[_DeviceResult],
+    error: wp.array[int],
+    checkpoint: bool,
+):
+    """Complete the products of the long rows, and at a checkpoint their |A| |y|."""
+    if not _phase_enabled(state[0], checkpoint):
+        return
+    r = wp.tid()
+    i = rows[r]
+    diagonal = (regularization[0] + lift[i]) * x[i]
+    value = scale[i] * long_row_sum(partials, row_chunks[r], row_chunks[r + 1]) + diagonal
+    out[i] = value
+    if checkpoint:
+        magnitude[i] = scale[i] * long_row_magnitude(partials, row_chunks[r], row_chunks[r + 1]) + wp.abs(diagonal)
     if not wp.isfinite(value):
         wp.atomic_max(error, 0, _NONFINITE)
 
@@ -534,12 +568,15 @@ def _masked_scaled_abs_mv(
     x: wp.array[Any],
     out: wp.array[Any],
     state: wp.array[_DeviceResult],
+    long_row: wp.array[int],
 ):
     # |A| |y| at a checkpoint, whose rounding bounds the attainable residual. A
     # separate pass keeps the residual product's arithmetic unchanged.
     if not _phase_enabled(state[0], True):
         return
     i = wp.tid()
+    if long_row.shape[0] > 0 and long_row[i] != 0:
+        return
     total = out.dtype(0.0)
     for k in range(offsets[i], offsets[i + 1]):
         j = columns[k]
@@ -826,6 +863,7 @@ def _checkpoint_decision(
         params.residual_norm_limits,
         3 * group_count,
         params.rounding,
+        params.bonded,
     ):
         s.status = _SUCCESS
         s.enabled = 0
@@ -934,6 +972,18 @@ def _declare_overloads():
                 "lift": scalars,
                 "x": scalars,
                 "out": scalars,
+            },
+        )
+        wp.overload(
+            _long_row_products,
+            {
+                "partials": scalars2d,
+                "scale": scalars,
+                "regularization": scalars,
+                "lift": scalars,
+                "x": scalars,
+                "out": scalars,
+                "magnitude": scalars,
             },
         )
         wp.overload(_masked_q_solve, {"lower": scalars, "r": scalars, "temporary": scalars, "z": scalars})

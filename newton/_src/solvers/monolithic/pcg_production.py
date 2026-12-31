@@ -37,6 +37,7 @@ from .linear_types import (
     MonolithicPcgConfig,
     MonolithicPcgWarmStart,
 )
+from .long_rows import LongRows
 from .pcg_banded_seed import BandedSeed
 from .pcg_common import group_data, group_policy, linear_rounding
 from .pcg_production_kernels import (
@@ -60,6 +61,7 @@ from .pcg_production_kernels import (
     _group_norm_sums,
     _initialize_state,
     _initialize_vectors,
+    _long_row_products,
     _loop_condition,
     _make_products_kernel,
     _masked_direction,
@@ -226,6 +228,7 @@ class MaskedPcgPlan:
         cloth_preconditioner=None,
         material_operator=None,
         particle_preconditioner=None,
+        long_rows=None,
     ):
         self.config = MaskedPcgConfig() if config is None else config
         if not isinstance(self.config, MaskedPcgConfig):
@@ -241,7 +244,6 @@ class MaskedPcgPlan:
         self._cable_active = None if cable_preconditioner is None else wp.zeros(1, dtype=int, device=self.device)
         self._material_operator = material_operator
         self._material_signature = None if material_operator is None else material_operator.signature()
-        self._material_active = None if material_operator is None else wp.zeros(1, dtype=int, device=self.device)
         self.n = y.size
         # Owned vectors use the solution's precision; stopping thresholds are FP32 and compared in FP64.
         self.dtype = y.dtype
@@ -271,6 +273,13 @@ class MaskedPcgPlan:
             raise ValueError("PCG factors do not match the actor layout")
         membership, aliases = group_data(self.layout)
         self.group_count = len(self.layout.groups)
+        self._long_rows = long_rows or LongRows((), self.layout, dtype=self.dtype, device=self.device)
+        if self._long_rows.partials.dtype != self.dtype or self._long_rows.partials.device != self.device:
+            raise ValueError("Long rows must use the solution's precision and device")
+        self._long_row_signature = self._long_rows.signature()
+        # Whether the products of the present phase run, for their parts outside this module.
+        phased = material_operator is not None or self._long_rows.count
+        self._phase_active = wp.zeros(1, dtype=int, device=self.device) if phased else None
         self.row_groups = wp.array(membership, dtype=int, device=self.device)
         self.compat_groups = wp.array(aliases, dtype=int, device=self.device)
         floors, _ = group_policy(self.layout, self.config, require_limits=False)
@@ -416,6 +425,7 @@ class MaskedPcgPlan:
         self.params.replacement_threshold = float(c.residual_replacement_threshold)
         self.params.residual_norm_limits = self.residual_norm_limits
         self.params.rounding = linear_rounding(self.dtype)
+        self.params.bonded = self._long_rows.count > 0
 
     @classmethod
     def from_workspace(cls, workspace, rhs_hat, y, *, config, delta=None):
@@ -441,6 +451,7 @@ class MaskedPcgPlan:
             cloth_preconditioner=workspace._cloth_preconditioner,
             material_operator=workspace._material_operator,
             particle_preconditioner=workspace._particle_preconditioner,
+            long_rows=workspace.long_rows,
         )
         plan._workspace_ref = weakref.ref(workspace)
         plan._generation = workspace._generation
@@ -476,6 +487,8 @@ class MaskedPcgPlan:
             raise ValueError("Cable factor storage changed; construct a new PCG plan")
         if self._material_operator is not None and self._material_signature != self._material_operator.signature():
             raise ValueError("Material operator storage changed; construct a new PCG plan")
+        if self._long_row_signature != self._long_rows.signature():
+            raise ValueError("Long row storage changed; construct a new PCG plan")
         if self._particle_signature != self._particle_preconditioner.signature():
             raise ValueError("Particle preconditioner storage changed; construct a new PCG plan")
         arrays = tuple(getattr(self, name) for name in self._storage_names)
@@ -525,6 +538,8 @@ class MaskedPcgPlan:
             and (self._cable_preconditioner is None or self._cable_signature == self._cable_preconditioner.signature())
             and self._material_operator is workspace._material_operator
             and (self._material_operator is None or self._material_signature == self._material_operator.signature())
+            and self._long_rows is workspace.long_rows
+            and self._long_row_signature == self._long_rows.signature()
             and self._particle_preconditioner is workspace._particle_preconditioner
             and self._particle_signature == self._particle_preconditioner.signature()
             and self._stream == self._stream_id()
@@ -605,6 +620,7 @@ class MaskedPcgPlan:
                 self.state,
                 self.error,
                 checkpoint,
+                self._long_rows.flags,
             ],
         )
         if checkpoint:
@@ -621,18 +637,41 @@ class MaskedPcgPlan:
                     x,
                     self.magnitude,
                     self.state,
+                    self._long_rows.flags,
+                ],
+            )
+        if self._phase_active is not None:
+            self._launch(_phase_mask, 1, [self.state, checkpoint, self._phase_active])
+        if self._long_rows.count:
+            rows = self._long_rows
+            rows.add(self.offsets, self.columns, self.values, x, scale=self.scale, active=self._phase_active)
+            self._launch(
+                _long_row_products,
+                rows.count,
+                [
+                    rows.rows,
+                    rows.row_chunks,
+                    rows.partials,
+                    self.scale,
+                    self.regularization,
+                    self.lift,
+                    x,
+                    self.ap,
+                    self.magnitude,
+                    self.state,
+                    self.error,
+                    checkpoint,
                 ],
             )
         if self._material_operator is not None:
             # Element tangents applied to element-relative displacements, in the
             # same scaled units, after the assembled rows have been written.
-            self._launch(_phase_mask, 1, [self.state, checkpoint, self._material_active])
             self._material_operator.add_product(
                 x,
                 self.scale,
                 self.ap,
                 magnitude=self.magnitude if checkpoint else None,
-                active=self._material_active,
+                active=self._phase_active,
                 error=self.error,
                 code=_NONFINITE,
             )

@@ -363,7 +363,7 @@ def _scaled_matvec(
     alpha: float,
     beta: float,
 ):
-    # The same row product as the production PCG operator.
+    # The same row product as the production PCG operator, except for its long rows.
     i = wp.tid()
     total = z.dtype(0.0)
     for k in range(offsets[i], offsets[i + 1]):

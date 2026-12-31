@@ -9,6 +9,7 @@ import warp as wp
 
 from ...sim import JointType
 from .articulation import _packed_column
+from .long_rows import long_row_magnitude, long_row_sum
 from .numeric_parameters import scalar_value
 
 wp.set_module_options({"enable_backward": False})
@@ -220,8 +221,11 @@ def sparse_posterior(
     magnitude: wp.array[Any],
     material: wp.array[Any],
     material_magnitude: wp.array[Any],
+    long_row: wp.array[int],
 ):
     row = wp.tid()
+    if long_row.shape[0] > 0 and long_row[row] != 0:
+        return  # Completed by long_row_posterior.
     # ``material`` carries the element tangents applied outside the assembly.
     value = residual[row] + material[row]
     for j in range(offsets[row], offsets[row + 1]):
@@ -236,6 +240,34 @@ def sparse_posterior(
     regularization_term[row] = term
     error[row] = original[row] + term
     # |A| |y| of the scaled operator, whose rounding bounds the attainable error.
+    magnitude[row] = scale[row] * absolute + wp.abs(term)
+
+
+@wp.kernel
+def long_row_posterior(
+    rows: wp.array[int],
+    row_chunks: wp.array[int],
+    partials: wp.array2d[Any],
+    direction: wp.array[Any],
+    residual: wp.array[Any],
+    scale: wp.array[Any],
+    regularization: wp.array[Any],
+    original: wp.array[Any],
+    regularization_term: wp.array[Any],
+    error: wp.array[Any],
+    magnitude: wp.array[Any],
+    material: wp.array[Any],
+    material_magnitude: wp.array[Any],
+):
+    """``sparse_posterior`` of the rows added in chunks."""
+    r = wp.tid()
+    row = rows[r]
+    value = (long_row_sum(partials, row_chunks[r], row_chunks[r + 1]) + material[row]) + residual[row]
+    absolute = material_magnitude[row] + long_row_magnitude(partials, row_chunks[r], row_chunks[r + 1])
+    original[row] = scale[row] * value
+    term = regularization[0] * (direction[row] / scale[row])
+    regularization_term[row] = term
+    error[row] = original[row] + term
     magnitude[row] = scale[row] * absolute + wp.abs(term)
 
 
@@ -455,22 +487,23 @@ def _declare_overloads():
                 "out": scalars,
             },
         )
-        wp.overload(
-            sparse_posterior,
-            {
-                "values": scalars,
-                "direction": scalars,
-                "residual": scalars,
-                "scale": scalars,
-                "regularization": scalars,
-                "original": scalars,
-                "regularization_term": scalars,
-                "error": scalars,
-                "magnitude": scalars,
-                "material": scalars,
-                "material_magnitude": scalars,
-            },
+        posterior = dict.fromkeys(
+            (
+                "direction",
+                "residual",
+                "scale",
+                "regularization",
+                "original",
+                "regularization_term",
+                "error",
+                "magnitude",
+                "material",
+                "material_magnitude",
+            ),
+            scalars,
         )
+        wp.overload(sparse_posterior, {"values": scalars, **posterior})
+        wp.overload(long_row_posterior, {"partials": wp.array2d[dtype], **posterior})
         wp.overload(_scatter, {"matrix": scalars, "actor": scalars, "values": scalars, "diagonal": scalars})
         wp.overload(
             _coordinate_predictor,

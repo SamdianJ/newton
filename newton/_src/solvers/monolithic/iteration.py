@@ -8,7 +8,7 @@ import math
 import numpy as np
 
 from .linear_types import MonolithicPcgWarmStart
-from .pcg_common import LINEAR_ROUNDING_CAP, linear_rounding
+from .pcg_common import linear_rounding, linear_rounding_floor
 from .solver_types import Status, _StepFailure
 
 
@@ -184,10 +184,11 @@ def solve_direction(solver, residual, scale, limits, pcg, *, iteration, retry, r
     # The stored direction resolves its residual only to the rounding of
     # |A| |y|; in FP32 an ill-conditioned limit can lie below it.
     rounding = linear_rounding(native)
+    system = norms[0][1] if self._linear.long_rows.count else 0.0
     postchecks = {}
     for index, (name, _) in enumerate(blocks(self)):
         error_norm, rhs_norm, magnitude, original, term, internal = norms[index]
-        floor = native(min(rounding * magnitude, LINEAR_ROUNDING_CAP * rhs_norm))
+        floor = native(linear_rounding_floor(rounding, magnitude, rhs_norm, system))
         postchecks[name] = {
             "residual": error_norm,
             "limit": max(limits[name], floor),

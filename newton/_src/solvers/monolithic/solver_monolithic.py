@@ -997,6 +997,12 @@ class SolverMonolithic(SolverBase):
         operators = [] if volume_operator is None else [volume_operator]
         if self._cables:
             operators.append(CableOperator(self._cables, layout.scalar_dof_count, dtype=self._dtype, device=device))
+        # The joint rows of a link that carries tets couple to every vertex next to the bond, and the rows of a body the
+        # tets press on to every vertex in contact. Without bonds these rows keep their sums in stored order.
+        long_rows = ()
+        if self._attachment is not None:
+            bodies = [row for _, start in layout.rigid_ranges for row in range(start, start + 6)]
+            long_rows = np.concatenate([layout.articulation_indices(), np.asarray(bodies, dtype=np.int32)])
         self._linear = MonolithicLinearWorkspace(
             layout,
             MonolithicLinearCapacities(
@@ -1026,6 +1032,7 @@ class SolverMonolithic(SolverBase):
             # absolute values: merged entries can cancel (P11).
             absolute_tangent=self._absolute_rows is not None,
             preconditioner=self._options.preconditioner,
+            long_rows=long_rows,
         )
         self._linear._set_fixed_triplet_pattern(
             global_rows=global_rows,
@@ -2248,7 +2255,7 @@ class SolverMonolithic(SolverBase):
             self._post_material,
             self._post_material_magnitude,
         ]
-        operator = self._linear._material_operator
+        operator, long_rows = self._linear._material_operator, self._linear.long_rows
 
         def posterior():
             # Cable element tangents act on the physical direction outside the assembly.
@@ -2258,7 +2265,12 @@ class SolverMonolithic(SolverBase):
                 operator.add_product(
                     self._delta, operator.ones, self._post_material, magnitude=self._post_material_magnitude
                 )
-            wp.launch(kernels.sparse_posterior, self._post_error.size, buffers, device=self.model.device)
+            inputs = [*buffers, long_rows.flags]
+            wp.launch(kernels.sparse_posterior, self._post_error.size, inputs, device=self.model.device)
+            if long_rows.count:
+                long_rows.add(b.offsets, b.columns, b.values, self._delta)
+                inputs = [long_rows.rows, long_rows.row_chunks, long_rows.partials, *buffers[3:]]
+                wp.launch(kernels.long_row_posterior, long_rows.count, inputs, device=self.model.device)
 
         self._graphs.run(
             "coupled_posterior",
@@ -2266,7 +2278,7 @@ class SolverMonolithic(SolverBase):
                 self._layout.identity,
                 self.precision.value,
             ),
-            buffers + ([] if operator is None else list(operator.buffers())),
+            [*buffers, *long_rows.buffers(), *(() if operator is None else operator.buffers())],
             posterior,
         )
         return self._post_error if device_result else self._post_error.numpy().copy()
