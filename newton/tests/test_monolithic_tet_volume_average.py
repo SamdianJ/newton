@@ -294,12 +294,14 @@ def averaged_operands(oracle, x):
 def test_rounding_covers_float32(test, device):
     """The FP32 residual varies between nearby iterates by less than 32 roundoffs of its magnitude.
 
-    The magnitude counts the averaged stress, at least its forces summed without their signs.
+    The magnitude counts the averaged stress, at least its forces summed without their signs. It is no looser than
+    that of the element form: of its size, near rest (where it counts the terms the averages cancel from) as well.
     """
     model, points, _, held = block(device, fixed=True)
     c, s = np.cos(np.radians(30.0)), np.sin(np.radians(30.0))
     turned = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
     objectives = {dtype: objective(model, dtype, mass_mode="lumped") for dtype in (wp.float32, wp.float64)}
+    element_form = objective(model, wp.float32, mass_mode="lumped", average=False)
     for name, rotation in (("upright", np.eye(3)), ("turned", turned)):
         for amplitude in (0.0, 0.02):
             with test.subTest(name, amplitude=amplitude):
@@ -321,6 +323,32 @@ def test_rounding_covers_float32(test, device):
                 least = averaged_operands(oracle_of(objectives[wp.float64], model), start.astype(np.float64))
                 test.assertGreater(float(least.max()), 0.0)
                 test.assertTrue(np.all(np.min(magnitudes, axis=0) >= (1 - 1e-3) * least[~held]))
+                plain = evaluate(element_form, start + step, start, displacement=step)[2]
+                ratio = float(np.median(magnitudes[-1] / plain))
+                test.assertGreater(ratio, 0.5)
+                test.assertLess(ratio, 2.0)
+
+
+def test_nonfinite_average_is_flagged(test, device):
+    """An average that is not finite marks the evaluation, also where the elements themselves are sound."""
+    model, points, _, held = block(device, fixed=True)
+    for dtype in (wp.float32, wp.float64):
+        for value in (np.inf, np.nan):
+            with test.subTest(dtype=dtype, value=value):
+                obj = objective(model, dtype)
+                evaluate(obj, deformed(points, held), model.particle_q.numpy().astype(np.float64))
+                volume, terms = obj.volume, wp.zeros(4 * model.tet_count, dtype=obj.vector, device=device)
+                xn, still = (wp.zeros(model.particle_count, dtype=obj.vector, device=device) for _ in range(2))
+                wp.copy(xn, wp.array(points, dtype=obj.vector, device=device))
+                flags, parts = wp.zeros_like(obj.flags), wp.zeros_like(obj._element_parts)
+                volume.add_terms(xn, still, terms, wp.zeros_like(terms), parts, flags)
+                test.assertEqual(int(flags.numpy()[0]), 0)
+                weights = volume.weights.numpy()
+                weights[0] = value
+                volume.weights.assign(weights)
+                volume.add_terms(xn, still, terms, wp.zeros_like(terms), parts, flags)
+                test.assertEqual(int(flags.numpy()[0]), 2)
+                test.assertTrue(np.isfinite(parts.numpy()).all() and np.isfinite(terms.numpy()).all())
 
 
 def test_materials_do_not_share_an_average(test, device):
@@ -488,6 +516,19 @@ class TestTetVolumeAverage(unittest.TestCase):
         builder.add_articulation([builder.add_joint_prismatic(-1, body, limit_ke=0.0, limit_kd=0.0)])
         with self.assertRaisesRegex(ValueError, "tet_volume_average requires a tet"):
             SolverMonolithic(builder.finalize(device="cpu"), friction_velocity_scale=0.01, tet_volume_average=True)
+        # Between -5 mu / 6 and -2 mu / 3 the Smith energy is still accepted, but the averages have no modulus.
+        model = block("cpu")[0]
+        for lam, refused in ((-0.66, False), (-0.75, True)):
+            materials = model.tet_materials.numpy()
+            materials[:, :2] = 1e5, lam * 1e5
+            model.tet_materials.assign(materials)
+            with self.subTest(lam=lam):
+                objective(model, average=False)
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "nonnegative bulk modulus"):
+                        objective(model)
+                else:
+                    objective(model)
 
 
 TESTS = (
@@ -497,6 +538,7 @@ TESTS = (
     test_operator_products,
     test_rigid_motion_and_uniform_strain,
     test_rounding_covers_float32,
+    test_nonfinite_average_is_flagged,
     test_materials_do_not_share_an_average,
     test_locking,
     test_cable_and_tet_together,

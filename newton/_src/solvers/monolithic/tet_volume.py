@@ -21,8 +21,10 @@ less, such as no quadratic volume term at all, would make every element
 indefinite at rest, and the projection would then spoil the tangent where Newton
 converges. The volumetric stress of an element is ``k`` times the mean of its four
 averages; its geometric stiffness joins the element Hessian before the
-projection, which still clamps elements under pressure as without averaging. The
-remaining tangent
+projection. Under pressure the projection clamps more than without averaging,
+because the element's dilation has no bulk stiffness of its own left to offset
+that geometric stiffness: Newton then takes more iterations, to the same
+solution. The remaining tangent
 
     K = sum_n k V_n b_n b_n^T,   b_n = d dbar_n / dx,
 
