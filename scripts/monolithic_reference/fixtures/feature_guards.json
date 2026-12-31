@@ -5331,6 +5331,7 @@
      "TestTetVolumeAverage.test_energy_and_forces_cpu",
      "TestTetVolumeAverage.test_locking_cpu",
      "TestTetVolumeAverage.test_materials_do_not_share_an_average_cpu",
+     "TestTetVolumeAverage.test_nonfinite_average_is_flagged_cpu",
      "TestTetVolumeAverage.test_operator_products_cpu",
      "TestTetVolumeAverage.test_options",
      "TestTetVolumeAverage.test_preconditioners_agree_fp32_cpu",
@@ -5347,6 +5348,7 @@
      "TestTetVolumeAverage.test_graph_matches_eager_cuda_0",
      "TestTetVolumeAverage.test_locking_cuda_0",
      "TestTetVolumeAverage.test_materials_do_not_share_an_average_cuda_0",
+     "TestTetVolumeAverage.test_nonfinite_average_is_flagged_cuda_0",
      "TestTetVolumeAverage.test_operator_products_cuda_0",
      "TestTetVolumeAverage.test_preconditioners_agree_fp32_cuda_0",
      "TestTetVolumeAverage.test_preconditioners_agree_fp64_cuda_0",
@@ -5468,7 +5470,7 @@
      ]
     ],
     "assets": [],
-    "expected_s": null
+    "expected_s": 240
    }
   }
  ]
