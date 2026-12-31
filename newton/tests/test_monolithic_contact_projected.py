@@ -380,7 +380,10 @@ def gel_on_static_mesh(device):
 def test_mesh_target(test, device):
     """A mesh target needs its C2 field; the weights of the step start are then those of that field."""
     with test.assertRaisesRegex(ValueError, 'alignment_policy="projected" with mesh shape 0 requires a bound C2 SDF'):
-        SolverMonolithic(gel_on_static_mesh(device), contact_stiffness=1e6, alignment_policy="projected")
+        SolverMonolithic(
+            gel_on_static_mesh(device), contact_stiffness=1e6, friction_velocity_scale=0.01,
+            alignment_policy="projected", mass_mode="lumped",
+        )  # fmt: skip
     # Meshes on moving bodies need it with every policy.
     model = contact_scene(device, "A-R", mesh=True)
     with test.assertRaisesRegex(ValueError, "Actor mesh target requires bound C2 SDF"):
