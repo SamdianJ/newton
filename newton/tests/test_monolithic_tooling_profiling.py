@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 import warp as wp
 
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.profile_solver import profile
 from scripts.monolithic_reference.profiling import SolverProfiler
@@ -87,7 +88,7 @@ def test_graph_events(test, device):
     value = wp.zeros(1, dtype=int, device=device)
     condition = wp.ones(1, dtype=int, device=device)
     wp.load_module(device=device)
-    with wp.ScopedCapture(device=device) as capture:
+    with capture_graph(device=device) as capture:
         if wp.is_conditional_graph_supported():
             wp.capture_if(condition, lambda: wp.launch(_increment, 1, [value], device=device))
         else:

@@ -12,6 +12,7 @@ import warp as wp
 from newton._src.solvers.monolithic.articulation import ArticulationObjective, _TreeKinematics
 from newton._src.solvers.monolithic.articulation_state import ArticulationState, _predict, _recover_step
 from newton._src.solvers.monolithic.joint_parameters import JointParameters
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.articulation_fixtures import build_case, specification, target
 from scripts.monolithic_reference.articulation_oracle import Kinematics, joint_terms, skew
@@ -228,7 +229,7 @@ def test_graphs(test, device):
         launch(*setup)
     graphs = []
     for setup in setups:
-        with wp.ScopedCapture(device=device) as capture:
+        with capture_graph(device=device) as capture:
             launch(*setup)
         graphs.append(capture.graph)
     for increment in (0.01, -0.03):

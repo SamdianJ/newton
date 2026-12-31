@@ -16,6 +16,7 @@ from newton._src.solvers.monolithic.bsr_reduction import _FixedScalarBsrReductio
 from newton._src.solvers.monolithic.contact import ContactObjective, ContactStatus
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton._src.solvers.monolithic.contact_geometry import _shape64, _shape_hessian
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.tet_assembly import (
     TetScatterBuffers,
     assemble_tet_residual_tangent,
@@ -634,7 +635,7 @@ def test_tet_tangent_and_domain(test, device):
         inputs[0].assign(x)
         obj.evaluate(*inputs, force, model.gravity, dt=0.001)
         if wp.get_device(device).is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
+            with capture_graph(device=device) as capture:
                 obj.evaluate(*inputs, force, model.gravity, dt=0.001)
             wp.capture_launch(capture.graph)
             np.testing.assert_allclose(obj.residual.numpy(), expected_residual, atol=1e-12)

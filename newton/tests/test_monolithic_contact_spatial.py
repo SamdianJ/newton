@@ -16,6 +16,7 @@ from newton._src.solvers.monolithic.contact import ContactObjective
 from newton._src.solvers.monolithic.contact_batch import _ContactBatch
 from newton._src.solvers.monolithic.contact_sampling import _surface_samples
 from newton._src.solvers.monolithic.contact_spatial import _ContactSpatial
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.smooth_sdf import SmoothSDF, SmoothSDFSet
 from newton._src.solvers.monolithic.smooth_sdf_builder import build_coefficients
 from newton.solvers.experimental.monolithic import build_smooth_sdf
@@ -160,7 +161,7 @@ def test_spatial_failure_graph(test, device):
     with patch.object(device.get_allocator(), "allocate", side_effect=AssertionError("runtime allocation")):
         spatial.update(q, x, rigid_com=com)
     if device.is_cuda:
-        with wp.ScopedCapture(device=device) as capture:
+        with capture_graph(device=device) as capture:
             spatial.update(q, x, rigid_com=com)
         saved = com.numpy().copy()
         com.assign(saved + 0.1)

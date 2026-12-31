@@ -11,6 +11,7 @@ import warp as wp
 
 from newton._src.solvers.monolithic import contact_query
 from newton._src.solvers.monolithic.contact_query import _ContactQuery
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -151,7 +152,7 @@ def test_query_graph(test, device):
         test.skipTest("CUDA graph requires CUDA")
     query, bounds = fixture(device)
     query.update(*bounds)
-    with wp.ScopedCapture(device=device) as capture:
+    with capture_graph(device=device) as capture:
         query.update(*bounds)
     original = bounds[2].numpy().copy()
     for offset in (5, np.nan, 0):
@@ -215,7 +216,7 @@ def test_query_full_capacity(test, device):
         pointers = [a.ptr for a in query.buffers()]
         original = [a.numpy().copy() for a in bounds]
         if device.is_cuda:
-            with wp.ScopedCapture(device=device) as capture:
+            with capture_graph(device=device) as capture:
                 query.update(*bounds, sort=False)
         for shift in (0, 100, np.nan, 0):
             query._candidate_keys.fill_(np.iinfo(np.uint64).max)
@@ -306,7 +307,7 @@ def test_plane_halfspace_culls_far_faces(test, device):
                 test.assertLessEqual({(4 * 2) * 3 + slot for slot in range(3)}, keys, (normal, capacity, limit))
                 test.assertFalse({(5 * 2) * 3 + slot for slot in range(3)} & keys, (normal, capacity, limit))
             if device.is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
+                with capture_graph(device=device) as capture:
                     query.update(*bounds)
                 original = [a.numpy().copy() for a in bounds[:2]]
                 # Down 15 mm faces 0-3 reach the plane: twelve candidates, within both capacities.

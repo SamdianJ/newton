@@ -17,6 +17,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.kamino._src.linalg.conjugate import BatchedLinearOperator, CGSolver
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.style3d import linear_solver
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from scripts.monolithic_reference.benchmark_pcg import Reference, Runner
@@ -150,7 +151,7 @@ class ExternalRunner(Runner):
                 self._execute()  # Compile all native kernels outside capture.
                 wp.synchronize_device(self.workspace.device)
                 start = time.perf_counter()
-                with wp.ScopedCapture(device=self.workspace.device) as capture:
+                with capture_graph(device=self.workspace.device) as capture:
                     self._execute()
                 self.graph = capture.graph
                 wp.capture_launch(self.graph)

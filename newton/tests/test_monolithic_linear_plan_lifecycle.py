@@ -15,6 +15,7 @@ from newton._src.solvers.monolithic.linear_types import (
     MonolithicLinearGeneration,
     MonolithicLinearLayout,
 )
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.test_monolithic_linear_production import impl
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference import benchmark_pcg as benchmark
@@ -189,7 +190,7 @@ def test_graph_submission_failures(test, device):
     with patch.object(wp, "capture_launch", side_effect=RuntimeError("injected")), test.assertRaises(RuntimeError):
         plan.replay()
     plan.set_solve_parameters(regularization=runner.workspace._lambda)
-    with wp.ScopedCapture(device=device) as capture:
+    with capture_graph(device=device) as capture:
         plan.enqueue_solve()
     wp.capture_launch(capture.graph)
     test.assertEqual(plan.collect_result().status, impl.ProductionStatus.SUCCESS)
@@ -214,7 +215,7 @@ def test_graph_submission_failures(test, device):
         patch.object(plan, "_enqueue_solve", failed_external_capture),
         test.assertRaisesRegex(RuntimeError, "injected"),
     ):
-        with wp.ScopedCapture(device=device):
+        with capture_graph(device=device):
             plan.enqueue_solve()
     _assert_recovered(test, runner, plan)
     plan.replay()

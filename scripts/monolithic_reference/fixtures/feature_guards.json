@@ -4651,6 +4651,7 @@
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
      "TestPreconditionerInterface.test_default_paths_launch_block_jacobi_cuda_0",
      "TestPreconditionerInterface.test_factor_failure_climbs_the_ladder_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_option_forms_solve_alike_cuda_0",
      "TestPreconditionerInterface.test_solver_prepares_the_preconditioner_cuda_0",
      "TestPreconditionerInterface.test_solver_reports_the_option_cuda_0",
@@ -4705,6 +4706,7 @@
     ],
     "cuda": [
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_precision_check_detects_a_drift_cuda_0",
      "TestTetSgsPreconditioner.test_application_matches_the_dense_sgs_cuda_0",
      "TestTetSgsPreconditioner.test_checkpoints_cross_methods_cuda_0",
@@ -5031,6 +5033,7 @@
     ],
     "cuda": [
      "TestPreconditionerInterface.test_contract_detects_violations_cuda_0",
+     "TestPreconditionerInterface.test_graph_check_defers_garbage_collection_cuda_0",
      "TestPreconditionerInterface.test_precision_check_detects_a_drift_cuda_0",
      "TestTetChebyshevPreconditioner.test_application_matches_the_dense_chebyshev_cuda_0",
      "TestTetChebyshevPreconditioner.test_chebyshev_meets_the_contract_cuda_0",

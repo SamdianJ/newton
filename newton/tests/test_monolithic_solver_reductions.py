@@ -14,6 +14,7 @@ from newton._src.sim.enums import JointType
 from newton._src.solvers.monolithic import iteration_device as kernels
 from newton._src.solvers.monolithic.producers import _articulation_domain
 from newton._src.solvers.monolithic.reductions import SegmentedReduction
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.test_monolithic_material_state import scene as material_scene
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -71,7 +72,7 @@ def test_reductions(test, device):
             plan.reduce(terms)
             np.testing.assert_array_equal(plan.result.numpy(), actual)
             if device.is_cuda:
-                with wp.ScopedCapture(device=device) as capture:
+                with capture_graph(device=device) as capture:
                     plan.reduce(terms)
                 terms.fill_(native(2))
                 wp.capture_launch(capture.graph)

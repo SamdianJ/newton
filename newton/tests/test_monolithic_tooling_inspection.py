@@ -18,6 +18,7 @@ import warp as wp
 import newton.solvers
 from newton._src.solvers.monolithic import inspection, tet_precision
 from newton._src.solvers.monolithic.convergence import Unit
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton._src.solvers.monolithic.solver_types import _StepFailure
 from newton.examples.softbody.monolithic_recording import serial
 from newton.solvers.experimental.monolithic import SolverMonolithic
@@ -626,7 +627,7 @@ def check_guards(test, device, precision):
     with test.assertRaises(ValueError):
         inspection.capture(run, other.create_state(dt=0.001))
     if device.is_cuda:
-        with wp.ScopedCapture(device=device, force_module_load=False):
+        with capture_graph(device=device, force_module_load=False):
             with test.assertRaisesRegex(RuntimeError, "graph capture"):
                 inspection.capture(run, state)
     public = newton.solvers.experimental.monolithic.__all__

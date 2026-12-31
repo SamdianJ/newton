@@ -13,6 +13,7 @@ import warp as wp
 import newton
 from newton._src.solvers.monolithic.articulation import _TreeKinematics
 from newton._src.solvers.monolithic.contact_sweep import _next_upper, _product_upper, _sum_upper
+from newton._src.solvers.monolithic.segment_graph import capture_graph
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 from scripts.monolithic_reference.articulation_oracle import Kinematics
 
@@ -288,7 +289,7 @@ def test_sweep_graph(test, device):
     sweep = _ArticulationSweep(k, np.full(8, 0.5))
     q0, q1 = (wp.zeros(k.count, dtype=k.dtype, device=device) for _ in range(2))
     sweep.update(q0, q1)
-    with wp.ScopedCapture(device=device) as capture:
+    with capture_graph(device=device) as capture:
         sweep.update(q0, q1)
     for value in (0.01, 2 * np.pi, np.nan, 0.01):
         q1.fill_(value)
