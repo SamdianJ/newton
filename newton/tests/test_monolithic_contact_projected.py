@@ -361,10 +361,29 @@ def test_graph_matches_eager(test, device):
             test.assertAlmostEqual(depths[1] / _press(device, "projected", angle=angle), 1.0, delta=1e-4)
 
 
+def gel_on_static_mesh(device):
+    """A soft cube on a mesh box that belongs to the world."""
+    builder = newton.ModelBuilder()
+    box = newton.Mesh.create_box(0.05, 0.05, 0.05, compute_inertia=False)
+    box.build_sdf(
+        device=device, max_resolution=32, margin=0.06, narrow_band_range=(-0.06, 0.06), texture_format="float32"
+    )
+    builder.add_shape_mesh(-1, mesh=box, cfg=newton.ModelBuilder.ShapeConfig(density=0.0, margin=0.0))
+    builder.add_soft_grid(
+        pos=wp.vec3(-0.02, -0.02, 0.05), rot=wp.quat_identity(), vel=wp.vec3(0.0), dim_x=1, dim_y=1, dim_z=1,
+        cell_x=0.04, cell_y=0.04, cell_z=0.04, density=1000.0, k_mu=1e5, k_lambda=1e5, k_damp=0.0,
+        add_surface_mesh_edges=False, particle_radius=0.0,
+    )  # fmt: skip
+    return builder.finalize(device=device)
+
+
 def test_mesh_target(test, device):
     """A mesh target needs its C2 field; the weights of the step start are then those of that field."""
+    with test.assertRaisesRegex(ValueError, 'alignment_policy="projected" with mesh shape 0 requires a bound C2 SDF'):
+        SolverMonolithic(gel_on_static_mesh(device), contact_stiffness=1e6, alignment_policy="projected")
+    # Meshes on moving bodies need it with every policy.
     model = contact_scene(device, "A-R", mesh=True)
-    with test.assertRaisesRegex(ValueError, 'alignment_policy="projected" with mesh shape .* requires a bound C2 SDF'):
+    with test.assertRaisesRegex(ValueError, "Actor mesh target requires bound C2 SDF"):
         contact_solver(model, alignment_policy="projected")
     run = contact_solver(model, alignment_policy="projected", smooth_sdf=build_smooth_sdf(model))
     state = contact_state(run, "A-R")
